@@ -38,8 +38,7 @@ pub mod idempotency;
 pub(crate) mod keep;
 pub mod lazy_source;
 pub mod manifest;
-#[cfg(any(test, feature = "test-helpers"))]
-pub mod merge;
+pub(crate) mod merge;
 pub mod mutations;
 pub(crate) mod opann;
 pub(crate) mod optimize;
