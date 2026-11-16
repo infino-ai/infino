@@ -18128,6 +18128,11 @@ pub(crate) async fn try_commit_attempt(
     // commit's own objects (a drain's new graph), which the check must not take as published.
     ticket: Option<(&PublishTicket, &ManifestSnapshot)>,
 ) -> Result<ManifestSnapshot, SupertableCommitError> {
+    // A merge listed this table's superfiles; adding or rewriting any would let a later merge
+    // copy rows it already has.
+    if current_manifest.is_frozen() && (!new_entries.is_empty() || !entries_to_remove.is_empty()) {
+        return Err(BuildError::TableFrozen.into());
+    }
     // 3. Read the prior pointer's etag for the CAS, while step 1 runs:
     //    neither needs the other. Every storage-backed
     //    table has a pointer by now — `create` publishes one before any
