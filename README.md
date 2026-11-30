@@ -24,6 +24,8 @@ search over one Parquet table of 45,012 arXiv abstracts, running on Infino Cloud
 
 [![Keyword, vector and hybrid search over one Parquet table in the Infino playground](docs/assets/readme/playground.gif)](https://infino.ai/parquet/#try)
 
+⭐ Star Infino to get latest updates
+
 ```sh
 pip install infino              # Python
 npm install @infino-ai/infino   # Node.js
@@ -83,8 +85,6 @@ It prints:
 0.0320  rotate the logs to free disk space
 0.0161  the login page times out
 ```
-
-⭐ Star Infino to get latest updates
 
 ## Infino and Lucene
 
