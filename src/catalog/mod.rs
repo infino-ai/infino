@@ -3210,9 +3210,9 @@ mod tests {
     /// space and slashes, the empty string, and non-ASCII.
     const KEYWORD_VALUES: [&str; 6] = ["Foo", "foo", "foo.", "/a/b c", "", "Café ☕"];
 
-    /// A table with the same text in a column `kw`, indexed as the field
-    /// `kw` declares, and in a `standard` column `body`, written as two
-    /// files, each holding every value and a null.
+    /// A table with `values` in column `kw`, indexed as `kw` declares, and
+    /// in a `standard` column `body`. Written as two files, each holding
+    /// every value and a null.
     fn analyzed_table(conn: &Connection, name: &str, kw: FtsField, values: &[&str]) -> Supertable {
         let schema = Arc::new(Schema::new(vec![
             Field::new("kw", DataType::LargeUtf8, true),
@@ -3476,9 +3476,8 @@ mod tests {
         );
     }
 
-    /// Host names a `pattern` column splits into lowercase labels: a mixed
-    /// case name, one with a port and a path, one without `example`, and one
-    /// whose non-ASCII letter splits its first label (`Café` is `caf`).
+    /// Host names for a `pattern` column. The third has no `example`, and
+    /// in the fourth the non-ASCII letter splits the label: `Café` is `caf`.
     const PATTERN_HOSTS: [&str; 4] = [
         "www.Example.com",
         "api.example.org:8443/v1/Users",
@@ -3486,9 +3485,8 @@ mod tests {
         "Café.example",
     ];
 
-    /// Every search path on a `pattern` column finds a host by one of its
-    /// labels, in any case, while a `standard` column over the same text
-    /// keeps each host name whole.
+    /// Every search path finds a host by any one of its labels, in any case.
+    /// The `standard` column keeps each host name whole.
     fn assert_pattern_answers(conn: &Connection, name: &str) {
         let table = conn.open_table(name).expect("open");
         let kw = Some(&["kw"][..]);
@@ -3528,17 +3526,14 @@ mod tests {
             .expect("token_match");
         assert_eq!(kw_values(&hits), www_example, "every label of the name");
 
-        // `standard` keeps `www.example.com` whole, so `example` alone is
-        // no term of any value there.
         let hits = table
             .token_match("body", "example", BoolMode::Or, Some(&["body"][..]))
             .expect("token_match body");
         assert_eq!(n_rows(&hits), 0, "standard keeps each host name whole");
     }
 
-    /// A pattern column finds `example` in `www.Example.com` by bm25, phrase,
-    /// prefix and token match, through reopen and compaction, and records
-    /// its analyzer by the name `pattern` in the catalog and the schema.
+    /// Also checks that the catalog and the schema record the analyzer as
+    /// `pattern`.
     #[test]
     fn a_pattern_column_finds_a_host_by_its_labels_through_reopen_and_compaction() {
         let (conn, dir) = storage_conn();

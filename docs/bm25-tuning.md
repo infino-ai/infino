@@ -364,11 +364,10 @@ matched whole: host names, paths, status codes, user ids, tags. On a
   with an error that names the column and the analyzer.
 
 `pattern` is Lucene's `pattern` tokenizer with its default pattern `\W+`,
-followed by a `lowercase` filter: the analyzer an application gets when it
-maps host names, URIs or paths that way. `www.Example.com` is the three
-terms `www`, `example` and `com`, at consecutive positions, so a search for
-`example` finds it, and the phrase `"example com"` matches it. On a
-`pattern` column:
+followed by a `lowercase` filter. Use it for host names, URIs and paths.
+`www.Example.com` is the terms `www`, `example` and `com`, in that order,
+so a search for `example` finds it and the phrase `"example com"` matches
+it. On a `pattern` column:
 
 - **The tokens are Lucene's.** Java reads `\W` as ASCII-only, so every
   non-ASCII character splits a word, as it does in Lucene: `Café` is

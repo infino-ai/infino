@@ -85,8 +85,6 @@ def test_fts_standard_analyzer_keeps_non_ascii():
 
 
 def test_fts_pattern_analyzer_splits_host_names():
-    # `pattern` splits at every run of characters outside [A-Za-z0-9_] and
-    # lowercases, so a host name's labels are searchable on their own.
     db = infino.connect("memory://")
     tbl = db.create_table(
         "hosts", _title_schema(), infino.IndexSpec().fts("title", analyzer="pattern")

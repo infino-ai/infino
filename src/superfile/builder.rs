@@ -6977,9 +6977,8 @@ mod tests {
         );
     }
 
-    /// A `pattern` column records its tokenizer by that name, where a
-    /// `keyword` one records `keyword`: a reader that does not know the
-    /// name refuses the file rather than querying it as `standard`.
+    /// A reader that does not know `pattern` must refuse the file, not read
+    /// the column as `standard`, so the name is recorded.
     #[test]
     fn fts_columns_json_records_a_pattern_column_by_name() {
         let cols = vec![

@@ -104,13 +104,11 @@ impl FtsField {
     ///
     /// `pattern` splits the text at every run of characters outside
     /// `[A-Za-z0-9_]` and lowercases each piece, as Lucene's `pattern`
-    /// tokenizer with its default pattern `\W+` and a `lowercase` filter
-    /// do. So `www.Example.com` is the three terms `www`, `example` and
-    /// `com`, and a search for `example` finds it. Use it for host names,
-    /// URIs and paths. Like Java's `\W`, every non-ASCII character
-    /// separates, so `Café` is `caf`. A run longer than 255 characters is
-    /// cut into pieces, as `standard` cuts one. It takes no stopwords or
-    /// stemmer.
+    /// tokenizer (default `\W+`) with a `lowercase` filter does. So
+    /// `www.Example.com` is `www`, `example` and `com`. Use it for host
+    /// names, URIs and paths. As in Java, `\W` is ASCII-only, so `Café` is
+    /// `caf`. A run over 255 characters is cut into pieces. It takes no
+    /// stopwords or stemmer.
     pub fn analyzer(mut self, name: impl Into<String>) -> Self {
         let name = name.into();
         match Analyzer::from_name(&name) {

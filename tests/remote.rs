@@ -130,11 +130,10 @@ async fn create_table_posts_expected_shape() {
     );
 }
 
-/// The hosted service builds `standard` indexes only, so a `keyword` or
-/// `pattern` column is refused on the client, at create and in a schema
-/// patch, before any request is sent: a service that did not know the analyzer
-/// could build the column as `standard`. An unknown analyzer name is
-/// refused there too.
+/// The hosted service builds only `standard` indexes. So the client
+/// refuses a `keyword` or `pattern` column, or an unknown analyzer, at
+/// create and in a schema patch, before sending any request. A service that
+/// did not know the analyzer could build the column as `standard`.
 #[tokio::test]
 async fn a_keyword_or_pattern_column_is_refused_before_any_request() {
     let server = MockServer::start().await;

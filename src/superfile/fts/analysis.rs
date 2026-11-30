@@ -237,8 +237,9 @@ pub enum Analyzer {
     /// stopwords or stemmer.
     Keyword,
     /// Split at every run of characters outside `[A-Za-z0-9_]` and
-    /// lowercase, as Lucene's `pattern` tokenizer with its default pattern
-    /// `\W+` and a `lowercase` filter do. Takes no stopwords or stemmer.
+    /// lowercase, as Lucene's `pattern` tokenizer (default `\W+`) with a
+    /// `lowercase` filter does: `www.Example.com` is `www`, `example`,
+    /// `com`. Takes no stopwords or stemmer.
     Pattern,
 }
 
@@ -296,8 +297,8 @@ pub(crate) fn check_recorded_tokenizer(
 pub(crate) const REMOVED_ANALYZER: &str = "ascii_lower";
 
 /// Refuse a chain that cannot be built: only `standard` takes stopwords
-/// or a stemmer. `keyword` keeps the whole value, and `pattern` is
-/// Lucene's tokenizer and lowercase filter alone.
+/// or a stemmer. `keyword` keeps the whole value, and `pattern` keeps to
+/// Lucene's chain, which has no filter.
 pub(crate) fn check_chain(
     analyzer: Analyzer,
     stopwords: Stopwords,

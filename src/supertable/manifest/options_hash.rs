@@ -784,8 +784,7 @@ mod tests {
             PINNED_STANDARD_COLUMN_HASH,
             "the hash of a standard column moved"
         );
-        // A keyword column's hash is pinned for the same reason: adding an
-        // analyzer must not move the hash of a table that already exists.
+        // Adding an analyzer must not move an existing table's hash.
         assert_eq!(
             keyword.to_hex(),
             PINNED_KEYWORD_COLUMN_HASH,

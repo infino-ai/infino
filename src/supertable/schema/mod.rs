@@ -1178,8 +1178,7 @@ mod tests {
         assert_eq!(TableSchema::from_json(&json).expect("decode"), plain);
     }
 
-    /// A `pattern` column is recorded under that name and reads back as
-    /// `pattern`; a filter on it is refused when read, as on `keyword`.
+    /// A filter on a `pattern` index is refused when read, as on `keyword`.
     #[test]
     fn a_pattern_column_round_trips_by_name() {
         let (user, _, _) = indexed();

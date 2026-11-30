@@ -1232,9 +1232,8 @@ impl Tokenizer for KeywordTokenizer {
 /// Name of the pattern tokenizer.
 pub const PATTERN_TOKENIZER: &str = "pattern";
 
-/// Which bytes Java's `\w` matches: `[A-Za-z0-9_]`. Java reads `\w` as
-/// ASCII-only unless a pattern asks for Unicode classes, which Lucene's
-/// default pattern does not, so every non-ASCII character is a separator.
+/// The bytes Java's `\w` matches: `[A-Za-z0-9_]`. Java's `\w` is
+/// ASCII-only, so every non-ASCII character is a separator, as in Lucene.
 const JAVA_WORD_BYTES: [bool; 256] = {
     let mut table = [false; 256];
     let mut b = 0;
@@ -1246,9 +1245,9 @@ const JAVA_WORD_BYTES: [bool; 256] = {
     table
 };
 
-/// Call `f(start, end, has_upper)` for each maximal run of [`JAVA_WORD_BYTES`]
-/// in `bytes`, in order. A run is ASCII, so `start` and `end` are always
-/// character boundaries of the text the bytes came from.
+/// Call `f(start, end, has_upper)` for each run of [`JAVA_WORD_BYTES`] in
+/// `bytes`. A run is ASCII, so `start` and `end` are safe places to slice
+/// the text.
 #[inline]
 fn java_word_runs<F: FnMut(usize, usize, bool)>(bytes: &[u8], mut f: F) {
     let mut i = 0;
@@ -1267,24 +1266,20 @@ fn java_word_runs<F: FnMut(usize, usize, bool)>(bytes: &[u8], mut f: F) {
     }
 }
 
-/// Lucene's `PatternTokenizer` with its default pattern `\W+`, followed by
-/// its `LowerCaseFilter`: the text is split at every run of characters
-/// outside `[A-Za-z0-9_]`, and each piece is lowercased. So
-/// `www.Example.com` is `www`, `example`, `com`, and `Café` is `caf`, as in
-/// Lucene, because Java's `\W` is ASCII-only.
+/// Lucene's `PatternTokenizer` with its default pattern `\W+`, then
+/// `LowerCaseFilter`: split at every run of characters outside
+/// `[A-Za-z0-9_]` and lowercase each piece. `www.Example.com` is `www`,
+/// `example`, `com`, and `Café` is `caf`.
 ///
-/// A token is always ASCII, so lowercasing it is an ASCII fold, which is
-/// what Java's per-character lowercase gives for ASCII. A run longer than
-/// [`MAX_TOKEN_CHARS`] is cut into pieces as `standard` cuts one (Lucene
-/// keeps it whole), so no term here is longer than `standard`'s longest.
+/// A token is always ASCII, so an ASCII fold lowercases it as Java does.
+/// One difference from Lucene: a run longer than [`MAX_TOKEN_CHARS`] is
+/// cut into pieces, as `standard` cuts one.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PatternTokenizer;
 
 impl PatternTokenizer {
-    /// Monomorphized token scan, the same tokens [`Tokenizer::tokenize_each`]
-    /// emits. The FTS build path reaches it through [`Tokenizer::as_any`] so
-    /// the interning closure inlines into the scan, as it does for
-    /// [`StandardTokenizer::tokenize_each_inline`].
+    /// The same tokens as [`Tokenizer::tokenize_each`], with `f` inlined
+    /// into the scan. The FTS build reaches it through [`Tokenizer::as_any`].
     #[inline]
     pub fn tokenize_each_inline<F: FnMut(&str)>(&self, text: &str, mut f: F) {
         let mut scratch = String::new();
@@ -1318,8 +1313,8 @@ impl Tokenizer for PatternTokenizer {
         self
     }
 
-    /// Zero-copy where it can be: a token already lowercase borrows from
-    /// the query; only one needing a fold is copied.
+    /// A token that is already lowercase borrows from the query; only one
+    /// with an upper-case letter is copied.
     fn tokenize_each_query<'q>(&self, text: &'q str, f: &mut dyn FnMut(Cow<'q, str>)) {
         let mut scratch = String::new();
         let mut emit = |piece: Cow<'q, str>| f(piece);
@@ -2771,13 +2766,9 @@ mod tests {
         assert_eq!(first_non_ascii(&bytes), expected(&bytes));
     }
 
-    // ---- pattern (Lucene's default pattern tokenizer, lowercased) ----
+    // ---- PatternTokenizer ----
 
-    /// Input and tokens from Lucene 10.5.1's `PatternTokenizer` with its
-    /// default pattern `\W+` followed by `LowerCaseFilter`, over host names,
-    /// URIs, paths, emails, IP addresses, blank input and non-ASCII text.
-    /// Lucene leaves no position gaps under `\W+`, so the positions are
-    /// 0, 1, 2, ....
+    /// Tokens from Lucene 10.5.1's `PatternTokenizer` (`\W+`) and `LowerCaseFilter`.
     const LUCENE_PATTERN_CASES: &[(&str, &[&str])] = &[
         ("www.Example.com", &["www", "example", "com"]),
         ("WWW.EXAMPLE.COM", &["www", "example", "com"]),
@@ -2903,7 +2894,6 @@ mod tests {
         PatternTokenizer.tokenize(text).collect()
     }
 
-    /// Every token and position matches Lucene's.
     #[test]
     fn pattern_tokens_match_lucene() {
         for (text, lucene) in LUCENE_PATTERN_CASES {
@@ -2916,8 +2906,6 @@ mod tests {
         }
     }
 
-    /// A run past the cap is cut into pieces at consecutive positions, as
-    /// `standard` cuts one.
     #[test]
     fn a_long_pattern_run_is_chopped_like_standard() {
         let run = "A".repeat(OVER_CAP);
@@ -2935,7 +2923,6 @@ mod tests {
         assert_eq!(std_tokens(&run), pattern_tokens(&run));
     }
 
-    /// A query token already lowercase borrows from the query.
     #[test]
     fn pattern_query_tokens_borrow_when_lowercase() {
         let mut out = Vec::new();
@@ -2944,8 +2931,6 @@ mod tests {
         assert!(matches!(&out[1], Cow::Owned(t) if t == "example"));
     }
 
-    /// The reference reading of `\W+` plus a lowercase: split at every
-    /// character outside `[A-Za-z0-9_]`, drop empty pieces, fold ASCII.
     fn pattern_reference(text: &str) -> Vec<String> {
         text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .filter(|piece| !piece.is_empty())
@@ -2954,8 +2939,8 @@ mod tests {
     }
 
     proptest! {
-        /// Every entry point gives the reference tokens, for any text that
-        /// keeps its runs under the cap.
+        /// Inputs stay under the 255-character cap, which the reference
+        /// does not apply.
         #[test]
         fn pattern_entry_points_agree_with_the_reference(text in "[a-zA-Z0-9_ .:/@é東\\-]{0,64}") {
             let expected = pattern_reference(&text);

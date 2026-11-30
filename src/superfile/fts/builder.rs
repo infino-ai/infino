@@ -2434,8 +2434,7 @@ impl FtsBuilder {
         // through the *chain's* scan — the base's would index the
         // unfiltered tokens.
         let chain_tok = tokenizer.as_ref().as_any().downcast_ref::<ChainTokenizer>();
-        // `pattern` drops nothing either, so it gets the same monomorphized
-        // arm as `standard`.
+        // `pattern` drops no token either, so it takes the same fast path.
         let pattern_tok = tokenizer
             .as_ref()
             .as_any()
@@ -2574,8 +2573,7 @@ impl FtsBuilder {
                         tokens_in_doc += 1;
                     });
                 } else if let Some(pattern) = pattern_tok {
-                    // Drops nothing, so the emission ordinal is the position,
-                    // as for `standard`.
+                    // No token is dropped, so the token count is the position.
                     pattern.tokenize_each_inline(text, |tok| {
                         record(tok, tokens_in_doc);
                         tokens_in_doc += 1;
