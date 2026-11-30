@@ -284,6 +284,9 @@ SQL against search engines, Elasticsearch included:
   files so readers pin a snapshot and never block on writers.
 - Tables much larger than RAM work: queries read byte ranges.
 
+<details>
+<summary><b>How each part works: indexes inside Parquet, byte-range reads, the per-query text scorer, the vector funnel, manifest commits, and <code>optimize()</code></b></summary>
+
 ### The indexes live inside the Parquet file
 
 - Each write produces one Parquet file with the BM25 and vector indexes embedded in it.
@@ -364,12 +367,17 @@ table.optimize()    # drain, compact, recalibrate, sweep
 Every knob, and the measurement behind each default, is documented inline in
 [`src/config/config.yaml`](src/config/config.yaml).
 
+</details>
+
 ## Vector index modes
 
 You can trade memory for latency, depending on your workload.
 
 A million 1536-dimension vectors are 5.7 GiB of RAM as float32. `flat_ivf` serves them from
 841 MiB, all-in.
+
+<details>
+<summary><b>Memory and latency per mode (<code>flat_ivf</code>, <code>ivf</code>, <code>hnsw_ivf</code>), with charts, measured figures, and how to reproduce them</b></summary>
 
 ![RAM to serve vector search, 100K and 1M vectors, versus the float32 baseline](docs/assets/readme/vector-modes-memory.svg)
 
@@ -422,6 +430,8 @@ Measured serving figures, each row on its own corpus:
 - Every mode falls back to the routed scan when it cannot serve a query; changing the mode
   can cost recall or latency, never correctness.
 
+</details>
+
 ## SQL
 
 SQL planning and execution is Apache DataFusion. Infino leverages the indexes it maintains for FTS
@@ -430,6 +440,9 @@ prunes ordered, numeric columns via min/max limits, but Infino uses Bloom filter
 and other data structures not usually available in DataFusion. For example, when a `WHERE` clause 
 hits a column that has a full-text index, Infino looks the value up in that index first and hands DataFusion
 the matching row numbers, so the scan decodes only those rows instead of the whole column.
+
+<details>
+<summary><b>The index lookup on and off: chart, measured numbers, and how to reproduce them</b></summary>
 
 The chart is that lookup switched on and off — same query, same files:
 
@@ -450,6 +463,8 @@ The battery emits both arms — the same query through the index lookup and thro
   predicate: ~22.5 ms → ~1.8 ms.
 - Before any of that, per-file min/max, Bloom, and term summaries drop whole files, and an
   aggregate fully answered by the table's statistics never scans at all.
+
+</details>
 
 ## Hybrid Search
 
