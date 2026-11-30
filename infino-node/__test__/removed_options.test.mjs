@@ -37,7 +37,8 @@ test("createTable accepts the pattern analyzer", () => {
   const db = connect("memory://");
   const hosts = db.createTable("hosts", titleSchema(), new IndexSpec().fts("title", { analyzer: "pattern" }));
   hosts.append([{ title: "www.Example.com" }, { title: "api.other.org" }]);
-  assert.equal(hosts.bm25Search("title", "example", 10).numRows, 1);
+  const hits = hosts.bm25Search("title", "example", 10, { projection: ["title"] });
+  assert.deepEqual(hits.map((r) => r.title), ["www.Example.com"]);
 });
 
 test("IndexSpec.fts still takes its current options", () => {
