@@ -151,9 +151,8 @@ class IndexSpec:
     # characters outside [A-Za-z0-9_] and lowercases, as Lucene's pattern
     # tokenizer with its default `\W+` does, so `www.Example.com` is `www`,
     # `example`, `com`. `keyword` and `pattern` take no stopwords or stemmer.
-    # The three
-    # analysis options are keyword-only and come after `b`, so existing
-    # positional calls keep their meaning.
+    # The three analysis options are keyword-only and come after `b`, so
+    # existing positional calls keep their meaning.
     def fts(
         self,
         column: str,

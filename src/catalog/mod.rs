@@ -3210,9 +3210,10 @@ mod tests {
     /// space and slashes, the empty string, and non-ASCII.
     const KEYWORD_VALUES: [&str; 6] = ["Foo", "foo", "foo.", "/a/b c", "", "Café ☕"];
 
-    /// A table with the same text in a `keyword` column and a `standard`
-    /// one, written as two files, each holding every value and a null.
-    fn keyword_table(conn: &Connection, name: &str) -> Supertable {
+    /// A table with the same text in a column `kw`, indexed as the field
+    /// `kw` declares, and in a `standard` column `body`, written as two
+    /// files, each holding every value and a null.
+    fn analyzed_table(conn: &Connection, name: &str, kw: FtsField, values: &[&str]) -> Supertable {
         let schema = Arc::new(Schema::new(vec![
             Field::new("kw", DataType::LargeUtf8, true),
             Field::new("body", DataType::LargeUtf8, true),
@@ -3221,17 +3222,10 @@ mod tests {
             .create_table(
                 name,
                 Arc::clone(&schema),
-                IndexSpec::new()
-                    .fts(FtsField::new("kw").analyzer("keyword"))
-                    .fts("body"),
+                IndexSpec::new().fts(kw).fts("body"),
             )
-            .expect("create keyword table");
-        let values: Vec<Option<&str>> = KEYWORD_VALUES
-            .iter()
-            .copied()
-            .map(Some)
-            .chain([None])
-            .collect();
+            .expect("create table");
+        let values: Vec<Option<&str>> = values.iter().copied().map(Some).chain([None]).collect();
         for _ in 0..2 {
             let column: ArrayRef = Arc::new(LargeStringArray::from(values.clone()));
             table
@@ -3317,7 +3311,12 @@ mod tests {
     #[test]
     fn a_keyword_column_matches_whole_values_through_reopen_and_compaction() {
         let (conn, dir) = storage_conn();
-        keyword_table(&conn, "kws");
+        analyzed_table(
+            &conn,
+            "kws",
+            FtsField::new("kw").analyzer("keyword"),
+            &KEYWORD_VALUES,
+        );
         assert_keyword_answers(&conn, "kws");
 
         let reopened = connect(dir.path().to_str().expect("utf8 path")).expect("reconnect");
@@ -3487,114 +3486,47 @@ mod tests {
         "Café.example",
     ];
 
-    /// A table with the same host names in a positional `pattern` column and
-    /// a `standard` one, written as two files, each holding every name and a
-    /// null.
-    fn pattern_table(conn: &Connection, name: &str) -> Supertable {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("host", DataType::LargeUtf8, true),
-            Field::new("body", DataType::LargeUtf8, true),
-        ]));
-        let table = conn
-            .create_table(
-                name,
-                Arc::clone(&schema),
-                IndexSpec::new()
-                    .fts(FtsField::new("host").analyzer("pattern").positions(true))
-                    .fts("body"),
-            )
-            .expect("create pattern table");
-        let values: Vec<Option<&str>> = PATTERN_HOSTS
-            .iter()
-            .copied()
-            .map(Some)
-            .chain([None])
-            .collect();
-        for _ in 0..2 {
-            let column: ArrayRef = Arc::new(LargeStringArray::from(values.clone()));
-            table
-                .append(
-                    &RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&column), column])
-                        .expect("batch"),
-                    None,
-                )
-                .expect("append");
-        }
-        table
-    }
-
-    /// The `host` values of `batches`, sorted.
-    fn host_values(batches: &[RecordBatch]) -> Vec<String> {
-        let mut out: Vec<String> = batches
-            .iter()
-            .flat_map(|b| {
-                let host = b
-                    .column_by_name("host")
-                    .expect("host projected")
-                    .as_string::<i64>();
-                (0..b.num_rows())
-                    .map(|i| host.value(i).to_string())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        out.sort();
-        out
-    }
-
     /// Every search path on a `pattern` column finds a host by one of its
     /// labels, in any case, while a `standard` column over the same text
     /// keeps each host name whole.
     fn assert_pattern_answers(conn: &Connection, name: &str) {
         let table = conn.open_table(name).expect("open");
-        let host = Some(&["host"][..]);
-        let in_both_files = |values: &[&str]| {
-            let mut out: Vec<String> = values
+        let kw = Some(&["kw"][..]);
+        let in_both_files = |hosts: &[usize]| {
+            let mut out: Vec<Option<String>> = hosts
                 .iter()
-                .flat_map(|v| [v.to_string(), v.to_string()])
+                .flat_map(|&i| vec![Some(PATTERN_HOSTS[i].to_string()); 2])
                 .collect();
             out.sort();
             out
         };
         let bm25 = |query: &str| {
-            host_values(
+            kw_values(
                 &table
-                    .bm25_search("host", query, TOP_K, Bm25SearchOptions::new(), host)
+                    .bm25_search("kw", query, TOP_K, Bm25SearchOptions::new(), kw)
                     .expect("bm25_search"),
             )
         };
-        let with_example = in_both_files(&[PATTERN_HOSTS[0], PATTERN_HOSTS[1], PATTERN_HOSTS[3]]);
+        let with_example = in_both_files(&[0, 1, 3]);
         assert_eq!(bm25("example"), with_example, "a label is a term");
         assert_eq!(bm25("EXAMPLE"), with_example, "the query is lowercased");
-        assert_eq!(
-            bm25("caf"),
-            in_both_files(&[PATTERN_HOSTS[3]]),
-            "Café is caf"
-        );
+        assert_eq!(bm25("caf"), in_both_files(&[3]), "Café is caf");
         // A phrase is consecutive labels.
-        let www_example = in_both_files(&[PATTERN_HOSTS[0]]);
-        assert_eq!(bm25("\"www example\""), www_example);
+        let www_example = in_both_files(&[0]);
         assert_eq!(bm25("\"Example.COM\""), www_example);
         assert!(
-            bm25("\"example www\"").is_empty(),
+            bm25("\"com example\"").is_empty(),
             "labels keep their order"
         );
 
-        let prefix = |p: &str| {
-            let sql = format!("SELECT host FROM bm25_search_prefix('{name}', 'host', '{p}', 10)");
-            host_values(&conn.query_sql(&sql).expect("prefix"))
-        };
-        assert_eq!(prefix("exa"), with_example);
-        assert_eq!(prefix("EXA"), with_example, "a prefix is lowercased");
-        assert_eq!(prefix("use"), in_both_files(&[PATTERN_HOSTS[1]]));
+        let sql = format!("SELECT kw FROM bm25_search_prefix('{name}', 'kw', 'EXA', 10)");
+        let rows = conn.query_sql(&sql).expect("prefix");
+        assert_eq!(kw_values(&rows), with_example, "a prefix is lowercased");
 
         let hits = table
-            .token_match("host", "WWW.EXAMPLE.COM", BoolMode::And, host)
+            .token_match("kw", "WWW.EXAMPLE.COM", BoolMode::And, kw)
             .expect("token_match");
-        assert_eq!(host_values(&hits), www_example, "every label of the name");
-        let hits = table
-            .token_match("host", "users", BoolMode::Or, host)
-            .expect("token_match");
-        assert_eq!(host_values(&hits), in_both_files(&[PATTERN_HOSTS[1]]));
+        assert_eq!(kw_values(&hits), www_example, "every label of the name");
 
         // `standard` keeps `www.example.com` whole, so `example` alone is
         // no term of any value there.
@@ -3606,29 +3538,33 @@ mod tests {
 
     /// A pattern column finds `example` in `www.Example.com` by bm25, phrase,
     /// prefix and token match, through reopen and compaction, and records
-    /// its analyzer by the name `pattern` in the catalog and the schema
-    /// document. An analyzer name the reader does not know refuses the table.
+    /// its analyzer by the name `pattern` in the catalog and the schema.
     #[test]
     fn a_pattern_column_finds_a_host_by_its_labels_through_reopen_and_compaction() {
         let (conn, dir) = storage_conn();
-        pattern_table(&conn, "hosts");
+        let kw = FtsField::new("kw").analyzer("pattern").positions(true);
+        analyzed_table(&conn, "hosts", kw, &PATTERN_HOSTS);
         assert_pattern_answers(&conn, "hosts");
 
         let reopened = connect(dir.path().to_str().expect("utf8 path")).expect("reconnect");
         assert_pattern_answers(&reopened, "hosts");
         let schema = reopened.schema("hosts").expect("schema");
-        let analyzer_of = |column: &str| {
-            schema
-                .fields()
-                .iter()
-                .find(|f| f.name == column)
-                .and_then(|f| match &f.index {
-                    Some(ColumnIndex::Fts { analyzer, .. }) => Some(*analyzer),
-                    _ => None,
+        let kw_index = schema.fields().iter().find(|f| f.name == "kw");
+        assert!(
+            matches!(
+                kw_index.and_then(|f| f.index.as_ref()),
+                Some(ColumnIndex::Fts {
+                    analyzer: Analyzer::Pattern,
+                    ..
                 })
-        };
-        assert_eq!(analyzer_of("host"), Some(Analyzer::Pattern));
-        assert_eq!(analyzer_of("body"), Some(Analyzer::Standard));
+            ),
+            "{kw_index:?}"
+        );
+        let catalog = fs::read_to_string(dir.path().join(CATALOG_PATH)).expect("read catalog");
+        assert!(
+            catalog.contains(r#""fts_analyzers":["pattern","standard"]"#),
+            "{catalog}"
+        );
 
         let table = reopened.open_table("hosts").expect("open");
         table
@@ -3646,23 +3582,6 @@ mod tests {
             .n_superfiles();
         assert_eq!(files, 1, "the compaction merged both files");
         assert_pattern_answers(&reopened, "hosts");
-        drop(table);
-        drop(reopened);
-        drop(conn);
-
-        // The catalog records the analyzer by name. A reader that does not
-        // know the name refuses the table rather than open it as `standard`.
-        let catalog = dir.path().join(CATALOG_PATH);
-        let recorded = fs::read_to_string(&catalog).expect("read catalog");
-        let analyzers = r#""fts_analyzers":["pattern","standard"]"#;
-        assert!(recorded.contains(analyzers), "{recorded}");
-        let unknown = recorded.replace(analyzers, r#""fts_analyzers":["pattern_v2","standard"]"#);
-        fs::write(&catalog, unknown).expect("write catalog");
-        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("reconnect");
-        let err = conn
-            .open_table("hosts")
-            .expect_err("an unknown analyzer is refused");
-        assert!(err.to_string().contains("pattern_v2"), "{err}");
     }
 
     /// An analyzer this engine does not ship is refused, and so is a

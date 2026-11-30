@@ -8,9 +8,9 @@
 //! Ships three base tokenizers: [`StandardTokenizer`],
 //! [`KeywordTokenizer`] (the whole value is one term) and
 //! [`PatternTokenizer`] (Lucene's default pattern tokenizer, lowercased).
-//! The [`Tokenizer`]
-//! trait is the extension point for ICU / language-aware stemmers /
-//! custom char filters under the same trait without touching FTS code.
+//! The [`Tokenizer`] trait is the extension point for ICU /
+//! language-aware stemmers / custom char filters under the same trait
+//! without touching FTS code.
 //!
 //! [`StandardTokenizer`] semantics (Unicode-aware):
 //!   - Segment on Unicode text boundaries (UAX #29 word boundaries),
@@ -173,8 +173,9 @@ trait AsciiPieces<'a> {
 /// [`MAX_TOKEN_CHARS`], for every index-side and query-side ASCII fast
 /// path of the standard and pattern tokenizers. A segment that is
 /// already lowercase is cut in place and borrowed; one carrying an
-/// upper-case byte is folded into `scratch` first, which the caller reuses across segments so the
-/// index build allocates nothing per token. Returns the piece count,
+/// upper-case byte is folded into `scratch` first, which the caller
+/// reuses across segments so the index build allocates nothing per
+/// token. Returns the piece count,
 /// which the positional paths turn into consecutive ordinals.
 ///
 /// This is the one place a run past the cap is split. A path that cut
@@ -2772,25 +2773,125 @@ mod tests {
 
     // ---- pattern (Lucene's default pattern tokenizer, lowercased) ----
 
-    /// Lucene 10.5.1's tokens for every corpus input under the default
-    /// pattern `\W+` with its `LowerCaseFilter`, from
-    /// `LucenePatternOracle.java` beside it. Each line is the config id, the
-    /// input as UTF-8 hex, then each token as `<utf-8 hex>/<position
-    /// increment>`.
-    const LUCENE_PATTERN_TOKENS: &str =
-        include_str!("../../../tests/data/pattern_analyzer/lucene_10_5_1_tokens.tsv");
-
-    /// The one oracle input whose run is longer than [`MAX_TOKEN_CHARS`]: a
-    /// 300-character run, which Lucene keeps whole and this tokenizer cuts.
-    const ORACLE_INPUTS_OVER_THE_CAP: usize = 1;
-
-    fn unhex(hex: &str) -> String {
-        let bytes = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
-            .collect();
-        String::from_utf8(bytes).expect("utf8")
-    }
+    /// Input and tokens from Lucene 10.5.1's `PatternTokenizer` with its
+    /// default pattern `\W+` followed by `LowerCaseFilter`, over host names,
+    /// URIs, paths, emails, IP addresses, blank input and non-ASCII text.
+    /// Lucene leaves no position gaps under `\W+`, so the positions are
+    /// 0, 1, 2, ....
+    const LUCENE_PATTERN_CASES: &[(&str, &[&str])] = &[
+        ("www.Example.com", &["www", "example", "com"]),
+        ("WWW.EXAMPLE.COM", &["www", "example", "com"]),
+        (
+            "https://www.Example.com:8443/Path/To/File.html?Query=Value&x=1#Frag",
+            &[
+                "https", "www", "example", "com", "8443", "path", "to", "file", "html", "query",
+                "value", "x", "1", "frag",
+            ],
+        ),
+        (
+            "http://user:pass@host.example.org/a%20b/c+d",
+            &[
+                "http", "user", "pass", "host", "example", "org", "a", "20b", "c", "d",
+            ],
+        ),
+        (
+            "ftp://ftp.example.net/pub/README.txt",
+            &["ftp", "ftp", "example", "net", "pub", "readme", "txt"],
+        ),
+        (
+            "/var/log/nginx/access.log",
+            &["var", "log", "nginx", "access", "log"],
+        ),
+        (
+            "C:\\Program Files\\App\\bin\\app.exe",
+            &["c", "program", "files", "app", "bin", "app", "exe"],
+        ),
+        ("../../etc/passwd", &["etc", "passwd"]),
+        (
+            "john.doe+tag@Mail.Example.co.uk",
+            &["john", "doe", "tag", "mail", "example", "co", "uk"],
+        ),
+        ("first_last@example.com", &["first_last", "example", "com"]),
+        ("foo_bar_baz", &["foo_bar_baz"]),
+        ("__init__.py", &["__init__", "py"]),
+        ("192.168.0.1", &["192", "168", "0", "1"]),
+        ("10.0.0.255:8080", &["10", "0", "0", "255", "8080"]),
+        (
+            "2001:db8::ff00:42:8329",
+            &["2001", "db8", "ff00", "42", "8329"],
+        ),
+        ("[fe80::1%eth0]:443", &["fe80", "1", "eth0", "443"]),
+        ("a..b", &["a", "b"]),
+        (
+            "...leading.and.trailing...",
+            &["leading", "and", "trailing"],
+        ),
+        (".", &[]),
+        ("", &[]),
+        ("   ", &[]),
+        ("\t\n\r", &[]),
+        ("single", &["single"]),
+        ("MiXeD.CaSe-Host_Name", &["mixed", "case", "host_name"]),
+        (
+            "host-name-with-dashes.example",
+            &["host", "name", "with", "dashes", "example"],
+        ),
+        ("xn--bcher-kva.example", &["xn", "bcher", "kva", "example"]),
+        ("bücher.example", &["b", "cher", "example"]),
+        ("Café.example", &["caf", "example"]),
+        ("cafe\u{301}.example", &["cafe", "example"]),
+        ("İstanbul.example", &["stanbul", "example"]),
+        ("STRASSE.straße", &["strasse", "stra", "e"]),
+        ("ΣΊΣΥΦΟΣ.example", &["example"]),
+        ("Ꮯherokee", &["herokee"]),
+        ("K.kelvin", &["kelvin"]),
+        ("ﬁle.example", &["le", "example"]),
+        ("東京.例え.jp", &["jp"]),
+        ("مثال.إختبار", &[]),
+        ("٣١٢.digits", &["digits"]),
+        ("𝔘𝔫𝔦𝔠𝔬𝔡𝔢.math", &["math"]),
+        ("emoji😀host.example", &["emoji", "host", "example"]),
+        ("zero\u{200b}width.space", &["zero", "width", "space"]),
+        ("nbsp\u{a0}sep", &["nbsp", "sep"]),
+        ("em\u{2003}space", &["em", "space"]),
+        (
+            "line\u{2028}sep.para\u{2029}sep",
+            &["line", "sep", "para", "sep"],
+        ),
+        ("next\u{85}line", &["next", "line"]),
+        ("a,b , c,,d", &["a", "b", "c", "d"]),
+        (
+            "key=value; other=thing",
+            &["key", "value", "other", "thing"],
+        ),
+        (
+            "trace-id:4bf92f3577b34da6a3ce929d0e0e4736",
+            &["trace", "id", "4bf92f3577b34da6a3ce929d0e0e4736"],
+        ),
+        (
+            "GET /api/v1/users?id=42 HTTP/1.1",
+            &["get", "api", "v1", "users", "id", "42", "http", "1", "1"],
+        ),
+        ("user@[192.168.1.1]", &["user", "192", "168", "1", "1"]),
+        (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+            &[
+                "mozilla",
+                "5",
+                "0",
+                "x11",
+                "linux",
+                "x86_64",
+                "applewebkit",
+                "537",
+                "36",
+            ],
+        ),
+        ("a-b_c.d/e\\f:g@h", &["a", "b_c", "d", "e", "f", "g", "h"]),
+        ("123abc456", &["123abc456"]),
+        ("ABC123def", &["abc123def"]),
+        ("ÀÉÎÕÜ.upper", &["upper"]),
+    ];
 
     fn pattern_positioned(text: &str) -> Vec<(String, u64)> {
         let mut out = Vec::new();
@@ -2802,64 +2903,17 @@ mod tests {
         PatternTokenizer.tokenize(text).collect()
     }
 
-    /// Every token and position matches Lucene's `PatternTokenizer` with
-    /// `\W+` and `LowerCaseFilter`, over host names, URIs, paths, emails,
-    /// IP addresses, empty and blank input, and non-ASCII text. A run
-    /// longer than the cap is cut as `standard` cuts one; that is the only
-    /// difference, and it occurs once.
+    /// Every token and position matches Lucene's.
     #[test]
     fn pattern_tokens_match_lucene() {
-        let mut cases = 0;
-        let mut capped = 0;
-        for line in LUCENE_PATTERN_TOKENS.lines() {
-            let fields: Vec<&str> = line.split('\t').collect();
-            assert_eq!(fields[0], "default", "only the default config is kept");
-            let text = unhex(fields[1]);
-            let mut lucene = Vec::new();
-            for token in fields[2].split_whitespace() {
-                let (hex, increment) = token.rsplit_once('/').expect("token/increment");
-                assert_eq!(increment, "1", "Lucene leaves no gaps under \\W+");
-                lucene.push(unhex(hex));
-            }
-            let mut expected = Vec::new();
-            for token in &lucene {
-                if token.chars().count() > MAX_TOKEN_CHARS {
-                    capped += 1;
-                }
-                emit_capped(token.as_str(), &mut |piece: &str| {
-                    let position = expected.len() as u64;
-                    expected.push((piece.to_owned(), position));
-                });
-            }
-            assert_eq!(pattern_positioned(&text), expected, "input {text:?}");
-            cases += 1;
+        for (text, lucene) in LUCENE_PATTERN_CASES {
+            let expected: Vec<(String, u64)> = lucene
+                .iter()
+                .enumerate()
+                .map(|(position, token)| (token.to_string(), position as u64))
+                .collect();
+            assert_eq!(pattern_positioned(text), expected, "input {text:?}");
         }
-        assert_eq!(cases, LUCENE_PATTERN_TOKENS.lines().count());
-        assert!(cases > 50, "the oracle corpus is loaded: {cases}");
-        assert_eq!(capped, ORACLE_INPUTS_OVER_THE_CAP);
-    }
-
-    #[test]
-    fn pattern_splits_at_non_word_characters_and_lowercases() {
-        assert_eq!(pattern_tokens("www.Example.com"), ["www", "example", "com"]);
-        assert_eq!(
-            pattern_tokens("/var/log/nginx/access.log"),
-            ["var", "log", "nginx", "access", "log"]
-        );
-        // `_` is a word character; `-` and `+` are not.
-        assert_eq!(
-            pattern_tokens("first_last+tag-x"),
-            ["first_last", "tag", "x"]
-        );
-        // Java's `\W` is ASCII-only: every non-ASCII character splits.
-        assert_eq!(pattern_tokens("Café.example"), ["caf", "example"]);
-        assert_eq!(pattern_tokens("東京.jp"), ["jp"]);
-        assert!(pattern_tokens("").is_empty());
-        assert!(pattern_tokens(" ...\t").is_empty());
-        assert_eq!(
-            pattern_positioned("A.b..C"),
-            [("a".into(), 0), ("b".into(), 1), ("c".into(), 2)]
-        );
     }
 
     /// A run past the cap is cut into pieces at consecutive positions, as

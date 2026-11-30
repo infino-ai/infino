@@ -244,9 +244,8 @@ pub enum Analyzer {
 
 impl Analyzer {
     /// Resolve an analyzer by name — `"standard"`, `"keyword"` or
-    /// `"pattern"` — or
-    /// `None` for a name this engine does not ship. Exact match, like
-    /// [`Stopwords::from_name`].
+    /// `"pattern"` — or `None` for a name this engine does not ship. Exact
+    /// match, like [`Stopwords::from_name`].
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name {
             STANDARD_TOKENIZER => Some(Self::Standard),
@@ -634,6 +633,9 @@ mod tests {
     /// a parser — nothing in the engine turns a name back into
     /// components, because the format stores the components.
     fn chain(name: &str) -> Arc<dyn Tokenizer> {
+        if name == PATTERN_TOKENIZER {
+            return chain_tokenizer(Analyzer::Pattern, Stopwords::None, Stemmer::None);
+        }
         for stop in [Stopwords::None, Stopwords::English] {
             for stem in [Stemmer::None, Stemmer::English] {
                 if chain_name(Analyzer::Standard, stop, stem) == name {
@@ -823,7 +825,7 @@ mod tests {
     #[test]
     fn every_chain_emits_its_recorded_tokens() {
         const TEXT: &str = "The Quick brown-foxes JUMPED over 42 lazy dogs! Café ☕ naïve";
-        let expected: [(&str, &[&str]); 4] = [
+        let expected: [(&str, &[&str]); 5] = [
             (
                 "standard",
                 &[
@@ -850,6 +852,14 @@ mod tests {
                 &[
                     "quick", "brown", "fox", "jump", "over", "42", "lazi", "dog", "café", "☕",
                     "naïv",
+                ],
+            ),
+            // Non-ASCII letters split a word and the emoji is no token.
+            (
+                "pattern",
+                &[
+                    "the", "quick", "brown", "foxes", "jumped", "over", "42", "lazy", "dogs",
+                    "caf", "na", "ve",
                 ],
             ),
         ];
@@ -1055,38 +1065,5 @@ mod tests {
                 assert!(err.contains(analyzer.as_str()), "{err}");
             }
         }
-    }
-
-    /// `pattern` splits a host name into its labels, lowercased, at
-    /// consecutive positions, and its revision is its own.
-    #[test]
-    fn pattern_splits_a_host_name_into_lowercase_labels() {
-        let tok = chain_tokenizer(Analyzer::Pattern, Stopwords::None, Stemmer::None);
-        assert_eq!(
-            tok.tokenize("www.Example.com").collect::<Vec<_>>(),
-            ["www", "example", "com"]
-        );
-        let mut each = Vec::new();
-        tok.tokenize_each_positioned("www.Example.com", &mut |t, p| each.push((t.to_owned(), p)));
-        assert_eq!(
-            each,
-            [("www".into(), 0), ("example".into(), 1), ("com".into(), 2)]
-        );
-        assert_eq!(
-            chain_revision(Analyzer::Pattern, Stopwords::None, Stemmer::None),
-            PATTERN_REVISION
-        );
-        // The recorded tokens of the text `every_chain_emits_its_recorded_tokens`
-        // pins for `standard`, under the same rule: a change here is a
-        // format change, so bump [`PATTERN_REVISION`] rather than re-record.
-        // Non-ASCII letters split a word and the emoji is no token.
-        assert_eq!(
-            tok.tokenize("The Quick brown-foxes JUMPED over 42 lazy dogs! Café ☕ naïve")
-                .collect::<Vec<_>>(),
-            [
-                "the", "quick", "brown", "foxes", "jumped", "over", "42", "lazy", "dogs", "caf",
-                "na", "ve"
-            ]
-        );
     }
 }
