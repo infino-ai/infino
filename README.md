@@ -18,13 +18,13 @@ cargo add infino                # Rust
 or in Cargo.toml:
 
 [dependencies]
-infino = "0.11"
+infino = "0.13"
 ```
 
 Note: infino installs the [mimalloc](https://github.com/microsoft/mimalloc)
 global allocator by default. If you embed infino in a process that already
 sets a global allocator, turn it off to avoid a second one:
-`infino = { version = "0.11", default-features = false }`.
+`infino = { version = "0.13", default-features = false }`.
 
 ## Quickstart
 
@@ -32,21 +32,36 @@ sets a global allocator, turn it off to avoid a second one:
 import infino
 import pyarrow as pa
 
+DIM = 16
+
+def embed(text):
+    # Stand-in embedding. Use a real model in your app, such as all-MiniLM-L6-v2 (384 dims).
+    v = [0.0] * DIM
+    v[len(text) % DIM] = 1.0
+    return v
+
 db = infino.connect("memory://")
 
 schema = pa.schema([
     pa.field("body", pa.large_utf8(), nullable=False),
-    pa.field("embedding", pa.list_(pa.float32(), 384), nullable=False),
+    pa.field("embedding", pa.list_(pa.float32(), DIM), nullable=False),
 ])
 docs = db.create_table(
     "docs", schema,
-    infino.IndexSpec().fts("body").vector("embedding", 384, "cosine"),
+    infino.IndexSpec().fts("body").vector("embedding", DIM, "cosine"),
 )
 
-docs.append(rows)   # list of dicts, or an Arrow RecordBatch
+texts = [
+    "disk full on the build server",
+    "rotate the logs to free disk space",
+    "the login page times out",
+]
+docs.append([{"body": t, "embedding": embed(t)} for t in texts])
 
-# BM25 and vector in one call, fused ranking. `query_vec` is your embedding.
-hits = docs.hybrid_search("body", "disk full", "embedding", query_vec, k=10)
+# BM25 and vector in one call, fused ranking.
+q = "disk full"
+hits = docs.hybrid_search("body", q, "embedding", embed(q), k=3, projection=["body", "score"])
+print(hits.to_pylist())
 ```
 
 ## Infino and Lucene
