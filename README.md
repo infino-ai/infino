@@ -5,26 +5,32 @@
 [![docs.rs](https://img.shields.io/docsrs/infino)](https://docs.rs/infino)
 [![CI](https://github.com/infino-ai/infino/actions/workflows/ci.yml/badge.svg)](https://github.com/infino-ai/infino/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![GitHub Discussions](https://img.shields.io/badge/chat-Discussions-blue)](https://github.com/infino-ai/infino/discussions)
 
 **Infino is a search library built as an alternative to Lucene, and more: its full-text and vector indexes live
 inside ordinary Parquet files, on local disk or object storage, so one copy of the data answers BM25,
 vector, hybrid, and SQL queries.**
 
+On [Search Benchmark, the Game](https://tantivy-search.github.io/bench/), Infino answers top-k
+and count queries in about half of Lucene's time:
+
+![Full-text latency relative to Lucene, Search Benchmark the Game](docs/assets/readme/compare-fts.svg)
+
+[Search Benchmark, the Game](https://tantivy-search.github.io/bench/)
+([Repro](https://github.com/infino-ai/search-benchmark-game))
+
 ```sh
 pip install infino              # Python
 npm install @infino-ai/infino   # Node.js
 cargo add infino                # Rust
+```
 
 or in Cargo.toml:
 
+```toml
 [dependencies]
 infino = "0.13"
 ```
-
-Note: infino installs the [mimalloc](https://github.com/microsoft/mimalloc)
-global allocator by default. If you embed infino in a process that already
-sets a global allocator, turn it off to avoid a second one:
-`infino = { version = "0.13", default-features = false }`.
 
 ## Quickstart
 
@@ -61,8 +67,19 @@ docs.append([{"body": t, "embedding": embed(t)} for t in texts])
 # BM25 and vector in one call, fused ranking.
 q = "disk full"
 hits = docs.hybrid_search("body", q, "embedding", embed(q), k=3, projection=["body", "score"])
-print(hits.to_pylist())
+for hit in hits.to_pylist():
+    print(f"{hit['score']:.4f}  {hit['body']}")
 ```
+
+It prints:
+
+```text
+0.0328  disk full on the build server
+0.0320  rotate the logs to free disk space
+0.0161  the login page times out
+```
+
+⭐ Star Infino to get latest updates
 
 ## Infino and Lucene
 
@@ -81,18 +98,10 @@ it can live on object storage, and you can query it in SQL.
 | SQL | None; Elasticsearch and OpenSearch translate a SQL dialect into their query DSL | Full SQL on Apache DataFusion, with joins and aggregates, and search as table functions |
 | Runtime | Java | Rust, with Python and Node.js bindings |
 
-On [Search Benchmark, the Game](https://tantivy-search.github.io/bench/), Infino answers top-k
-and count queries in about half of Lucene's time:
-
-![Full-text latency relative to Lucene, Search Benchmark the Game](docs/assets/readme/compare-fts.svg)
-
-[Search Benchmark, the Game](https://tantivy-search.github.io/bench/)
-([Repro](https://github.com/infino-ai/search-benchmark-game))
-
 Lucene has some features Infino does not have: fuzzy matching, highlighting, geo queries, and a wider set of
 language analyzers. If you need one of them, [open a feature request](https://github.com/infino-ai/infino/issues/new).
 
-### Inside OpenSearch
+## Inside OpenSearch
 
 [opensearch-infino](https://github.com/infino-ai/opensearch-infino) is an Apache-2.0 plugin that replaces Lucene in each OpenSearch
 shard with an Infino table. Index, bulk, get, search, aggregations, and Dashboards work
@@ -364,8 +373,8 @@ A million 1536-dimension vectors are 5.7 GiB of RAM as float32. `flat_ivf` serve
 
 ```sh
 printf 'vector:\n  search_mode: flat_ivf\n' > infino.yaml   # or hnsw_ivf; rm for ivf
-INFINO_BENCH_SUPERTABLE_DOCS=1000000 \\
-  cargo bench -- supertable vector build warm \\
+INFINO_BENCH_SUPERTABLE_DOCS=1000000 \
+  cargo bench -- supertable vector build warm \
   corpus=hf:KShivendu/dbpedia-entities-openai-1M corpus-dir=./corpora
 ```
 
@@ -381,8 +390,8 @@ One run per mode: the config line selects it, `optimize()` builds it, the batter
 
 ```sh
 printf 'vector:\n  search_mode: flat_ivf\n' > infino.yaml   # or hnsw_ivf; rm for ivf
-INFINO_BENCH_SUPERTABLE_DOCS=1000000 \\
-  cargo bench -- supertable vector build warm \\
+INFINO_BENCH_SUPERTABLE_DOCS=1000000 \
+  cargo bench -- supertable vector build warm \
   corpus=hf:KShivendu/dbpedia-entities-openai-1M corpus-dir=./corpora
 ```
 
@@ -412,7 +421,7 @@ Measured serving figures, each row on its own corpus:
 
 SQL planning and execution is Apache DataFusion. Infino leverages the indexes it maintains for FTS
 to accelerate SQL queries by pruning bytes it does not need to touch. For example, DataFusion
-prunes ordered, numeric columns via min/max limits, but Infino uses Bloomfilters, FSTs, bitmaps,
+prunes ordered, numeric columns via min/max limits, but Infino uses Bloom filters, FSTs, bitmaps,
 and other data structures not usually available in DataFusion. For example, when a `WHERE` clause 
 hits a column that has a full-text index, Infino looks the value up in that index first and hands DataFusion
 the matching row numbers, so the scan decodes only those rows instead of the whole column.
@@ -547,6 +556,16 @@ Design references (in this repo):
 | Node.js | [infino-node/](infino-node/) | [examples/](infino-node/examples/) |
 | Rust | [docs.rs/infino](https://docs.rs/infino) | [examples/](examples/) |
 
+## Community
+
+- Questions, ideas, and things you've built: [GitHub Discussions](https://github.com/infino-ai/infino/discussions)
+- Bugs and feature requests: [issues](https://github.com/infino-ai/infino/issues)
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
+
+<a href="https://github.com/infino-ai/infino/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=infino-ai/infino" alt="Contributors" />
+</a>
+
 ## Development
 
 ```sh
@@ -556,6 +575,11 @@ cargo run --example demo
 make ci                # gates before a PR
 make readme-charts     # regenerate the charts above
 ```
+
+Note: infino installs the [mimalloc](https://github.com/microsoft/mimalloc)
+global allocator by default. If you embed infino in a process that already
+sets a global allocator, turn it off to avoid a second one:
+`infino = { version = "0.13", default-features = false }`.
 
 MSRV 1.95. Python and Node version on their own SemVer lines
 ([docs/versioning.md](docs/versioning.md)). See [CONTRIBUTING.md](CONTRIBUTING.md).
