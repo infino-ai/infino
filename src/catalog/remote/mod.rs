@@ -75,42 +75,58 @@ fn agent(connect: Duration, total: Duration, pooled: bool) -> ureq::Agent {
     }
 }
 
-/// A pooled agent that is replaced once it is older than `max_age`, so no
-/// connection is reused after it may have been dropped as idle
-/// ([`POOL_MAX_AGE`]). A request already running on the old agent keeps it
-/// until it ends.
-struct Pool {
+/// A pooled agent that is replaced by a new one once it is older than
+/// `max_age`, so no connection in its pool is reused after it may have been
+/// dropped as idle ([`POOL_MAX_AGE`]). A request already running on the old
+/// agent keeps it until it ends.
+struct AgingAgent {
     connect: Duration,
     total: Duration,
     max_age: Duration,
-    current: Mutex<(ureq::Agent, Instant)>,
+    current: Mutex<BuiltAgent>,
 }
 
-impl Pool {
+/// A pooled agent and when it was built.
+struct BuiltAgent {
+    agent: ureq::Agent,
+    built: Instant,
+}
+
+impl BuiltAgent {
+    fn new(connect: Duration, total: Duration) -> Self {
+        Self {
+            agent: agent(connect, total, true),
+            built: Instant::now(),
+        }
+    }
+}
+
+impl AgingAgent {
     fn new(connect: Duration, total: Duration, max_age: Duration) -> Self {
         Self {
             connect,
             total,
             max_age,
-            current: Mutex::new((agent(connect, total, true), Instant::now())),
+            current: Mutex::new(BuiltAgent::new(connect, total)),
         }
     }
 
     /// The agent for the next request: the current one, or a new one with an
-    /// empty pool when the current one has reached `max_age`.
-    fn agent(&self) -> ureq::Agent {
+    /// empty pool when the current one is older than `max_age`.
+    fn current(&self) -> ureq::Agent {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.1.elapsed() >= self.max_age {
-            *current = (agent(self.connect, self.total, true), Instant::now());
+        if current.built.elapsed() >= self.max_age {
+            *current = BuiltAgent::new(self.connect, self.total);
         }
-        current.0.clone()
+        current.agent.clone()
     }
 }
 
 /// A connection to a hosted endpoint. Holds the sync HTTP client, the base URL
 /// (scheme + host), the target database, and the bearer credential.
 pub(crate) struct RemoteCatalog {
-    pool: Pool,
+    /// For JSON bodies: pooled connections, none reused past [`POOL_MAX_AGE`].
+    agent: AgingAgent,
     /// For Arrow bodies, which can be large: a new connection per request.
     arrow_agent: ureq::Agent,
     base_url: String,
@@ -157,7 +173,7 @@ impl RemoteCatalog {
                 ))
             })?;
         Ok(Self {
-            pool: Pool::new(CONNECT_TIMEOUT, request_timeout, pool_age),
+            agent: AgingAgent::new(CONNECT_TIMEOUT, request_timeout, pool_age),
             arrow_agent: agent(CONNECT_TIMEOUT, request_timeout, false),
             base_url,
             database,
@@ -178,8 +194,8 @@ impl RemoteCatalog {
     /// honor it; JSON endpoints ignore it and return JSON).
     pub(crate) fn post_json(&self, op: &str, body: Value) -> Result<ureq::Response, InfinoError> {
         let request = self
-            .pool
-            .agent()
+            .agent
+            .current()
             .post(&self.url(op))
             .set("Authorization", &self.bearer())
             .set("Accept", wire::ARROW_STREAM_CONTENT_TYPE);
@@ -212,8 +228,8 @@ impl RemoteCatalog {
     pub(crate) fn create_database(&self) -> Result<(), InfinoError> {
         let url = format!("{}/v1/databases", self.base_url);
         let request = self
-            .pool
-            .agent()
+            .agent
+            .current()
             .post(&url)
             .set("Authorization", &self.bearer());
         map_send(
@@ -548,6 +564,38 @@ mod tests {
         )
         .expect("first answer");
         assert_unavailable_in_time(|| catalog.post_json("append", json!({})));
+        server.join().expect("server thread");
+    }
+
+    /// A request inside the pool age reuses the pooled connection. The
+    /// endpoint takes one connection and then stops listening, so a second
+    /// request that opened a new connection would be refused; it answers both
+    /// requests on the one it took.
+    #[test]
+    fn a_request_inside_the_pool_age_reuses_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            drop(listener);
+            for _ in 0..2 {
+                read_request(&mut stream);
+                stream.write_all(OK).expect("answer");
+            }
+        });
+        let catalog = catalog(&addr);
+        read_json(
+            "list_tables",
+            catalog.post_json("list_tables", json!({})).expect("first"),
+        )
+        .expect("first answer");
+        read_json(
+            "query_sql",
+            catalog
+                .post_json("query_sql", json!({}))
+                .expect("a request on the reused connection"),
+        )
+        .expect("second answer");
         server.join().expect("server thread");
     }
 
