@@ -11,35 +11,24 @@
 inside ordinary Parquet files, on local disk or object storage, so one copy of the data answers BM25,
 vector, hybrid, and SQL queries.**
 
-On [Search Benchmark, the Game](https://tantivy-search.github.io/bench/), Infino answers top-k
-and count queries in about half of Lucene's time:
+On [Search Benchmark, the Game](https://infino-ai.github.io/search-benchmark-game/full/), as of this writing
+Infino 0.11.26 takes 0.46× of Lucene's time on top-k queries
+([repro](https://github.com/infino-ai/search-benchmark-game)):
 
 ![Full-text latency relative to Lucene, Search Benchmark the Game](docs/assets/readme/compare-fts.svg)
-
-[Search Benchmark, the Game](https://tantivy-search.github.io/bench/)
-([Repro](https://github.com/infino-ai/search-benchmark-game))
 
 **[Try it live in your browser](https://infino.ai/parquet/#try)**, no account needed. Keyword, vector and hybrid
 search over one Parquet table of 45,012 arXiv abstracts, running on Infino Cloud:
 
 [![Keyword, vector and hybrid search over one Parquet table in the Infino playground](docs/assets/readme/playground.gif)](https://infino.ai/parquet/#try)
 
-⭐ Star Infino to get latest updates
-
-```sh
-pip install infino              # Python
-npm install @infino-ai/infino   # Node.js
-cargo add infino                # Rust
-```
-
-or in Cargo.toml:
-
-```toml
-[dependencies]
-infino = "0.13"
-```
+### ⭐ Star Infino to get latest updates
 
 ## Quickstart
+
+```sh
+pip install infino
+```
 
 ```python
 import infino
@@ -84,6 +73,21 @@ It prints:
 0.0328  disk full on the build server
 0.0320  rotate the logs to free disk space
 0.0161  the login page times out
+```
+
+## Install
+
+```sh
+pip install infino              # Python
+npm install @infino-ai/infino   # Node.js
+cargo add infino                # Rust
+```
+
+or in Cargo.toml:
+
+```toml
+[dependencies]
+infino = "0.13"
 ```
 
 ## Infino and Lucene
