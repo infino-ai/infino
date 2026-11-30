@@ -398,19 +398,6 @@ One run per mode: the config line selects it, `optimize()` builds it, the batter
 
 ![flat_ivf vs ivf warm p50 across table sizes](docs/assets/readme/vector-crossover.svg)
 
-<details>
-<summary>Reproduce</summary>
-
-```sh
-printf 'vector:\n  search_mode: flat_ivf\n' > infino.yaml   # or hnsw_ivf; rm for ivf
-INFINO_BENCH_SUPERTABLE_DOCS=1000000 \
-  cargo bench -- supertable vector build warm \
-  corpus=hf:KShivendu/dbpedia-entities-openai-1M corpus-dir=./corpora
-```
-
-One run per mode: the config line selects it, `optimize()` builds it, the battery reports serving RSS and latency.
-</details>
-
 Measured serving figures, each row on its own corpus:
 
 | Mode | Corpus | RAM to serve | recall@10 | warm p50 |
