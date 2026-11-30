@@ -895,8 +895,10 @@ struct FtsDecl {
 #[napi(object)]
 #[derive(Clone, Default)]
 pub struct FtsOptions {
-    /// Base tokenizer: `"standard"` (the default) or `"keyword"`, which
-    /// keeps each value as one whole term.
+    /// Base tokenizer: `"standard"` (the default); `"keyword"`, which
+    /// keeps each value as one whole term; or `"pattern"`, which splits at
+    /// every run of characters outside `[A-Za-z0-9_]` and lowercases, as
+    /// Lucene's pattern tokenizer with its default `\W+` does.
     pub analyzer: Option<String>,
     /// Remove this column's stopwords — the very common words whose
     /// presence says almost nothing about what a document is about.

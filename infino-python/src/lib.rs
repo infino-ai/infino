@@ -397,8 +397,11 @@ impl IndexSpec {
 
     /// Mark `column` (a UTF-8 string column) as full-text indexed,
     /// tokenized by `analyzer`: `"standard"` (the default), the
-    /// Unicode-aware UAX #29 word tokenizer, or `"keyword"`, which keeps
-    /// each value as one whole term and takes no stopwords or stemmer.
+    /// Unicode-aware UAX #29 word tokenizer; `"keyword"`, which keeps
+    /// each value as one whole term; or `"pattern"`, which splits at every
+    /// run of characters outside `[A-Za-z0-9_]` and lowercases, as Lucene's
+    /// pattern tokenizer with its default `\W+` does. `keyword` and
+    /// `pattern` take no stopwords or stemmer.
     /// `stored=False` makes the column index-only: searchable, but the
     /// raw text is never kept in the table, so it cannot be selected,
     /// projected, or filtered on (append/update batches still carry it).

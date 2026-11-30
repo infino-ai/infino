@@ -33,6 +33,13 @@ test("createTable accepts only the standard analyzer", () => {
   );
 });
 
+test("createTable accepts the pattern analyzer", () => {
+  const db = connect("memory://");
+  const hosts = db.createTable("hosts", titleSchema(), new IndexSpec().fts("title", { analyzer: "pattern" }));
+  hosts.append([{ title: "www.Example.com" }, { title: "api.other.org" }]);
+  assert.equal(hosts.bm25Search("title", "example", 10).numRows, 1);
+});
+
 test("IndexSpec.fts still takes its current options", () => {
   assert.doesNotThrow(() => new IndexSpec().fts("title", { stopwords: "english", stemmer: "english" }));
 });

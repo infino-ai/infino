@@ -29,6 +29,7 @@ pub mod tiers;
 pub mod superfile;
 pub mod supertable;
 
+pub mod analyzer_cost;
 pub mod concurrent;
 pub mod diag_common;
 /// Linux-only relies on `/proc/self/io` and `posix_fadvise`

@@ -130,13 +130,13 @@ async fn create_table_posts_expected_shape() {
     );
 }
 
-/// The hosted service builds `standard` indexes only, so a `keyword`
-/// column is refused on the client, at create and in a schema patch,
+/// The hosted service builds `standard` indexes only, so a `keyword` or
+/// `pattern` column is refused on the client, at create and in a schema patch,
 /// before any request is sent: a service that did not know the analyzer
 /// could build the column as `standard`. An unknown analyzer name is
 /// refused there too.
 #[tokio::test]
-async fn a_keyword_column_is_refused_before_any_request() {
+async fn a_keyword_or_pattern_column_is_refused_before_any_request() {
     let server = MockServer::start().await;
     let errors = with_connection(server.uri(), |db| {
         let schema = Arc::new(Schema::new(vec![Field::new(
@@ -154,7 +154,7 @@ async fn a_keyword_column_is_refused_before_any_request() {
         let unknown = db
             .create_table(
                 "posts",
-                schema,
+                Arc::clone(&schema),
                 IndexSpec::new().fts(FtsField::new("tag").analyzer("whitespace")),
             )
             .err();
@@ -169,9 +169,29 @@ async fn a_keyword_column_is_refused_before_any_request() {
                 None,
             )
             .err();
+        let created_pattern = db
+            .create_table(
+                "hosts",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(FtsField::new("tag").analyzer("pattern")),
+            )
+            .err();
+        let patched_pattern = db
+            .apply_schema(
+                "hosts",
+                &SchemaPatch::new(vec![
+                    FieldPatch::named("tag")
+                        .with_type(DataType::LargeUtf8)
+                        .with_index(ColumnIndex::fts(Analyzer::Pattern)),
+                ]),
+                None,
+            )
+            .err();
         [
             (created, "\"keyword\""),
             (patched, "\"keyword\""),
+            (created_pattern, "\"pattern\""),
+            (patched_pattern, "\"pattern\""),
             (unknown, "unsupported analyzer \"whitespace\""),
         ]
     })

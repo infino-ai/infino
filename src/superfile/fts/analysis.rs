@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
-//! The per-column analysis chain: a base tokenizer (`standard`, or
-//! `keyword`) plus, for `standard`, optional stopword removal and
-//! stemming, in that order.
+//! The per-column analysis chain: a base tokenizer (`standard`,
+//! `keyword` or `pattern`) plus, for `standard`, optional stopword
+//! removal and stemming, in that order.
 //!
 //! ## Shape
 //!
@@ -13,7 +13,8 @@
 //! The base is [`StandardTokenizer`], followed by up to two token
 //! filters (or [`KeywordTokenizer`], which keeps the whole value as one
 //! term and takes no filter: a stopword or a stem of a whole value would
-//! no longer be that value):
+//! no longer be that value; or [`PatternTokenizer`], which splits as
+//! Lucene's default pattern tokenizer does and takes no filter either):
 //! stopwords are removed from the *unstemmed* token, then what
 //! survives is stemmed. The order is not configurable and is baked
 //! into the chain's name, so there is exactly one canonical spelling
@@ -97,7 +98,8 @@ use std::{any::Any, borrow::Cow, sync::Arc};
 use rust_stemmers::{Algorithm, Stemmer as Snowball};
 
 use super::tokenize::{
-    KEYWORD_TOKENIZER, KeywordTokenizer, STANDARD_TOKENIZER, StandardTokenizer, Tokenizer,
+    KEYWORD_TOKENIZER, KeywordTokenizer, PATTERN_TOKENIZER, PatternTokenizer, STANDARD_TOKENIZER,
+    StandardTokenizer, Tokenizer,
 };
 use crate::superfile::error::ReadError;
 
@@ -217,6 +219,10 @@ const STANDARD_REVISION: u32 = 1;
 /// reads as older than it.
 const KEYWORD_REVISION: u32 = 1;
 
+/// The `pattern` tokenizer's analysis revision. Starts at 1 for the same
+/// reason as [`KEYWORD_REVISION`].
+const PATTERN_REVISION: u32 = 1;
+
 /// The base tokenizer a column's analysis starts from. A column names it
 /// with [`FtsField::analyzer`](crate::FtsField::analyzer); see there for
 /// what each one indexes.
@@ -230,16 +236,22 @@ pub enum Analyzer {
     /// Keep the whole value as one term, byte for byte. Takes no
     /// stopwords or stemmer.
     Keyword,
+    /// Split at every run of characters outside `[A-Za-z0-9_]` and
+    /// lowercase, as Lucene's `pattern` tokenizer with its default pattern
+    /// `\W+` and a `lowercase` filter do. Takes no stopwords or stemmer.
+    Pattern,
 }
 
 impl Analyzer {
-    /// Resolve an analyzer by name — `"standard"` or `"keyword"` — or
+    /// Resolve an analyzer by name — `"standard"`, `"keyword"` or
+    /// `"pattern"` — or
     /// `None` for a name this engine does not ship. Exact match, like
     /// [`Stopwords::from_name`].
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name {
             STANDARD_TOKENIZER => Some(Self::Standard),
             KEYWORD_TOKENIZER => Some(Self::Keyword),
+            PATTERN_TOKENIZER => Some(Self::Pattern),
             _ => None,
         }
     }
@@ -249,6 +261,7 @@ impl Analyzer {
         match self {
             Self::Standard => STANDARD_TOKENIZER,
             Self::Keyword => KEYWORD_TOKENIZER,
+            Self::Pattern => PATTERN_TOKENIZER,
         }
     }
 
@@ -256,6 +269,7 @@ impl Analyzer {
         match self {
             Self::Standard => STANDARD_REVISION,
             Self::Keyword => KEYWORD_REVISION,
+            Self::Pattern => PATTERN_REVISION,
         }
     }
 }
@@ -282,15 +296,20 @@ pub(crate) fn check_recorded_tokenizer(
 /// Any other unknown name comes from a newer engine.
 pub(crate) const REMOVED_ANALYZER: &str = "ascii_lower";
 
-/// Refuse a chain that cannot be built: `keyword` keeps the whole value,
-/// so it takes no stopwords or stemmer.
+/// Refuse a chain that cannot be built: only `standard` takes stopwords
+/// or a stemmer. `keyword` keeps the whole value, and `pattern` is
+/// Lucene's tokenizer and lowercase filter alone.
 pub(crate) fn check_chain(
     analyzer: Analyzer,
     stopwords: Stopwords,
     stemmer: Stemmer,
 ) -> Result<(), String> {
-    if analyzer == Analyzer::Keyword && (stopwords != Stopwords::None || stemmer != Stemmer::None) {
-        return Err("the keyword analyzer takes no stopwords or stemmer".to_string());
+    if analyzer != Analyzer::Standard && (stopwords != Stopwords::None || stemmer != Stemmer::None)
+    {
+        return Err(format!(
+            "the {} analyzer takes no stopwords or stemmer",
+            analyzer.as_str()
+        ));
     }
     Ok(())
 }
@@ -442,8 +461,8 @@ impl Tokenizer for ChainTokenizer {
     }
 }
 
-/// A chain's identity as one string — `keyword`, `standard` when no
-/// filter is active, otherwise `standard` followed by its filters.
+/// A chain's identity as one string — `keyword` or `pattern`, `standard`
+/// when no filter is active, otherwise `standard` followed by its filters.
 ///
 /// **Derived, never persisted.** It is what [`Tokenizer::name`] reports,
 /// so the three places that reason about a column's analysis as a single
@@ -460,8 +479,8 @@ pub(crate) fn chain_name(
     stopwords: Stopwords,
     stemmer: Stemmer,
 ) -> &'static str {
-    if analyzer == Analyzer::Keyword {
-        return KEYWORD_TOKENIZER;
+    if analyzer != Analyzer::Standard {
+        return analyzer.as_str();
     }
     match (stopwords, stemmer) {
         (Stopwords::None, Stemmer::None) => STANDARD_TOKENIZER,
@@ -514,8 +533,8 @@ fn combine_revisions(base: u32, stopwords: u32, stemmer: u32) -> u32 {
 }
 
 /// Build the tokenizer for a chain: [`KeywordTokenizer`] for `keyword`,
-/// the bare [`StandardTokenizer`] when no filter is active, otherwise a
-/// [`ChainTokenizer`].
+/// [`PatternTokenizer`] for `pattern`, the bare [`StandardTokenizer`] when
+/// no filter is active, otherwise a [`ChainTokenizer`].
 ///
 /// A filterless chain must *not* be wrapped — the wrapper would report a
 /// composite name no plain column has and would hide the base from the
@@ -526,8 +545,10 @@ pub(crate) fn chain_tokenizer(
     stopwords: Stopwords,
     stemmer: Stemmer,
 ) -> Arc<dyn Tokenizer> {
-    if analyzer == Analyzer::Keyword {
-        return Arc::new(KeywordTokenizer);
+    match analyzer {
+        Analyzer::Keyword => return Arc::new(KeywordTokenizer),
+        Analyzer::Pattern => return Arc::new(PatternTokenizer),
+        Analyzer::Standard => {}
     }
     if stopwords == Stopwords::None && stemmer == Stemmer::None {
         return Arc::new(StandardTokenizer);
@@ -779,12 +800,15 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 4, "two stopword sets x two stemmers");
-        let keyword = chain_name(Analyzer::Keyword, Stopwords::None, Stemmer::None);
-        assert!(!seen.contains(&keyword));
-        assert_eq!(
-            chain_tokenizer(Analyzer::Keyword, Stopwords::None, Stemmer::None).name(),
-            keyword
-        );
+        for analyzer in [Analyzer::Keyword, Analyzer::Pattern] {
+            let name = chain_name(analyzer, Stopwords::None, Stemmer::None);
+            assert_eq!(name, analyzer.as_str());
+            assert!(!seen.contains(&name));
+            assert_eq!(
+                chain_tokenizer(analyzer, Stopwords::None, Stemmer::None).name(),
+                name
+            );
+        }
     }
 
     /// Every shipped chain emits exactly these tokens. A change here is a
@@ -972,10 +996,12 @@ mod tests {
         assert_eq!(open(None), Analyzer::Standard);
         assert_eq!(open(Some(STANDARD_TOKENIZER)), Analyzer::Standard);
         assert_eq!(open(Some(KEYWORD_TOKENIZER)), Analyzer::Keyword);
-        for name in [Analyzer::Standard, Analyzer::Keyword] {
+        assert_eq!(open(Some(PATTERN_TOKENIZER)), Analyzer::Pattern);
+        for name in [Analyzer::Standard, Analyzer::Keyword, Analyzer::Pattern] {
             assert_eq!(Analyzer::from_name(name.as_str()), Some(name));
         }
         assert_eq!(Analyzer::from_name("Keyword"), None, "exact match");
+        assert_eq!(Analyzer::from_name("Pattern"), None, "exact match");
         let msg = check_recorded_tokenizer("body", Some("ascii_lower"))
             .expect_err("a removed analyzer is refused")
             .to_string();
@@ -1017,14 +1043,50 @@ mod tests {
     }
 
     #[test]
-    fn keyword_takes_no_filter() {
-        check_chain(Analyzer::Keyword, Stopwords::None, Stemmer::None).expect("bare keyword");
+    fn keyword_and_pattern_take_no_filter() {
         check_chain(Analyzer::Standard, Stopwords::English, Stemmer::English).expect("standard");
-        for (stop, stem) in [
-            (Stopwords::English, Stemmer::None),
-            (Stopwords::None, Stemmer::English),
-        ] {
-            check_chain(Analyzer::Keyword, stop, stem).expect_err("keyword with a filter");
+        for analyzer in [Analyzer::Keyword, Analyzer::Pattern] {
+            check_chain(analyzer, Stopwords::None, Stemmer::None).expect("bare");
+            for (stop, stem) in [
+                (Stopwords::English, Stemmer::None),
+                (Stopwords::None, Stemmer::English),
+            ] {
+                let err = check_chain(analyzer, stop, stem).expect_err("a filter is refused");
+                assert!(err.contains(analyzer.as_str()), "{err}");
+            }
         }
+    }
+
+    /// `pattern` splits a host name into its labels, lowercased, at
+    /// consecutive positions, and its revision is its own.
+    #[test]
+    fn pattern_splits_a_host_name_into_lowercase_labels() {
+        let tok = chain_tokenizer(Analyzer::Pattern, Stopwords::None, Stemmer::None);
+        assert_eq!(
+            tok.tokenize("www.Example.com").collect::<Vec<_>>(),
+            ["www", "example", "com"]
+        );
+        let mut each = Vec::new();
+        tok.tokenize_each_positioned("www.Example.com", &mut |t, p| each.push((t.to_owned(), p)));
+        assert_eq!(
+            each,
+            [("www".into(), 0), ("example".into(), 1), ("com".into(), 2)]
+        );
+        assert_eq!(
+            chain_revision(Analyzer::Pattern, Stopwords::None, Stemmer::None),
+            PATTERN_REVISION
+        );
+        // The recorded tokens of the text `every_chain_emits_its_recorded_tokens`
+        // pins for `standard`, under the same rule: a change here is a
+        // format change, so bump [`PATTERN_REVISION`] rather than re-record.
+        // Non-ASCII letters split a word and the emoji is no token.
+        assert_eq!(
+            tok.tokenize("The Quick brown-foxes JUMPED over 42 lazy dogs! Café ☕ naïve")
+                .collect::<Vec<_>>(),
+            [
+                "the", "quick", "brown", "foxes", "jumped", "over", "42", "lazy", "dogs", "caf",
+                "na", "ve"
+            ]
+        );
     }
 }

@@ -4,6 +4,7 @@ pub use infino::arrow_schema
 pub use infino::serde_json
 #[non_exhaustive] pub enum infino::Analyzer
 pub infino::Analyzer::Keyword
+pub infino::Analyzer::Pattern
 pub infino::Analyzer::Standard
 impl core::clone::Clone for infino::Analyzer
 pub fn infino::Analyzer::clone(&self) -> Self

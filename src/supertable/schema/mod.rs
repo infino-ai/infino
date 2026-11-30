@@ -1178,6 +1178,27 @@ mod tests {
         assert_eq!(TableSchema::from_json(&json).expect("decode"), plain);
     }
 
+    /// A `pattern` column is recorded under that name and reads back as
+    /// `pattern`; a filter on it is refused when read, as on `keyword`.
+    #[test]
+    fn a_pattern_column_round_trips_by_name() {
+        let (user, _, _) = indexed();
+        let fts = vec![FtsConfig::new("title").analyzer(Analyzer::Pattern)];
+        let ts = TableSchema::from_options(&user, &fts, &[]);
+        let json = ts.to_json();
+        assert_eq!(json["fields"][0]["index"]["analyzer"], "pattern");
+        let back = TableSchema::from_json(&json).expect("decode");
+        assert_eq!(back, ts);
+        assert_eq!(
+            back.fts_tokenizer_for("title").expect("indexed").name(),
+            "pattern"
+        );
+        let mut filtered = json.clone();
+        filtered["fields"][0]["index"]["stemmer"] = Value::from("english");
+        let err = TableSchema::from_json(&filtered).expect_err("a filtered pattern index");
+        assert!(err.contains("pattern"), "{err}");
+    }
+
     #[test]
     fn a_document_missing_its_counters_or_with_an_unknown_index_is_refused() {
         let (user, fts, vectors) = indexed();

@@ -982,3 +982,16 @@ _Host: unknown CPU · 11C/11T · macos/aarch64_
 | two clauses, label + mid | 10 | 4.70 ms | 5.17 ms | 11.92 ms | 12.33 ms | 264.62 µs | 310.42 µs | 0.100 |
 | two clauses, label + mid | 100 | 4.48 ms | 4.76 ms | 11.94 ms | 12.14 ms | 426.46 µs | 509.12 µs | 0.190 |
 <!-- END: bench/diagnostic/fts-fields -->
+
+### Analyzer cost — `standard` and `pattern` on host names, URIs and paths
+
+_Host: AMD EPYC 9V45 96-Core Processor · 8C/16T · 63 GiB RAM · linux/x86_64_
+
+`cargo bench -- analyzers`: 1M generated host names, URIs and paths (27.9 MB, fixed seed). Tokenize is the best of 5 single-threaded passes through each tokenizer's inline scan, the path the FTS build takes. Build is one positionless superfile through `SuperfileBuilder`.
+
+| Analyzer | Tokenize | MB/s | M tokens/s | Tokens | Build (positionless) | Stored size |
+| --- | --: | --: | --: | --: | --: | --: |
+| `standard` | 121.13 ms | 230 | 32.0 | 3.9M | 340.76 ms | 19.2 MB |
+| `pattern` | 63.71 ms | 438 | 92.3 | 5.9M | 206.19 ms | 18.6 MB |
+
+`pattern` splits at every character outside `[A-Za-z0-9_]` with a table lookup per byte, so it emits more, shorter tokens (each host label is one) and runs about twice as fast as `standard`'s word-break scan on this text.

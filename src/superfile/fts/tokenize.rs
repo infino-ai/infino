@@ -5,8 +5,10 @@
 //! The parser lives here because the `+` / `-` clause sigils must be
 //! handled before tokenizing — the tokenizer splits on both.
 //!
-//! Ships two base tokenizers, [`StandardTokenizer`] and
-//! [`KeywordTokenizer`] (the whole value is one term). The [`Tokenizer`]
+//! Ships three base tokenizers: [`StandardTokenizer`],
+//! [`KeywordTokenizer`] (the whole value is one term) and
+//! [`PatternTokenizer`] (Lucene's default pattern tokenizer, lowercased).
+//! The [`Tokenizer`]
 //! trait is the extension point for ICU / language-aware stemmers /
 //! custom char filters under the same trait without touching FTS code.
 //!
@@ -169,9 +171,9 @@ trait AsciiPieces<'a> {
 
 /// One ASCII word segment, case-folded and chopped at
 /// [`MAX_TOKEN_CHARS`], for every index-side and query-side ASCII fast
-/// path of the standard tokenizer. A segment that is already lowercase is cut
-/// in place and borrowed; one carrying an upper-case byte is folded into
-/// `scratch` first, which the caller reuses across segments so the
+/// path of the standard and pattern tokenizers. A segment that is
+/// already lowercase is cut in place and borrowed; one carrying an
+/// upper-case byte is folded into `scratch` first, which the caller reuses across segments so the
 /// index build allocates nothing per token. Returns the piece count,
 /// which the positional paths turn into consecutive ordinals.
 ///
@@ -1223,6 +1225,107 @@ impl Tokenizer for KeywordTokenizer {
             positives: vec![Cow::Borrowed(query)],
             ..ParsedQuery::default()
         }
+    }
+}
+
+/// Name of the pattern tokenizer.
+pub const PATTERN_TOKENIZER: &str = "pattern";
+
+/// Which bytes Java's `\w` matches: `[A-Za-z0-9_]`. Java reads `\w` as
+/// ASCII-only unless a pattern asks for Unicode classes, which Lucene's
+/// default pattern does not, so every non-ASCII character is a separator.
+const JAVA_WORD_BYTES: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0;
+    while b < table.len() {
+        let byte = b as u8;
+        table[b] = byte.is_ascii_alphanumeric() || byte == b'_';
+        b += 1;
+    }
+    table
+};
+
+/// Call `f(start, end, has_upper)` for each maximal run of [`JAVA_WORD_BYTES`]
+/// in `bytes`, in order. A run is ASCII, so `start` and `end` are always
+/// character boundaries of the text the bytes came from.
+#[inline]
+fn java_word_runs<F: FnMut(usize, usize, bool)>(bytes: &[u8], mut f: F) {
+    let mut i = 0;
+    while i < bytes.len() {
+        if !JAVA_WORD_BYTES[bytes[i] as usize] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut has_upper = false;
+        while i < bytes.len() && JAVA_WORD_BYTES[bytes[i] as usize] {
+            has_upper |= bytes[i].is_ascii_uppercase();
+            i += 1;
+        }
+        f(start, i, has_upper);
+    }
+}
+
+/// Lucene's `PatternTokenizer` with its default pattern `\W+`, followed by
+/// its `LowerCaseFilter`: the text is split at every run of characters
+/// outside `[A-Za-z0-9_]`, and each piece is lowercased. So
+/// `www.Example.com` is `www`, `example`, `com`, and `Café` is `caf`, as in
+/// Lucene, because Java's `\W` is ASCII-only.
+///
+/// A token is always ASCII, so lowercasing it is an ASCII fold, which is
+/// what Java's per-character lowercase gives for ASCII. A run longer than
+/// [`MAX_TOKEN_CHARS`] is cut into pieces as `standard` cuts one (Lucene
+/// keeps it whole), so no term here is longer than `standard`'s longest.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PatternTokenizer;
+
+impl PatternTokenizer {
+    /// Monomorphized token scan, the same tokens [`Tokenizer::tokenize_each`]
+    /// emits. The FTS build path reaches it through [`Tokenizer::as_any`] so
+    /// the interning closure inlines into the scan, as it does for
+    /// [`StandardTokenizer::tokenize_each_inline`].
+    #[inline]
+    pub fn tokenize_each_inline<F: FnMut(&str)>(&self, text: &str, mut f: F) {
+        let mut scratch = String::new();
+        java_word_runs(text.as_bytes(), |start, end, has_upper| {
+            emit_ascii_segment(
+                &text[start..end],
+                has_upper,
+                &mut scratch,
+                &mut IndexPieces(&mut f),
+            );
+        });
+    }
+}
+
+impl Tokenizer for PatternTokenizer {
+    fn name(&self) -> &'static str {
+        PATTERN_TOKENIZER
+    }
+
+    fn tokenize<'a>(&'a self, text: &'a str) -> Box<dyn Iterator<Item = String> + 'a> {
+        let mut out = Vec::new();
+        self.tokenize_each_inline(text, |t| out.push(t.to_owned()));
+        Box::new(out.into_iter())
+    }
+
+    fn tokenize_each(&self, text: &str, f: &mut dyn FnMut(&str)) {
+        self.tokenize_each_inline(text, |t| f(t));
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    /// Zero-copy where it can be: a token already lowercase borrows from
+    /// the query; only one needing a fold is copied.
+    fn tokenize_each_query<'q>(&self, text: &'q str, f: &mut dyn FnMut(Cow<'q, str>)) {
+        let mut scratch = String::new();
+        let mut emit = |piece: Cow<'q, str>| f(piece);
+        java_word_runs(text.as_bytes(), |start, end, has_upper| {
+            let run: &'q str = &text[start..end];
+            emit_ascii_segment(run, has_upper, &mut scratch, &mut QueryPieces(&mut emit));
+        });
     }
 }
 
@@ -2665,5 +2768,155 @@ mod tests {
         bytes[at + WORD_BYTES] = 0xA9;
         assert_eq!(first_non_ascii(&bytes), Some(at));
         assert_eq!(first_non_ascii(&bytes), expected(&bytes));
+    }
+
+    // ---- pattern (Lucene's default pattern tokenizer, lowercased) ----
+
+    /// Lucene 10.5.1's tokens for every corpus input under the default
+    /// pattern `\W+` with its `LowerCaseFilter`, from
+    /// `LucenePatternOracle.java` beside it. Each line is the config id, the
+    /// input as UTF-8 hex, then each token as `<utf-8 hex>/<position
+    /// increment>`.
+    const LUCENE_PATTERN_TOKENS: &str =
+        include_str!("../../../tests/data/pattern_analyzer/lucene_10_5_1_tokens.tsv");
+
+    /// The one oracle input whose run is longer than [`MAX_TOKEN_CHARS`]: a
+    /// 300-character run, which Lucene keeps whole and this tokenizer cuts.
+    const ORACLE_INPUTS_OVER_THE_CAP: usize = 1;
+
+    fn unhex(hex: &str) -> String {
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+            .collect();
+        String::from_utf8(bytes).expect("utf8")
+    }
+
+    fn pattern_positioned(text: &str) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        PatternTokenizer.tokenize_each_positioned(text, &mut |t, p| out.push((t.to_owned(), p)));
+        out
+    }
+
+    fn pattern_tokens(text: &str) -> Vec<String> {
+        PatternTokenizer.tokenize(text).collect()
+    }
+
+    /// Every token and position matches Lucene's `PatternTokenizer` with
+    /// `\W+` and `LowerCaseFilter`, over host names, URIs, paths, emails,
+    /// IP addresses, empty and blank input, and non-ASCII text. A run
+    /// longer than the cap is cut as `standard` cuts one; that is the only
+    /// difference, and it occurs once.
+    #[test]
+    fn pattern_tokens_match_lucene() {
+        let mut cases = 0;
+        let mut capped = 0;
+        for line in LUCENE_PATTERN_TOKENS.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields[0], "default", "only the default config is kept");
+            let text = unhex(fields[1]);
+            let mut lucene = Vec::new();
+            for token in fields[2].split_whitespace() {
+                let (hex, increment) = token.rsplit_once('/').expect("token/increment");
+                assert_eq!(increment, "1", "Lucene leaves no gaps under \\W+");
+                lucene.push(unhex(hex));
+            }
+            let mut expected = Vec::new();
+            for token in &lucene {
+                if token.chars().count() > MAX_TOKEN_CHARS {
+                    capped += 1;
+                }
+                emit_capped(token.as_str(), &mut |piece: &str| {
+                    let position = expected.len() as u64;
+                    expected.push((piece.to_owned(), position));
+                });
+            }
+            assert_eq!(pattern_positioned(&text), expected, "input {text:?}");
+            cases += 1;
+        }
+        assert_eq!(cases, LUCENE_PATTERN_TOKENS.lines().count());
+        assert!(cases > 50, "the oracle corpus is loaded: {cases}");
+        assert_eq!(capped, ORACLE_INPUTS_OVER_THE_CAP);
+    }
+
+    #[test]
+    fn pattern_splits_at_non_word_characters_and_lowercases() {
+        assert_eq!(pattern_tokens("www.Example.com"), ["www", "example", "com"]);
+        assert_eq!(
+            pattern_tokens("/var/log/nginx/access.log"),
+            ["var", "log", "nginx", "access", "log"]
+        );
+        // `_` is a word character; `-` and `+` are not.
+        assert_eq!(
+            pattern_tokens("first_last+tag-x"),
+            ["first_last", "tag", "x"]
+        );
+        // Java's `\W` is ASCII-only: every non-ASCII character splits.
+        assert_eq!(pattern_tokens("Café.example"), ["caf", "example"]);
+        assert_eq!(pattern_tokens("東京.jp"), ["jp"]);
+        assert!(pattern_tokens("").is_empty());
+        assert!(pattern_tokens(" ...\t").is_empty());
+        assert_eq!(
+            pattern_positioned("A.b..C"),
+            [("a".into(), 0), ("b".into(), 1), ("c".into(), 2)]
+        );
+    }
+
+    /// A run past the cap is cut into pieces at consecutive positions, as
+    /// `standard` cuts one.
+    #[test]
+    fn a_long_pattern_run_is_chopped_like_standard() {
+        let run = "A".repeat(OVER_CAP);
+        let text = format!("x.{run}.y");
+        let lower = "a".repeat(MAX_TOKEN_CHARS);
+        assert_eq!(
+            pattern_positioned(&text),
+            [
+                ("x".into(), 0),
+                (lower, 1),
+                ("a".into(), 2),
+                ("y".into(), 3)
+            ]
+        );
+        assert_eq!(std_tokens(&run), pattern_tokens(&run));
+    }
+
+    /// A query token already lowercase borrows from the query.
+    #[test]
+    fn pattern_query_tokens_borrow_when_lowercase() {
+        let mut out = Vec::new();
+        PatternTokenizer.tokenize_each_query("www.Example", &mut |t| out.push(t));
+        assert!(matches!(out[0], Cow::Borrowed("www")));
+        assert!(matches!(&out[1], Cow::Owned(t) if t == "example"));
+    }
+
+    /// The reference reading of `\W+` plus a lowercase: split at every
+    /// character outside `[A-Za-z0-9_]`, drop empty pieces, fold ASCII.
+    fn pattern_reference(text: &str) -> Vec<String> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|piece| !piece.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    }
+
+    proptest! {
+        /// Every entry point gives the reference tokens, for any text that
+        /// keeps its runs under the cap.
+        #[test]
+        fn pattern_entry_points_agree_with_the_reference(text in "[a-zA-Z0-9_ .:/@é東\\-]{0,64}") {
+            let expected = pattern_reference(&text);
+            prop_assert_eq!(&pattern_tokens(&text), &expected);
+            let mut each = Vec::new();
+            PatternTokenizer.tokenize_each(&text, &mut |t| each.push(t.to_owned()));
+            prop_assert_eq!(&each, &expected);
+            let mut query = Vec::new();
+            PatternTokenizer.tokenize_each_query(&text, &mut |t| query.push(t.into_owned()));
+            prop_assert_eq!(&query, &expected);
+            let mut query_positioned = Vec::new();
+            PatternTokenizer.tokenize_each_query_positioned(&text, &mut |t, p| {
+                query_positioned.push((t.into_owned(), p))
+            });
+            prop_assert_eq!(query_positioned, pattern_positioned(&text));
+        }
     }
 }
