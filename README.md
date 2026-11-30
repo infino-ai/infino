@@ -19,6 +19,11 @@ and count queries in about half of Lucene's time:
 [Search Benchmark, the Game](https://tantivy-search.github.io/bench/)
 ([Repro](https://github.com/infino-ai/search-benchmark-game))
 
+**[Try it live in your browser](https://infino.ai/parquet/#try)**, no account needed. Keyword, vector and hybrid
+search over one Parquet table of 45,012 arXiv abstracts, running on Infino Cloud:
+
+[![Keyword, vector and hybrid search over one Parquet table in the Infino playground](docs/assets/readme/playground.gif)](https://infino.ai/parquet/#try)
+
 ```sh
 pip install infino              # Python
 npm install @infino-ai/infino   # Node.js
