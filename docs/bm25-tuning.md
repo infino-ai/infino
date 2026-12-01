@@ -330,7 +330,7 @@ bindings): `standard` (the default), `keyword` or `pattern`.
 | Splitting | Unicode UAX #29 word boundaries; segments containing an alphanumeric or an emoji are kept | None: the whole value is one term | At every run of characters outside `[A-Za-z0-9_]` |
 | Case | Full Unicode lowercasing | Kept: `Foo` and `foo` are different terms | Lowercased |
 | Non-ASCII | Preserved, so accented and non-Latin scripts stay searchable | Preserved, byte for byte | A separator: `Café` is `caf` |
-| Length cap | 255 characters per token | 32,766 bytes per value; an append with a longer value is refused | 255 characters per token, as `standard` |
+| Length cap | 255 characters per token | 32,766 bytes per value; an append with a longer value is refused | None per token, as in Lucene; an append with a run over 32,766 bytes is refused |
 | Empty string | No tokens | One term, the empty string | No tokens |
 | Filters | Stopwords and a stemmer may follow | None; declaring either is refused | None; declaring either is refused |
 
@@ -363,24 +363,39 @@ matched whole: host names, paths, status codes, user ids, tags. On a
   release that adds `keyword` refuses a table with a `keyword` column,
   with an error that names the column and the analyzer.
 
-`pattern` is Lucene's `pattern` tokenizer with its default pattern `\W+`,
-followed by a `lowercase` filter. Use it for host names, URIs and paths.
-`www.Example.com` is the terms `www`, `example` and `com`, in that order,
-so a search for `example` finds it and the phrase `"example com"` matches
-it. On a `pattern` column:
+`pattern` is Lucene's default pattern analyzer: the `pattern` tokenizer
+with its default pattern `\W+`, followed by a `lowercase` filter, with no
+stopwords. Use it for host names, URIs and paths. `www.Example.com` is the
+terms `www`, `example` and `com`, in that order, so a search for `example`
+finds it and the phrase `"example com"` matches it. On a `pattern` column:
 
-- **The tokens are Lucene's.** Java reads `\W` as ASCII-only, so every
-  non-ASCII character splits a word, as it does in Lucene: `Café` is
-  `caf`, and `東京.jp` is `jp`. Use `standard` for text in other scripts.
-  The one difference is the length cap: a run over 255 characters is cut
-  into pieces, as `standard` cuts one, where Lucene keeps it whole.
+- **The tokens and positions are Lucene's.** Java reads `\W` as
+  ASCII-only, so every non-ASCII character splits a word, as it does in
+  Lucene: `Café` is `caf`, and `東京.jp` is `jp`. Use `standard` for text
+  in other scripts. `_` is a word character, so `__init__.py` is
+  `__init__` and `py`, and `a ___ b` is `a`, `___` and `b`. A token has no
+  length cap, as in Lucene: a run longer than 255 characters stays one
+  term. Lucene's index refuses a document holding a term over 32,766
+  bytes, so an append whose value holds such a run is refused with
+  `SchemaError::PatternTermTooLong`.
+- **Only the default pattern analyzer is supported.** Lucene's settings
+  for it are fixed: the pattern is `\W+`, with no flags, and every token
+  is lowercased. A `pattern` column with stopwords or a stemmer is
+  refused at `create_table` and in a schema change, with an error that
+  names the column and the setting. A custom pattern, flags, keeping case
+  or a capture group cannot be declared; use `standard` or `keyword`, or
+  split the text before it is appended.
 - **A query runs through the same split.** `bm25_search`, phrases,
   `token_match` and prefix search all split and lowercase the query as
-  the index was split, so `Example.COM` asks for `example` and `com`.
-  A prefix is lowercased, so `EXA` finds `example`.
-- **`text_match` and SQL still mean `standard`.** As on a `keyword`
-  column, the SQL function uses `standard` tokens, so a `pattern` index
-  does not answer it or narrow a `LIKE` scan.
+  the index was split, so `Example.COM` asks for `example` and `com`. A
+  prefix is lowercased, so `EXA` finds `example`. `exact_match` still
+  compares whole values; it uses the `pattern` terms only to find the
+  rows to compare.
+- **So does `text_match`.** On a `pattern` column, the SQL function
+  splits the value and the query by `pattern`, so
+  `text_match(host, 'google')` holds for `www.google.com`, and the
+  column's postings answer it. A `pattern` index does not narrow a `LIKE`
+  scan.
 - **Older engines cannot open the table.** An engine older than the
   release that adds `pattern` refuses a table with a `pattern` column,
   with an error that names the column and the analyzer.
@@ -585,7 +600,7 @@ text.
 
 | Lever | Where | Changeable later | What it does |
 | --- | --- | --- | --- |
-| Analyzer | `FtsField::analyzer` | No | `standard` splits text into lowercased words; `keyword` keeps each value as one exact term; `pattern` splits at every non-word character and lowercases, as Lucene's default pattern tokenizer. See [Base tokenizer](#base-tokenizer). |
+| Analyzer | `FtsField::analyzer` | No | `standard` splits text into lowercased words; `keyword` keeps each value as one exact term; `pattern` splits at every non-word character and lowercases, as Lucene's default pattern analyzer (no other pattern settings). See [Base tokenizer](#base-tokenizer). |
 | Stopwords | `FtsField::stopwords` | No | Drops very common words from index and query. See [Stopwords](#stopwords). |
 | Stemmer | `FtsField::stemmer` | No | Folds inflections onto one term, so one form finds the others. See [Stemming](#stemming). |
 | Positions | `FtsField::positions` | No | Required for exact phrase queries. Roughly doubles the column's index footprint. A phrase in `bm25_search` or `token_match` against a positionless column is a typed error, never a silent bag-of-words fallback. `text_match` still matches it by checking row text: on a `standard` column only the rows holding the phrase's words, on a stemmed or stopword column every row, which costs about a scan of that text. |

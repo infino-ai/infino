@@ -55,8 +55,27 @@
 //! stemmer, stopwords) the postings would disagree with the definition, so
 //! the scan leaves the predicate to DataFusion, which calls the function on
 //! each row.
+//!
+//! ## A `pattern` column
+//!
+//! On a column indexed by `pattern`, the value and the query are both split
+//! by `pattern` instead, so `text_match(host, 'google')` holds for
+//! `www.google.com`, as a search on that column does. The column's analyzer
+//! is bound into the call when the statement is planned ([`simplify`]): the
+//! session's [`ColumnAnalyzers`] names it, and the call is replaced by one
+//! of a [`TextMatchFunc`] fixed to `pattern`. The scan then answers it from
+//! the `pattern` postings, and any row it checks by text is checked by
+//! `pattern` too. A `keyword` column keeps `standard`, as before.
+//!
+//! [`simplify`]: ScalarUDFImpl::simplify
 
-use std::{borrow::Cow, collections::HashSet, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    fmt,
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 use arrow_array::{
     Array, ArrayRef, BooleanArray, LargeStringArray, StringArray, StringViewArray,
@@ -64,18 +83,21 @@ use arrow_array::{
 };
 use arrow_schema::DataType;
 use datafusion::{
-    common::{ScalarValue, exec_err, plan_err, tree_node::TreeNode},
+    common::{Column, ScalarValue, exec_err, plan_err, tree_node::TreeNode},
     error::Result as DfResult,
     execution::context::SessionContext,
     logical_expr::{
         ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-        TypeSignature, Volatility, expr::ScalarFunction,
+        TypeSignature, Volatility,
+        expr::ScalarFunction,
+        simplify::{ExprSimplifyResult, SimplifyContext},
     },
 };
 
 use crate::superfile::fts::{
+    analysis::Analyzer,
     reader::BoolMode,
-    tokenize::{Phrase, StandardTokenizer, Tokenizer, quoted_phrase},
+    tokenize::{PatternTokenizer, Phrase, StandardTokenizer, Tokenizer, quoted_phrase},
 };
 
 /// SQL name of the token-match predicate.
@@ -113,7 +135,75 @@ impl TextMatchMode {
     }
 }
 
-/// A `text_match` query read by `standard`: its words and its quoted phrases.
+/// Resolves the column of a `text_match` call to the analyzer its table
+/// indexes it by, or `None` when no table of the session does.
+pub(crate) type ColumnAnalyzers = Arc<dyn Fn(&Column) -> Option<Analyzer> + Send + Sync>;
+
+/// [`ColumnAnalyzers`] of `tables`, each a table's name and its FTS
+/// columns' analyzers, which `analyzers` reads on a call. A call's column
+/// takes the analyzer of the table its qualifier names. A qualifier that
+/// names none of them (an alias, a table function's rows) or no qualifier
+/// takes the analyzer every table that indexes a column of that name
+/// agrees on, and `None` when they disagree.
+pub(crate) fn column_analyzers<F>(tables: F) -> ColumnAnalyzers
+where
+    F: Fn() -> Vec<(String, HashMap<String, Analyzer>)> + Send + Sync + 'static,
+{
+    Arc::new(move |column: &Column| {
+        let tables = tables();
+        if let Some(relation) = &column.relation
+            && let Some((_, columns)) = tables.iter().find(|(name, _)| name == relation.table())
+        {
+            return columns.get(&column.name).copied();
+        }
+        let mut held = tables
+            .iter()
+            .filter_map(|(_, columns)| columns.get(&column.name).copied());
+        let first = held.next()?;
+        held.all(|analyzer| analyzer == first).then_some(first)
+    })
+}
+
+/// The analyzer `text_match` splits a column's values and its query by:
+/// `pattern` on a `pattern` column, `standard` on any other.
+pub(crate) fn text_match_analyzer(column: Analyzer) -> Analyzer {
+    match column {
+        Analyzer::Pattern => Analyzer::Pattern,
+        _ => Analyzer::Standard,
+    }
+}
+
+/// A tokenizer `text_match` splits by, with its inlined scan.
+#[derive(Debug, Clone, Copy)]
+enum TextTokenizer {
+    Standard(StandardTokenizer),
+    Pattern(PatternTokenizer),
+}
+
+impl TextTokenizer {
+    fn of(analyzer: Analyzer) -> Self {
+        match text_match_analyzer(analyzer) {
+            Analyzer::Pattern => Self::Pattern(PatternTokenizer),
+            _ => Self::Standard(StandardTokenizer::new()),
+        }
+    }
+
+    fn each<F: FnMut(&str)>(&self, text: &str, f: F) {
+        match self {
+            Self::Standard(tokenizer) => tokenizer.tokenize_each_inline(text, f),
+            Self::Pattern(tokenizer) => tokenizer.tokenize_each_inline(text, f),
+        }
+    }
+
+    fn as_dyn(&self) -> &dyn Tokenizer {
+        match self {
+            Self::Standard(tokenizer) => tokenizer,
+            Self::Pattern(tokenizer) => tokenizer,
+        }
+    }
+}
+
+/// A `text_match` query read by its analyzer: its words and its quoted phrases.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TextQuery {
     /// The distinct tokens outside quotes, and the lone token of a quote
@@ -126,15 +216,22 @@ pub(crate) struct TextQuery {
 }
 
 impl TextQuery {
-    /// `query` split by `standard`. Each pair of double quotes, paired left to
+    /// `query` split by `standard`, as [`Self::parse_as`] gives it.
+    #[cfg(test)]
+    pub(crate) fn parse(query: &str) -> Self {
+        Self::parse_as(query, Analyzer::Standard)
+    }
+
+    /// `query` split by `analyzer`'s `text_match` tokenizer (see
+    /// [`text_match_analyzer`]). Each pair of double quotes, paired left to
     /// right, holds a phrase, or a word if it holds one token. Everything else
     /// is split as the text is, so a query with fewer than two quotes gives
     /// exactly its words. Quotes pair wherever they stand, as in
     /// `token_match`, so two quotes inside words (`צה"ל ארה"ב`) hold a phrase.
     /// For example, `pope "leo xiv" -rome` gives the words `pope` and `rome` and
     /// the phrase `leo xiv`.
-    pub(crate) fn parse(query: &str) -> Self {
-        let tokenizer = StandardTokenizer::new();
+    pub(crate) fn parse_as(query: &str, analyzer: Analyzer) -> Self {
+        let tokenizer = TextTokenizer::of(analyzer);
         let mut words = Distinct::default();
         let mut phrases = HashSet::new();
         let mut out = Self::default();
@@ -143,8 +240,8 @@ impl TextQuery {
             let Some(len) = rest[open + 1..].find('"') else {
                 break;
             };
-            tokenizer.tokenize_each_inline(&rest[..open], |token| words.add(token));
-            let phrase = quoted_phrase(&tokenizer, &rest[open + 1..open + 1 + len]);
+            tokenizer.each(&rest[..open], |token| words.add(token));
+            let phrase = quoted_phrase(tokenizer.as_dyn(), &rest[open + 1..open + 1 + len]);
             match phrase.terms.as_slice() {
                 [] => {}
                 [word] => words.add(word),
@@ -160,7 +257,7 @@ impl TextQuery {
             }
             rest = &rest[open + len + 2..];
         }
-        tokenizer.tokenize_each_inline(rest, |token| words.add(token));
+        tokenizer.each(rest, |token| words.add(token));
         out.words = words.list.clone();
         for term in out.phrases.iter().flat_map(|phrase| &phrase.terms) {
             words.add(term);
@@ -196,17 +293,34 @@ impl Distinct {
 }
 
 /// A `text_match(column, query [, mode])` call read off a logical
-/// expression: its column's name, its query and its mode. `None` when
-/// `expr` is not such a call, or its column is not a bare column, or its
-/// query or mode is not a string literal (DataFusion then evaluates it, and
-/// the function reports what is wrong).
-pub(crate) fn text_match_call(expr: &Expr) -> Option<(String, TextQuery, TextMatchMode)> {
+/// expression.
+#[derive(Debug, Clone)]
+pub(crate) struct TextMatchCall {
+    /// The column's name.
+    pub(crate) column: String,
+    /// The query, split by [`Self::analyzer`].
+    pub(crate) query: TextQuery,
+    pub(crate) mode: TextMatchMode,
+    /// The analyzer the call splits by: `standard`, or the column's own when
+    /// it was bound (see [`TextMatchFunc`]).
+    pub(crate) analyzer: Analyzer,
+}
+
+/// A `text_match(column, query [, mode])` call read off a logical
+/// expression. `None` when `expr` is not such a call, or its column is not
+/// a bare column, or its query or mode is not a string literal (DataFusion
+/// then evaluates it, and the function reports what is wrong).
+pub(crate) fn text_match_call(expr: &Expr) -> Option<TextMatchCall> {
     let Expr::ScalarFunction(ScalarFunction { func, args }) = expr else {
         return None;
     };
     if func.name() != TEXT_MATCH_UDF || !(2..=3).contains(&args.len()) {
         return None;
     }
+    let analyzer = func
+        .inner()
+        .downcast_ref::<TextMatchFunc>()
+        .map_or(Analyzer::Standard, |f| f.analyzer);
     let Expr::Column(column) = &args[0] else {
         return None;
     };
@@ -215,7 +329,12 @@ pub(crate) fn text_match_call(expr: &Expr) -> Option<(String, TextQuery, TextMat
         Some(mode) => TextMatchMode::parse(string_literal(mode)?)?,
         None => TextMatchMode::Any,
     };
-    Some((column.name.clone(), TextQuery::parse(query), mode))
+    Some(TextMatchCall {
+        column: column.name.clone(),
+        query: TextQuery::parse_as(query, analyzer),
+        mode,
+        analyzer,
+    })
 }
 
 /// Whether `expr` calls `text_match` anywhere in it.
@@ -241,27 +360,74 @@ fn string_literal(expr: &Expr) -> Option<&str> {
     }
 }
 
-/// The `text_match` scalar function. Stateless: every table registers the
-/// same one.
-#[derive(Debug, PartialEq, Eq, Hash)]
+/// The `text_match` scalar function. The one a session registers splits by
+/// `standard`, and binds a call on a `pattern` column to a function fixed to
+/// `pattern` when the statement is planned (see [`ScalarUDFImpl::simplify`]).
 pub(crate) struct TextMatchFunc {
     signature: Signature,
+    /// The analyzer values and the query are split by.
+    analyzer: Analyzer,
+    /// Each column's analyzer, which a call is bound to. `None` on a bound
+    /// function.
+    columns: Option<ColumnAnalyzers>,
+}
+
+impl fmt::Debug for TextMatchFunc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TextMatchFunc")
+            .field("analyzer", &self.analyzer)
+            .field("binds", &self.columns.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for TextMatchFunc {
+    fn eq(&self, other: &Self) -> bool {
+        let same_columns = match (&self.columns, &other.columns) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.signature == other.signature && self.analyzer == other.analyzer && same_columns
+    }
+}
+
+impl Eq for TextMatchFunc {}
+
+impl Hash for TextMatchFunc {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.signature.hash(state);
+        self.analyzer.as_str().hash(state);
+        self.columns.is_some().hash(state);
+    }
 }
 
 impl TextMatchFunc {
+    /// A function that splits by `standard` and binds no call.
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with(Analyzer::Standard, None)
+    }
+
+    fn with(analyzer: Analyzer, columns: Option<ColumnAnalyzers>) -> Self {
         Self {
             signature: Signature::one_of(
                 vec![TypeSignature::Any(2), TypeSignature::Any(3)],
                 Volatility::Immutable,
             ),
+            analyzer,
+            columns,
         }
     }
 }
 
-/// Register `text_match` on `ctx`.
-pub(crate) fn register_text_match(ctx: &SessionContext) {
-    ctx.register_udf(ScalarUDF::from(TextMatchFunc::new()));
+/// Register `text_match` on `ctx`. With `columns`, a call on a `pattern`
+/// column splits by `pattern` (see [`ColumnAnalyzers`]).
+pub(crate) fn register_text_match(ctx: &SessionContext, columns: Option<ColumnAnalyzers>) {
+    ctx.register_udf(ScalarUDF::from(TextMatchFunc::with(
+        Analyzer::Standard,
+        columns,
+    )));
 }
 
 fn is_string(data_type: &DataType) -> bool {
@@ -293,14 +459,16 @@ struct Positioned {
 }
 
 impl Positioned {
-    fn fill(&mut self, tokenizer: &StandardTokenizer, value: &str) {
+    fn fill(&mut self, tokenizer: &TextTokenizer, value: &str) {
         self.text.clear();
         self.spans.clear();
-        tokenizer.tokenize_each_positioned(value, &mut |token, position| {
-            let start = self.text.len();
-            self.text.push_str(token);
-            self.spans.push((position, start, self.text.len()));
-        });
+        tokenizer
+            .as_dyn()
+            .tokenize_each_positioned(value, &mut |token, position| {
+                let start = self.text.len();
+                self.text.push_str(token);
+                self.spans.push((position, start, self.text.len()));
+            });
     }
 
     fn tokens(&self) -> impl Iterator<Item = (u64, &str)> {
@@ -340,7 +508,7 @@ impl<'q> Matcher<'q> {
     /// under `'or'`.
     fn holds(
         &self,
-        tokenizer: &StandardTokenizer,
+        tokenizer: &TextTokenizer,
         value: &str,
         lowered: &mut String,
         positioned: &mut Positioned,
@@ -348,8 +516,8 @@ impl<'q> Matcher<'q> {
         if self.query.is_empty() {
             return false;
         }
-        // Every token `standard` takes from ASCII text is that text's piece,
-        // lowercased: so a query token missing from the lowercased value as a
+        // Every token `standard` or `pattern` takes from ASCII text is that
+        // text's piece, lowercased: so a query token missing from the lowercased value as a
         // substring is no token of it, and most values are decided without
         // being tokenized. (Non-ASCII text can lowercase into an ASCII token,
         // the Kelvin sign into `k`, so it is always tokenized.) A phrase's
@@ -395,12 +563,12 @@ impl<'q> Matcher<'q> {
 
     /// [`Self::holds`] for words only, in one pass that stops once the answer is
     /// known.
-    fn holds_words(&self, tokenizer: &StandardTokenizer, value: &str) -> bool {
+    fn holds_words(&self, tokenizer: &TextTokenizer, value: &str) -> bool {
         let words = &self.query.words;
         let mut found = vec![false; words.len()];
         let mut left = words.len();
         let mut done = false;
-        tokenizer.tokenize_each_inline(value, |token| {
+        tokenizer.each(value, |token| {
             if done {
                 return;
             }
@@ -424,8 +592,9 @@ fn match_strings<'a>(
     len: usize,
     query: &TextQuery,
     mode: TextMatchMode,
+    analyzer: Analyzer,
 ) -> BooleanArray {
-    let tokenizer = StandardTokenizer::new();
+    let tokenizer = TextTokenizer::of(analyzer);
     let matcher = Matcher::new(query, mode);
     let mut out = BooleanBuilder::with_capacity(len);
     let mut lowered = String::new();
@@ -448,6 +617,25 @@ impl ScalarUDFImpl for TextMatchFunc {
 
     fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    /// Binds a call on a column the session indexes by `pattern` to a
+    /// function fixed to `pattern`, so the scan's postings and every row
+    /// check split as the index did.
+    fn simplify(&self, args: Vec<Expr>, _info: &SimplifyContext) -> DfResult<ExprSimplifyResult> {
+        let bound = match (&self.columns, args.first()) {
+            (Some(columns), Some(Expr::Column(column))) => columns(column).map(text_match_analyzer),
+            _ => None,
+        };
+        match bound {
+            Some(analyzer) if analyzer != self.analyzer => {
+                let func = ScalarUDF::from(TextMatchFunc::with(analyzer, None));
+                Ok(ExprSimplifyResult::Simplified(Expr::ScalarFunction(
+                    ScalarFunction::new_udf(Arc::new(func), args),
+                )))
+            }
+            _ => Ok(ExprSimplifyResult::Original(args)),
+        }
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
@@ -482,7 +670,7 @@ impl ScalarUDFImpl for TextMatchFunc {
         let Some(query) = query else {
             return Ok(ColumnarValue::Scalar(ScalarValue::Boolean(None)));
         };
-        let query = TextQuery::parse(query);
+        let query = TextQuery::parse_as(query, self.analyzer);
         let column: ArrayRef = match &args[0] {
             ColumnarValue::Array(array) => Arc::clone(array),
             ColumnarValue::Scalar(scalar) => scalar.to_array_of_size(number_rows.max(1))?,
@@ -490,21 +678,21 @@ impl ScalarUDFImpl for TextMatchFunc {
         let result = match column.data_type() {
             DataType::Utf8 => {
                 let a = column.as_any().downcast_ref::<StringArray>().expect("utf8");
-                match_strings(a.iter(), a.len(), &query, mode)
+                match_strings(a.iter(), a.len(), &query, mode, self.analyzer)
             }
             DataType::LargeUtf8 => {
                 let a = column
                     .as_any()
                     .downcast_ref::<LargeStringArray>()
                     .expect("large utf8");
-                match_strings(a.iter(), a.len(), &query, mode)
+                match_strings(a.iter(), a.len(), &query, mode, self.analyzer)
             }
             DataType::Utf8View => {
                 let a = column
                     .as_any()
                     .downcast_ref::<StringViewArray>()
                     .expect("utf8 view");
-                match_strings(a.iter(), a.len(), &query, mode)
+                match_strings(a.iter(), a.len(), &query, mode, self.analyzer)
             }
             DataType::Null => BooleanArray::new_null(column.len()),
             other => {
@@ -554,6 +742,7 @@ mod tests {
             values.len(),
             &TextQuery::parse(query),
             mode,
+            Analyzer::Standard,
         )
         .iter()
         .collect()

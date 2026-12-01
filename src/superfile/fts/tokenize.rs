@@ -171,11 +171,10 @@ trait AsciiPieces<'a> {
 
 /// One ASCII word segment, case-folded and chopped at
 /// [`MAX_TOKEN_CHARS`], for every index-side and query-side ASCII fast
-/// path of the standard and pattern tokenizers. A segment that is
-/// already lowercase is cut in place and borrowed; one carrying an
-/// upper-case byte is folded into `scratch` first, which the caller
-/// reuses across segments so the index build allocates nothing per
-/// token. Returns the piece count,
+/// path of the standard tokenizer. A segment that is already lowercase is cut
+/// in place and borrowed; one carrying an upper-case byte is folded into
+/// `scratch` first, which the caller reuses across segments so the
+/// index build allocates nothing per token. Returns the piece count,
 /// which the positional paths turn into consecutive ordinals.
 ///
 /// This is the one place a run past the cap is split. A path that cut
@@ -1266,14 +1265,52 @@ fn java_word_runs<F: FnMut(usize, usize, bool)>(bytes: &[u8], mut f: F) {
     }
 }
 
-/// Lucene's `PatternTokenizer` with its default pattern `\W+`, then
-/// `LowerCaseFilter`: split at every run of characters outside
-/// `[A-Za-z0-9_]` and lowercase each piece. `www.Example.com` is `www`,
-/// `example`, `com`, and `Café` is `caf`.
+/// The longest run, in bytes, a `pattern` column takes as one token: Lucene's
+/// limit on one term, the same as [`KEYWORD_TERM_MAX_BYTES`]. Lucene's
+/// `PatternTokenizer` keeps a run of any length whole, and its index then
+/// refuses a document holding a longer term. An append whose value holds a
+/// longer run is refused the same way, so a `pattern` token is never cut.
+pub(crate) const PATTERN_TERM_MAX_BYTES: usize = KEYWORD_TERM_MAX_BYTES;
+
+/// The length of the longest [`JAVA_WORD_BYTES`] run in `text`, the longest
+/// token [`PatternTokenizer`] takes from it.
+pub(crate) fn longest_pattern_run(text: &str) -> usize {
+    let mut longest = 0;
+    java_word_runs(text.as_bytes(), |start, end, _| {
+        longest = longest.max(end - start);
+    });
+    longest
+}
+
+/// One run of [`JAVA_WORD_BYTES`], whole and lowercased, as Lucene's
+/// `PatternTokenizer` and `LowerCaseFilter` give it: a run already in
+/// lowercase is borrowed; one with an upper-case byte is folded into
+/// `scratch` first, which the caller reuses across runs.
+#[inline]
+fn emit_pattern_run<'a>(
+    run: &'a str,
+    has_upper: bool,
+    scratch: &mut String,
+    sink: &mut impl AsciiPieces<'a>,
+) {
+    if !has_upper {
+        sink.borrowed(run);
+        return;
+    }
+    scratch.clear();
+    scratch.extend(run.bytes().map(|b| b.to_ascii_lowercase() as char));
+    sink.folded(scratch);
+}
+
+/// Lucene's default pattern analyzer: `PatternTokenizer` with the pattern
+/// `\W+`, then `LowerCaseFilter`, and no stopwords. It splits at every run
+/// of characters outside `[A-Za-z0-9_]` and lowercases each piece.
+/// `www.Example.com` is `www`, `example`, `com`; `Café` is `caf`; `a ___ b`
+/// is `a`, `___`, `b`.
 ///
 /// A token is always ASCII, so an ASCII fold lowercases it as Java does.
-/// One difference from Lucene: a run longer than [`MAX_TOKEN_CHARS`] is
-/// cut into pieces, as `standard` cuts one.
+/// Like Lucene, it keeps a run of any length whole; appends refuse a value
+/// with a run over [`PATTERN_TERM_MAX_BYTES`], as Lucene's index does.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PatternTokenizer;
 
@@ -1284,7 +1321,7 @@ impl PatternTokenizer {
     pub fn tokenize_each_inline<F: FnMut(&str)>(&self, text: &str, mut f: F) {
         let mut scratch = String::new();
         java_word_runs(text.as_bytes(), |start, end, has_upper| {
-            emit_ascii_segment(
+            emit_pattern_run(
                 &text[start..end],
                 has_upper,
                 &mut scratch,
@@ -1320,7 +1357,7 @@ impl Tokenizer for PatternTokenizer {
         let mut emit = |piece: Cow<'q, str>| f(piece);
         java_word_runs(text.as_bytes(), |start, end, has_upper| {
             let run: &'q str = &text[start..end];
-            emit_ascii_segment(run, has_upper, &mut scratch, &mut QueryPieces(&mut emit));
+            emit_pattern_run(run, has_upper, &mut scratch, &mut QueryPieces(&mut emit));
         });
     }
 }
@@ -2805,6 +2842,10 @@ mod tests {
         ("first_last@example.com", &["first_last", "example", "com"]),
         ("foo_bar_baz", &["foo_bar_baz"]),
         ("__init__.py", &["__init__", "py"]),
+        // A token made only of `_` is a word: `\w` matches `_`.
+        ("___", &["___"]),
+        ("a ___ b", &["a", "___", "b"]),
+        ("_._", &["_", "_"]),
         ("192.168.0.1", &["192", "168", "0", "1"]),
         ("10.0.0.255:8080", &["10", "0", "0", "255", "8080"]),
         (
@@ -2906,21 +2947,26 @@ mod tests {
         }
     }
 
+    /// Lucene's `PatternTokenizer` has no length limit, so a run past the
+    /// `standard` cap stays one token at one position.
     #[test]
-    fn a_long_pattern_run_is_chopped_like_standard() {
+    fn a_long_pattern_run_is_one_token() {
         let run = "A".repeat(OVER_CAP);
         let text = format!("x.{run}.y");
-        let lower = "a".repeat(MAX_TOKEN_CHARS);
         assert_eq!(
             pattern_positioned(&text),
             [
                 ("x".into(), 0),
-                (lower, 1),
-                ("a".into(), 2),
-                ("y".into(), 3)
+                (run.to_ascii_lowercase(), 1),
+                ("y".into(), 2)
             ]
         );
-        assert_eq!(std_tokens(&run), pattern_tokens(&run));
+        let mut query = Vec::new();
+        PatternTokenizer.tokenize_each_query(&run, &mut |t| query.push(t.into_owned()));
+        assert_eq!(query, [run.to_ascii_lowercase()]);
+        assert_eq!(longest_pattern_run(&text), OVER_CAP);
+        assert_eq!(longest_pattern_run("a.__.bc"), 2);
+        assert_eq!(longest_pattern_run(".é."), 0);
     }
 
     #[test]
@@ -2939,10 +2985,9 @@ mod tests {
     }
 
     proptest! {
-        /// Inputs stay under the 255-character cap, which the reference
-        /// does not apply.
+        /// Runs may pass the `standard` cap, which `pattern` does not apply.
         #[test]
-        fn pattern_entry_points_agree_with_the_reference(text in "[a-zA-Z0-9_ .:/@é東\\-]{0,64}") {
+        fn pattern_entry_points_agree_with_the_reference(text in "[a-zA-Z0-9_ .:/@é東\\-]{0,64}|[aZ_]{250,300}") {
             let expected = pattern_reference(&text);
             prop_assert_eq!(&pattern_tokens(&text), &expected);
             let mut each = Vec::new();

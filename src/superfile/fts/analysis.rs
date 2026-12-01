@@ -297,21 +297,31 @@ pub(crate) fn check_recorded_tokenizer(
 pub(crate) const REMOVED_ANALYZER: &str = "ascii_lower";
 
 /// Refuse a chain that cannot be built: only `standard` takes stopwords
-/// or a stemmer. `keyword` keeps the whole value, and `pattern` keeps to
-/// Lucene's chain, which has no filter.
+/// or a stemmer. `keyword` keeps the whole value, and `pattern` is
+/// Lucene's default pattern analyzer only, which has no filter. The
+/// message names the setting refused.
 pub(crate) fn check_chain(
     analyzer: Analyzer,
     stopwords: Stopwords,
     stemmer: Stemmer,
 ) -> Result<(), String> {
-    if analyzer != Analyzer::Standard && (stopwords != Stopwords::None || stemmer != Stemmer::None)
-    {
-        return Err(format!(
+    let setting = match (stopwords, stemmer) {
+        (Stopwords::None, Stemmer::None) => return Ok(()),
+        _ if analyzer == Analyzer::Standard => return Ok(()),
+        (Stopwords::None, _) => "a stemmer",
+        _ => "stopwords",
+    };
+    Err(match analyzer {
+        Analyzer::Pattern => format!(
+            "the pattern analyzer does not take {setting}: only Lucene's default pattern \
+             analyzer is supported, which splits on the pattern \\W+ and lowercases, with no \
+             stopwords and no stemmer"
+        ),
+        _ => format!(
             "the {} analyzer takes no stopwords or stemmer",
             analyzer.as_str()
-        ));
-    }
-    Ok(())
+        ),
+    })
 }
 
 /// Scan `text` with the base tokenizer into `(token, position)` pairs.
@@ -1064,6 +1074,17 @@ mod tests {
             ] {
                 let err = check_chain(analyzer, stop, stem).expect_err("a filter is refused");
                 assert!(err.contains(analyzer.as_str()), "{err}");
+                if analyzer == Analyzer::Pattern {
+                    let setting = match stop {
+                        Stopwords::None => "a stemmer",
+                        _ => "stopwords",
+                    };
+                    assert!(err.contains(setting), "{err}");
+                    assert!(
+                        err.contains("only Lucene's default pattern analyzer"),
+                        "{err}"
+                    );
+                }
             }
         }
     }

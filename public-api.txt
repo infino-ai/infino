@@ -428,6 +428,10 @@ pub infino::SchemaError::NullInNonNullable::column: alloc::string::String
 pub infino::SchemaError::PathShadowsColumn
 pub infino::SchemaError::PathShadowsColumn::column: alloc::string::String
 pub infino::SchemaError::PathShadowsColumn::path: alloc::string::String
+pub infino::SchemaError::PatternTermTooLong
+pub infino::SchemaError::PatternTermTooLong::column: alloc::string::String
+pub infino::SchemaError::PatternTermTooLong::len: usize
+pub infino::SchemaError::PatternTermTooLong::max: usize
 pub infino::SchemaError::SchemaConflict
 pub infino::SchemaError::SchemaConflict::current: u32
 pub infino::SchemaError::SchemaConflict::expected: u32

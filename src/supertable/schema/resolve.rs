@@ -25,7 +25,10 @@ use super::{
     error::SchemaError, index_from_json, user_metadata,
 };
 use crate::{
-    superfile::fts::{analysis::Analyzer, tokenize::KEYWORD_TERM_MAX_BYTES},
+    superfile::fts::{
+        analysis::Analyzer,
+        tokenize::{KEYWORD_TERM_MAX_BYTES, PATTERN_TERM_MAX_BYTES, longest_pattern_run},
+    },
     utils::nulls::SharedNulls,
 };
 
@@ -119,7 +122,7 @@ pub fn resolve_batch(
                     });
                 }
                 check_identity(input.field(i), field.metadata.get(IDENTITY_META_KEY))?;
-                check_keyword_lengths(&field.name, field.index.as_ref(), array)?;
+                check_term_lengths(&field.name, field.index.as_ref(), array)?;
                 columns.push(Arc::clone(array));
             }
             Err(_) if field.nullable => {
@@ -143,7 +146,7 @@ pub fn resolve_batch(
             continue;
         }
         let index = requested_index(field)?;
-        check_keyword_lengths(field.name(), index.as_ref(), batch.column(i))?;
+        check_term_lengths(field.name(), index.as_ref(), batch.column(i))?;
         added.push(AddColumn {
             name: field.name().clone(),
             data_type: field.data_type().clone(),
@@ -169,43 +172,52 @@ pub fn resolve_batch(
     Ok(ResolvedBatch { batch, added })
 }
 
-/// Refuses a `keyword` column value longer than [`KEYWORD_TERM_MAX_BYTES`],
-/// before any of the batch is written. Other columns and nulls pass.
-fn check_keyword_lengths(
+/// Refuses, before any of the batch is written, a term longer than its
+/// column's analyzer takes: a `keyword` value longer than
+/// [`KEYWORD_TERM_MAX_BYTES`], or a `pattern` value holding a run of word
+/// characters longer than [`PATTERN_TERM_MAX_BYTES`]. Other columns and
+/// nulls pass.
+fn check_term_lengths(
     column: &str,
     index: Option<&ColumnIndex>,
     array: &ArrayRef,
 ) -> Result<(), SchemaError> {
-    if !matches!(
-        index,
-        Some(ColumnIndex::Fts {
-            analyzer: Analyzer::Keyword,
-            ..
-        })
-    ) {
+    let Some(ColumnIndex::Fts { analyzer, .. }) = index else {
         return Ok(());
-    }
+    };
+    let (term_len, max): (fn(&str) -> usize, usize) = match analyzer {
+        Analyzer::Keyword => (str::len, KEYWORD_TERM_MAX_BYTES),
+        Analyzer::Pattern => (longest_pattern_run, PATTERN_TERM_MAX_BYTES),
+        Analyzer::Standard => return Ok(()),
+    };
     let longest = match array.data_type() {
         DataType::Utf8 => array
             .as_string::<i32>()
             .iter()
             .flatten()
-            .map(str::len)
+            .map(term_len)
             .max(),
         DataType::LargeUtf8 => array
             .as_string::<i64>()
             .iter()
             .flatten()
-            .map(str::len)
+            .map(term_len)
             .max(),
-        DataType::Utf8View => array.as_string_view().iter().flatten().map(str::len).max(),
+        DataType::Utf8View => array.as_string_view().iter().flatten().map(term_len).max(),
         _ => None,
     };
     match longest {
-        Some(len) if len > KEYWORD_TERM_MAX_BYTES => Err(SchemaError::KeywordTooLong {
-            column: column.to_owned(),
-            len,
-            max: KEYWORD_TERM_MAX_BYTES,
+        Some(len) if len > max => Err(match analyzer {
+            Analyzer::Pattern => SchemaError::PatternTermTooLong {
+                column: column.to_owned(),
+                len,
+                max,
+            },
+            _ => SchemaError::KeywordTooLong {
+                column: column.to_owned(),
+                len,
+                max,
+            },
         }),
         _ => Ok(()),
     }

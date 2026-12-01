@@ -102,13 +102,15 @@ impl FtsField {
     /// same limit as Lucene. An append with a longer value is refused whole
     /// with [`SchemaError::KeywordTooLong`](crate::SchemaError::KeywordTooLong).
     ///
-    /// `pattern` splits the text at every run of characters outside
-    /// `[A-Za-z0-9_]` and lowercases each piece, as Lucene's `pattern`
-    /// tokenizer (default `\W+`) with a `lowercase` filter does. So
-    /// `www.Example.com` is `www`, `example` and `com`. Use it for host
-    /// names, URIs and paths. As in Java, `\W` is ASCII-only, so `Café` is
-    /// `caf`. A run over 255 characters is cut into pieces. It takes no
-    /// stopwords or stemmer.
+    /// `pattern` is Lucene's default pattern analyzer: it splits the text
+    /// at every run of characters outside `[A-Za-z0-9_]` and lowercases each
+    /// piece, as Lucene's `pattern` tokenizer (pattern `\W+`) with a
+    /// `lowercase` filter does. So `www.Example.com` is `www`, `example` and
+    /// `com`. Use it for host names, URIs and paths. As in Java, `\W` is
+    /// ASCII-only, so `Café` is `caf`. A run of any length is one token, as
+    /// in Lucene; an append with a run over 32,766 bytes is refused with
+    /// [`SchemaError::PatternTermTooLong`](crate::SchemaError::PatternTermTooLong).
+    /// It takes no stopwords or stemmer, and no other pattern setting.
     pub fn analyzer(mut self, name: impl Into<String>) -> Self {
         let name = name.into();
         match Analyzer::from_name(&name) {

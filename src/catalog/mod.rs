@@ -1492,7 +1492,12 @@ impl Connection {
         // Search TVFs resolve their leading table-name argument through
         // the catalog at call time (so a table named only inside a TVF —
         // not as a `FROM` relation — still resolves).
-        search_tvf::register_search_tvfs(&ctx, self.clone(), table_reads.clone());
+        search_tvf::register_search_tvfs(
+            &ctx,
+            self.clone(),
+            table_reads.clone(),
+            registered.clone(),
+        );
         // The graph functions walk an edge table of this catalog by name, or
         // the one attached from another catalog with no name.
         #[cfg(feature = "graph-index")]
@@ -3525,11 +3530,68 @@ mod tests {
             .token_match("kw", "WWW.EXAMPLE.COM", BoolMode::And, kw)
             .expect("token_match");
         assert_eq!(kw_values(&hits), www_example, "every label of the name");
+        let hits = table
+            .exact_match("kw", PATTERN_HOSTS[0], kw)
+            .expect("exact_match");
+        assert_eq!(kw_values(&hits), www_example, "the whole value");
+        let hits = table
+            .exact_match("kw", "www.example.com", kw)
+            .expect("exact_match");
+        assert!(kw_values(&hits).is_empty(), "exact_match keeps the case");
 
         let hits = table
             .token_match("body", "example", BoolMode::Or, Some(&["body"][..]))
             .expect("token_match body");
         assert_eq!(n_rows(&hits), 0, "standard keeps each host name whole");
+
+        // `text_match` splits the column's values and the query by `pattern`,
+        // from the postings and row by row, wherever the table is read.
+        let sql = |statement: &str| {
+            let statement = statement.replace("{t}", name);
+            kw_values(&conn.query_sql(&statement).expect(&statement))
+        };
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE text_match(kw, 'example')"),
+            with_example
+        );
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE text_match(kw, 'WWW.Example', 'and')"),
+            www_example
+        );
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE text_match(kw, '\"Example.COM\"')"),
+            www_example
+        );
+        assert!(sql("SELECT kw FROM {t} WHERE text_match(kw, '\"com example\"')").is_empty());
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE NOT text_match(kw, 'example')"),
+            in_both_files(&[2]),
+            "a NOT is checked row by row"
+        );
+        assert_eq!(
+            sql("SELECT h.kw FROM {t} h WHERE text_match(h.kw, 'caf')"),
+            in_both_files(&[3]),
+            "through an alias"
+        );
+        assert_eq!(
+            sql("SELECT kw FROM bm25_search('{t}', 'kw', 'example', 10) \
+                 WHERE text_match(kw, 'www')"),
+            www_example,
+            "on a search function's rows"
+        );
+        let rows = conn
+            .query_sql(&format!(
+                "SELECT body FROM {name} WHERE text_match(body, 'example')"
+            ))
+            .expect("text_match body");
+        assert_eq!(n_rows(&rows), 0, "a standard column keeps standard");
+        let rows = table
+            .local_handle()
+            .reader()
+            .expect("reader")
+            .query_sql("SELECT kw FROM supertable WHERE text_match(kw, 'EXAMPLE')")
+            .expect("the table's own SQL");
+        assert_eq!(kw_values(&rows), with_example, "the table's own SQL");
     }
 
     /// Also checks that the catalog and the schema record the analyzer as
@@ -3577,6 +3639,144 @@ mod tests {
             .n_superfiles();
         assert_eq!(files, 1, "the compaction merged both files");
         assert_pattern_answers(&reopened, "hosts");
+    }
+
+    /// On a `pattern` column without positions, a `text_match` phrase is
+    /// narrowed by its words and checked row by row, split by `pattern`.
+    #[test]
+    fn a_text_match_phrase_on_a_positionless_pattern_column_is_checked_by_pattern() {
+        let (conn, _dir) = storage_conn();
+        let kw = FtsField::new("kw").analyzer("pattern");
+        analyzed_table(&conn, "np_hosts", kw, &PATTERN_HOSTS);
+        let rows = conn
+            .query_sql("SELECT kw FROM np_hosts WHERE text_match(kw, '\"example COM\"')")
+            .expect("text_match");
+        let www = Some(PATTERN_HOSTS[0].to_string());
+        assert_eq!(kw_values(&rows), vec![www.clone(), www]);
+        let rows = conn
+            .query_sql("SELECT kw FROM np_hosts WHERE text_match(kw, '\"com example\"')")
+            .expect("text_match");
+        assert_eq!(n_rows(&rows), 0, "the words keep their order");
+    }
+
+    /// A `pattern` run keeps its length, as in Lucene: a run past the
+    /// `standard` cap is one term, and one of the term limit (32,766 bytes)
+    /// is stored. One byte more refuses the whole batch, as Lucene's index
+    /// refuses the document, with an error that names the column.
+    #[test]
+    fn a_pattern_run_is_one_term_up_to_the_term_cap() {
+        const PATTERN_TERM_MAX: usize = 32_766;
+        const PAST_STANDARD_CAP: usize = 300;
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "kw",
+            DataType::LargeUtf8,
+            true,
+        )]));
+        let table = conn
+            .create_table(
+                "long_runs",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(FtsField::new("kw").analyzer("pattern")),
+            )
+            .expect("create");
+        let append = |value: &str| {
+            let kw: ArrayRef = Arc::new(LargeStringArray::from(vec![Some(value)]));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![kw]).expect("batch");
+            table.append(&batch, None)
+        };
+        let long = "A".repeat(PAST_STANDARD_CAP);
+        append(&format!("x.{long}.y")).expect("a long run is stored");
+        let at_cap = "b".repeat(PATTERN_TERM_MAX);
+        append(&format!("{at_cap}/z")).expect("a run at the cap is stored");
+        let hits = table
+            .token_match("kw", &long, BoolMode::Or, Some(&["kw"][..]))
+            .expect("token_match");
+        assert_eq!(n_rows(&hits), 1, "the long run is one term");
+        let head = &long[..PAST_STANDARD_CAP / 2];
+        let hits = table
+            .token_match("kw", head, BoolMode::Or, Some(&["kw"][..]))
+            .expect("token_match");
+        assert_eq!(n_rows(&hits), 0, "and not cut into pieces");
+        let rows = conn
+            .query_sql(&format!(
+                "SELECT kw FROM long_runs WHERE text_match(kw, '{at_cap}')"
+            ))
+            .expect("text_match");
+        assert_eq!(n_rows(&rows), 1, "the run at the cap is one term");
+
+        let past = "c".repeat(PATTERN_TERM_MAX + 1);
+        let err = append(&format!("a.{past}.b")).expect_err("one byte past is refused");
+        assert!(
+            matches!(
+                &err,
+                InfinoError::Schema(SchemaError::PatternTermTooLong { column, len, max })
+                    if column == "kw" && *len == PATTERN_TERM_MAX + 1 && *max == PATTERN_TERM_MAX
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("pattern analyzer"), "{err}");
+        assert_eq!(
+            count_rows(&conn, "long_runs"),
+            2,
+            "nothing of it was written"
+        );
+    }
+
+    /// Only Lucene's default pattern analyzer is supported. A `pattern`
+    /// column with stopwords or a stemmer is refused at create and in a
+    /// schema patch, with an error that names the column and the setting.
+    #[test]
+    fn a_pattern_column_with_a_filter_is_refused_naming_the_setting() {
+        let conn = connect("memory://").expect("connect");
+        for (field, setting) in [
+            (
+                FtsField::new("title")
+                    .analyzer("pattern")
+                    .stopwords(Stopwords::English),
+                "stopwords",
+            ),
+            (
+                FtsField::new("title")
+                    .analyzer("pattern")
+                    .stemmer(Stemmer::English),
+                "a stemmer",
+            ),
+        ] {
+            let err = conn
+                .create_table("t", schema_id_title(), IndexSpec::new().fts(field))
+                .expect_err("refused");
+            let msg = err.to_string();
+            assert!(matches!(err, InfinoError::Config(_)), "{err:?}");
+            assert!(msg.contains("title"), "{msg}");
+            assert!(msg.contains(setting), "{msg}");
+            assert!(
+                msg.contains("only Lucene's default pattern analyzer"),
+                "{msg}"
+            );
+        }
+        let (conn, _dir) = storage_conn();
+        conn.create_table("t", schema_id_title(), IndexSpec::new())
+            .expect("create");
+        let err = conn
+            .apply_schema(
+                "t",
+                &SchemaPatch::new(vec![
+                    FieldPatch::named("host")
+                        .with_type(DataType::LargeUtf8)
+                        .with_index(ColumnIndex::Fts {
+                            analyzer: Analyzer::Pattern,
+                            stopwords: Stopwords::None,
+                            stemmer: Stemmer::English,
+                            positions: false,
+                            stored: true,
+                            bm25: bm25::Bm25Params::STANDARD,
+                        }),
+                ]),
+                None,
+            )
+            .expect_err("a filtered pattern index is refused");
+        assert!(err.to_string().contains("a stemmer"), "{err}");
     }
 
     /// An analyzer this engine does not ship is refused, and so is a
