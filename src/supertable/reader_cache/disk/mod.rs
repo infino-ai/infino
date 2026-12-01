@@ -88,6 +88,8 @@ pub(crate) enum BlockJob {
 struct BlockWriteQueue {
     writes: VecDeque<BlockWrite>,
     flushes: VecDeque<BlockWrite>,
+    /// Writer slots claimed: a writer counts from its claim, before its thread starts, until it
+    /// finds the queue empty, or until its refused start gives the claim back.
     writers: usize,
     /// Writers running a flush.
     running_flushes: usize,
@@ -484,6 +486,15 @@ pub struct DiskCacheStore {
     /// Where a test holds writers on their way out; see [`Self::stall_writer_exits`].
     #[cfg(test)]
     writer_exit_stall: Stall,
+    /// Writer starts a test makes fail; see [`Self::refuse_writer_threads`].
+    #[cfg(test)]
+    refused_writer_threads: AtomicUsize,
+    /// Where a test holds started writers; see [`Self::stall_writer_starts`].
+    #[cfg(test)]
+    writer_start_stall: Stall,
+    /// Where a test holds refused starts; see [`Self::stall_refusals`].
+    #[cfg(test)]
+    refusal_stall: Stall,
     /// Queued block-file writes not finished yet (index write included), and a wake-up when it
     /// reaches zero; see [`Self::block_writes_settled`].
     #[cfg(test)]
@@ -647,6 +658,12 @@ impl DiskCacheStore {
             block_write_queue: Mutex::default(),
             #[cfg(test)]
             writer_exit_stall: Stall::default(),
+            #[cfg(test)]
+            refused_writer_threads: AtomicUsize::new(0),
+            #[cfg(test)]
+            writer_start_stall: Stall::default(),
+            #[cfg(test)]
+            refusal_stall: Stall::default(),
             #[cfg(test)]
             block_writes: AtomicUsize::new(0),
             #[cfg(test)]

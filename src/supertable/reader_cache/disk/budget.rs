@@ -8,9 +8,11 @@
 use std::time::Duration;
 use std::{
     fs, mem,
-    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    sync::{Arc, MutexGuard, PoisonError, atomic::Ordering},
+    sync::{
+        Arc, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use dashmap::mapref::entry::Entry;
@@ -27,7 +29,7 @@ use crate::{
     },
 };
 use crate::{
-    runtime_bridge::shared_io_runtime,
+    runtime_bridge::{catch_panic, shared_io_runtime},
     superfile::SuperfileReader,
     supertable::{
         manifest::SuperfileUri,
@@ -645,31 +647,63 @@ impl DiskCacheStore {
     }
 
     /// Starts a claimed writer on the query runtime's blocking pool, which never shuts down.
-    /// If the OS refuses a thread, tokio keeps the writer queued and panics. The panic stops
-    /// here, since one caller is `BlockWriter`'s drop mid-unwind, where a second panic would
-    /// abort. The claim stays for the queued writer.
+    /// - If the OS refuses a thread, tokio keeps the writer queued and panics. The panic stops
+    ///   here and is logged: a write that panics drops its run, which submits a flush, so a
+    ///   second panic there would abort.
+    /// - The claim then goes back, unless the queued writer already took it, so a later job
+    ///   starts a writer again rather than every claim waiting on a thread the OS refused.
+    /// - A queued writer that runs later and finds its claim gone claims a slot of its own, or
+    ///   exits if every slot is taken, leaving the queue to the writers that hold the slots.
     fn start_block_writer(self: &Arc<Self>) {
+        let claim = Arc::new(AtomicBool::new(true));
         let store = Arc::clone(self);
-        drop(catch_unwind(AssertUnwindSafe(|| {
-            drop(shared_io_runtime().spawn_blocking(move || store.run_block_writes()));
-        })));
+        let writer_claim = Arc::clone(&claim);
+        let started = catch_panic("block writer start", || {
+            drop(shared_io_runtime().spawn_blocking(move || {
+                #[cfg(test)]
+                store.writer_start_stall.wait_while_held();
+                if writer_claim.swap(false, Ordering::AcqRel)
+                    || store.lock_block_write_queue().claim_writer()
+                {
+                    store.run_block_writes();
+                }
+            }));
+            #[cfg(test)]
+            self.refuse_writer_thread();
+        });
+        if started.is_none() {
+            #[cfg(test)]
+            self.refusal_stall.wait_while_held();
+            if claim.swap(false, Ordering::AcqRel) {
+                self.lock_block_write_queue().writers -= 1;
+            }
+        }
     }
 
-    /// One writer: runs queued jobs until none is left. A job that panics ends the writer, and
-    /// its [`BlockWriter`] starts another for the jobs behind it.
+    /// One writer: runs queued jobs until none is left. It counts itself out in the same lock
+    /// hold that finds the queue empty, so a job queued after that finds a writer free to claim.
+    /// A job that panics is logged and dropped, and its waiter gets an error.
     fn run_block_writes(self: Arc<Self>) {
-        let writer = BlockWriter(self);
         loop {
             // Let go of the lock before the job runs: a write queues its file's flush, which
             // takes it again.
-            let next = writer.0.lock_block_write_queue().next_job();
+            let next = {
+                let mut queue = self.lock_block_write_queue();
+                let next = queue.next_job();
+                if next.is_none() {
+                    queue.writers -= 1;
+                }
+                next
+            };
             let Some((kind, job)) = next else {
                 #[cfg(test)]
-                writer.0.writer_exit_stall.wait_while_held();
+                self.writer_exit_stall.wait_while_held();
                 return;
             };
-            let _flushing = matches!(kind, BlockJob::Flush).then(|| RunningFlush(&writer.0));
-            job();
+            catch_panic("block write", job);
+            if matches!(kind, BlockJob::Flush) {
+                self.lock_block_write_queue().running_flushes -= 1;
+            }
         }
     }
 
@@ -691,11 +725,61 @@ impl DiskCacheStore {
         gate
     }
 
-    /// Holds every writer that finds the queue empty, before it counts itself out, until the
+    /// Holds every writer that finds the queue empty, after it counts itself out, until the
     /// guard drops.
     #[cfg(test)]
     pub(crate) fn stall_writer_exits(&self) -> StallGuard<'_> {
         self.writer_exit_stall.hold()
+    }
+
+    /// Refuses the next `starts` writer threads, as the OS can: each writer is queued, then its
+    /// start panics.
+    #[cfg(test)]
+    pub(crate) fn refuse_writer_threads(&self, starts: usize) {
+        self.refused_writer_threads.store(starts, Ordering::SeqCst);
+    }
+
+    /// Holds every started writer before it takes its claim, until the guard drops.
+    #[cfg(test)]
+    pub(crate) fn stall_writer_starts(&self) -> StallGuard<'_> {
+        self.writer_start_stall.hold()
+    }
+
+    /// Holds every refused start before it gives its claim back, until the guard drops.
+    #[cfg(test)]
+    pub(crate) fn stall_refusals(&self) -> StallGuard<'_> {
+        self.refusal_stall.hold()
+    }
+
+    /// Writers counted as running.
+    #[cfg(test)]
+    pub(crate) fn block_writers_running(&self) -> usize {
+        self.lock_block_write_queue().writers
+    }
+
+    /// Takes `slots` writer slots as busy writers would, with no thread behind them.
+    #[cfg(test)]
+    pub(crate) fn take_writer_slots(&self, slots: usize) {
+        let mut queue = self.lock_block_write_queue();
+        assert!(queue.writers + slots <= BLOCK_WRITERS, "free writer slots");
+        queue.writers += slots;
+    }
+
+    /// Gives back what [`Self::take_writer_slots`] took.
+    #[cfg(test)]
+    pub(crate) fn give_writer_slots(&self, slots: usize) {
+        self.lock_block_write_queue().writers -= slots;
+    }
+
+    /// Panics, as tokio does when the OS refuses a thread, while a test refuses writer starts.
+    #[cfg(test)]
+    fn refuse_writer_thread(&self) {
+        let refused =
+            self.refused_writer_threads
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if refused.is_ok() {
+            panic!("a test refused this block writer's thread");
+        }
     }
 
     /// Gives back what admitting a run took, once the run is written or dropped.
@@ -970,33 +1054,6 @@ impl DiskCacheStore {
     #[cfg(test)]
     pub(crate) fn remove_block_entry_for_test(&self, uri: &SuperfileUri) {
         let _ = self.cached.remove(uri);
-    }
-}
-
-/// A running block writer. Dropping it counts the writer out, however it ends, and starts a
-/// new one if a job is still queued: one queued after this writer found the queue empty.
-struct BlockWriter(Arc<DiskCacheStore>);
-
-impl Drop for BlockWriter {
-    fn drop(&mut self) {
-        let restart = {
-            let mut queue = self.0.lock_block_write_queue();
-            queue.writers -= 1;
-            let queued = !queue.writes.is_empty() || !queue.flushes.is_empty();
-            queued && queue.claim_writer()
-        };
-        if restart {
-            self.0.start_block_writer();
-        }
-    }
-}
-
-/// A flush a writer runs. Dropping it counts the flush out, however it ends.
-struct RunningFlush<'a>(&'a DiskCacheStore);
-
-impl Drop for RunningFlush<'_> {
-    fn drop(&mut self) {
-        self.0.lock_block_write_queue().running_flushes -= 1;
     }
 }
 

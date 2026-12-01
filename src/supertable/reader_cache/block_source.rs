@@ -1530,8 +1530,8 @@ impl BlockCachedSource {
 
     /// One flush pass: fsyncs the block file, then saves the index of the blocks
     /// marked filled. Blocking; runs on a block writer.
-    /// - Returns `true` if it synced, so the caller runs one more pass for blocks
-    ///   marked during the fsync.
+    /// - Returns `true` if it synced. The caller then checks for blocks marked
+    ///   during the fsync.
     /// - One pass runs per source at a time. A call that finds one running
     ///   returns `false`; the running pass covers its blocks.
     /// - A failed fsync stops this source indexing the file; a later open
@@ -2590,6 +2590,7 @@ mod tests {
     use futures::{FutureExt, poll};
     use tempfile::tempdir;
     use tokio::{
+        spawn,
         sync::Notify,
         time::{Instant, advance, sleep, timeout},
     };
@@ -5378,7 +5379,7 @@ mod tests {
         // A running flush, so the flush this write queues waits behind writes.
         let running_flush = store.hold_block_writers(BlockJob::Flush, 1);
         let stall = src.stall_writes();
-        let prefetch = tokio::spawn({
+        let prefetch = spawn({
             let src = Arc::clone(src);
             async move { src.prefetch(0, b, b, 1).await }
         });
@@ -6245,10 +6246,10 @@ mod tests {
     }
 
     /// A job queued while every writer is on its way out still runs.
-    /// - every writer finds the queue empty and waits before counting itself out.
-    /// - a write comes in: no writer is free to claim, so none starts.
-    /// - the writers count out: the first to see the write starts one for it.
-    /// This pins the re-check when a writer counts itself out.
+    /// - every writer finds the queue empty, counts itself out in the same lock
+    ///   hold, and waits before returning.
+    /// - a write comes in: a writer is free to claim, so one starts for it.
+    /// This pins counting out where the queue is found empty.
     #[tokio::test]
     async fn a_job_queued_as_every_writer_exits_still_runs() {
         let dir = tempdir().expect("tempdir");
@@ -6263,6 +6264,111 @@ mod tests {
 
         let late = timeout(NO_WAIT_DEADLINE, late).await.expect("ran");
         assert_eq!(late.expect("no panic"), WRITE_RESULT);
+        store.block_writes_settled().await;
+    }
+
+    /// A refused start gives its claim back before its queued writer runs.
+    /// - the writer waits before taking its claim; the start is refused.
+    /// - the refusal finds the claim untaken and gives it back.
+    /// - the writer then runs, claims a writer of its own, and runs the job.
+    /// This pins giving the claim back, and a late writer claiming its own.
+    #[tokio::test]
+    async fn a_refused_start_gives_its_claim_back_to_a_late_writer() {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let starts = store.stall_writer_starts();
+        store.refuse_writer_threads(1);
+        let job = on_block_writer(&store, BlockJob::Write, {
+            let store = Arc::clone(&store);
+            move || store.block_writers_running()
+        });
+        wait_until(|| starts.waiting() == 1, "the queued writer").await;
+        assert_eq!(
+            store.block_writers_running(),
+            0,
+            "the refusal gave its claim back"
+        );
+        drop(starts);
+
+        let running = timeout(NO_WAIT_DEADLINE, job).await.expect("ran");
+        assert_eq!(
+            running.expect("no panic"),
+            1,
+            "the late writer claimed its own"
+        );
+        store.block_writes_settled().await;
+        wait_until(
+            || store.block_writers_running() == 0,
+            "the writer counted out",
+        )
+        .await;
+    }
+
+    /// A late writer that finds every writer slot taken runs nothing.
+    /// - the start is refused and gives its claim back; its writer waits.
+    /// - every slot is then taken, as busy writers would hold them.
+    /// - the writer runs, finds no slot, and exits: the job stays queued.
+    /// - once the slots free and another job comes in, a writer runs both.
+    /// This pins that a late writer never runs past [`BLOCK_WRITERS`].
+    #[tokio::test]
+    async fn a_late_writer_with_no_slot_left_runs_nothing() {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let starts = store.stall_writer_starts();
+        store.refuse_writer_threads(1);
+        let mut job = pin!(on_block_writer(&store, BlockJob::Write, || WRITE_RESULT));
+        wait_until(|| starts.waiting() == 1, "the queued writer").await;
+        store.take_writer_slots(BLOCK_WRITERS);
+        drop(starts);
+        sleep(STAYS_PUT).await;
+        assert!(
+            poll!(job.as_mut()).is_pending(),
+            "the late writer ran nothing"
+        );
+
+        store.give_writer_slots(BLOCK_WRITERS);
+        let other = on_block_writer(&store, BlockJob::Write, || WRITE_RESULT);
+        for done in [
+            timeout(NO_WAIT_DEADLINE, job).await.expect("ran"),
+            timeout(NO_WAIT_DEADLINE, other).await.expect("ran"),
+        ] {
+            assert_eq!(done.expect("no panic"), WRITE_RESULT);
+        }
+        store.block_writes_settled().await;
+    }
+
+    /// A refused start whose writer already runs leaves the claim to it.
+    /// - the start is refused, and the refusal waits before giving its claim back.
+    /// - the queued writer runs meanwhile, keeps the claim and runs the job.
+    /// - the refusal then finds the claim taken and gives nothing back.
+    /// This pins that a claim goes back at most once.
+    #[tokio::test]
+    async fn a_refused_start_leaves_the_claim_to_a_writer_that_runs() {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let refusals = store.stall_refusals();
+        store.refuse_writer_threads(1);
+        let submit = thread::spawn({
+            let store = Arc::clone(&store);
+            move || {
+                on_block_writer(&store, BlockJob::Write, {
+                    let running = Arc::clone(&store);
+                    move || running.block_writers_running()
+                })
+            }
+        });
+        wait_until(|| refusals.waiting() == 1, "the refusal").await;
+        wait_until(
+            || store.block_writers_running() == 0,
+            "the writer ran and counted out",
+        )
+        .await;
+        drop(refusals);
+        let job = submit.join().expect("the refusal gives nothing back");
+
+        let running = timeout(NO_WAIT_DEADLINE, job).await.expect("ran");
+        assert_eq!(running.expect("no panic"), 1, "the writer kept the claim");
+        assert_eq!(store.block_writers_running(), 0, "counted out once");
         store.block_writes_settled().await;
     }
 
@@ -6356,7 +6462,7 @@ mod tests {
         // The other file's run lands on the last writer, which then takes a held
         // write, and one more write waits: its flush queues behind writes.
         let other_write = other.stall_writes();
-        let landing = tokio::spawn({
+        let landing = spawn({
             let other = Arc::clone(&other);
             async move { other.prefetch(0, b, b, 1).await }
         });
@@ -7113,7 +7219,7 @@ mod tests {
         });
         wait_until(|| src.has_runs_in_memory(), "the sync read sends its GET").await;
         let waiter = Arc::clone(&src);
-        let waiting = tokio::spawn(async move { waiter.range(10, 64).await });
+        let waiting = spawn(async move { waiter.range(10, 64).await });
         assert!(gave_up.join().expect("sync read"), "the sync read gave up");
 
         let got = timeout(NO_WAIT_DEADLINE, waiting)
@@ -7286,7 +7392,7 @@ mod tests {
         );
 
         let prefetching = Arc::clone(&src);
-        let chunk = tokio::spawn(async move {
+        let chunk = spawn(async move {
             let bf = prefetching.block_file().expect("block file");
             prefetching.prefetch_chunk(bf, 0, 15).await
         });
