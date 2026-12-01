@@ -477,18 +477,10 @@ fn pack_partition(
     );
 }
 
-/// What a job keeps of each input to order the merge; see [`PendingJob::emit`].
-#[derive(Clone, Copy)]
-struct Member {
-    id: Uuid,
-    tombstoned_docs: u64,
-    n_docs: u64,
-    size_bytes: u64,
-}
-
 #[derive(Default)]
 struct PendingJob {
-    members: Vec<Member>,
+    /// The job's inputs, in the id order they were gathered in.
+    members: Vec<Uuid>,
     live_bytes: u64,
     raw_bytes: u64,
     live_docs: u64,
@@ -529,12 +521,7 @@ impl PendingJob {
 
     fn push(&mut self, s: &SuperfileStats, full_bytes: u64) {
         self.raw_bytes += s.size_bytes;
-        self.members.push(Member {
-            id: s.superfile_id,
-            tombstoned_docs: s.tombstoned_docs,
-            n_docs: s.n_docs,
-            size_bytes: s.size_bytes,
-        });
+        self.members.push(s.superfile_id);
         self.live_bytes += s.live_bytes();
         self.live_docs += s.live_docs();
         self.stale_type |= s.stale_type;
@@ -569,28 +556,19 @@ impl PendingJob {
             _ => self.reclaiming,
         };
         if size_ready || count_ready || converging || reclaiming {
-            // A job's inputs were gathered in id order; they merge
-            // most-deleted first, then smallest, then by id. The merged
-            // superfile's document order starts from its inputs'
-            // concatenation before the reorder refines it, and a start in
-            // id order — ingest order — leaves the ranked kernels pruning
-            // a fifth less on the output: on a 5.3M-document table
-            // compacted to one superfile, the same inputs merged in id
-            // order answered at 1.20 the time at k=10 and 1.13 at k=100,
-            // every query shape alike, against this order. The output's
-            // id range is the same either way, so jobs still produce
-            // superfiles whose ranges do not interleave.
-            let mut members = mem::take(&mut self.members);
-            members.sort_by(|a, b| {
-                let lhs = a.tombstoned_docs as u128 * b.n_docs.max(1) as u128;
-                let rhs = b.tombstoned_docs as u128 * a.n_docs.max(1) as u128;
-                rhs.cmp(&lhs)
-                    .then(a.size_bytes.cmp(&b.size_bytes))
-                    .then(a.id.cmp(&b.id))
-            });
+            // A job merges its inputs in the id order they were gathered
+            // in, which is ingest order: the merged superfile's documents
+            // start from their inputs' concatenation before the reorder
+            // refines it, and ingest order is the one start that does not
+            // depend on how ingest happened to cut the rows into
+            // superfiles. A start that did (most-deleted, then smallest
+            // input first) gave tables ingested alike with different
+            // writer-pool widths outputs whose ranked queries differed by a
+            // tenth; the reorder now settles the layout that start used to
+            // leave to chance (see `orient_shorter_first`).
             jobs.push(CompactionJob {
                 partition_key: key.to_vec(),
-                inputs: members.into_iter().map(|m| m.id).collect(),
+                inputs: mem::take(&mut self.members),
                 estimated_output_bytes: self.live_bytes,
                 input_bytes: self.raw_bytes,
                 live_docs: self.live_docs,
@@ -884,19 +862,19 @@ pub(in crate::supertable::optimize::compact) mod tests {
     }
 
     #[test]
-    fn a_job_merges_most_deleted_first_then_smallest_then_by_id() {
-        // Four id-adjacent inputs of one job: the deleted-heavy one leads,
-        // then the two clean ones smallest first, then id breaks the tie.
+    fn a_job_merges_its_inputs_in_id_order() {
+        // Four id-adjacent inputs of one job, listed out of order, of
+        // different sizes and one deleted-heavy: they merge in id order.
         let segs = vec![
-            seg(0, 300, 1000, 0),
-            seg(1, 200, 1000, 0),
             seg(2, 300, 1000, 600),
+            seg(0, 300, 1000, 0),
             seg(3, 200, 1000, 0),
+            seg(1, 200, 1000, 0),
         ];
         let jobs = select(&segs, &default_cfg());
         assert_eq!(jobs.len(), 1, "one job: {jobs:?}");
         let ids: Vec<u128> = jobs[0].inputs.iter().map(|u| u.as_u128()).collect();
-        assert_eq!(ids, vec![2, 1, 3, 0]);
+        assert_eq!(ids, vec![0, 1, 2, 3]);
     }
 
     #[test]
