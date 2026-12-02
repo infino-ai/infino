@@ -39,7 +39,6 @@ use crate::{
     InfinoError,
     error::capped_column_list,
     runtime_metrics::op_stats::{self, OpStatsCollector},
-    superfile::fts::analysis::Analyzer,
     supertable::{
         error::QueryError,
         handle::SupertableReader,
@@ -58,7 +57,7 @@ use crate::{
                 },
                 vector_exec::{VECTOR_SEARCH_ARITY, VECTOR_SEARCH_UDTF, VectorSearchFunc},
             },
-            text_match::{column_analyzers, register_text_match},
+            text_match::register_text_match,
         },
         schema::sql_schema,
     },
@@ -154,31 +153,6 @@ impl TableResolver {
             op_stats: op_stats::current(),
             reads,
         }
-    }
-
-    /// The names of the tables resolved so far in this query.
-    fn resolved_names(&self) -> Vec<String> {
-        self.cache
-            .lock()
-            .expect("resolver cache poisoned")
-            .keys()
-            .cloned()
-            .collect()
-    }
-
-    /// Each FTS column of table `name` and its analyzer, or `None` when the
-    /// catalog holds no such table.
-    fn fts_analyzers(&self, name: &str) -> Option<HashMap<String, Analyzer>> {
-        let table = self.resolve(name).ok()?;
-        Some(
-            table
-                .reader
-                .manifest()
-                .fts_configs()
-                .into_iter()
-                .map(|config| (config.column, config.analyzer))
-                .collect(),
-        )
     }
 
     /// Resolve `name` to its pinned snapshot, opening + caching it on
@@ -330,37 +304,15 @@ enum IndexedColumns {
 
 /// Register the catalog search TVFs (table-name-first form) on `ctx`,
 /// resolving tables through `conn` and counting each into `reads`.
-/// `tables` are the tables the statement names as relations.
 pub(crate) fn register_search_tvfs(
     ctx: &SessionContext,
     conn: Connection,
     reads: Option<Arc<TableReads>>,
-    tables: Vec<String>,
 ) {
-    let resolver = Arc::new(TableResolver::new(conn, reads));
     // `text_match`, the token match as a WHERE predicate, beside the
-    // table functions it stands in for. A call is bound to its column's
-    // analyzer through the statement's relations and the tables its search
-    // functions read, which are resolved before the plan is simplified.
-    let analyzers = Arc::clone(&resolver);
-    register_text_match(
-        ctx,
-        Some(column_analyzers(move || {
-            let mut names = tables.clone();
-            for name in analyzers.resolved_names() {
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-            names
-                .into_iter()
-                .filter_map(|name| {
-                    let columns = analyzers.fts_analyzers(&name)?;
-                    Some((name, columns))
-                })
-                .collect()
-        })),
-    );
+    // table functions it stands in for.
+    register_text_match(ctx);
+    let resolver = Arc::new(TableResolver::new(conn, reads));
     ctx.register_udtf(
         BM25_SEARCH_UDTF,
         Arc::new(Bm25SearchCatalogFunc {

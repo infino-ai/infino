@@ -101,7 +101,6 @@ use crate::{
     InfinoError,
     memory::{ConnectionMemoryBudget, Reclaim, Reservation, SqlSpill, budgeted_session_context},
     runtime_metrics::op_stats::{self, OpStatsCollector},
-    superfile::fts::analysis::Analyzer,
     supertable::{
         error::QueryError,
         handle::{Supertable, SupertableReader},
@@ -124,7 +123,7 @@ use crate::{
             provider::{SupertableProvider, TABLE_NAME, view_string_schema},
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
-            text_match::{column_analyzers, register_text_match},
+            text_match::{BindTextMatch, register_text_match},
         },
         reader_cache::disk::ForegroundQueryGuard,
         schema::sql_schema,
@@ -581,6 +580,9 @@ pub(crate) fn sql_session_context(
     ctx.add_optimizer_rule(Arc::new(CoveredAggregateRewrite::default()));
     ctx.add_optimizer_rule(Arc::new(RangeTopK));
     ctx.add_optimizer_rule(Arc::new(MatchTopK));
+    // Each `text_match` call split by the analyzer of the column it reads,
+    // before the optimizer pushes it into a scan.
+    ctx.add_analyzer_rule(Arc::new(BindTextMatch));
     // JSON accessors for text columns that hold a JSON document. Scalar
     // functions belong to the session, not to a table, so every copy of a
     // template carries them.
@@ -1207,16 +1209,8 @@ impl SupertableReader {
         register_bm25_fields(&ctx, Arc::clone(&reader), schemas.scalar().clone());
         // Unranked token / exact match TVFs (siblings of bm25_search).
         register_match(&ctx, Arc::clone(&reader), schemas.scalar().clone());
-        // `text_match`, the token match as a WHERE predicate. Every column of
-        // this session is this table's, whatever its qualifier.
-        let analyzers: HashMap<String, Analyzer> = reader
-            .manifest()
-            .fts_configs()
-            .into_iter()
-            .map(|config| (config.column, config.analyzer))
-            .collect();
-        let table = vec![(TABLE_NAME.to_string(), analyzers)];
-        register_text_match(&ctx, Some(column_analyzers(move || table.clone())));
+        // `text_match`, the token match as a WHERE predicate.
+        register_text_match(&ctx);
         register_hybrid_search(&ctx, Arc::clone(&reader), schemas.scalar().clone());
 
         Ok(ctx)
@@ -3311,7 +3305,7 @@ mod tests {
         for stemmer in [Stemmer::None, Stemmer::English] {
             let name = &format!("{stemmer:?}");
             let (st, oracle) = exact_ilike_table(stemmer);
-            register_text_match(&oracle, None);
+            register_text_match(&oracle);
             for filter in TEXT_MATCH_FILTERS {
                 for sql in [
                     format!("SELECT title FROM supertable WHERE {filter}"),
@@ -3487,7 +3481,7 @@ mod tests {
         .expect("valid options")
         .with_writer_pool(one_superfile_per_commit_pool());
         let (st, oracle) = committed_table(options, &with_walk_filler(PHRASE_TITLES));
-        register_text_match(&oracle, None);
+        register_text_match(&oracle);
         (st, oracle)
     }
 
@@ -3681,7 +3675,7 @@ mod tests {
         w.append(&batch).expect("append");
         w.commit().expect("commit");
         let oracle = memtable_oracle(schema_title_body(), vec![batch]);
-        register_text_match(&oracle, None);
+        register_text_match(&oracle);
         for tree in [
             "text_match(title, 'bbc') OR text_match(body, 'bbc')",
             "text_match(title, 'bbc news', 'and') OR text_match(body, 'evening news', 'and')",

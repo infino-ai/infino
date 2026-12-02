@@ -1492,12 +1492,7 @@ impl Connection {
         // Search TVFs resolve their leading table-name argument through
         // the catalog at call time (so a table named only inside a TVF —
         // not as a `FROM` relation — still resolves).
-        search_tvf::register_search_tvfs(
-            &ctx,
-            self.clone(),
-            table_reads.clone(),
-            registered.clone(),
-        );
+        search_tvf::register_search_tvfs(&ctx, self.clone(), table_reads.clone());
         // The graph functions walk an edge table of this catalog by name, or
         // the one attached from another catalog with no name.
         #[cfg(feature = "graph-index")]
@@ -3657,6 +3652,88 @@ mod tests {
             .query_sql("SELECT kw FROM np_hosts WHERE text_match(kw, '\"com example\"')")
             .expect("text_match");
         assert_eq!(n_rows(&rows), 0, "the words keep their order");
+    }
+
+    /// A `text_match` call splits by the analyzer of the table its column
+    /// is read from, when two tables of the statement share the column's
+    /// name: a `pattern` table's rows, through a search function too, and an
+    /// unindexed or `standard` table's rows beside them.
+    #[test]
+    fn text_match_follows_its_column_to_the_table_it_reads() {
+        let (conn, _dir) = storage_conn();
+        analyzed_table(
+            &conn,
+            "p",
+            FtsField::new("kw").analyzer("pattern"),
+            &PATTERN_HOSTS,
+        );
+        analyzed_table(&conn, "s", FtsField::new("kw"), &[PATTERN_HOSTS[0]]);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "kw",
+            DataType::LargeUtf8,
+            true,
+        )]));
+        let unindexed = conn
+            .create_table("u", Arc::clone(&schema), IndexSpec::new())
+            .expect("create u");
+        let kw: ArrayRef = Arc::new(LargeStringArray::from(vec![Some(PATTERN_HOSTS[0])]));
+        unindexed
+            .append(
+                &RecordBatch::try_new(Arc::clone(&schema), vec![kw]).expect("batch"),
+                None,
+            )
+            .expect("append u");
+        let sql = |statement: &str| kw_values(&conn.query_sql(statement).expect(statement));
+        let www = || vec![Some(PATTERN_HOSTS[0].to_string()); 2];
+
+        assert!(
+            sql("SELECT b.kw FROM p a CROSS JOIN u b WHERE text_match(b.kw, 'example')").is_empty(),
+            "the unindexed table's column keeps standard"
+        );
+        assert_eq!(
+            sql("SELECT a.kw FROM p a CROSS JOIN u b WHERE text_match(a.kw, 'www')"),
+            www(),
+            "the pattern table's column splits by pattern"
+        );
+        assert_eq!(
+            sql("SELECT h.kw FROM bm25_search('p', 'kw', 'example', 10) h \
+                 CROSS JOIN (SELECT kw FROM s LIMIT 1) t WHERE text_match(h.kw, 'www')"),
+            www(),
+            "a search function's rows split by its table's analyzer"
+        );
+        assert!(
+            sql("SELECT t.kw FROM bm25_search('p', 'kw', 'example', 10) h \
+                 CROSS JOIN (SELECT kw FROM s LIMIT 1) t WHERE text_match(t.kw, 'www')")
+            .is_empty(),
+            "the standard table's column beside them keeps standard"
+        );
+    }
+
+    /// A kept statement's `text_match` is bound again on each run: after the
+    /// table is created again with the column indexed by `standard` instead
+    /// of `pattern`, the kept statement answers as a fresh one does.
+    #[test]
+    fn a_kept_text_match_splits_by_the_analyzer_of_each_run() {
+        let (conn, _dir) = storage_conn();
+        let statement = "SELECT kw FROM hosts WHERE text_match(kw, 'example')";
+        analyzed_table(
+            &conn,
+            "hosts",
+            FtsField::new("kw").analyzer("pattern"),
+            &PATTERN_HOSTS,
+        );
+        let rows = conn.query_sql(statement).expect("pattern");
+        assert_eq!(n_rows(&rows), 6, "three hosts hold `example`, in each file");
+        assert!(conn.inner.statement_plans.get(statement).is_some(), "kept");
+
+        conn.drop_table("hosts", true).expect("drop");
+        analyzed_table(&conn, "hosts", FtsField::new("kw"), &PATTERN_HOSTS);
+        let rows = conn.query_sql(statement).expect("standard");
+        assert_eq!(n_rows(&rows), 0, "standard keeps each host name whole");
+        let fresh = conn
+            .query_sql(&format!("{statement} "))
+            .expect("a fresh statement");
+        assert_eq!(n_rows(&fresh), 0);
     }
 
     /// A `pattern` run keeps its length, as in Lucene: a run past the

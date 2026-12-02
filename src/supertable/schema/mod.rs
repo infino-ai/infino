@@ -491,6 +491,15 @@ impl TableSchema {
             .collect()
     }
 
+    /// The analyzer of the full-text column named `column`, or `None` when
+    /// the column carries no full-text index.
+    pub(crate) fn fts_analyzer_for(&self, column: &str) -> Option<Analyzer> {
+        match &self.fields.iter().find(|f| f.name == column)?.index {
+            Some(ColumnIndex::Fts { analyzer, .. }) => Some(*analyzer),
+            _ => None,
+        }
+    }
+
     /// The analyzer chain of the full-text column named `column`, or `None`
     /// when the column carries no full-text index — the signal a search
     /// path uses to reject up front instead of failing deep in the scan.

@@ -61,18 +61,18 @@
 //! On a column indexed by `pattern`, the value and the query are both split
 //! by `pattern` instead, so `text_match(host, 'google')` holds for
 //! `www.google.com`, as a search on that column does. The column's analyzer
-//! is bound into the call when the statement is planned ([`simplify`]): the
-//! session's [`ColumnAnalyzers`] names it, and the call is replaced by one
-//! of a [`TextMatchFunc`] fixed to `pattern`. The scan then answers it from
-//! the `pattern` postings, and any row it checks by text is checked by
-//! `pattern` too. A `keyword` column keeps `standard`, as before.
-//!
-//! [`simplify`]: ScalarUDFImpl::simplify
+//! is bound into the call when the statement is analyzed ([`BindTextMatch`]):
+//! the call's column is followed down the plan to the table it is read from
+//! (a table's scan, or a search function's rows), and the call is replaced
+//! by one of a [`TextMatchFunc`] fixed to that column's analyzer. The scan
+//! then answers it from the `pattern` postings, and any row it checks by
+//! text is checked by `pattern` too. A `keyword` column, a column of no
+//! index, and a column that is computed or comes from more than one table
+//! keep `standard`, as before.
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
-    fmt,
+    collections::HashSet,
     hash::{Hash, Hasher},
     sync::Arc,
 };
@@ -83,21 +83,29 @@ use arrow_array::{
 };
 use arrow_schema::DataType;
 use datafusion::{
-    common::{Column, ScalarValue, exec_err, plan_err, tree_node::TreeNode},
+    common::{
+        Column, ScalarValue,
+        config::ConfigOptions,
+        exec_err, plan_err,
+        tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
+    },
+    datasource::DefaultTableSource,
     error::Result as DfResult,
     execution::context::SessionContext,
     logical_expr::{
-        ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-        TypeSignature, Volatility,
-        expr::ScalarFunction,
-        simplify::{ExprSimplifyResult, SimplifyContext},
+        ColumnarValue, Expr, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+        TableSource, TypeSignature, Volatility, expr::ScalarFunction,
     },
+    optimizer::AnalyzerRule,
 };
 
-use crate::superfile::fts::{
-    analysis::Analyzer,
-    reader::BoolMode,
-    tokenize::{PatternTokenizer, Phrase, StandardTokenizer, Tokenizer, quoted_phrase},
+use crate::{
+    superfile::fts::{
+        analysis::Analyzer,
+        reader::BoolMode,
+        tokenize::{PatternTokenizer, Phrase, StandardTokenizer, Tokenizer, quoted_phrase},
+    },
+    supertable::query::{exec::common::searched_reader, provider::SupertableProvider},
 };
 
 /// SQL name of the token-match predicate.
@@ -133,35 +141,6 @@ impl TextMatchMode {
             None
         }
     }
-}
-
-/// Resolves the column of a `text_match` call to the analyzer its table
-/// indexes it by, or `None` when no table of the session does.
-pub(crate) type ColumnAnalyzers = Arc<dyn Fn(&Column) -> Option<Analyzer> + Send + Sync>;
-
-/// [`ColumnAnalyzers`] of `tables`, each a table's name and its FTS
-/// columns' analyzers, which `analyzers` reads on a call. A call's column
-/// takes the analyzer of the table its qualifier names. A qualifier that
-/// names none of them (an alias, a table function's rows) or no qualifier
-/// takes the analyzer every table that indexes a column of that name
-/// agrees on, and `None` when they disagree.
-pub(crate) fn column_analyzers<F>(tables: F) -> ColumnAnalyzers
-where
-    F: Fn() -> Vec<(String, HashMap<String, Analyzer>)> + Send + Sync + 'static,
-{
-    Arc::new(move |column: &Column| {
-        let tables = tables();
-        if let Some(relation) = &column.relation
-            && let Some((_, columns)) = tables.iter().find(|(name, _)| name == relation.table())
-        {
-            return columns.get(&column.name).copied();
-        }
-        let mut held = tables
-            .iter()
-            .filter_map(|(_, columns)| columns.get(&column.name).copied());
-        let first = held.next()?;
-        held.all(|analyzer| analyzer == first).then_some(first)
-    })
 }
 
 /// The analyzer `text_match` splits a column's values and its query by:
@@ -361,73 +340,187 @@ fn string_literal(expr: &Expr) -> Option<&str> {
 }
 
 /// The `text_match` scalar function. The one a session registers splits by
-/// `standard`, and binds a call on a `pattern` column to a function fixed to
-/// `pattern` when the statement is planned (see [`ScalarUDFImpl::simplify`]).
+/// `standard`; [`BindTextMatch`] replaces a call on a `pattern` column by one
+/// fixed to `pattern`.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TextMatchFunc {
     signature: Signature,
     /// The analyzer values and the query are split by.
     analyzer: Analyzer,
-    /// Each column's analyzer, which a call is bound to. `None` on a bound
-    /// function.
-    columns: Option<ColumnAnalyzers>,
 }
-
-impl fmt::Debug for TextMatchFunc {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TextMatchFunc")
-            .field("analyzer", &self.analyzer)
-            .field("binds", &self.columns.is_some())
-            .finish()
-    }
-}
-
-impl PartialEq for TextMatchFunc {
-    fn eq(&self, other: &Self) -> bool {
-        let same_columns = match (&self.columns, &other.columns) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        self.signature == other.signature && self.analyzer == other.analyzer && same_columns
-    }
-}
-
-impl Eq for TextMatchFunc {}
 
 impl Hash for TextMatchFunc {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.signature.hash(state);
         self.analyzer.as_str().hash(state);
-        self.columns.is_some().hash(state);
     }
 }
 
 impl TextMatchFunc {
-    /// A function that splits by `standard` and binds no call.
-    #[cfg(test)]
+    /// The function a session registers, which splits by `standard`.
     pub(crate) fn new() -> Self {
-        Self::with(Analyzer::Standard, None)
+        Self::splitting_by(Analyzer::Standard)
     }
 
-    fn with(analyzer: Analyzer, columns: Option<ColumnAnalyzers>) -> Self {
+    fn splitting_by(analyzer: Analyzer) -> Self {
         Self {
             signature: Signature::one_of(
                 vec![TypeSignature::Any(2), TypeSignature::Any(3)],
                 Volatility::Immutable,
             ),
             analyzer,
-            columns,
         }
     }
 }
 
-/// Register `text_match` on `ctx`. With `columns`, a call on a `pattern`
-/// column splits by `pattern` (see [`ColumnAnalyzers`]).
-pub(crate) fn register_text_match(ctx: &SessionContext, columns: Option<ColumnAnalyzers>) {
-    ctx.register_udf(ScalarUDF::from(TextMatchFunc::with(
-        Analyzer::Standard,
-        columns,
-    )));
+/// Register `text_match` on `ctx`.
+pub(crate) fn register_text_match(ctx: &SessionContext) {
+    ctx.register_udf(ScalarUDF::from(TextMatchFunc::new()));
+}
+
+/// Binds each `text_match` call to the analyzer of the column it reads (see
+/// [`text_match_analyzer`]): the column is followed down the plan to the
+/// table it is read from, a catalog table's scan or a search function's
+/// rows, and the call is replaced by one of a [`TextMatchFunc`] fixed to
+/// that analyzer. A column it cannot follow to one indexed column, a
+/// computed one or one a `UNION` takes from several tables, keeps
+/// `standard`.
+///
+/// An analyzer rule, so it runs on the plan each statement executes, with
+/// the snapshot of each table that statement registered, before the
+/// optimizer pushes a call into a scan. A kept plan (see
+/// [`StatementPlans`](crate::supertable::query::sql::StatementPlans)) is
+/// kept before this rule runs, so it is bound again against the tables of
+/// each run.
+#[derive(Debug, Default)]
+pub(crate) struct BindTextMatch;
+
+impl AnalyzerRule for BindTextMatch {
+    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> DfResult<LogicalPlan> {
+        plan.transform_up_with_subqueries(|node| {
+            let mut calls = false;
+            node.apply_expressions(|expr| {
+                calls = holds_text_match(expr);
+                Ok(if calls {
+                    TreeNodeRecursion::Stop
+                } else {
+                    TreeNodeRecursion::Continue
+                })
+            })?;
+            if !calls {
+                return Ok(Transformed::no(node));
+            }
+            let inputs: Vec<LogicalPlan> = node.inputs().into_iter().cloned().collect();
+            node.map_expressions(|expr| expr.transform_up(|expr| bind_call(expr, &inputs)))
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str {
+        "bind_text_match"
+    }
+}
+
+/// `expr`, a `text_match` call on a column of `inputs`, fixed to that
+/// column's analyzer; any other expression as it is.
+fn bind_call(expr: Expr, inputs: &[LogicalPlan]) -> DfResult<Transformed<Expr>> {
+    let Expr::ScalarFunction(ScalarFunction { func, args }) = expr else {
+        return Ok(Transformed::no(expr));
+    };
+    let bound = match (func.inner().downcast_ref::<TextMatchFunc>(), args.first()) {
+        (Some(current), Some(Expr::Column(column))) => {
+            let analyzer = column_analyzer_in(inputs.iter(), column)
+                .map_or(Analyzer::Standard, text_match_analyzer);
+            (analyzer != current.analyzer).then_some(analyzer)
+        }
+        _ => None,
+    };
+    Ok(match bound {
+        Some(analyzer) => {
+            let func = Arc::new(ScalarUDF::from(TextMatchFunc::splitting_by(analyzer)));
+            Transformed::yes(Expr::ScalarFunction(ScalarFunction::new_udf(func, args)))
+        }
+        None => Transformed::no(Expr::ScalarFunction(ScalarFunction { func, args })),
+    })
+}
+
+/// The analyzer of the indexed column `column` of the one plan of `inputs`
+/// that has it, or `None` when none or more than one does.
+fn column_analyzer_in<'a>(
+    inputs: impl IntoIterator<Item = &'a LogicalPlan>,
+    column: &Column,
+) -> Option<Analyzer> {
+    let mut holding = inputs
+        .into_iter()
+        .filter(|input| input.schema().has_column(column));
+    let input = holding.next()?;
+    if holding.next().is_some() {
+        return None;
+    }
+    column_analyzer(input, column)
+}
+
+/// The analyzer of the indexed column that `column` of `plan`'s output
+/// comes from, followed through aliases, projections, joins and the nodes that
+/// pass their input's columns on, or `None` when it is no indexed column of
+/// one table.
+fn column_analyzer(plan: &LogicalPlan, column: &Column) -> Option<Analyzer> {
+    let index = plan.schema().maybe_index_of_column(column)?;
+    match plan {
+        LogicalPlan::TableScan(scan) => {
+            let name = scan.projected_schema.field(index).name();
+            scan_analyzer(scan.source.as_ref(), name)
+        }
+        LogicalPlan::Projection(projection) => {
+            let expr = match &projection.expr[index] {
+                Expr::Alias(alias) => alias.expr.as_ref(),
+                expr => expr,
+            };
+            match expr {
+                Expr::Column(inner) => column_analyzer(&projection.input, inner),
+                _ => None,
+            }
+        }
+        LogicalPlan::SubqueryAlias(alias) => {
+            column_analyzer(&alias.input, &input_column(&alias.input, index))
+        }
+        LogicalPlan::Union(union) => {
+            let mut each = union
+                .inputs
+                .iter()
+                .map(|input| column_analyzer(input, &input_column(input, index)));
+            let first = each.next()??;
+            each.all(|analyzer| analyzer == Some(first))
+                .then_some(first)
+        }
+        LogicalPlan::Aggregate(aggregate) => match aggregate.group_expr.get(index) {
+            Some(Expr::Column(inner)) => column_analyzer(&aggregate.input, inner),
+            _ => None,
+        },
+        // An unnested column keeps its name, not its values.
+        LogicalPlan::Unnest(_) => None,
+        _ => column_analyzer_in(plan.inputs(), column),
+    }
+}
+
+/// The column at `index` of `plan`'s output.
+fn input_column(plan: &LogicalPlan, index: usize) -> Column {
+    let (qualifier, field) = plan.schema().qualified_field(index);
+    Column::new(qualifier.cloned(), field.name())
+}
+
+/// The analyzer the table `source` scans indexes its column `name` by: a
+/// catalog table's pinned snapshot, or the table a search function reads.
+fn scan_analyzer(source: &dyn TableSource, name: &str) -> Option<Analyzer> {
+    let provider = source
+        .downcast_ref::<DefaultTableSource>()?
+        .table_provider
+        .as_ref();
+    let manifest = match provider.downcast_ref::<SupertableProvider>() {
+        Some(table) => table.manifest(),
+        None => searched_reader(provider)?.manifest(),
+    };
+    manifest.table_schema().fts_analyzer_for(name)
 }
 
 fn is_string(data_type: &DataType) -> bool {
@@ -617,25 +710,6 @@ impl ScalarUDFImpl for TextMatchFunc {
 
     fn signature(&self) -> &Signature {
         &self.signature
-    }
-
-    /// Binds a call on a column the session indexes by `pattern` to a
-    /// function fixed to `pattern`, so the scan's postings and every row
-    /// check split as the index did.
-    fn simplify(&self, args: Vec<Expr>, _info: &SimplifyContext) -> DfResult<ExprSimplifyResult> {
-        let bound = match (&self.columns, args.first()) {
-            (Some(columns), Some(Expr::Column(column))) => columns(column).map(text_match_analyzer),
-            _ => None,
-        };
-        match bound {
-            Some(analyzer) if analyzer != self.analyzer => {
-                let func = ScalarUDF::from(TextMatchFunc::with(analyzer, None));
-                Ok(ExprSimplifyResult::Simplified(Expr::ScalarFunction(
-                    ScalarFunction::new_udf(Arc::new(func), args),
-                )))
-            }
-            _ => Ok(ExprSimplifyResult::Original(args)),
-        }
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
