@@ -232,6 +232,8 @@ fn check_term_lengths(
 /// adds may now exist (same type and identity: it is stored; another type,
 /// or an identity other than the one it was added with: refused), and two
 /// batches may add the same column (same type and identity, or refused).
+/// Either way a term too long for the index the column now has is refused
+/// (see [`check_term_lengths`]).
 /// The id column is the batch's first column and is not a table field.
 pub fn union_schema<'a>(
     current: &TableSchema,
@@ -241,32 +243,45 @@ pub fn union_schema<'a>(
     let mut added: Vec<AddColumn> = Vec::new();
     let mut added_at: HashMap<String, usize> = HashMap::new();
     for batch in batches {
-        for field in batch.schema().fields() {
+        for (i, field) in batch.schema().fields().iter().enumerate() {
             if field.name() == id_column {
                 continue;
             }
             // The table's own lookup by name, which is a hash; `added`
             // carries the columns this commit is adding, which no schema
-            // knows about yet. Either way the column's type and the
-            // identity it was added with.
+            // knows about yet. Either way the column's type, the identity
+            // it was added with, and its index.
             let held = match current.field_named(field.name()) {
-                Some(f) => Some((&f.data_type, f.metadata.get(IDENTITY_META_KEY))),
-                None => added_at.get(field.name().as_str()).map(|&i| {
+                Some(f) => Some((
+                    &f.data_type,
+                    f.metadata.get(IDENTITY_META_KEY),
+                    f.index.as_ref(),
+                )),
+                None => added_at.get(field.name().as_str()).map(|&at| {
                     (
-                        &added[i].data_type,
-                        added[i].metadata.get(IDENTITY_META_KEY),
+                        &added[at].data_type,
+                        added[at].metadata.get(IDENTITY_META_KEY),
+                        added[at].index.as_ref(),
                     )
                 }),
             };
             match held {
-                Some((frozen, _)) if frozen != field.data_type() => {
+                Some((frozen, _, _)) if frozen != field.data_type() => {
                     return Err(SchemaError::TypeMismatch {
                         column: field.name().clone(),
                         frozen: frozen.clone(),
                         offered: field.data_type().clone(),
                     });
                 }
-                Some((_, identity)) => check_identity(field, identity)?,
+                // The batch's terms were checked against the index its
+                // column had when it was resolved; the column may have
+                // been indexed since, by a peer or by an earlier batch of
+                // this commit, so they are checked against the index this
+                // commit stores them under.
+                Some((_, identity, index)) => {
+                    check_identity(field, identity)?;
+                    check_term_lengths(field.name(), index, batch.column(i))?;
+                }
                 None => {
                     added_at.insert(field.name().clone(), added.len());
                     added.push(AddColumn {
@@ -352,9 +367,10 @@ mod tests {
     use arrow_array::{Array, Decimal128Array, Int64Array, LargeStringArray};
 
     use super::{
-        super::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
+        super::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId, index_to_json},
         *,
     };
+    use crate::superfile::builder::FtsConfig;
 
     fn table() -> TableSchema {
         TableSchema::from_user_schema(&Schema::new(vec![
@@ -704,5 +720,77 @@ mod tests {
             Err(SchemaError::IdentityMismatch { column, held, offered })
                 if column == "tag" && held == "a.tag" && offered == "b.tag"
         ));
+    }
+
+    /// A run of word characters as long as a `pattern` column takes.
+    fn pattern_run(len: usize) -> ArrayRef {
+        Arc::new(LargeStringArray::from(vec![
+            format!("www.{}.com", "a".repeat(len)),
+            "short".to_string(),
+        ]))
+    }
+
+    /// A batch resolved before its column was indexed `pattern` is checked
+    /// against that index when it commits: by a peer's schema, or by an
+    /// earlier batch of the same commit that adds the column indexed. A run
+    /// at the cap, and the same run in a column the commit leaves unindexed,
+    /// are stored.
+    #[test]
+    fn a_term_too_long_for_the_index_a_column_gained_since_resolve_is_refused() {
+        let user = Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("kw", DataType::LargeUtf8, true),
+        ]);
+        let indexed = TableSchema::from_options(
+            &user,
+            &[FtsConfig::new("kw").analyzer(Analyzer::Pattern)],
+            &[],
+        );
+        let bare = table();
+        let past = batch(vec![
+            ("title", titles()),
+            ("kw", pattern_run(PATTERN_TERM_MAX_BYTES + 1)),
+        ]);
+        let at_cap = batch(vec![
+            ("title", titles()),
+            ("kw", pattern_run(PATTERN_TERM_MAX_BYTES)),
+        ]);
+        let resolved = resolve_batch(&past, &bare, "_id").expect("unindexed when resolved");
+        assert!(matches!(
+            union_schema(&indexed, [&resolved.batch], "_id"),
+            Err(SchemaError::PatternTermTooLong { column, len, max })
+                if column == "kw" && len == PATTERN_TERM_MAX_BYTES + 1
+                    && max == PATTERN_TERM_MAX_BYTES
+        ));
+        assert!(
+            union_schema(&indexed, [&at_cap], "_id")
+                .expect("a run at the cap")
+                .is_none()
+        );
+        assert!(
+            union_schema(&bare, [&past], "_id")
+                .expect("an unindexed column")
+                .is_some()
+        );
+
+        let index = indexed
+            .field_named("kw")
+            .and_then(|f| f.index.as_ref())
+            .expect("kw is indexed");
+        let first = batch_of(vec![
+            (Field::new("title", DataType::LargeUtf8, true), titles()),
+            (
+                Field::new("kw", DataType::LargeUtf8, true).with_metadata(HashMap::from([(
+                    INDEX_META_KEY.to_string(),
+                    index_to_json(index).to_string(),
+                )])),
+                pattern_run(1),
+            ),
+        ]);
+        assert!(matches!(
+            union_schema(&bare, [&first, &past], "_id"),
+            Err(SchemaError::PatternTermTooLong { column, .. }) if column == "kw"
+        ));
+        assert!(union_schema(&bare, [&first, &at_cap], "_id").is_ok());
     }
 }

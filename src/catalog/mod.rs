@@ -3709,6 +3709,65 @@ mod tests {
         );
     }
 
+    /// A `text_match` call follows its column through a grouping set, a
+    /// `DISTINCT ON` and out of a correlated subquery to the enclosing
+    /// query's table. A `DISTINCT ON` that computes the column, and a
+    /// subquery's own `standard` column beside the outer one, keep
+    /// `standard`.
+    #[test]
+    fn text_match_follows_its_column_through_grouping_sets_distinct_on_and_subqueries() {
+        let (conn, _dir) = storage_conn();
+        analyzed_table(
+            &conn,
+            "p",
+            FtsField::new("kw").analyzer("pattern"),
+            &PATTERN_HOSTS,
+        );
+        analyzed_table(&conn, "s", FtsField::new("kw"), &[PATTERN_HOSTS[0]]);
+        let sql = |statement: &str| kw_values(&conn.query_sql(statement).expect(statement));
+        let www = Some(PATTERN_HOSTS[0].to_string());
+        assert_eq!(
+            sql("SELECT kw FROM p GROUP BY GROUPING SETS ((kw), ()) \
+                 HAVING text_match(kw, 'www')"),
+            vec![www.clone()],
+            "a grouped column of a grouping set"
+        );
+        assert_eq!(
+            sql("SELECT kw FROM p GROUP BY kw HAVING text_match(kw, 'www')"),
+            vec![www.clone()],
+            "a grouped column"
+        );
+        assert_eq!(
+            sql("SELECT kw FROM (SELECT DISTINCT ON (kw) kw FROM p) q \
+                 WHERE text_match(kw, 'www')"),
+            vec![www.clone()],
+            "a column DISTINCT ON selects"
+        );
+        assert!(
+            sql(
+                "SELECT kw FROM (SELECT DISTINCT ON (kw) kw || '.foo' AS kw FROM p) q \
+                 WHERE text_match(kw, 'www')"
+            )
+            .is_empty(),
+            "a column DISTINCT ON computes keeps standard"
+        );
+        assert_eq!(
+            sql("SELECT kw FROM p WHERE EXISTS (SELECT 1 WHERE text_match(p.kw, 'www'))"),
+            vec![www.clone(), www.clone()],
+            "an outer column of a correlated subquery"
+        );
+        assert_eq!(
+            sql("SELECT kw FROM p WHERE EXISTS (SELECT 1 FROM s WHERE text_match(p.kw, 'www'))"),
+            vec![www.clone(), www.clone()],
+            "an outer column beside the subquery's own of that name"
+        );
+        assert!(
+            sql("SELECT kw FROM p WHERE EXISTS (SELECT 1 FROM s WHERE text_match(s.kw, 'www'))")
+                .is_empty(),
+            "the subquery's own standard column keeps standard"
+        );
+    }
+
     /// A kept statement's `text_match` is bound again on each run: after the
     /// table is created again with the column indexed by `standard` instead
     /// of `pattern`, the kept statement answers as a fresh one does.

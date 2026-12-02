@@ -93,8 +93,9 @@ use datafusion::{
     error::Result as DfResult,
     execution::context::SessionContext,
     logical_expr::{
-        ColumnarValue, Expr, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-        TableSource, TypeSignature, Volatility, expr::ScalarFunction,
+        ColumnarValue, Distinct as DistinctPlan, Expr, LogicalPlan, ScalarFunctionArgs, ScalarUDF,
+        ScalarUDFImpl, Signature, TableSource, TypeSignature, Volatility, expr::ScalarFunction,
+        utils::grouping_set_to_exprlist,
     },
     optimizer::AnalyzerRule,
 };
@@ -397,23 +398,7 @@ pub(crate) struct BindTextMatch;
 
 impl AnalyzerRule for BindTextMatch {
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> DfResult<LogicalPlan> {
-        plan.transform_up_with_subqueries(|node| {
-            let mut calls = false;
-            node.apply_expressions(|expr| {
-                calls = holds_text_match(expr);
-                Ok(if calls {
-                    TreeNodeRecursion::Stop
-                } else {
-                    TreeNodeRecursion::Continue
-                })
-            })?;
-            if !calls {
-                return Ok(Transformed::no(node));
-            }
-            let inputs: Vec<LogicalPlan> = node.inputs().into_iter().cloned().collect();
-            node.map_expressions(|expr| expr.transform_up(|expr| bind_call(expr, &inputs)))
-        })
-        .data()
+        bind_plan(plan, &[]).data()
     }
 
     fn name(&self) -> &str {
@@ -421,16 +406,83 @@ impl AnalyzerRule for BindTextMatch {
     }
 }
 
-/// `expr`, a `text_match` call on a column of `inputs`, fixed to that
-/// column's analyzer; any other expression as it is.
-fn bind_call(expr: Expr, inputs: &[LogicalPlan]) -> DfResult<Transformed<Expr>> {
+/// `plan` with each `text_match` call in it, and in its subqueries, bound
+/// (see [`bind_call`]). `outer` holds the inputs of each query `plan` is a
+/// subquery of, innermost first, which a correlated call's column is read
+/// from.
+fn bind_plan(plan: LogicalPlan, outer: &[Scope]) -> DfResult<Transformed<LogicalPlan>> {
+    let mut calls = false;
+    let mut subqueries = false;
+    plan.apply_expressions(|expr| {
+        calls |= holds_text_match(expr);
+        subqueries |= holds_subquery(expr);
+        Ok(if calls && subqueries {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    if !calls && !subqueries {
+        return plan.map_children(|child| bind_plan(child, outer));
+    }
+    let mut scopes = Vec::with_capacity(outer.len() + 1);
+    scopes.push(plan.inputs().into_iter().cloned().collect::<Scope>());
+    scopes.extend(outer.iter().cloned());
+    plan.map_subqueries(|subquery| bind_plan(subquery, &scopes))?
+        .transform_sibling(|plan| plan.map_children(|child| bind_plan(child, outer)))?
+        .transform_parent(|plan| {
+            if calls {
+                plan.map_expressions(|expr| expr.transform_up(|expr| bind_call(expr, &scopes)))
+            } else {
+                Ok(Transformed::no(plan))
+            }
+        })
+}
+
+/// The inputs of one plan node, which its expressions read columns of.
+type Scope = Arc<[LogicalPlan]>;
+
+/// Whether `expr` holds a subquery.
+fn holds_subquery(expr: &Expr) -> bool {
+    expr.exists(|e| {
+        Ok(matches!(
+            e,
+            Expr::Exists(_)
+                | Expr::InSubquery(_)
+                | Expr::ScalarSubquery(_)
+                | Expr::SetComparison(_)
+        ))
+    })
+    .unwrap_or(true)
+}
+
+/// `expr`, a `text_match` call on a column, fixed to that column's analyzer;
+/// any other expression as it is. `scopes` holds the inputs of the node
+/// `expr` is in, then those of each query it is a subquery of, innermost
+/// first: a column is read from the first, an outer reference from the
+/// nearest enclosing query that has it.
+fn bind_call(expr: Expr, scopes: &[Scope]) -> DfResult<Transformed<Expr>> {
     let Expr::ScalarFunction(ScalarFunction { func, args }) = expr else {
         return Ok(Transformed::no(expr));
     };
-    let bound = match (func.inner().downcast_ref::<TextMatchFunc>(), args.first()) {
-        (Some(current), Some(Expr::Column(column))) => {
-            let analyzer = column_analyzer_in(inputs.iter(), column)
-                .map_or(Analyzer::Standard, text_match_analyzer);
+    let read = match args.first() {
+        Some(Expr::Column(column)) => Some(
+            scopes
+                .first()
+                .and_then(|inputs| column_analyzer_in(inputs.iter(), column)),
+        ),
+        Some(Expr::OuterReferenceColumn(_, column)) => Some(
+            scopes
+                .iter()
+                .skip(1)
+                .find(|inputs| inputs.iter().any(|input| input.schema().has_column(column)))
+                .and_then(|inputs| column_analyzer_in(inputs.iter(), column)),
+        ),
+        _ => None,
+    };
+    let bound = match (func.inner().downcast_ref::<TextMatchFunc>(), read) {
+        (Some(current), Some(analyzer)) => {
+            let analyzer = analyzer.map_or(Analyzer::Standard, text_match_analyzer);
             (analyzer != current.analyzer).then_some(analyzer)
         }
         _ => None,
@@ -472,14 +524,10 @@ fn column_analyzer(plan: &LogicalPlan, column: &Column) -> Option<Analyzer> {
             scan_analyzer(scan.source.as_ref(), name)
         }
         LogicalPlan::Projection(projection) => {
-            let expr = match &projection.expr[index] {
-                Expr::Alias(alias) => alias.expr.as_ref(),
-                expr => expr,
-            };
-            match expr {
-                Expr::Column(inner) => column_analyzer(&projection.input, inner),
-                _ => None,
-            }
+            selected_analyzer(&projection.expr[index], &projection.input)
+        }
+        LogicalPlan::Distinct(DistinctPlan::On(distinct)) => {
+            selected_analyzer(&distinct.select_expr[index], &distinct.input)
         }
         LogicalPlan::SubqueryAlias(alias) => {
             column_analyzer(&alias.input, &input_column(&alias.input, index))
@@ -493,13 +541,33 @@ fn column_analyzer(plan: &LogicalPlan, column: &Column) -> Option<Analyzer> {
             each.all(|analyzer| analyzer == Some(first))
                 .then_some(first)
         }
-        LogicalPlan::Aggregate(aggregate) => match aggregate.group_expr.get(index) {
-            Some(Expr::Column(inner)) => column_analyzer(&aggregate.input, inner),
-            _ => None,
-        },
+        // Under `GROUPING SETS`, `CUBE` or `ROLLUP` the one group expression
+        // is the set, and the output holds each column it groups by once.
+        LogicalPlan::Aggregate(aggregate) => {
+            match grouping_set_to_exprlist(&aggregate.group_expr)
+                .ok()?
+                .get(index)
+            {
+                Some(Expr::Column(inner)) => column_analyzer(&aggregate.input, inner),
+                _ => None,
+            }
+        }
         // An unnested column keeps its name, not its values.
         LogicalPlan::Unnest(_) => None,
         _ => column_analyzer_in(plan.inputs(), column),
+    }
+}
+
+/// The analyzer of the column a projection's `expr` selects from `input`,
+/// through an alias, or `None` when `expr` computes it.
+fn selected_analyzer(expr: &Expr, input: &LogicalPlan) -> Option<Analyzer> {
+    let expr = match expr {
+        Expr::Alias(alias) => alias.expr.as_ref(),
+        expr => expr,
+    };
+    match expr {
+        Expr::Column(inner) => column_analyzer(input, inner),
+        _ => None,
     }
 }
 
