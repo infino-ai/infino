@@ -2356,25 +2356,52 @@ fn count_range_from_value_counts<'a>(
     range: &RangeFilter,
 ) -> Option<i64> {
     let mut total = 0u64;
+    // The range's bounds cast to the values' type. A column's counts hold
+    // values of one type, so each bound is cast once, not once per value:
+    // a cast builds and converts an array, which over a column of many
+    // values cost more than the rest of planning the statement.
+    let mut cast: Option<(DataType, Option<Bound>, Option<Bound>)> = None;
     for (value, count) in value_counts {
-        if value_matches_range(value, range)? {
+        let data_type = value.data_type();
+        if cast
+            .as_ref()
+            .is_none_or(|(cast_to, _, _)| *cast_to != data_type)
+        {
+            let lo = cast_bound(range.lo.as_ref(), &data_type)?;
+            let hi = cast_bound(range.hi.as_ref(), &data_type)?;
+            cast = Some((data_type, lo, hi));
+        }
+        let (_, lo, hi) = cast.as_ref()?;
+        if value_within(value, lo.as_ref(), hi.as_ref())? {
             total = total.checked_add(count)?;
         }
     }
     i64::try_from(total).ok()
 }
 
-fn value_matches_range(value: &ScalarValue, range: &RangeFilter) -> Option<bool> {
-    if let Some(lo) = &range.lo {
-        let bound = lo.value.cast_to(&value.data_type()).ok()?;
-        let ordering = value.partial_cmp(&bound)?;
+/// `bound` with its value cast to `data_type`: `Some(None)` when there is
+/// no bound, `None` when its value does not cast.
+fn cast_bound(bound: Option<&Bound>, data_type: &DataType) -> Option<Option<Bound>> {
+    let Some(bound) = bound else {
+        return Some(None);
+    };
+    Some(Some(Bound {
+        value: bound.value.cast_to(data_type).ok()?,
+        inclusive: bound.inclusive,
+    }))
+}
+
+/// Whether `value` lies within `lo` and `hi`, bounds of its own type;
+/// `None` when it does not compare with one.
+fn value_within(value: &ScalarValue, lo: Option<&Bound>, hi: Option<&Bound>) -> Option<bool> {
+    if let Some(lo) = lo {
+        let ordering = value.partial_cmp(&lo.value)?;
         if ordering == Ordering::Less || (ordering == Ordering::Equal && !lo.inclusive) {
             return Some(false);
         }
     }
-    if let Some(hi) = &range.hi {
-        let bound = hi.value.cast_to(&value.data_type()).ok()?;
-        let ordering = value.partial_cmp(&bound)?;
+    if let Some(hi) = hi {
+        let ordering = value.partial_cmp(&hi.value)?;
         if ordering == Ordering::Greater || (ordering == Ordering::Equal && !hi.inclusive) {
             return Some(false);
         }
