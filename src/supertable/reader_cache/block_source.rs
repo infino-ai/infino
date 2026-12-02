@@ -112,6 +112,8 @@
 //! index stay on disk so a later generation can adopt them.
 
 #[cfg(test)]
+use std::io;
+#[cfg(test)]
 use std::sync::Condvar;
 use std::{
     any::Any,
@@ -146,7 +148,7 @@ use tokio::{
     task::{JoinHandle, spawn_blocking},
     time::timeout,
 };
-use tracing::Instrument;
+use tracing::{Instrument, warn};
 
 use super::disk::{ArcMmapOwner, DiskCacheStore, Reservation, unix_us};
 use crate::{
@@ -1507,8 +1509,11 @@ impl BlockCachedSource {
     /// - Runs of the file that land before it starts share it. Runs that land
     ///   while it runs are picked up by its next pass.
     fn queue_flush(self: &Arc<Self>, store: &Arc<DiskCacheStore>) {
-        // No new blocks, or a queued or running flush will pick them up.
+        // No new blocks, a queued or running flush will pick them up, or the
+        // source stopped indexing the file, so a flush would only return. A
+        // flush already queued when it stopped checks `retired` itself.
         if !self.dirty.load(Ordering::SeqCst)
+            || self.retired.load(Ordering::Acquire)
             || self.flushing.load(Ordering::SeqCst)
             || self.flush_queued.swap(true, Ordering::SeqCst)
         {
@@ -1569,9 +1574,25 @@ impl BlockCachedSource {
             if matches!(fault, Some(FsyncFault::Panic)) {
                 panic!("a test made this fsync panic");
             }
-            let synced = bf.file.sync_data().is_ok();
+            let fsync = bf.file.sync_data();
             #[cfg(test)]
-            let synced = synced && !matches!(fault, Some(FsyncFault::Fail));
+            let fsync = if matches!(fault, Some(FsyncFault::Fail)) {
+                Err(io::Error::other("a test failed this fsync"))
+            } else {
+                fsync
+            };
+            if let Err(error) = &fsync {
+                // The file is no longer indexed: a later open fetches the blocks
+                // the index misses, so a disk failing every fsync shows here,
+                // not as a quiet slowdown.
+                warn!(
+                    target: "infino::cache",
+                    uri = %self.uri.0,
+                    %error,
+                    "block file fsync failed; no longer indexing it"
+                );
+            }
+            let synced = fsync.is_ok();
             #[cfg(test)]
             self.syncs.fetch_add(1, Ordering::AcqRel);
 
@@ -5230,8 +5251,10 @@ mod tests {
         // Block 0's fsync fails, then block 1 lands.
         //  - a retried fsync can succeed although block 0's writes never
         //    reached the disk.
-        //  - so block 1's flush must not write an index, which would name block 0.
-        // This test pins that a failed fsync stops the file being indexed.
+        //  - so block 1's flush must not write an index, which would name block 0;
+        //    the source queues no flush for it at all.
+        // This test pins that a failed fsync stops the file being indexed, and
+        // that the source then queues no flush for later runs.
         let b = CACHE_BLOCK_BYTES;
         let dir = tempdir().expect("tempdir");
         let store = test_store(dir.path(), u64::MAX);
@@ -5240,7 +5263,15 @@ mod tests {
         src.fault_next_fsync(FsyncFault::Fail);
         src.prefetch(0, b, b, 1).await.expect("prefetch block 0");
         store.block_writes_settled().await;
+        // Hold any flush block 1 queues, so it shows as pending.
+        let queued = src.queued_flush_stall.hold();
         src.prefetch(b, b, b, 1).await.expect("prefetch block 1");
+        assert_eq!(
+            src.pending_flushes.load(Ordering::SeqCst),
+            0,
+            "a source no longer indexing its file queues no flush"
+        );
+        drop(queued);
         store.block_writes_settled().await;
 
         assert!(!src.idx_path().exists(), "no index written");
@@ -5249,6 +5280,34 @@ mod tests {
             1,
             "no fsync after it failed"
         );
+        store.remove_block_entry_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fsync_leaves_the_index_already_on_disk_as_it_was() {
+        // Block 0 is indexed; block 1's fsync then fails; block 2 lands after.
+        //  - the index on disk still names block 0 only: block 1 may not be on
+        //    disk, and block 2 is not indexed either, since the source stopped
+        //    indexing the file.
+        // This test pins that a failed fsync keeps the existing index valid.
+        let b = CACHE_BLOCK_BYTES;
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let (uri, _inner, src) = counting_source(dir.path(), &store, 3 * b as usize);
+        src.prefetch(0, b, b, 1).await.expect("prefetch block 0");
+        store.block_writes_settled().await;
+        let (idx, path) = (src.idx_path(), src.path.clone());
+        assert_indexed(&path, &idx, 3 * b, 0..1);
+
+        src.fault_next_fsync(FsyncFault::Fail);
+        src.prefetch(b, b, b, 1).await.expect("prefetch block 1");
+        store.block_writes_settled().await;
+        src.prefetch(2 * b, b, b, 1)
+            .await
+            .expect("prefetch block 2");
+        store.block_writes_settled().await;
+
+        assert_indexed(&path, &idx, 3 * b, 0..1);
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -5451,7 +5510,10 @@ mod tests {
         store.remove_block_entry_for_test(&uri);
         let source = Arc::downgrade(&src);
         drop(src);
-        assert!(source.upgrade().is_none(), "premise: the source dropped");
+        assert!(
+            source.upgrade().is_none(),
+            "the source dropped, so Drop ran"
+        );
         assert_indexed(&path, &idx, 2 * b, 0..1);
     }
 
