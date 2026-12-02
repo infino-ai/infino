@@ -78,6 +78,27 @@ fn contribution(dir: &Path, ordinal: u32, docs: &[Doc], depth: usize) -> Contrib
     w.finish().expect("finish")
 }
 
+/// Whether the term's run in a built layer keeps a level head. A merge
+/// leaves it without one when none of its sources' head entries survive.
+fn has_head(layer: &Layer, slices: &[(ContentHash, BuiltBytes)]) -> bool {
+    assert_eq!(layer.slices.len(), 1, "fixtures build one slice");
+    let slice_ref = &layer.slices[0];
+    let bytes = slices
+        .iter()
+        .find(|(h, _)| *h == slice_ref.content_hash)
+        .expect("the slice is built")
+        .1
+        .read()
+        .expect("slice bytes");
+    Slice::open(&bytes)
+        .expect("open")
+        .run(&fid(COLUMN).term_key(TERM))
+        .expect("run")
+        .expect("the term is in the slice")
+        .head
+        .is_some()
+}
+
 /// The term's head in a built layer: its floor, its per-bucket maxima and
 /// its entries, level by level in head order.
 fn head_of(
@@ -351,6 +372,16 @@ proptest! {
             .collect();
         let built = build(&contributions, &policy()).expect("build");
         let source = vec![place(dir.path(), &built.root.layers[0], &built.slices, &built.tiers)];
+        // The documents of the superfiles that stay which the built head
+        // kept: a merged head is cut from these, so none means none.
+        let (_, _, built_blocks, built_inline, _) =
+            head_of(&built.root.layers[0], &built.slices, &built.tiers);
+        let kept_of_rest = built_blocks
+            .iter()
+            .flat_map(|b| b.entries.iter())
+            .chain(built_inline.iter())
+            .filter(|e| e.superfile != 0)
+            .count();
         // Superfile 0 is gone; the rest keep their places, one lower.
         let ordinals: Vec<Option<u32>> = (0..superfiles.len() as u32)
             .map(|o| o.checked_sub(1))
@@ -365,6 +396,12 @@ proptest! {
                 },
             )
             .expect("merge");
+            // A head that kept only the dropped superfile's documents leaves
+            // the merged term without one, which claims nothing.
+            if !has_head(&merged.layer, &merged.slices) {
+                prop_assert_eq!(kept_of_rest, 0, "a head with survivors was dropped");
+                continue;
+            }
             let (floor, _, blocks, inline, _) = head_of(&merged.layer, &merged.slices, &merged.tiers);
             let held: BTreeSet<Doc> = blocks
                 .iter()
