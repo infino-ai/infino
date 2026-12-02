@@ -1037,9 +1037,11 @@ impl SupertableReader {
     /// and the tombstones alone. A lone `column IS NOT NULL` is the column's
     /// non-null rows, from each superfile's null count when those answer
     /// for every superfile ([`non_null_count`]), else from the range index
-    /// as any other predicate. `None` when a predicate is neither answered
-    /// so nor one interval on one range-indexed column nor the literal
-    /// `true`, or a superfile it keeps has no range index over the column.
+    /// as any other predicate. Any other predicate that rules out every
+    /// superfile by the manifest's statistics counts no row. `None` when a
+    /// predicate is neither answered so nor one interval on one
+    /// range-indexed column nor the literal `true`, or a superfile it keeps
+    /// has no range index over the column.
     fn count_where_from_index(&self, predicates: &[Expr]) -> Result<Option<Vec<u64>>, QueryError> {
         // One read of each superfile's deleted rows for every predicate, so
         // the counts agree with each other as one aggregate's would.
@@ -1067,6 +1069,38 @@ impl SupertableReader {
                 }
                 Ok::<_, QueryError>(())
             })?;
+        }
+        // A predicate the range index cannot count is still counted here when
+        // the manifest's statistics rule out every superfile for it: no row
+        // matches, and a statement would plan and run an aggregate to say so.
+        let mut ruled_out: Vec<(usize, Vec<Expr>)> = Vec::new();
+        for (at, (predicate, count)) in predicates.iter().zip(&known).enumerate() {
+            if count.is_none()
+                && !matches!(
+                    predicate,
+                    Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+                )
+                && provider.counted_range(predicate).is_none()
+            {
+                let filters = split_conjunction(predicate).into_iter().cloned().collect();
+                ruled_out.push((at, filters));
+            }
+        }
+        if !ruled_out.is_empty() {
+            let provider = &provider;
+            let none_match = self
+                .block_on(try_join_all(
+                    ruled_out
+                        .iter()
+                        .map(|(_, filters)| provider.rules_out_every_superfile(filters)),
+                ))
+                .map_err(QueryError::DataFusion)?;
+            if none_match.contains(&false) {
+                return Ok(None);
+            }
+            for (at, _) in &ruled_out {
+                known[*at] = Some(0);
+            }
         }
         let mut counted = Vec::with_capacity(predicates.len());
         for (predicate, count) in predicates.iter().zip(&known) {
@@ -2156,6 +2190,37 @@ mod tests {
         );
         assert_eq!(
             run_count(&table, "SELECT COUNT(*) FROM supertable WHERE rating > 100"),
+            0
+        );
+    }
+
+    /// A predicate the range index cannot count (an `OR`) is counted as no
+    /// row, with no statement, when the statistics rule out every superfile
+    /// for it, and as its statement counts it when they do not.
+    #[test]
+    fn count_where_counts_a_predicate_no_superfile_holds_as_zero() {
+        let table = rating_table(&[0, 5, 9, 10, 10, 20, 99]);
+        let reader = table.reader().expect("reader");
+        let outside = col("rating")
+            .gt(lit(100i64))
+            .or(col("rating").lt(lit(-1i64)));
+        let inside = col("rating").eq(lit(5i64)).or(col("rating").eq(lit(20i64)));
+        assert_eq!(
+            reader
+                .count_where(&[outside.clone(), inside.clone()])
+                .expect("count_where"),
+            vec![0, 2]
+        );
+        assert_eq!(
+            reader.count_where(&[outside]).expect("count_where"),
+            vec![0]
+        );
+        assert_eq!(reader.count_where(&[inside]).expect("count_where"), vec![2]);
+        assert_eq!(
+            run_count(
+                &table,
+                "SELECT COUNT(*) FROM supertable WHERE rating > 100 OR rating < -1"
+            ),
             0
         );
     }
