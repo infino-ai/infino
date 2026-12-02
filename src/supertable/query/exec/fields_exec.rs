@@ -159,8 +159,8 @@ impl TableFunctionImpl for Bm25FieldsFunc {
 
 /// One parsed `bm25_search_fields` call as a `TableProvider`; `scan` lowers
 /// to [`Bm25FieldsExec`].
-struct Bm25FieldsTable {
-    reader: Arc<SupertableReader>,
+pub(super) struct Bm25FieldsTable {
+    pub(super) reader: Arc<SupertableReader>,
     query: FieldsQuery,
     k: usize,
     scalar_schema: SchemaRef,

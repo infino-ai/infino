@@ -491,6 +491,15 @@ impl TableSchema {
             .collect()
     }
 
+    /// The analyzer of the full-text column named `column`, or `None` when
+    /// the column carries no full-text index.
+    pub(crate) fn fts_analyzer_for(&self, column: &str) -> Option<Analyzer> {
+        match &self.fields.iter().find(|f| f.name == column)?.index {
+            Some(ColumnIndex::Fts { analyzer, .. }) => Some(*analyzer),
+            _ => None,
+        }
+    }
+
     /// The analyzer chain of the full-text column named `column`, or `None`
     /// when the column carries no full-text index — the signal a search
     /// path uses to reject up front instead of failing deep in the scan.
@@ -1176,6 +1185,26 @@ mod tests {
         let json = plain.to_json();
         assert!(json["fields"][0].get("index").is_none());
         assert_eq!(TableSchema::from_json(&json).expect("decode"), plain);
+    }
+
+    /// A filter on a `pattern` index is refused when read, as on `keyword`.
+    #[test]
+    fn a_pattern_column_round_trips_by_name() {
+        let (user, _, _) = indexed();
+        let fts = vec![FtsConfig::new("title").analyzer(Analyzer::Pattern)];
+        let ts = TableSchema::from_options(&user, &fts, &[]);
+        let json = ts.to_json();
+        assert_eq!(json["fields"][0]["index"]["analyzer"], "pattern");
+        let back = TableSchema::from_json(&json).expect("decode");
+        assert_eq!(back, ts);
+        assert_eq!(
+            back.fts_tokenizer_for("title").expect("indexed").name(),
+            "pattern"
+        );
+        let mut filtered = json.clone();
+        filtered["fields"][0]["index"]["stemmer"] = Value::from("english");
+        let err = TableSchema::from_json(&filtered).expect_err("a filtered pattern index");
+        assert!(err.contains("pattern"), "{err}");
     }
 
     #[test]

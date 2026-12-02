@@ -42,19 +42,22 @@ use crate::{
     supertable::{
         error::QueryError,
         handle::SupertableReader,
-        query::exec::{
-            common::{Arity, arg_to_string},
-            fields_exec::{BM25_FIELDS_ARITY, BM25_FIELDS_UDTF, Bm25FieldsFunc},
-            fts_exec::{
-                BM25_PREFIX_SEARCH_ARITY, BM25_PREFIX_UDTF, BM25_SEARCH_ARITY, BM25_SEARCH_UDTF,
-                Bm25PrefixFunc, Bm25SearchFunc,
+        query::{
+            exec::{
+                common::{Arity, arg_to_string},
+                fields_exec::{BM25_FIELDS_ARITY, BM25_FIELDS_UDTF, Bm25FieldsFunc},
+                fts_exec::{
+                    BM25_PREFIX_SEARCH_ARITY, BM25_PREFIX_UDTF, BM25_SEARCH_ARITY,
+                    BM25_SEARCH_UDTF, Bm25PrefixFunc, Bm25SearchFunc,
+                },
+                hybrid_exec::{HYBRID_SEARCH_ARITY, HYBRID_SEARCH_UDTF, HybridSearchFunc},
+                match_exec::{
+                    EXACT_MATCH_ARITY, EXACT_MATCH_UDTF, ExactMatchFunc, TOKEN_MATCH_ARITY,
+                    TOKEN_MATCH_UDTF, TokenMatchFunc,
+                },
+                vector_exec::{VECTOR_SEARCH_ARITY, VECTOR_SEARCH_UDTF, VectorSearchFunc},
             },
-            hybrid_exec::{HYBRID_SEARCH_ARITY, HYBRID_SEARCH_UDTF, HybridSearchFunc},
-            match_exec::{
-                EXACT_MATCH_ARITY, EXACT_MATCH_UDTF, ExactMatchFunc, TOKEN_MATCH_ARITY,
-                TOKEN_MATCH_UDTF, TokenMatchFunc,
-            },
-            vector_exec::{VECTOR_SEARCH_ARITY, VECTOR_SEARCH_UDTF, VectorSearchFunc},
+            text_match::register_text_match,
         },
         schema::sql_schema,
     },
@@ -308,7 +311,7 @@ pub(crate) fn register_search_tvfs(
 ) {
     // `text_match`, the token match as a WHERE predicate, beside the
     // table functions it stands in for.
-    crate::supertable::query::text_match::register_text_match(ctx);
+    register_text_match(ctx);
     let resolver = Arc::new(TableResolver::new(conn, reads));
     ctx.register_udtf(
         BM25_SEARCH_UDTF,

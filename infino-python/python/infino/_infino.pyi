@@ -147,9 +147,12 @@ class IndexSpec:
     # 0.75); pass both or neither. The stored score bounds are built with them.
     # `analyzer` names the base tokenizer: `"standard"` (the default) splits
     # the text into lowercased words; `"keyword"` keeps each value as one
-    # whole term, case and all, and takes no stopwords or stemmer. The three
-    # analysis options are keyword-only and come after `b`, so existing
-    # positional calls keep their meaning.
+    # whole term, case and all; `"pattern"` splits at every run of
+    # characters outside [A-Za-z0-9_] and lowercases, as Lucene's pattern
+    # tokenizer with its default `\W+` does, so `www.Example.com` is `www`,
+    # `example`, `com`. `keyword` and `pattern` take no stopwords or stemmer.
+    # The three analysis options are keyword-only and come after `b`, so
+    # existing positional calls keep their meaning.
     def fts(
         self,
         column: str,

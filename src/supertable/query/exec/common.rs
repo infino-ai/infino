@@ -104,7 +104,10 @@ use crate::{
             candidate::{CandidatePlan, CandidateScope},
             df_object_store::{EXACT_MERGE_GAP_BYTES, merged_within},
             dispatch::{ReplanFuture, fanout_with_ordered, tombstone_deny_set},
-            exec::metered_exec::MeteredExec,
+            exec::{
+                fields_exec::Bm25FieldsTable, fts_exec::Bm25Table, hybrid_exec::HybridSearchTable,
+                match_exec::MatchTable, metered_exec::MeteredExec, vector_exec::VectorSearchTable,
+            },
             read_ahead::BUDGET_SHARE_PERCENT,
             superfile_reader::superfile_reader,
             vector::row_id_from_manifest_entry,
@@ -282,6 +285,23 @@ pub(crate) fn scope_to_call(
         inner: provider,
         plan,
     }))
+}
+
+/// The table a search table function's scan reads, when `provider` is one
+/// of the search functions' providers (the scan [`scope_to_call`] plans).
+pub(crate) fn searched_reader(provider: &dyn TableProvider) -> Option<&SupertableReader> {
+    let reader = if let Some(table) = provider.downcast_ref::<Bm25Table>() {
+        &table.reader
+    } else if let Some(table) = provider.downcast_ref::<MatchTable>() {
+        &table.reader
+    } else if let Some(table) = provider.downcast_ref::<Bm25FieldsTable>() {
+        &table.reader
+    } else if let Some(table) = provider.downcast_ref::<VectorSearchTable>() {
+        &table.reader
+    } else {
+        &provider.downcast_ref::<HybridSearchTable>()?.reader
+    };
+    Some(reader)
 }
 
 /// One search table-function call with a scan of its own; built by

@@ -90,8 +90,8 @@ impl FtsField {
         }
     }
 
-    /// Set the column's base tokenizer: `"standard"` (the default) or
-    /// `"keyword"`. `create_table` refuses any other name.
+    /// Set the column's base tokenizer: `"standard"` (the default),
+    /// `"keyword"` or `"pattern"`. `create_table` refuses any other name.
     ///
     /// `keyword` indexes each value as one term, exactly as written. It
     /// does not split, lowercase or trim, so `Foo`, `foo` and `foo.` are
@@ -101,6 +101,16 @@ impl FtsField {
     /// [`stemmer`](FtsField::stemmer). A value is at most 32,766 bytes, the
     /// same limit as Lucene. An append with a longer value is refused whole
     /// with [`SchemaError::KeywordTooLong`](crate::SchemaError::KeywordTooLong).
+    ///
+    /// `pattern` is Lucene's default pattern analyzer: it splits the text
+    /// at every run of characters outside `[A-Za-z0-9_]` and lowercases each
+    /// piece, as Lucene's `pattern` tokenizer (pattern `\W+`) with a
+    /// `lowercase` filter does. So `www.Example.com` is `www`, `example` and
+    /// `com`. Use it for host names, URIs and paths. As in Java, `\W` is
+    /// ASCII-only, so `Café` is `caf`. A run of any length is one token, as
+    /// in Lucene; an append with a run over 32,766 bytes is refused with
+    /// [`SchemaError::PatternTermTooLong`](crate::SchemaError::PatternTermTooLong).
+    /// It takes no stopwords or stemmer, and no other pattern setting.
     pub fn analyzer(mut self, name: impl Into<String>) -> Self {
         let name = name.into();
         match Analyzer::from_name(&name) {
@@ -520,16 +530,17 @@ impl IndexSpec {
     }
 
     /// Refuses an FTS column that names an unknown analyzer, or a
-    /// `keyword` column with stopwords or a stemmer. Every path that builds
-    /// a table from a spec runs this first.
+    /// `keyword` or `pattern` column with stopwords or a stemmer. Every
+    /// path that builds a table from a spec runs this first.
     pub(crate) fn check_analyzers(&self) -> Result<(), InfinoError> {
         for f in &self.fts {
             if let Some(name) = &f.unknown_analyzer {
                 return Err(InfinoError::Config(format!(
                     "FTS column {:?}: unsupported analyzer {name:?}; the analyzers are \
-                     {STANDARD_TOKENIZER:?} and {:?}",
+                     {STANDARD_TOKENIZER:?}, {:?} and {:?}",
                     f.column,
-                    Analyzer::Keyword.as_str()
+                    Analyzer::Keyword.as_str(),
+                    Analyzer::Pattern.as_str()
                 )));
             }
             check_chain(f.analyzer, f.stopwords, f.stemmer).map_err(|reason| {
@@ -703,5 +714,18 @@ mod tests {
         );
         spec.check_analyzers().expect("the later name wins");
         assert_eq!(spec.fts_analyzers(), vec![Analyzer::Keyword]);
+
+        let spec = IndexSpec::new().fts(FtsField::new("host").analyzer("pattern"));
+        spec.check_analyzers().expect("pattern is shipped");
+        assert_eq!(spec.fts_analyzers(), vec![Analyzer::Pattern]);
+        let err = IndexSpec::new()
+            .fts(
+                FtsField::new("host")
+                    .analyzer("pattern")
+                    .stemmer(Stemmer::English),
+            )
+            .check_analyzers()
+            .expect_err("a filtered pattern column");
+        assert!(err.to_string().contains("pattern"), "{err}");
     }
 }

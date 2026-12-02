@@ -5987,8 +5987,8 @@ fn adapt_batch(
 /// `{"name":"<escaped>","field_id":<n>,"tokenizer":"standard","k1":<f>,"b":<f>}`.
 /// `field_id` is the column's stable id, omitted when the builder's
 /// schema was never stamped; readers then resolve the column by name.
-/// `tokenizer` names the column's base analyzer, `standard` or
-/// `keyword`. A reader that does not know the name refuses the file, so
+/// `tokenizer` names the column's base analyzer, `standard`, `keyword` or
+/// `pattern`. A reader that does not know the name refuses the file, so
 /// it never queries terms split a different way. A stopword set and a
 /// stemmer ride as
 /// `"stopwords"` / `"stemmer"`, each emitted only when set; the reader
@@ -6975,6 +6975,24 @@ mod tests {
             ),
             "body records its filters: {s}"
         );
+    }
+
+    /// A reader that does not know `pattern` must refuse the file, not read
+    /// the column as `standard`, so the name is recorded.
+    #[test]
+    fn fts_columns_json_records_a_pattern_column_by_name() {
+        let cols = vec![
+            FtsConfig::new("host").analyzer(Analyzer::Pattern),
+            FtsConfig::new("tag").analyzer(Analyzer::Keyword),
+        ];
+        let s = fts_columns_json(&cols, |_| None);
+        assert!(
+            s.contains(
+                r#"{"name":"host","tokenizer":"pattern","k1":1.2,"b":0.75,"analysis_revision":1}"#
+            ),
+            "{s}"
+        );
+        assert!(s.contains(r#""name":"tag","tokenizer":"keyword""#), "{s}");
     }
 
     /// The stored field appears only on index-only columns, and a mixed

@@ -136,7 +136,7 @@ use crate::{
         query::{
             fts::{IndexedSuperfile, PlanLocations, memos_from_plan_locations},
             prune::PruneLeaf,
-            text_match::{TextMatchMode, TextQuery, text_match_call},
+            text_match::{TextMatchCall, TextMatchMode, TextQuery, text_match_call},
         },
         schema::FieldId,
     },
@@ -1877,9 +1877,10 @@ fn read_children(
 /// call: one whole-token leaf per query word, under `AND` for `'and'` and
 /// `OR` for `'or'`, or one [`ExactText`] leaf when the query holds a
 /// phrase. `None` when it is no such call, the table's schema does
-/// not index its column by `standard` (the function's own analyzer, so the
-/// postings agree with it), or its query holds no token (no row matches;
-/// the function says so row by row).
+/// not index its column by the call's own analyzer (`standard`, or the
+/// `pattern` a call on a `pattern` column is bound to, so the postings
+/// agree with it), or its query holds no token (no row matches; the
+/// function says so row by row).
 ///
 /// The column is taken from the schema, not from the FTS columns the table
 /// was created with, so a text column added later is answered too. A
@@ -1890,8 +1891,13 @@ fn exact_text_match(
     filter: &Expr,
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
 ) -> Option<ExactFilter> {
-    let (column, query, mode) = text_match_call(filter)?;
-    if resolve(&column)?.name() != STANDARD_TOKENIZER {
+    let TextMatchCall {
+        column,
+        query,
+        mode,
+        analyzer,
+    } = text_match_call(filter)?;
+    if resolve(&column)?.name() != analyzer.as_str() {
         return None;
     }
     if !query.phrases.is_empty() {

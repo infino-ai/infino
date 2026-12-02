@@ -743,11 +743,14 @@ mod tests {
                 .stemmer(Stemmer::English),
         );
         let keyword = hash_of(FtsConfig::new("title").analyzer(Analyzer::Keyword));
+        let pattern = hash_of(FtsConfig::new("title").analyzer(Analyzer::Pattern));
+        assert_ne!(keyword, pattern, "keyword and pattern hold different terms");
         for (label, h) in [
             ("stopwords", &stopped),
             ("stemmer", &stemmed),
             ("both", &both),
             ("keyword", &keyword),
+            ("pattern", &pattern),
         ] {
             assert_ne!(
                 &plain, h,
@@ -781,12 +784,23 @@ mod tests {
             PINNED_STANDARD_COLUMN_HASH,
             "the hash of a standard column moved"
         );
+        // Adding an analyzer must not move an existing table's hash.
+        assert_eq!(
+            keyword.to_hex(),
+            PINNED_KEYWORD_COLUMN_HASH,
+            "the hash of a keyword column moved"
+        );
     }
 
     /// `creation_record_hash` of a one-column `standard` table under
     /// [`time_range`], computed before the keyword analyzer existed.
     const PINNED_STANDARD_COLUMN_HASH: &str =
         "f98420f6fa02140eb28a7e6999dfd0066b7452d2fef3b3d3a3136311f1e364bb";
+
+    /// `creation_record_hash` of a one-column `keyword` table under
+    /// [`time_range`], computed before the pattern analyzer existed.
+    const PINNED_KEYWORD_COLUMN_HASH: &str =
+        "3f4c345843fa7f4a6b5cb5de81bfa93fc7c9f2ed413e401de3b5e353b001c20e";
 
     #[test]
     fn options_hash_mismatch_is_error_impl() {

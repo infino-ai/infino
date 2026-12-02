@@ -123,6 +123,7 @@ use crate::{
             provider::{SupertableProvider, TABLE_NAME, view_string_schema},
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
+            text_match::{BindTextMatch, register_text_match},
         },
         reader_cache::disk::ForegroundQueryGuard,
         schema::sql_schema,
@@ -580,6 +581,9 @@ pub(crate) fn sql_session_context(
     ctx.add_optimizer_rule(Arc::new(CoveredAggregateRewrite::default()));
     ctx.add_optimizer_rule(Arc::new(RangeTopK));
     ctx.add_optimizer_rule(Arc::new(MatchTopK));
+    // Each `text_match` call split by the analyzer of the column it reads,
+    // before the optimizer pushes it into a scan.
+    ctx.add_analyzer_rule(Arc::new(BindTextMatch));
     // JSON accessors for text columns that hold a JSON document. Scalar
     // functions belong to the session, not to a table, so every copy of a
     // template carries them.
@@ -1221,7 +1225,7 @@ impl SupertableReader {
         // Unranked token / exact match TVFs (siblings of bm25_search).
         register_match(&ctx, Arc::clone(&reader), schemas.scalar().clone());
         // `text_match`, the token match as a WHERE predicate.
-        crate::supertable::query::text_match::register_text_match(&ctx);
+        register_text_match(&ctx);
         register_hybrid_search(&ctx, Arc::clone(&reader), schemas.scalar().clone());
 
         Ok(ctx)
