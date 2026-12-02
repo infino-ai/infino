@@ -3768,6 +3768,35 @@ mod tests {
         );
     }
 
+    /// A `text_match` call follows a column that passes an `unnest` beside
+    /// it unchanged; the unnested column itself keeps `standard`.
+    #[test]
+    fn text_match_follows_a_column_that_passes_an_unnest_unchanged() {
+        let (conn, _dir) = storage_conn();
+        analyzed_table(
+            &conn,
+            "p",
+            FtsField::new("kw").analyzer("pattern"),
+            &PATTERN_HOSTS,
+        );
+        let sql = |statement: &str| kw_values(&conn.query_sql(statement).expect(statement));
+        let matching = sql("SELECT kw FROM p WHERE text_match(kw, 'www')");
+        assert!(!matching.is_empty(), "the fixture holds `www`");
+        let beside = sql("SELECT kw FROM (SELECT kw, unnest([1, 2]) AS n FROM p) q \
+             WHERE text_match(kw, 'www')");
+        assert_eq!(
+            beside.len(),
+            matching.len() * 2,
+            "each matching row, once per unnested value"
+        );
+        assert!(
+            sql("SELECT kw FROM (SELECT unnest([kw]) AS kw FROM p) q \
+                 WHERE text_match(kw, 'www')")
+            .is_empty(),
+            "an unnested column keeps standard"
+        );
+    }
+
     /// A kept statement's `text_match` is bound again on each run: after the
     /// table is created again with the column indexed by `standard` instead
     /// of `pattern`, the kept statement answers as a fresh one does.

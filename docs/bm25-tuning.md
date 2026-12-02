@@ -385,10 +385,11 @@ finds it and the phrase `"example com"` matches it. On a `pattern` column:
   names the column and the setting. A custom pattern, flags, keeping case
   or a capture group cannot be declared; use `standard` or `keyword`, or
   split the text before it is appended.
-- **A query runs through the same split.** `bm25_search`, phrases,
-  `token_match` and prefix search all split and lowercase the query as
-  the index was split, so `Example.COM` asks for `example` and `com`. A
-  prefix is lowercased, so `EXA` finds `example`. `exact_match` still
+- **A query runs through the same split.** `bm25_search`, phrases and
+  `token_match` all split and lowercase the query as the index was
+  split, so `Example.COM` asks for `example` and `com`. A prefix is
+  lowercased but not split: `EXA` finds `example`, and `WWW.EXA` finds
+  nothing. `exact_match` still
   compares whole values; it uses the `pattern` terms only to find the
   rows to compare.
 - **So does `text_match`.** On a `pattern` column, the SQL function

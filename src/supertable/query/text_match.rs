@@ -552,8 +552,20 @@ fn column_analyzer(plan: &LogicalPlan, column: &Column) -> Option<Analyzer> {
                 _ => None,
             }
         }
-        // An unnested column keeps its name, not its values.
-        LogicalPlan::Unnest(_) => None,
+        // An unnested column keeps its name, not its values; a column beside
+        // it passes through with its values unchanged.
+        LogicalPlan::Unnest(unnest) => {
+            let source = *unnest.dependency_indices.get(index)?;
+            let unnested = unnest
+                .list_type_columns
+                .iter()
+                .any(|(list, _)| *list == source)
+                || unnest.struct_type_columns.contains(&source);
+            if unnested {
+                return None;
+            }
+            column_analyzer(&unnest.input, &input_column(&unnest.input, source))
+        }
         _ => column_analyzer_in(plan.inputs(), column),
     }
 }
