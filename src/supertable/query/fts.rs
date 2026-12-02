@@ -3180,7 +3180,8 @@ impl SupertableReader {
         };
         // Expansion matches the dictionary's bytes, and the term-range
         // prune compares the same bytes, so both see one prefix: lowercased,
-        // except on a keyword column, whose terms keep their case.
+        // except on a keyword column, whose terms keep their case. A
+        // `pattern` term is ASCII, so the ASCII fold matches it too.
         let prefix = match tokenizer.name() {
             KEYWORD_TOKENIZER => prefix.as_bytes().to_vec(),
             _ => prefix.to_ascii_lowercase().into_bytes(),

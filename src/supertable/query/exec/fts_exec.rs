@@ -229,8 +229,8 @@ impl TableFunctionImpl for Bm25PrefixFunc {
 
 /// One parsed BM25 invocation as a `TableProvider`. `scan` lowers to
 /// [`Bm25Exec`]; the TVF's `k` is the top-k bound.
-struct Bm25Table {
-    reader: Arc<SupertableReader>,
+pub(super) struct Bm25Table {
+    pub(super) reader: Arc<SupertableReader>,
     column: String,
     query: Bm25Query,
     k: usize,

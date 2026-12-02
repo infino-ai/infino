@@ -4,6 +4,7 @@ pub use infino::arrow_schema
 pub use infino::serde_json
 #[non_exhaustive] pub enum infino::Analyzer
 pub infino::Analyzer::Keyword
+pub infino::Analyzer::Pattern
 pub infino::Analyzer::Standard
 impl core::clone::Clone for infino::Analyzer
 pub fn infino::Analyzer::clone(&self) -> Self
@@ -427,6 +428,10 @@ pub infino::SchemaError::NullInNonNullable::column: alloc::string::String
 pub infino::SchemaError::PathShadowsColumn
 pub infino::SchemaError::PathShadowsColumn::column: alloc::string::String
 pub infino::SchemaError::PathShadowsColumn::path: alloc::string::String
+pub infino::SchemaError::PatternTermTooLong
+pub infino::SchemaError::PatternTermTooLong::column: alloc::string::String
+pub infino::SchemaError::PatternTermTooLong::len: usize
+pub infino::SchemaError::PatternTermTooLong::max: usize
 pub infino::SchemaError::SchemaConflict
 pub infino::SchemaError::SchemaConflict::current: u32
 pub infino::SchemaError::SchemaConflict::expected: u32

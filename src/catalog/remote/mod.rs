@@ -270,8 +270,8 @@ impl RemoteCatalog {
 }
 
 /// The hosted service builds only `standard` indexes. A service that does
-/// not know `keyword` could build the column as `standard`, and then every
-/// query would look up whole values among split words. So refuse here.
+/// not know `keyword` or `pattern` could build the column as `standard`,
+/// and queries would then miss terms split another way. So refuse here.
 fn only_standard_analyzers(
     analyzers: impl IntoIterator<Item = Analyzer>,
 ) -> Result<(), InfinoError> {

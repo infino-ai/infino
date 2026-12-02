@@ -213,8 +213,8 @@ impl TableFunctionImpl for ExactMatchFunc {
 
 /// One parsed match invocation as a `TableProvider`. `scan` lowers to
 /// [`MatchExec`].
-struct MatchTable {
-    reader: Arc<SupertableReader>,
+pub(super) struct MatchTable {
+    pub(super) reader: Arc<SupertableReader>,
     column: String,
     query: MatchQuery,
     scalar_schema: SchemaRef,
