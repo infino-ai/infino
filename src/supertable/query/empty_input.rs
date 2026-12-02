@@ -22,13 +22,24 @@
 //! that make rows from no input are left alone: an aggregate without
 //! `GROUP BY` still returns its one row (`COUNT(*)` of nothing is 0), and
 //! a join is left as DataFusion planned it.
+//!
+//! [`ruled_out_selection`] goes further for the commonest such statement, a
+//! selection from one table: its filters, read against the manifest's
+//! statistics before the statement is optimized, can rule out every
+//! superfile, and then the statement returns no row whatever the optimizer
+//! and the physical planner would make of it. Planning those is most of
+//! what such a statement costs once its scan reads nothing, so the caller
+//! answers it as no rows of the statement's own columns instead.
 
 use std::sync::Arc;
 
+use arrow_schema::SchemaRef;
 use datafusion::{
-    common::tree_node::{Transformed, TreeNode},
+    common::tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     config::ConfigOptions,
     error::Result as DfResult,
+    execution::session_state::SessionState,
+    logical_expr::{Expr, LogicalPlan, utils::split_conjunction},
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
         ExecutionPlan, ExecutionPlanProperties,
@@ -43,6 +54,8 @@ use datafusion::{
         union::UnionExec,
     },
 };
+
+use crate::supertable::query::{covered_agg::supertable_provider, provider::SupertableProvider};
 
 /// Rule name, as DataFusion lists it in `EXPLAIN VERBOSE`.
 const RULE_NAME: &str = "EmptyInputPlan";
@@ -102,11 +115,66 @@ fn returns_no_rows_on_empty_inputs(plan: &dyn ExecutionPlan) -> bool {
         || plan.downcast_ref::<UnionExec>().is_some()
 }
 
+/// The columns `plan` returns when it is a selection from one table that
+/// returns no row: a plan of projections, filters, sorts, limits and
+/// aliases over one scan of a catalog table, no other relation, whose
+/// filters right over the scan rule out every superfile by the manifest's
+/// statistics. `None` for any other plan, or when a superfile is kept.
+///
+/// A filter higher up is not read: a projection under it may have given
+/// another column the name a table column has. The columns are the
+/// analyzed plan's, which already carry the output types the optimizer
+/// would leave (string views widened back), as the planned statement's do.
+pub(crate) async fn ruled_out_selection(
+    plan: &LogicalPlan,
+    state: &SessionState,
+) -> DfResult<Option<SchemaRef>> {
+    let mut scans: Vec<SupertableProvider> = Vec::new();
+    let mut filters: Vec<Expr> = Vec::new();
+    let mut selection = true;
+    plan.apply_with_subqueries(|node| {
+        match node {
+            LogicalPlan::Projection(_)
+            | LogicalPlan::Limit(_)
+            | LogicalPlan::Sort(_)
+            | LogicalPlan::SubqueryAlias(_) => {}
+            LogicalPlan::Filter(filter) => {
+                if matches!(filter.input.as_ref(), LogicalPlan::TableScan(_)) {
+                    filters.extend(split_conjunction(&filter.predicate).into_iter().cloned());
+                }
+            }
+            LogicalPlan::TableScan(scan) => match supertable_provider(&scan.source) {
+                Some(provider) => {
+                    scans.push(provider.share());
+                    filters.extend(scan.filters.iter().cloned());
+                }
+                None => selection = false,
+            },
+            _ => selection = false,
+        }
+        Ok(if selection {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Stop
+        })
+    })?;
+    let [provider] = &scans[..] else {
+        return Ok(None);
+    };
+    if !selection || filters.is_empty() || !provider.rules_out_every_superfile(&filters).await? {
+        return Ok(None);
+    }
+    let analyzed =
+        state
+            .analyzer()
+            .execute_and_check(plan.clone(), state.config_options(), |_, _| {})?;
+    Ok(Some(Arc::clone(analyzed.schema().inner())))
+}
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Array, Int64Array, RecordBatch};
+    use arrow_array::{Array, Int64Array, LargeStringArray, RecordBatch};
     use arrow_schema::{DataType, Field, Schema, SchemaRef};
     use datafusion::{
         config::ConfigOptions,
@@ -214,16 +282,23 @@ mod tests {
     }
 
     /// A table of one `Int64` column `n` holding `0..ROWS`.
+    /// A table `numbers` of an `Int64` column `n` holding `0..ROWS` and a
+    /// string column `name` holding each number spelled out.
     fn numbers() -> Connection {
         let conn = connect("memory://").expect("connect");
-        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("name", DataType::LargeUtf8, true),
+        ]));
         let table = conn
             .create_table("numbers", Arc::clone(&schema), IndexSpec::new())
             .expect("create");
         let values = Int64Array::from((0..ROWS).collect::<Vec<_>>());
+        let names = LargeStringArray::from((0..ROWS).map(|n| format!("n{n}")).collect::<Vec<_>>());
         table
             .append(
-                &RecordBatch::try_new(schema, vec![Arc::new(values)]).expect("batch"),
+                &RecordBatch::try_new(schema, vec![Arc::new(values), Arc::new(names)])
+                    .expect("batch"),
                 None,
             )
             .expect("append");
@@ -278,5 +353,51 @@ mod tests {
             .query_sql(&format!("SELECT n FROM numbers WHERE n = {SOME_ROW}"))
             .expect("match");
         assert_eq!(rows(&one), 1, "a row a superfile holds is still found");
+    }
+
+    /// A selection whose filters rule out every superfile is answered as no
+    /// rows of the columns the planned statement returns: the same names and
+    /// types as a selection that plans, reads and finds nothing.
+    #[test]
+    fn a_ruled_out_selection_returns_the_statement_columns() {
+        let conn = numbers();
+        let columns = "n, name, n * 2 AS twice";
+        let ruled_out = conn
+            .query_sql(&format!(
+                "SELECT {columns} FROM numbers WHERE n > {PAST_EVERY_ROW} ORDER BY n LIMIT 10"
+            ))
+            .expect("ruled out");
+        // An expression the statistics do not read: every superfile is kept,
+        // the statement is planned and its scan finds nothing.
+        let planned = conn
+            .query_sql(&format!(
+                "SELECT {columns} FROM numbers WHERE n + 0 > {PAST_EVERY_ROW} ORDER BY n LIMIT 10"
+            ))
+            .expect("planned");
+        assert_eq!(rows(&ruled_out), 0);
+        assert_eq!(rows(&planned), 0);
+        let fields = |batches: &[RecordBatch]| {
+            batches[0]
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fields(&ruled_out), fields(&planned));
+    }
+
+    /// Only the filters right over the scan are read: one over a projection
+    /// that gives another value a table column's name is not mistaken for a
+    /// filter on that column.
+    #[test]
+    fn a_filter_over_a_renamed_column_is_not_read_as_the_table_column() {
+        let conn = numbers();
+        let shifted = conn
+            .query_sql(&format!(
+                "SELECT n FROM (SELECT n + {PAST_EVERY_ROW} AS n FROM numbers) WHERE n > {PAST_EVERY_ROW}"
+            ))
+            .expect("shifted");
+        assert_eq!(rows(&shifted) as i64, ROWS - 1, "every row but 0");
     }
 }

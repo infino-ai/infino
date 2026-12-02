@@ -51,6 +51,7 @@ use datafusion::{
     },
     execution::{context::SQLOptions, session_state::SessionState},
     logical_expr::{BinaryExpr, Operator},
+    physical_plan::{ExecutionPlan, empty::EmptyExec},
     prelude::{Expr, SessionContext},
     sql::{
         parser::{DFParserBuilder, Statement as DFStatement},
@@ -158,6 +159,7 @@ use crate::{
         options::SupertableOptions,
         query::{
             covered_agg::prepare_aggregate_inputs,
+            empty_input::ruled_out_selection,
             exec::common::{collect_plan_metered, run_within_process_limit},
             sql::{KeptTables, SessionTemplate, StatementPlans},
         },
@@ -1602,6 +1604,17 @@ impl Connection {
                         .inner
                         .statement_plans
                         .keep(&statement_text, kept_tables, &plan);
+                }
+
+                // A selection whose filters rule out every superfile returns
+                // no row however it is planned: it is answered as no rows of
+                // its own columns, with no optimizing or physical planning.
+                if let Some(columns) = ruled_out_selection(&plan, &planner_ctx.state())
+                    .await
+                    .map_err(|e| datafusion_planning_error(&e))?
+                {
+                    let none: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(columns));
+                    return Ok::<_, InfinoError>((planner_ctx.task_ctx(), none));
                 }
 
                 // An aggregate's inputs are read before optimization (parts,

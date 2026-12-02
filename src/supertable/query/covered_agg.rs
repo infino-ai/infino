@@ -538,7 +538,7 @@ fn single_grouped_column(node: &LogicalPlan) -> Option<&str> {
 }
 
 /// Our provider behind `source`, when it is one.
-fn supertable_provider(source: &Arc<dyn TableSource>) -> Option<&SupertableProvider> {
+pub(crate) fn supertable_provider(source: &Arc<dyn TableSource>) -> Option<&SupertableProvider> {
     source
         .downcast_ref::<DefaultTableSource>()?
         .table_provider
