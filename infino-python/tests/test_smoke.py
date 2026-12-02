@@ -84,6 +84,22 @@ def test_fts_standard_analyzer_keeps_non_ascii():
     assert tbl.bm25_search("title", "café", 10).num_rows == 1
 
 
+def test_fts_pattern_analyzer_splits_host_names():
+    db = infino.connect("memory://")
+    tbl = db.create_table(
+        "hosts", _title_schema(), infino.IndexSpec().fts("title", analyzer="pattern")
+    )
+    tbl.append(_title_batch(["www.Example.com", "api.other.org"]))
+    hits = tbl.bm25_search("title", "example", 10, projection=["title"])
+    assert hits.column("title").to_pylist() == ["www.Example.com"]
+    with pytest.raises(ValueError, match="pattern"):
+        db.create_table(
+            "filtered",
+            _title_schema(),
+            infino.IndexSpec().fts("title", analyzer="pattern", stemmer="english"),
+        )
+
+
 def test_bm25_params_declared_and_overridden():
     # `k1` / `b` declared on the column, and the same pair reached by
     # overriding a default table at query time, must rank identically —

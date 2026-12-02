@@ -1428,6 +1428,8 @@ impl Connection {
                     names,
                     reads_data: reads_table_data(&statement),
                     statistics: uses_statistics(&statement),
+                    declared_types: describes_table(&statement)
+                        || references_information_schema(&refs),
                 };
                 (Some(statement), refs, tables)
             }
@@ -1444,7 +1446,10 @@ impl Connection {
             .filter(|_| tables.reads_data)
             .map(|stats| Arc::new(search_tvf::TableReads::new(Arc::clone(stats))));
 
-        let statistics = tables.statistics;
+        let registration = Registration {
+            statistics: tables.statistics,
+            declared_types: tables.declared_types,
+        };
         let mut seen = HashSet::new();
         let mut handles: Vec<SupertableHandle> = Vec::new();
         let mut registered: Vec<String> = Vec::new();
@@ -1454,7 +1459,7 @@ impl Connection {
                 continue;
             }
             if let Some(table) = self
-                .open_and_register_cancellable(&ctx, &name, cancel, statistics)
+                .open_and_register_cancellable(&ctx, &name, cancel, registration)
                 .map_err(|e| e.with_context("query_sql", None))?
             {
                 // A relation the statement names and the catalog holds:
@@ -1484,7 +1489,7 @@ impl Connection {
                 .filter(|name| seen.insert(name.clone()))
                 .collect();
             handles.extend(
-                self.open_and_register_all(&ctx, &names, cancel, statistics)
+                self.open_and_register_all(&ctx, &names, cancel, registration)
                     .map_err(|e| e.with_context("query_sql", None))?,
             );
         }
@@ -1709,23 +1714,25 @@ impl Connection {
         ctx: &SessionContext,
         name: &str,
         cancel: &QueryCancel,
-        statistics: bool,
+        registration: Registration,
     ) -> Result<Option<SupertableHandle>, InfinoError> {
         cancel.check()?;
         // A memory catalog opens without reading storage, and a hosted one
         // never opens tables here.
         let CatalogStore::Storage { handles, .. } = &self.inner.store else {
-            return self.open_and_register(ctx, name, statistics);
+            return self.open_and_register(ctx, name, registration);
         };
-        if let Some(table) = live_handle(handles, name).filter(|t| ready(t, statistics)) {
-            return register(table, ctx, name);
+        if let Some(table) =
+            live_handle(handles, name).filter(|t| ready(t, registration.statistics))
+        {
+            return register(table, ctx, name, registration.declared_types);
         }
         let Ok(slot) = CANCELLABLE_OPENS.try_acquire() else {
-            return self.open_and_register(ctx, name, statistics);
+            return self.open_and_register(ctx, name, registration);
         };
         // The SQL provider takes the query's work counters from the thread
         // that registers it (`op_stats::current`), so they move with the open.
-        let opened = self.open_on_pool(ctx, name, slot, op_stats::current(), statistics);
+        let opened = self.open_on_pool(ctx, name, slot, op_stats::current(), registration);
         bridge_on_runtime(cancel.unless_cancelled(opened), &shared_io_runtime())
     }
 
@@ -1738,7 +1745,7 @@ impl Connection {
         name: &str,
         slot: SemaphorePermit<'static>,
         collector: Option<Arc<OpStatsCollector>>,
-        statistics: bool,
+        registration: Registration,
     ) -> impl Future<Output = Result<Option<SupertableHandle>, InfinoError>> + use<> {
         let conn = self.clone();
         let session = ctx.clone();
@@ -1746,7 +1753,7 @@ impl Connection {
         let opening = shared_io_runtime().spawn_blocking(carry_span(move || {
             let _slot = slot;
             op_stats::attached(collector, || {
-                conn.open_and_register(&session, &table, statistics)
+                conn.open_and_register(&session, &table, registration)
             })
         }));
         async {
@@ -1771,14 +1778,14 @@ impl Connection {
         ctx: &SessionContext,
         names: &[String],
         cancel: &QueryCancel,
-        statistics: bool,
+        registration: Registration,
     ) -> Result<Vec<SupertableHandle>, InfinoError> {
         cancel.check()?;
         let CatalogStore::Storage { handles, .. } = &self.inner.store else {
             // These opens read no storage, so one by one costs nothing.
             let mut tables = Vec::new();
             for name in names {
-                tables.extend(self.open_and_register(ctx, name, statistics)?);
+                tables.extend(self.open_and_register(ctx, name, registration)?);
             }
             return Ok(tables);
         };
@@ -1787,15 +1794,16 @@ impl Connection {
             .map(|(index, name)| {
                 let collector = collector.clone();
                 async move {
-                    let warm = live_handle(handles, name).filter(|t| ready(t, statistics));
+                    let warm =
+                        live_handle(handles, name).filter(|t| ready(t, registration.statistics));
                     let opened = match warm {
-                        Some(table) => register(table, ctx, name)?,
+                        Some(table) => register(table, ctx, name, registration.declared_types)?,
                         None => {
                             let slot = CANCELLABLE_OPENS
                                 .acquire()
                                 .await
                                 .expect("invariant: the open slots are never closed");
-                            self.open_on_pool(ctx, name, slot, collector, statistics)
+                            self.open_on_pool(ctx, name, slot, collector, registration)
                                 .await?
                         }
                     };
@@ -1818,10 +1826,10 @@ impl Connection {
         &self,
         ctx: &SessionContext,
         name: &str,
-        statistics: bool,
+        registration: Registration,
     ) -> Result<Option<SupertableHandle>, InfinoError> {
-        match self.open_table_handle_for(name, statistics) {
-            Ok(table) => register(table, ctx, name),
+        match self.open_table_handle_for(name, registration.statistics) {
+            Ok(table) => register(table, ctx, name, registration.declared_types),
             Err(InfinoError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -2010,12 +2018,42 @@ fn register(
     table: SupertableHandle,
     ctx: &SessionContext,
     name: &str,
+    declared_types: bool,
 ) -> Result<Option<SupertableHandle>, InfinoError> {
-    match table.register_into(ctx, name).map_err(InfinoError::from) {
+    match table
+        .register_into(ctx, name, declared_types)
+        .map_err(InfinoError::from)
+    {
         Ok(_) => Ok(Some(table)),
         Err(InfinoError::NotFound(_)) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// What a statement needs of each table it registers: per-column statistics
+/// (`statistics`), and the column types the table declares in place of the
+/// string views the scan reads (`declared_types`, for a statement that shows
+/// the columns).
+#[derive(Clone, Copy, Debug)]
+struct Registration {
+    statistics: bool,
+    declared_types: bool,
+}
+
+/// Whether `statement` is a `DESCRIBE`, which lists a table's columns and
+/// their types.
+///
+/// The scan reads a string column without a full-text index as a string
+/// view, and query results convert it back. A statement that lists columns
+/// would show that internal type instead of the one the table declares, so
+/// its tables are registered with their declared types. It reads no rows, so
+/// the faster comparisons the views buy are not needed.
+fn describes_table(statement: &DFStatement) -> bool {
+    matches!(
+        statement,
+        DFStatement::Statement(statement)
+            if matches!(statement.as_ref(), SqlStatement::ExplainTable { .. })
+    )
 }
 
 /// Schema name DataFusion exposes its introspection views under.
@@ -2675,6 +2713,13 @@ mod tests {
 
     const TOP_K: usize = 10;
 
+    /// How a query that reads its tables registers them: with statistics, and
+    /// planning against the scan's string views.
+    const QUERY_REGISTRATION: Registration = Registration {
+        statistics: true,
+        declared_types: false,
+    };
+
     /// Total rows across the materialized search batches.
     fn n_rows(batches: &[RecordBatch]) -> usize {
         batches.iter().map(|b| b.num_rows()).sum()
@@ -3210,9 +3255,10 @@ mod tests {
     /// space and slashes, the empty string, and non-ASCII.
     const KEYWORD_VALUES: [&str; 6] = ["Foo", "foo", "foo.", "/a/b c", "", "Café ☕"];
 
-    /// A table with the same text in a `keyword` column and a `standard`
-    /// one, written as two files, each holding every value and a null.
-    fn keyword_table(conn: &Connection, name: &str) -> Supertable {
+    /// A table with `values` in column `kw`, indexed as `kw` declares, and
+    /// in a `standard` column `body`. Written as two files, each holding
+    /// every value and a null.
+    fn analyzed_table(conn: &Connection, name: &str, kw: FtsField, values: &[&str]) -> Supertable {
         let schema = Arc::new(Schema::new(vec![
             Field::new("kw", DataType::LargeUtf8, true),
             Field::new("body", DataType::LargeUtf8, true),
@@ -3221,17 +3267,10 @@ mod tests {
             .create_table(
                 name,
                 Arc::clone(&schema),
-                IndexSpec::new()
-                    .fts(FtsField::new("kw").analyzer("keyword"))
-                    .fts("body"),
+                IndexSpec::new().fts(kw).fts("body"),
             )
-            .expect("create keyword table");
-        let values: Vec<Option<&str>> = KEYWORD_VALUES
-            .iter()
-            .copied()
-            .map(Some)
-            .chain([None])
-            .collect();
+            .expect("create table");
+        let values: Vec<Option<&str>> = values.iter().copied().map(Some).chain([None]).collect();
         for _ in 0..2 {
             let column: ArrayRef = Arc::new(LargeStringArray::from(values.clone()));
             table
@@ -3317,7 +3356,12 @@ mod tests {
     #[test]
     fn a_keyword_column_matches_whole_values_through_reopen_and_compaction() {
         let (conn, dir) = storage_conn();
-        keyword_table(&conn, "kws");
+        analyzed_table(
+            &conn,
+            "kws",
+            FtsField::new("kw").analyzer("keyword"),
+            &KEYWORD_VALUES,
+        );
         assert_keyword_answers(&conn, "kws");
 
         let reopened = connect(dir.path().to_str().expect("utf8 path")).expect("reconnect");
@@ -3477,6 +3521,474 @@ mod tests {
         );
     }
 
+    /// Host names for a `pattern` column. The third has no `example`, and
+    /// in the fourth the non-ASCII letter splits the label: `Café` is `caf`.
+    const PATTERN_HOSTS: [&str; 4] = [
+        "www.Example.com",
+        "api.example.org:8443/v1/Users",
+        "mail.other.net",
+        "Café.example",
+    ];
+
+    /// Every search path finds a host by any one of its labels, in any case.
+    /// The `standard` column keeps each host name whole.
+    fn assert_pattern_answers(conn: &Connection, name: &str) {
+        let table = conn.open_table(name).expect("open");
+        let kw = Some(&["kw"][..]);
+        let in_both_files = |hosts: &[usize]| {
+            let mut out: Vec<Option<String>> = hosts
+                .iter()
+                .flat_map(|&i| vec![Some(PATTERN_HOSTS[i].to_string()); 2])
+                .collect();
+            out.sort();
+            out
+        };
+        let bm25 = |query: &str| {
+            kw_values(
+                &table
+                    .bm25_search("kw", query, TOP_K, Bm25SearchOptions::new(), kw)
+                    .expect("bm25_search"),
+            )
+        };
+        let with_example = in_both_files(&[0, 1, 3]);
+        assert_eq!(bm25("example"), with_example, "a label is a term");
+        assert_eq!(bm25("EXAMPLE"), with_example, "the query is lowercased");
+        assert_eq!(bm25("caf"), in_both_files(&[3]), "Café is caf");
+        // A phrase is consecutive labels.
+        let www_example = in_both_files(&[0]);
+        assert_eq!(bm25("\"Example.COM\""), www_example);
+        assert!(
+            bm25("\"com example\"").is_empty(),
+            "labels keep their order"
+        );
+
+        let sql = format!("SELECT kw FROM bm25_search_prefix('{name}', 'kw', 'EXA', 10)");
+        let rows = conn.query_sql(&sql).expect("prefix");
+        assert_eq!(kw_values(&rows), with_example, "a prefix is lowercased");
+
+        let hits = table
+            .token_match("kw", "WWW.EXAMPLE.COM", BoolMode::And, kw)
+            .expect("token_match");
+        assert_eq!(kw_values(&hits), www_example, "every label of the name");
+        let hits = table
+            .exact_match("kw", PATTERN_HOSTS[0], kw)
+            .expect("exact_match");
+        assert_eq!(kw_values(&hits), www_example, "the whole value");
+        let hits = table
+            .exact_match("kw", "www.example.com", kw)
+            .expect("exact_match");
+        assert!(kw_values(&hits).is_empty(), "exact_match keeps the case");
+
+        let hits = table
+            .token_match("body", "example", BoolMode::Or, Some(&["body"][..]))
+            .expect("token_match body");
+        assert_eq!(n_rows(&hits), 0, "standard keeps each host name whole");
+
+        // `text_match` splits the column's values and the query by `pattern`,
+        // from the postings and row by row, wherever the table is read.
+        let sql = |statement: &str| {
+            let statement = statement.replace("{t}", name);
+            kw_values(&conn.query_sql(&statement).expect(&statement))
+        };
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE text_match(kw, 'example')"),
+            with_example
+        );
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE text_match(kw, 'WWW.Example', 'and')"),
+            www_example
+        );
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE text_match(kw, '\"Example.COM\"')"),
+            www_example
+        );
+        assert!(sql("SELECT kw FROM {t} WHERE text_match(kw, '\"com example\"')").is_empty());
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE NOT text_match(kw, 'example')"),
+            in_both_files(&[2]),
+            "a NOT is checked row by row"
+        );
+        assert_eq!(
+            sql("SELECT h.kw FROM {t} h WHERE text_match(h.kw, 'caf')"),
+            in_both_files(&[3]),
+            "through an alias"
+        );
+        assert_eq!(
+            sql("SELECT kw FROM bm25_search('{t}', 'kw', 'example', 10) \
+                 WHERE text_match(kw, 'www')"),
+            www_example,
+            "on a search function's rows"
+        );
+        let rows = conn
+            .query_sql(&format!(
+                "SELECT body FROM {name} WHERE text_match(body, 'example')"
+            ))
+            .expect("text_match body");
+        assert_eq!(n_rows(&rows), 0, "a standard column keeps standard");
+        let rows = table
+            .local_handle()
+            .reader()
+            .expect("reader")
+            .query_sql("SELECT kw FROM supertable WHERE text_match(kw, 'EXAMPLE')")
+            .expect("the table's own SQL");
+        assert_eq!(kw_values(&rows), with_example, "the table's own SQL");
+    }
+
+    /// Also checks that the catalog and the schema record the analyzer as
+    /// `pattern`.
+    #[test]
+    fn a_pattern_column_finds_a_host_by_its_labels_through_reopen_and_compaction() {
+        let (conn, dir) = storage_conn();
+        let kw = FtsField::new("kw").analyzer("pattern").positions(true);
+        analyzed_table(&conn, "hosts", kw, &PATTERN_HOSTS);
+        assert_pattern_answers(&conn, "hosts");
+
+        let reopened = connect(dir.path().to_str().expect("utf8 path")).expect("reconnect");
+        assert_pattern_answers(&reopened, "hosts");
+        let schema = reopened.schema("hosts").expect("schema");
+        let kw_index = schema.fields().iter().find(|f| f.name == "kw");
+        assert!(
+            matches!(
+                kw_index.and_then(|f| f.index.as_ref()),
+                Some(ColumnIndex::Fts {
+                    analyzer: Analyzer::Pattern,
+                    ..
+                })
+            ),
+            "{kw_index:?}"
+        );
+        let catalog = fs::read_to_string(dir.path().join(CATALOG_PATH)).expect("read catalog");
+        assert!(
+            catalog.contains(r#""fts_analyzers":["pattern","standard"]"#),
+            "{catalog}"
+        );
+
+        let table = reopened.open_table("hosts").expect("open");
+        table
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        let files = reopened
+            .open_table("hosts")
+            .expect("open")
+            .local_handle()
+            .reader()
+            .expect("reader")
+            .n_superfiles();
+        assert_eq!(files, 1, "the compaction merged both files");
+        assert_pattern_answers(&reopened, "hosts");
+    }
+
+    /// On a `pattern` column without positions, a `text_match` phrase is
+    /// narrowed by its words and checked row by row, split by `pattern`.
+    #[test]
+    fn a_text_match_phrase_on_a_positionless_pattern_column_is_checked_by_pattern() {
+        let (conn, _dir) = storage_conn();
+        let kw = FtsField::new("kw").analyzer("pattern");
+        analyzed_table(&conn, "np_hosts", kw, &PATTERN_HOSTS);
+        let rows = conn
+            .query_sql("SELECT kw FROM np_hosts WHERE text_match(kw, '\"example COM\"')")
+            .expect("text_match");
+        let www = Some(PATTERN_HOSTS[0].to_string());
+        assert_eq!(kw_values(&rows), vec![www.clone(), www]);
+        let rows = conn
+            .query_sql("SELECT kw FROM np_hosts WHERE text_match(kw, '\"com example\"')")
+            .expect("text_match");
+        assert_eq!(n_rows(&rows), 0, "the words keep their order");
+    }
+
+    /// A `text_match` call splits by the analyzer of the table its column
+    /// is read from, when two tables of the statement share the column's
+    /// name: a `pattern` table's rows, through a search function too, and an
+    /// unindexed or `standard` table's rows beside them.
+    #[test]
+    fn text_match_follows_its_column_to_the_table_it_reads() {
+        let (conn, _dir) = storage_conn();
+        analyzed_table(
+            &conn,
+            "p",
+            FtsField::new("kw").analyzer("pattern"),
+            &PATTERN_HOSTS,
+        );
+        analyzed_table(&conn, "s", FtsField::new("kw"), &[PATTERN_HOSTS[0]]);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "kw",
+            DataType::LargeUtf8,
+            true,
+        )]));
+        let unindexed = conn
+            .create_table("u", Arc::clone(&schema), IndexSpec::new())
+            .expect("create u");
+        let kw: ArrayRef = Arc::new(LargeStringArray::from(vec![Some(PATTERN_HOSTS[0])]));
+        unindexed
+            .append(
+                &RecordBatch::try_new(Arc::clone(&schema), vec![kw]).expect("batch"),
+                None,
+            )
+            .expect("append u");
+        let sql = |statement: &str| kw_values(&conn.query_sql(statement).expect(statement));
+        let www = || vec![Some(PATTERN_HOSTS[0].to_string()); 2];
+
+        assert!(
+            sql("SELECT b.kw FROM p a CROSS JOIN u b WHERE text_match(b.kw, 'example')").is_empty(),
+            "the unindexed table's column keeps standard"
+        );
+        assert_eq!(
+            sql("SELECT a.kw FROM p a CROSS JOIN u b WHERE text_match(a.kw, 'www')"),
+            www(),
+            "the pattern table's column splits by pattern"
+        );
+        assert_eq!(
+            sql("SELECT h.kw FROM bm25_search('p', 'kw', 'example', 10) h \
+                 CROSS JOIN (SELECT kw FROM s LIMIT 1) t WHERE text_match(h.kw, 'www')"),
+            www(),
+            "a search function's rows split by its table's analyzer"
+        );
+        assert!(
+            sql("SELECT t.kw FROM bm25_search('p', 'kw', 'example', 10) h \
+                 CROSS JOIN (SELECT kw FROM s LIMIT 1) t WHERE text_match(t.kw, 'www')")
+            .is_empty(),
+            "the standard table's column beside them keeps standard"
+        );
+    }
+
+    /// A `text_match` call follows its column through a grouping set, a
+    /// `DISTINCT ON` and out of a correlated subquery to the enclosing
+    /// query's table. A `DISTINCT ON` that computes the column, and a
+    /// subquery's own `standard` column beside the outer one, keep
+    /// `standard`.
+    #[test]
+    fn text_match_follows_its_column_through_grouping_sets_distinct_on_and_subqueries() {
+        let (conn, _dir) = storage_conn();
+        analyzed_table(
+            &conn,
+            "p",
+            FtsField::new("kw").analyzer("pattern"),
+            &PATTERN_HOSTS,
+        );
+        analyzed_table(&conn, "s", FtsField::new("kw"), &[PATTERN_HOSTS[0]]);
+        let sql = |statement: &str| kw_values(&conn.query_sql(statement).expect(statement));
+        let www = Some(PATTERN_HOSTS[0].to_string());
+        assert_eq!(
+            sql("SELECT kw FROM p GROUP BY GROUPING SETS ((kw), ()) \
+                 HAVING text_match(kw, 'www')"),
+            vec![www.clone()],
+            "a grouped column of a grouping set"
+        );
+        assert_eq!(
+            sql("SELECT kw FROM p GROUP BY kw HAVING text_match(kw, 'www')"),
+            vec![www.clone()],
+            "a grouped column"
+        );
+        assert_eq!(
+            sql("SELECT kw FROM (SELECT DISTINCT ON (kw) kw FROM p) q \
+                 WHERE text_match(kw, 'www')"),
+            vec![www.clone()],
+            "a column DISTINCT ON selects"
+        );
+        assert!(
+            sql(
+                "SELECT kw FROM (SELECT DISTINCT ON (kw) kw || '.foo' AS kw FROM p) q \
+                 WHERE text_match(kw, 'www')"
+            )
+            .is_empty(),
+            "a column DISTINCT ON computes keeps standard"
+        );
+        assert_eq!(
+            sql("SELECT kw FROM p WHERE EXISTS (SELECT 1 WHERE text_match(p.kw, 'www'))"),
+            vec![www.clone(), www.clone()],
+            "an outer column of a correlated subquery"
+        );
+        assert_eq!(
+            sql("SELECT kw FROM p WHERE EXISTS (SELECT 1 FROM s WHERE text_match(p.kw, 'www'))"),
+            vec![www.clone(), www.clone()],
+            "an outer column beside the subquery's own of that name"
+        );
+        assert!(
+            sql("SELECT kw FROM p WHERE EXISTS (SELECT 1 FROM s WHERE text_match(s.kw, 'www'))")
+                .is_empty(),
+            "the subquery's own standard column keeps standard"
+        );
+    }
+
+    /// A `text_match` call follows a column that passes an `unnest` beside
+    /// it unchanged; the unnested column itself keeps `standard`.
+    #[test]
+    fn text_match_follows_a_column_that_passes_an_unnest_unchanged() {
+        let (conn, _dir) = storage_conn();
+        analyzed_table(
+            &conn,
+            "p",
+            FtsField::new("kw").analyzer("pattern"),
+            &PATTERN_HOSTS,
+        );
+        let sql = |statement: &str| kw_values(&conn.query_sql(statement).expect(statement));
+        let matching = sql("SELECT kw FROM p WHERE text_match(kw, 'www')");
+        assert!(!matching.is_empty(), "the fixture holds `www`");
+        let beside = sql("SELECT kw FROM (SELECT kw, unnest([1, 2]) AS n FROM p) q \
+             WHERE text_match(kw, 'www')");
+        assert_eq!(
+            beside.len(),
+            matching.len() * 2,
+            "each matching row, once per unnested value"
+        );
+        assert!(
+            sql("SELECT kw FROM (SELECT unnest([kw]) AS kw FROM p) q \
+                 WHERE text_match(kw, 'www')")
+            .is_empty(),
+            "an unnested column keeps standard"
+        );
+    }
+
+    /// A kept statement's `text_match` is bound again on each run: after the
+    /// table is created again with the column indexed by `standard` instead
+    /// of `pattern`, the kept statement answers as a fresh one does.
+    #[test]
+    fn a_kept_text_match_splits_by_the_analyzer_of_each_run() {
+        let (conn, _dir) = storage_conn();
+        let statement = "SELECT kw FROM hosts WHERE text_match(kw, 'example')";
+        analyzed_table(
+            &conn,
+            "hosts",
+            FtsField::new("kw").analyzer("pattern"),
+            &PATTERN_HOSTS,
+        );
+        let rows = conn.query_sql(statement).expect("pattern");
+        assert_eq!(n_rows(&rows), 6, "three hosts hold `example`, in each file");
+        assert!(conn.inner.statement_plans.get(statement).is_some(), "kept");
+
+        conn.drop_table("hosts", true).expect("drop");
+        analyzed_table(&conn, "hosts", FtsField::new("kw"), &PATTERN_HOSTS);
+        let rows = conn.query_sql(statement).expect("standard");
+        assert_eq!(n_rows(&rows), 0, "standard keeps each host name whole");
+        let fresh = conn
+            .query_sql(&format!("{statement} "))
+            .expect("a fresh statement");
+        assert_eq!(n_rows(&fresh), 0);
+    }
+
+    /// A `pattern` run keeps its length, as in Lucene: a run past the
+    /// `standard` cap is one term, and one of the term limit (32,766 bytes)
+    /// is stored. One byte more refuses the whole batch, as Lucene's index
+    /// refuses the document, with an error that names the column.
+    #[test]
+    fn a_pattern_run_is_one_term_up_to_the_term_cap() {
+        const PATTERN_TERM_MAX: usize = 32_766;
+        const PAST_STANDARD_CAP: usize = 300;
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "kw",
+            DataType::LargeUtf8,
+            true,
+        )]));
+        let table = conn
+            .create_table(
+                "long_runs",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(FtsField::new("kw").analyzer("pattern")),
+            )
+            .expect("create");
+        let append = |value: &str| {
+            let kw: ArrayRef = Arc::new(LargeStringArray::from(vec![Some(value)]));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![kw]).expect("batch");
+            table.append(&batch, None)
+        };
+        let long = "A".repeat(PAST_STANDARD_CAP);
+        append(&format!("x.{long}.y")).expect("a long run is stored");
+        let at_cap = "b".repeat(PATTERN_TERM_MAX);
+        append(&format!("{at_cap}/z")).expect("a run at the cap is stored");
+        let hits = table
+            .token_match("kw", &long, BoolMode::Or, Some(&["kw"][..]))
+            .expect("token_match");
+        assert_eq!(n_rows(&hits), 1, "the long run is one term");
+        let head = &long[..PAST_STANDARD_CAP / 2];
+        let hits = table
+            .token_match("kw", head, BoolMode::Or, Some(&["kw"][..]))
+            .expect("token_match");
+        assert_eq!(n_rows(&hits), 0, "and not cut into pieces");
+        let rows = conn
+            .query_sql(&format!(
+                "SELECT kw FROM long_runs WHERE text_match(kw, '{at_cap}')"
+            ))
+            .expect("text_match");
+        assert_eq!(n_rows(&rows), 1, "the run at the cap is one term");
+
+        let past = "c".repeat(PATTERN_TERM_MAX + 1);
+        let err = append(&format!("a.{past}.b")).expect_err("one byte past is refused");
+        assert!(
+            matches!(
+                &err,
+                InfinoError::Schema(SchemaError::PatternTermTooLong { column, len, max })
+                    if column == "kw" && *len == PATTERN_TERM_MAX + 1 && *max == PATTERN_TERM_MAX
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("pattern analyzer"), "{err}");
+        assert_eq!(
+            count_rows(&conn, "long_runs"),
+            2,
+            "nothing of it was written"
+        );
+    }
+
+    /// Only Lucene's default pattern analyzer is supported. A `pattern`
+    /// column with stopwords or a stemmer is refused at create and in a
+    /// schema patch, with an error that names the column and the setting.
+    #[test]
+    fn a_pattern_column_with_a_filter_is_refused_naming_the_setting() {
+        let conn = connect("memory://").expect("connect");
+        for (field, setting) in [
+            (
+                FtsField::new("title")
+                    .analyzer("pattern")
+                    .stopwords(Stopwords::English),
+                "stopwords",
+            ),
+            (
+                FtsField::new("title")
+                    .analyzer("pattern")
+                    .stemmer(Stemmer::English),
+                "a stemmer",
+            ),
+        ] {
+            let err = conn
+                .create_table("t", schema_id_title(), IndexSpec::new().fts(field))
+                .expect_err("refused");
+            let msg = err.to_string();
+            assert!(matches!(err, InfinoError::Config(_)), "{err:?}");
+            assert!(msg.contains("title"), "{msg}");
+            assert!(msg.contains(setting), "{msg}");
+            assert!(
+                msg.contains("only Lucene's default pattern analyzer"),
+                "{msg}"
+            );
+        }
+        let (conn, _dir) = storage_conn();
+        conn.create_table("t", schema_id_title(), IndexSpec::new())
+            .expect("create");
+        let err = conn
+            .apply_schema(
+                "t",
+                &SchemaPatch::new(vec![
+                    FieldPatch::named("host")
+                        .with_type(DataType::LargeUtf8)
+                        .with_index(ColumnIndex::Fts {
+                            analyzer: Analyzer::Pattern,
+                            stopwords: Stopwords::None,
+                            stemmer: Stemmer::English,
+                            positions: false,
+                            stored: true,
+                            bm25: bm25::Bm25Params::STANDARD,
+                        }),
+                ]),
+                None,
+            )
+            .expect_err("a filtered pattern index is refused");
+        assert!(err.to_string().contains("a stemmer"), "{err}");
+    }
+
     /// An analyzer this engine does not ship is refused, and so is a
     /// keyword column with a filter, at create and in a schema patch.
     #[test]
@@ -3489,6 +4001,9 @@ mod tests {
                 .stemmer(Stemmer::English),
             FtsField::new("title")
                 .analyzer("keyword")
+                .stopwords(Stopwords::English),
+            FtsField::new("title")
+                .analyzer("pattern")
                 .stopwords(Stopwords::English),
         ] {
             let err = conn
@@ -6184,7 +6699,7 @@ mod tests {
         )
         .expect("session");
         for name in tables {
-            conn.open_and_register(&ctx, name, true)
+            conn.open_and_register(&ctx, name, QUERY_REGISTRATION)
                 .expect("register")
                 .expect("a catalog table");
         }
@@ -6303,7 +6818,7 @@ mod tests {
         )
         .expect("session");
         for name in tables {
-            conn.open_and_register(&ctx, name, true)
+            conn.open_and_register(&ctx, name, QUERY_REGISTRATION)
                 .expect("register")
                 .expect("a catalog table");
         }
@@ -6339,6 +6854,7 @@ mod tests {
             names: vec!["tags".to_string()],
             reads_data: true,
             statistics: true,
+            declared_types: false,
         };
         let bytes: Vec<usize> = sqls
             .iter()

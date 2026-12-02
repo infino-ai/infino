@@ -130,7 +130,7 @@ use crate::{
             reader::{ColumnLengthStats, TopKEntry, finish_head, select_head},
             short::{SHORT_MAX_DF, encode_short},
             sorted_merge::{SortedInput, merge_column},
-            tokenize::{StandardTokenizer, Tokenizer},
+            tokenize::{PatternTokenizer, StandardTokenizer, Tokenizer},
         },
         id_space::FtsDocId,
     },
@@ -2434,6 +2434,11 @@ impl FtsBuilder {
         // through the *chain's* scan — the base's would index the
         // unfiltered tokens.
         let chain_tok = tokenizer.as_ref().as_any().downcast_ref::<ChainTokenizer>();
+        // `pattern` drops no token either, so it takes the same fast path.
+        let pattern_tok = tokenizer
+            .as_ref()
+            .as_any()
+            .downcast_ref::<PatternTokenizer>();
         let positional = self.columns[col_idx].positions;
         let lane_mode = self.lane_mode;
         let mut tokens_in_doc: u64 = 0;
@@ -2481,6 +2486,8 @@ impl FtsBuilder {
                     standard.tokenize_each_inline(text, &mut on_token);
                 } else if let Some(chain) = chain_tok {
                     chain.tokenize_each_inline(text, &mut on_token);
+                } else if let Some(pattern) = pattern_tok {
+                    pattern.tokenize_each_inline(text, &mut on_token);
                 } else {
                     tokenizer.tokenize_each(text, &mut on_token);
                 }
@@ -2563,6 +2570,12 @@ impl FtsBuilder {
                     // count Lucene's norms are built from too.
                     chain.tokenize_each_inline_positioned(text, |tok, position| {
                         record(tok, position);
+                        tokens_in_doc += 1;
+                    });
+                } else if let Some(pattern) = pattern_tok {
+                    // No token is dropped, so the token count is the position.
+                    pattern.tokenize_each_inline(text, |tok| {
+                        record(tok, tokens_in_doc);
                         tokens_in_doc += 1;
                     });
                 } else {

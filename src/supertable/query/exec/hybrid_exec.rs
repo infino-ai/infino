@@ -475,8 +475,8 @@ impl TableFunctionImpl for HybridSearchFunc {
 /// One parsed `hybrid_search(...)` invocation as a `TableProvider`.
 /// `scan` lowers to [`HybridSearchExec`]; the TVF's `k` is the top-k
 /// bound for *each* retriever and the final fused result.
-struct HybridSearchTable {
-    reader: Arc<SupertableReader>,
+pub(super) struct HybridSearchTable {
+    pub(super) reader: Arc<SupertableReader>,
     text_col: String,
     q_text: String,
     mode: BoolMode,

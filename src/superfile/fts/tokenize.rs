@@ -5,10 +5,12 @@
 //! The parser lives here because the `+` / `-` clause sigils must be
 //! handled before tokenizing — the tokenizer splits on both.
 //!
-//! Ships two base tokenizers, [`StandardTokenizer`] and
-//! [`KeywordTokenizer`] (the whole value is one term). The [`Tokenizer`]
-//! trait is the extension point for ICU / language-aware stemmers /
-//! custom char filters under the same trait without touching FTS code.
+//! Ships three base tokenizers: [`StandardTokenizer`],
+//! [`KeywordTokenizer`] (the whole value is one term) and
+//! [`PatternTokenizer`] (Lucene's default pattern tokenizer, lowercased).
+//! The [`Tokenizer`] trait is the extension point for ICU /
+//! language-aware stemmers / custom char filters under the same trait
+//! without touching FTS code.
 //!
 //! [`StandardTokenizer`] semantics (Unicode-aware):
 //!   - Segment on Unicode text boundaries (UAX #29 word boundaries),
@@ -1223,6 +1225,140 @@ impl Tokenizer for KeywordTokenizer {
             positives: vec![Cow::Borrowed(query)],
             ..ParsedQuery::default()
         }
+    }
+}
+
+/// Name of the pattern tokenizer.
+pub const PATTERN_TOKENIZER: &str = "pattern";
+
+/// The bytes Java's `\w` matches: `[A-Za-z0-9_]`. Java's `\w` is
+/// ASCII-only, so every non-ASCII character is a separator, as in Lucene.
+const JAVA_WORD_BYTES: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0;
+    while b < table.len() {
+        let byte = b as u8;
+        table[b] = byte.is_ascii_alphanumeric() || byte == b'_';
+        b += 1;
+    }
+    table
+};
+
+/// Call `f(start, end, has_upper)` for each run of [`JAVA_WORD_BYTES`] in
+/// `bytes`. A run is ASCII, so `start` and `end` are safe places to slice
+/// the text.
+#[inline]
+fn java_word_runs<F: FnMut(usize, usize, bool)>(bytes: &[u8], mut f: F) {
+    let mut i = 0;
+    while i < bytes.len() {
+        if !JAVA_WORD_BYTES[bytes[i] as usize] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut has_upper = false;
+        while i < bytes.len() && JAVA_WORD_BYTES[bytes[i] as usize] {
+            has_upper |= bytes[i].is_ascii_uppercase();
+            i += 1;
+        }
+        f(start, i, has_upper);
+    }
+}
+
+/// The longest run, in bytes, a `pattern` column takes as one token: Lucene's
+/// limit on one term, the same as [`KEYWORD_TERM_MAX_BYTES`]. Lucene's
+/// `PatternTokenizer` keeps a run of any length whole, and its index then
+/// refuses a document holding a longer term. An append whose value holds a
+/// longer run is refused the same way, so a `pattern` token is never cut.
+pub(crate) const PATTERN_TERM_MAX_BYTES: usize = KEYWORD_TERM_MAX_BYTES;
+
+/// The length of the longest [`JAVA_WORD_BYTES`] run in `text`, the longest
+/// token [`PatternTokenizer`] takes from it.
+pub(crate) fn longest_pattern_run(text: &str) -> usize {
+    let mut longest = 0;
+    java_word_runs(text.as_bytes(), |start, end, _| {
+        longest = longest.max(end - start);
+    });
+    longest
+}
+
+/// One run of [`JAVA_WORD_BYTES`], whole and lowercased, as Lucene's
+/// `PatternTokenizer` and `LowerCaseFilter` give it: a run already in
+/// lowercase is borrowed; one with an upper-case byte is folded into
+/// `scratch` first, which the caller reuses across runs.
+#[inline]
+fn emit_pattern_run<'a>(
+    run: &'a str,
+    has_upper: bool,
+    scratch: &mut String,
+    sink: &mut impl AsciiPieces<'a>,
+) {
+    if !has_upper {
+        sink.borrowed(run);
+        return;
+    }
+    scratch.clear();
+    scratch.extend(run.bytes().map(|b| b.to_ascii_lowercase() as char));
+    sink.folded(scratch);
+}
+
+/// Lucene's default pattern analyzer: `PatternTokenizer` with the pattern
+/// `\W+`, then `LowerCaseFilter`, and no stopwords. It splits at every run
+/// of characters outside `[A-Za-z0-9_]` and lowercases each piece.
+/// `www.Example.com` is `www`, `example`, `com`; `Café` is `caf`; `a ___ b`
+/// is `a`, `___`, `b`.
+///
+/// A token is always ASCII, so an ASCII fold lowercases it as Java does.
+/// Like Lucene, it keeps a run of any length whole; appends refuse a value
+/// with a run over [`PATTERN_TERM_MAX_BYTES`], as Lucene's index does.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PatternTokenizer;
+
+impl PatternTokenizer {
+    /// The same tokens as [`Tokenizer::tokenize_each`], with `f` inlined
+    /// into the scan. The FTS build reaches it through [`Tokenizer::as_any`].
+    #[inline]
+    pub fn tokenize_each_inline<F: FnMut(&str)>(&self, text: &str, mut f: F) {
+        let mut scratch = String::new();
+        java_word_runs(text.as_bytes(), |start, end, has_upper| {
+            emit_pattern_run(
+                &text[start..end],
+                has_upper,
+                &mut scratch,
+                &mut IndexPieces(&mut f),
+            );
+        });
+    }
+}
+
+impl Tokenizer for PatternTokenizer {
+    fn name(&self) -> &'static str {
+        PATTERN_TOKENIZER
+    }
+
+    fn tokenize<'a>(&'a self, text: &'a str) -> Box<dyn Iterator<Item = String> + 'a> {
+        let mut out = Vec::new();
+        self.tokenize_each_inline(text, |t| out.push(t.to_owned()));
+        Box::new(out.into_iter())
+    }
+
+    fn tokenize_each(&self, text: &str, f: &mut dyn FnMut(&str)) {
+        self.tokenize_each_inline(text, |t| f(t));
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    /// A token that is already lowercase borrows from the query; only one
+    /// with an upper-case letter is copied.
+    fn tokenize_each_query<'q>(&self, text: &'q str, f: &mut dyn FnMut(Cow<'q, str>)) {
+        let mut scratch = String::new();
+        let mut emit = |piece: Cow<'q, str>| f(piece);
+        java_word_runs(text.as_bytes(), |start, end, has_upper| {
+            let run: &'q str = &text[start..end];
+            emit_pattern_run(run, has_upper, &mut scratch, &mut QueryPieces(&mut emit));
+        });
     }
 }
 
@@ -2665,5 +2801,206 @@ mod tests {
         bytes[at + WORD_BYTES] = 0xA9;
         assert_eq!(first_non_ascii(&bytes), Some(at));
         assert_eq!(first_non_ascii(&bytes), expected(&bytes));
+    }
+
+    // ---- PatternTokenizer ----
+
+    /// Tokens from Lucene 10.5.1's `PatternTokenizer` (`\W+`) and `LowerCaseFilter`.
+    const LUCENE_PATTERN_CASES: &[(&str, &[&str])] = &[
+        ("www.Example.com", &["www", "example", "com"]),
+        ("WWW.EXAMPLE.COM", &["www", "example", "com"]),
+        (
+            "https://www.Example.com:8443/Path/To/File.html?Query=Value&x=1#Frag",
+            &[
+                "https", "www", "example", "com", "8443", "path", "to", "file", "html", "query",
+                "value", "x", "1", "frag",
+            ],
+        ),
+        (
+            "http://user:pass@host.example.org/a%20b/c+d",
+            &[
+                "http", "user", "pass", "host", "example", "org", "a", "20b", "c", "d",
+            ],
+        ),
+        (
+            "ftp://ftp.example.net/pub/README.txt",
+            &["ftp", "ftp", "example", "net", "pub", "readme", "txt"],
+        ),
+        (
+            "/var/log/nginx/access.log",
+            &["var", "log", "nginx", "access", "log"],
+        ),
+        (
+            "C:\\Program Files\\App\\bin\\app.exe",
+            &["c", "program", "files", "app", "bin", "app", "exe"],
+        ),
+        ("../../etc/passwd", &["etc", "passwd"]),
+        (
+            "john.doe+tag@Mail.Example.co.uk",
+            &["john", "doe", "tag", "mail", "example", "co", "uk"],
+        ),
+        ("first_last@example.com", &["first_last", "example", "com"]),
+        ("foo_bar_baz", &["foo_bar_baz"]),
+        ("__init__.py", &["__init__", "py"]),
+        // A token made only of `_` is a word: `\w` matches `_`.
+        ("___", &["___"]),
+        ("a ___ b", &["a", "___", "b"]),
+        ("_._", &["_", "_"]),
+        ("192.168.0.1", &["192", "168", "0", "1"]),
+        ("10.0.0.255:8080", &["10", "0", "0", "255", "8080"]),
+        (
+            "2001:db8::ff00:42:8329",
+            &["2001", "db8", "ff00", "42", "8329"],
+        ),
+        ("[fe80::1%eth0]:443", &["fe80", "1", "eth0", "443"]),
+        ("a..b", &["a", "b"]),
+        (
+            "...leading.and.trailing...",
+            &["leading", "and", "trailing"],
+        ),
+        (".", &[]),
+        ("", &[]),
+        ("   ", &[]),
+        ("\t\n\r", &[]),
+        ("single", &["single"]),
+        ("MiXeD.CaSe-Host_Name", &["mixed", "case", "host_name"]),
+        (
+            "host-name-with-dashes.example",
+            &["host", "name", "with", "dashes", "example"],
+        ),
+        ("xn--bcher-kva.example", &["xn", "bcher", "kva", "example"]),
+        ("bücher.example", &["b", "cher", "example"]),
+        ("Café.example", &["caf", "example"]),
+        ("cafe\u{301}.example", &["cafe", "example"]),
+        ("İstanbul.example", &["stanbul", "example"]),
+        ("STRASSE.straße", &["strasse", "stra", "e"]),
+        ("ΣΊΣΥΦΟΣ.example", &["example"]),
+        ("Ꮯherokee", &["herokee"]),
+        ("K.kelvin", &["kelvin"]),
+        ("ﬁle.example", &["le", "example"]),
+        ("東京.例え.jp", &["jp"]),
+        ("مثال.إختبار", &[]),
+        ("٣١٢.digits", &["digits"]),
+        ("𝔘𝔫𝔦𝔠𝔬𝔡𝔢.math", &["math"]),
+        ("emoji😀host.example", &["emoji", "host", "example"]),
+        ("zero\u{200b}width.space", &["zero", "width", "space"]),
+        ("nbsp\u{a0}sep", &["nbsp", "sep"]),
+        ("em\u{2003}space", &["em", "space"]),
+        (
+            "line\u{2028}sep.para\u{2029}sep",
+            &["line", "sep", "para", "sep"],
+        ),
+        ("next\u{85}line", &["next", "line"]),
+        ("a,b , c,,d", &["a", "b", "c", "d"]),
+        (
+            "key=value; other=thing",
+            &["key", "value", "other", "thing"],
+        ),
+        (
+            "trace-id:4bf92f3577b34da6a3ce929d0e0e4736",
+            &["trace", "id", "4bf92f3577b34da6a3ce929d0e0e4736"],
+        ),
+        (
+            "GET /api/v1/users?id=42 HTTP/1.1",
+            &["get", "api", "v1", "users", "id", "42", "http", "1", "1"],
+        ),
+        ("user@[192.168.1.1]", &["user", "192", "168", "1", "1"]),
+        (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+            &[
+                "mozilla",
+                "5",
+                "0",
+                "x11",
+                "linux",
+                "x86_64",
+                "applewebkit",
+                "537",
+                "36",
+            ],
+        ),
+        ("a-b_c.d/e\\f:g@h", &["a", "b_c", "d", "e", "f", "g", "h"]),
+        ("123abc456", &["123abc456"]),
+        ("ABC123def", &["abc123def"]),
+        ("ÀÉÎÕÜ.upper", &["upper"]),
+    ];
+
+    fn pattern_positioned(text: &str) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        PatternTokenizer.tokenize_each_positioned(text, &mut |t, p| out.push((t.to_owned(), p)));
+        out
+    }
+
+    fn pattern_tokens(text: &str) -> Vec<String> {
+        PatternTokenizer.tokenize(text).collect()
+    }
+
+    #[test]
+    fn pattern_tokens_match_lucene() {
+        for (text, lucene) in LUCENE_PATTERN_CASES {
+            let expected: Vec<(String, u64)> = lucene
+                .iter()
+                .enumerate()
+                .map(|(position, token)| (token.to_string(), position as u64))
+                .collect();
+            assert_eq!(pattern_positioned(text), expected, "input {text:?}");
+        }
+    }
+
+    /// Lucene's `PatternTokenizer` has no length limit, so a run past the
+    /// `standard` cap stays one token at one position.
+    #[test]
+    fn a_long_pattern_run_is_one_token() {
+        let run = "A".repeat(OVER_CAP);
+        let text = format!("x.{run}.y");
+        assert_eq!(
+            pattern_positioned(&text),
+            [
+                ("x".into(), 0),
+                (run.to_ascii_lowercase(), 1),
+                ("y".into(), 2)
+            ]
+        );
+        let mut query = Vec::new();
+        PatternTokenizer.tokenize_each_query(&run, &mut |t| query.push(t.into_owned()));
+        assert_eq!(query, [run.to_ascii_lowercase()]);
+        assert_eq!(longest_pattern_run(&text), OVER_CAP);
+        assert_eq!(longest_pattern_run("a.__.bc"), 2);
+        assert_eq!(longest_pattern_run(".é."), 0);
+    }
+
+    #[test]
+    fn pattern_query_tokens_borrow_when_lowercase() {
+        let mut out = Vec::new();
+        PatternTokenizer.tokenize_each_query("www.Example", &mut |t| out.push(t));
+        assert!(matches!(out[0], Cow::Borrowed("www")));
+        assert!(matches!(&out[1], Cow::Owned(t) if t == "example"));
+    }
+
+    fn pattern_reference(text: &str) -> Vec<String> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|piece| !piece.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    }
+
+    proptest! {
+        /// Runs may pass the `standard` cap, which `pattern` does not apply.
+        #[test]
+        fn pattern_entry_points_agree_with_the_reference(text in "[a-zA-Z0-9_ .:/@é東\\-]{0,64}|[aZ_]{250,300}") {
+            let expected = pattern_reference(&text);
+            prop_assert_eq!(&pattern_tokens(&text), &expected);
+            let mut each = Vec::new();
+            PatternTokenizer.tokenize_each(&text, &mut |t| each.push(t.to_owned()));
+            prop_assert_eq!(&each, &expected);
+            let mut query = Vec::new();
+            PatternTokenizer.tokenize_each_query(&text, &mut |t| query.push(t.into_owned()));
+            prop_assert_eq!(&query, &expected);
+            let mut query_positioned = Vec::new();
+            PatternTokenizer.tokenize_each_query_positioned(&text, &mut |t, p| {
+                query_positioned.push((t.into_owned(), p))
+            });
+            prop_assert_eq!(query_positioned, pattern_positioned(&text));
+        }
     }
 }
