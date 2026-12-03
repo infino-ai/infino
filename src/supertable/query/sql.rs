@@ -87,7 +87,7 @@ use datafusion::{
     },
     functions_aggregate::{count::count_all, expr_fn::count},
     logical_expr::{
-        Expr, ExprFunctionExt, LogicalPlan, LogicalTableSource, TableScan, lit,
+        Expr, ExprFunctionExt, ExprSchemable, LogicalPlan, LogicalTableSource, TableScan, lit,
         simplify::SimplifyContext, utils::split_conjunction,
     },
     optimizer::simplify_expressions::ExprSimplifier,
@@ -969,11 +969,13 @@ impl SupertableReader {
         if predicates.is_empty() {
             return Ok(Vec::new());
         }
-        let schema = DFSchema::try_from(self.sql_schemas().scan().as_ref().clone())
-            .map_err(QueryError::DataFusion)?;
+        let schema = Arc::new(
+            DFSchema::try_from(self.sql_schemas().scan().as_ref().clone())
+                .map_err(QueryError::DataFusion)?,
+        );
         let simplifier = ExprSimplifier::new(
             SimplifyContext::builder()
-                .with_schema(Arc::new(schema))
+                .with_schema(Arc::clone(&schema))
                 .build(),
         );
         let predicates = predicates
@@ -981,7 +983,16 @@ impl SupertableReader {
             .map(|predicate| simplifier.simplify(predicate.clone()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| QueryError::InvalidQuery(format!("count_where: {e}")))?;
-        if let Some(counts) = self.count_where_from_index(&predicates)? {
+        // The index answers without planning a predicate, so a part of one
+        // it never reads (a conjunct beside one the statistics rule out)
+        // would go unchecked: only predicates that resolve against the table
+        // and read as truth values are answered there. The statement refuses
+        // any other as planning a WHERE clause does.
+        if predicates
+            .iter()
+            .all(|predicate| types_as_predicate(predicate, &schema))
+            && let Some(counts) = self.count_where_from_index(&predicates)?
+        {
             return Ok(counts);
         }
         // A FILTER clause cannot hold a subquery: a predicate that reads
@@ -1425,6 +1436,15 @@ impl Supertable {
 /// its `i`-th predicate; a hosted table's statement names them the same way.
 fn count_where_name(i: usize) -> String {
     format!("count_{i}")
+}
+
+/// Whether `predicate` resolves against `schema` and reads as a truth value
+/// (or a typeless null), as a `WHERE` clause requires of it.
+fn types_as_predicate(predicate: &Expr, schema: &DFSchema) -> bool {
+    matches!(
+        predicate.get_type(schema),
+        Ok(DataType::Boolean | DataType::Null)
+    )
 }
 
 /// Whether `expr` reads another relation: an `IN`, `EXISTS` or scalar
@@ -2223,6 +2243,33 @@ mod tests {
             ),
             0
         );
+    }
+
+    /// A predicate the statistics rule out for every superfile is still
+    /// refused when the rest of it does not resolve against the table or is
+    /// not a truth value, as its statement refuses it; a valid one beside the
+    /// same ruled-out conjunct is counted as no row.
+    #[test]
+    fn count_where_refuses_an_invalid_predicate_a_ruled_out_conjunct_holds() {
+        let table = rating_table(&[0, 5, 9, 10, 10, 20, 99]);
+        let reader = table.reader().expect("reader");
+        let outside = col("rating").gt(lit(100i64));
+        let unknown_column = outside.clone().and(col("absent").eq(lit(1i64)));
+        let not_a_truth_value = outside.clone().and(lit(1i64));
+        let valid = outside.and(col("rating").not_eq(lit(3i64)));
+        assert!(reader.count_where(&[unknown_column.clone()]).is_err());
+        assert!(reader.count_where(&[not_a_truth_value.clone()]).is_err());
+        assert!(
+            reader
+                .count_where(&[valid.clone(), unknown_column])
+                .is_err()
+        );
+        assert!(
+            reader
+                .count_where(&[valid.clone(), not_a_truth_value])
+                .is_err()
+        );
+        assert_eq!(reader.count_where(&[valid]).expect("count_where"), vec![0]);
     }
 
     #[test]
