@@ -118,9 +118,45 @@ test("find sends the request and returns an object", async () => {
     group_by: "path",
     limit: 2,
   });
-  assert.equal(result.total, 1);
-  assert.deepEqual(result.lines[0].columns, { path: "a.rs" });
-  assert.deepEqual(result.groups, [{ value: "a.rs", lines: 1 }]);
+  assert.deepEqual(result, answer);
+});
+
+// A field this version does not name is kept, at any depth, and an optional
+// field the service left out is absent rather than null.
+test("an agent answer comes back as the service sent it", async () => {
+  const answer = {
+    total: 1,
+    truncated: false,
+    lines: [{ columns: {}, line_index: 0, line: "x", later_field: [1, 2] }],
+    groups_total: 0,
+    later_top_level: { nested: true },
+  };
+  const { result } = await withStubApi(200, answer, (db) => db.find("t", "body", "x"));
+  assert.deepEqual(result, answer);
+  assert.deepEqual(result.later_top_level, { nested: true });
+  assert.deepEqual(result.lines[0].later_field, [1, 2]);
+  assert.equal("file_line" in result.lines[0], false);
+  assert.equal("groups" in result, false);
+});
+
+test("a load answer comes back as the service sent it", async () => {
+  const answer = {
+    job: JOB,
+    state: "paused_for_review",
+    request: { source: { kind: "prefix", prefix: "staged/" }, format: "avro" },
+    progress: { rows_committed: 5, later_counter: 9 },
+    started_ms: 1,
+    updated_ms: 2,
+    later_top_level: ["x"],
+  };
+  const { result, seen } = await withStubApi(200, answer, (db) => db.loadStatus("support_tickets"));
+  assert.equal(seen.method, "GET");
+  assert.equal(seen.url, "/v1/hydrate/db?table=support_tickets");
+  assert.deepEqual(result, answer);
+  assert.deepEqual(result.progress, { rows_committed: 5, later_counter: 9 });
+  assert.equal("error" in result, false);
+  assert.equal("usage" in result, false);
+  assert.equal("table" in result.request, false);
 });
 
 test("load sends the request object as given", async () => {

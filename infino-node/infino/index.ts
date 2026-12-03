@@ -91,8 +91,12 @@ export interface SchemaPatch {
 }
 
 /**
- * What a preview operation of Infino Cloud answers with: the service's JSON,
- * under the field names the service uses.
+ * What a preview operation of Infino Cloud answers with: the parsed JSON body
+ * of the service's answer for that route, unchanged, under the field names
+ * the service uses. A field the service left out is absent (not `null`), and
+ * since the routes are in preview an answer may carry fields that are not
+ * described anywhere in this package. The fields known today are those of
+ * the matching response type in the Rust crate's `infino::hosted` module.
  */
 export type HostedAnswer = Record<string, any>;
 
@@ -964,7 +968,8 @@ export class Connection {
   // Cloud connection only and throws `Unsupported` on a local one. The agent
   // operations (`find` to `graphFacts`) need the agent APIs enabled on the
   // account; until then the service answers 403 and the error carries
-  // `status: 403`.
+  // `status: 403`. Each returns the service's answer as it was sent (see
+  // `HostedAnswer`): unknown fields kept, absent fields absent.
 
   /**
    * Find every line of a full-text-indexed column that holds `literal`, with
@@ -1062,8 +1067,9 @@ export class Connection {
   }
 
   /**
-   * Cancel `table`'s load when it is running (returns the load), or clear its
-   * record when it has ended (returns `null`). **Experimental:** the
+   * Cancel `table`'s load when it is running (returns the service's answer),
+   * or clear its record when it has ended (the service answers with no body:
+   * returns `null`). **Experimental:** the
    * signature may change. Infino Cloud only.
    */
   cancelLoad(table: string): HostedAnswer | null {
