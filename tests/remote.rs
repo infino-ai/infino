@@ -2143,27 +2143,6 @@ fn conform(
     }
 }
 
-/// The route segments of the preview operations, which the conformance test
-/// leaves out of its operation-set comparison while the vendored spec
-/// (`fixtures/hosted-openapi.json`) does not list them. A route the spec
-/// does list is compared and its request body graded like any other.
-///
-/// Temporary. Remove this list, and the `retain` in the conformance test
-/// that reads it, in the change that refreshes the vendored spec to one
-/// listing all eight routes: from then on a preview operation the client
-/// calls and the spec lacks must fail the comparison, as every other
-/// operation does.
-const PREVIEW_OPS: [&str; 8] = [
-    "find",
-    "validate",
-    "join_keys",
-    "table_card",
-    "sub_agent",
-    "graph_expand",
-    "graph_facts",
-    "hydrate",
-];
-
 /// Call every preview operation with every option the transport can send,
 /// so each request body is as wide as it gets when it is checked against the
 /// spec. The answers do not matter here; the requests are what is recorded.
@@ -2332,13 +2311,9 @@ async fn remote_client_matches_the_published_api_spec() {
         .await
         .expect("request recording is enabled");
 
-    // Tier 1: operation-set parity. A preview operation is compared once the
-    // vendored spec lists it; until then the spec cannot grade it either way.
-    // The `retain` goes when the vendored spec lists them all (see
-    // `PREVIEW_OPS`).
+    // Tier 1: operation-set parity.
+    let client_ops = path_segments(requests.iter().map(|r| r.url.path().to_string()));
     let spec_ops = path_segments(spec["paths"].as_object().expect("paths").keys().cloned());
-    let mut client_ops = path_segments(requests.iter().map(|r| r.url.path().to_string()));
-    client_ops.retain(|op| spec_ops.contains(op) || !PREVIEW_OPS.contains(&op.as_str()));
     assert_eq!(
         client_ops, spec_ops,
         "the remote client's operations drifted from the published API spec \
