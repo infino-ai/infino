@@ -12,7 +12,11 @@
 pub(crate) mod table;
 pub(crate) mod wire;
 
-use std::{io::Read, sync::Arc, time::Duration};
+use std::{
+    io::Read,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
@@ -45,6 +49,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// lookup.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(620);
 
+/// The longest a pooled agent, and so any connection in its pool, is used.
+/// NATs, cloud load balancers and firewalls drop a TCP connection that has
+/// been idle for a few minutes without telling either end (Azure's default
+/// is four), and a request written to a dropped connection gets no answer
+/// until its deadline. ureq 2 can neither age out an idle pooled connection
+/// nor tell that one was dropped this way, so the agent is replaced after
+/// this long and its pool goes with it. That costs one new connection a
+/// minute while requests keep coming.
+const POOL_MAX_AGE: Duration = Duration::from_secs(60);
+
 /// The HTTP client for a hosted connection. Without these bounds, a request on
 /// a connection that stops making progress waits forever, and so does every
 /// caller behind it. ureq 2 applies the deadline to a request body only on a
@@ -61,10 +75,58 @@ fn agent(connect: Duration, total: Duration, pooled: bool) -> ureq::Agent {
     }
 }
 
+/// A pooled agent that is replaced by a new one once it is older than
+/// `max_age`, so no connection in its pool is reused after it may have been
+/// dropped as idle ([`POOL_MAX_AGE`]). A request already running on the old
+/// agent keeps it until it ends.
+struct AgingAgent {
+    connect: Duration,
+    total: Duration,
+    max_age: Duration,
+    current: Mutex<BuiltAgent>,
+}
+
+/// A pooled agent and when it was built.
+struct BuiltAgent {
+    agent: ureq::Agent,
+    built: Instant,
+}
+
+impl BuiltAgent {
+    fn new(connect: Duration, total: Duration) -> Self {
+        Self {
+            agent: agent(connect, total, true),
+            built: Instant::now(),
+        }
+    }
+}
+
+impl AgingAgent {
+    fn new(connect: Duration, total: Duration, max_age: Duration) -> Self {
+        Self {
+            connect,
+            total,
+            max_age,
+            current: Mutex::new(BuiltAgent::new(connect, total)),
+        }
+    }
+
+    /// The agent for the next request: the current one, or a new one with an
+    /// empty pool when the current one is older than `max_age`.
+    fn current(&self) -> ureq::Agent {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.built.elapsed() >= self.max_age {
+            *current = BuiltAgent::new(self.connect, self.total);
+        }
+        current.agent.clone()
+    }
+}
+
 /// A connection to a hosted endpoint. Holds the sync HTTP client, the base URL
 /// (scheme + host), the target database, and the bearer credential.
 pub(crate) struct RemoteCatalog {
-    agent: ureq::Agent,
+    /// For JSON bodies: pooled connections, none reused past [`POOL_MAX_AGE`].
+    agent: AgingAgent,
     /// For Arrow bodies, which can be large: a new connection per request.
     arrow_agent: ureq::Agent,
     base_url: String,
@@ -84,6 +146,18 @@ impl RemoteCatalog {
         api_key: Option<String>,
         request_timeout: Option<Duration>,
     ) -> Result<Self, InfinoError> {
+        Self::with_pool_age(base_url, database, api_key, request_timeout, POOL_MAX_AGE)
+    }
+
+    /// [`Self::new`], with the age past which pooled connections are no
+    /// longer reused.
+    fn with_pool_age(
+        base_url: String,
+        database: String,
+        api_key: Option<String>,
+        request_timeout: Option<Duration>,
+        pool_age: Duration,
+    ) -> Result<Self, InfinoError> {
         let request_timeout = request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
         if request_timeout.is_zero() {
             return Err(InfinoError::Config(
@@ -99,7 +173,7 @@ impl RemoteCatalog {
                 ))
             })?;
         Ok(Self {
-            agent: agent(CONNECT_TIMEOUT, request_timeout, true),
+            agent: AgingAgent::new(CONNECT_TIMEOUT, request_timeout, pool_age),
             arrow_agent: agent(CONNECT_TIMEOUT, request_timeout, false),
             base_url,
             database,
@@ -121,6 +195,7 @@ impl RemoteCatalog {
     pub(crate) fn post_json(&self, op: &str, body: Value) -> Result<ureq::Response, InfinoError> {
         let request = self
             .agent
+            .current()
             .post(&self.url(op))
             .set("Authorization", &self.bearer())
             .set("Accept", wire::ARROW_STREAM_CONTENT_TYPE);
@@ -152,7 +227,11 @@ impl RemoteCatalog {
     /// `409` (already registered) surfaces as [`InfinoError::AlreadyExists`].
     pub(crate) fn create_database(&self) -> Result<(), InfinoError> {
         let url = format!("{}/v1/databases", self.base_url);
-        let request = self.agent.post(&url).set("Authorization", &self.bearer());
+        let request = self
+            .agent
+            .current()
+            .post(&url)
+            .set("Authorization", &self.bearer());
         map_send(
             "create_database",
             request.send_json(json!({ "name": self.database })),
@@ -377,6 +456,10 @@ mod tests {
     /// An append body larger than the socket buffers can hold, so the write
     /// blocks once the endpoint stops reading.
     const LARGE_BODY: usize = 64 << 20;
+    /// The pool age of the test client that ages out its connections.
+    const TEST_POOL_AGE: Duration = Duration::from_millis(100);
+    /// An idle gap longer than [`TEST_POOL_AGE`].
+    const PAST_POOL_AGE: Duration = Duration::from_millis(250);
 
     fn catalog(addr: &str) -> RemoteCatalog {
         RemoteCatalog::new(
@@ -481,6 +564,79 @@ mod tests {
         )
         .expect("first answer");
         assert_unavailable_in_time(|| catalog.post_json("append", json!({})));
+        server.join().expect("server thread");
+    }
+
+    /// A request inside the pool age reuses the pooled connection. The
+    /// endpoint takes one connection and then stops listening, so a second
+    /// request that opened a new connection would be refused; it answers both
+    /// requests on the one it took.
+    #[test]
+    fn a_request_inside_the_pool_age_reuses_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            drop(listener);
+            for _ in 0..2 {
+                read_request(&mut stream);
+                stream.write_all(OK).expect("answer");
+            }
+        });
+        let catalog = catalog(&addr);
+        read_json(
+            "list_tables",
+            catalog.post_json("list_tables", json!({})).expect("first"),
+        )
+        .expect("first answer");
+        read_json(
+            "query_sql",
+            catalog
+                .post_json("query_sql", json!({}))
+                .expect("a request on the reused connection"),
+        )
+        .expect("second answer");
+        server.join().expect("server thread");
+    }
+
+    /// A request after the pool has aged out opens a new connection instead of
+    /// reusing the idle one. The endpoint keeps the first connection open and
+    /// silent after its first answer, as a connection that a NAT dropped while
+    /// it sat idle looks to the client, and answers only on a new one.
+    #[test]
+    fn a_request_after_the_pool_age_opens_a_new_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("first connection");
+            read_request(&mut first);
+            first.write_all(OK).expect("first answer");
+            let (mut second, _) = listener.accept().expect("second connection");
+            read_request(&mut second);
+            second.write_all(OK).expect("second answer");
+            drop(first);
+        });
+        let catalog = RemoteCatalog::with_pool_age(
+            format!("http://{addr}"),
+            "db".to_string(),
+            Some("ik_test".to_string()),
+            Some(TEST_TIMEOUT),
+            TEST_POOL_AGE,
+        )
+        .expect("catalog");
+        read_json(
+            "list_tables",
+            catalog.post_json("list_tables", json!({})).expect("first"),
+        )
+        .expect("first answer");
+        thread::sleep(PAST_POOL_AGE);
+        read_json(
+            "query_sql",
+            catalog
+                .post_json("query_sql", json!({}))
+                .expect("a request after the pool age"),
+        )
+        .expect("second answer");
         server.join().expect("server thread");
     }
 
