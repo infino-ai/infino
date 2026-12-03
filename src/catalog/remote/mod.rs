@@ -16,12 +16,28 @@ use std::{io::Read, sync::Arc, time::Duration};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+use super::hosted::{
+    FindOptions, FindResult, GraphExpansion, GraphFacts, JoinKeys, LoadAccepted, LoadPlan,
+    LoadRequest, LoadStatus, LoadSubmitted, PromptCards, PromptCardsOptions, SubAgentAnswer,
+    SubAgentOptions, SyncAnswer, TableCardOptions, TableCardRecord, Validation,
+};
 use crate::{
     Analyzer, ColumnIndex, IndexSpec, InfinoError, Supertable,
     supertable::schema::{TableSchema, change::SchemaPatch},
 };
+
+/// The route segment of the load operations.
+const LOAD_ROUTE: &str = "hydrate";
+
+/// The status a load route answers with when it started or is stopping
+/// work, as opposed to a 200 that only reports.
+const STATUS_ACCEPTED: u16 = 202;
+
+/// Characters that would end or change a path segment if a name held them.
+const PATH_BREAKING: [char; 4] = ['/', '?', '#', '%'];
 
 /// Environment variable consulted for the API key when `ConnectOptions` does
 /// not carry one.
@@ -267,6 +283,253 @@ impl RemoteCatalog {
         };
         read_schema_document("apply_schema", response)
     }
+
+    /// Send a request with a JSON answer: `method` to `url` with `query`,
+    /// carrying `body` as JSON when there is one. `op` labels the operation
+    /// in an error. The preview routes use GET and DELETE as well as POST
+    /// and never answer in Arrow, so they go through here rather than
+    /// [`post_json`](Self::post_json).
+    fn send(
+        &self,
+        op: &str,
+        method: &str,
+        url: &str,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Result<ureq::Response, InfinoError> {
+        let mut request = self
+            .agent
+            .request(method, url)
+            .set("Authorization", &self.bearer());
+        for (key, value) in query {
+            request = request.query(key, value);
+        }
+        map_send(
+            op,
+            match body {
+                Some(body) => request.send_json(body),
+                None => request.call(),
+            },
+        )
+    }
+
+    /// POST `body` to the agent route `op` and read its JSON answer.
+    fn agent_post<T: DeserializeOwned>(&self, op: &str, body: Value) -> Result<T, InfinoError> {
+        read_typed(op, self.send(op, "POST", &self.url(op), &[], Some(body))?)
+    }
+
+    /// `POST /v1/find`: the options' fields beside the three required ones.
+    pub(crate) fn find(
+        &self,
+        table: &str,
+        field: &str,
+        literal: &str,
+        options: &FindOptions,
+    ) -> Result<FindResult, InfinoError> {
+        let mut body = to_body("find", options)?;
+        body["table_name"] = json!(table);
+        body["field_name"] = json!(field);
+        body["literal"] = json!(literal);
+        self.agent_post("find", body)
+    }
+
+    /// `POST /v1/validate`.
+    pub(crate) fn validate(
+        &self,
+        table: &str,
+        field: &str,
+        statement: &str,
+        rows: &[Value],
+        question: Option<&str>,
+    ) -> Result<Validation, InfinoError> {
+        let mut body = json!({
+            "table_name": table,
+            "field_name": field,
+            "statement": statement,
+            "rows": rows,
+        });
+        if let Some(question) = question {
+            body["question"] = json!(question);
+        }
+        self.agent_post("validate", body)
+    }
+
+    /// `POST /v1/join_keys`.
+    pub(crate) fn join_keys(&self, tables: &[&str]) -> Result<JoinKeys, InfinoError> {
+        self.agent_post("join_keys", json!({ "tables": tables }))
+    }
+
+    /// `GET /v1/table_card?table=`: one table's stored card.
+    pub(crate) fn table_card(
+        &self,
+        table: &str,
+        options: &TableCardOptions,
+    ) -> Result<TableCardRecord, InfinoError> {
+        let numbers = [
+            ("whole", options.whole),
+            ("families", options.families),
+            ("limit", options.limit),
+        ]
+        .map(|(key, value)| (key, value.map(|n| n.to_string())));
+        let mut query = vec![("table", table)];
+        let texts = [
+            ("tier", options.tier.as_deref()),
+            ("question", options.question.as_deref()),
+            ("pattern", options.pattern.as_deref()),
+        ];
+        query.extend(texts.iter().filter_map(|(k, v)| v.map(|v| (*k, v))));
+        query.extend(
+            numbers
+                .iter()
+                .filter_map(|(k, v)| v.as_deref().map(|v| (*k, v))),
+        );
+        let url = self.url("table_card");
+        read_typed(
+            "table_card",
+            self.send("table_card", "GET", &url, &query, None)?,
+        )
+    }
+
+    /// `GET /v1/table_card?tables=`: several tables' cards as prompt text.
+    /// The route takes the names comma-separated.
+    pub(crate) fn prompt_cards(
+        &self,
+        tables: &[&str],
+        options: &PromptCardsOptions,
+    ) -> Result<PromptCards, InfinoError> {
+        let tables = tables.join(",");
+        let mut query = vec![("tables", tables.as_str())];
+        if let Some(tier) = options.tier.as_deref() {
+            query.push(("tier", tier));
+        }
+        if let Some(question) = options.question.as_deref() {
+            query.push(("question", question));
+        }
+        if let Some(overview) = options.overview {
+            query.push(("overview", bool_str(overview)));
+        }
+        let url = self.url("table_card");
+        read_typed(
+            "prompt_cards",
+            self.send("prompt_cards", "GET", &url, &query, None)?,
+        )
+    }
+
+    /// `POST /v1/sub_agent`: the options' fields beside the question.
+    pub(crate) fn sub_agent(
+        &self,
+        question: &str,
+        options: &SubAgentOptions,
+    ) -> Result<SubAgentAnswer, InfinoError> {
+        let mut body = to_body("sub_agent", options)?;
+        body["question"] = json!(question);
+        self.agent_post("sub_agent", body)
+    }
+
+    /// `POST /v1/graph_expand`.
+    pub(crate) fn graph_expand(
+        &self,
+        table: &str,
+        rows: &[Value],
+        query: Option<&str>,
+        statement: Option<&str>,
+    ) -> Result<GraphExpansion, InfinoError> {
+        let mut body = json!({ "table_name": table, "rows": rows });
+        if let Some(query) = query {
+            body["query"] = json!(query);
+        }
+        if let Some(statement) = statement {
+            body["statement"] = json!(statement);
+        }
+        self.agent_post("graph_expand", body)
+    }
+
+    /// `POST /v1/graph_facts`.
+    pub(crate) fn graph_facts(&self, sql: &str) -> Result<GraphFacts, InfinoError> {
+        self.agent_post("graph_facts", json!({ "sql": sql }))
+    }
+
+    /// `POST /v1/hydrate`: start a load. The four answers (a load or a plan
+    /// accepted, a table or several checked) differ in their fields, which
+    /// is what [`LoadSubmitted`] reads them apart by.
+    pub(crate) fn load(&self, request: &LoadRequest) -> Result<LoadSubmitted, InfinoError> {
+        let body = to_body("load", request)?;
+        let url = self.url(LOAD_ROUTE);
+        read_typed("load", self.send("load", "POST", &url, &[], Some(body))?)
+    }
+
+    /// `GET /v1/hydrate?table=`.
+    pub(crate) fn load_status(&self, table: &str) -> Result<LoadStatus, InfinoError> {
+        let url = self.url(LOAD_ROUTE);
+        let query = [("table", table)];
+        read_typed(
+            "load_status",
+            self.send("load_status", "GET", &url, &query, None)?,
+        )
+    }
+
+    /// `GET /v1/hydrate?plan=`.
+    pub(crate) fn load_plan_status(&self, plan: &str) -> Result<LoadPlan, InfinoError> {
+        let url = self.url(LOAD_ROUTE);
+        let query = [("plan", plan)];
+        read_typed(
+            "load_plan_status",
+            self.send("load_plan_status", "GET", &url, &query, None)?,
+        )
+    }
+
+    /// `DELETE /v1/hydrate?table=`. A load that was live answers 202 with
+    /// the load being cancelled; one that had ended answers 200 with no
+    /// body, its record cleared.
+    pub(crate) fn cancel_load(&self, table: &str) -> Result<Option<LoadAccepted>, InfinoError> {
+        let url = self.url(LOAD_ROUTE);
+        let query = [("table", table)];
+        let response = self.send("cancel_load", "DELETE", &url, &query, None)?;
+        if response.status() == STATUS_ACCEPTED {
+            read_typed("cancel_load", response).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// `POST /v1/hydrate/{database}/{table}/sync`, with no body. The table
+    /// is a path segment here, so a name that would change the path is
+    /// refused before any request.
+    pub(crate) fn sync(&self, table: &str, dry_run: bool) -> Result<SyncAnswer, InfinoError> {
+        if table.is_empty()
+            || table
+                .chars()
+                .any(|c| PATH_BREAKING.contains(&c) || c.is_whitespace() || c.is_control())
+        {
+            return Err(InfinoError::Config(format!(
+                "sync: {table:?} is not a table name"
+            )));
+        }
+        let url = format!("{}/{table}/sync", self.url(LOAD_ROUTE));
+        let query = [("dry_run", bool_str(dry_run))];
+        let query: &[(&str, &str)] = if dry_run { &query } else { &[] };
+        read_typed("sync", self.send("sync", "POST", &url, query, None)?)
+    }
+}
+
+/// A boolean as a query parameter.
+fn bool_str(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
+}
+
+/// A request's options as the JSON object its body starts from.
+fn to_body<T: Serialize>(op: &str, value: &T) -> Result<Value, InfinoError> {
+    serde_json::to_value(value)
+        .map_err(|e| InfinoError::Backend(format!("{op}: encoding the request: {e}")))
+}
+
+/// Read a JSON response body into the type the operation returns. A field
+/// the type does not name is ignored, so an answer that gained one still
+/// reads.
+fn read_typed<T: DeserializeOwned>(op: &str, response: ureq::Response) -> Result<T, InfinoError> {
+    response
+        .into_json::<T>()
+        .map_err(|e| InfinoError::Backend(format!("{op}: parsing response: {e}")))
 }
 
 /// The hosted service builds only `standard` indexes. A service that does

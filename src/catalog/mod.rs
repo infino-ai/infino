@@ -14,6 +14,7 @@
 //! scan, so it never lists a table that can't be opened.
 
 mod cancel;
+pub mod hosted;
 mod index_spec;
 mod manifest;
 mod options;
