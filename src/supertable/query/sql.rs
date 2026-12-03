@@ -2248,6 +2248,27 @@ mod tests {
             .gt(lit(100i64))
             .or(col("rating").lt(lit(-1i64)));
         let inside = col("rating").eq(lit(5i64)).or(col("rating").eq(lit(20i64)));
+        // The zero comes from the statistics, not from an aggregate that
+        // also counts no row; the predicate they keep a superfile for, alone
+        // or beside the ruled-out one, is left to the statement.
+        assert_eq!(
+            reader
+                .count_where_from_index(from_ref(&outside))
+                .expect("count_where_from_index"),
+            Some(vec![0])
+        );
+        assert_eq!(
+            reader
+                .count_where_from_index(from_ref(&inside))
+                .expect("count_where_from_index"),
+            None
+        );
+        assert_eq!(
+            reader
+                .count_where_from_index(&[outside.clone(), inside.clone()])
+                .expect("count_where_from_index"),
+            None
+        );
         assert_eq!(
             reader
                 .count_where(&[outside.clone(), inside.clone()])
