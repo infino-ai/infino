@@ -126,8 +126,9 @@ fn returns_no_rows_on_empty_inputs(plan: &dyn ExecutionPlan) -> bool {
 /// A filter higher up is not read: a projection under it may have given
 /// another column the name a table column has. The columns are the plan's
 /// once analyzed and its expressions simplified, as the optimizer first
-/// does: they already carry the output types the optimizer would leave
-/// (string views widened back), as the planned statement's do.
+/// does, then typed again from those expressions: they already carry the
+/// output types the optimizer would leave (string views widened back) and
+/// the nullability folding settles, as the planned statement's do.
 pub(crate) async fn ruled_out_selection(
     plan: &LogicalPlan,
     state: &SessionState,
@@ -183,7 +184,14 @@ pub(crate) async fn ruled_out_selection(
         state,
         |_, _| {},
     )?;
-    Ok(Some(Arc::clone(simplified.schema().inner())))
+    // The rule keeps each node's schema as the analyzer typed it, so a
+    // column folded to a non-null literal (`TRY_CAST('42' AS BIGINT)`) is
+    // still nullable there. The physical planner types the columns from the
+    // folded expressions; typing them again bottom-up returns the same.
+    let retyped = simplified
+        .transform_up(|node| node.recompute_schema().map(Transformed::yes))?
+        .data;
+    Ok(Some(Arc::clone(retyped.schema().inner())))
 }
 
 /// Whether `limit`'s offset and fetch are non-negative literals, the only
@@ -235,6 +243,10 @@ mod tests {
     const UNCASTABLE: &str = "CAST('bad' AS BIGINT)";
     /// A constant of the same shape the optimizer folds to a value.
     const CASTABLE: &str = "CAST('42' AS BIGINT)";
+    /// Columns the analyzer types as nullable and folding makes a non-null
+    /// literal, so the planned statement returns them non-nullable.
+    const FOLDS_NON_NULL: &str =
+        "TRY_CAST('42' AS BIGINT) AS tried, CASE WHEN true THEN 1 ELSE NULL END AS picked";
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]))
@@ -387,12 +399,13 @@ mod tests {
     }
 
     /// A selection whose filters rule out every superfile is answered as no
-    /// rows of the columns the planned statement returns: the same names and
-    /// types as a selection that plans, reads and finds nothing.
+    /// rows of the columns the planned statement returns: the same names,
+    /// types and nullability as a selection that plans, reads and finds
+    /// nothing, including columns whose nullability only folding settles.
     #[test]
     fn a_ruled_out_selection_returns_the_statement_columns() {
         let conn = numbers();
-        let columns = "n, name, n * 2 AS twice";
+        let columns = format!("n, name, n * 2 AS twice, {FOLDS_NON_NULL}");
         let ruled_out = conn
             .query_sql(&format!(
                 "SELECT {columns} FROM numbers WHERE n > {PAST_EVERY_ROW} ORDER BY n LIMIT 10"
