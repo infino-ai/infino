@@ -27,13 +27,21 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+#[cfg(feature = "remote")]
+use serde_json::json;
 use serde_json::{Map, Value};
 
 #[cfg(feature = "remote")]
 use super::CatalogStore;
 use super::Connection;
 use crate::InfinoError;
+
+/// The status of an answer that reports and starts nothing.
+const STATUS_OK: u16 = 200;
+
+/// The status of an answer to a request that started or is stopping work.
+pub(crate) const STATUS_ACCEPTED: u16 = 202;
 
 /// The refusal a preview operation gives on a connection that is not hosted.
 fn cloud_only(op: &str) -> InfinoError {
@@ -94,6 +102,17 @@ macro_rules! list_setters {
             }
         )*
     };
+}
+
+/// Read a field that has a default, taking an explicit `null` as that
+/// default. The routes are in preview, and a `null` where a list or a count
+/// is expected should not fail the whole answer.
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 /// A value the service names, carried as its string so one this version does
@@ -227,7 +246,7 @@ pub struct FindResult {
     /// Distinct values of the group column among the matches.
     pub groups_total: u64,
     /// Line counts per group; empty when no group column was named.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub groups: Vec<FoundGroup>,
 }
 
@@ -275,14 +294,14 @@ pub struct Validation {
     /// What is wrong, when the result is not valid.
     pub reason: Option<String>,
     /// The anchors that occur nowhere in the searched column.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub absent: Vec<String>,
     /// A statement to run instead, when the service has one to offer.
     pub suggestion: Option<String>,
     /// For an aggregate over a grouped search: the column grouped by.
     pub group_column: Option<String>,
     /// The facts about each group the rows name.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub groups: Vec<GroupFacts>,
     /// What an aggregate's totals measure.
     pub note: Option<String>,
@@ -297,7 +316,7 @@ pub struct GroupFacts {
     /// The source's whole length in lines, when rows are spans over one.
     pub file_lines: Option<i64>,
     /// Lines of the source holding each search term, by term.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub term_lines: BTreeMap<String, u64>,
 }
 
@@ -316,7 +335,7 @@ pub struct JoinKeys {
     /// Pairs counted on the data by this call.
     pub counted: u64,
     /// Tokens the proposing model used on this call; 0 when none ran.
-    pub model_tokens: i64,
+    pub model_tokens: u64,
 }
 
 /// One join between two tables, ready to write.
@@ -400,32 +419,32 @@ pub struct TableCardRecord {
     pub card: Value,
     /// When the card was last found describing its table, in milliseconds
     /// since the Unix epoch.
-    pub built_ms: i64,
+    pub built_ms: u64,
     /// The table's footprint on storage in bytes when the card was built.
-    pub storage_bytes: i64,
+    pub storage_bytes: u64,
     /// Which tier the record holds: `lean` or `enriched`.
     pub tier: Option<String>,
     /// The version of the card format the record was written under.
-    #[serde(default)]
-    pub card_version: i32,
+    #[serde(default, deserialize_with = "null_default")]
+    pub card_version: u32,
     /// Whether the build took value samples of the key-like columns.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub sketched: bool,
     /// When the build that wrote the card began reading the table.
-    pub scanned_ms: Option<i64>,
+    pub scanned_ms: Option<u64>,
     /// The bytes the table is billed storage on, when they are metered.
-    pub logical_bytes: Option<i64>,
+    pub logical_bytes: Option<u64>,
     /// How many entries a `pattern` lookup matched in all.
     pub matched: Option<u64>,
     /// A note the service adds to the answer, when it has one.
     pub note: Option<String>,
     /// Whether the table's rows can be read a page at a time.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub pages: bool,
     /// How the enriched tier's descriptions were produced.
     pub enrichment: Option<Value>,
     /// Value samples of the table's key-like columns; the lean tier only.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub sketches: Vec<Value>,
     /// Where a synced table stood when the card was last checked.
     pub sync_mark: Option<Value>,
@@ -526,7 +545,7 @@ pub struct SubAgentOptions {
     pub max_turns: Option<u32>,
     /// A shorter wall-clock budget than the service allows, in seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_wall_secs: Option<i64>,
+    pub max_wall_secs: Option<u64>,
     /// The label of a playbook of learned notes for the sub-agent to read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playbook: Option<String>,
@@ -561,7 +580,7 @@ impl SubAgentOptions {
         /// Set the most model turns.
         with_max_turns => max_turns = u32,
         /// Set the wall-clock budget in seconds.
-        with_max_wall_secs => max_wall_secs = i64,
+        with_max_wall_secs => max_wall_secs = u64,
         /// Set the playbook label.
         with_playbook => playbook: String,
     }
@@ -606,7 +625,7 @@ pub struct SubAgentAnswer {
     /// Times a query or an answer was sent back to the model.
     pub retries: u64,
     /// Tokens the run's model calls consumed, which the call is billed on.
-    pub inference_tokens: i64,
+    pub inference_tokens: u64,
     /// The query the facts came from.
     pub statement: Option<String>,
     /// The written answer, when one was asked for.
@@ -614,7 +633,7 @@ pub struct SubAgentAnswer {
     /// Why the run ended without facts, when it did.
     pub error: Option<String>,
     /// Tables in scope the sub-agent was not shown.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub left_out: Vec<String>,
     /// The conversation, when it was asked for.
     pub transcript: Option<Vec<Value>>,
@@ -653,7 +672,7 @@ pub struct GraphExpansion {
     /// How many of the given rows seeded the walk.
     pub seeds: u64,
     /// The facts the graph holds for the given rows.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub facts: Vec<ConnectedFact>,
     /// Why nothing was reached, when nothing was.
     pub note: Option<String>,
@@ -776,6 +795,8 @@ pub struct LoadSource {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encryption: Option<Value>,
     /// Fields this version does not name; sent and read back as they are.
+    /// A key that names one of the fields above is refused by
+    /// [`Connection::load`] with [`InfinoError::Config`]: set the field.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -895,7 +916,7 @@ pub struct LoadRequest {
     /// How many parts the load is split into; the service chooses when
     /// unset.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub parts: Option<i32>,
+    pub parts: Option<u32>,
     /// How the load sizes its commits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch: Option<LoadBatch>,
@@ -920,6 +941,8 @@ pub struct LoadRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Value>,
     /// Fields this version does not name; sent and read back as they are.
+    /// A key that names one of the fields above is refused by
+    /// [`Connection::load`] with [`InfinoError::Config`]: set the field.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -994,7 +1017,7 @@ impl LoadRequest {
         /// Set what a sync pass does on a lossy type change.
         with_on_type_drift => on_type_drift: String,
         /// Set how many parts the load is split into.
-        with_parts => parts = i32,
+        with_parts => parts = u32,
         /// Set how the load sizes its commits.
         with_batch => batch: LoadBatch,
         /// Set how a long text column is split into chunks.
@@ -1068,13 +1091,13 @@ impl LoadEmbed {
 pub struct LoadBatch {
     /// The stored bytes a commit aims for, in MiB.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub commit_target_mb: Option<i64>,
+    pub commit_target_mb: Option<u64>,
     /// The most rows one commit holds.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_rows_per_commit: Option<i64>,
+    pub max_rows_per_commit: Option<u64>,
     /// Commits between the table optimizations a run interleaves.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub optimize_every_commits: Option<i64>,
+    pub optimize_every_commits: Option<u64>,
 }
 
 impl LoadBatch {
@@ -1085,11 +1108,11 @@ impl LoadBatch {
 
     setters! {
         /// Set the stored bytes a commit aims for, in MiB.
-        with_commit_target_mb => commit_target_mb = i64,
+        with_commit_target_mb => commit_target_mb = u64,
         /// Set the most rows one commit holds.
-        with_max_rows_per_commit => max_rows_per_commit = i64,
+        with_max_rows_per_commit => max_rows_per_commit = u64,
         /// Set the commits between table optimizations.
-        with_optimize_every_commits => optimize_every_commits = i64,
+        with_optimize_every_commits => optimize_every_commits = u64,
     }
 }
 
@@ -1213,7 +1236,11 @@ impl LoadNotify {
 }
 
 /// What [`Connection::load`] is answered with, by what the request asked.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// The service tells a dry run from a load that was started by the status
+/// it answers with, and the answer is read by that status: a dry run's
+/// answer never reads as an accepted load, whatever fields it carries.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 #[non_exhaustive]
 pub enum LoadSubmitted {
@@ -1226,6 +1253,66 @@ pub enum LoadSubmitted {
     Accepted(LoadAccepted),
     /// A dry run naming a table: the load would be accepted.
     Checked(LoadChecked),
+    /// An answer this version does not know, as the service sent it.
+    Other(Value),
+}
+
+impl LoadSubmitted {
+    /// Read the answer to a load request by the status it came with: a
+    /// dry run is answered 200 and a load that was started 202, and within
+    /// each the request that named no table carries `tables` or `plan`. An
+    /// answer that fits none of the shapes its status allows is kept whole
+    /// as [`Other`](Self::Other).
+    fn from_answer(status: u16, answer: Value) -> Self {
+        let read = match status {
+            STATUS_OK if answer.get("tables").is_some() => {
+                LoadTablesChecked::deserialize(&answer).map(Self::TablesChecked)
+            }
+            STATUS_OK => LoadChecked::deserialize(&answer).map(Self::Checked),
+            STATUS_ACCEPTED if answer.get("plan").is_some() => {
+                LoadPlan::deserialize(&answer).map(|plan| Self::Plan(Box::new(plan)))
+            }
+            STATUS_ACCEPTED => LoadAccepted::deserialize(&answer).map(Self::Accepted),
+            _ => return Self::Other(answer),
+        };
+        read.unwrap_or(Self::Other(answer))
+    }
+}
+
+/// The key of `extra` that names a field `T` already has, if any. Such a
+/// key would be written after the field and silently replace it. Found by
+/// reading the key back: a key the type names is read into its field (or
+/// fails to read), so it never comes back in the type's own `extra`.
+#[cfg(feature = "remote")]
+fn shadowing_key<'a, T: DeserializeOwned>(
+    minimal: &Value,
+    extra: &'a Map<String, Value>,
+    extra_of: fn(&T) -> &Map<String, Value>,
+) -> Option<&'a str> {
+    extra.keys().map(String::as_str).find(|key| {
+        let mut probe = minimal.clone();
+        probe[*key] = Value::Null;
+        !serde_json::from_value::<T>(probe).is_ok_and(|read| extra_of(&read).contains_key(*key))
+    })
+}
+
+#[cfg(feature = "remote")]
+impl LoadRequest {
+    /// Refuse a request whose `extra`, here or on its source, names a field
+    /// the type already has: the two would be written under one key and the
+    /// service would see only the one from `extra`.
+    pub(crate) fn check_extra(&self) -> Result<(), InfinoError> {
+        let source = json!({ "kind": "" });
+        let request = json!({ "source": source });
+        let key = shadowing_key::<LoadRequest>(&request, &self.extra, |r| &r.extra)
+            .or_else(|| shadowing_key::<LoadSource>(&source, &self.source.extra, |s| &s.extra));
+        match key {
+            Some(key) => Err(InfinoError::Config(format!(
+                "load: `{key}` in `extra` names a field of the request; set that field instead"
+            ))),
+            None => Ok(()),
+        }
+    }
 }
 
 /// A load of one table, or a cancel of one, accepted.
@@ -1261,10 +1348,10 @@ pub struct LoadTablesChecked {
     pub admissible: bool,
     /// Files left out because they hold the same rows as files that are
     /// read.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub copies_left_out: u64,
     /// Data files directly under the source which no table reads.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub files_left_out: u64,
 }
 
@@ -1279,7 +1366,7 @@ pub struct LoadFolderTable {
     /// The name of the table's own load.
     pub job: String,
     /// The file-name patterns the table's files are read by.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub key_patterns: Vec<String>,
 }
 
@@ -1295,20 +1382,20 @@ pub struct LoadPlan {
     /// The request as it was sent.
     pub request: LoadRequest,
     /// When the request was accepted, in milliseconds since the Unix epoch.
-    pub started_ms: i64,
+    pub started_ms: u64,
     /// When the plan last changed, in milliseconds since the Unix epoch.
-    pub updated_ms: i64,
+    pub updated_ms: u64,
     /// The tables found, each with its own load, once the plan is admitted.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub tables: Vec<LoadFolderTable>,
     /// Why the plan failed, when it did.
     pub error: Option<String>,
     /// Files left out because they hold the same rows as files that are
     /// read.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub copies_left_out: u64,
     /// Data files directly under the source which no table reads.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub files_left_out: u64,
 }
 
@@ -1323,9 +1410,9 @@ pub struct LoadStatus {
     /// The request the load was started with.
     pub request: LoadRequest,
     /// When the load was accepted, in milliseconds since the Unix epoch.
-    pub started_ms: i64,
+    pub started_ms: u64,
     /// When the status last changed, in milliseconds since the Unix epoch.
-    pub updated_ms: i64,
+    pub updated_ms: u64,
     /// Why the load failed or stopped, or what it is waiting for.
     pub error: Option<String>,
     /// How far the load has got.
@@ -1339,18 +1426,18 @@ pub struct LoadStatus {
     /// A waiting load's place in the shared queue.
     pub queue: Option<LoadQueuePosition>,
     /// Each part's share, when the load runs in several parts.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub parts: Vec<LoadPart>,
     /// How a table loaded with `sync` is being kept matching its source.
     pub sync: Option<LoadSyncStatus>,
     /// Why the service stopped a load it will start again by itself.
     pub stopped_for: Option<String>,
     /// When the service starts a stopped load again.
-    pub offered_again_ms: Option<i64>,
+    pub offered_again_ms: Option<u64>,
     /// When the table the load filled was ready to be queried.
-    pub ready_ms: Option<i64>,
+    pub ready_ms: Option<u64>,
     /// How many files under the source no row came from.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub unmatched_paths: u64,
 }
 
@@ -1360,32 +1447,44 @@ pub struct LoadStatus {
 #[non_exhaustive]
 pub struct LoadProgress {
     /// The index of the source file the load has reached.
+    #[serde(deserialize_with = "null_default")]
     pub shard: u64,
     /// The index of the row group it has reached within that file.
+    #[serde(deserialize_with = "null_default")]
     pub row_group: u64,
     /// Rows committed to the table so far.
-    pub rows_committed: i64,
+    #[serde(deserialize_with = "null_default")]
+    pub rows_committed: u64,
     /// Commits made so far.
-    pub commits: i64,
+    #[serde(deserialize_with = "null_default")]
+    pub commits: u64,
     /// Table optimizations run so far.
-    pub optimizes: i64,
+    #[serde(deserialize_with = "null_default")]
+    pub optimizes: u64,
     /// Texts embedded so far.
-    pub embedded_texts: i64,
+    #[serde(deserialize_with = "null_default")]
+    pub embedded_texts: u64,
     /// Texts embedded and not yet committed.
-    pub embedding_in_flight: i64,
+    #[serde(deserialize_with = "null_default")]
+    pub embedding_in_flight: u64,
     /// Source bytes read so far.
-    pub bytes_read: i64,
+    #[serde(deserialize_with = "null_default")]
+    pub bytes_read: u64,
     /// Every row the source holds, when that is known up front.
-    pub rows_total: Option<i64>,
+    pub rows_total: Option<u64>,
     /// The highest number a synced load has given a source file.
-    pub last_file_no: Option<i32>,
+    pub last_file_no: Option<u32>,
     /// How many source files were deferred to the next sync pass.
+    #[serde(deserialize_with = "null_default")]
     pub deferred_count: u64,
     /// The first of the deferred source files, by key.
+    #[serde(deserialize_with = "null_default")]
     pub deferred_files: Vec<String>,
     /// How many source files could not be read whole at one version.
+    #[serde(deserialize_with = "null_default")]
     pub incomplete_count: u64,
     /// The first of the incomplete source files, by key.
+    #[serde(deserialize_with = "null_default")]
     pub incomplete_files: Vec<String>,
 }
 
@@ -1394,7 +1493,7 @@ pub struct LoadProgress {
 #[non_exhaustive]
 pub struct LoadPart {
     /// The part's number, from 0.
-    pub index: i32,
+    pub index: u32,
     /// Where the part stands.
     pub state: LoadState,
     /// The address of the machine running the part, once one took it.
@@ -1406,7 +1505,7 @@ pub struct LoadPart {
     /// Why the service stopped a part it will start again by itself.
     pub stopped_for: Option<String>,
     /// When the service starts a stopped part again.
-    pub offered_again_ms: Option<i64>,
+    pub offered_again_ms: Option<u64>,
 }
 
 /// A waiting load's place in the shared queue.
@@ -1414,9 +1513,9 @@ pub struct LoadPart {
 #[non_exhaustive]
 pub struct LoadQueuePosition {
     /// The load's place in the queue; 1 is the next to run.
-    pub position: i32,
+    pub position: u32,
     /// How many loads are waiting in the queue.
-    pub of: i32,
+    pub of: u32,
 }
 
 /// The state of the embedding capacity a load runs on.
@@ -1428,7 +1527,7 @@ pub struct LoadHost {
     /// The error the capacity last reported.
     pub error: Option<String>,
     /// How many seconds to wait before asking for the status again.
-    pub retry_after_secs: Option<i64>,
+    pub retry_after_secs: Option<u64>,
 }
 
 /// The column names and roles a load settled on.
@@ -1437,8 +1536,10 @@ pub struct LoadHost {
 #[non_exhaustive]
 pub struct LoadSchema {
     /// Source column name to table column name, for renamed columns.
+    #[serde(deserialize_with = "null_default")]
     pub name_map: BTreeMap<String, String>,
     /// The full-text indexes the table has.
+    #[serde(deserialize_with = "null_default")]
     pub fts: Vec<LoadFts>,
     /// The table's embedding column.
     pub embed: Option<LoadEmbed>,
@@ -1457,18 +1558,18 @@ pub struct LoadSyncStatus {
     /// Whether a pass is running now.
     pub in_progress: bool,
     /// When the last pass ended.
-    pub last_pass_ms: Option<i64>,
+    pub last_pass_ms: Option<u64>,
     /// When the next pass is due.
-    pub next_due_ms: Option<i64>,
+    pub next_due_ms: Option<u64>,
     /// When the source folder listed least recently was last listed.
-    pub oldest_listing_ms: Option<i64>,
+    pub oldest_listing_ms: Option<u64>,
     /// When the table was last found matching its source.
-    pub synced_ms: Option<i64>,
+    pub synced_ms: Option<u64>,
     /// The first folders whose listing failed on the latest pass.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub unlisted: Vec<String>,
     /// How many folders' listings failed on the latest pass.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub unlisted_count: u64,
 }
 
@@ -1477,13 +1578,13 @@ pub struct LoadSyncStatus {
 #[non_exhaustive]
 pub struct LoadUsage {
     /// Rows committed and billed.
-    pub rows: i64,
+    pub rows: u64,
     /// Vectors committed and billed.
-    pub vectors: i64,
+    pub vectors: u64,
     /// The text and vector bytes written.
-    pub logical_bytes: i64,
+    pub logical_bytes: u64,
     /// The write usage billed, in thousandths of a write token.
-    pub write_millitokens: i64,
+    pub write_millitokens: u64,
 }
 
 /// The files a sync pass applies, as [`Connection::sync`] returns them.
@@ -1501,13 +1602,13 @@ pub struct SyncAnswer {
     /// Files the table loaded that the source no longer holds.
     pub gone: Vec<SyncFile>,
     /// Files that changed past the ones this pass applies.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub deferred: u64,
     /// `true` on the answer to a dry run.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub dry_run: bool,
     /// The first folders of the source that could not be listed.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub unlisted: Vec<String>,
 }
 
@@ -1518,7 +1619,7 @@ pub struct SyncFile {
     /// The file's key, relative to the source the table was loaded from.
     pub key: String,
     /// The number the file's rows carry in the table.
-    pub file_no: i32,
+    pub file_no: u32,
     /// What became of the file: `new`, `rewritten` or `gone`.
     pub change: String,
     /// The version the file was listed at.
@@ -1526,18 +1627,18 @@ pub struct SyncFile {
     /// The file's ETag as listed, when the store reports one.
     pub etag: Option<String>,
     /// The file's size in bytes, as listed.
-    #[serde(default)]
-    pub size: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub size: u64,
     /// When the file was last modified, in milliseconds since the Unix
     /// epoch.
-    #[serde(default)]
-    pub mtime_ms: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub mtime_ms: u64,
     /// The rows the file yielded when the table last loaded it.
-    #[serde(default)]
-    pub rows: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub rows: u64,
     /// Which part of a pass run in several parts applies it.
-    #[serde(default)]
-    pub part: i32,
+    #[serde(default, deserialize_with = "null_default")]
+    pub part: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -1820,7 +1921,8 @@ impl Connection {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn load(&self, request: &LoadRequest) -> Result<LoadSubmitted, InfinoError> {
-        typed("load", self.load_raw(request)?)
+        let (status, answer) = self.load_answer(request)?;
+        Ok(LoadSubmitted::from_answer(status, answer))
     }
 
     /// Where `table`'s load stands: its state, the request it was started
@@ -1901,7 +2003,9 @@ impl Connection {
     /// returns [`InfinoError::Unsupported`]. A table with no load on record
     /// is [`InfinoError::NotFound`]; one that was not loaded with `sync`, or
     /// whose load or another pass is still running, is
-    /// [`InfinoError::AlreadyExists`].
+    /// [`InfinoError::Conflict`]. A table name that is empty, is `.` or
+    /// `..`, or holds `/`, `\`, `?`, `#`, `%`, whitespace or a control
+    /// character is [`InfinoError::Config`], before any request is sent.
     ///
     /// ```no_run
     /// let db = infino::connect("https://api.example.com/analytics")?;
@@ -2022,6 +2126,12 @@ impl Connection {
     /// [`load`](Self::load), with the answer as the service sent it.
     #[doc(hidden)]
     pub fn load_raw(&self, request: &LoadRequest) -> Result<Value, InfinoError> {
+        self.load_answer(request).map(|(_, answer)| answer)
+    }
+
+    /// The answer to a load request with the status it came with, which is
+    /// what tells a dry run's answer from a started load's.
+    fn load_answer(&self, request: &LoadRequest) -> Result<(u16, Value), InfinoError> {
         on_cloud!(self, "load", c => c.load(request); request)
     }
 

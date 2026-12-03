@@ -20,7 +20,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::hosted::{
-    FindOptions, LoadRequest, PromptCardsOptions, SubAgentOptions, TableCardOptions,
+    FindOptions, LoadRequest, PromptCardsOptions, STATUS_ACCEPTED, SubAgentOptions,
+    TableCardOptions,
 };
 use crate::{
     Analyzer, ColumnIndex, IndexSpec, InfinoError, Supertable,
@@ -30,12 +31,17 @@ use crate::{
 /// The route segment of the load operations.
 const LOAD_ROUTE: &str = "hydrate";
 
-/// The status a load route answers with when it started or is stopping
-/// work, as opposed to a 200 that only reports.
-const STATUS_ACCEPTED: u16 = 202;
+/// Characters a table name sent as a path segment may not hold. Each would
+/// end the segment or change the path: the HTTP client reads `\` as `/`,
+/// and `%` could spell any of the others encoded.
+const PATH_BREAKING: [char; 5] = ['/', '\\', '?', '#', '%'];
 
-/// Characters that would end or change a path segment if a name held them.
-const PATH_BREAKING: [char; 4] = ['/', '?', '#', '%'];
+/// Names that are a path segment's own syntax, not a table: the client
+/// resolves them away, landing the request on another path.
+const DOT_SEGMENTS: [&str; 2] = [".", ".."];
+
+/// The separator of the names in a `tables` query parameter.
+const TABLES_SEPARATOR: char = ',';
 
 /// Environment variable consulted for the API key when `ConnectOptions` does
 /// not carry one.
@@ -306,6 +312,9 @@ impl RemoteCatalog {
             op,
             match body {
                 Some(body) => request.send_json(body),
+                // A POST with nothing to send still says so: without a
+                // `Content-Length: 0` some front ends answer 411.
+                None if method == "POST" => request.send_bytes(&[]),
                 None => request.call(),
             },
         )
@@ -400,7 +409,19 @@ impl RemoteCatalog {
         tables: &[&str],
         options: &PromptCardsOptions,
     ) -> Result<Value, InfinoError> {
-        let tables = tables.join(",");
+        // The query form cannot say "no tables", and a name holding the
+        // separator would read as two.
+        if tables.is_empty() {
+            return Err(InfinoError::Config(
+                "prompt_cards: name at least one table".to_string(),
+            ));
+        }
+        if let Some(name) = tables.iter().find(|t| t.contains(TABLES_SEPARATOR)) {
+            return Err(InfinoError::Config(format!(
+                "prompt_cards: {name:?} is not a table name"
+            )));
+        }
+        let tables = tables.join(&TABLES_SEPARATOR.to_string());
         let mut query = vec![("tables", tables.as_str())];
         if let Some(tier) = options.tier.as_deref() {
             query.push(("tier", tier));
@@ -452,13 +473,16 @@ impl RemoteCatalog {
         self.agent_post("graph_facts", json!({ "sql": sql }))
     }
 
-    /// `POST /v1/hydrate`: start a load. The four answers (a load or a plan
-    /// accepted, a table or several checked) differ in their fields, which
-    /// is what [`LoadSubmitted`] reads them apart by.
-    pub(crate) fn load(&self, request: &LoadRequest) -> Result<Value, InfinoError> {
+    /// `POST /v1/hydrate`: start a load. Returns the answer with its status:
+    /// a dry run is answered 200 and a started load 202, and the typed
+    /// method reads the answer by that.
+    pub(crate) fn load(&self, request: &LoadRequest) -> Result<(u16, Value), InfinoError> {
+        request.check_extra()?;
         let body = to_body("load", request)?;
         let url = self.url(LOAD_ROUTE);
-        read_json("load", self.send("load", "POST", &url, &[], Some(body))?)
+        let response = self.send("load", "POST", &url, &[], Some(body))?;
+        let status = response.status();
+        Ok((status, read_json("load", response)?))
     }
 
     /// `GET /v1/hydrate?table=`.
@@ -495,11 +519,22 @@ impl RemoteCatalog {
         }
     }
 
-    /// `POST /v1/hydrate/{database}/{table}/sync`, with no body. The table
-    /// is a path segment here, so a name that would change the path is
-    /// refused before any request.
+    /// `POST /v1/hydrate/{database}/{table}/sync`, with no body.
+    ///
+    /// The table is a path segment here, and the HTTP client normalizes the
+    /// path it is given, so no name may be able to change it. Refused before
+    /// any request: an empty name, `.` and `..`, and a name holding `/`,
+    /// `\`, `?`, `#`, `%`, whitespace or a control character. What is left
+    /// is sent percent-encoded as one segment.
+    ///
+    /// The route answers 409 for a table that was not loaded with `sync`
+    /// and for one whose load or another pass is still running. Neither is
+    /// "already exists", which is what `status_to_error` reads a 409 as, so
+    /// it is the caller's [`InfinoError::Conflict`] here, as on
+    /// [`apply_schema`](Self::apply_schema).
     pub(crate) fn sync(&self, table: &str, dry_run: bool) -> Result<Value, InfinoError> {
         if table.is_empty()
+            || DOT_SEGMENTS.contains(&table)
             || table
                 .chars()
                 .any(|c| PATH_BREAKING.contains(&c) || c.is_whitespace() || c.is_control())
@@ -508,11 +543,29 @@ impl RemoteCatalog {
                 "sync: {table:?} is not a table name"
             )));
         }
-        let url = format!("{}/{table}/sync", self.url(LOAD_ROUTE));
+        let url = format!("{}/{}/sync", self.url(LOAD_ROUTE), path_segment(table));
         let query = [("dry_run", bool_str(dry_run))];
         let query: &[(&str, &str)] = if dry_run { &query } else { &[] };
-        read_json("sync", self.send("sync", "POST", &url, query, None)?)
+        match self.send("sync", "POST", &url, query, None) {
+            Ok(response) => read_json("sync", response),
+            Err(InfinoError::AlreadyExists(message)) => Err(InfinoError::Conflict(message)),
+            Err(e) => Err(e),
+        }
     }
+}
+
+/// `name` as one URL path segment: every byte outside the unreserved set
+/// (letters, digits, `-`, `.`, `_`, `~`) percent-encoded, so nothing in it
+/// reads as path syntax.
+fn path_segment(name: &str) -> String {
+    name.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
 }
 
 /// A boolean as a query parameter.

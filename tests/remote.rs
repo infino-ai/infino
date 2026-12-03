@@ -1399,6 +1399,15 @@ async fn load_reads_each_of_its_other_answers() {
             200,
             json!({"tables": [folder_table], "admissible": true, "files_left_out": 2}),
         ),
+        // A dry run's answer is read as one whatever else it carries: a
+        // `state` here must not make it an accepted load.
+        (
+            200,
+            json!({"job": LOAD_JOB, "admissible": true, "state": "pending"}),
+        ),
+        // A shape this version does not know is kept whole.
+        (202, json!({"batch": "b-1", "loads": 3})),
+        (201, json!({"job": LOAD_JOB, "state": "pending"})),
     ];
     let mut submitted = Vec::new();
     for (status, answer) in answers {
@@ -1407,7 +1416,10 @@ async fn load_reads_each_of_its_other_answers() {
             &server,
             "POST",
             "/v1/hydrate/mydb",
-            None,
+            Some(json!({
+                "source": {"kind": "prefix", "prefix": "staged/"},
+                "dry_run": false,
+            })),
             status,
             Some(answer),
         )
@@ -1438,6 +1450,21 @@ async fn load_reads_each_of_its_other_answers() {
             if checked.tables[0].folder == "tickets" && checked.files_left_out == 2),
         "{:?}",
         submitted[2]
+    );
+    assert!(
+        matches!(&submitted[3], LoadSubmitted::Checked(checked) if checked.admissible),
+        "{:?}",
+        submitted[3]
+    );
+    assert!(
+        matches!(&submitted[4], LoadSubmitted::Other(answer) if answer["batch"] == "b-1"),
+        "{:?}",
+        submitted[4]
+    );
+    assert!(
+        matches!(&submitted[5], LoadSubmitted::Other(answer) if answer["job"] == LOAD_JOB),
+        "{:?}",
+        submitted[5]
     );
 }
 
@@ -1777,6 +1804,18 @@ async fn sync_posts_to_the_table_and_reads_the_pass() {
     let (query, has_body) = only_request(&server).await;
     assert_eq!(query, None, "a real pass sends no dry_run");
     assert!(!has_body, "the route takes no body");
+    // A POST with no body says so; some front ends answer 411 otherwise.
+    let sent = server
+        .received_requests()
+        .await
+        .expect("request recording is enabled");
+    assert_eq!(
+        sent[0]
+            .headers
+            .get("content-length")
+            .and_then(|length| length.to_str().ok()),
+        Some("0")
+    );
 
     let report = with_connection(dry.uri(), |db| db.sync("support_tickets", true))
         .await
@@ -1794,7 +1833,24 @@ async fn sync_posts_to_the_table_and_reads_the_pass() {
 async fn sync_refuses_a_name_that_would_change_the_path() {
     let server = MockServer::start().await;
     let results = with_connection(server.uri(), |db| {
-        ["", "a/b", "a?x=1", "a#b", "a%2Fb", "a b"].map(|name| db.sync(name, false))
+        [
+            "",
+            "a/b",
+            "a?x=1",
+            "a#b",
+            "a%2Fb",
+            "a b",
+            // The HTTP client resolves dot segments and reads `\` as `/`:
+            // each of these would land on another path, the last on
+            // another database's.
+            ".",
+            "..",
+            "a\\b",
+            "..\\other\\t",
+            "%2e%2e",
+            "a\tb",
+        ]
+        .map(|name| db.sync(name, false))
     })
     .await;
     for result in results {
@@ -1805,6 +1861,253 @@ async fn sync_refuses_a_name_that_would_change_the_path() {
         .await
         .expect("request recording is enabled");
     assert!(requests.is_empty(), "nothing was sent");
+}
+
+/// A name the guard lets through is sent as one percent-encoded segment, so
+/// a character that means something in a URL stays part of the name.
+#[tokio::test]
+async fn sync_sends_the_table_as_one_encoded_segment() {
+    let server = MockServer::start().await;
+    mount_route(
+        &server,
+        "POST",
+        "/v1/hydrate/mydb/tickets%2B2026%3A%C3%A9.v1/sync",
+        None,
+        200,
+        Some(json!({"job": LOAD_JOB, "state": "synced", "new": [], "rewritten": [], "gone": []})),
+    )
+    .await;
+    let pass = with_connection(server.uri(), |db| db.sync("tickets+2026:é.v1", false))
+        .await
+        .expect("sync");
+    assert_eq!(pass.state, LoadState::SYNCED);
+}
+
+/// The names of a `tables` query travel comma-separated, which can say
+/// neither "no tables" nor a name holding a comma: both are refused before
+/// any request.
+#[tokio::test]
+async fn prompt_cards_refuses_what_the_query_cannot_say() {
+    let server = MockServer::start().await;
+    let results = with_connection(server.uri(), |db| {
+        let options = PromptCardsOptions::new();
+        [
+            db.prompt_cards(&[], &options),
+            db.prompt_cards(&["issues", "a,b"], &options),
+        ]
+    })
+    .await;
+    for result in results {
+        assert!(matches!(result, Err(InfinoError::Config(_))), "{result:?}");
+    }
+    let requests = server
+        .received_requests()
+        .await
+        .expect("request recording is enabled");
+    assert!(requests.is_empty(), "nothing was sent");
+}
+
+/// A key in `extra` that names a field the request already has would be
+/// written over that field: it is refused, with the key named, before any
+/// request.
+#[tokio::test]
+async fn load_refuses_an_extra_key_that_names_a_field() {
+    let server = MockServer::start().await;
+    let results = with_connection(server.uri(), |db| {
+        let mut shadows_set = LoadRequest::new(LoadSource::prefix("staged/")).with_table("t");
+        shadows_set.extra.insert("table".into(), json!("other"));
+        let mut shadows_unset = LoadRequest::new(LoadSource::prefix("staged/"));
+        shadows_unset.extra.insert("format".into(), json!("csv"));
+        let mut shadows_source = LoadRequest::new(LoadSource::prefix("staged/"));
+        shadows_source.extra.insert("source".into(), json!({}));
+        let mut in_source = LoadRequest::new(LoadSource::prefix("staged/"));
+        in_source
+            .source
+            .extra
+            .insert("kind".into(), json!("bucket"));
+        [
+            (db.load(&shadows_set), "table"),
+            (db.load(&shadows_unset), "format"),
+            (db.load(&shadows_source), "source"),
+            (db.load(&in_source), "kind"),
+        ]
+    })
+    .await;
+    for (result, key) in results {
+        assert!(
+            matches!(&result, Err(InfinoError::Config(m)) if m.contains(&format!("`{key}`"))),
+            "{key}: {result:?}"
+        );
+    }
+    let requests = server
+        .received_requests()
+        .await
+        .expect("request recording is enabled");
+    assert!(requests.is_empty(), "nothing was sent");
+}
+
+/// A 2xx whose body is not JSON, or is JSON of the wrong shape, is the
+/// transport's `Backend` error naming the operation, never a panic or a
+/// half-read answer.
+#[tokio::test]
+async fn a_malformed_or_misshapen_answer_is_a_backend_error() {
+    let malformed = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/find/mydb"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{\"total\": ", "application/json"))
+        .mount(&malformed)
+        .await;
+    let misshapen = MockServer::start().await;
+    mount_route(
+        &misshapen,
+        "POST",
+        "/v1/join_keys/mydb",
+        None,
+        200,
+        Some(json!({"joins": "none", "pairs": 1, "counted": 1, "model_tokens": 0})),
+    )
+    .await;
+
+    let found = with_connection(malformed.uri(), |db| {
+        db.find("t", "body", "x", &FindOptions::new())
+    })
+    .await;
+    assert!(
+        matches!(&found, Err(InfinoError::Backend(m)) if m.starts_with("find: parsing response")),
+        "{found:?}"
+    );
+    let keys = with_connection(misshapen.uri(), |db| db.join_keys(&["a", "b"])).await;
+    assert!(
+        matches!(&keys, Err(InfinoError::Backend(m)) if m.starts_with("join_keys: parsing response")),
+        "{keys:?}"
+    );
+}
+
+/// An explicit `null` where a field is optional, or has a default, reads as
+/// the field being absent rather than failing the whole answer.
+#[tokio::test]
+async fn explicit_nulls_in_an_answer_read_as_absent() {
+    let server = MockServer::start().await;
+    mount_route(
+        &server,
+        "POST",
+        "/v1/find/mydb",
+        None,
+        200,
+        Some(json!({
+            "total": 1,
+            "truncated": false,
+            "lines": [{"columns": {}, "line_index": 0, "file_line": null, "line": "x"}],
+            "groups_total": 0,
+            "groups": null,
+        })),
+    )
+    .await;
+    mount_route(
+        &server,
+        "GET",
+        "/v1/hydrate/mydb",
+        None,
+        200,
+        Some(json!({
+            "job": LOAD_JOB,
+            "state": "running",
+            "request": {"source": {"kind": "prefix", "prefix": "p/"}, "table": null, "fts": null},
+            "started_ms": 1,
+            "updated_ms": 2,
+            "error": null,
+            "parts": null,
+            "unmatched_paths": null,
+            "progress": {"shard": null, "rows_committed": 5, "deferred_files": null},
+            "schema": {"name_map": null, "fts": null, "embed": null},
+            "usage": null,
+        })),
+    )
+    .await;
+
+    let (found, status) = with_connection(server.uri(), |db| {
+        (
+            db.find("t", "body", "x", &FindOptions::new()),
+            db.load_status("t"),
+        )
+    })
+    .await;
+    let found = found.expect("find");
+    assert!(found.groups.is_empty() && found.lines[0].file_line.is_none());
+    let status = status.expect("load_status");
+    assert!(status.parts.is_empty() && status.error.is_none() && status.usage.is_none());
+    assert_eq!(status.unmatched_paths, 0);
+    assert!(status.request.table.is_none() && status.request.fts.is_none());
+    let progress = status.progress.expect("progress");
+    assert_eq!((progress.shard, progress.rows_committed), (0, 5));
+    assert!(progress.deferred_files.is_empty());
+    let schema = status.schema.expect("schema");
+    assert!(schema.name_map.is_empty() && schema.fts.is_empty() && schema.embed.is_none());
+}
+
+/// A query value is sent encoded and arrives as it was given, whatever it
+/// holds.
+#[tokio::test]
+async fn query_values_arrive_as_given() {
+    let awkward = "a,b c*&#/é";
+    let server = MockServer::start().await;
+    let answer = json!({
+        "database": "d", "tier": "enriched", "cards": "", "vocabulary": "",
+        "shown": [], "listed": [], "missing": [], "ranked": true, "graded": false,
+    });
+    Mock::given(method("GET"))
+        .and(path("/v1/table_card/mydb"))
+        .and(query_param("tables", "issues,logs"))
+        .and(query_param("tier", "enriched"))
+        .and(query_param("question", awkward))
+        .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/table_card/mydb"))
+        .and(query_param("table", "issues"))
+        .and(query_param("whole", "3"))
+        .and(query_param("families", "2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"card": {}, "built_ms": 1, "storage_bytes": 2})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/table_card/mydb"))
+        .and(query_param("table", "issues"))
+        .and(query_param("pattern", awkward))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"card": {}, "built_ms": 1, "storage_bytes": 2, "matched": 4}),
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (cards, budgeted, matched) = with_connection(server.uri(), move |db| {
+        (
+            db.prompt_cards(
+                &["issues", "logs"],
+                &PromptCardsOptions::new()
+                    .with_tier("enriched")
+                    .with_question(awkward),
+            ),
+            db.table_card(
+                "issues",
+                &TableCardOptions::new().with_whole(3).with_families(2),
+            ),
+            db.table_card("issues", &TableCardOptions::new().with_pattern(awkward)),
+        )
+    })
+    .await;
+    assert!(cards.expect("prompt_cards").ranked);
+    budgeted.expect("table_card with a budget");
+    assert_eq!(matched.expect("table_card by pattern").matched, Some(4));
 }
 
 /// The preview routes report a refusal through the transport's one status
@@ -1917,7 +2220,8 @@ async fn preview_routes_map_statuses_as_every_route_does() {
         ("already exists: load: ", refusals[5].3),
         ("not found: load_status: ", refusals[6].3),
         ("conflict: cancel_load: ", refusals[7].3),
-        ("already exists: sync: ", refusals[8].3),
+        // Not "already exists": the table is not a sync table, or is busy.
+        ("conflict: sync: ", refusals[8].3),
     ];
     for (error, (prefix, message)) in errors.iter().zip(expected) {
         assert!(error.starts_with(prefix), "{error}");
@@ -2158,8 +2462,25 @@ fn drive_preview_operations(db: &infino::Connection) {
     let _ = db.find("posts", "text", "x", &find);
     let _ = db.validate("posts", "text", "SELECT 1", &rows, Some("q"));
     let _ = db.join_keys(&["posts", "users"]);
-    let _ = db.table_card("posts", &TableCardOptions::new());
-    let _ = db.prompt_cards(&["posts", "users"], &PromptCardsOptions::new());
+    let _ = db.table_card(
+        "posts",
+        &TableCardOptions::new()
+            .with_tier("lean")
+            .with_question("q")
+            .with_limit(1),
+    );
+    let _ = db.table_card(
+        "posts",
+        &TableCardOptions::new().with_whole(1).with_families(1),
+    );
+    let _ = db.table_card("posts", &TableCardOptions::new().with_pattern("*"));
+    let _ = db.prompt_cards(
+        &["posts", "users"],
+        &PromptCardsOptions::new()
+            .with_tier("lean")
+            .with_question("q")
+            .with_overview(true),
+    );
     let sub_agent = SubAgentOptions::new()
         .with_table("posts")
         .with_tables(["posts"])
@@ -2170,12 +2491,16 @@ fn drive_preview_operations(db: &infino::Connection) {
         .with_facts(vec![Fact::new(serde_json::Map::new()).with_table("posts")])
         .with_include_transcript(true)
         .with_max_turns(1_u32)
-        .with_max_wall_secs(1_i64)
+        .with_max_wall_secs(1)
         .with_playbook("p");
     let _ = db.sub_agent("q", &sub_agent);
     let _ = db.graph_expand("posts", &rows, Some("q"), Some("SELECT 1"));
     let _ = db.graph_facts("SELECT 1 FROM facts");
-    let load = LoadRequest::new(LoadSource::bucket("b", "p/"))
+    let key = json!({"kind": "aws_kms", "key_arn": "arn:aws:kms:r:1:key/k", "bucket_key": true});
+    let load = LoadRequest::new(LoadSource::bucket("b", "p/").with_encryption(key))
+        .with_path_columns(json!({"hive": true}))
+        .with_path_filter(json!({"dt": {"gte": "2026-01-01", "in": ["a", 1]}}))
+        .with_snapshot(json!({"index": "i", "snapshot": "s"}))
         .with_table("posts")
         .with_format(LoadFormat::CSV)
         .with_fts(vec![LoadFts::new("text").with_analyzer("standard")])
@@ -2195,9 +2520,9 @@ fn drive_preview_operations(db: &infino::Connection) {
         .with_parts(1)
         .with_batch(
             LoadBatch::new()
-                .with_commit_target_mb(1_i64)
-                .with_max_rows_per_commit(1_i64)
-                .with_optimize_every_commits(1_i64),
+                .with_commit_target_mb(1)
+                .with_max_rows_per_commit(1)
+                .with_optimize_every_commits(1),
         )
         .with_chunk(
             LoadChunk::new("text")
@@ -2216,28 +2541,101 @@ fn drive_preview_operations(db: &infino::Connection) {
         )
         .with_notify(LoadNotify::new("a@example.com").with_link("https://example.com/t"));
     let _ = db.load(&load);
+    // The other two source forms, and path columns in their list form.
+    let listed =
+        json!([{"column": "day", "from": "key", "pattern": "{value}/{_*}", "type": "date"}]);
+    let _ = db.load(
+        &LoadRequest::new(LoadSource::public_s3("b", "p/", "us-east-1")).with_path_columns(listed),
+    );
+    let _ = db.load(&LoadRequest::new(LoadSource::prefix("staged/")));
     let _ = db.load_status("posts");
     let _ = db.load_plan_status("plan-1");
     let _ = db.cancel_load("posts");
     let _ = db.sync("posts", true);
 }
 
-fn request_schema_name(spec: &serde_json::Value, method: &str, seg: &str) -> Option<String> {
-    for (path, methods) in spec["paths"].as_object()? {
-        if path.split('/').nth(2) != Some(seg) {
-            continue;
-        }
-        let Some(op) = methods.get(method) else {
-            continue;
-        };
-        if let Some(r) = op
-            .pointer("/requestBody/content/application~1json/schema/$ref")
-            .and_then(serde_json::Value::as_str)
-        {
-            return Some(r.rsplit('/').next().unwrap_or_default().to_string());
+/// The spec's path template a request path fits, with its operations: the
+/// template whose segments equal the path's, a `{parameter}` segment taking
+/// any one. A template with more literal segments wins, so `/v1/databases`
+/// is not read as some other route's parameter.
+fn path_template<'a>(
+    spec: &'a serde_json::Value,
+    request_path: &str,
+) -> Option<(&'a str, &'a serde_json::Value)> {
+    let sent: Vec<&str> = request_path.split('/').collect();
+    let is_parameter = |segment: &str| segment.starts_with('{') && segment.ends_with('}');
+    spec["paths"]
+        .as_object()?
+        .iter()
+        .filter(|(template, _)| {
+            let segments: Vec<&str> = template.split('/').collect();
+            segments.len() == sent.len()
+                && segments
+                    .iter()
+                    .zip(&sent)
+                    .all(|(segment, sent)| is_parameter(segment) || segment == sent)
+        })
+        .max_by_key(|(template, _)| template.split('/').filter(|s| !is_parameter(s)).count())
+        .map(|(template, operations)| (template.as_str(), operations))
+}
+
+/// Check one recorded request against the spec and record every mismatch:
+/// a path no template fits, a method the path does not define, a query key
+/// the operation does not declare, a required query parameter left out,
+/// and the body: a JSON object against the operation's request schema, and
+/// anything else only as a content type the operation declares.
+fn conform_request(
+    spec: &serde_json::Value,
+    verb: &str,
+    request_path: &str,
+    query: &BTreeSet<String>,
+    content_type: Option<&str>,
+    body: &[u8],
+    errors: &mut Vec<String>,
+) {
+    let at = format!("{verb} {request_path}");
+    let Some((template, operations)) = path_template(spec, request_path) else {
+        errors.push(format!("{at}: no path in the spec fits"));
+        return;
+    };
+    let Some(operation) = operations.get(verb.to_lowercase()) else {
+        errors.push(format!("{at}: {template} does not define {verb}"));
+        return;
+    };
+    let declared: Vec<&serde_json::Value> = operation["parameters"]
+        .as_array()
+        .map(|all| all.iter().filter(|p| p["in"] == "query").collect())
+        .unwrap_or_default();
+    fn name(parameter: &serde_json::Value) -> &str {
+        parameter["name"].as_str().unwrap_or_default()
+    }
+    for key in query {
+        if !declared.iter().any(|p| name(p) == key) {
+            errors.push(format!(
+                "{at}: sends query `{key}`, which {template} does not declare"
+            ));
         }
     }
-    None
+    for parameter in &declared {
+        if parameter["required"] == true && !query.contains(name(parameter)) {
+            errors.push(format!("{at}: omits required query `{}`", name(parameter)));
+        }
+    }
+    let content = &operation["requestBody"]["content"];
+    let body: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+    match content.pointer("/application~1json/schema") {
+        Some(schema) if body.is_object() => conform(spec, schema, &body, &at, errors),
+        // Not a JSON object: it must be a body of another type the operation
+        // takes (the Arrow stream of an append), when it requires one.
+        _ if operation["requestBody"]["required"] == true
+            && content_type.is_none_or(|sent| content.get(sent).is_none()) =>
+        {
+            errors.push(format!(
+                "{at}: sends {content_type:?}, and {template} requires a body of a type it declares"
+            ));
+        }
+        _ => {}
+    }
 }
 
 /// The remote client's wire calls must match the published data-plane API spec.
@@ -2257,6 +2655,12 @@ fn request_schema_name(spec: &serde_json::Value, method: &str, seg: &str) -> Opt
 ///    through `$ref` and `oneOf`, so a per-column index option the service
 ///    does not know fails here too — `create_table` is driven with every
 ///    option set, because an empty spec sends no nested object to check.
+///
+/// For every request, with or without a body, it also checks the shape of
+/// the call itself: the path fits a path of the spec, that path defines the
+/// method used, every query key sent is one the operation declares, and
+/// every query parameter it requires is sent. A wrong verb, sub-path or
+/// query key fails here.
 ///
 /// The Rust remote transport is the single place these requests are built; the
 /// node and python bindings call through it, so this one check covers all three
@@ -2320,39 +2724,31 @@ async fn remote_client_matches_the_published_api_spec() {
          (a hosted operation was added or removed); reconcile the transport"
     );
 
-    // Tier 2: request-signature conformance for JSON-body operations.
+    // Tier 2: request-signature conformance, for every request: the path,
+    // the method on it, the query keys, and the JSON body.
+    let mut errors = Vec::new();
     for req in &requests {
-        let method = req.method.to_string().to_lowercase();
-        let Some(seg) = req
+        let query: BTreeSet<String> = req
             .url
-            .path()
-            .strip_prefix("/v1/")
-            .map(|rest| rest.split('/').next().unwrap_or_default())
-        else {
-            continue;
-        };
-        let Some(schema_name) = request_schema_name(&spec, &method, seg) else {
-            continue; // bodyless op (binary/query-param) — nothing to conform.
-        };
-        let schema = &spec["components"]["schemas"][&schema_name];
-        let body: serde_json::Value =
-            serde_json::from_slice(&req.body).unwrap_or(serde_json::Value::Null);
-        if !body.is_object() {
-            continue; // non-JSON body — not a schema-typed request.
-        }
-        let mut errors = Vec::new();
-        conform(
+            .query_pairs()
+            .map(|(key, _)| key.into_owned())
+            .collect();
+        conform_request(
             &spec,
-            schema,
-            &body,
-            &format!("{method} /v1/{seg}"),
+            req.method.as_str(),
+            req.url.path(),
+            &query,
+            req.headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            &req.body,
             &mut errors,
         );
-        assert!(
-            errors.is_empty(),
-            "the request signature drifted from {schema_name} — the hosted API changed, \
-             update the transport (or the service must learn the field):\n  {}",
-            errors.join("\n  ")
-        );
     }
+    assert!(
+        errors.is_empty(),
+        "the client's requests drifted from the published API spec: the hosted API changed, \
+         update the transport (or the service must learn the field):\n  {}",
+        errors.join("\n  ")
+    );
 }
