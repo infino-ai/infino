@@ -6,13 +6,26 @@
 # <method>\tcovered\t<engine signature>
 # <method>\texempt\t<reason>
 
+Connection::cancel_load	covered	(&self, &str) -> Result<Option<hosted::LoadAccepted>, InfinoError>
 Connection::create_database	covered	(&self) -> Result<(), InfinoError>
 Connection::create_table	covered	(&self, &str, SchemaRef, IndexSpec) -> Result<Supertable, InfinoError>
 Connection::drop_table	covered	(&self, &str, bool) -> Result<(), InfinoError>
+Connection::find	covered	(&self, &str, &str, &str, &hosted::FindOptions) -> Result<hosted::FindResult, InfinoError>
+Connection::graph_expand	covered	(&self, &str, &[serde_json::value::Value], Option<&str>, Option<&str>) -> Result<hosted::GraphExpansion, InfinoError>
+Connection::graph_facts	covered	(&self, &str) -> Result<hosted::GraphFacts, InfinoError>
+Connection::join_keys	covered	(&self, &[&str]) -> Result<hosted::JoinKeys, InfinoError>
 Connection::list_tables	covered	(&self) -> Result<Vec<String>, InfinoError>
+Connection::load	covered	(&self, &hosted::LoadRequest) -> Result<hosted::LoadSubmitted, InfinoError>
+Connection::load_plan_status	covered	(&self, &str) -> Result<hosted::LoadPlan, InfinoError>
+Connection::load_status	covered	(&self, &str) -> Result<hosted::LoadStatus, InfinoError>
 Connection::open_table	covered	(&self, &str) -> Result<Supertable, InfinoError>
+Connection::prompt_cards	covered	(&self, &[&str], &hosted::PromptCardsOptions) -> Result<hosted::PromptCards, InfinoError>
 Connection::query_sql	covered	(&self, &str) -> Result<Vec<RecordBatch>, InfinoError>
 Connection::schema	covered	(&self, &str) -> Result<TableSchema, InfinoError>
+Connection::sub_agent	covered	(&self, &str, &hosted::SubAgentOptions) -> Result<hosted::SubAgentAnswer, InfinoError>
+Connection::sync	covered	(&self, &str, bool) -> Result<hosted::SyncAnswer, InfinoError>
+Connection::table_card	covered	(&self, &str, &hosted::TableCardOptions) -> Result<hosted::TableCardRecord, InfinoError>
+Connection::validate	covered	(&self, &str, &str, &str, &[serde_json::value::Value], Option<&str>) -> Result<hosted::Validation, InfinoError>
 Supertable::append	covered	(&self, &RecordBatch, Option<IdempotencyToken<'_>>) -> Result<(), InfinoError>
 Supertable::append_named	covered	(&self, &RecordBatch, &str, Option<IdempotencyToken<'_>>) -> Result<(), InfinoError>
 Supertable::bm25_search	covered	(&self, &str, &str, usize, Bm25SearchOptions, Option<&[&str]>) -> Result<Vec<RecordBatch>, InfinoError>

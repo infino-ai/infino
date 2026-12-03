@@ -2,6 +2,1326 @@ pub mod infino
 pub use infino::arrow_array
 pub use infino::arrow_schema
 pub use infino::serde_json
+pub mod infino::hosted
+#[non_exhaustive] pub enum infino::hosted::LoadSubmitted
+pub infino::hosted::LoadSubmitted::Accepted(infino::hosted::LoadAccepted)
+pub infino::hosted::LoadSubmitted::Checked(infino::hosted::LoadChecked)
+pub infino::hosted::LoadSubmitted::Plan(alloc::boxed::Box<infino::hosted::LoadPlan>)
+pub infino::hosted::LoadSubmitted::TablesChecked(infino::hosted::LoadTablesChecked)
+impl core::clone::Clone for infino::hosted::LoadSubmitted
+pub fn infino::hosted::LoadSubmitted::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadSubmitted
+pub fn infino::hosted::LoadSubmitted::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadSubmitted
+pub fn infino::hosted::LoadSubmitted::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadSubmitted
+impl serde_core::ser::Serialize for infino::hosted::LoadSubmitted
+pub fn infino::hosted::LoadSubmitted::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadSubmitted
+pub fn infino::hosted::LoadSubmitted::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadSubmitted
+impl core::marker::Send for infino::hosted::LoadSubmitted
+impl core::marker::Sync for infino::hosted::LoadSubmitted
+impl core::marker::Unpin for infino::hosted::LoadSubmitted
+impl core::marker::UnsafeUnpin for infino::hosted::LoadSubmitted
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadSubmitted
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadSubmitted
+#[non_exhaustive] pub struct infino::hosted::Connected
+pub infino::hosted::Connected::rows: alloc::vec::Vec<serde_json::map::Map<alloc::string::String, serde_json::value::Value>>
+pub infino::hosted::Connected::table: alloc::string::String
+impl core::clone::Clone for infino::hosted::Connected
+pub fn infino::hosted::Connected::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::Connected
+pub fn infino::hosted::Connected::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::Connected
+pub fn infino::hosted::Connected::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::Connected
+impl serde_core::ser::Serialize for infino::hosted::Connected
+pub fn infino::hosted::Connected::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::Connected
+pub fn infino::hosted::Connected::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::Connected
+impl core::marker::Send for infino::hosted::Connected
+impl core::marker::Sync for infino::hosted::Connected
+impl core::marker::Unpin for infino::hosted::Connected
+impl core::marker::UnsafeUnpin for infino::hosted::Connected
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::Connected
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::Connected
+#[non_exhaustive] pub struct infino::hosted::ConnectedFact
+pub infino::hosted::ConnectedFact::document: core::option::Option<alloc::string::String>
+pub infino::hosted::ConnectedFact::object: alloc::string::String
+pub infino::hosted::ConnectedFact::qualifiers: core::option::Option<alloc::string::String>
+pub infino::hosted::ConnectedFact::relation: alloc::string::String
+pub infino::hosted::ConnectedFact::subject: alloc::string::String
+pub infino::hosted::ConnectedFact::table: alloc::string::String
+pub infino::hosted::ConnectedFact::via: alloc::string::String
+impl core::clone::Clone for infino::hosted::ConnectedFact
+pub fn infino::hosted::ConnectedFact::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::ConnectedFact
+pub fn infino::hosted::ConnectedFact::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::ConnectedFact
+pub fn infino::hosted::ConnectedFact::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::ConnectedFact
+impl serde_core::ser::Serialize for infino::hosted::ConnectedFact
+pub fn infino::hosted::ConnectedFact::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::ConnectedFact
+pub fn infino::hosted::ConnectedFact::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::ConnectedFact
+impl core::marker::Send for infino::hosted::ConnectedFact
+impl core::marker::Sync for infino::hosted::ConnectedFact
+impl core::marker::Unpin for infino::hosted::ConnectedFact
+impl core::marker::UnsafeUnpin for infino::hosted::ConnectedFact
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::ConnectedFact
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::ConnectedFact
+#[non_exhaustive] pub struct infino::hosted::Coverage
+pub infino::hosted::Coverage::answer: core::option::Option<serde_json::value::Value>
+pub infino::hosted::Coverage::ranker: core::option::Option<alloc::string::String>
+pub infino::hosted::Coverage::repoint: core::option::Option<serde_json::value::Value>
+pub infino::hosted::Coverage::rows_returned: u64
+pub infino::hosted::Coverage::rows_total: u64
+pub infino::hosted::Coverage::triage: core::option::Option<serde_json::value::Value>
+pub infino::hosted::Coverage::truncated: bool
+impl core::clone::Clone for infino::hosted::Coverage
+pub fn infino::hosted::Coverage::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::Coverage
+pub fn infino::hosted::Coverage::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::Coverage
+pub fn infino::hosted::Coverage::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::Coverage
+impl serde_core::ser::Serialize for infino::hosted::Coverage
+pub fn infino::hosted::Coverage::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::Coverage
+pub fn infino::hosted::Coverage::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::Coverage
+impl core::marker::Send for infino::hosted::Coverage
+impl core::marker::Sync for infino::hosted::Coverage
+impl core::marker::Unpin for infino::hosted::Coverage
+impl core::marker::UnsafeUnpin for infino::hosted::Coverage
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::Coverage
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::Coverage
+#[non_exhaustive] pub struct infino::hosted::Fact
+pub infino::hosted::Fact::row: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub infino::hosted::Fact::table: core::option::Option<alloc::string::String>
+impl infino::hosted::Fact
+pub fn infino::hosted::Fact::new(serde_json::map::Map<alloc::string::String, serde_json::value::Value>) -> Self
+pub fn infino::hosted::Fact::with_table(self, impl core::convert::Into<alloc::string::String>) -> Self
+impl core::clone::Clone for infino::hosted::Fact
+pub fn infino::hosted::Fact::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::Fact
+pub fn infino::hosted::Fact::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::Fact
+pub fn infino::hosted::Fact::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::Fact
+impl serde_core::ser::Serialize for infino::hosted::Fact
+pub fn infino::hosted::Fact::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::Fact
+pub fn infino::hosted::Fact::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::Fact
+impl core::marker::Send for infino::hosted::Fact
+impl core::marker::Sync for infino::hosted::Fact
+impl core::marker::Unpin for infino::hosted::Fact
+impl core::marker::UnsafeUnpin for infino::hosted::Fact
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::Fact
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::Fact
+#[non_exhaustive] pub struct infino::hosted::FindOptions
+pub infino::hosted::FindOptions::group_by: core::option::Option<alloc::string::String>
+pub infino::hosted::FindOptions::ignore_case: core::option::Option<bool>
+pub infino::hosted::FindOptions::limit: core::option::Option<u32>
+pub infino::hosted::FindOptions::line_base: core::option::Option<alloc::string::String>
+pub infino::hosted::FindOptions::projection: core::option::Option<alloc::vec::Vec<alloc::string::String>>
+pub infino::hosted::FindOptions::rerank: core::option::Option<infino::hosted::Rerank>
+impl infino::hosted::FindOptions
+pub fn infino::hosted::FindOptions::new() -> Self
+pub fn infino::hosted::FindOptions::with_group_by(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::FindOptions::with_ignore_case(self, impl core::convert::Into<bool>) -> Self
+pub fn infino::hosted::FindOptions::with_limit(self, u32) -> Self
+pub fn infino::hosted::FindOptions::with_line_base(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::FindOptions::with_projection<S: core::convert::Into<alloc::string::String>>(self, impl core::iter::traits::collect::IntoIterator<Item = S>) -> Self
+pub fn infino::hosted::FindOptions::with_rerank(self, impl core::convert::Into<infino::hosted::Rerank>) -> Self
+impl core::clone::Clone for infino::hosted::FindOptions
+pub fn infino::hosted::FindOptions::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::FindOptions
+pub fn infino::hosted::FindOptions::eq(&self, &Self) -> bool
+impl core::default::Default for infino::hosted::FindOptions
+pub fn infino::hosted::FindOptions::default() -> Self
+impl core::fmt::Debug for infino::hosted::FindOptions
+pub fn infino::hosted::FindOptions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::FindOptions
+impl serde_core::ser::Serialize for infino::hosted::FindOptions
+pub fn infino::hosted::FindOptions::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::FindOptions
+pub fn infino::hosted::FindOptions::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::FindOptions
+impl core::marker::Send for infino::hosted::FindOptions
+impl core::marker::Sync for infino::hosted::FindOptions
+impl core::marker::Unpin for infino::hosted::FindOptions
+impl core::marker::UnsafeUnpin for infino::hosted::FindOptions
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::FindOptions
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::FindOptions
+#[non_exhaustive] pub struct infino::hosted::FindResult
+pub infino::hosted::FindResult::groups: alloc::vec::Vec<infino::hosted::FoundGroup>
+pub infino::hosted::FindResult::groups_total: u64
+pub infino::hosted::FindResult::lines: alloc::vec::Vec<infino::hosted::FoundLine>
+pub infino::hosted::FindResult::total: u64
+pub infino::hosted::FindResult::truncated: bool
+impl core::clone::Clone for infino::hosted::FindResult
+pub fn infino::hosted::FindResult::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::FindResult
+pub fn infino::hosted::FindResult::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::FindResult
+pub fn infino::hosted::FindResult::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::FindResult
+impl serde_core::ser::Serialize for infino::hosted::FindResult
+pub fn infino::hosted::FindResult::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::FindResult
+pub fn infino::hosted::FindResult::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::FindResult
+impl core::marker::Send for infino::hosted::FindResult
+impl core::marker::Sync for infino::hosted::FindResult
+impl core::marker::Unpin for infino::hosted::FindResult
+impl core::marker::UnsafeUnpin for infino::hosted::FindResult
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::FindResult
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::FindResult
+#[non_exhaustive] pub struct infino::hosted::FoundGroup
+pub infino::hosted::FoundGroup::lines: u64
+pub infino::hosted::FoundGroup::value: serde_json::value::Value
+impl core::clone::Clone for infino::hosted::FoundGroup
+pub fn infino::hosted::FoundGroup::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::FoundGroup
+pub fn infino::hosted::FoundGroup::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::FoundGroup
+pub fn infino::hosted::FoundGroup::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::FoundGroup
+impl serde_core::ser::Serialize for infino::hosted::FoundGroup
+pub fn infino::hosted::FoundGroup::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::FoundGroup
+pub fn infino::hosted::FoundGroup::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::FoundGroup
+impl core::marker::Send for infino::hosted::FoundGroup
+impl core::marker::Sync for infino::hosted::FoundGroup
+impl core::marker::Unpin for infino::hosted::FoundGroup
+impl core::marker::UnsafeUnpin for infino::hosted::FoundGroup
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::FoundGroup
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::FoundGroup
+#[non_exhaustive] pub struct infino::hosted::FoundLine
+pub infino::hosted::FoundLine::columns: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub infino::hosted::FoundLine::file_line: core::option::Option<i64>
+pub infino::hosted::FoundLine::line: alloc::string::String
+pub infino::hosted::FoundLine::line_index: u64
+impl core::clone::Clone for infino::hosted::FoundLine
+pub fn infino::hosted::FoundLine::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::FoundLine
+pub fn infino::hosted::FoundLine::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::FoundLine
+pub fn infino::hosted::FoundLine::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::FoundLine
+impl serde_core::ser::Serialize for infino::hosted::FoundLine
+pub fn infino::hosted::FoundLine::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::FoundLine
+pub fn infino::hosted::FoundLine::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::FoundLine
+impl core::marker::Send for infino::hosted::FoundLine
+impl core::marker::Sync for infino::hosted::FoundLine
+impl core::marker::Unpin for infino::hosted::FoundLine
+impl core::marker::UnsafeUnpin for infino::hosted::FoundLine
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::FoundLine
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::FoundLine
+#[non_exhaustive] pub struct infino::hosted::GraphExpansion
+pub infino::hosted::GraphExpansion::connected: alloc::vec::Vec<infino::hosted::Connected>
+pub infino::hosted::GraphExpansion::facts: alloc::vec::Vec<infino::hosted::ConnectedFact>
+pub infino::hosted::GraphExpansion::note: core::option::Option<alloc::string::String>
+pub infino::hosted::GraphExpansion::seeds: u64
+impl core::clone::Clone for infino::hosted::GraphExpansion
+pub fn infino::hosted::GraphExpansion::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::GraphExpansion
+pub fn infino::hosted::GraphExpansion::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::GraphExpansion
+pub fn infino::hosted::GraphExpansion::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::GraphExpansion
+impl serde_core::ser::Serialize for infino::hosted::GraphExpansion
+pub fn infino::hosted::GraphExpansion::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::GraphExpansion
+pub fn infino::hosted::GraphExpansion::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::GraphExpansion
+impl core::marker::Send for infino::hosted::GraphExpansion
+impl core::marker::Sync for infino::hosted::GraphExpansion
+impl core::marker::Unpin for infino::hosted::GraphExpansion
+impl core::marker::UnsafeUnpin for infino::hosted::GraphExpansion
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::GraphExpansion
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::GraphExpansion
+#[non_exhaustive] pub struct infino::hosted::GraphFacts
+pub infino::hosted::GraphFacts::note: core::option::Option<alloc::string::String>
+pub infino::hosted::GraphFacts::rows: alloc::vec::Vec<serde_json::map::Map<alloc::string::String, serde_json::value::Value>>
+impl core::clone::Clone for infino::hosted::GraphFacts
+pub fn infino::hosted::GraphFacts::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::GraphFacts
+pub fn infino::hosted::GraphFacts::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::GraphFacts
+pub fn infino::hosted::GraphFacts::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::GraphFacts
+impl serde_core::ser::Serialize for infino::hosted::GraphFacts
+pub fn infino::hosted::GraphFacts::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::GraphFacts
+pub fn infino::hosted::GraphFacts::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::GraphFacts
+impl core::marker::Send for infino::hosted::GraphFacts
+impl core::marker::Sync for infino::hosted::GraphFacts
+impl core::marker::Unpin for infino::hosted::GraphFacts
+impl core::marker::UnsafeUnpin for infino::hosted::GraphFacts
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::GraphFacts
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::GraphFacts
+#[non_exhaustive] pub struct infino::hosted::GroupFacts
+pub infino::hosted::GroupFacts::file_lines: core::option::Option<i64>
+pub infino::hosted::GroupFacts::term_lines: alloc::collections::btree::map::BTreeMap<alloc::string::String, u64>
+pub infino::hosted::GroupFacts::value: serde_json::value::Value
+impl core::clone::Clone for infino::hosted::GroupFacts
+pub fn infino::hosted::GroupFacts::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::GroupFacts
+pub fn infino::hosted::GroupFacts::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::GroupFacts
+pub fn infino::hosted::GroupFacts::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::GroupFacts
+impl serde_core::ser::Serialize for infino::hosted::GroupFacts
+pub fn infino::hosted::GroupFacts::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::GroupFacts
+pub fn infino::hosted::GroupFacts::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::GroupFacts
+impl core::marker::Send for infino::hosted::GroupFacts
+impl core::marker::Sync for infino::hosted::GroupFacts
+impl core::marker::Unpin for infino::hosted::GroupFacts
+impl core::marker::UnsafeUnpin for infino::hosted::GroupFacts
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::GroupFacts
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::GroupFacts
+#[non_exhaustive] pub struct infino::hosted::JoinKey
+pub infino::hosted::JoinKey::coverage: f64
+pub infino::hosted::JoinKey::from_column: alloc::string::String
+pub infino::hosted::JoinKey::from_expression: core::option::Option<alloc::string::String>
+pub infino::hosted::JoinKey::from_table: alloc::string::String
+pub infino::hosted::JoinKey::inclusion: f64
+pub infino::hosted::JoinKey::predicate: alloc::string::String
+pub infino::hosted::JoinKey::to_column: alloc::string::String
+pub infino::hosted::JoinKey::to_expression: core::option::Option<alloc::string::String>
+pub infino::hosted::JoinKey::to_table: alloc::string::String
+pub infino::hosted::JoinKey::verified: bool
+impl core::clone::Clone for infino::hosted::JoinKey
+pub fn infino::hosted::JoinKey::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::JoinKey
+pub fn infino::hosted::JoinKey::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::JoinKey
+pub fn infino::hosted::JoinKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::JoinKey
+impl serde_core::ser::Serialize for infino::hosted::JoinKey
+pub fn infino::hosted::JoinKey::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::JoinKey
+pub fn infino::hosted::JoinKey::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::JoinKey
+impl core::marker::Send for infino::hosted::JoinKey
+impl core::marker::Sync for infino::hosted::JoinKey
+impl core::marker::Unpin for infino::hosted::JoinKey
+impl core::marker::UnsafeUnpin for infino::hosted::JoinKey
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::JoinKey
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::JoinKey
+#[non_exhaustive] pub struct infino::hosted::JoinKeys
+pub infino::hosted::JoinKeys::counted: u64
+pub infino::hosted::JoinKeys::joins: alloc::vec::Vec<infino::hosted::JoinKey>
+pub infino::hosted::JoinKeys::model_tokens: i64
+pub infino::hosted::JoinKeys::pairs: u64
+impl core::clone::Clone for infino::hosted::JoinKeys
+pub fn infino::hosted::JoinKeys::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::JoinKeys
+pub fn infino::hosted::JoinKeys::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::JoinKeys
+pub fn infino::hosted::JoinKeys::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::JoinKeys
+impl serde_core::ser::Serialize for infino::hosted::JoinKeys
+pub fn infino::hosted::JoinKeys::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::JoinKeys
+pub fn infino::hosted::JoinKeys::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::JoinKeys
+impl core::marker::Send for infino::hosted::JoinKeys
+impl core::marker::Sync for infino::hosted::JoinKeys
+impl core::marker::Unpin for infino::hosted::JoinKeys
+impl core::marker::UnsafeUnpin for infino::hosted::JoinKeys
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::JoinKeys
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::JoinKeys
+#[non_exhaustive] pub struct infino::hosted::LoadAccepted
+pub infino::hosted::LoadAccepted::job: alloc::string::String
+pub infino::hosted::LoadAccepted::state: infino::hosted::LoadState
+impl core::clone::Clone for infino::hosted::LoadAccepted
+pub fn infino::hosted::LoadAccepted::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadAccepted
+pub fn infino::hosted::LoadAccepted::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadAccepted
+pub fn infino::hosted::LoadAccepted::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadAccepted
+impl serde_core::ser::Serialize for infino::hosted::LoadAccepted
+pub fn infino::hosted::LoadAccepted::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadAccepted
+pub fn infino::hosted::LoadAccepted::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadAccepted
+impl core::marker::Send for infino::hosted::LoadAccepted
+impl core::marker::Sync for infino::hosted::LoadAccepted
+impl core::marker::Unpin for infino::hosted::LoadAccepted
+impl core::marker::UnsafeUnpin for infino::hosted::LoadAccepted
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadAccepted
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadAccepted
+#[non_exhaustive] pub struct infino::hosted::LoadBatch
+pub infino::hosted::LoadBatch::commit_target_mb: core::option::Option<i64>
+pub infino::hosted::LoadBatch::max_rows_per_commit: core::option::Option<i64>
+pub infino::hosted::LoadBatch::optimize_every_commits: core::option::Option<i64>
+impl infino::hosted::LoadBatch
+pub fn infino::hosted::LoadBatch::new() -> Self
+pub fn infino::hosted::LoadBatch::with_commit_target_mb(self, i64) -> Self
+pub fn infino::hosted::LoadBatch::with_max_rows_per_commit(self, i64) -> Self
+pub fn infino::hosted::LoadBatch::with_optimize_every_commits(self, i64) -> Self
+impl core::clone::Clone for infino::hosted::LoadBatch
+pub fn infino::hosted::LoadBatch::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadBatch
+pub fn infino::hosted::LoadBatch::eq(&self, &Self) -> bool
+impl core::default::Default for infino::hosted::LoadBatch
+pub fn infino::hosted::LoadBatch::default() -> Self
+impl core::fmt::Debug for infino::hosted::LoadBatch
+pub fn infino::hosted::LoadBatch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadBatch
+impl serde_core::ser::Serialize for infino::hosted::LoadBatch
+pub fn infino::hosted::LoadBatch::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadBatch
+pub fn infino::hosted::LoadBatch::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadBatch
+impl core::marker::Send for infino::hosted::LoadBatch
+impl core::marker::Sync for infino::hosted::LoadBatch
+impl core::marker::Unpin for infino::hosted::LoadBatch
+impl core::marker::UnsafeUnpin for infino::hosted::LoadBatch
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadBatch
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadBatch
+#[non_exhaustive] pub struct infino::hosted::LoadChecked
+pub infino::hosted::LoadChecked::admissible: bool
+pub infino::hosted::LoadChecked::job: alloc::string::String
+impl core::clone::Clone for infino::hosted::LoadChecked
+pub fn infino::hosted::LoadChecked::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadChecked
+pub fn infino::hosted::LoadChecked::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadChecked
+pub fn infino::hosted::LoadChecked::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadChecked
+impl serde_core::ser::Serialize for infino::hosted::LoadChecked
+pub fn infino::hosted::LoadChecked::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadChecked
+pub fn infino::hosted::LoadChecked::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadChecked
+impl core::marker::Send for infino::hosted::LoadChecked
+impl core::marker::Sync for infino::hosted::LoadChecked
+impl core::marker::Unpin for infino::hosted::LoadChecked
+impl core::marker::UnsafeUnpin for infino::hosted::LoadChecked
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadChecked
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadChecked
+#[non_exhaustive] pub struct infino::hosted::LoadChunk
+pub infino::hosted::LoadChunk::column: alloc::string::String
+pub infino::hosted::LoadChunk::first_chunk_only: core::option::Option<alloc::vec::Vec<alloc::string::String>>
+pub infino::hosted::LoadChunk::index_column: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadChunk::markdown: core::option::Option<bool>
+pub infino::hosted::LoadChunk::max_tokens: core::option::Option<u32>
+pub infino::hosted::LoadChunk::overlap_tokens: core::option::Option<u32>
+pub infino::hosted::LoadChunk::path_column: core::option::Option<alloc::string::String>
+impl infino::hosted::LoadChunk
+pub fn infino::hosted::LoadChunk::new(impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::LoadChunk::with_first_chunk_only<S: core::convert::Into<alloc::string::String>>(self, impl core::iter::traits::collect::IntoIterator<Item = S>) -> Self
+pub fn infino::hosted::LoadChunk::with_index_column(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::LoadChunk::with_markdown(self, impl core::convert::Into<bool>) -> Self
+pub fn infino::hosted::LoadChunk::with_max_tokens(self, u32) -> Self
+pub fn infino::hosted::LoadChunk::with_overlap_tokens(self, u32) -> Self
+pub fn infino::hosted::LoadChunk::with_path_column(self, impl core::convert::Into<alloc::string::String>) -> Self
+impl core::clone::Clone for infino::hosted::LoadChunk
+pub fn infino::hosted::LoadChunk::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadChunk
+pub fn infino::hosted::LoadChunk::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadChunk
+pub fn infino::hosted::LoadChunk::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadChunk
+impl serde_core::ser::Serialize for infino::hosted::LoadChunk
+pub fn infino::hosted::LoadChunk::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadChunk
+pub fn infino::hosted::LoadChunk::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadChunk
+impl core::marker::Send for infino::hosted::LoadChunk
+impl core::marker::Sync for infino::hosted::LoadChunk
+impl core::marker::Unpin for infino::hosted::LoadChunk
+impl core::marker::UnsafeUnpin for infino::hosted::LoadChunk
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadChunk
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadChunk
+#[non_exhaustive] pub struct infino::hosted::LoadCsv
+pub infino::hosted::LoadCsv::delimiter: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadCsv::header: core::option::Option<bool>
+pub infino::hosted::LoadCsv::quote: core::option::Option<alloc::string::String>
+impl infino::hosted::LoadCsv
+pub fn infino::hosted::LoadCsv::new() -> Self
+pub fn infino::hosted::LoadCsv::with_delimiter(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::LoadCsv::with_header(self, impl core::convert::Into<bool>) -> Self
+pub fn infino::hosted::LoadCsv::with_quote(self, impl core::convert::Into<alloc::string::String>) -> Self
+impl core::clone::Clone for infino::hosted::LoadCsv
+pub fn infino::hosted::LoadCsv::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadCsv
+pub fn infino::hosted::LoadCsv::eq(&self, &Self) -> bool
+impl core::default::Default for infino::hosted::LoadCsv
+pub fn infino::hosted::LoadCsv::default() -> Self
+impl core::fmt::Debug for infino::hosted::LoadCsv
+pub fn infino::hosted::LoadCsv::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadCsv
+impl serde_core::ser::Serialize for infino::hosted::LoadCsv
+pub fn infino::hosted::LoadCsv::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadCsv
+pub fn infino::hosted::LoadCsv::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadCsv
+impl core::marker::Send for infino::hosted::LoadCsv
+impl core::marker::Sync for infino::hosted::LoadCsv
+impl core::marker::Unpin for infino::hosted::LoadCsv
+impl core::marker::UnsafeUnpin for infino::hosted::LoadCsv
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadCsv
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadCsv
+#[non_exhaustive] pub struct infino::hosted::LoadEmbed
+pub infino::hosted::LoadEmbed::column: alloc::string::String
+pub infino::hosted::LoadEmbed::source: alloc::vec::Vec<alloc::string::String>
+impl infino::hosted::LoadEmbed
+pub fn infino::hosted::LoadEmbed::new<S: core::convert::Into<alloc::string::String>>(impl core::convert::Into<alloc::string::String>, impl core::iter::traits::collect::IntoIterator<Item = S>) -> Self
+impl core::clone::Clone for infino::hosted::LoadEmbed
+pub fn infino::hosted::LoadEmbed::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadEmbed
+pub fn infino::hosted::LoadEmbed::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadEmbed
+pub fn infino::hosted::LoadEmbed::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadEmbed
+impl serde_core::ser::Serialize for infino::hosted::LoadEmbed
+pub fn infino::hosted::LoadEmbed::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadEmbed
+pub fn infino::hosted::LoadEmbed::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadEmbed
+impl core::marker::Send for infino::hosted::LoadEmbed
+impl core::marker::Sync for infino::hosted::LoadEmbed
+impl core::marker::Unpin for infino::hosted::LoadEmbed
+impl core::marker::UnsafeUnpin for infino::hosted::LoadEmbed
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadEmbed
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadEmbed
+#[non_exhaustive] pub struct infino::hosted::LoadFolderTable
+pub infino::hosted::LoadFolderTable::folder: alloc::string::String
+pub infino::hosted::LoadFolderTable::job: alloc::string::String
+pub infino::hosted::LoadFolderTable::key_patterns: alloc::vec::Vec<alloc::string::String>
+pub infino::hosted::LoadFolderTable::table: alloc::string::String
+impl core::clone::Clone for infino::hosted::LoadFolderTable
+pub fn infino::hosted::LoadFolderTable::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadFolderTable
+pub fn infino::hosted::LoadFolderTable::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadFolderTable
+pub fn infino::hosted::LoadFolderTable::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadFolderTable
+impl serde_core::ser::Serialize for infino::hosted::LoadFolderTable
+pub fn infino::hosted::LoadFolderTable::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadFolderTable
+pub fn infino::hosted::LoadFolderTable::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadFolderTable
+impl core::marker::Send for infino::hosted::LoadFolderTable
+impl core::marker::Sync for infino::hosted::LoadFolderTable
+impl core::marker::Unpin for infino::hosted::LoadFolderTable
+impl core::marker::UnsafeUnpin for infino::hosted::LoadFolderTable
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadFolderTable
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadFolderTable
+pub struct infino::hosted::LoadFormat(_)
+impl infino::hosted::LoadFormat
+pub const infino::hosted::LoadFormat::AUTO: Self
+pub const infino::hosted::LoadFormat::CSV: Self
+pub const infino::hosted::LoadFormat::DELTA: Self
+pub const infino::hosted::LoadFormat::ELASTICSEARCH_SNAPSHOT: Self
+pub const infino::hosted::LoadFormat::ICEBERG: Self
+pub const infino::hosted::LoadFormat::NDJSON: Self
+pub const infino::hosted::LoadFormat::ORC: Self
+pub const infino::hosted::LoadFormat::PARQUET: Self
+pub fn infino::hosted::LoadFormat::as_str(&self) -> &str
+pub fn infino::hosted::LoadFormat::new(impl core::convert::Into<alloc::string::String>) -> Self
+impl core::clone::Clone for infino::hosted::LoadFormat
+pub fn infino::hosted::LoadFormat::clone(&self) -> Self
+impl core::cmp::Eq for infino::hosted::LoadFormat
+impl core::cmp::PartialEq for infino::hosted::LoadFormat
+pub fn infino::hosted::LoadFormat::eq(&self, &Self) -> bool
+impl core::convert::From<&str> for infino::hosted::LoadFormat
+pub fn infino::hosted::LoadFormat::from(&str) -> Self
+impl core::fmt::Debug for infino::hosted::LoadFormat
+pub fn infino::hosted::LoadFormat::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for infino::hosted::LoadFormat
+pub fn infino::hosted::LoadFormat::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for infino::hosted::LoadFormat
+impl serde_core::ser::Serialize for infino::hosted::LoadFormat
+pub fn infino::hosted::LoadFormat::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadFormat
+pub fn infino::hosted::LoadFormat::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadFormat
+impl core::marker::Send for infino::hosted::LoadFormat
+impl core::marker::Sync for infino::hosted::LoadFormat
+impl core::marker::Unpin for infino::hosted::LoadFormat
+impl core::marker::UnsafeUnpin for infino::hosted::LoadFormat
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadFormat
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadFormat
+#[non_exhaustive] pub struct infino::hosted::LoadFts
+pub infino::hosted::LoadFts::analyzer: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadFts::column: alloc::string::String
+impl infino::hosted::LoadFts
+pub fn infino::hosted::LoadFts::new(impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::LoadFts::with_analyzer(self, impl core::convert::Into<alloc::string::String>) -> Self
+impl core::clone::Clone for infino::hosted::LoadFts
+pub fn infino::hosted::LoadFts::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadFts
+pub fn infino::hosted::LoadFts::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadFts
+pub fn infino::hosted::LoadFts::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadFts
+impl serde_core::ser::Serialize for infino::hosted::LoadFts
+pub fn infino::hosted::LoadFts::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadFts
+pub fn infino::hosted::LoadFts::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadFts
+impl core::marker::Send for infino::hosted::LoadFts
+impl core::marker::Sync for infino::hosted::LoadFts
+impl core::marker::Unpin for infino::hosted::LoadFts
+impl core::marker::UnsafeUnpin for infino::hosted::LoadFts
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadFts
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadFts
+#[non_exhaustive] pub struct infino::hosted::LoadHost
+pub infino::hosted::LoadHost::error: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadHost::retry_after_secs: core::option::Option<i64>
+pub infino::hosted::LoadHost::state: core::option::Option<alloc::string::String>
+impl core::clone::Clone for infino::hosted::LoadHost
+pub fn infino::hosted::LoadHost::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadHost
+pub fn infino::hosted::LoadHost::eq(&self, &Self) -> bool
+impl core::default::Default for infino::hosted::LoadHost
+pub fn infino::hosted::LoadHost::default() -> Self
+impl core::fmt::Debug for infino::hosted::LoadHost
+pub fn infino::hosted::LoadHost::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadHost
+impl serde_core::ser::Serialize for infino::hosted::LoadHost
+pub fn infino::hosted::LoadHost::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadHost
+pub fn infino::hosted::LoadHost::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadHost
+impl core::marker::Send for infino::hosted::LoadHost
+impl core::marker::Sync for infino::hosted::LoadHost
+impl core::marker::Unpin for infino::hosted::LoadHost
+impl core::marker::UnsafeUnpin for infino::hosted::LoadHost
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadHost
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadHost
+#[non_exhaustive] pub struct infino::hosted::LoadNotify
+pub infino::hosted::LoadNotify::email: alloc::string::String
+pub infino::hosted::LoadNotify::link: core::option::Option<alloc::string::String>
+impl infino::hosted::LoadNotify
+pub fn infino::hosted::LoadNotify::new(impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::LoadNotify::with_link(self, impl core::convert::Into<alloc::string::String>) -> Self
+impl core::clone::Clone for infino::hosted::LoadNotify
+pub fn infino::hosted::LoadNotify::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadNotify
+pub fn infino::hosted::LoadNotify::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadNotify
+pub fn infino::hosted::LoadNotify::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadNotify
+impl serde_core::ser::Serialize for infino::hosted::LoadNotify
+pub fn infino::hosted::LoadNotify::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadNotify
+pub fn infino::hosted::LoadNotify::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadNotify
+impl core::marker::Send for infino::hosted::LoadNotify
+impl core::marker::Sync for infino::hosted::LoadNotify
+impl core::marker::Unpin for infino::hosted::LoadNotify
+impl core::marker::UnsafeUnpin for infino::hosted::LoadNotify
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadNotify
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadNotify
+#[non_exhaustive] pub struct infino::hosted::LoadPart
+pub infino::hosted::LoadPart::agent: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadPart::error: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadPart::index: i32
+pub infino::hosted::LoadPart::offered_again_ms: core::option::Option<i64>
+pub infino::hosted::LoadPart::progress: core::option::Option<infino::hosted::LoadProgress>
+pub infino::hosted::LoadPart::state: infino::hosted::LoadState
+pub infino::hosted::LoadPart::stopped_for: core::option::Option<alloc::string::String>
+impl core::clone::Clone for infino::hosted::LoadPart
+pub fn infino::hosted::LoadPart::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadPart
+pub fn infino::hosted::LoadPart::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadPart
+pub fn infino::hosted::LoadPart::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadPart
+impl serde_core::ser::Serialize for infino::hosted::LoadPart
+pub fn infino::hosted::LoadPart::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadPart
+pub fn infino::hosted::LoadPart::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadPart
+impl core::marker::Send for infino::hosted::LoadPart
+impl core::marker::Sync for infino::hosted::LoadPart
+impl core::marker::Unpin for infino::hosted::LoadPart
+impl core::marker::UnsafeUnpin for infino::hosted::LoadPart
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadPart
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadPart
+#[non_exhaustive] pub struct infino::hosted::LoadPlan
+pub infino::hosted::LoadPlan::copies_left_out: u64
+pub infino::hosted::LoadPlan::error: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadPlan::files_left_out: u64
+pub infino::hosted::LoadPlan::plan: alloc::string::String
+pub infino::hosted::LoadPlan::request: infino::hosted::LoadRequest
+pub infino::hosted::LoadPlan::started_ms: i64
+pub infino::hosted::LoadPlan::state: alloc::string::String
+pub infino::hosted::LoadPlan::tables: alloc::vec::Vec<infino::hosted::LoadFolderTable>
+pub infino::hosted::LoadPlan::updated_ms: i64
+impl core::clone::Clone for infino::hosted::LoadPlan
+pub fn infino::hosted::LoadPlan::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadPlan
+pub fn infino::hosted::LoadPlan::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadPlan
+pub fn infino::hosted::LoadPlan::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadPlan
+impl serde_core::ser::Serialize for infino::hosted::LoadPlan
+pub fn infino::hosted::LoadPlan::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadPlan
+pub fn infino::hosted::LoadPlan::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadPlan
+impl core::marker::Send for infino::hosted::LoadPlan
+impl core::marker::Sync for infino::hosted::LoadPlan
+impl core::marker::Unpin for infino::hosted::LoadPlan
+impl core::marker::UnsafeUnpin for infino::hosted::LoadPlan
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadPlan
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadPlan
+#[non_exhaustive] pub struct infino::hosted::LoadProgress
+pub infino::hosted::LoadProgress::bytes_read: i64
+pub infino::hosted::LoadProgress::commits: i64
+pub infino::hosted::LoadProgress::deferred_count: u64
+pub infino::hosted::LoadProgress::deferred_files: alloc::vec::Vec<alloc::string::String>
+pub infino::hosted::LoadProgress::embedded_texts: i64
+pub infino::hosted::LoadProgress::embedding_in_flight: i64
+pub infino::hosted::LoadProgress::incomplete_count: u64
+pub infino::hosted::LoadProgress::incomplete_files: alloc::vec::Vec<alloc::string::String>
+pub infino::hosted::LoadProgress::last_file_no: core::option::Option<i32>
+pub infino::hosted::LoadProgress::optimizes: i64
+pub infino::hosted::LoadProgress::row_group: u64
+pub infino::hosted::LoadProgress::rows_committed: i64
+pub infino::hosted::LoadProgress::rows_total: core::option::Option<i64>
+pub infino::hosted::LoadProgress::shard: u64
+impl core::clone::Clone for infino::hosted::LoadProgress
+pub fn infino::hosted::LoadProgress::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadProgress
+pub fn infino::hosted::LoadProgress::eq(&self, &Self) -> bool
+impl core::default::Default for infino::hosted::LoadProgress
+pub fn infino::hosted::LoadProgress::default() -> Self
+impl core::fmt::Debug for infino::hosted::LoadProgress
+pub fn infino::hosted::LoadProgress::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadProgress
+impl serde_core::ser::Serialize for infino::hosted::LoadProgress
+pub fn infino::hosted::LoadProgress::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadProgress where infino::hosted::LoadProgress: core::default::Default
+pub fn infino::hosted::LoadProgress::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadProgress
+impl core::marker::Send for infino::hosted::LoadProgress
+impl core::marker::Sync for infino::hosted::LoadProgress
+impl core::marker::Unpin for infino::hosted::LoadProgress
+impl core::marker::UnsafeUnpin for infino::hosted::LoadProgress
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadProgress
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadProgress
+#[non_exhaustive] pub struct infino::hosted::LoadQueuePosition
+pub infino::hosted::LoadQueuePosition::of: i32
+pub infino::hosted::LoadQueuePosition::position: i32
+impl core::clone::Clone for infino::hosted::LoadQueuePosition
+pub fn infino::hosted::LoadQueuePosition::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadQueuePosition
+pub fn infino::hosted::LoadQueuePosition::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadQueuePosition
+pub fn infino::hosted::LoadQueuePosition::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadQueuePosition
+impl serde_core::ser::Serialize for infino::hosted::LoadQueuePosition
+pub fn infino::hosted::LoadQueuePosition::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadQueuePosition
+pub fn infino::hosted::LoadQueuePosition::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadQueuePosition
+impl core::marker::Send for infino::hosted::LoadQueuePosition
+impl core::marker::Sync for infino::hosted::LoadQueuePosition
+impl core::marker::Unpin for infino::hosted::LoadQueuePosition
+impl core::marker::UnsafeUnpin for infino::hosted::LoadQueuePosition
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadQueuePosition
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadQueuePosition
+#[non_exhaustive] pub struct infino::hosted::LoadRequest
+pub infino::hosted::LoadRequest::batch: core::option::Option<infino::hosted::LoadBatch>
+pub infino::hosted::LoadRequest::chunk: core::option::Option<infino::hosted::LoadChunk>
+pub infino::hosted::LoadRequest::columns: core::option::Option<alloc::vec::Vec<alloc::string::String>>
+pub infino::hosted::LoadRequest::csv: core::option::Option<infino::hosted::LoadCsv>
+pub infino::hosted::LoadRequest::docs: core::option::Option<alloc::vec::Vec<alloc::string::String>>
+pub infino::hosted::LoadRequest::dry_run: core::option::Option<bool>
+pub infino::hosted::LoadRequest::embed: core::option::Option<infino::hosted::LoadEmbed>
+pub infino::hosted::LoadRequest::extra: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub infino::hosted::LoadRequest::format: core::option::Option<infino::hosted::LoadFormat>
+pub infino::hosted::LoadRequest::fts: core::option::Option<alloc::vec::Vec<infino::hosted::LoadFts>>
+pub infino::hosted::LoadRequest::if_exists: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadRequest::key_patterns: core::option::Option<alloc::vec::Vec<alloc::string::String>>
+pub infino::hosted::LoadRequest::no_embed: core::option::Option<bool>
+pub infino::hosted::LoadRequest::no_fts: core::option::Option<bool>
+pub infino::hosted::LoadRequest::notify: core::option::Option<infino::hosted::LoadNotify>
+pub infino::hosted::LoadRequest::on_failure: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadRequest::on_type_drift: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadRequest::parts: core::option::Option<i32>
+pub infino::hosted::LoadRequest::path_columns: core::option::Option<serde_json::value::Value>
+pub infino::hosted::LoadRequest::path_filter: core::option::Option<serde_json::value::Value>
+pub infino::hosted::LoadRequest::resume: core::option::Option<bool>
+pub infino::hosted::LoadRequest::snapshot: core::option::Option<serde_json::value::Value>
+pub infino::hosted::LoadRequest::source: infino::hosted::LoadSource
+pub infino::hosted::LoadRequest::sync: core::option::Option<bool>
+pub infino::hosted::LoadRequest::table: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadRequest::text_columns: core::option::Option<alloc::vec::Vec<alloc::string::String>>
+impl infino::hosted::LoadRequest
+pub fn infino::hosted::LoadRequest::new(infino::hosted::LoadSource) -> Self
+pub fn infino::hosted::LoadRequest::with_batch(self, impl core::convert::Into<infino::hosted::LoadBatch>) -> Self
+pub fn infino::hosted::LoadRequest::with_chunk(self, impl core::convert::Into<infino::hosted::LoadChunk>) -> Self
+pub fn infino::hosted::LoadRequest::with_columns<S: core::convert::Into<alloc::string::String>>(self, impl core::iter::traits::collect::IntoIterator<Item = S>) -> Self
+pub fn infino::hosted::LoadRequest::with_csv(self, impl core::convert::Into<infino::hosted::LoadCsv>) -> Self
+pub fn infino::hosted::LoadRequest::with_docs<S: core::convert::Into<alloc::string::String>>(self, impl core::iter::traits::collect::IntoIterator<Item = S>) -> Self
+pub fn infino::hosted::LoadRequest::with_dry_run(self, impl core::convert::Into<bool>) -> Self
+pub fn infino::hosted::LoadRequest::with_embed(self, impl core::convert::Into<infino::hosted::LoadEmbed>) -> Self
+pub fn infino::hosted::LoadRequest::with_format(self, impl core::convert::Into<infino::hosted::LoadFormat>) -> Self
+pub fn infino::hosted::LoadRequest::with_fts(self, impl core::convert::Into<alloc::vec::Vec<infino::hosted::LoadFts>>) -> Self
+pub fn infino::hosted::LoadRequest::with_if_exists(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::LoadRequest::with_key_patterns<S: core::convert::Into<alloc::string::String>>(self, impl core::iter::traits::collect::IntoIterator<Item = S>) -> Self
+pub fn infino::hosted::LoadRequest::with_no_embed(self, impl core::convert::Into<bool>) -> Self
+pub fn infino::hosted::LoadRequest::with_no_fts(self, impl core::convert::Into<bool>) -> Self
+pub fn infino::hosted::LoadRequest::with_notify(self, impl core::convert::Into<infino::hosted::LoadNotify>) -> Self
+pub fn infino::hosted::LoadRequest::with_on_failure(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::LoadRequest::with_on_type_drift(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::LoadRequest::with_parts(self, i32) -> Self
+pub fn infino::hosted::LoadRequest::with_path_columns(self, impl core::convert::Into<serde_json::value::Value>) -> Self
+pub fn infino::hosted::LoadRequest::with_path_filter(self, impl core::convert::Into<serde_json::value::Value>) -> Self
+pub fn infino::hosted::LoadRequest::with_resume(self, impl core::convert::Into<bool>) -> Self
+pub fn infino::hosted::LoadRequest::with_snapshot(self, impl core::convert::Into<serde_json::value::Value>) -> Self
+pub fn infino::hosted::LoadRequest::with_sync(self, impl core::convert::Into<bool>) -> Self
+pub fn infino::hosted::LoadRequest::with_table(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::LoadRequest::with_text_columns<S: core::convert::Into<alloc::string::String>>(self, impl core::iter::traits::collect::IntoIterator<Item = S>) -> Self
+impl core::clone::Clone for infino::hosted::LoadRequest
+pub fn infino::hosted::LoadRequest::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadRequest
+pub fn infino::hosted::LoadRequest::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadRequest
+pub fn infino::hosted::LoadRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadRequest
+impl serde_core::ser::Serialize for infino::hosted::LoadRequest
+pub fn infino::hosted::LoadRequest::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadRequest
+pub fn infino::hosted::LoadRequest::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadRequest
+impl core::marker::Send for infino::hosted::LoadRequest
+impl core::marker::Sync for infino::hosted::LoadRequest
+impl core::marker::Unpin for infino::hosted::LoadRequest
+impl core::marker::UnsafeUnpin for infino::hosted::LoadRequest
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadRequest
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadRequest
+#[non_exhaustive] pub struct infino::hosted::LoadSchema
+pub infino::hosted::LoadSchema::embed: core::option::Option<infino::hosted::LoadEmbed>
+pub infino::hosted::LoadSchema::fts: alloc::vec::Vec<infino::hosted::LoadFts>
+pub infino::hosted::LoadSchema::name_map: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>
+impl core::clone::Clone for infino::hosted::LoadSchema
+pub fn infino::hosted::LoadSchema::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadSchema
+pub fn infino::hosted::LoadSchema::eq(&self, &Self) -> bool
+impl core::default::Default for infino::hosted::LoadSchema
+pub fn infino::hosted::LoadSchema::default() -> Self
+impl core::fmt::Debug for infino::hosted::LoadSchema
+pub fn infino::hosted::LoadSchema::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadSchema
+impl serde_core::ser::Serialize for infino::hosted::LoadSchema
+pub fn infino::hosted::LoadSchema::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadSchema where infino::hosted::LoadSchema: core::default::Default
+pub fn infino::hosted::LoadSchema::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadSchema
+impl core::marker::Send for infino::hosted::LoadSchema
+impl core::marker::Sync for infino::hosted::LoadSchema
+impl core::marker::Unpin for infino::hosted::LoadSchema
+impl core::marker::UnsafeUnpin for infino::hosted::LoadSchema
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadSchema
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadSchema
+#[non_exhaustive] pub struct infino::hosted::LoadSource
+pub infino::hosted::LoadSource::bucket: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadSource::encryption: core::option::Option<serde_json::value::Value>
+pub infino::hosted::LoadSource::extra: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub infino::hosted::LoadSource::kind: alloc::string::String
+pub infino::hosted::LoadSource::prefix: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadSource::region: core::option::Option<alloc::string::String>
+impl infino::hosted::LoadSource
+pub fn infino::hosted::LoadSource::bucket(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::LoadSource::prefix(impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::LoadSource::public_s3(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::LoadSource::with_encryption(self, impl core::convert::Into<serde_json::value::Value>) -> Self
+impl core::clone::Clone for infino::hosted::LoadSource
+pub fn infino::hosted::LoadSource::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadSource
+pub fn infino::hosted::LoadSource::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadSource
+pub fn infino::hosted::LoadSource::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadSource
+impl serde_core::ser::Serialize for infino::hosted::LoadSource
+pub fn infino::hosted::LoadSource::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadSource
+pub fn infino::hosted::LoadSource::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadSource
+impl core::marker::Send for infino::hosted::LoadSource
+impl core::marker::Sync for infino::hosted::LoadSource
+impl core::marker::Unpin for infino::hosted::LoadSource
+impl core::marker::UnsafeUnpin for infino::hosted::LoadSource
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadSource
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadSource
+pub struct infino::hosted::LoadState(_)
+impl infino::hosted::LoadState
+pub const infino::hosted::LoadState::ADMITTING: Self
+pub const infino::hosted::LoadState::CANCELLING: Self
+pub const infino::hosted::LoadState::FAILED: Self
+pub const infino::hosted::LoadState::PENDING: Self
+pub const infino::hosted::LoadState::RUNNING: Self
+pub const infino::hosted::LoadState::STOPPED: Self
+pub const infino::hosted::LoadState::SUCCEEDED: Self
+pub const infino::hosted::LoadState::SYNCED: Self
+pub const infino::hosted::LoadState::UNKNOWN: Self
+pub fn infino::hosted::LoadState::as_str(&self) -> &str
+pub fn infino::hosted::LoadState::new(impl core::convert::Into<alloc::string::String>) -> Self
+impl core::clone::Clone for infino::hosted::LoadState
+pub fn infino::hosted::LoadState::clone(&self) -> Self
+impl core::cmp::Eq for infino::hosted::LoadState
+impl core::cmp::PartialEq for infino::hosted::LoadState
+pub fn infino::hosted::LoadState::eq(&self, &Self) -> bool
+impl core::convert::From<&str> for infino::hosted::LoadState
+pub fn infino::hosted::LoadState::from(&str) -> Self
+impl core::fmt::Debug for infino::hosted::LoadState
+pub fn infino::hosted::LoadState::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for infino::hosted::LoadState
+pub fn infino::hosted::LoadState::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for infino::hosted::LoadState
+impl serde_core::ser::Serialize for infino::hosted::LoadState
+pub fn infino::hosted::LoadState::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadState
+pub fn infino::hosted::LoadState::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadState
+impl core::marker::Send for infino::hosted::LoadState
+impl core::marker::Sync for infino::hosted::LoadState
+impl core::marker::Unpin for infino::hosted::LoadState
+impl core::marker::UnsafeUnpin for infino::hosted::LoadState
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadState
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadState
+#[non_exhaustive] pub struct infino::hosted::LoadStatus
+pub infino::hosted::LoadStatus::error: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadStatus::host: core::option::Option<infino::hosted::LoadHost>
+pub infino::hosted::LoadStatus::job: alloc::string::String
+pub infino::hosted::LoadStatus::offered_again_ms: core::option::Option<i64>
+pub infino::hosted::LoadStatus::parts: alloc::vec::Vec<infino::hosted::LoadPart>
+pub infino::hosted::LoadStatus::progress: core::option::Option<infino::hosted::LoadProgress>
+pub infino::hosted::LoadStatus::queue: core::option::Option<infino::hosted::LoadQueuePosition>
+pub infino::hosted::LoadStatus::ready_ms: core::option::Option<i64>
+pub infino::hosted::LoadStatus::request: infino::hosted::LoadRequest
+pub infino::hosted::LoadStatus::schema: core::option::Option<infino::hosted::LoadSchema>
+pub infino::hosted::LoadStatus::started_ms: i64
+pub infino::hosted::LoadStatus::state: infino::hosted::LoadState
+pub infino::hosted::LoadStatus::stopped_for: core::option::Option<alloc::string::String>
+pub infino::hosted::LoadStatus::sync: core::option::Option<infino::hosted::LoadSyncStatus>
+pub infino::hosted::LoadStatus::unmatched_paths: u64
+pub infino::hosted::LoadStatus::updated_ms: i64
+pub infino::hosted::LoadStatus::usage: core::option::Option<infino::hosted::LoadUsage>
+impl core::clone::Clone for infino::hosted::LoadStatus
+pub fn infino::hosted::LoadStatus::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadStatus
+pub fn infino::hosted::LoadStatus::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadStatus
+pub fn infino::hosted::LoadStatus::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadStatus
+impl serde_core::ser::Serialize for infino::hosted::LoadStatus
+pub fn infino::hosted::LoadStatus::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadStatus
+pub fn infino::hosted::LoadStatus::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadStatus
+impl core::marker::Send for infino::hosted::LoadStatus
+impl core::marker::Sync for infino::hosted::LoadStatus
+impl core::marker::Unpin for infino::hosted::LoadStatus
+impl core::marker::UnsafeUnpin for infino::hosted::LoadStatus
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadStatus
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadStatus
+#[non_exhaustive] pub struct infino::hosted::LoadSyncStatus
+pub infino::hosted::LoadSyncStatus::gone: u64
+pub infino::hosted::LoadSyncStatus::in_progress: bool
+pub infino::hosted::LoadSyncStatus::last_pass_ms: core::option::Option<i64>
+pub infino::hosted::LoadSyncStatus::new: u64
+pub infino::hosted::LoadSyncStatus::next_due_ms: core::option::Option<i64>
+pub infino::hosted::LoadSyncStatus::oldest_listing_ms: core::option::Option<i64>
+pub infino::hosted::LoadSyncStatus::rewritten: u64
+pub infino::hosted::LoadSyncStatus::synced_ms: core::option::Option<i64>
+pub infino::hosted::LoadSyncStatus::unlisted: alloc::vec::Vec<alloc::string::String>
+pub infino::hosted::LoadSyncStatus::unlisted_count: u64
+impl core::clone::Clone for infino::hosted::LoadSyncStatus
+pub fn infino::hosted::LoadSyncStatus::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadSyncStatus
+pub fn infino::hosted::LoadSyncStatus::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadSyncStatus
+pub fn infino::hosted::LoadSyncStatus::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadSyncStatus
+impl serde_core::ser::Serialize for infino::hosted::LoadSyncStatus
+pub fn infino::hosted::LoadSyncStatus::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadSyncStatus
+pub fn infino::hosted::LoadSyncStatus::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadSyncStatus
+impl core::marker::Send for infino::hosted::LoadSyncStatus
+impl core::marker::Sync for infino::hosted::LoadSyncStatus
+impl core::marker::Unpin for infino::hosted::LoadSyncStatus
+impl core::marker::UnsafeUnpin for infino::hosted::LoadSyncStatus
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadSyncStatus
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadSyncStatus
+#[non_exhaustive] pub struct infino::hosted::LoadTablesChecked
+pub infino::hosted::LoadTablesChecked::admissible: bool
+pub infino::hosted::LoadTablesChecked::copies_left_out: u64
+pub infino::hosted::LoadTablesChecked::files_left_out: u64
+pub infino::hosted::LoadTablesChecked::tables: alloc::vec::Vec<infino::hosted::LoadFolderTable>
+impl core::clone::Clone for infino::hosted::LoadTablesChecked
+pub fn infino::hosted::LoadTablesChecked::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadTablesChecked
+pub fn infino::hosted::LoadTablesChecked::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadTablesChecked
+pub fn infino::hosted::LoadTablesChecked::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadTablesChecked
+impl serde_core::ser::Serialize for infino::hosted::LoadTablesChecked
+pub fn infino::hosted::LoadTablesChecked::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadTablesChecked
+pub fn infino::hosted::LoadTablesChecked::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadTablesChecked
+impl core::marker::Send for infino::hosted::LoadTablesChecked
+impl core::marker::Sync for infino::hosted::LoadTablesChecked
+impl core::marker::Unpin for infino::hosted::LoadTablesChecked
+impl core::marker::UnsafeUnpin for infino::hosted::LoadTablesChecked
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadTablesChecked
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadTablesChecked
+#[non_exhaustive] pub struct infino::hosted::LoadUsage
+pub infino::hosted::LoadUsage::logical_bytes: i64
+pub infino::hosted::LoadUsage::rows: i64
+pub infino::hosted::LoadUsage::vectors: i64
+pub infino::hosted::LoadUsage::write_millitokens: i64
+impl core::clone::Clone for infino::hosted::LoadUsage
+pub fn infino::hosted::LoadUsage::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::LoadUsage
+pub fn infino::hosted::LoadUsage::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::LoadUsage
+pub fn infino::hosted::LoadUsage::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::LoadUsage
+impl serde_core::ser::Serialize for infino::hosted::LoadUsage
+pub fn infino::hosted::LoadUsage::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadUsage
+pub fn infino::hosted::LoadUsage::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::LoadUsage
+impl core::marker::Send for infino::hosted::LoadUsage
+impl core::marker::Sync for infino::hosted::LoadUsage
+impl core::marker::Unpin for infino::hosted::LoadUsage
+impl core::marker::UnsafeUnpin for infino::hosted::LoadUsage
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadUsage
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadUsage
+#[non_exhaustive] pub struct infino::hosted::PromptCards
+pub infino::hosted::PromptCards::cards: alloc::string::String
+pub infino::hosted::PromptCards::database: alloc::string::String
+pub infino::hosted::PromptCards::graded: bool
+pub infino::hosted::PromptCards::listed: alloc::vec::Vec<alloc::string::String>
+pub infino::hosted::PromptCards::missing: alloc::vec::Vec<alloc::string::String>
+pub infino::hosted::PromptCards::note: core::option::Option<alloc::string::String>
+pub infino::hosted::PromptCards::ranked: bool
+pub infino::hosted::PromptCards::shown: alloc::vec::Vec<alloc::string::String>
+pub infino::hosted::PromptCards::tier: alloc::string::String
+pub infino::hosted::PromptCards::vocabulary: alloc::string::String
+impl core::clone::Clone for infino::hosted::PromptCards
+pub fn infino::hosted::PromptCards::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::PromptCards
+pub fn infino::hosted::PromptCards::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::PromptCards
+pub fn infino::hosted::PromptCards::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::PromptCards
+impl serde_core::ser::Serialize for infino::hosted::PromptCards
+pub fn infino::hosted::PromptCards::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::PromptCards
+pub fn infino::hosted::PromptCards::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::PromptCards
+impl core::marker::Send for infino::hosted::PromptCards
+impl core::marker::Sync for infino::hosted::PromptCards
+impl core::marker::Unpin for infino::hosted::PromptCards
+impl core::marker::UnsafeUnpin for infino::hosted::PromptCards
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::PromptCards
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::PromptCards
+#[non_exhaustive] pub struct infino::hosted::PromptCardsOptions
+pub infino::hosted::PromptCardsOptions::overview: core::option::Option<bool>
+pub infino::hosted::PromptCardsOptions::question: core::option::Option<alloc::string::String>
+pub infino::hosted::PromptCardsOptions::tier: core::option::Option<alloc::string::String>
+impl infino::hosted::PromptCardsOptions
+pub fn infino::hosted::PromptCardsOptions::new() -> Self
+pub fn infino::hosted::PromptCardsOptions::with_overview(self, impl core::convert::Into<bool>) -> Self
+pub fn infino::hosted::PromptCardsOptions::with_question(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::PromptCardsOptions::with_tier(self, impl core::convert::Into<alloc::string::String>) -> Self
+impl core::clone::Clone for infino::hosted::PromptCardsOptions
+pub fn infino::hosted::PromptCardsOptions::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::PromptCardsOptions
+pub fn infino::hosted::PromptCardsOptions::eq(&self, &Self) -> bool
+impl core::default::Default for infino::hosted::PromptCardsOptions
+pub fn infino::hosted::PromptCardsOptions::default() -> Self
+impl core::fmt::Debug for infino::hosted::PromptCardsOptions
+pub fn infino::hosted::PromptCardsOptions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::PromptCardsOptions
+impl serde_core::ser::Serialize for infino::hosted::PromptCardsOptions
+pub fn infino::hosted::PromptCardsOptions::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::PromptCardsOptions
+pub fn infino::hosted::PromptCardsOptions::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::PromptCardsOptions
+impl core::marker::Send for infino::hosted::PromptCardsOptions
+impl core::marker::Sync for infino::hosted::PromptCardsOptions
+impl core::marker::Unpin for infino::hosted::PromptCardsOptions
+impl core::marker::UnsafeUnpin for infino::hosted::PromptCardsOptions
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::PromptCardsOptions
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::PromptCardsOptions
+#[non_exhaustive] pub struct infino::hosted::Rerank
+pub infino::hosted::Rerank::k: core::option::Option<u32>
+pub infino::hosted::Rerank::question: alloc::string::String
+impl infino::hosted::Rerank
+pub fn infino::hosted::Rerank::new(impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::Rerank::with_k(self, u32) -> Self
+impl core::clone::Clone for infino::hosted::Rerank
+pub fn infino::hosted::Rerank::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::Rerank
+pub fn infino::hosted::Rerank::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::Rerank
+pub fn infino::hosted::Rerank::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::Rerank
+impl serde_core::ser::Serialize for infino::hosted::Rerank
+pub fn infino::hosted::Rerank::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::Rerank
+pub fn infino::hosted::Rerank::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::Rerank
+impl core::marker::Send for infino::hosted::Rerank
+impl core::marker::Sync for infino::hosted::Rerank
+impl core::marker::Unpin for infino::hosted::Rerank
+impl core::marker::UnsafeUnpin for infino::hosted::Rerank
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::Rerank
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::Rerank
+#[non_exhaustive] pub struct infino::hosted::SubAgentAnswer
+pub infino::hosted::SubAgentAnswer::answer: core::option::Option<alloc::string::String>
+pub infino::hosted::SubAgentAnswer::coverage: infino::hosted::Coverage
+pub infino::hosted::SubAgentAnswer::error: core::option::Option<alloc::string::String>
+pub infino::hosted::SubAgentAnswer::facts: alloc::vec::Vec<infino::hosted::Fact>
+pub infino::hosted::SubAgentAnswer::inference_tokens: i64
+pub infino::hosted::SubAgentAnswer::left_out: alloc::vec::Vec<alloc::string::String>
+pub infino::hosted::SubAgentAnswer::retries: u64
+pub infino::hosted::SubAgentAnswer::statement: core::option::Option<alloc::string::String>
+pub infino::hosted::SubAgentAnswer::terminate: alloc::string::String
+pub infino::hosted::SubAgentAnswer::transcript: core::option::Option<alloc::vec::Vec<serde_json::value::Value>>
+pub infino::hosted::SubAgentAnswer::turns: u64
+impl core::clone::Clone for infino::hosted::SubAgentAnswer
+pub fn infino::hosted::SubAgentAnswer::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::SubAgentAnswer
+pub fn infino::hosted::SubAgentAnswer::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::SubAgentAnswer
+pub fn infino::hosted::SubAgentAnswer::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::SubAgentAnswer
+impl serde_core::ser::Serialize for infino::hosted::SubAgentAnswer
+pub fn infino::hosted::SubAgentAnswer::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::SubAgentAnswer
+pub fn infino::hosted::SubAgentAnswer::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::SubAgentAnswer
+impl core::marker::Send for infino::hosted::SubAgentAnswer
+impl core::marker::Sync for infino::hosted::SubAgentAnswer
+impl core::marker::Unpin for infino::hosted::SubAgentAnswer
+impl core::marker::UnsafeUnpin for infino::hosted::SubAgentAnswer
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::SubAgentAnswer
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::SubAgentAnswer
+#[non_exhaustive] pub struct infino::hosted::SubAgentOptions
+pub infino::hosted::SubAgentOptions::answer: core::option::Option<bool>
+pub infino::hosted::SubAgentOptions::context: core::option::Option<alloc::string::String>
+pub infino::hosted::SubAgentOptions::facts: core::option::Option<alloc::vec::Vec<infino::hosted::Fact>>
+pub infino::hosted::SubAgentOptions::include_transcript: core::option::Option<bool>
+pub infino::hosted::SubAgentOptions::k: core::option::Option<u32>
+pub infino::hosted::SubAgentOptions::max_turns: core::option::Option<u32>
+pub infino::hosted::SubAgentOptions::max_wall_secs: core::option::Option<i64>
+pub infino::hosted::SubAgentOptions::playbook: core::option::Option<alloc::string::String>
+pub infino::hosted::SubAgentOptions::projection: core::option::Option<alloc::vec::Vec<alloc::string::String>>
+pub infino::hosted::SubAgentOptions::table: core::option::Option<alloc::string::String>
+pub infino::hosted::SubAgentOptions::tables: core::option::Option<alloc::vec::Vec<alloc::string::String>>
+impl infino::hosted::SubAgentOptions
+pub fn infino::hosted::SubAgentOptions::new() -> Self
+pub fn infino::hosted::SubAgentOptions::with_answer(self, impl core::convert::Into<bool>) -> Self
+pub fn infino::hosted::SubAgentOptions::with_context(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::SubAgentOptions::with_facts(self, impl core::convert::Into<alloc::vec::Vec<infino::hosted::Fact>>) -> Self
+pub fn infino::hosted::SubAgentOptions::with_include_transcript(self, impl core::convert::Into<bool>) -> Self
+pub fn infino::hosted::SubAgentOptions::with_k(self, u32) -> Self
+pub fn infino::hosted::SubAgentOptions::with_max_turns(self, u32) -> Self
+pub fn infino::hosted::SubAgentOptions::with_max_wall_secs(self, i64) -> Self
+pub fn infino::hosted::SubAgentOptions::with_playbook(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::SubAgentOptions::with_projection<S: core::convert::Into<alloc::string::String>>(self, impl core::iter::traits::collect::IntoIterator<Item = S>) -> Self
+pub fn infino::hosted::SubAgentOptions::with_table(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::SubAgentOptions::with_tables<S: core::convert::Into<alloc::string::String>>(self, impl core::iter::traits::collect::IntoIterator<Item = S>) -> Self
+impl core::clone::Clone for infino::hosted::SubAgentOptions
+pub fn infino::hosted::SubAgentOptions::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::SubAgentOptions
+pub fn infino::hosted::SubAgentOptions::eq(&self, &Self) -> bool
+impl core::default::Default for infino::hosted::SubAgentOptions
+pub fn infino::hosted::SubAgentOptions::default() -> Self
+impl core::fmt::Debug for infino::hosted::SubAgentOptions
+pub fn infino::hosted::SubAgentOptions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::SubAgentOptions
+impl serde_core::ser::Serialize for infino::hosted::SubAgentOptions
+pub fn infino::hosted::SubAgentOptions::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::SubAgentOptions
+pub fn infino::hosted::SubAgentOptions::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::SubAgentOptions
+impl core::marker::Send for infino::hosted::SubAgentOptions
+impl core::marker::Sync for infino::hosted::SubAgentOptions
+impl core::marker::Unpin for infino::hosted::SubAgentOptions
+impl core::marker::UnsafeUnpin for infino::hosted::SubAgentOptions
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::SubAgentOptions
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::SubAgentOptions
+#[non_exhaustive] pub struct infino::hosted::SyncAnswer
+pub infino::hosted::SyncAnswer::deferred: u64
+pub infino::hosted::SyncAnswer::dry_run: bool
+pub infino::hosted::SyncAnswer::gone: alloc::vec::Vec<infino::hosted::SyncFile>
+pub infino::hosted::SyncAnswer::job: alloc::string::String
+pub infino::hosted::SyncAnswer::new: alloc::vec::Vec<infino::hosted::SyncFile>
+pub infino::hosted::SyncAnswer::rewritten: alloc::vec::Vec<infino::hosted::SyncFile>
+pub infino::hosted::SyncAnswer::state: infino::hosted::LoadState
+pub infino::hosted::SyncAnswer::unlisted: alloc::vec::Vec<alloc::string::String>
+impl core::clone::Clone for infino::hosted::SyncAnswer
+pub fn infino::hosted::SyncAnswer::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::SyncAnswer
+pub fn infino::hosted::SyncAnswer::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::SyncAnswer
+pub fn infino::hosted::SyncAnswer::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::SyncAnswer
+impl serde_core::ser::Serialize for infino::hosted::SyncAnswer
+pub fn infino::hosted::SyncAnswer::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::SyncAnswer
+pub fn infino::hosted::SyncAnswer::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::SyncAnswer
+impl core::marker::Send for infino::hosted::SyncAnswer
+impl core::marker::Sync for infino::hosted::SyncAnswer
+impl core::marker::Unpin for infino::hosted::SyncAnswer
+impl core::marker::UnsafeUnpin for infino::hosted::SyncAnswer
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::SyncAnswer
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::SyncAnswer
+#[non_exhaustive] pub struct infino::hosted::SyncFile
+pub infino::hosted::SyncFile::change: alloc::string::String
+pub infino::hosted::SyncFile::etag: core::option::Option<alloc::string::String>
+pub infino::hosted::SyncFile::file_no: i32
+pub infino::hosted::SyncFile::key: alloc::string::String
+pub infino::hosted::SyncFile::marker: core::option::Option<alloc::string::String>
+pub infino::hosted::SyncFile::mtime_ms: i64
+pub infino::hosted::SyncFile::part: i32
+pub infino::hosted::SyncFile::rows: i64
+pub infino::hosted::SyncFile::size: i64
+impl core::clone::Clone for infino::hosted::SyncFile
+pub fn infino::hosted::SyncFile::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::SyncFile
+pub fn infino::hosted::SyncFile::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::SyncFile
+pub fn infino::hosted::SyncFile::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::SyncFile
+impl serde_core::ser::Serialize for infino::hosted::SyncFile
+pub fn infino::hosted::SyncFile::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::SyncFile
+pub fn infino::hosted::SyncFile::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::SyncFile
+impl core::marker::Send for infino::hosted::SyncFile
+impl core::marker::Sync for infino::hosted::SyncFile
+impl core::marker::Unpin for infino::hosted::SyncFile
+impl core::marker::UnsafeUnpin for infino::hosted::SyncFile
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::SyncFile
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::SyncFile
+#[non_exhaustive] pub struct infino::hosted::TableCardOptions
+pub infino::hosted::TableCardOptions::families: core::option::Option<u32>
+pub infino::hosted::TableCardOptions::limit: core::option::Option<u32>
+pub infino::hosted::TableCardOptions::pattern: core::option::Option<alloc::string::String>
+pub infino::hosted::TableCardOptions::question: core::option::Option<alloc::string::String>
+pub infino::hosted::TableCardOptions::tier: core::option::Option<alloc::string::String>
+pub infino::hosted::TableCardOptions::whole: core::option::Option<u32>
+impl infino::hosted::TableCardOptions
+pub fn infino::hosted::TableCardOptions::new() -> Self
+pub fn infino::hosted::TableCardOptions::with_families(self, u32) -> Self
+pub fn infino::hosted::TableCardOptions::with_limit(self, u32) -> Self
+pub fn infino::hosted::TableCardOptions::with_pattern(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::TableCardOptions::with_question(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::TableCardOptions::with_tier(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn infino::hosted::TableCardOptions::with_whole(self, u32) -> Self
+impl core::clone::Clone for infino::hosted::TableCardOptions
+pub fn infino::hosted::TableCardOptions::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::TableCardOptions
+pub fn infino::hosted::TableCardOptions::eq(&self, &Self) -> bool
+impl core::default::Default for infino::hosted::TableCardOptions
+pub fn infino::hosted::TableCardOptions::default() -> Self
+impl core::fmt::Debug for infino::hosted::TableCardOptions
+pub fn infino::hosted::TableCardOptions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::TableCardOptions
+impl serde_core::ser::Serialize for infino::hosted::TableCardOptions
+pub fn infino::hosted::TableCardOptions::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::TableCardOptions
+pub fn infino::hosted::TableCardOptions::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::TableCardOptions
+impl core::marker::Send for infino::hosted::TableCardOptions
+impl core::marker::Sync for infino::hosted::TableCardOptions
+impl core::marker::Unpin for infino::hosted::TableCardOptions
+impl core::marker::UnsafeUnpin for infino::hosted::TableCardOptions
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::TableCardOptions
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::TableCardOptions
+#[non_exhaustive] pub struct infino::hosted::TableCardRecord
+pub infino::hosted::TableCardRecord::built_ms: i64
+pub infino::hosted::TableCardRecord::card: serde_json::value::Value
+pub infino::hosted::TableCardRecord::card_version: i32
+pub infino::hosted::TableCardRecord::enrichment: core::option::Option<serde_json::value::Value>
+pub infino::hosted::TableCardRecord::logical_bytes: core::option::Option<i64>
+pub infino::hosted::TableCardRecord::matched: core::option::Option<u64>
+pub infino::hosted::TableCardRecord::note: core::option::Option<alloc::string::String>
+pub infino::hosted::TableCardRecord::pages: bool
+pub infino::hosted::TableCardRecord::scanned_ms: core::option::Option<i64>
+pub infino::hosted::TableCardRecord::sketched: bool
+pub infino::hosted::TableCardRecord::sketches: alloc::vec::Vec<serde_json::value::Value>
+pub infino::hosted::TableCardRecord::storage_bytes: i64
+pub infino::hosted::TableCardRecord::sync_mark: core::option::Option<serde_json::value::Value>
+pub infino::hosted::TableCardRecord::tier: core::option::Option<alloc::string::String>
+impl core::clone::Clone for infino::hosted::TableCardRecord
+pub fn infino::hosted::TableCardRecord::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::TableCardRecord
+pub fn infino::hosted::TableCardRecord::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::TableCardRecord
+pub fn infino::hosted::TableCardRecord::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::TableCardRecord
+impl serde_core::ser::Serialize for infino::hosted::TableCardRecord
+pub fn infino::hosted::TableCardRecord::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::TableCardRecord
+pub fn infino::hosted::TableCardRecord::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::TableCardRecord
+impl core::marker::Send for infino::hosted::TableCardRecord
+impl core::marker::Sync for infino::hosted::TableCardRecord
+impl core::marker::Unpin for infino::hosted::TableCardRecord
+impl core::marker::UnsafeUnpin for infino::hosted::TableCardRecord
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::TableCardRecord
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::TableCardRecord
+#[non_exhaustive] pub struct infino::hosted::Validation
+pub infino::hosted::Validation::absent: alloc::vec::Vec<alloc::string::String>
+pub infino::hosted::Validation::anchors: alloc::vec::Vec<alloc::string::String>
+pub infino::hosted::Validation::check: alloc::string::String
+pub infino::hosted::Validation::group_column: core::option::Option<alloc::string::String>
+pub infino::hosted::Validation::groups: alloc::vec::Vec<infino::hosted::GroupFacts>
+pub infino::hosted::Validation::note: core::option::Option<alloc::string::String>
+pub infino::hosted::Validation::reason: core::option::Option<alloc::string::String>
+pub infino::hosted::Validation::rows: u64
+pub infino::hosted::Validation::suggestion: core::option::Option<alloc::string::String>
+pub infino::hosted::Validation::valid: bool
+impl core::clone::Clone for infino::hosted::Validation
+pub fn infino::hosted::Validation::clone(&self) -> Self
+impl core::cmp::PartialEq for infino::hosted::Validation
+pub fn infino::hosted::Validation::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::hosted::Validation
+pub fn infino::hosted::Validation::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::hosted::Validation
+impl serde_core::ser::Serialize for infino::hosted::Validation
+pub fn infino::hosted::Validation::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::Validation
+pub fn infino::hosted::Validation::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for infino::hosted::Validation
+impl core::marker::Send for infino::hosted::Validation
+impl core::marker::Sync for infino::hosted::Validation
+impl core::marker::Unpin for infino::hosted::Validation
+impl core::marker::UnsafeUnpin for infino::hosted::Validation
+impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::Validation
+impl core::panic::unwind_safe::UnwindSafe for infino::hosted::Validation
 #[non_exhaustive] pub enum infino::Analyzer
 pub infino::Analyzer::Keyword
 pub infino::Analyzer::Pattern
@@ -714,6 +2034,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for infino::ConnectOptions
 impl core::panic::unwind_safe::UnwindSafe for infino::ConnectOptions
 pub struct infino::Connection
 impl infino::Connection
+impl infino::Connection
 pub fn infino::Connection::apply_schema(&self, &str, &infino::SchemaPatch, core::option::Option<u32>) -> core::result::Result<infino::TableSchema, infino::InfinoError>
 pub fn infino::Connection::create_database(&self) -> core::result::Result<(), infino::InfinoError>
 pub fn infino::Connection::create_table(&self, &str, arrow_schema::schema::SchemaRef, infino::IndexSpec) -> core::result::Result<infino::Supertable, infino::InfinoError>
@@ -724,6 +2045,20 @@ pub fn infino::Connection::query_sql(&self, &str) -> core::result::Result<alloc:
 pub fn infino::Connection::query_sql_cancellable(&self, &str, &infino::QueryCancel) -> core::result::Result<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>, infino::InfinoError>
 pub fn infino::Connection::schema(&self, &str) -> core::result::Result<infino::TableSchema, infino::InfinoError>
 pub fn infino::Connection::update_storage_credentials(&self, &[(alloc::string::String, alloc::string::String)]) -> bool
+impl infino::Connection
+pub fn infino::Connection::cancel_load(&self, &str) -> core::result::Result<core::option::Option<infino::hosted::LoadAccepted>, infino::InfinoError>
+pub fn infino::Connection::find(&self, &str, &str, &str, &infino::hosted::FindOptions) -> core::result::Result<infino::hosted::FindResult, infino::InfinoError>
+pub fn infino::Connection::graph_expand(&self, &str, &[serde_json::value::Value], core::option::Option<&str>, core::option::Option<&str>) -> core::result::Result<infino::hosted::GraphExpansion, infino::InfinoError>
+pub fn infino::Connection::graph_facts(&self, &str) -> core::result::Result<infino::hosted::GraphFacts, infino::InfinoError>
+pub fn infino::Connection::join_keys(&self, &[&str]) -> core::result::Result<infino::hosted::JoinKeys, infino::InfinoError>
+pub fn infino::Connection::load(&self, &infino::hosted::LoadRequest) -> core::result::Result<infino::hosted::LoadSubmitted, infino::InfinoError>
+pub fn infino::Connection::load_plan_status(&self, &str) -> core::result::Result<infino::hosted::LoadPlan, infino::InfinoError>
+pub fn infino::Connection::load_status(&self, &str) -> core::result::Result<infino::hosted::LoadStatus, infino::InfinoError>
+pub fn infino::Connection::prompt_cards(&self, &[&str], &infino::hosted::PromptCardsOptions) -> core::result::Result<infino::hosted::PromptCards, infino::InfinoError>
+pub fn infino::Connection::sub_agent(&self, &str, &infino::hosted::SubAgentOptions) -> core::result::Result<infino::hosted::SubAgentAnswer, infino::InfinoError>
+pub fn infino::Connection::sync(&self, &str, bool) -> core::result::Result<infino::hosted::SyncAnswer, infino::InfinoError>
+pub fn infino::Connection::table_card(&self, &str, &infino::hosted::TableCardOptions) -> core::result::Result<infino::hosted::TableCardRecord, infino::InfinoError>
+pub fn infino::Connection::validate(&self, &str, &str, &str, &[serde_json::value::Value], core::option::Option<&str>) -> core::result::Result<infino::hosted::Validation, infino::InfinoError>
 impl core::clone::Clone for infino::Connection
 pub fn infino::Connection::clone(&self) -> Self
 impl core::marker::Freeze for infino::Connection
