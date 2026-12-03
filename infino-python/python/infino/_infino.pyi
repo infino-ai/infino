@@ -131,7 +131,12 @@ class Connection:
     # --- Preview operations of Infino Cloud ---
     # Experimental: the signatures may change. Each is available on an Infino
     # Cloud connection only and raises `NotImplementedError` on a local one.
-    # Answers come back as the service's JSON, as a dict.
+    #
+    # Each returns the parsed JSON body of the service's answer for that
+    # route, unchanged: a field the service left out is absent (not None),
+    # and since the routes are in preview an answer may carry fields that
+    # are not described here. The fields known today are those of the
+    # matching response type in the Rust crate's `infino::hosted` module.
     #
     # The agent operations (`find` to `graph_facts`) need the agent APIs
     # enabled on the account; until then the service answers 403, raised as
@@ -220,7 +225,8 @@ class Connection:
     def load(self, request: dict[str, Any]) -> dict[str, Any]: ...
     def load_status(self, table: str) -> dict[str, Any]: ...
     def load_plan_status(self, plan: str) -> dict[str, Any]: ...
-    # Cancels a running load (returns it) or clears one that ended (None).
+    # Cancels a running load (returns the service's answer) or clears one
+    # that ended (the service answers with no body: None).
     def cancel_load(self, table: str) -> dict[str, Any] | None: ...
     # Run a sync pass now on a table loaded with `sync`.
     def sync(self, table: str, dry_run: bool = False) -> dict[str, Any]: ...

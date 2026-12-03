@@ -642,7 +642,9 @@ impl Connection {
     //
     // Experimental: the signatures may change. Each is available on an
     // Infino Cloud connection only and raises `NotImplementedError` on a
-    // local one. Answers come back as the service's JSON, as a `dict`.
+    // local one. Each returns the parsed JSON body of the service's answer
+    // as a `dict`, unchanged: fields this version does not name are kept and
+    // fields the service left out are absent.
 
     /// Find every line of a full-text-indexed column that holds `literal`.
     /// Experimental. Infino Cloud only; the account needs the agent APIs
@@ -661,9 +663,9 @@ impl Connection {
         let options: FindOptions =
             serde_json::from_value(options_json(py, options)?).map_err(bad_argument("find"))?;
         let found = py
-            .detach(|| self.inner.find(table, field, literal, &options))
+            .detach(|| self.inner.find_raw(table, field, literal, &options))
             .map_err(py_err)?;
-        json_to_py(py, serde_json::to_value(found))
+        json_to_py(py, &found)
     }
 
     /// Ask whether `rows`, which `statement` returned, answer `question`.
@@ -683,10 +685,10 @@ impl Connection {
         let verdict = py
             .detach(|| {
                 self.inner
-                    .validate(table, field, statement, &rows, question)
+                    .validate_raw(table, field, statement, &rows, question)
             })
             .map_err(py_err)?;
-        json_to_py(py, serde_json::to_value(verdict))
+        json_to_py(py, &verdict)
     }
 
     /// Every join among `tables`, each as a predicate ready for `ON`.
@@ -694,8 +696,10 @@ impl Connection {
     /// enabled (the service answers 403 otherwise).
     fn join_keys<'py>(&self, py: Python<'py>, tables: Vec<String>) -> PyResult<Bound<'py, PyAny>> {
         let names: Vec<&str> = tables.iter().map(String::as_str).collect();
-        let keys = py.detach(|| self.inner.join_keys(&names)).map_err(py_err)?;
-        json_to_py(py, serde_json::to_value(keys))
+        let keys = py
+            .detach(|| self.inner.join_keys_raw(&names))
+            .map_err(py_err)?;
+        json_to_py(py, &keys)
     }
 
     /// Read one table's card: its schema with index roles, statistics and
@@ -713,9 +717,9 @@ impl Connection {
         let options: TableCardOptions = serde_json::from_value(options_json(py, options)?)
             .map_err(bad_argument("table_card"))?;
         let record = py
-            .detach(|| self.inner.table_card(table, &options))
+            .detach(|| self.inner.table_card_raw(table, &options))
             .map_err(py_err)?;
-        json_to_py(py, serde_json::to_value(record))
+        json_to_py(py, &record)
     }
 
     /// Render several tables' cards as one text for a prompt. Experimental.
@@ -733,9 +737,9 @@ impl Connection {
             .map_err(bad_argument("prompt_cards"))?;
         let names: Vec<&str> = tables.iter().map(String::as_str).collect();
         let cards = py
-            .detach(|| self.inner.prompt_cards(&names, &options))
+            .detach(|| self.inner.prompt_cards_raw(&names, &options))
             .map_err(py_err)?;
-        json_to_py(py, serde_json::to_value(cards))
+        json_to_py(py, &cards)
     }
 
     /// Hand `question` to the service's retrieval sub-agent and get the
@@ -754,9 +758,9 @@ impl Connection {
         let options: SubAgentOptions = serde_json::from_value(options_json(py, options)?)
             .map_err(bad_argument("sub_agent"))?;
         let answer = py
-            .detach(|| self.inner.sub_agent(question, &options))
+            .detach(|| self.inner.sub_agent_raw(question, &options))
             .map_err(py_err)?;
-        json_to_py(py, serde_json::to_value(answer))
+        json_to_py(py, &answer)
     }
 
     /// Expand `rows` of `table` to the rows of other tables they point at.
@@ -774,9 +778,9 @@ impl Connection {
     ) -> PyResult<Bound<'py, PyAny>> {
         let rows = rows_from_py(py, rows)?;
         let expansion = py
-            .detach(|| self.inner.graph_expand(table, &rows, query, statement))
+            .detach(|| self.inner.graph_expand_raw(table, &rows, query, statement))
             .map_err(py_err)?;
-        json_to_py(py, serde_json::to_value(expansion))
+        json_to_py(py, &expansion)
     }
 
     /// Run one SQL statement over `facts`, the facts the service's
@@ -784,8 +788,10 @@ impl Connection {
     /// graph for the database. Experimental. Infino Cloud only; the account
     /// needs the agent APIs enabled (the service answers 403 otherwise).
     fn graph_facts<'py>(&self, py: Python<'py>, sql: &str) -> PyResult<Bound<'py, PyAny>> {
-        let facts = py.detach(|| self.inner.graph_facts(sql)).map_err(py_err)?;
-        json_to_py(py, serde_json::to_value(facts))
+        let facts = py
+            .detach(|| self.inner.graph_facts_raw(sql))
+            .map_err(py_err)?;
+        json_to_py(py, &facts)
     }
 
     /// Start a load: the service reads the files at the request's `source`
@@ -799,31 +805,38 @@ impl Connection {
     ) -> PyResult<Bound<'py, PyAny>> {
         let request: LoadRequest = serde_json::from_value(py_to_json(py, request)?)
             .map_err(bad_argument("load"))?;
-        let submitted = py.detach(|| self.inner.load(&request)).map_err(py_err)?;
-        json_to_py(py, serde_json::to_value(submitted))
+        let submitted = py
+            .detach(|| self.inner.load_raw(&request))
+            .map_err(py_err)?;
+        json_to_py(py, &submitted)
     }
 
     /// Where `table`'s load stands. Experimental. Infino Cloud only.
     fn load_status<'py>(&self, py: Python<'py>, table: &str) -> PyResult<Bound<'py, PyAny>> {
-        let status = py.detach(|| self.inner.load_status(table)).map_err(py_err)?;
-        json_to_py(py, serde_json::to_value(status))
+        let status = py
+            .detach(|| self.inner.load_status_raw(table))
+            .map_err(py_err)?;
+        json_to_py(py, &status)
     }
 
     /// Where the plan of a load that named no table stands. Experimental.
     /// Infino Cloud only.
     fn load_plan_status<'py>(&self, py: Python<'py>, plan: &str) -> PyResult<Bound<'py, PyAny>> {
         let status = py
-            .detach(|| self.inner.load_plan_status(plan))
+            .detach(|| self.inner.load_plan_status_raw(plan))
             .map_err(py_err)?;
-        json_to_py(py, serde_json::to_value(status))
+        json_to_py(py, &status)
     }
 
     /// Cancel `table`'s load when it is running, or clear its record when it
     /// has ended. Returns the load being cancelled, or `None` when a record
     /// was cleared. Experimental. Infino Cloud only.
     fn cancel_load<'py>(&self, py: Python<'py>, table: &str) -> PyResult<Bound<'py, PyAny>> {
-        let cancelled = py.detach(|| self.inner.cancel_load(table)).map_err(py_err)?;
-        json_to_py(py, serde_json::to_value(cancelled))
+        let cancelled = py
+            .detach(|| self.inner.cancel_load_raw(table))
+            .map_err(py_err)?;
+        // No body: the record of a load that had ended was cleared.
+        json_to_py(py, &cancelled.unwrap_or(serde_json::Value::Null))
     }
 
     /// Bring a table loaded with `sync` back in line with its source now.
@@ -836,8 +849,10 @@ impl Connection {
         table: &str,
         dry_run: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let pass = py.detach(|| self.inner.sync(table, dry_run)).map_err(py_err)?;
-        json_to_py(py, serde_json::to_value(pass))
+        let pass = py
+            .detach(|| self.inner.sync_raw(table, dry_run))
+            .map_err(py_err)?;
+        json_to_py(py, &pass)
     }
 }
 
@@ -847,12 +862,9 @@ fn py_to_json(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Va
     serde_json::from_str(&text).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-/// A serialized answer as a Python object, through Python's `json` module.
-fn json_to_py<'py>(
-    py: Python<'py>,
-    value: serde_json::Result<serde_json::Value>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let value = value.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+/// The service's answer as a Python object, through Python's `json` module:
+/// every field it carried and none added.
+fn json_to_py<'py>(py: Python<'py>, value: &serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
     py.import("json")?
         .call_method1("loads", (value.to_string(),))
 }
