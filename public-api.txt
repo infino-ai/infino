@@ -6,6 +6,7 @@ pub mod infino::hosted
 #[non_exhaustive] pub enum infino::hosted::LoadSubmitted
 pub infino::hosted::LoadSubmitted::Accepted(infino::hosted::LoadAccepted)
 pub infino::hosted::LoadSubmitted::Checked(infino::hosted::LoadChecked)
+pub infino::hosted::LoadSubmitted::Other(serde_json::value::Value)
 pub infino::hosted::LoadSubmitted::Plan(alloc::boxed::Box<infino::hosted::LoadPlan>)
 pub infino::hosted::LoadSubmitted::TablesChecked(infino::hosted::LoadTablesChecked)
 impl core::clone::Clone for infino::hosted::LoadSubmitted
@@ -17,8 +18,6 @@ pub fn infino::hosted::LoadSubmitted::fmt(&self, &mut core::fmt::Formatter<'_>) 
 impl core::marker::StructuralPartialEq for infino::hosted::LoadSubmitted
 impl serde_core::ser::Serialize for infino::hosted::LoadSubmitted
 pub fn infino::hosted::LoadSubmitted::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl<'de> serde_core::de::Deserialize<'de> for infino::hosted::LoadSubmitted
-pub fn infino::hosted::LoadSubmitted::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 impl core::marker::Freeze for infino::hosted::LoadSubmitted
 impl core::marker::Send for infino::hosted::LoadSubmitted
 impl core::marker::Sync for infino::hosted::LoadSubmitted
@@ -324,7 +323,7 @@ impl core::panic::unwind_safe::UnwindSafe for infino::hosted::JoinKey
 #[non_exhaustive] pub struct infino::hosted::JoinKeys
 pub infino::hosted::JoinKeys::counted: u64
 pub infino::hosted::JoinKeys::joins: alloc::vec::Vec<infino::hosted::JoinKey>
-pub infino::hosted::JoinKeys::model_tokens: i64
+pub infino::hosted::JoinKeys::model_tokens: u64
 pub infino::hosted::JoinKeys::pairs: u64
 impl core::clone::Clone for infino::hosted::JoinKeys
 pub fn infino::hosted::JoinKeys::clone(&self) -> Self
@@ -366,14 +365,14 @@ impl core::marker::UnsafeUnpin for infino::hosted::LoadAccepted
 impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadAccepted
 impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadAccepted
 #[non_exhaustive] pub struct infino::hosted::LoadBatch
-pub infino::hosted::LoadBatch::commit_target_mb: core::option::Option<i64>
-pub infino::hosted::LoadBatch::max_rows_per_commit: core::option::Option<i64>
-pub infino::hosted::LoadBatch::optimize_every_commits: core::option::Option<i64>
+pub infino::hosted::LoadBatch::commit_target_mb: core::option::Option<u64>
+pub infino::hosted::LoadBatch::max_rows_per_commit: core::option::Option<u64>
+pub infino::hosted::LoadBatch::optimize_every_commits: core::option::Option<u64>
 impl infino::hosted::LoadBatch
 pub fn infino::hosted::LoadBatch::new() -> Self
-pub fn infino::hosted::LoadBatch::with_commit_target_mb(self, i64) -> Self
-pub fn infino::hosted::LoadBatch::with_max_rows_per_commit(self, i64) -> Self
-pub fn infino::hosted::LoadBatch::with_optimize_every_commits(self, i64) -> Self
+pub fn infino::hosted::LoadBatch::with_commit_target_mb(self, u64) -> Self
+pub fn infino::hosted::LoadBatch::with_max_rows_per_commit(self, u64) -> Self
+pub fn infino::hosted::LoadBatch::with_optimize_every_commits(self, u64) -> Self
 impl core::clone::Clone for infino::hosted::LoadBatch
 pub fn infino::hosted::LoadBatch::clone(&self) -> Self
 impl core::cmp::PartialEq for infino::hosted::LoadBatch
@@ -585,7 +584,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadFts
 impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadFts
 #[non_exhaustive] pub struct infino::hosted::LoadHost
 pub infino::hosted::LoadHost::error: core::option::Option<alloc::string::String>
-pub infino::hosted::LoadHost::retry_after_secs: core::option::Option<i64>
+pub infino::hosted::LoadHost::retry_after_secs: core::option::Option<u64>
 pub infino::hosted::LoadHost::state: core::option::Option<alloc::string::String>
 impl core::clone::Clone for infino::hosted::LoadHost
 pub fn infino::hosted::LoadHost::clone(&self) -> Self
@@ -634,8 +633,8 @@ impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadNotify
 #[non_exhaustive] pub struct infino::hosted::LoadPart
 pub infino::hosted::LoadPart::agent: core::option::Option<alloc::string::String>
 pub infino::hosted::LoadPart::error: core::option::Option<alloc::string::String>
-pub infino::hosted::LoadPart::index: i32
-pub infino::hosted::LoadPart::offered_again_ms: core::option::Option<i64>
+pub infino::hosted::LoadPart::index: u32
+pub infino::hosted::LoadPart::offered_again_ms: core::option::Option<u64>
 pub infino::hosted::LoadPart::progress: core::option::Option<infino::hosted::LoadProgress>
 pub infino::hosted::LoadPart::state: infino::hosted::LoadState
 pub infino::hosted::LoadPart::stopped_for: core::option::Option<alloc::string::String>
@@ -663,10 +662,10 @@ pub infino::hosted::LoadPlan::error: core::option::Option<alloc::string::String>
 pub infino::hosted::LoadPlan::files_left_out: u64
 pub infino::hosted::LoadPlan::plan: alloc::string::String
 pub infino::hosted::LoadPlan::request: infino::hosted::LoadRequest
-pub infino::hosted::LoadPlan::started_ms: i64
+pub infino::hosted::LoadPlan::started_ms: u64
 pub infino::hosted::LoadPlan::state: alloc::string::String
 pub infino::hosted::LoadPlan::tables: alloc::vec::Vec<infino::hosted::LoadFolderTable>
-pub infino::hosted::LoadPlan::updated_ms: i64
+pub infino::hosted::LoadPlan::updated_ms: u64
 impl core::clone::Clone for infino::hosted::LoadPlan
 pub fn infino::hosted::LoadPlan::clone(&self) -> Self
 impl core::cmp::PartialEq for infino::hosted::LoadPlan
@@ -686,19 +685,19 @@ impl core::marker::UnsafeUnpin for infino::hosted::LoadPlan
 impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadPlan
 impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadPlan
 #[non_exhaustive] pub struct infino::hosted::LoadProgress
-pub infino::hosted::LoadProgress::bytes_read: i64
-pub infino::hosted::LoadProgress::commits: i64
+pub infino::hosted::LoadProgress::bytes_read: u64
+pub infino::hosted::LoadProgress::commits: u64
 pub infino::hosted::LoadProgress::deferred_count: u64
 pub infino::hosted::LoadProgress::deferred_files: alloc::vec::Vec<alloc::string::String>
-pub infino::hosted::LoadProgress::embedded_texts: i64
-pub infino::hosted::LoadProgress::embedding_in_flight: i64
+pub infino::hosted::LoadProgress::embedded_texts: u64
+pub infino::hosted::LoadProgress::embedding_in_flight: u64
 pub infino::hosted::LoadProgress::incomplete_count: u64
 pub infino::hosted::LoadProgress::incomplete_files: alloc::vec::Vec<alloc::string::String>
-pub infino::hosted::LoadProgress::last_file_no: core::option::Option<i32>
-pub infino::hosted::LoadProgress::optimizes: i64
+pub infino::hosted::LoadProgress::last_file_no: core::option::Option<u32>
+pub infino::hosted::LoadProgress::optimizes: u64
 pub infino::hosted::LoadProgress::row_group: u64
-pub infino::hosted::LoadProgress::rows_committed: i64
-pub infino::hosted::LoadProgress::rows_total: core::option::Option<i64>
+pub infino::hosted::LoadProgress::rows_committed: u64
+pub infino::hosted::LoadProgress::rows_total: core::option::Option<u64>
 pub infino::hosted::LoadProgress::shard: u64
 impl core::clone::Clone for infino::hosted::LoadProgress
 pub fn infino::hosted::LoadProgress::clone(&self) -> Self
@@ -721,8 +720,8 @@ impl core::marker::UnsafeUnpin for infino::hosted::LoadProgress
 impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadProgress
 impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadProgress
 #[non_exhaustive] pub struct infino::hosted::LoadQueuePosition
-pub infino::hosted::LoadQueuePosition::of: i32
-pub infino::hosted::LoadQueuePosition::position: i32
+pub infino::hosted::LoadQueuePosition::of: u32
+pub infino::hosted::LoadQueuePosition::position: u32
 impl core::clone::Clone for infino::hosted::LoadQueuePosition
 pub fn infino::hosted::LoadQueuePosition::clone(&self) -> Self
 impl core::cmp::PartialEq for infino::hosted::LoadQueuePosition
@@ -759,7 +758,7 @@ pub infino::hosted::LoadRequest::no_fts: core::option::Option<bool>
 pub infino::hosted::LoadRequest::notify: core::option::Option<infino::hosted::LoadNotify>
 pub infino::hosted::LoadRequest::on_failure: core::option::Option<alloc::string::String>
 pub infino::hosted::LoadRequest::on_type_drift: core::option::Option<alloc::string::String>
-pub infino::hosted::LoadRequest::parts: core::option::Option<i32>
+pub infino::hosted::LoadRequest::parts: core::option::Option<u32>
 pub infino::hosted::LoadRequest::path_columns: core::option::Option<serde_json::value::Value>
 pub infino::hosted::LoadRequest::path_filter: core::option::Option<serde_json::value::Value>
 pub infino::hosted::LoadRequest::resume: core::option::Option<bool>
@@ -786,7 +785,7 @@ pub fn infino::hosted::LoadRequest::with_no_fts(self, impl core::convert::Into<b
 pub fn infino::hosted::LoadRequest::with_notify(self, impl core::convert::Into<infino::hosted::LoadNotify>) -> Self
 pub fn infino::hosted::LoadRequest::with_on_failure(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn infino::hosted::LoadRequest::with_on_type_drift(self, impl core::convert::Into<alloc::string::String>) -> Self
-pub fn infino::hosted::LoadRequest::with_parts(self, i32) -> Self
+pub fn infino::hosted::LoadRequest::with_parts(self, u32) -> Self
 pub fn infino::hosted::LoadRequest::with_path_columns(self, impl core::convert::Into<serde_json::value::Value>) -> Self
 pub fn infino::hosted::LoadRequest::with_path_filter(self, impl core::convert::Into<serde_json::value::Value>) -> Self
 pub fn infino::hosted::LoadRequest::with_resume(self, impl core::convert::Into<bool>) -> Self
@@ -906,19 +905,19 @@ impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadState
 pub infino::hosted::LoadStatus::error: core::option::Option<alloc::string::String>
 pub infino::hosted::LoadStatus::host: core::option::Option<infino::hosted::LoadHost>
 pub infino::hosted::LoadStatus::job: alloc::string::String
-pub infino::hosted::LoadStatus::offered_again_ms: core::option::Option<i64>
+pub infino::hosted::LoadStatus::offered_again_ms: core::option::Option<u64>
 pub infino::hosted::LoadStatus::parts: alloc::vec::Vec<infino::hosted::LoadPart>
 pub infino::hosted::LoadStatus::progress: core::option::Option<infino::hosted::LoadProgress>
 pub infino::hosted::LoadStatus::queue: core::option::Option<infino::hosted::LoadQueuePosition>
-pub infino::hosted::LoadStatus::ready_ms: core::option::Option<i64>
+pub infino::hosted::LoadStatus::ready_ms: core::option::Option<u64>
 pub infino::hosted::LoadStatus::request: infino::hosted::LoadRequest
 pub infino::hosted::LoadStatus::schema: core::option::Option<infino::hosted::LoadSchema>
-pub infino::hosted::LoadStatus::started_ms: i64
+pub infino::hosted::LoadStatus::started_ms: u64
 pub infino::hosted::LoadStatus::state: infino::hosted::LoadState
 pub infino::hosted::LoadStatus::stopped_for: core::option::Option<alloc::string::String>
 pub infino::hosted::LoadStatus::sync: core::option::Option<infino::hosted::LoadSyncStatus>
 pub infino::hosted::LoadStatus::unmatched_paths: u64
-pub infino::hosted::LoadStatus::updated_ms: i64
+pub infino::hosted::LoadStatus::updated_ms: u64
 pub infino::hosted::LoadStatus::usage: core::option::Option<infino::hosted::LoadUsage>
 impl core::clone::Clone for infino::hosted::LoadStatus
 pub fn infino::hosted::LoadStatus::clone(&self) -> Self
@@ -941,12 +940,12 @@ impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadStatus
 #[non_exhaustive] pub struct infino::hosted::LoadSyncStatus
 pub infino::hosted::LoadSyncStatus::gone: u64
 pub infino::hosted::LoadSyncStatus::in_progress: bool
-pub infino::hosted::LoadSyncStatus::last_pass_ms: core::option::Option<i64>
+pub infino::hosted::LoadSyncStatus::last_pass_ms: core::option::Option<u64>
 pub infino::hosted::LoadSyncStatus::new: u64
-pub infino::hosted::LoadSyncStatus::next_due_ms: core::option::Option<i64>
-pub infino::hosted::LoadSyncStatus::oldest_listing_ms: core::option::Option<i64>
+pub infino::hosted::LoadSyncStatus::next_due_ms: core::option::Option<u64>
+pub infino::hosted::LoadSyncStatus::oldest_listing_ms: core::option::Option<u64>
 pub infino::hosted::LoadSyncStatus::rewritten: u64
-pub infino::hosted::LoadSyncStatus::synced_ms: core::option::Option<i64>
+pub infino::hosted::LoadSyncStatus::synced_ms: core::option::Option<u64>
 pub infino::hosted::LoadSyncStatus::unlisted: alloc::vec::Vec<alloc::string::String>
 pub infino::hosted::LoadSyncStatus::unlisted_count: u64
 impl core::clone::Clone for infino::hosted::LoadSyncStatus
@@ -991,10 +990,10 @@ impl core::marker::UnsafeUnpin for infino::hosted::LoadTablesChecked
 impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::LoadTablesChecked
 impl core::panic::unwind_safe::UnwindSafe for infino::hosted::LoadTablesChecked
 #[non_exhaustive] pub struct infino::hosted::LoadUsage
-pub infino::hosted::LoadUsage::logical_bytes: i64
-pub infino::hosted::LoadUsage::rows: i64
-pub infino::hosted::LoadUsage::vectors: i64
-pub infino::hosted::LoadUsage::write_millitokens: i64
+pub infino::hosted::LoadUsage::logical_bytes: u64
+pub infino::hosted::LoadUsage::rows: u64
+pub infino::hosted::LoadUsage::vectors: u64
+pub infino::hosted::LoadUsage::write_millitokens: u64
 impl core::clone::Clone for infino::hosted::LoadUsage
 pub fn infino::hosted::LoadUsage::clone(&self) -> Self
 impl core::cmp::PartialEq for infino::hosted::LoadUsage
@@ -1100,7 +1099,7 @@ pub infino::hosted::SubAgentAnswer::answer: core::option::Option<alloc::string::
 pub infino::hosted::SubAgentAnswer::coverage: infino::hosted::Coverage
 pub infino::hosted::SubAgentAnswer::error: core::option::Option<alloc::string::String>
 pub infino::hosted::SubAgentAnswer::facts: alloc::vec::Vec<infino::hosted::Fact>
-pub infino::hosted::SubAgentAnswer::inference_tokens: i64
+pub infino::hosted::SubAgentAnswer::inference_tokens: u64
 pub infino::hosted::SubAgentAnswer::left_out: alloc::vec::Vec<alloc::string::String>
 pub infino::hosted::SubAgentAnswer::retries: u64
 pub infino::hosted::SubAgentAnswer::statement: core::option::Option<alloc::string::String>
@@ -1132,7 +1131,7 @@ pub infino::hosted::SubAgentOptions::facts: core::option::Option<alloc::vec::Vec
 pub infino::hosted::SubAgentOptions::include_transcript: core::option::Option<bool>
 pub infino::hosted::SubAgentOptions::k: core::option::Option<u32>
 pub infino::hosted::SubAgentOptions::max_turns: core::option::Option<u32>
-pub infino::hosted::SubAgentOptions::max_wall_secs: core::option::Option<i64>
+pub infino::hosted::SubAgentOptions::max_wall_secs: core::option::Option<u64>
 pub infino::hosted::SubAgentOptions::playbook: core::option::Option<alloc::string::String>
 pub infino::hosted::SubAgentOptions::projection: core::option::Option<alloc::vec::Vec<alloc::string::String>>
 pub infino::hosted::SubAgentOptions::table: core::option::Option<alloc::string::String>
@@ -1145,7 +1144,7 @@ pub fn infino::hosted::SubAgentOptions::with_facts(self, impl core::convert::Int
 pub fn infino::hosted::SubAgentOptions::with_include_transcript(self, impl core::convert::Into<bool>) -> Self
 pub fn infino::hosted::SubAgentOptions::with_k(self, u32) -> Self
 pub fn infino::hosted::SubAgentOptions::with_max_turns(self, u32) -> Self
-pub fn infino::hosted::SubAgentOptions::with_max_wall_secs(self, i64) -> Self
+pub fn infino::hosted::SubAgentOptions::with_max_wall_secs(self, u64) -> Self
 pub fn infino::hosted::SubAgentOptions::with_playbook(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn infino::hosted::SubAgentOptions::with_projection<S: core::convert::Into<alloc::string::String>>(self, impl core::iter::traits::collect::IntoIterator<Item = S>) -> Self
 pub fn infino::hosted::SubAgentOptions::with_table(self, impl core::convert::Into<alloc::string::String>) -> Self
@@ -1200,13 +1199,13 @@ impl core::panic::unwind_safe::UnwindSafe for infino::hosted::SyncAnswer
 #[non_exhaustive] pub struct infino::hosted::SyncFile
 pub infino::hosted::SyncFile::change: alloc::string::String
 pub infino::hosted::SyncFile::etag: core::option::Option<alloc::string::String>
-pub infino::hosted::SyncFile::file_no: i32
+pub infino::hosted::SyncFile::file_no: u32
 pub infino::hosted::SyncFile::key: alloc::string::String
 pub infino::hosted::SyncFile::marker: core::option::Option<alloc::string::String>
-pub infino::hosted::SyncFile::mtime_ms: i64
-pub infino::hosted::SyncFile::part: i32
-pub infino::hosted::SyncFile::rows: i64
-pub infino::hosted::SyncFile::size: i64
+pub infino::hosted::SyncFile::mtime_ms: u64
+pub infino::hosted::SyncFile::part: u32
+pub infino::hosted::SyncFile::rows: u64
+pub infino::hosted::SyncFile::size: u64
 impl core::clone::Clone for infino::hosted::SyncFile
 pub fn infino::hosted::SyncFile::clone(&self) -> Self
 impl core::cmp::PartialEq for infino::hosted::SyncFile
@@ -1261,18 +1260,18 @@ impl core::marker::UnsafeUnpin for infino::hosted::TableCardOptions
 impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::TableCardOptions
 impl core::panic::unwind_safe::UnwindSafe for infino::hosted::TableCardOptions
 #[non_exhaustive] pub struct infino::hosted::TableCardRecord
-pub infino::hosted::TableCardRecord::built_ms: i64
+pub infino::hosted::TableCardRecord::built_ms: u64
 pub infino::hosted::TableCardRecord::card: serde_json::value::Value
-pub infino::hosted::TableCardRecord::card_version: i32
+pub infino::hosted::TableCardRecord::card_version: u32
 pub infino::hosted::TableCardRecord::enrichment: core::option::Option<serde_json::value::Value>
-pub infino::hosted::TableCardRecord::logical_bytes: core::option::Option<i64>
+pub infino::hosted::TableCardRecord::logical_bytes: core::option::Option<u64>
 pub infino::hosted::TableCardRecord::matched: core::option::Option<u64>
 pub infino::hosted::TableCardRecord::note: core::option::Option<alloc::string::String>
 pub infino::hosted::TableCardRecord::pages: bool
-pub infino::hosted::TableCardRecord::scanned_ms: core::option::Option<i64>
+pub infino::hosted::TableCardRecord::scanned_ms: core::option::Option<u64>
 pub infino::hosted::TableCardRecord::sketched: bool
 pub infino::hosted::TableCardRecord::sketches: alloc::vec::Vec<serde_json::value::Value>
-pub infino::hosted::TableCardRecord::storage_bytes: i64
+pub infino::hosted::TableCardRecord::storage_bytes: u64
 pub infino::hosted::TableCardRecord::sync_mark: core::option::Option<serde_json::value::Value>
 pub infino::hosted::TableCardRecord::tier: core::option::Option<alloc::string::String>
 impl core::clone::Clone for infino::hosted::TableCardRecord
@@ -2033,7 +2032,6 @@ impl core::marker::UnsafeUnpin for infino::ConnectOptions
 impl core::panic::unwind_safe::RefUnwindSafe for infino::ConnectOptions
 impl core::panic::unwind_safe::UnwindSafe for infino::ConnectOptions
 pub struct infino::Connection
-impl infino::Connection
 impl infino::Connection
 pub fn infino::Connection::apply_schema(&self, &str, &infino::SchemaPatch, core::option::Option<u32>) -> core::result::Result<infino::TableSchema, infino::InfinoError>
 pub fn infino::Connection::create_database(&self) -> core::result::Result<(), infino::InfinoError>
