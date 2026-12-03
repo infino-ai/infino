@@ -1758,9 +1758,10 @@ impl SupertableProvider {
     /// superfile's range index is read once for all the buckets, where a
     /// count per bucket opens every superfile once per bucket.
     ///
-    /// The superfiles read are those one interval holding every bucket's
-    /// keeps ([`hull_filters`]), pruned once rather than once per bucket;
-    /// failing that, those any bucket's filters keep. Each is read once and
+    /// The superfiles read are those any bucket's filters keep. They are
+    /// pruned once per run of buckets that overlap or touch
+    /// ([`hull_filters`]): a histogram's buckets form one run, so its manifest
+    /// is pruned once rather than once per bucket. Each is read once and
     /// counted for every bucket, those whose filters prune it included: a
     /// bucket's interval holds exactly the rows its filters do, and a
     /// superfile its filters prune holds none of them, so the range index
@@ -1798,23 +1799,25 @@ impl SupertableProvider {
             }
             ranges.push((range.lo, range.hi));
         }
-        let survivors =
-            match hull_filters(buckets, &self.manifest.table_schema().range_column_types()) {
-                Some(hull) => self.select_survivors(&hull).await?,
-                None => {
-                    let kept = try_join_all(
-                        buckets
-                            .iter()
-                            .map(|bucket| self.select_survivors(&bucket.filters)),
-                    )
-                    .await?;
-                    let mut seen = HashSet::new();
-                    kept.into_iter()
-                        .flatten()
-                        .filter(|entry| seen.insert(entry.superfile_id))
-                        .collect()
-                }
-            };
+        let kept = match hull_filters(buckets, &self.manifest.table_schema().range_column_types()) {
+            Some(hulls) => {
+                try_join_all(hulls.iter().map(|hull| self.select_survivors(hull))).await?
+            }
+            None => {
+                try_join_all(
+                    buckets
+                        .iter()
+                        .map(|bucket| self.select_survivors(&bucket.filters)),
+                )
+                .await?
+            }
+        };
+        let mut seen = HashSet::new();
+        let survivors: Vec<Arc<SuperfileEntry>> = kept
+            .into_iter()
+            .flatten()
+            .filter(|entry| seen.insert(entry.superfile_id))
+            .collect();
         let now = Instant::now();
         self.prefetch_tombstones(&survivors, now).await;
         let in_flight = self.manifest.options.superfiles_in_flight;
@@ -4038,17 +4041,19 @@ fn scalar_predicates_to_prune_leaves(
     leaves
 }
 
-/// Filters of one interval holding every one of `buckets`' intervals, all
-/// on the same range-indexed column: the pure lower bounds (`column >`,
-/// `>=` a literal) of the bucket starting lowest, and the pure upper bounds
-/// of the one ending highest. A superfile they prune holds no row in that
-/// interval, so none in any bucket, and the range index would count 0 there
-/// for each; pruning with them once picks the superfiles a batched count
-/// reads, where pruning with each bucket's filters costs a pass over the
-/// manifest per bucket. A bound that is also the other end (an equality, a
-/// `BETWEEN`) is left out, which only widens the interval. `None` when a
-/// bucket is not an interval on one column.
-fn hull_filters(buckets: &[RangeBucket], range_cols: &RangeColumns) -> Option<Vec<Expr>> {
+/// Filters of the intervals covering `buckets`' intervals, all on the same
+/// range-indexed column, one per run of buckets whose intervals overlap or
+/// touch: the pure lower bounds (`column >`, `>=` a literal) of the run's
+/// bucket starting lowest, and the pure upper bounds of its one ending
+/// highest. The runs together hold exactly the keys the buckets do, so a
+/// superfile every run prunes is one every bucket prunes, and one a run
+/// keeps is one some bucket keeps; pruning once per run picks the
+/// superfiles a batched count reads, where pruning with each bucket's
+/// filters costs a pass over the manifest per bucket. A histogram's
+/// buckets touch, so they form one run. A bound that is also the other end
+/// (an equality, a `BETWEEN`) is left out, which only widens the interval.
+/// `None` when a bucket is not an interval on one column.
+fn hull_filters(buckets: &[RangeBucket], range_cols: &RangeColumns) -> Option<Vec<Vec<Expr>>> {
     let ranges = buckets
         .iter()
         .map(|bucket| bucket.range.as_ref())
@@ -4057,8 +4062,8 @@ fn hull_filters(buckets: &[RangeBucket], range_cols: &RangeColumns) -> Option<Ve
     if ranges.iter().any(|range| range.field != first.field) {
         return None;
     }
-    let low = (0..ranges.len()).min_by_key(|&i| ranges[i].lo)?;
-    let high = (0..ranges.len()).max_by_key(|&i| ranges[i].hi)?;
+    let mut order: Vec<usize> = (0..ranges.len()).collect();
+    order.sort_unstable_by_key(|&i| (ranges[i].lo, ranges[i].hi));
     let bounds = |bucket: usize, keep: &dyn Fn(u64, u64) -> bool| -> Vec<Expr> {
         buckets[bucket]
             .filters
@@ -4070,9 +4075,26 @@ fn hull_filters(buckets: &[RangeBucket], range_cols: &RangeColumns) -> Option<Ve
             .cloned()
             .collect()
     };
-    let mut hull = bounds(low, &|lo, hi| lo == ranges[low].lo && hi == u64::MAX);
-    hull.extend(bounds(high, &|lo, hi| lo == 0 && hi == ranges[high].hi));
-    Some(hull)
+    let mut hulls = Vec::new();
+    let mut at = 0;
+    while at < order.len() {
+        let low = order[at];
+        let mut high = low;
+        let mut end = at + 1;
+        // Keys are integers, so an interval starting right after a run's
+        // last key touches the run and joins it.
+        while end < order.len() && ranges[order[end]].lo <= ranges[high].hi.saturating_add(1) {
+            if ranges[order[end]].hi > ranges[high].hi {
+                high = order[end];
+            }
+            end += 1;
+        }
+        let mut hull = bounds(low, &|lo, hi| lo == ranges[low].lo && hi == u64::MAX);
+        hull.extend(bounds(high, &|lo, hi| lo == 0 && hi == ranges[high].hi));
+        hulls.push(hull);
+        at = end;
+    }
+    Some(hulls)
 }
 
 /// Every manifest prune leaf a `WHERE` clause yields: scalar min/max for
