@@ -16,13 +16,11 @@ use std::{io::Read, sync::Arc, time::Duration};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::hosted::{
-    FindOptions, FindResult, GraphExpansion, GraphFacts, JoinKeys, LoadAccepted, LoadPlan,
-    LoadRequest, LoadStatus, LoadSubmitted, PromptCards, PromptCardsOptions, SubAgentAnswer,
-    SubAgentOptions, SyncAnswer, TableCardOptions, TableCardRecord, Validation,
+    FindOptions, LoadRequest, PromptCardsOptions, SubAgentOptions, TableCardOptions,
 };
 use crate::{
     Analyzer, ColumnIndex, IndexSpec, InfinoError, Supertable,
@@ -314,8 +312,13 @@ impl RemoteCatalog {
     }
 
     /// POST `body` to the agent route `op` and read its JSON answer.
-    fn agent_post<T: DeserializeOwned>(&self, op: &str, body: Value) -> Result<T, InfinoError> {
-        read_typed(op, self.send(op, "POST", &self.url(op), &[], Some(body))?)
+    ///
+    /// Every preview operation here returns the answer as the service sent
+    /// it. The typed methods on `Connection` read their types from it, and
+    /// the language bindings hand it on unchanged, so a field the service
+    /// adds reaches them without a new release.
+    fn agent_post(&self, op: &str, body: Value) -> Result<Value, InfinoError> {
+        read_json(op, self.send(op, "POST", &self.url(op), &[], Some(body))?)
     }
 
     /// `POST /v1/find`: the options' fields beside the three required ones.
@@ -325,7 +328,7 @@ impl RemoteCatalog {
         field: &str,
         literal: &str,
         options: &FindOptions,
-    ) -> Result<FindResult, InfinoError> {
+    ) -> Result<Value, InfinoError> {
         let mut body = to_body("find", options)?;
         body["table_name"] = json!(table);
         body["field_name"] = json!(field);
@@ -341,7 +344,7 @@ impl RemoteCatalog {
         statement: &str,
         rows: &[Value],
         question: Option<&str>,
-    ) -> Result<Validation, InfinoError> {
+    ) -> Result<Value, InfinoError> {
         let mut body = json!({
             "table_name": table,
             "field_name": field,
@@ -355,7 +358,7 @@ impl RemoteCatalog {
     }
 
     /// `POST /v1/join_keys`.
-    pub(crate) fn join_keys(&self, tables: &[&str]) -> Result<JoinKeys, InfinoError> {
+    pub(crate) fn join_keys(&self, tables: &[&str]) -> Result<Value, InfinoError> {
         self.agent_post("join_keys", json!({ "tables": tables }))
     }
 
@@ -364,7 +367,7 @@ impl RemoteCatalog {
         &self,
         table: &str,
         options: &TableCardOptions,
-    ) -> Result<TableCardRecord, InfinoError> {
+    ) -> Result<Value, InfinoError> {
         let numbers = [
             ("whole", options.whole),
             ("families", options.families),
@@ -384,7 +387,7 @@ impl RemoteCatalog {
                 .filter_map(|(k, v)| v.as_deref().map(|v| (*k, v))),
         );
         let url = self.url("table_card");
-        read_typed(
+        read_json(
             "table_card",
             self.send("table_card", "GET", &url, &query, None)?,
         )
@@ -396,7 +399,7 @@ impl RemoteCatalog {
         &self,
         tables: &[&str],
         options: &PromptCardsOptions,
-    ) -> Result<PromptCards, InfinoError> {
+    ) -> Result<Value, InfinoError> {
         let tables = tables.join(",");
         let mut query = vec![("tables", tables.as_str())];
         if let Some(tier) = options.tier.as_deref() {
@@ -409,7 +412,7 @@ impl RemoteCatalog {
             query.push(("overview", bool_str(overview)));
         }
         let url = self.url("table_card");
-        read_typed(
+        read_json(
             "prompt_cards",
             self.send("prompt_cards", "GET", &url, &query, None)?,
         )
@@ -420,7 +423,7 @@ impl RemoteCatalog {
         &self,
         question: &str,
         options: &SubAgentOptions,
-    ) -> Result<SubAgentAnswer, InfinoError> {
+    ) -> Result<Value, InfinoError> {
         let mut body = to_body("sub_agent", options)?;
         body["question"] = json!(question);
         self.agent_post("sub_agent", body)
@@ -433,7 +436,7 @@ impl RemoteCatalog {
         rows: &[Value],
         query: Option<&str>,
         statement: Option<&str>,
-    ) -> Result<GraphExpansion, InfinoError> {
+    ) -> Result<Value, InfinoError> {
         let mut body = json!({ "table_name": table, "rows": rows });
         if let Some(query) = query {
             body["query"] = json!(query);
@@ -445,34 +448,34 @@ impl RemoteCatalog {
     }
 
     /// `POST /v1/graph_facts`.
-    pub(crate) fn graph_facts(&self, sql: &str) -> Result<GraphFacts, InfinoError> {
+    pub(crate) fn graph_facts(&self, sql: &str) -> Result<Value, InfinoError> {
         self.agent_post("graph_facts", json!({ "sql": sql }))
     }
 
     /// `POST /v1/hydrate`: start a load. The four answers (a load or a plan
     /// accepted, a table or several checked) differ in their fields, which
     /// is what [`LoadSubmitted`] reads them apart by.
-    pub(crate) fn load(&self, request: &LoadRequest) -> Result<LoadSubmitted, InfinoError> {
+    pub(crate) fn load(&self, request: &LoadRequest) -> Result<Value, InfinoError> {
         let body = to_body("load", request)?;
         let url = self.url(LOAD_ROUTE);
-        read_typed("load", self.send("load", "POST", &url, &[], Some(body))?)
+        read_json("load", self.send("load", "POST", &url, &[], Some(body))?)
     }
 
     /// `GET /v1/hydrate?table=`.
-    pub(crate) fn load_status(&self, table: &str) -> Result<LoadStatus, InfinoError> {
+    pub(crate) fn load_status(&self, table: &str) -> Result<Value, InfinoError> {
         let url = self.url(LOAD_ROUTE);
         let query = [("table", table)];
-        read_typed(
+        read_json(
             "load_status",
             self.send("load_status", "GET", &url, &query, None)?,
         )
     }
 
     /// `GET /v1/hydrate?plan=`.
-    pub(crate) fn load_plan_status(&self, plan: &str) -> Result<LoadPlan, InfinoError> {
+    pub(crate) fn load_plan_status(&self, plan: &str) -> Result<Value, InfinoError> {
         let url = self.url(LOAD_ROUTE);
         let query = [("plan", plan)];
-        read_typed(
+        read_json(
             "load_plan_status",
             self.send("load_plan_status", "GET", &url, &query, None)?,
         )
@@ -481,12 +484,12 @@ impl RemoteCatalog {
     /// `DELETE /v1/hydrate?table=`. A load that was live answers 202 with
     /// the load being cancelled; one that had ended answers 200 with no
     /// body, its record cleared.
-    pub(crate) fn cancel_load(&self, table: &str) -> Result<Option<LoadAccepted>, InfinoError> {
+    pub(crate) fn cancel_load(&self, table: &str) -> Result<Option<Value>, InfinoError> {
         let url = self.url(LOAD_ROUTE);
         let query = [("table", table)];
         let response = self.send("cancel_load", "DELETE", &url, &query, None)?;
         if response.status() == STATUS_ACCEPTED {
-            read_typed("cancel_load", response).map(Some)
+            read_json("cancel_load", response).map(Some)
         } else {
             Ok(None)
         }
@@ -495,7 +498,7 @@ impl RemoteCatalog {
     /// `POST /v1/hydrate/{database}/{table}/sync`, with no body. The table
     /// is a path segment here, so a name that would change the path is
     /// refused before any request.
-    pub(crate) fn sync(&self, table: &str, dry_run: bool) -> Result<SyncAnswer, InfinoError> {
+    pub(crate) fn sync(&self, table: &str, dry_run: bool) -> Result<Value, InfinoError> {
         if table.is_empty()
             || table
                 .chars()
@@ -508,7 +511,7 @@ impl RemoteCatalog {
         let url = format!("{}/{table}/sync", self.url(LOAD_ROUTE));
         let query = [("dry_run", bool_str(dry_run))];
         let query: &[(&str, &str)] = if dry_run { &query } else { &[] };
-        read_typed("sync", self.send("sync", "POST", &url, query, None)?)
+        read_json("sync", self.send("sync", "POST", &url, query, None)?)
     }
 }
 
@@ -521,15 +524,6 @@ fn bool_str(value: bool) -> &'static str {
 fn to_body<T: Serialize>(op: &str, value: &T) -> Result<Value, InfinoError> {
     serde_json::to_value(value)
         .map_err(|e| InfinoError::Backend(format!("{op}: encoding the request: {e}")))
-}
-
-/// Read a JSON response body into the type the operation returns. A field
-/// the type does not name is ignored, so an answer that gained one still
-/// reads.
-fn read_typed<T: DeserializeOwned>(op: &str, response: ureq::Response) -> Result<T, InfinoError> {
-    response
-        .into_json::<T>()
-        .map_err(|e| InfinoError::Backend(format!("{op}: parsing response: {e}")))
 }
 
 /// The hosted service builds only `standard` indexes. A service that does

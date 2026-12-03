@@ -1580,6 +1580,50 @@ async fn answers_from_a_newer_service_still_read() {
     assert_eq!(found.lines[0].file_line, None);
 }
 
+/// The raw variants the language bindings call return the body as the
+/// service sent it: a field no type names is kept, a field left out is not
+/// added, and an answer with no body is `None`. They refuse a local
+/// connection as the typed methods do.
+#[tokio::test]
+async fn raw_variants_return_the_answer_as_the_service_sent_it() {
+    let answer = json!({
+        "total": 1,
+        "truncated": false,
+        "lines": [{"columns": {}, "line_index": 0, "line": "x", "later_field": [1, 2]}],
+        "groups_total": 0,
+        "later_top_level": {"nested": true},
+    });
+    let server = MockServer::start().await;
+    mount_route(
+        &server,
+        "POST",
+        "/v1/find/mydb",
+        None,
+        200,
+        Some(answer.clone()),
+    )
+    .await;
+    mount_route(&server, "DELETE", "/v1/hydrate/mydb", None, 200, None).await;
+
+    let (found, cleared) = with_connection(server.uri(), |db| {
+        (
+            db.find_raw("t", "body", "x", &FindOptions::new()),
+            db.cancel_load_raw("t"),
+        )
+    })
+    .await;
+    assert_eq!(found.expect("find_raw"), answer);
+    assert_eq!(cleared.expect("cancel_load_raw"), None);
+
+    let local = infino::connect("memory://").expect("connect");
+    let refused = local.find_raw("t", "body", "x", &FindOptions::new());
+    assert!(
+        matches!(&refused, Err(InfinoError::Unsupported(m))
+            if m.contains("needs an Infino Cloud connection")),
+        "{refused:?}"
+    );
+}
+
 /// A format this version does not name is sent as the caller gave it.
 #[tokio::test]
 async fn load_sends_a_format_this_version_does_not_name() {
@@ -2099,10 +2143,16 @@ fn conform(
     }
 }
 
-/// The route segments of the preview operations. The service publishes a
-/// preview route in its spec when it ships it, so the vendored spec may not
-/// list these yet: the conformance test compares each one from the refresh
-/// that brings it in, and grades its request body from then on.
+/// The route segments of the preview operations, which the conformance test
+/// leaves out of its operation-set comparison while the vendored spec
+/// (`fixtures/hosted-openapi.json`) does not list them. A route the spec
+/// does list is compared and its request body graded like any other.
+///
+/// Temporary. Remove this list, and the `retain` in the conformance test
+/// that reads it, in the change that refreshes the vendored spec to one
+/// listing all eight routes: from then on a preview operation the client
+/// calls and the spec lacks must fail the comparison, as every other
+/// operation does.
 const PREVIEW_OPS: [&str; 8] = [
     "find",
     "validate",
@@ -2284,6 +2334,8 @@ async fn remote_client_matches_the_published_api_spec() {
 
     // Tier 1: operation-set parity. A preview operation is compared once the
     // vendored spec lists it; until then the spec cannot grade it either way.
+    // The `retain` goes when the vendored spec lists them all (see
+    // `PREVIEW_OPS`).
     let spec_ops = path_segments(spec["paths"].as_object().expect("paths").keys().cloned());
     let mut client_ops = path_segments(requests.iter().map(|r| r.url.path().to_string()));
     client_ops.retain(|op| spec_ops.contains(op) || !PREVIEW_OPS.contains(&op.as_str()));

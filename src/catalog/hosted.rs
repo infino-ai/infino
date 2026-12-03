@@ -27,7 +27,7 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 #[cfg(feature = "remote")]
@@ -1575,8 +1575,7 @@ impl Connection {
         literal: &str,
         options: &FindOptions,
     ) -> Result<FindResult, InfinoError> {
-        on_cloud!(self, "find", c => c.find(table, field, literal, options);
-            table, field, literal, options)
+        typed("find", self.find_raw(table, field, literal, options)?)
     }
 
     /// Ask whether `rows`, which `statement` returned, answer `question`:
@@ -1616,8 +1615,10 @@ impl Connection {
         rows: &[Value],
         question: Option<&str>,
     ) -> Result<Validation, InfinoError> {
-        on_cloud!(self, "validate", c => c.validate(table, field, statement, rows, question);
-            table, field, statement, rows, question)
+        typed(
+            "validate",
+            self.validate_raw(table, field, statement, rows, question)?,
+        )
     }
 
     /// Every join among `tables` (two to eight), each as a predicate ready
@@ -1638,7 +1639,7 @@ impl Connection {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn join_keys(&self, tables: &[&str]) -> Result<JoinKeys, InfinoError> {
-        on_cloud!(self, "join_keys", c => c.join_keys(tables); tables)
+        typed("join_keys", self.join_keys_raw(tables)?)
     }
 
     /// Read `table`'s card: its schema with index roles, per-column
@@ -1665,7 +1666,7 @@ impl Connection {
         table: &str,
         options: &TableCardOptions,
     ) -> Result<TableCardRecord, InfinoError> {
-        on_cloud!(self, "table_card", c => c.table_card(table, options); table, options)
+        typed("table_card", self.table_card_raw(table, options)?)
     }
 
     /// Render the cards of several `tables` as one text, ready to place in a
@@ -1692,7 +1693,7 @@ impl Connection {
         tables: &[&str],
         options: &PromptCardsOptions,
     ) -> Result<PromptCards, InfinoError> {
-        on_cloud!(self, "prompt_cards", c => c.prompt_cards(tables, options); tables, options)
+        typed("prompt_cards", self.prompt_cards_raw(tables, options)?)
     }
 
     /// Hand `question` to the service's retrieval sub-agent: a model writes
@@ -1726,7 +1727,7 @@ impl Connection {
         question: &str,
         options: &SubAgentOptions,
     ) -> Result<SubAgentAnswer, InfinoError> {
-        on_cloud!(self, "sub_agent", c => c.sub_agent(question, options); question, options)
+        typed("sub_agent", self.sub_agent_raw(question, options)?)
     }
 
     /// Expand `rows`, which a search or a statement over `table` returned,
@@ -1761,8 +1762,10 @@ impl Connection {
         query: Option<&str>,
         statement: Option<&str>,
     ) -> Result<GraphExpansion, InfinoError> {
-        on_cloud!(self, "graph_expand", c => c.graph_expand(table, rows, query, statement);
-            table, rows, query, statement)
+        typed(
+            "graph_expand",
+            self.graph_expand_raw(table, rows, query, statement)?,
+        )
     }
 
     /// Run one SQL statement over `facts`, the facts the service's knowledge
@@ -1786,7 +1789,7 @@ impl Connection {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn graph_facts(&self, sql: &str) -> Result<GraphFacts, InfinoError> {
-        on_cloud!(self, "graph_facts", c => c.graph_facts(sql); sql)
+        typed("graph_facts", self.graph_facts_raw(sql)?)
     }
 
     /// Start a load: the service reads the files at the request's source,
@@ -1817,7 +1820,7 @@ impl Connection {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn load(&self, request: &LoadRequest) -> Result<LoadSubmitted, InfinoError> {
-        on_cloud!(self, "load", c => c.load(request); request)
+        typed("load", self.load_raw(request)?)
     }
 
     /// Where `table`'s load stands: its state, the request it was started
@@ -1840,7 +1843,7 @@ impl Connection {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn load_status(&self, table: &str) -> Result<LoadStatus, InfinoError> {
-        on_cloud!(self, "load_status", c => c.load_status(table); table)
+        typed("load_status", self.load_status_raw(table)?)
     }
 
     /// Where the plan of a load that named no table stands, and its tables
@@ -1861,7 +1864,7 @@ impl Connection {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn load_plan_status(&self, plan: &str) -> Result<LoadPlan, InfinoError> {
-        on_cloud!(self, "load_plan_status", c => c.load_plan_status(plan); plan)
+        typed("load_plan_status", self.load_plan_status_raw(plan)?)
     }
 
     /// Cancel `table`'s load when it is still running, or clear its record
@@ -1884,7 +1887,9 @@ impl Connection {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn cancel_load(&self, table: &str) -> Result<Option<LoadAccepted>, InfinoError> {
-        on_cloud!(self, "cancel_load", c => c.cancel_load(table); table)
+        self.cancel_load_raw(table)?
+            .map(|answer| typed("cancel_load", answer))
+            .transpose()
     }
 
     /// Bring `table`, which was loaded with `sync`, back in line with its
@@ -1905,6 +1910,145 @@ impl Connection {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn sync(&self, table: &str, dry_run: bool) -> Result<SyncAnswer, InfinoError> {
+        typed("sync", self.sync_raw(table, dry_run)?)
+    }
+}
+
+/// Read an answer into the type its operation returns. A field the type
+/// does not name is ignored, so an answer that gained one still reads.
+fn typed<T: DeserializeOwned>(op: &str, answer: Value) -> Result<T, InfinoError> {
+    serde_json::from_value(answer)
+        .map_err(|e| InfinoError::Backend(format!("{op}: parsing response: {e}")))
+}
+
+/// The preview operations with their answers as the service sent them: the
+/// parsed JSON body, with every field it carried and none added.
+///
+/// These are the one request path per route. The typed methods above read
+/// their types from what these return, and the language bindings hand it on
+/// unchanged, so a field the service adds reaches a binding's caller
+/// without a new release. They are public only so the bindings, which are
+/// separate crates, can reach them; they are hidden from the documentation
+/// and are not part of the stable API. Rust callers use the typed methods.
+impl Connection {
+    /// [`find`](Self::find), with the answer as the service sent it.
+    #[doc(hidden)]
+    pub fn find_raw(
+        &self,
+        table: &str,
+        field: &str,
+        literal: &str,
+        options: &FindOptions,
+    ) -> Result<Value, InfinoError> {
+        on_cloud!(self, "find", c => c.find(table, field, literal, options);
+            table, field, literal, options)
+    }
+
+    /// [`validate`](Self::validate), with the answer as the service sent it.
+    #[doc(hidden)]
+    pub fn validate_raw(
+        &self,
+        table: &str,
+        field: &str,
+        statement: &str,
+        rows: &[Value],
+        question: Option<&str>,
+    ) -> Result<Value, InfinoError> {
+        on_cloud!(self, "validate", c => c.validate(table, field, statement, rows, question);
+            table, field, statement, rows, question)
+    }
+
+    /// [`join_keys`](Self::join_keys), with the answer as the service sent
+    /// it.
+    #[doc(hidden)]
+    pub fn join_keys_raw(&self, tables: &[&str]) -> Result<Value, InfinoError> {
+        on_cloud!(self, "join_keys", c => c.join_keys(tables); tables)
+    }
+
+    /// [`table_card`](Self::table_card), with the answer as the service sent
+    /// it.
+    #[doc(hidden)]
+    pub fn table_card_raw(
+        &self,
+        table: &str,
+        options: &TableCardOptions,
+    ) -> Result<Value, InfinoError> {
+        on_cloud!(self, "table_card", c => c.table_card(table, options); table, options)
+    }
+
+    /// [`prompt_cards`](Self::prompt_cards), with the answer as the service
+    /// sent it.
+    #[doc(hidden)]
+    pub fn prompt_cards_raw(
+        &self,
+        tables: &[&str],
+        options: &PromptCardsOptions,
+    ) -> Result<Value, InfinoError> {
+        on_cloud!(self, "prompt_cards", c => c.prompt_cards(tables, options); tables, options)
+    }
+
+    /// [`sub_agent`](Self::sub_agent), with the answer as the service sent
+    /// it.
+    #[doc(hidden)]
+    pub fn sub_agent_raw(
+        &self,
+        question: &str,
+        options: &SubAgentOptions,
+    ) -> Result<Value, InfinoError> {
+        on_cloud!(self, "sub_agent", c => c.sub_agent(question, options); question, options)
+    }
+
+    /// [`graph_expand`](Self::graph_expand), with the answer as the service
+    /// sent it.
+    #[doc(hidden)]
+    pub fn graph_expand_raw(
+        &self,
+        table: &str,
+        rows: &[Value],
+        query: Option<&str>,
+        statement: Option<&str>,
+    ) -> Result<Value, InfinoError> {
+        on_cloud!(self, "graph_expand", c => c.graph_expand(table, rows, query, statement);
+            table, rows, query, statement)
+    }
+
+    /// [`graph_facts`](Self::graph_facts), with the answer as the service
+    /// sent it.
+    #[doc(hidden)]
+    pub fn graph_facts_raw(&self, sql: &str) -> Result<Value, InfinoError> {
+        on_cloud!(self, "graph_facts", c => c.graph_facts(sql); sql)
+    }
+
+    /// [`load`](Self::load), with the answer as the service sent it.
+    #[doc(hidden)]
+    pub fn load_raw(&self, request: &LoadRequest) -> Result<Value, InfinoError> {
+        on_cloud!(self, "load", c => c.load(request); request)
+    }
+
+    /// [`load_status`](Self::load_status), with the answer as the service
+    /// sent it.
+    #[doc(hidden)]
+    pub fn load_status_raw(&self, table: &str) -> Result<Value, InfinoError> {
+        on_cloud!(self, "load_status", c => c.load_status(table); table)
+    }
+
+    /// [`load_plan_status`](Self::load_plan_status), with the answer as the
+    /// service sent it.
+    #[doc(hidden)]
+    pub fn load_plan_status_raw(&self, plan: &str) -> Result<Value, InfinoError> {
+        on_cloud!(self, "load_plan_status", c => c.load_plan_status(plan); plan)
+    }
+
+    /// [`cancel_load`](Self::cancel_load), with the answer as the service
+    /// sent it; `None` when it answered with no body.
+    #[doc(hidden)]
+    pub fn cancel_load_raw(&self, table: &str) -> Result<Option<Value>, InfinoError> {
+        on_cloud!(self, "cancel_load", c => c.cancel_load(table); table)
+    }
+
+    /// [`sync`](Self::sync), with the answer as the service sent it.
+    #[doc(hidden)]
+    pub fn sync_raw(&self, table: &str, dry_run: bool) -> Result<Value, InfinoError> {
         on_cloud!(self, "sync", c => c.sync(table, dry_run); table, dry_run)
     }
 }
