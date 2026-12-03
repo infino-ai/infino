@@ -91,6 +91,65 @@ export interface SchemaPatch {
 }
 
 /**
+ * What a preview operation of Infino Cloud answers with: the service's JSON,
+ * under the field names the service uses.
+ */
+export type HostedAnswer = Record<string, any>;
+
+/** Options of {@link Connection.find}, under the service's field names. */
+export interface FindOptions {
+  projection?: string[];
+  group_by?: string;
+  line_base?: string;
+  ignore_case?: boolean;
+  limit?: number;
+  rerank?: { question: string; k?: number };
+}
+
+/** Options of {@link Connection.tableCard}. */
+export interface TableCardOptions {
+  tier?: string;
+  question?: string;
+  whole?: number;
+  families?: number;
+  pattern?: string;
+  limit?: number;
+}
+
+/** Options of {@link Connection.promptCards}. */
+export interface PromptCardsOptions {
+  tier?: string;
+  question?: string;
+  overview?: boolean;
+}
+
+/** Options of {@link Connection.subAgent}, under the service's field names. */
+export interface SubAgentOptions {
+  table?: string;
+  tables?: string[];
+  projection?: string[];
+  k?: number;
+  answer?: boolean;
+  context?: string;
+  facts?: { row: RowRecord; table?: string }[];
+  include_transcript?: boolean;
+  max_turns?: number;
+  max_wall_secs?: number;
+  playbook?: string;
+}
+
+/**
+ * What {@link Connection.load} takes: a load in the service's shape. Only
+ * `source` is required; the other fields are passed through as given.
+ */
+export interface LoadRequest {
+  source: { kind: string; bucket?: string; prefix?: string; region?: string; [field: string]: unknown };
+  table?: string;
+  format?: string;
+  [field: string]: unknown;
+}
+
+/**
  * Storage and cache config the `connect` URI can't carry. All optional.
  *
  * Which options apply depends on the backend: `apiKey` and `requestTimeoutMs`
@@ -897,6 +956,132 @@ export class Connection {
   querySql(sql: string, opts?: QueryOptions): RowRecord[];
   querySql(sql: string, opts: QueryOptions = {}): RowRecord[] | arrow.Table {
     return decode(guard(this.remote, () => this.inner.querySql(sql)), opts.arrow);
+  }
+
+  // --- Preview operations of Infino Cloud ---
+  //
+  // Experimental: the signatures may change. Each is available on an Infino
+  // Cloud connection only and throws `Unsupported` on a local one. The agent
+  // operations (`find` to `graphFacts`) need the agent APIs enabled on the
+  // account; until then the service answers 403 and the error carries
+  // `status: 403`.
+
+  /**
+   * Find every line of a full-text-indexed column that holds `literal`, with
+   * the columns that place it. **Experimental:** the signature may change.
+   * Infino Cloud only; needs the agent APIs enabled (403 otherwise).
+   */
+  find(table: string, field: string, literal: string, options: FindOptions = {}): HostedAnswer {
+    return this.hosted(() => this.inner.find(table, field, literal, JSON.stringify(options)));
+  }
+
+  /**
+   * Ask whether `rows`, which `statement` returned, answer `question`.
+   * **Experimental:** the signature may change. Infino Cloud only; needs the
+   * agent APIs enabled (403 otherwise).
+   */
+  validate(table: string, field: string, statement: string, rows: RowRecord[], question?: string): HostedAnswer {
+    return this.hosted(() => this.inner.validate(table, field, statement, JSON.stringify(rows), question));
+  }
+
+  /**
+   * Every join among `tables` (two to eight), each as a predicate ready for
+   * `ON`. **Experimental:** the signature may change. Infino Cloud only;
+   * needs the agent APIs enabled (403 otherwise).
+   */
+  joinKeys(tables: string[]): HostedAnswer {
+    return this.hosted(() => this.inner.joinKeys(tables));
+  }
+
+  /**
+   * One table's card: its schema with index roles, per-column statistics and
+   * sample rows. A table with no card yet throws with `status: 404`.
+   * **Experimental:** the signature may change. Infino Cloud only; needs the
+   * agent APIs enabled (403 otherwise).
+   */
+  tableCard(table: string, options: TableCardOptions = {}): HostedAnswer {
+    return this.hosted(() => this.inner.tableCard(table, JSON.stringify(options)));
+  }
+
+  /**
+   * Several tables' cards rendered as one text, ready to place in a prompt.
+   * **Experimental:** the signature may change. Infino Cloud only; needs the
+   * agent APIs enabled (403 otherwise).
+   */
+  promptCards(tables: string[], options: PromptCardsOptions = {}): HostedAnswer {
+    return this.hosted(() => this.inner.promptCards(tables, JSON.stringify(options)));
+  }
+
+  /**
+   * Hand `question` to the service's retrieval sub-agent and get the facts
+   * back. Each call runs a model loop billed to the account.
+   * **Experimental:** the signature may change. Infino Cloud only; needs the
+   * agent APIs enabled (403 otherwise).
+   */
+  subAgent(question: string, options: SubAgentOptions = {}): HostedAnswer {
+    return this.hosted(() => this.inner.subAgent(question, JSON.stringify(options)));
+  }
+
+  /**
+   * Expand `rows` of `table` to the rows of every other table they point at.
+   * Returns results only where the service has a graph for the database.
+   * **Experimental:** the signature may change. Infino Cloud only; needs the
+   * agent APIs enabled (403 otherwise).
+   */
+  graphExpand(table: string, rows: RowRecord[], query?: string, statement?: string): HostedAnswer {
+    return this.hosted(() => this.inner.graphExpand(table, JSON.stringify(rows), query, statement));
+  }
+
+  /**
+   * Run one SQL statement over `facts`, the facts the service's knowledge
+   * graph holds. Returns rows only where the service has a graph for the
+   * database. **Experimental:** the signature may change. Infino Cloud only;
+   * needs the agent APIs enabled (403 otherwise).
+   */
+  graphFacts(sql: string): HostedAnswer {
+    return this.hosted(() => this.inner.graphFacts(sql));
+  }
+
+  /**
+   * Start a load: the service reads the files at `request.source` and writes
+   * their rows into a table. Follow it with {@link Connection.loadStatus}.
+   * **Experimental:** the signature may change. Infino Cloud only.
+   */
+  load(request: LoadRequest): HostedAnswer {
+    return this.hosted(() => this.inner.load(JSON.stringify(request)));
+  }
+
+  /** Where `table`'s load stands. **Experimental:** the signature may change. Infino Cloud only. */
+  loadStatus(table: string): HostedAnswer {
+    return this.hosted(() => this.inner.loadStatus(table));
+  }
+
+  /** Where the plan of a load that named no table stands. **Experimental:** the signature may change. Infino Cloud only. */
+  loadPlanStatus(plan: string): HostedAnswer {
+    return this.hosted(() => this.inner.loadPlanStatus(plan));
+  }
+
+  /**
+   * Cancel `table`'s load when it is running (returns the load), or clear its
+   * record when it has ended (returns `null`). **Experimental:** the
+   * signature may change. Infino Cloud only.
+   */
+  cancelLoad(table: string): HostedAnswer | null {
+    return this.hosted(() => this.inner.cancelLoad(table));
+  }
+
+  /**
+   * Bring a table loaded with `sync` back in line with its source now. With
+   * `dryRun`, report the files that changed and apply nothing.
+   * **Experimental:** the signature may change. Infino Cloud only.
+   */
+  sync(table: string, dryRun = false): HostedAnswer {
+    return this.hosted(() => this.inner.sync(table, dryRun));
+  }
+
+  /** Run a native preview call and parse the JSON text it answers with. */
+  private hosted(call: () => string): any {
+    return JSON.parse(guard(this.remote, call));
   }
 }
 
