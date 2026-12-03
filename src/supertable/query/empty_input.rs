@@ -39,7 +39,7 @@ use datafusion::{
     config::ConfigOptions,
     error::Result as DfResult,
     execution::session_state::SessionState,
-    logical_expr::{Expr, LogicalPlan, utils::split_conjunction},
+    logical_expr::{Expr, FetchType, Limit, LogicalPlan, SkipType, utils::split_conjunction},
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
         ExecutionPlan, ExecutionPlanProperties,
@@ -116,10 +116,11 @@ fn returns_no_rows_on_empty_inputs(plan: &dyn ExecutionPlan) -> bool {
 }
 
 /// The columns `plan` returns when it is a selection from one table that
-/// returns no row: a plan of projections, filters, sorts, limits and
-/// aliases over one scan of a catalog table, no other relation, whose
-/// filters right over the scan rule out every superfile by the manifest's
-/// statistics. `None` for any other plan, or when a superfile is kept.
+/// returns no row: a plan of projections, filters, sorts, limits of
+/// literal bounds and aliases over one scan of a catalog table, no other
+/// relation, whose filters right over the scan rule out every superfile by
+/// the manifest's statistics. `None` for any other plan, or when a
+/// superfile is kept.
 ///
 /// A filter higher up is not read: a projection under it may have given
 /// another column the name a table column has. The columns are the
@@ -134,10 +135,12 @@ pub(crate) async fn ruled_out_selection(
     let mut selection = true;
     plan.apply_with_subqueries(|node| {
         match node {
-            LogicalPlan::Projection(_)
-            | LogicalPlan::Limit(_)
-            | LogicalPlan::Sort(_)
-            | LogicalPlan::SubqueryAlias(_) => {}
+            LogicalPlan::Projection(_) | LogicalPlan::Sort(_) | LogicalPlan::SubqueryAlias(_) => {}
+            LogicalPlan::Limit(limit) => {
+                if !has_literal_bounds(limit) {
+                    selection = false;
+                }
+            }
             LogicalPlan::Filter(filter) => {
                 if matches!(filter.input.as_ref(), LogicalPlan::TableScan(_)) {
                     filters.extend(split_conjunction(&filter.predicate).into_iter().cloned());
@@ -170,6 +173,16 @@ pub(crate) async fn ruled_out_selection(
             .execute_and_check(plan.clone(), state.config_options(), |_, _| {})?;
     Ok(Some(Arc::clone(analyzed.schema().inner())))
 }
+
+/// Whether `limit`'s offset and fetch are non-negative literals, the only
+/// bounds the optimizer and the physical planner accept as they are. A
+/// negative bound, or an expression still to be folded, is left to them,
+/// so the statement is refused or planned as it would be with no shortcut.
+fn has_literal_bounds(limit: &Limit) -> bool {
+    matches!(limit.get_skip_type(), Ok(SkipType::Literal(_)))
+        && matches!(limit.get_fetch_type(), Ok(FetchType::Literal(_)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -204,6 +217,8 @@ mod tests {
     const PAST_EVERY_ROW: i64 = 1_000;
     /// A row the SQL tests' table holds.
     const SOME_ROW: i64 = 42;
+    /// A `LIMIT` or `OFFSET` bound the planner refuses.
+    const NEGATIVE_BOUND: i64 = -1;
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]))
@@ -385,6 +400,26 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(fields(&ruled_out), fields(&planned));
+    }
+
+    /// A negative `LIMIT` or `OFFSET` is refused whether or not the filters
+    /// rule out every superfile: the shortcut does not skip the planner's
+    /// check of the bounds.
+    #[test]
+    fn a_ruled_out_selection_with_a_negative_bound_is_refused() {
+        let conn = numbers();
+        for bound in [
+            format!("LIMIT {NEGATIVE_BOUND}"),
+            format!("OFFSET {NEGATIVE_BOUND}"),
+        ] {
+            for filter in [
+                format!("n > {PAST_EVERY_ROW}"),
+                format!("n + 0 > {PAST_EVERY_ROW}"),
+            ] {
+                let statement = format!("SELECT n FROM numbers WHERE {filter} {bound}");
+                assert!(conn.query_sql(&statement).is_err(), "refused: {statement}");
+            }
+        }
     }
 
     /// Only the filters right over the scan are read: one over a projection
