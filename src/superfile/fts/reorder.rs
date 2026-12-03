@@ -3299,36 +3299,61 @@ mod tests {
     }
 
     /// Orienting only moves documents: the result is a permutation of the
-    /// input, read through `order`'s values rather than its positions.
+    /// input, read through `order`'s values rather than its positions. The
+    /// top split's halves stay whole, whichever leads, and the one that
+    /// leads is no longer on average. `n` is odd, so the halves differ in
+    /// size and the boundary moves when they swap; the seeds cover both.
     #[test]
     fn orient_permutes_the_order_it_is_given() {
         let n = 5 * MIN_PARTITION + 17;
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let lengths: Vec<u32> = (0..n)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (state % 500) as u32
-            })
-            .collect();
-        let mut order: Vec<u32> = (0..n as u32).rev().collect();
-        let total = orient_shorter_first(&mut order, &lengths);
-        let mut sorted = order.clone();
-        sorted.sort_unstable();
-        assert_eq!(sorted, (0..n as u32).collect::<Vec<_>>());
-        assert_eq!(total, sum(&lengths));
-        let half: u64 = order[..n / 2]
-            .iter()
-            .map(|&d| u64::from(lengths[d as usize]))
-            .sum();
-        let rest: u64 = order[n / 2..]
-            .iter()
-            .map(|&d| u64::from(lengths[d as usize]))
-            .sum();
-        assert!(
-            u128::from(half) * (n - n / 2) as u128 <= u128::from(rest) * (n / 2) as u128,
-            "the first half is no longer on average than the second"
+        let mid = split_point(n);
+        let given: Vec<u32> = (0..n as u32).rev().collect();
+        let first_half: HashSet<u32> = given[..mid].iter().copied().collect();
+        let second_half: HashSet<u32> = given[mid..].iter().copied().collect();
+        let mut swapped = [false; 2];
+        for seed in 1..=16u64 {
+            let mut state = seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            let lengths: Vec<u32> = (0..n)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state % 500) as u32
+                })
+                .collect();
+            let mut order = given.clone();
+            let total = orient_shorter_first(&mut order, &lengths);
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..n as u32).collect::<Vec<_>>(), "seed {seed}");
+            assert_eq!(total, sum(&lengths), "seed {seed}");
+
+            let swap = !first_half.contains(&order[0]);
+            swapped[usize::from(swap)] = true;
+            let cut = if swap { n - mid } else { mid };
+            let (lead, other) = order.split_at(cut);
+            let (lead_set, other_set): (HashSet<u32>, HashSet<u32>) = (
+                lead.iter().copied().collect(),
+                other.iter().copied().collect(),
+            );
+            assert!(
+                (!swap && lead_set == first_half && other_set == second_half)
+                    || (swap && lead_set == second_half && other_set == first_half),
+                "seed {seed}: the top split's halves stay whole"
+            );
+            let total_of = |docs: &[u32]| -> u64 {
+                docs.iter().map(|&d| u64::from(lengths[d as usize])).sum()
+            };
+            assert!(
+                u128::from(total_of(lead)) * other.len() as u128
+                    <= u128::from(total_of(other)) * lead.len() as u128,
+                "seed {seed}: the leading half is no longer on average than the other"
+            );
+        }
+        assert_eq!(
+            swapped,
+            [true, true],
+            "the seeds cover both a swap and none"
         );
     }
 }
