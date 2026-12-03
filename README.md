@@ -8,12 +8,9 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![GitHub Discussions](https://img.shields.io/badge/chat-Discussions-blue)](https://github.com/infino-ai/infino/discussions)
 
-**Infino answers an agent's whole question in one SQL statement: keyword and vector search,
-filters, joins and aggregates, over one copy of the data.**
-
-Infino is a search library built as an alternative to Lucene, and more. Its full-text and vector
+**Infino is a retrieval library for agents. Its full-text and vector
 indexes live inside ordinary Parquet files, on local disk or object storage, so one copy of the data
-answers BM25, vector, hybrid, and SQL queries, and any Parquet reader opens it.
+answers BM25, vector, hybrid, and SQL queries, and any Parquet reader opens it.**
 
 ## One statement, the whole question
 
