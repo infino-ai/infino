@@ -784,10 +784,17 @@ impl Supertable {
             // Each job is planned to fit what the host can give one merge,
             // the first included: it runs with nothing else in flight, and
             // so is admitted without a reading of its own. The purge first
-            // returns memory this process has freed, so the reading counts
-            // only what is still in use.
-            purge_allocator();
-            let memory = table.merge_memory(memory_budget());
+            // returns memory this process has freed (see
+            // [`purge_allocator`]), so the reading counts what is still in
+            // use. Returning gigabytes takes a while, so it runs on the
+            // pool rather than this runtime thread.
+            let host = run_on_pool(None, "compaction memory reading", || {
+                purge_allocator();
+                memory_budget()
+            })
+            .await
+            .unwrap_or_else(|_| memory_budget());
+            let memory = table.merge_memory(host);
             for stats in &stat_groups {
                 let jobs = select_within(stats, cfg, &memory);
                 info!(
