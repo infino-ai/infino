@@ -783,14 +783,9 @@ impl Supertable {
             };
             // Each job is planned to fit what the host can give one merge,
             // the first included: it runs with nothing else in flight, and
-            // so is admitted without a reading of its own. The allocator
-            // returns what it freed before the host is read: memory a
-            // writer just let go of still counts as taken until it does,
-            // and a 5M-document table compacted right after its ingest read
-            // a fifth of the host as taken (3.1 to 3.8 GB of its 16.5)
-            // that a purge gave back. Against that reading its one merge
-            // was split into two jobs on some runs and not on others,
-            // leaving the table two superfiles where it should have one.
+            // so is admitted without a reading of its own. The purge first
+            // returns memory this process has freed, so the reading counts
+            // only what is still in use.
             purge_allocator();
             let memory = table.merge_memory(memory_budget());
             for stats in &stat_groups {

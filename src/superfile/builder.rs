@@ -562,14 +562,15 @@ struct ReorderPlan {
 /// change any block's score ceiling.
 const ORIENT_MIN_DOCS: usize = BLOCK_LEN;
 
-/// Each output row's token count, summed over the full-text columns.
+/// Each output row's token count, summed over the full-text columns,
+/// saturating at `u32::MAX`.
 fn merged_row_lengths(
     readers: &[(Arc<SuperfileReader>, Option<Arc<RoaringBitmap>>)],
     rows_by_blob: &[Vec<Option<RowId>>],
     n_fts_columns: u32,
     n_out_docs: u32,
-) -> Result<Vec<u64>, BuildError> {
-    let mut lengths = vec![0u64; n_out_docs as usize];
+) -> Result<Vec<u32>, BuildError> {
+    let mut lengths = vec![0u32; n_out_docs as usize];
     for ((reader, _), rows) in readers.iter().zip(rows_by_blob) {
         let fts = reader.fts().expect("checked by the caller");
         for col in 0..n_fts_columns {
@@ -580,7 +581,8 @@ fn merged_row_lengths(
             })?;
             for (d, &len) in dls.iter().enumerate() {
                 if let Some(row) = rows.get(d).copied().flatten() {
-                    lengths[row.get() as usize] += u64::from(len);
+                    let total = &mut lengths[row.get() as usize];
+                    *total = total.saturating_add(len);
                 }
             }
         }
@@ -595,9 +597,9 @@ fn merged_row_lengths(
 /// The bisection halves at the midpoint, so its tree is recovered from
 /// positions alone. Returns the total length of `order`'s documents;
 /// `lengths` is indexed by the values in `order`.
-fn orient_shorter_first(order: &mut [u32], lengths: &[u64]) -> u64 {
+fn orient_shorter_first(order: &mut [u32], lengths: &[u32]) -> u64 {
     if order.len() <= ORIENT_MIN_DOCS {
-        return order.iter().map(|&d| lengths[d as usize]).sum();
+        return order.iter().map(|&d| u64::from(lengths[d as usize])).sum();
     }
     let mid = order.len() / 2;
     let (left, right) = order.split_at_mut(mid);
@@ -8411,15 +8413,20 @@ mod tests {
         assert!(reorder_plan(1_000, 0, None).is_none());
     }
 
+    /// The total of `lengths`, as the orientation adds them.
+    fn sum(lengths: &[u32]) -> u64 {
+        lengths.iter().map(|&l| u64::from(l)).sum()
+    }
+
     /// A split no longer than one posting block keeps the bisection's
     /// order, whatever its lengths.
     #[test]
     fn orient_leaves_a_block_alone() {
-        let lengths: Vec<u64> = (0..BLOCK_LEN as u64).rev().collect();
+        let lengths: Vec<u32> = (0..BLOCK_LEN as u32).rev().collect();
         let mut order: Vec<u32> = (0..BLOCK_LEN as u32).collect();
         let total = orient_shorter_first(&mut order, &lengths);
         assert_eq!(order, (0..BLOCK_LEN as u32).collect::<Vec<_>>());
-        assert_eq!(total, lengths.iter().sum::<u64>());
+        assert_eq!(total, sum(&lengths));
     }
 
     /// The half whose documents are shorter goes first, at every level of
@@ -8429,7 +8436,7 @@ mod tests {
         // Four blocks, longest first: the oriented order is the blocks
         // reversed, each block internally untouched.
         let n = 4 * BLOCK_LEN;
-        let lengths: Vec<u64> = (0..n).map(|d| 10 - (d / BLOCK_LEN) as u64).collect();
+        let lengths: Vec<u32> = (0..n).map(|d| 10 - (d / BLOCK_LEN) as u32).collect();
         let mut order: Vec<u32> = (0..n as u32).collect();
         let total = orient_shorter_first(&mut order, &lengths);
         let expected: Vec<u32> = (0..4)
@@ -8437,7 +8444,7 @@ mod tests {
             .flat_map(|b| (b * BLOCK_LEN) as u32..((b + 1) * BLOCK_LEN) as u32)
             .collect();
         assert_eq!(order, expected);
-        assert_eq!(total, lengths.iter().sum::<u64>());
+        assert_eq!(total, sum(&lengths));
     }
 
     /// Halves of different sizes are compared by their mean length, not
@@ -8449,14 +8456,14 @@ mod tests {
         let mid = n / 2;
         // The short document leads the larger half, so that half's own
         // split already has its shorter side first and stays as it is.
-        let mut lengths = vec![2u64; n];
+        let mut lengths = vec![2u32; n];
         lengths[mid] = 1;
         let mut order: Vec<u32> = (0..n as u32).collect();
         orient_shorter_first(&mut order, &lengths);
         let expected: Vec<u32> = (mid as u32..n as u32).chain(0..mid as u32).collect();
         assert_eq!(order, expected);
 
-        let level = vec![2u64; n];
+        let level = vec![2u32; n];
         let mut order: Vec<u32> = (0..n as u32).collect();
         orient_shorter_first(&mut order, &level);
         assert_eq!(
@@ -8472,12 +8479,12 @@ mod tests {
     fn orient_permutes_the_order_it_is_given() {
         let n = 5 * BLOCK_LEN + 17;
         let mut state = 0x2545_f491_4f6c_dd1du64;
-        let lengths: Vec<u64> = (0..n)
+        let lengths: Vec<u32> = (0..n)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                state % 500
+                (state % 500) as u32
             })
             .collect();
         let mut order: Vec<u32> = (0..n as u32).rev().collect();
@@ -8485,9 +8492,15 @@ mod tests {
         let mut sorted = order.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, (0..n as u32).collect::<Vec<_>>());
-        assert_eq!(total, lengths.iter().sum::<u64>());
-        let half: u64 = order[..n / 2].iter().map(|&d| lengths[d as usize]).sum();
-        let rest: u64 = order[n / 2..].iter().map(|&d| lengths[d as usize]).sum();
+        assert_eq!(total, sum(&lengths));
+        let half: u64 = order[..n / 2]
+            .iter()
+            .map(|&d| u64::from(lengths[d as usize]))
+            .sum();
+        let rest: u64 = order[n / 2..]
+            .iter()
+            .map(|&d| u64::from(lengths[d as usize]))
+            .sum();
         assert!(
             u128::from(half) * (n - n / 2) as u128 <= u128::from(rest) * (n / 2) as u128,
             "the first half is no longer on average than the second"

@@ -45,10 +45,11 @@ pub(crate) fn max_merge_input_bytes(cfg: &CompactionSettings) -> u64 {
 }
 
 /// Bytes an indexed merge keeps per row of its output while it runs: the
-/// survivor numbering of every input row, the document order it chooses
-/// and that order's inverse. A merge with no index carries its rows
-/// straight through and keeps none of it.
-pub(super) const INDEXED_MERGE_ROW_BYTES: u64 = 16;
+/// survivor numbering of every input row, the document order it chooses,
+/// that order's inverse, and each row's document length the order is
+/// oriented by. A merge with no index carries its rows straight through
+/// and keeps none of it.
+pub(super) const INDEXED_MERGE_ROW_BYTES: u64 = 20;
 
 /// What one column of an input file's footer takes held open by a merge:
 /// its chunk metadata, its Arrow and Parquet schema nodes, and its entry in
@@ -556,16 +557,8 @@ impl PendingJob {
             _ => self.reclaiming,
         };
         if size_ready || count_ready || converging || reclaiming {
-            // A job merges its inputs in the id order they were gathered
-            // in, which is ingest order: the merged superfile's documents
-            // start from their inputs' concatenation before the reorder
-            // refines it, and ingest order is the one start that does not
-            // depend on how ingest happened to cut the rows into
-            // superfiles. A start that did (most-deleted, then smallest
-            // input first) gave tables ingested alike with different
-            // writer-pool widths outputs whose ranked queries differed by a
-            // tenth; the reorder now settles the layout that start used to
-            // leave to chance (see `orient_shorter_first`).
+            // Inputs merge in id order, which is ingest order and does not
+            // depend on how ingest cut the rows into superfiles.
             jobs.push(CompactionJob {
                 partition_key: key.to_vec(),
                 inputs: mem::take(&mut self.members),
