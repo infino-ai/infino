@@ -130,6 +130,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -328,7 +329,8 @@ pub(crate) struct BlockCachedSource {
     runs: Mutex<BTreeMap<u32, MemoryRun>>,
     /// Source of [`MemoryRun::id`].
     next_run_id: AtomicU64,
-    /// Set when blocks are marked filled after the last index write.
+    /// Set when blocks are marked filled after the last index write, or when a
+    /// flush pass panics before indexing them.
     dirty: AtomicBool,
     /// Set while an index flush runs; see [`Self::flush_index`].
     flushing: AtomicBool,
@@ -349,9 +351,9 @@ pub(crate) struct BlockCachedSource {
     /// Tests hold a flush here, in its fsync.
     #[cfg(test)]
     fsync_stall: Stall,
-    /// Tests set this to fail the next fsync.
+    /// Tests set this to fault the next fsync; see [`Self::fault_next_fsync`].
     #[cfg(test)]
-    fail_next_fsync: AtomicBool,
+    next_fsync_fault: Mutex<Option<FsyncFault>>,
     /// Tests hold a flush pass here, before it takes `flushing`.
     #[cfg(test)]
     pass_stall: Stall,
@@ -427,6 +429,38 @@ impl FetchedRun {
         self.landed = true;
         true
     }
+}
+
+/// An index flush pass in progress: takes its source's `flushing` ([`Self::start`]) and clears it
+/// when dropped, however the pass ends. A pass that panicked sets `dirty` again first, so the next
+/// flush covers its blocks.
+struct FlushPass<'a>(&'a BlockCachedSource);
+
+impl<'a> FlushPass<'a> {
+    /// Takes `source`'s `flushing`, or `None` if another pass holds it. The
+    /// guard is built only once the flag is taken: dropping one would clear a
+    /// flag the running pass holds.
+    fn start(source: &'a BlockCachedSource) -> Option<Self> {
+        (!source.flushing.swap(true, Ordering::SeqCst)).then(|| Self(source))
+    }
+}
+
+impl Drop for FlushPass<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.dirty.store(true, Ordering::SeqCst);
+        }
+        self.0.flushing.store(false, Ordering::SeqCst);
+    }
+}
+
+/// What a test makes the next fsync do.
+#[cfg(test)]
+enum FsyncFault {
+    /// Sync, then report a failure.
+    Fail,
+    /// Panic before syncing.
+    Panic,
 }
 
 /// A queued index flush. Counted in its source's `pending_flushes` until it
@@ -844,7 +878,7 @@ impl BlockCachedSource {
             #[cfg(test)]
             fsync_stall: Stall::default(),
             #[cfg(test)]
-            fail_next_fsync: AtomicBool::new(false),
+            next_fsync_fault: Mutex::new(None),
             #[cfg(test)]
             pass_stall: Stall::default(),
             #[cfg(test)]
@@ -1502,6 +1536,7 @@ impl BlockCachedSource {
     /// - If blocks were marked during the fsync, the running flush goes again.
     /// - A failed fsync stops this source indexing the file; a later open
     ///   fetches the blocks the last index misses.
+    /// - A pass that panics leaves its blocks for the next flush.
     fn flush_index(&self) {
         let Some(bf) = self.created_block_file() else {
             return;
@@ -1510,9 +1545,9 @@ impl BlockCachedSource {
         while self.dirty.load(Ordering::SeqCst) {
             #[cfg(test)]
             self.pass_stall.wait_while_held();
-            if self.flushing.swap(true, Ordering::SeqCst) {
+            let Some(_pass) = FlushPass::start(self) else {
                 return;
-            }
+            };
 
             // Nothing is left to flush if the source stopped indexing the file,
             // or the file was evicted, erased or replaced at its path. `retired`
@@ -1520,7 +1555,6 @@ impl BlockCachedSource {
             // while another's fsync failed must see it.
             if self.retired.load(Ordering::Acquire) || !self.path_names(bf) {
                 self.dirty.store(false, Ordering::SeqCst);
-                self.flushing.store(false, Ordering::SeqCst);
                 return;
             }
 
@@ -1530,9 +1564,19 @@ impl BlockCachedSource {
             let snapshot = self.snapshot_index(bf);
             #[cfg(test)]
             self.fsync_stall.wait_while_held();
+            #[cfg(test)]
+            let fault = self
+                .next_fsync_fault
+                .lock()
+                .expect("fsync fault poisoned")
+                .take();
+            #[cfg(test)]
+            if matches!(fault, Some(FsyncFault::Panic)) {
+                panic!("a test made this fsync panic");
+            }
             let fsync = bf.file.sync_data();
             #[cfg(test)]
-            let fsync = if self.fail_next_fsync.swap(false, Ordering::SeqCst) {
+            let fsync = if matches!(fault, Some(FsyncFault::Fail)) {
                 Err(io::Error::other("a test failed this fsync"))
             } else {
                 fsync
@@ -1552,20 +1596,14 @@ impl BlockCachedSource {
             #[cfg(test)]
             self.syncs.fetch_add(1, Ordering::AcqRel);
 
-            if synced {
-                self.persist_idx(bf, &snapshot);
-            } else {
+            if !synced {
                 // Stop indexing the file: a retried fsync can succeed although
                 // the failed writes never reached the disk, and its index would
                 // name them.
                 self.retired.store(true, Ordering::Release);
-            }
-
-            self.flushing.store(false, Ordering::SeqCst);
-
-            if !synced {
                 return;
             }
+            self.persist_idx(bf, &snapshot);
         }
     }
 
@@ -2133,6 +2171,12 @@ impl BlockCachedSource {
     #[cfg(test)]
     pub(crate) fn stall_writes(&self) -> StallGuard<'_> {
         self.write_stall.hold()
+    }
+
+    /// Makes the next fsync of this source's block file `fault`.
+    #[cfg(test)]
+    fn fault_next_fsync(&self, fault: FsyncFault) {
+        *self.next_fsync_fault.lock().expect("fsync fault poisoned") = Some(fault);
     }
 
     /// Holds this source's queued flushes, once they have their block writer,
@@ -5216,7 +5260,7 @@ mod tests {
         let store = test_store(dir.path(), u64::MAX);
         let (uri, _inner, src) = counting_source(dir.path(), &store, 2 * b as usize);
 
-        src.fail_next_fsync.store(true, Ordering::SeqCst);
+        src.fault_next_fsync(FsyncFault::Fail);
         src.prefetch(0, b, b, 1).await.expect("prefetch block 0");
         store.block_writes_settled().await;
         // Hold any flush block 1 queues, so it shows as pending.
@@ -5255,7 +5299,7 @@ mod tests {
         let (idx, path) = (src.idx_path(), src.path.clone());
         assert_indexed(&path, &idx, 3 * b, 0..1);
 
-        src.fail_next_fsync.store(true, Ordering::SeqCst);
+        src.fault_next_fsync(FsyncFault::Fail);
         src.prefetch(b, b, b, 1).await.expect("prefetch block 1");
         store.block_writes_settled().await;
         src.prefetch(2 * b, b, b, 1)
@@ -5279,7 +5323,7 @@ mod tests {
         let store = test_store(dir.path(), u64::MAX);
         let (uri, _inner, src) = counting_source(dir.path(), &store, 2 * b as usize);
 
-        src.fail_next_fsync.store(true, Ordering::SeqCst);
+        src.fault_next_fsync(FsyncFault::Fail);
         let in_fsync = src.fsync_stall.hold();
         src.prefetch(0, b, b, 1).await.expect("prefetch block 0");
         wait_until(|| in_fsync.waiting() == 1, "pass 1's fsync").await;
@@ -5302,6 +5346,59 @@ mod tests {
             1,
             "pass 2 does not fsync"
         );
+        store.remove_block_entry_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn a_flush_that_finds_one_running_leaves_its_flag_set() {
+        // Pass 1 waits in its fsync, holding `flushing`. Block 1 lands, and a
+        // second caller flushes.
+        //  - the second caller finds pass 1 running and returns.
+        //  - it must leave `flushing` set: clearing it would let a third pass
+        //    run beside pass 1.
+        // This test pins that a pass that is not started changes no flag.
+        let b = CACHE_BLOCK_BYTES;
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let (uri, _inner, src) = counting_source(dir.path(), &store, 2 * b as usize);
+
+        let in_fsync = src.fsync_stall.hold();
+        src.prefetch(0, b, b, 1).await.expect("prefetch block 0");
+        wait_until(|| in_fsync.waiting() == 1, "pass 1's fsync").await;
+        src.prefetch(b, b, b, 1).await.expect("prefetch block 1");
+
+        src.flush_index();
+        assert!(
+            src.flushing.load(Ordering::SeqCst),
+            "pass 1 still holds `flushing`"
+        );
+        drop(in_fsync);
+        store.block_writes_settled().await;
+        assert_indexed(&src.path, &src.idx_path(), 2 * b, 0..2);
+        store.remove_block_entry_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn a_flush_runs_again_after_one_panics() {
+        // Block 0's flush panics in its fsync.
+        //  - the panic must not leave the file marked as flushing.
+        //  - the next flush still indexes block 0.
+        // This test pins the flush pass guard.
+        let b = CACHE_BLOCK_BYTES;
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let (uri, _inner, src) = counting_source(dir.path(), &store, 2 * b as usize);
+
+        src.fault_next_fsync(FsyncFault::Panic);
+        src.prefetch(0, b, b, 1).await.expect("prefetch");
+        store.block_writes_settled().await;
+        assert!(
+            !src.idx_path().exists(),
+            "the panicked flush wrote no index"
+        );
+
+        src.flush_index();
+        assert_indexed(&src.path, &src.idx_path(), 2 * b, 0..1);
         store.remove_block_entry_for_test(&uri);
     }
 
