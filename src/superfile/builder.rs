@@ -119,9 +119,8 @@ use crate::{
             },
             bm25,
             builder::{FrozenLanes, FtsBuilder, LaneView, TermHeadSink},
-            posting::BLOCK_LEN,
             reader::{ColumnLengthStats, ColumnMeta, FtsReader},
-            reorder::{BisectParams, ForwardIndex, bisect_order_reported},
+            reorder::{BisectParams, ForwardIndex, bisect_order_reported, orient_shorter_first},
             sorted_merge::SortedInput,
         },
         id_space::{FtsDocId, RowId},
@@ -557,11 +556,6 @@ struct ReorderPlan {
     chunk_docs: usize,
 }
 
-/// Below this many documents a split's orientation is left as the
-/// bisection made it: one posting block, inside which order does not
-/// change any block's score ceiling.
-const ORIENT_MIN_DOCS: usize = BLOCK_LEN;
-
 /// Each output row's token count, summed over the full-text columns,
 /// saturating at `u32::MAX`.
 fn merged_row_lengths(
@@ -588,28 +582,6 @@ fn merged_row_lengths(
         }
     }
     Ok(lengths)
-}
-
-/// Lay out each split of a bisection order with its shorter documents
-/// first. The bisection decides which documents share a partition but
-/// not which half comes first, and ranked search raises its threshold
-/// sooner when the documents BM25 favours, the short ones, come early.
-/// The bisection halves at the midpoint, so its tree is recovered from
-/// positions alone. Returns the total length of `order`'s documents;
-/// `lengths` is indexed by the values in `order`.
-fn orient_shorter_first(order: &mut [u32], lengths: &[u32]) -> u64 {
-    if order.len() <= ORIENT_MIN_DOCS {
-        return order.iter().map(|&d| u64::from(lengths[d as usize])).sum();
-    }
-    let mid = order.len() / 2;
-    let (left, right) = order.split_at_mut(mid);
-    let left_total = orient_shorter_first(left, lengths);
-    let right_total = orient_shorter_first(right, lengths);
-    let (left_len, right_len) = (mid as u128, (order.len() - mid) as u128);
-    if u128::from(right_total) * left_len < u128::from(left_total) * right_len {
-        order.rotate_left(mid);
-    }
-    left_total + right_total
 }
 
 /// How to reorder this merge, or `None` if there is nothing to group by.
@@ -8413,104 +8385,9 @@ mod tests {
         assert!(reorder_plan(1_000, 0, None).is_none());
     }
 
-    /// The total of `lengths`, as the orientation adds them.
-    fn sum(lengths: &[u32]) -> u64 {
-        lengths.iter().map(|&l| u64::from(l)).sum()
-    }
-
-    /// A split no longer than one posting block keeps the bisection's
-    /// order, whatever its lengths.
-    #[test]
-    fn orient_leaves_a_block_alone() {
-        let lengths: Vec<u32> = (0..BLOCK_LEN as u32).rev().collect();
-        let mut order: Vec<u32> = (0..BLOCK_LEN as u32).collect();
-        let total = orient_shorter_first(&mut order, &lengths);
-        assert_eq!(order, (0..BLOCK_LEN as u32).collect::<Vec<_>>());
-        assert_eq!(total, sum(&lengths));
-    }
-
-    /// The half whose documents are shorter goes first, at every level of
-    /// the bisection's tree, and each leaf block keeps its own order.
-    #[test]
-    fn orient_puts_the_shorter_half_first_at_every_level() {
-        // Four blocks, longest first: the oriented order is the blocks
-        // reversed, each block internally untouched.
-        let n = 4 * BLOCK_LEN;
-        let lengths: Vec<u32> = (0..n).map(|d| 10 - (d / BLOCK_LEN) as u32).collect();
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        let total = orient_shorter_first(&mut order, &lengths);
-        let expected: Vec<u32> = (0..4)
-            .rev()
-            .flat_map(|b| (b * BLOCK_LEN) as u32..((b + 1) * BLOCK_LEN) as u32)
-            .collect();
-        assert_eq!(order, expected);
-        assert_eq!(total, sum(&lengths));
-    }
-
-    /// Halves of different sizes are compared by their mean length, not
-    /// their total: the larger half here has the larger total but the
-    /// shorter documents, so it goes first; with equal means nothing moves.
-    #[test]
-    fn orient_compares_halves_by_mean_length() {
-        let n = 2 * BLOCK_LEN + 1;
-        let mid = n / 2;
-        // The short document leads the larger half, so that half's own
-        // split already has its shorter side first and stays as it is.
-        let mut lengths = vec![2u32; n];
-        lengths[mid] = 1;
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        orient_shorter_first(&mut order, &lengths);
-        let expected: Vec<u32> = (mid as u32..n as u32).chain(0..mid as u32).collect();
-        assert_eq!(order, expected);
-
-        let level = vec![2u32; n];
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        orient_shorter_first(&mut order, &level);
-        assert_eq!(
-            order,
-            (0..n as u32).collect::<Vec<_>>(),
-            "a tie keeps the order"
-        );
-    }
-
-    /// Orienting only moves documents: the result is a permutation of the
-    /// input, read through `order`'s values rather than its positions.
-    #[test]
-    fn orient_permutes_the_order_it_is_given() {
-        let n = 5 * BLOCK_LEN + 17;
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let lengths: Vec<u32> = (0..n)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (state % 500) as u32
-            })
-            .collect();
-        let mut order: Vec<u32> = (0..n as u32).rev().collect();
-        let total = orient_shorter_first(&mut order, &lengths);
-        let mut sorted = order.clone();
-        sorted.sort_unstable();
-        assert_eq!(sorted, (0..n as u32).collect::<Vec<_>>());
-        assert_eq!(total, sum(&lengths));
-        let half: u64 = order[..n / 2]
-            .iter()
-            .map(|&d| u64::from(lengths[d as usize]))
-            .sum();
-        let rest: u64 = order[n / 2..]
-            .iter()
-            .map(|&d| u64::from(lengths[d as usize]))
-            .sum();
-        assert!(
-            u128::from(half) * (n - n / 2) as u128 <= u128::from(rest) * (n / 2) as u128,
-            "the first half is no longer on average than the second"
-        );
-    }
-
-    /// Documents the oriented merge keeps: a power of two of posting
-    /// blocks, so every split of the bisection's tree halves evenly and
-    /// the tree can be walked from positions alone.
-    const ORIENTED_SURVIVORS: u64 = 32 * BLOCK_LEN as u64;
+    /// Documents the oriented merge keeps: enough for five levels of the
+    /// bisection's splits.
+    const ORIENTED_SURVIVORS: u64 = 32 * crate::superfile::fts::posting::BLOCK_LEN as u64;
     /// Documents in each of the two inputs the reordered input is merged
     /// from: together past the size at which a merge chooses an order.
     const ORIENTED_FIRST_INPUTS: u64 = 2_600;
@@ -8542,15 +8419,15 @@ mod tests {
     }
 
     /// Walk the bisection tree over `lengths`, in stored order, and check
-    /// that every split longer than a posting block puts its shorter half,
-    /// by mean, first. Returns the total length.
-    fn assert_shorter_half_first(lengths: &[u64], at: usize) -> u64 {
-        if lengths.len() <= BLOCK_LEN {
+    /// that every split it made puts its shorter half, by mean, first.
+    /// Returns the total length.
+    fn assert_shorter_half_first(lengths: &[u64], at: usize, depth: u32) -> u64 {
+        if crate::superfile::fts::reorder::is_leaf(lengths.len(), depth) {
             return lengths.iter().sum();
         }
-        let mid = lengths.len() / 2;
-        let left = assert_shorter_half_first(&lengths[..mid], at);
-        let right = assert_shorter_half_first(&lengths[mid..], at + mid);
+        let mid = crate::superfile::fts::reorder::split_point(lengths.len());
+        let left = assert_shorter_half_first(&lengths[..mid], at, depth + 1);
+        let right = assert_shorter_half_first(&lengths[mid..], at + mid, depth + 1);
         let (left_n, right_n) = (mid as u128, (lengths.len() - mid) as u128);
         assert!(
             u128::from(left) * right_n <= u128::from(right) * left_n,
@@ -8638,7 +8515,7 @@ mod tests {
                 *total += u64::from(len);
             }
         }
-        assert_shorter_half_first(&lengths, 0);
+        assert_shorter_half_first(&lengths, 0, 0);
     }
 
     /// One document of the reordering corpus: drawn from a few
