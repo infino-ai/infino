@@ -87,7 +87,7 @@ use datafusion::{
     },
     functions_aggregate::{count::count_all, expr_fn::count},
     logical_expr::{
-        Expr, ExprFunctionExt, ExprSchemable, LogicalPlan, LogicalTableSource, TableScan, lit,
+        Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, LogicalTableSource, TableScan, lit,
         simplify::SimplifyContext, utils::split_conjunction,
     },
     optimizer::simplify_expressions::ExprSimplifier,
@@ -979,9 +979,9 @@ impl SupertableReader {
         if predicates.is_empty() {
             return Ok(Vec::new());
         }
+        let scan_schema = Arc::clone(self.sql_schemas().scan());
         let schema = Arc::new(
-            DFSchema::try_from(self.sql_schemas().scan().as_ref().clone())
-                .map_err(QueryError::DataFusion)?,
+            DFSchema::try_from(scan_schema.as_ref().clone()).map_err(QueryError::DataFusion)?,
         );
         let simplifier = ExprSimplifier::new(
             SimplifyContext::builder()
@@ -995,12 +995,14 @@ impl SupertableReader {
             .map_err(|e| QueryError::InvalidQuery(format!("count_where: {e}")))?;
         // The index answers without planning a predicate, so a part of one
         // it never reads (a conjunct beside one the statistics rule out)
-        // would go unchecked: only predicates that resolve against the table
-        // and read as truth values are answered there. The statement refuses
-        // any other as planning a WHERE clause does.
+        // would go unchecked: only predicates the analyzer accepts as a WHERE
+        // clause over the table, every column inside them resolved and every
+        // operand coerced, are answered there. The statement refuses any
+        // other as planning a WHERE clause does.
+        let state = self.sql_session_context()?.state();
         if predicates
             .iter()
-            .all(|predicate| types_as_predicate(predicate, &schema))
+            .all(|predicate| analyzes_as_predicate(predicate, &scan_schema, &state))
             && let Some(counts) = self.count_where_from_index(&predicates)?
         {
             return Ok(counts);
@@ -1448,13 +1450,24 @@ fn count_where_name(i: usize) -> String {
     format!("count_{i}")
 }
 
-/// Whether `predicate` resolves against `schema` and reads as a truth value
-/// (or a typeless null), as a `WHERE` clause requires of it.
-fn types_as_predicate(predicate: &Expr, schema: &DFSchema) -> bool {
-    matches!(
-        predicate.get_type(schema),
-        Ok(DataType::Boolean | DataType::Null)
-    )
+/// Whether `predicate` passes `state`'s analyzer as the `WHERE` clause of a
+/// scan of a table of `schema`: every column anywhere in it resolves, every
+/// operand coerces to what its operator takes, and the whole reads as a
+/// truth value. The checks planning the statement's filter makes, short of
+/// optimizing it; checking only the top-level type is not enough, since an
+/// operator such as `LIKE`, `IS TRUE` or a cast reports its own type without
+/// resolving what it reads.
+fn analyzes_as_predicate(predicate: &Expr, schema: &SchemaRef, state: &SessionState) -> bool {
+    let source = Arc::new(LogicalTableSource::new(Arc::clone(schema)));
+    LogicalPlanBuilder::scan(TABLE_NAME, source, None)
+        .and_then(|scan| scan.filter(predicate.clone()))
+        .and_then(|filtered| filtered.build())
+        .and_then(|plan| {
+            state
+                .analyzer()
+                .execute_and_check(plan, state.config_options(), |_, _| {})
+        })
+        .is_ok()
 }
 
 /// Whether `expr` reads another relation: an `IN`, `EXISTS` or scalar
@@ -1542,7 +1555,7 @@ fn extract_id_column(batches: &[RecordBatch]) -> Result<Vec<i128>, QueryError> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, sync::Arc};
+    use std::{collections::HashSet, slice::from_ref, sync::Arc};
 
     use arrow::util::display::array_value_to_string;
     use arrow_array::{
@@ -1552,7 +1565,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema, SchemaRef};
     use datafusion::{
         datasource::MemTable,
-        prelude::{SessionContext, col, lit},
+        prelude::{SessionContext, cast, col, lit},
     };
     use tokio::runtime::Runtime;
 
@@ -2257,29 +2270,51 @@ mod tests {
 
     /// A predicate the statistics rule out for every superfile is still
     /// refused when the rest of it does not resolve against the table or is
-    /// not a truth value, as its statement refuses it; a valid one beside the
-    /// same ruled-out conjunct is counted as no row.
+    /// not a truth value, as its statement refuses it, including under an
+    /// operator that reports a truth value without resolving its operand
+    /// (`LIKE`, a cast, `IS TRUE`); a valid one beside the same ruled-out
+    /// conjunct, under the same operators, is counted as no row.
     #[test]
     fn count_where_refuses_an_invalid_predicate_a_ruled_out_conjunct_holds() {
         let table = rating_table(&[0, 5, 9, 10, 10, 20, 99]);
         let reader = table.reader().expect("reader");
         let outside = col("rating").gt(lit(100i64));
-        let unknown_column = outside.clone().and(col("absent").eq(lit(1i64)));
-        let not_a_truth_value = outside.clone().and(lit(1i64));
-        let valid = outside.and(col("rating").not_eq(lit(3i64)));
-        assert!(reader.count_where(&[unknown_column.clone()]).is_err());
-        assert!(reader.count_where(&[not_a_truth_value.clone()]).is_err());
-        assert!(
-            reader
-                .count_where(&[valid.clone(), unknown_column])
-                .is_err()
-        );
-        assert!(
-            reader
-                .count_where(&[valid.clone(), not_a_truth_value])
-                .is_err()
-        );
-        assert_eq!(reader.count_where(&[valid]).expect("count_where"), vec![0]);
+        let invalid = [
+            outside.clone().and(col("absent").eq(lit(1i64))),
+            outside.clone().and(lit(1i64)),
+            outside.clone().and(col("absent").like(lit("x%"))),
+            outside.clone().and(cast(col("absent"), DataType::Boolean)),
+            outside.clone().and(col("rating").is_true()),
+        ];
+        let valid = [
+            outside.clone().and(col("rating").not_eq(lit(3i64))),
+            outside
+                .clone()
+                .and(cast(col("rating"), DataType::Utf8).like(lit("x%"))),
+            outside.clone().and(cast(col("rating"), DataType::Boolean)),
+            outside.and(col("rating").gt(lit(3i64)).is_true()),
+        ];
+        for predicate in &invalid {
+            assert!(
+                reader.count_where(from_ref(predicate)).is_err(),
+                "{predicate} alone"
+            );
+            assert!(
+                reader
+                    .count_where(&[valid[0].clone(), predicate.clone()])
+                    .is_err(),
+                "{predicate} beside a valid predicate"
+            );
+        }
+        for predicate in &valid {
+            assert_eq!(
+                reader
+                    .count_where(from_ref(predicate))
+                    .expect("count_where"),
+                vec![0],
+                "{predicate}"
+            );
+        }
     }
 
     #[test]
