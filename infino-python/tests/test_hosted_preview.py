@@ -16,6 +16,9 @@ import pytest
 
 JOB = "hydrate/cust_example/analytics/support_tickets"
 
+# How long a test waits for its stub to have served its one request.
+STUB_JOIN_SECONDS = 10
+
 # Every preview operation, as a call on a connection.
 CALLS = {
     "find": lambda db: db.find("t", "body", "x"),
@@ -82,7 +85,10 @@ def _call(status, answer, call):
     try:
         return call(infino.connect(url, api_key="ik_test")), seen
     finally:
-        thread.join()
+        # Bounded, so a call that never reaches the stub fails the test
+        # instead of hanging the run.
+        thread.join(timeout=STUB_JOIN_SECONDS)
+        assert not thread.is_alive(), "the stub was never called"
 
 
 def test_find_sends_the_request_and_returns_a_dict():
@@ -210,5 +216,11 @@ def test_a_table_with_no_card_raises_key_error():
 
 def test_an_unknown_option_is_refused_before_any_request():
     db = infino.connect("memory://")
-    with pytest.raises(ValueError, match="find: unknown field `limt`"):
+    with pytest.raises(TypeError, match=r"find\(\) got an unexpected keyword argument 'limt'"):
         db.find("t", "body", "x", limt=2)
+    # A key a nested dict does not take, or a value out of range, is a
+    # ValueError: the keyword itself was a valid one.
+    with pytest.raises(ValueError, match="find: unknown field `kk`"):
+        db.find("t", "body", "x", rerank={"question": "q", "kk": 1})
+    with pytest.raises(ValueError, match="sub_agent: "):
+        db.sub_agent("why?", max_wall_secs=-1)

@@ -29,7 +29,7 @@ use datafusion::logical_expr::Expr;
 use numpy::{IntoPyArray, PyArrayMethods};
 use pyo3::create_exception;
 use pyo3::exceptions::{
-    PyException, PyKeyError, PyNotImplementedError, PyRuntimeError, PyValueError,
+    PyException, PyKeyError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -661,7 +661,7 @@ impl Connection {
         options: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let options: FindOptions =
-            serde_json::from_value(options_json(py, options)?).map_err(bad_argument("find"))?;
+            serde_json::from_value(options_json(py, options)?).map_err(bad_argument("find", options))?;
         let found = py
             .detach(|| self.inner.find_raw(table, field, literal, &options))
             .map_err(py_err)?;
@@ -715,7 +715,7 @@ impl Connection {
         options: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let options: TableCardOptions = serde_json::from_value(options_json(py, options)?)
-            .map_err(bad_argument("table_card"))?;
+            .map_err(bad_argument("table_card", options))?;
         let record = py
             .detach(|| self.inner.table_card_raw(table, &options))
             .map_err(py_err)?;
@@ -734,7 +734,7 @@ impl Connection {
         options: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let options: PromptCardsOptions = serde_json::from_value(options_json(py, options)?)
-            .map_err(bad_argument("prompt_cards"))?;
+            .map_err(bad_argument("prompt_cards", options))?;
         let names: Vec<&str> = tables.iter().map(String::as_str).collect();
         let cards = py
             .detach(|| self.inner.prompt_cards_raw(&names, &options))
@@ -756,7 +756,7 @@ impl Connection {
         options: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let options: SubAgentOptions = serde_json::from_value(options_json(py, options)?)
-            .map_err(bad_argument("sub_agent"))?;
+            .map_err(bad_argument("sub_agent", options))?;
         let answer = py
             .detach(|| self.inner.sub_agent_raw(question, &options))
             .map_err(py_err)?;
@@ -804,7 +804,7 @@ impl Connection {
         request: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let request: LoadRequest = serde_json::from_value(py_to_json(py, request)?)
-            .map_err(bad_argument("load"))?;
+            .map_err(bad_argument("load", None))?;
         let submitted = py
             .detach(|| self.inner.load_raw(&request))
             .map_err(py_err)?;
@@ -888,10 +888,27 @@ fn options_json(
     }
 }
 
-/// The `ValueError` for an argument of `op` its type refuses: a keyword it
-/// does not name, or a value of the wrong kind.
-fn bad_argument(op: &'static str) -> impl Fn(serde_json::Error) -> PyErr {
-    move |e| PyValueError::new_err(format!("{op}: {e}"))
+/// The error for an argument of `op` its type refuses. A keyword `op` does
+/// not take is a `TypeError`, as it is for any Python function; a value of
+/// the wrong kind, or a key a nested dict does not take, is a `ValueError`.
+fn bad_argument<'a>(
+    op: &'static str,
+    keywords: Option<&'a Bound<'_, PyDict>>,
+) -> impl Fn(serde_json::Error) -> PyErr + 'a {
+    move |e| {
+        let message = e.to_string();
+        let unknown = message
+            .strip_prefix("unknown field `")
+            .and_then(|rest| rest.split_once('`'))
+            .map(|(name, _)| name)
+            .filter(|name| keywords.is_some_and(|k| k.contains(name).unwrap_or(false)));
+        match unknown {
+            Some(name) => PyTypeError::new_err(format!(
+                "{op}() got an unexpected keyword argument '{name}'"
+            )),
+            None => PyValueError::new_err(format!("{op}: {message}")),
+        }
+    }
 }
 
 /// Row counts returned by `update` / `delete`.
