@@ -97,6 +97,16 @@ export interface SchemaPatch {
  * since the routes are in preview an answer may carry fields that are not
  * described anywhere in this package. The fields known today are those of
  * the matching response type in the Rust crate's `infino::hosted` module.
+ *
+ * Numbers are JavaScript numbers: the answer is read with `JSON.parse`, so an
+ * integer above `Number.MAX_SAFE_INTEGER` (2^53 - 1) is rounded. The service
+ * sends 64-bit integers in the millisecond timestamps (`*_ms`), the byte,
+ * row, vector and token counts (`storage_bytes`, `logical_bytes`,
+ * `bytes_read`, `rows`, `rows_committed`, `rows_total`, `vectors`,
+ * `write_millitokens`, `inference_tokens`, `model_tokens`, a sync file's
+ * `size`), which stay exact at any realistic size, and in the `hashes` of a
+ * table card's `sketches`, which use the full 64 bits and are rounded. Use
+ * the Python binding, which reads integers exactly, when those values matter.
  */
 export type HostedAnswer = Record<string, any>;
 
@@ -1019,7 +1029,9 @@ export class Connection {
 
   /**
    * Hand `question` to the service's retrieval sub-agent and get the facts
-   * back. Each call runs a model loop billed to the account.
+   * back. Each call runs a model loop billed to the account. The call is
+   * synchronous: it blocks the thread until the service answers, which can
+   * take as long as the connection's request timeout.
    * **Experimental:** the signature may change. Infino Cloud only; needs the
    * agent APIs enabled (403 otherwise).
    */
@@ -1050,6 +1062,9 @@ export class Connection {
   /**
    * Start a load: the service reads the files at `request.source` and writes
    * their rows into a table. Follow it with {@link Connection.loadStatus}.
+   * The call is synchronous: it blocks the thread until the service has
+   * accepted or refused the load, which can take as long as the connection's
+   * request timeout.
    * **Experimental:** the signature may change. Infino Cloud only.
    */
   load(request: LoadRequest): HostedAnswer {
@@ -1078,7 +1093,9 @@ export class Connection {
 
   /**
    * Bring a table loaded with `sync` back in line with its source now. With
-   * `dryRun`, report the files that changed and apply nothing.
+   * `dryRun`, report the files that changed and apply nothing. The call is
+   * synchronous: it blocks the thread until the service answers, which can
+   * take as long as the connection's request timeout.
    * **Experimental:** the signature may change. Infino Cloud only.
    */
   sync(table: string, dryRun = false): HostedAnswer {

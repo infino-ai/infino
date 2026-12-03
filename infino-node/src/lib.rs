@@ -57,6 +57,12 @@ use infino::{
 // Error mapping
 // ---------------------------------------------------------------------------
 
+/// The rows a JSON array text carries.
+fn parse_rows(rows_json: &str) -> Result<Vec<serde_json::Value>> {
+    serde_json::from_str::<Vec<serde_json::Value>>(rows_json)
+        .map_err(|e| Error::new(Status::InvalidArg, format!("rows: {e}")))
+}
+
 /// Map a core [`InfinoError`] to a JS error, mirroring the Python
 /// bindings' grouping: not-found vs. bad-argument vs. runtime, plus the
 /// connection-memory-budget refusal. The bucket is encoded in the napi
@@ -66,12 +72,6 @@ use infino::{
 //
 // TODO: refine into distinct JS `Error` subclasses once the surface settles,
 // matching Python's `InfinoError` base + `ConnectionMemoryBudgetError`.
-/// The rows a JSON array text carries.
-fn parse_rows(rows_json: &str) -> Result<Vec<serde_json::Value>> {
-    serde_json::from_str::<Vec<serde_json::Value>>(rows_json)
-        .map_err(|e| Error::new(Status::InvalidArg, format!("rows: {e}")))
-}
-
 fn map_err(e: InfinoError) -> Error {
     match e {
         InfinoError::NotFound(m) => Error::new(Status::GenericFailure, format!("NotFound: {m}")),
