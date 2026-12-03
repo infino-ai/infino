@@ -128,6 +128,102 @@ class Connection:
     def drop_table(self, name: str, purge: bool = True) -> None: ...
     def list_tables(self) -> list[str]: ...
     def query_sql(self, sql: str) -> ArrowTable: ...
+    # --- Preview operations of Infino Cloud ---
+    # Experimental: the signatures may change. Each is available on an Infino
+    # Cloud connection only and raises `NotImplementedError` on a local one.
+    # Answers come back as the service's JSON, as a dict.
+    #
+    # The agent operations (`find` to `graph_facts`) need the agent APIs
+    # enabled on the account; until then the service answers 403, raised as
+    # `RuntimeError` with `server returned 403` in the message.
+    #
+    # The lines of a full-text-indexed column that hold `literal`. `rerank`
+    # is `{"question": ..., "k": ...}`.
+    def find(
+        self,
+        table: str,
+        field: str,
+        literal: str,
+        *,
+        projection: list[str] | None = None,
+        group_by: str | None = None,
+        line_base: str | None = None,
+        ignore_case: bool | None = None,
+        limit: int | None = None,
+        rerank: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    # Whether `rows`, which `statement` returned, answer `question`.
+    def validate(
+        self,
+        table: str,
+        field: str,
+        statement: str,
+        rows: list[dict[str, Any]],
+        question: str | None = None,
+    ) -> dict[str, Any]: ...
+    # Every join among two to eight tables, each as a predicate for `ON`.
+    def join_keys(self, tables: list[str]) -> dict[str, Any]: ...
+    # One table's card: schema with index roles, statistics, sample rows.
+    # A table with no card yet raises `KeyError`.
+    def table_card(
+        self,
+        table: str,
+        *,
+        tier: str | None = None,
+        question: str | None = None,
+        whole: int | None = None,
+        families: int | None = None,
+        pattern: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]: ...
+    # Several tables' cards rendered as one text for a prompt.
+    def prompt_cards(
+        self,
+        tables: list[str],
+        *,
+        tier: str | None = None,
+        question: str | None = None,
+        overview: bool | None = None,
+    ) -> dict[str, Any]: ...
+    # The service's retrieval sub-agent: the facts that answer `question`.
+    # Each call runs a model loop billed to the account.
+    def sub_agent(
+        self,
+        question: str,
+        *,
+        table: str | None = None,
+        tables: list[str] | None = None,
+        projection: list[str] | None = None,
+        k: int | None = None,
+        answer: bool | None = None,
+        context: str | None = None,
+        facts: list[dict[str, Any]] | None = None,
+        include_transcript: bool | None = None,
+        max_turns: int | None = None,
+        max_wall_secs: int | None = None,
+        playbook: str | None = None,
+    ) -> dict[str, Any]: ...
+    # The rows of other tables that `rows` of `table` point at. Returns
+    # results only where the service has a graph for the database.
+    def graph_expand(
+        self,
+        table: str,
+        rows: list[dict[str, Any]],
+        query: str | None = None,
+        statement: str | None = None,
+    ) -> dict[str, Any]: ...
+    # One SQL statement over `facts`. Returns rows only where the service
+    # has a graph for the database.
+    def graph_facts(self, sql: str) -> dict[str, Any]: ...
+    # Start a load of the files at `request["source"]` into a table.
+    # `request` is in the service's shape; only `source` is required.
+    def load(self, request: dict[str, Any]) -> dict[str, Any]: ...
+    def load_status(self, table: str) -> dict[str, Any]: ...
+    def load_plan_status(self, plan: str) -> dict[str, Any]: ...
+    # Cancels a running load (returns it) or clears one that ended (None).
+    def cancel_load(self, table: str) -> dict[str, Any] | None: ...
+    # Run a sync pass now on a table loaded with `sync`.
+    def sync(self, table: str, dry_run: bool = False) -> dict[str, Any]: ...
 
 class IndexSpec:
     def __init__(self) -> None: ...
