@@ -40,6 +40,7 @@ use datafusion::{
     error::Result as DfResult,
     execution::session_state::SessionState,
     logical_expr::{Expr, FetchType, Limit, LogicalPlan, SkipType, utils::split_conjunction},
+    optimizer::{Optimizer, simplify_expressions::SimplifyExpressions},
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
         ExecutionPlan, ExecutionPlanProperties,
@@ -123,9 +124,10 @@ fn returns_no_rows_on_empty_inputs(plan: &dyn ExecutionPlan) -> bool {
 /// superfile is kept.
 ///
 /// A filter higher up is not read: a projection under it may have given
-/// another column the name a table column has. The columns are the
-/// analyzed plan's, which already carry the output types the optimizer
-/// would leave (string views widened back), as the planned statement's do.
+/// another column the name a table column has. The columns are the plan's
+/// once analyzed and its expressions simplified, as the optimizer first
+/// does: they already carry the output types the optimizer would leave
+/// (string views widened back), as the planned statement's do.
 pub(crate) async fn ruled_out_selection(
     plan: &LogicalPlan,
     state: &SessionState,
@@ -171,7 +173,17 @@ pub(crate) async fn ruled_out_selection(
         state
             .analyzer()
             .execute_and_check(plan.clone(), state.config_options(), |_, _| {})?;
-    Ok(Some(Arc::clone(analyzed.schema().inner())))
+    // The optimizer's expression simplification folds constants, and a
+    // constant that does not evaluate (`CAST('bad' AS BIGINT)`) fails the
+    // statement there; the analyzer folds nothing. Running that one rule as
+    // the optimizer runs it keeps such a statement refused, with the same
+    // error, whatever its filters rule out.
+    let simplified = Optimizer::with_rules(vec![Arc::new(SimplifyExpressions::new())]).optimize(
+        analyzed,
+        state,
+        |_, _| {},
+    )?;
+    Ok(Some(Arc::clone(simplified.schema().inner())))
 }
 
 /// Whether `limit`'s offset and fetch are non-negative literals, the only
@@ -219,6 +231,10 @@ mod tests {
     const SOME_ROW: i64 = 42;
     /// A `LIMIT` or `OFFSET` bound the planner refuses.
     const NEGATIVE_BOUND: i64 = -1;
+    /// A constant whose evaluation fails when the optimizer folds it.
+    const UNCASTABLE: &str = "CAST('bad' AS BIGINT)";
+    /// A constant of the same shape the optimizer folds to a value.
+    const CASTABLE: &str = "CAST('42' AS BIGINT)";
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]))
@@ -418,6 +434,37 @@ mod tests {
             ] {
                 let statement = format!("SELECT n FROM numbers WHERE {filter} {bound}");
                 assert!(conn.query_sql(&statement).is_err(), "refused: {statement}");
+            }
+        }
+    }
+
+    /// A constant the optimizer cannot fold, in the columns or in a filter
+    /// beside one that rules out every superfile, is refused with the same
+    /// error as when the statement is planned; one it can fold still
+    /// answers as no rows.
+    #[test]
+    fn a_ruled_out_selection_with_a_constant_that_does_not_evaluate_is_refused() {
+        let conn = numbers();
+        let ruled_out = format!("n > {PAST_EVERY_ROW}");
+        let kept = format!("n + 0 > {PAST_EVERY_ROW}");
+        for cast in [UNCASTABLE, CASTABLE] {
+            for (columns, conjunct) in [
+                (cast.to_string(), "TRUE".to_string()),
+                ("n".to_string(), format!("{cast} > 0")),
+            ] {
+                let statement = |filter: &str| {
+                    format!("SELECT {columns} FROM numbers WHERE {filter} AND {conjunct}")
+                };
+                let shortcut = conn.query_sql(&statement(&ruled_out));
+                let planned = conn.query_sql(&statement(&kept));
+                if cast == UNCASTABLE {
+                    let shortcut = shortcut.expect_err("refused when ruled out").to_string();
+                    let planned = planned.expect_err("refused when planned").to_string();
+                    assert_eq!(shortcut, planned, "{}", statement(&ruled_out));
+                } else {
+                    assert_eq!(rows(&shortcut.expect("ruled out")), 0);
+                    assert_eq!(rows(&planned.expect("planned")), 0);
+                }
             }
         }
     }
