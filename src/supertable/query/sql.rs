@@ -650,6 +650,16 @@ impl SessionTemplate {
     pub(crate) fn built(&self) -> Option<&SessionState> {
         self.0.get()
     }
+
+    /// Build this template from `state` before its first context is asked
+    /// for, so a test can plan statements in a session it has added rules to.
+    #[cfg(test)]
+    pub(crate) fn build_from(&self, state: SessionState) {
+        assert!(
+            self.0.set(state).is_ok(),
+            "the template is built once, before its first context"
+        );
+    }
 }
 
 /// The object stores one context's scans registered in the runtime it shares

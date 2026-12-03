@@ -2675,8 +2675,13 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use chrono::{Duration as ChronoDuration, Utc};
     use datafusion::{
+        common::tree_node::Transformed,
+        config::ConfigOptions,
         error::DataFusionError,
+        execution::session_state::SessionStateBuilder,
         logical_expr::LogicalPlan,
+        optimizer::{OptimizerConfig, OptimizerRule},
+        physical_optimizer::PhysicalOptimizerRule,
         prelude::{SessionContext, col, lit},
     };
     use figment::{
@@ -6632,6 +6637,105 @@ mod tests {
             !Arc::ptr_eq(first.catalog_list(), second.catalog_list()),
             "each statement has a catalog of its own"
         );
+    }
+
+    /// Rows of the planning-watch test's table, valued `0..WATCHED_ROWS`.
+    const WATCHED_ROWS: i64 = 100;
+    /// A value past every row's: a filter on it rules out every superfile.
+    const PAST_EVERY_WATCHED_ROW: i64 = 1_000;
+    /// A row the planning-watch test's table holds.
+    const A_WATCHED_ROW: i64 = 42;
+    /// The `LIMIT` of the planning-watch test's ruled-out selection.
+    const WATCHED_LIMIT: usize = 10;
+
+    /// Counts the statements the logical optimizer and the physical
+    /// optimizer each take through it, as rules of each that change nothing.
+    #[derive(Debug, Default)]
+    struct PlanningWatch {
+        optimized: AtomicU64,
+        physically_planned: AtomicU64,
+    }
+
+    impl PlanningWatch {
+        /// How many times each optimizer ran since the last call.
+        fn take(&self) -> (u64, u64) {
+            (
+                self.optimized.swap(0, Ordering::Relaxed),
+                self.physically_planned.swap(0, Ordering::Relaxed),
+            )
+        }
+    }
+
+    impl OptimizerRule for PlanningWatch {
+        fn name(&self) -> &str {
+            "planning_watch"
+        }
+
+        fn rewrite(
+            &self,
+            plan: LogicalPlan,
+            _config: &dyn OptimizerConfig,
+        ) -> Result<Transformed<LogicalPlan>, DataFusionError> {
+            self.optimized.fetch_add(1, Ordering::Relaxed);
+            Ok(Transformed::no(plan))
+        }
+    }
+
+    impl PhysicalOptimizerRule for PlanningWatch {
+        fn optimize(
+            &self,
+            plan: Arc<dyn ExecutionPlan>,
+            _config: &ConfigOptions,
+        ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+            self.physically_planned.fetch_add(1, Ordering::Relaxed);
+            Ok(plan)
+        }
+
+        fn name(&self) -> &str {
+            "planning_watch"
+        }
+
+        fn schema_check(&self) -> bool {
+            true
+        }
+    }
+
+    /// A selection whose filters rule out every superfile is answered as no
+    /// rows before the optimizer or the physical planner sees it; a selection
+    /// a superfile can match is optimized and planned as before.
+    #[test]
+    fn a_ruled_out_selection_is_neither_optimized_nor_planned() {
+        let conn = connect("memory://").expect("connect");
+        let watch = Arc::new(PlanningWatch::default());
+        let budget = &conn.inner.connection_memory_budget;
+        let spill = conn.inner.sql_spill.as_deref();
+        let built = sql_session_context(budget, spill).expect("build");
+        built.add_optimizer_rule(Arc::clone(&watch) as Arc<dyn OptimizerRule + Send + Sync>);
+        let state = SessionStateBuilder::new_from_existing(built.state())
+            .with_physical_optimizer_rule(
+                Arc::clone(&watch) as Arc<dyn PhysicalOptimizerRule + Send + Sync>
+            )
+            .build();
+        conn.inner.sql_session_template.build_from(state);
+        let field = Field::new("n", DataType::Int64, false);
+        let values = Int64Array::from((0..WATCHED_ROWS).collect::<Vec<_>>());
+        one_column_table(&conn, "numbers", field, Arc::new(values));
+
+        let ruled_out = conn
+            .query_sql(&format!(
+                "SELECT n FROM numbers WHERE n > {PAST_EVERY_WATCHED_ROW} ORDER BY n LIMIT {WATCHED_LIMIT}"
+            ))
+            .expect("ruled out");
+        assert_eq!(n_rows(&ruled_out), 0);
+        assert_eq!(watch.take(), (0, 0), "answered with no planning");
+
+        let matched = conn
+            .query_sql(&format!("SELECT n FROM numbers WHERE n = {A_WATCHED_ROW}"))
+            .expect("matched");
+        assert_eq!(n_rows(&matched), 1);
+        let (optimized, physically_planned) = watch.take();
+        assert!(optimized > 0, "a matching selection is optimized");
+        assert!(physically_planned > 0, "a matching selection is planned");
     }
 
     /// One `Int64` cell, the first column of the first row `sql` returns.
