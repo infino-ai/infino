@@ -32,6 +32,8 @@ GROUP BY o.team, h.service
 ORDER BY hits DESC;
 ```
 
+The search functions are `bm25_search`, `bm25_search_fields`, `vector_search`, `hybrid_search`,
+`token_match` and `exact_match`, and the whole statement reads one pinned snapshot of the data.
 `:q` is the question's embedding. Run it with `db.query_sql(...)` in Python. With a search engine,
 a vector database and a warehouse, the same question is several calls that the agent stitches
 together in its own code.
@@ -517,29 +519,6 @@ The battery emits both arms — the same query through the index lookup and thro
   aggregate fully answered by the table's statistics never scans at all.
 
 </details>
-
-## Hybrid Search
-
-The combination of SQL and search functions makes it simpler to express complex queries.
-`bm25_search`, `bm25_search_fields`, `vector_search`, `hybrid_search`, `token_match`, and
-`exact_match` are SQL table-valued functions that let search results compose as ordinary SQL tables. 
-
-The ranked result sets are relations so operations like retrieval, filters, joins,
-and aggregation compose in one statement against one pinned snapshot. 
-
-```sql
-SELECT   _id, title, score
-FROM     hybrid_search(                       -- FTS + vector, fused by RRF
-           'logs', 'body', 'disk full',       --   the text side
-           'embedding', :q, 50                --   the vector side, top 50
-         )
-WHERE    level = 'error'                      -- pushed-down filter
-  AND    ts > now() - interval '24 hours'     -- on the same pass
-ORDER BY score DESC                           -- one fused ranking
-LIMIT    10;
-```
-
-The join from a search to a second table, as in [the example at the top](#one-statement-the-whole-question), runs in the same statement.
 
 ## Limitations
 
