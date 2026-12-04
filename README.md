@@ -522,15 +522,37 @@ The battery emits both arms — the same query through the index lookup and thro
 
 ## Limitations
 
-- Tables are append-only and time-ordered. Updates are delete plus insert via tombstones, and
-  there are no cross-table transactions. This is not an OLTP store.
-- Writes go through a single writer slot, so there is one writer per table at a time. Readers
-  are unbounded and are never blocked.
-- The open-source engine is a library with a SQL and Arrow surface: no daemon, no REST endpoint,
-  and no cluster to operate. For a hosted service, [Infino Cloud](https://infino.ai/docs/cloud) runs the same engine
-  fully managed, with the same API; a program moves to it by changing its `connect` target.
+Each of these is a deliberate trade. The full list, with workarounds, is in
+[Tradeoffs](https://infino.ai/docs/tradeoffs).
 
-The crate is 0.x and the API can still move. The public surface is pinned by `public-api.txt`.
+- **Append-only, not an OLTP store.** Commits are immutable Parquet files, which is why
+  readers never block and any Parquet reader can open the data. Updates are delete plus
+  insert via tombstones, and there are no cross-table transactions. Keep high-rate row
+  mutations in your OLTP database and index what you search over here.
+- **One writer per table**, like Lucene's one `IndexWriter` per index. Readers are unbounded
+  and are never blocked. For many independent writers, use one table per tenant or source.
+- **Indexes live inside the file.** Any Parquet reader can read it, but a tool that rewrites
+  the file drops the indexes, so write through Infino.
+- **Linux and macOS.** There are no Windows builds yet; use WSL2 or Infino Cloud.
+- **A library, not a server.** The open-source engine has a SQL and Arrow surface: no daemon,
+  no REST endpoint, and no cluster to operate. For a hosted service,
+  [Infino Cloud](https://infino.ai/docs/cloud) runs the same engine fully managed, with the
+  same API; a program moves to it by changing its `connect` target.
+
+The crate is 0.x. A breaking change ships only in a new minor release, never in a patch: the
+public surface is pinned by `public-api.txt` and checked for breaking changes before each
+crate release ([versioning](docs/versioning.md)).
+
+## Integrations
+
+- [opensearch-infino](https://github.com/infino-ai/opensearch-infino): Infino as the storage
+  engine inside OpenSearch ([above](#inside-opensearch)).
+- [infino-mcp](https://github.com/infino-ai/infino-mcp), [infino-cli](https://github.com/infino-ai/infino-cli),
+  and [code-context](https://github.com/infino-ai/code-context): retrieval for AI agents and
+  coding assistants, from MCP clients or the shell.
+- DuckDB, pyarrow, and DataFusion read Infino tables as plain Parquet
+  ([Parquet interop](https://infino.ai/docs/guides/parquet-interop)).
+- Python, Node.js, and Rust bindings ([below](#documentation)).
 
 ## Documentation
 
@@ -538,6 +560,7 @@ Full documentation is at [infino.ai/docs](https://infino.ai/docs). Start here:
 
 - [Quickstart](https://infino.ai/docs/quickstart) — connect, create a table, run your first search
 - [Core concepts](https://infino.ai/docs/core-concepts) — one table, four ways to query it
+- [Tradeoffs](https://infino.ai/docs/tradeoffs) — where Infino fits, and what each limit buys
 - [Search guide](https://infino.ai/docs/guides/search) — full-text, vector, and hybrid retrieval
 - [Hybrid search on Parquet](https://infino.ai/docs/guides/hybrid-search-on-parquet) — BM25 and vector in one ranked pass over a Parquet file
 - [SQL reference](https://infino.ai/docs/sql-reference) — the search table-valued functions and how to combine them
