@@ -59,6 +59,10 @@ use infino::{
 
 /// Commits driven per partition-assignment scenario.
 const COMMITS_PER_TEST: usize = 3;
+/// Single-superfile commits that fold into one part: each commit folds the
+/// trailing parts no larger than what it gathers, so a power of two of them
+/// ends as one part.
+const COMMITS_FOLDING_TO_ONE_PART: usize = 4;
 /// Hash-partition bucket count for the multi-bucket fixture.
 const HASH_N_BUCKETS: u32 = 4;
 /// One-day partition granularity (seconds).
@@ -71,7 +75,7 @@ use tempfile::TempDir;
 
 #[test]
 fn default_strategy_is_ingestion_time_with_one_day_granularity() {
-    // Default = IngestionTime{granularity_secs: 86_400}. Three
+    // Default = IngestionTime{granularity_secs: 86_400}. Four
     // commits within the same day → manifest list has exactly one entry with
     // accumulated superfiles.
     let dir = TempDir::new().expect("tempdir");
@@ -80,7 +84,7 @@ fn default_strategy_is_ingestion_time_with_one_day_granularity() {
     let st = Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
         .expect("create");
 
-    for _i in 0..COMMITS_PER_TEST {
+    for _i in 0..COMMITS_FOLDING_TO_ONE_PART {
         let mut w = st.writer().expect("writer");
         w.append(&build_title_batch(&["x"])).expect("append");
         w.commit().expect("commit");
@@ -96,13 +100,17 @@ fn default_strategy_is_ingestion_time_with_one_day_granularity() {
         list_entries.len()
     );
     assert_eq!(
-        list_entries[0].n_superfiles, 3,
-        "after 3 single-superfile commits the part should hold 3 superfiles"
+        list_entries[0].n_superfiles, COMMITS_FOLDING_TO_ONE_PART as u64,
+        "after 4 single-superfile commits the part should hold 4 superfiles"
     );
     // The partition lives on each superfile entry: an 8-byte LE encoding of
     // the bucket (seconds/86400).
     let superfiles = m.get_all_superfiles();
-    assert_eq!(superfiles.len(), 3, "3 committed superfiles");
+    assert_eq!(
+        superfiles.len(),
+        COMMITS_FOLDING_TO_ONE_PART,
+        "4 committed superfiles"
+    );
     for sf in superfiles {
         assert_eq!(sf.partition_key.len(), 8);
     }
@@ -110,9 +118,9 @@ fn default_strategy_is_ingestion_time_with_one_day_granularity() {
 
 #[test]
 fn rewrite_path_produces_fresh_part_id_per_commit() {
-    // The "rewrite latest" path always emits a new
-    // `part_id` because each rewrite is a content-
-    // addressed new part. The PRIOR part becomes orphan
+    // Every commit writes the last part of the list, folded or
+    // fresh, and always under a new `part_id`: each rewrite is a
+    // content-addressed new part. A part it folds becomes orphan
     // (GC'd by compaction); the new part replaces it in the list.
     let dir = TempDir::new().expect("tempdir");
     let storage: Arc<dyn StorageProvider> =
@@ -129,7 +137,7 @@ fn rewrite_path_produces_fresh_part_id_per_commit() {
             let r = st.reader().expect("reader");
             let m = r.manifest();
             let list_entries = m.get_all_list_entries();
-            list_entries[0].part_id
+            list_entries.last().expect("a committed part").part_id
         };
         part_ids.push(m_id);
     }

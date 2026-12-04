@@ -183,6 +183,19 @@ pub(crate) const DEFAULT_VECTOR_INDEX_PREFIX: &str = "_vector_index";
 /// between attempts. A part past it is rebuilt on each attempt, as before.
 const REBUILT_PARTS_MAX_BYTES: usize = 256 * 1024 * 1024;
 
+/// How many times the superfiles a commit has gathered so far a trailing
+/// part may hold and still fold into the commit's part.
+///
+/// A commit adds its superfiles at the end of the part list and folds in
+/// each trailing part no larger than this times what it has gathered, so
+/// part sizes fall off geometrically toward the end of the list. At one,
+/// the parts behave like the digits of a binary counter: over n commits of
+/// one superfile each, every superfile entry is rewritten about log2(n)
+/// times and the list holds about log2(n) parts below the part caps. A
+/// larger ratio means fewer parts, which every list rewrite carries, at
+/// the cost of more entries rewritten per commit.
+const TAIL_PART_FOLD_RATIO: u64 = 1;
+
 /// One immutable point-in-time view of the supertable.
 ///
 /// **Construction is copy-on-write.** Adding a superfile via
@@ -1849,6 +1862,59 @@ impl ManifestSnapshot {
         }
     }
 
+    /// Index of the first of `parts`' trailing parts that a commit adding
+    /// `n_new` superfiles folds into one part with them, or `parts.len()`
+    /// when none folds.
+    ///
+    /// Walks back from the last part while each part holds no more than
+    /// [`TAIL_PART_FOLD_RATIO`] times the superfiles gathered so far, and the
+    /// folded part stays under both soft caps: the superfile-count target and
+    /// the compressed-size threshold. A part's summaries section counts
+    /// toward its size, since a rewrite re-encodes the section whole, and on
+    /// a wide table the section is most of the part's weight. Size matters
+    /// apart from count for vector tables: cell-packed entries carry fine
+    /// centroids, so a handful of entries can outweigh thousands of
+    /// scalar-only ones.
+    ///
+    /// Nor does a part fold whose rollups object this handle could not read:
+    /// rollups folded from what it sees would leave out the part's
+    /// superfiles, and the list-level pruner would drop the part where they
+    /// match.
+    fn tail_parts_to_fold(&self, parts: &[ManifestPartEntry], n_new: u64) -> usize {
+        let options = &self.superfile_list.options;
+        let mut fold_from = parts.len();
+        let mut n_gathered = n_new;
+        let mut bytes_gathered: u64 = 0;
+        while let Some(prev) = fold_from.checked_sub(1) {
+            let part = &parts[prev];
+            let section_bytes = part
+                .summaries
+                .as_ref()
+                .map_or(0, |section| section.size_bytes);
+            let part_bytes = part.size_bytes_compressed.saturating_add(section_bytes);
+            let n_folded = part.n_superfiles.saturating_add(n_gathered);
+            let bytes_folded = bytes_gathered.saturating_add(part_bytes);
+            if n_folded > options.target_superfiles_per_part
+                || bytes_folded >= options.part_size_threshold_bytes
+                || part.n_superfiles > n_gathered.saturating_mul(TAIL_PART_FOLD_RATIO)
+            {
+                break;
+            }
+            if part.rollups.is_unread() {
+                warn!(
+                    part_id = %part.part_id,
+                    "a trailing part's rollups could not be read; it is kept as it is, and the \
+                     new superfiles do not fold into it"
+                );
+                break;
+            }
+            fold_from = prev;
+            n_gathered = n_folded;
+            bytes_gathered = bytes_folded;
+        }
+        fold_from
+    }
+
     /// Move into objects of their own the rollups this manifest's list
     /// still carries inline past [`rollups::INLINE_ROLLUPS_MAX_BYTES`], and
     /// name each object in the list instead. Returns the objects by storage
@@ -2805,14 +2871,27 @@ impl ManifestSnapshot {
             })
             .collect::<Result<_, ManifestError>>()?;
 
-        // 3. One table-level lineage: new entries append to the last (latest)
-        //    part — rewriting it, or splitting into a fresh part when it would
-        //    exceed target_superfiles_per_part — while earlier parts carry over
-        //    unchanged (same content-hash + URI, no re-encode / PUT). When there
-        //    is no prior part, the new entries form the first one. The partition
-        //    tag stays on each entry (routing + zone-map input); it no longer
-        //    dictates part boundaries, so a query prunes parts by their
-        //    aggregates and filters the surviving entries by tag in memory.
+        // 3. One table-level lineage: the new entries join the end of the
+        //    part list. They fold together with the trailing parts no larger
+        //    than what is gathered so far ([`TAIL_PART_FOLD_RATIO`]) into one
+        //    rewritten part; every earlier part carries over unchanged (same
+        //    content-hash + URI, no re-encode / PUT). When nothing folds, the
+        //    new entries form a fresh part, which is also how the first part
+        //    of a table is made. The partition tag stays on each entry
+        //    (routing + zone-map input); it no longer dictates part
+        //    boundaries, so a query prunes parts by their aggregates and
+        //    filters the surviving entries by tag in memory.
+        //
+        //    Folding only parts no larger than the run keeps what a commit
+        //    writes in proportion to what it adds. Rewriting the latest part
+        //    whole at every commit, as the list once did up to the part
+        //    caps, made a commit that adds one superfile re-encode every
+        //    superfile of that part, so a run of small commits wrote bytes
+        //    in the square of their count. Here part sizes fall off
+        //    geometrically toward the end of the list, like the digits of a
+        //    binary counter: over n small commits each entry is rewritten
+        //    about log2(n) times, and the list grows by about log2(n) parts
+        //    between caps.
         // User tables persist membership in manifest parts. Hidden VectorCell
         // tables persist membership/routing in the slow-CAS blob instead, so
         // `None` skips part creation/rewrite entirely; the existing drain /
@@ -2823,107 +2902,70 @@ impl ManifestSnapshot {
             } else {
                 Some(self.get_all_list_entries())
             };
-        let latest_idx = list_entries.and_then(|entries| entries.len().checked_sub(1));
-        let mut out_list_entries: Vec<ManifestPartEntry> = Vec::new();
-        let mut parts_to_write: Vec<EncodedPart> = Vec::new();
-        let mut pending_new = list_entries
+        let prior_parts = list_entries.unwrap_or_default();
+        let pending_new = list_entries
             .map(|_| stamped_new_entries.to_vec())
             .unwrap_or_default();
-
-        for (i, entry) in list_entries.unwrap_or_default().iter().enumerate() {
-            if Some(i) != latest_idx || pending_new.is_empty() {
-                out_list_entries.push(entry.clone());
-                continue;
+        let mut parts_to_write: Vec<EncodedPart> = Vec::new();
+        let mut fold_from = prior_parts.len();
+        let mut folded: Vec<Arc<ManifestPart>> = Vec::new();
+        if !pending_new.is_empty() {
+            fold_from = self.tail_parts_to_fold(prior_parts, pending_new.len() as u64);
+            let loads = prior_parts[fold_from..]
+                .iter()
+                .map(|entry| self.get_part_by_id(entry.part_id))
+                .collect::<Vec<_>>();
+            for loaded in load_parts_bounded(loads).await {
+                folded.push(loaded?);
             }
-            let new_for_part = std::mem::take(&mut pending_new);
-            let combined_n = entry.n_superfiles + new_for_part.len() as u64;
-            // Freeze the latest part once it reaches either soft cap — the
-            // superfile-count target or the compressed-size threshold. Absorbing
-            // appends into an already-fat part re-encodes and re-PUTs its whole
-            // payload every commit (O(part bytes) commit cost, plus an orphaned
-            // part object per commit); splitting keeps prior parts immutable,
-            // which is the point of the part scheme. Size matters independently
-            // of count for vector tables: cell-packed entries carry fine
-            // centroids, so a handful of entries can outweigh thousands of
-            // scalar-only ones. The part's summaries section counts with it:
-            // a rewrite re-encodes the section whole, and on a wide table the
-            // section is most of the part's weight.
-            let section_bytes = entry
-                .summaries
-                .as_ref()
-                .map_or(0, |section| section.size_bytes);
-            let latest_at_size_cap = entry.size_bytes_compressed.saturating_add(section_bytes)
-                >= self.superfile_list.options.part_size_threshold_bytes;
-            let at_cap = combined_n > self.superfile_list.options.target_superfiles_per_part
-                || latest_at_size_cap;
             // A part whose summaries section this handle could not read is
-            // not rewritten either: its rebuilt section would record its
-            // superfiles as having no statistics, for good. It is kept as it
-            // is, section reference and all, and the new superfiles go to
-            // a part of their own. Nor is one whose rollups object this
-            // handle could not read: rollups folded from what it sees would
-            // leave out the part's earlier superfiles, and the list-level
-            // pruner would drop the part where they match.
-            let rollups_unread = entry.rollups.is_unread();
-            if rollups_unread {
-                warn!(
-                    part_id = %entry.part_id,
-                    "the latest part's rollups could not be read; the new superfiles go to a \
-                     part of their own"
-                );
-            }
-            let existing_part = if at_cap || rollups_unread {
-                None
-            } else {
-                Some(self.get_part_by_id(entry.part_id).await?)
-            };
-            // Reads every group of the part's section here, which the
-            // re-encode below would anyway.
-            let existing_part = existing_part.filter(|part| {
-                let readable = part
+            // not rewritten: its rebuilt section would record its superfiles
+            // as having no statistics, for good. It is kept as it is, section
+            // reference and all, with every part before it, and only the
+            // parts after it fold with the new superfiles. This reads every
+            // group of each folded part's section, which the re-encode below
+            // would anyway.
+            if let Some(unreadable) = folded.iter().rposition(|part| {
+                !part
                     .superfiles
                     .iter()
-                    .all(|superfile| superfile.scalar_stats.readable());
-                if !readable {
-                    warn!(
-                        part_id = %entry.part_id,
-                        "the latest part's summaries section could not be read; the new \
-                         superfiles go to a part of their own"
-                    );
-                }
-                readable
-            });
-            match existing_part {
-                None => {
-                    // Split: keep the existing part, emit a fresh part for the
-                    // new superfiles.
-                    out_list_entries.push(entry.clone());
-                    let (fresh_entry, fresh_encoded_part) =
-                        rebuild_part_and_entry(vec![], new_for_part, None, hidden_table)?;
-                    out_list_entries.push(fresh_entry);
-                    parts_to_write.push(fresh_encoded_part);
-                }
-                Some(existing_part) => {
-                    // Rewrite the latest part = its existing superfiles + the
-                    // new.
-                    let (rebuilt_entry, rebuilt_encoded_part) = rebuild_part_and_entry(
-                        existing_part.superfiles.clone(),
-                        new_for_part,
-                        Some(entry),
-                        hidden_table,
-                    )?;
-                    out_list_entries.push(rebuilt_entry);
-                    parts_to_write.push(rebuilt_encoded_part);
-                }
+                    .all(|superfile| superfile.scalar_stats.readable())
+            }) {
+                warn!(
+                    part_id = %folded[unreadable].part_id,
+                    "a trailing part's summaries section could not be read; it is kept as it \
+                     is, and the new superfiles do not fold into it"
+                );
+                folded.drain(..=unreadable);
+                fold_from += unreadable + 1;
             }
         }
-
-        // Cold start: no prior parts, so the new entries form the first part.
+        let mut out_list_entries: Vec<ManifestPartEntry> = prior_parts[..fold_from].to_vec();
         if !pending_new.is_empty() {
-            let (fresh_entry, fresh_encoded_part) =
-                rebuild_part_and_entry(vec![], pending_new, None, hidden_table)?;
-            out_list_entries.push(fresh_entry);
-            parts_to_write.push(fresh_encoded_part);
+            // One folded part keeps its aggregates and adds the new
+            // superfiles' to them; several are folded over again from every
+            // superfile, as a part rebuilt for a removal is.
+            let (old_superfiles, new_superfiles, base_part) = match folded.as_slice() {
+                [] => (vec![], pending_new, None),
+                [part] => (
+                    part.superfiles.clone(),
+                    pending_new,
+                    prior_parts.get(fold_from),
+                ),
+                parts => (
+                    vec![],
+                    parts
+                        .iter()
+                        .flat_map(|part| part.superfiles.iter().cloned())
+                        .chain(pending_new)
+                        .collect(),
+                    None,
+                ),
+            };
+            let (rebuilt_entry, rebuilt_encoded_part) =
+                rebuild_part_and_entry(old_superfiles, new_superfiles, base_part, hidden_table)?;
+            out_list_entries.push(rebuilt_entry);
+            parts_to_write.push(rebuilt_encoded_part);
         }
 
         // At this point, out_list_entries contains all new ManifestListEntries that will be written.
@@ -3287,8 +3329,9 @@ impl ManifestSnapshot {
         // the life of the writer.
         //
         // Carry forward only the tail the writer is about to touch. An
-        // append rewrites the newest part (and, across a split, the one
-        // before it), so the newest few cover the hot path with no refetch;
+        // append folds the trailing parts no larger than what it adds, most
+        // often none or the newest one, so the newest few cover the hot path
+        // with no refetch;
         // everything older is left out of the map entirely and reloads on
         // demand through `get_part_by_id`, which creates the cell and fills
         // it from the loader. Those reads hit the manifest disk cache, so
@@ -3603,9 +3646,9 @@ fn section_entries(
 /// parts are content-addressed, a cache hit can never be stale.
 /// Decoded manifest parts a commit carries into the next snapshot.
 ///
-/// An append rewrites the newest part, and a split also touches the one
-/// before it, so a small tail covers what the writer actually reads without
-/// a refetch. Older parts are dropped from the resident map and reload on
+/// An append folds the newest few parts at most, and most appends fold none
+/// or the newest one, so a small tail covers what the writer usually reads
+/// without a refetch. Older parts are dropped from the resident map and reload on
 /// demand; the alternative — keeping every live part — grows with the table
 /// on an append-only ingest, because nothing is ever removed from the live
 /// set and each decoded part holds its entries' inline open blobs.
@@ -6505,7 +6548,10 @@ mod tests {
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use dashmap::DashMap;
-    use datafusion::scalar::ScalarValue;
+    use datafusion::{
+        prelude::{col, lit},
+        scalar::ScalarValue,
+    };
     use tempfile::TempDir;
     use tokio::{runtime::Runtime, sync::OnceCell};
 
@@ -7443,6 +7489,9 @@ mod tests {
             test_helpers::slow_storage::SlowStorage,
         };
 
+        /// Superfiles the carry-forward test's list says each part holds: more
+        /// than the one its commit adds, so nothing folds.
+        const LISTED_SUPERFILES_PER_PART: u64 = 2;
         /// How long the dropped-load test holds the part's read open, so the
         /// test can drop the caller while the load is in flight.
         const DROPPED_LOAD_READ_DELAY: Duration = Duration::from_millis(50);
@@ -7718,7 +7767,13 @@ mod tests {
         async fn commit_carries_forward_only_a_bounded_tail_of_decoded_parts() {
             let n_parts = RESIDENT_PARTS_CARRIED_FORWARD * 3;
             let parts: Vec<ManifestPart> = (0..n_parts).map(|i| make_test_part(i as u8)).collect();
-            let (objects, entries) = encode_and_index(&parts);
+            let (objects, mut entries) = encode_and_index(&parts);
+            // The list says each part holds more superfiles than the commit
+            // adds, so the commit writes a part of its own and folds none:
+            // the parts before it stay what the carried tail holds.
+            for entry in &mut entries {
+                entry.n_superfiles = LISTED_SUPERFILES_PER_PART;
+            }
             let storage = Arc::new(CountingMockStorage::new(objects));
             let list = fresh_list(entries);
 
@@ -11087,15 +11142,17 @@ mod tests {
     #[tokio::test]
     async fn update_leaves_unchanged_parts_untouched() {
         // Start with three parts, two superfiles each, forming one table-level
-        // lineage in list order: [part_0, part_1, part_2]. New entries append to
-        // the LAST part (the latest), which here has room for one more superfile
-        // (target = 3, so 2 + 1 = 3 stays within target → rewrite, no split). We
-        // commit a single new superfile. After update ONLY the last part
+        // lineage in list order: [part_0, part_1, part_2]. New entries fold
+        // into the LAST part (the latest) when it holds no more superfiles
+        // than they bring and the sum stays within target (target = 4, so
+        // 2 + 2 = 4 → rewrite, no split; part_1 would make 6, so it stays).
+        // We commit two new superfiles. After update ONLY the last part
         // changes; the two earlier parts must carry over byte-for-byte — same
         // part_id, uri, and content_hash — and must NOT be re-emitted into
         // `parts_to_write` (no re-encode, no PUT).
         const SUPERFILES_PER_PART: u64 = 2;
-        const TARGET_SUPERFILES_PER_PART: u64 = 3;
+        const NEW_SUPERFILES: u64 = 2;
+        const TARGET_SUPERFILES_PER_PART: u64 = SUPERFILES_PER_PART + NEW_SUPERFILES;
 
         let (_dir, storage) = local_storage();
 
@@ -11226,11 +11283,14 @@ mod tests {
             inline_rollups_fit: Default::default(),
         });
 
-        // Commit one new superfile. Keep `new_entry` around — the second
+        // Commit two new superfiles. Keep `new_entry` around — the second
         // phase below removes it again.
         let new_entry = make_new_entry_hinted(140, 0);
         let (new_manifest, parts_to_write) = old_manifest
-            .update(from_ref(&new_entry), &[])
+            .update(
+                &[Arc::clone(&new_entry), make_new_entry_hinted(150, 0)],
+                &[],
+            )
             .await
             .expect("update");
         let list_entries = new_manifest.get_all_list_entries();
@@ -11274,11 +11334,11 @@ mod tests {
         assert_eq!(part1_after.n_superfiles, SUPERFILES_PER_PART);
 
         // The one re-emitted part is the rewritten last part: it now holds the
-        // original two superfiles plus the new one.
+        // original two superfiles plus the new ones.
         assert_eq!(
             parts_to_write[0].part.superfiles.len(),
-            (SUPERFILES_PER_PART + 1) as usize,
-            "rewritten last part should hold its 2 superfiles + the new one",
+            (SUPERFILES_PER_PART + NEW_SUPERFILES) as usize,
+            "rewritten last part should hold its 2 superfiles + the 2 new ones",
         );
         // And the original last part_id is gone from the list (it was
         // rewritten, not carried over).
@@ -11292,7 +11352,10 @@ mod tests {
             .iter()
             .find(|e| e.part_id != pw_a_old.part_id && e.part_id != pw_a_latest.part_id)
             .expect("rewritten last entry present after the add");
-        assert_eq!(rewritten_after.n_superfiles, SUPERFILES_PER_PART + 1);
+        assert_eq!(
+            rewritten_after.n_superfiles,
+            SUPERFILES_PER_PART + NEW_SUPERFILES
+        );
 
         // ---- Second phase: remove the superfile we just added --------
         //
@@ -11362,7 +11425,7 @@ mod tests {
     async fn update_rewrite_partition_within_target() {
         let mut base_opts =
             SupertableOptions::new(simple_schema(), vec![], vec![]).expect("valid options");
-        base_opts.target_superfiles_per_part = 3;
+        base_opts.target_superfiles_per_part = 4;
         let opts = Arc::new(base_opts);
 
         let (_dir, storage) = local_storage();
@@ -11449,9 +11512,9 @@ mod tests {
             inline_rollups_fit: Default::default(),
         });
 
-        // Add 1 new superfile to same partition (2 + 1 = 3, within target)
-        let new_entry = make_new_entry(75);
-        let new_entries = vec![new_entry];
+        // Add 2 new superfiles to same partition: the part holds no more than
+        // they bring, and 2 + 2 = 4 is within target, so it folds them in.
+        let new_entries = vec![make_new_entry(75), make_new_entry(80)];
 
         let (new_manifest, parts) = old_manifest
             .update(&new_entries, &[])
@@ -11463,14 +11526,14 @@ mod tests {
         assert_eq!(list_entries.len(), 1);
         assert_eq!(parts.len(), 1);
 
-        assert_eq!(list_entries[0].n_superfiles, 3);
+        assert_eq!(list_entries[0].n_superfiles, 4);
 
-        // Part should have all 3 superfiles combined
+        // Part should have all 4 superfiles combined
         let part = &parts[0];
-        assert_eq!(part.part.superfiles.len(), 3);
+        assert_eq!(part.part.superfiles.len(), 4);
         // Verify combined doc count
         let total_docs: u64 = part.part.superfiles.iter().map(|s| s.n_docs).sum();
-        assert_eq!(total_docs, 325); // 100 + 150 + 75
+        assert_eq!(total_docs, 405); // 100 + 150 + 75 + 80
     }
 
     #[tokio::test]
@@ -12050,12 +12113,13 @@ mod tests {
     #[tokio::test]
     async fn update_two_partitions_one_touched_exact_carry_over() {
         // One new entry is committed. Parts are a single table-level lineage, so
-        // it appends to the LAST existing part (the latest), which is rewritten;
-        // the earlier part carries over with the exact URI and content_hash that
-        // were written — no re-encode, no PUT.
+        // it folds into the LAST existing part (the latest, no larger than it),
+        // which is rewritten; the earlier part would take the folded part past
+        // the target of 2, so it carries over with the exact URI and
+        // content_hash that were written — no re-encode, no PUT.
         let mut base_opts =
             SupertableOptions::new(simple_schema(), vec![], vec![]).expect("valid options");
-        base_opts.target_superfiles_per_part = 3;
+        base_opts.target_superfiles_per_part = 2;
         let opts = Arc::new(base_opts);
 
         let (_dir, storage) = local_storage();
@@ -12588,12 +12652,14 @@ mod tests {
 
     #[tokio::test]
     async fn update_add_and_remove_in_same_partition() {
-        // One new superfile is added while one existing superfile is removed
-        // in the same partition. The resulting part should contain the
-        // surviving existing superfile plus the new one — not the removed one.
+        // Two new superfiles are added while one existing superfile is removed
+        // in the same partition. The part holds no more than they bring and
+        // 2 + 2 is within target, so they fold into it. The resulting part
+        // should contain the surviving existing superfile plus the new ones —
+        // not the removed one.
         let mut base_opts =
             SupertableOptions::new(simple_schema(), vec![], vec![]).expect("valid options");
-        base_opts.target_superfiles_per_part = 3;
+        base_opts.target_superfiles_per_part = 4;
         let opts = Arc::new(base_opts);
 
         let (_dir, storage) = local_storage();
@@ -12680,7 +12746,8 @@ mod tests {
         });
 
         let sf_new = make_new_entry(75);
-        let new_entries = vec![sf_new.clone()];
+        let sf_new_too = make_new_entry(80);
+        let new_entries = vec![sf_new.clone(), sf_new_too.clone()];
 
         let (new_manifest, parts) = old_manifest
             .update(&new_entries, from_ref(&sf_remove))
@@ -12688,11 +12755,12 @@ mod tests {
             .expect("update");
         let list_entries = new_manifest.get_all_list_entries();
 
-        // Net result: 1 list entry, 1 part — sf_keep + sf_new, sf_remove absent
+        // Net result: 1 list entry, 1 part — sf_keep + the new ones, sf_remove
+        // absent
         assert_eq!(list_entries.len(), 1);
         assert_eq!(parts.len(), 1);
-        assert_eq!(list_entries[0].n_superfiles, 2);
-        assert_eq!(parts[0].part.superfiles.len(), 2);
+        assert_eq!(list_entries[0].n_superfiles, 3);
+        assert_eq!(parts[0].part.superfiles.len(), 3);
 
         let ids: Vec<_> = parts[0]
             .part
@@ -12702,10 +12770,11 @@ mod tests {
             .collect();
         assert!(ids.contains(&sf_keep.superfile_id));
         assert!(ids.contains(&sf_new.superfile_id));
+        assert!(ids.contains(&sf_new_too.superfile_id));
         assert!(!ids.contains(&sf_remove.superfile_id));
 
         let total_docs: u64 = parts[0].part.superfiles.iter().map(|s| s.n_docs).sum();
-        assert_eq!(total_docs, 175); // 100 + 75
+        assert_eq!(total_docs, 255); // 100 + 75 + 80
     }
 
     #[tokio::test]
@@ -13606,6 +13675,80 @@ mod tests {
         let mut w = st.writer().expect("writer");
         w.append(&build_title_batch(titles)).expect("append");
         w.commit().expect("commit");
+    }
+
+    /// Updates of one row in the row-by-row test, each its own commit.
+    const ROW_UPDATES: usize = 256;
+    /// The title the row-by-row test's row holds; each update writes it again.
+    const CHURNED_TITLE: &str = "churned";
+
+    /// Updating one row again and again adds one superfile per update until
+    /// compaction merges them. Its commit folds the new superfile only with
+    /// the trailing parts no larger than what it gathers, so the superfile
+    /// entries all the commits encode grow as n log n rather than as the
+    /// square of the updates, the parts stay few, and every superfile stays
+    /// listed. Each commit once rewrote the newest part whole: the entries
+    /// encoded were the sum of 1 to n, 32,896 for these updates.
+    #[test]
+    fn row_by_row_updates_encode_entries_in_proportion_to_the_updates() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st =
+            Supertable::create(default_supertable_options().with_storage(storage)).expect("create");
+        commit_titles(&st, &[CHURNED_TITLE]);
+        let mut parts_seen: HashSet<ContentHash> = st
+            .inner()
+            .manifest
+            .load_full()
+            .get_all_list_entries()
+            .iter()
+            .map(|entry| entry.content_hash)
+            .collect();
+        let mut entries_encoded: u64 = 0;
+        for _ in 0..ROW_UPDATES {
+            let stats = st
+                .update(
+                    col("title").eq(lit(CHURNED_TITLE)),
+                    &build_title_batch(&[CHURNED_TITLE]),
+                )
+                .expect("update");
+            assert_eq!(stats.matched(), 1, "the row is found and replaced");
+            for entry in st.inner().manifest.load_full().get_all_list_entries() {
+                if parts_seen.insert(entry.content_hash) {
+                    entries_encoded += entry.n_superfiles;
+                }
+            }
+        }
+
+        let manifest = st.inner().manifest.load_full();
+        let superfiles = (ROW_UPDATES + 1) as u64;
+        let log2 = u64::from(superfiles.ilog2()) + 1;
+        assert!(
+            entries_encoded <= superfiles * log2,
+            "{entries_encoded} superfile entries encoded over {ROW_UPDATES} updates; at most \
+             {} expected",
+            superfiles * log2
+        );
+        let parts = manifest.get_all_list_entries();
+        assert!(
+            parts.len() as u64 <= log2,
+            "{} parts for {superfiles} superfiles; at most {log2} expected",
+            parts.len()
+        );
+        assert!(
+            parts
+                .windows(2)
+                .all(|pair| pair[0].n_superfiles > pair[1].n_superfiles),
+            "part sizes fall off toward the end of the list: {:?}",
+            parts.iter().map(|p| p.n_superfiles).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            parts.iter().map(|p| p.n_superfiles).sum::<u64>(),
+            superfiles,
+            "every superfile stays listed"
+        );
+        assert_eq!(ids(&manifest).len() as u64, superfiles);
     }
 
     /// A table whose superfiles span several manifest parts.

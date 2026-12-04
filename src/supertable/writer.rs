@@ -15572,25 +15572,15 @@ async fn write_superfile_list_with_threshold(
 }
 
 /// One attempt at the commit sequence: write superfile bytes
-/// → group new entries by partition → rewrite the latest part
-/// per touched partition (preserving untouched parts' URIs)
-/// → conditional pointer PUT. The retry loop in
+/// → fold the new entries with the trailing manifest parts no
+/// larger than they are into one rewritten part (earlier parts
+/// keep their URIs) → conditional pointer PUT. The retry loop in
 /// `persist_commit` wraps this to handle contention.
 ///
-/// **Partition-aware path.** Each commit's new superfiles are
-/// routed by `assign_partition` into per-partition groups.
-/// For each touched partition, the writer finds the latest
-/// existing part (if any), rebuilds it with the union of its
-/// existing superfiles + the new ones, and emits a new
-/// `ManifestPartEntry` that replaces the prior one (same
-/// `partition_key`, new `part_id` + content hash). Untouched
-/// partitions' list entries carry over verbatim — no
-/// re-encode, no PUT. A cold partition (no prior entry) gets
-/// a fresh part with just the new superfiles. The result: a
-/// single-partition commit rewrites exactly one part
-/// regardless of how many other partitions exist — the
-/// load-bearing property the part-reuse optimization relies
-/// on.
+/// Parts carry over verbatim unless the commit folds them or
+/// removes one of their superfiles: no re-encode, no PUT. So
+/// what a commit writes follows what it adds, not how many
+/// superfiles the table already lists.
 #[derive(Clone, Copy)]
 pub(crate) enum NewEntryBirthVersions {
     /// User append/update data is born in the manifest commit publishing it.
