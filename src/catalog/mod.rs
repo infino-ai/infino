@@ -80,7 +80,7 @@ use tokio::{
     sync::{Semaphore, SemaphorePermit},
 };
 use tracing::{Instrument, debug, info, warn};
-use uri::{Backend, parse_uri};
+use uri::{Backend, check_plain_http, parse_uri};
 
 /// Most `AND` / `OR` connectives allowed in one SQL statement or mutation predicate: past a few
 /// thousand, DataFusion's planner recursion overflows the stack and aborts. `IN (...)` is one
@@ -218,6 +218,7 @@ pub fn connect_with(
     options: ConnectOptions,
 ) -> Result<Connection, InfinoError> {
     let backend = parse_uri(uri.as_ref())?;
+    check_plain_http(&backend, options.allow_http)?;
     // A hosted (remote) target forwards over the wire — it never touches the
     // local storage path below.
     if matches!(backend, Backend::Remote { .. }) {

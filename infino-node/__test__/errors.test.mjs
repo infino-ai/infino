@@ -133,6 +133,14 @@ test("a zero or negative requestTimeoutMs is refused at connect", () => {
   }
 });
 
+test("plain http to a remote host needs allowHttp", () => {
+  // `.invalid` never resolves; connect does not touch the network.
+  const uri = "http://search.invalid:8080/yelp";
+  const e = throws(() => connect(uri, { apiKey: "test-key" }));
+  assert.match(e.message, /allow-http/);
+  connect(uri, { apiKey: "test-key", allowHttp: true });
+});
+
 // --- local path: untouched — no status, addon error rethrown as-is ---
 
 test("local duplicate createTable throws the addon error with no status", () => {

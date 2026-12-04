@@ -42,6 +42,7 @@ def connect(
     validate: bool | None = ...,
     api_key: str | None = ...,
     request_timeout: float | None = ...,
+    allow_http: bool | None = ...,
 ) -> Connection: ...
 
 def bench_serve_tcp(
