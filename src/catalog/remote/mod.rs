@@ -20,12 +20,32 @@ use std::{
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
+use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::hosted::{
+    FindOptions, LoadRequest, PromptCardsOptions, STATUS_ACCEPTED, SubAgentOptions,
+    TableCardOptions,
+};
 use crate::{
     Analyzer, ColumnIndex, IndexSpec, InfinoError, Supertable,
     supertable::schema::{TableSchema, change::SchemaPatch},
 };
+
+/// The route segment of the load operations.
+const LOAD_ROUTE: &str = "hydrate";
+
+/// Characters a table name sent as a path segment may not hold. Each would
+/// end the segment or change the path: the HTTP client reads `\` as `/`,
+/// and `%` could spell any of the others encoded.
+const PATH_BREAKING: [char; 5] = ['/', '\\', '?', '#', '%'];
+
+/// Names that are a path segment's own syntax, not a table: the client
+/// resolves them away, landing the request on another path.
+const DOT_SEGMENTS: [&str; 2] = [".", ".."];
+
+/// The separator of the names in a `tables` query parameter.
+const TABLES_SEPARATOR: char = ',';
 
 /// Environment variable consulted for the API key when `ConnectOptions` does
 /// not carry one.
@@ -346,6 +366,296 @@ impl RemoteCatalog {
         };
         read_schema_document("apply_schema", response)
     }
+
+    /// Send a request with a JSON answer: `method` to `url` with `query`,
+    /// carrying `body` as JSON when there is one. `op` labels the operation
+    /// in an error. The preview routes use GET and DELETE as well as POST
+    /// and never answer in Arrow, so they go through here rather than
+    /// [`post_json`](Self::post_json).
+    fn send(
+        &self,
+        op: &str,
+        method: &str,
+        url: &str,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Result<ureq::Response, InfinoError> {
+        let mut request = self
+            .agent
+            .request(method, url)
+            .set("Authorization", &self.bearer());
+        for (key, value) in query {
+            request = request.query(key, value);
+        }
+        map_send(
+            op,
+            match body {
+                Some(body) => request.send_json(body),
+                // A POST with nothing to send still says so: without a
+                // `Content-Length: 0` some front ends answer 411.
+                None if method == "POST" => request.send_bytes(&[]),
+                None => request.call(),
+            },
+        )
+    }
+
+    /// POST `body` to the agent route `op` and read its JSON answer.
+    ///
+    /// Every preview operation here returns the answer as the service sent
+    /// it. The typed methods on `Connection` read their types from it, and
+    /// the language bindings hand it on unchanged, so a field the service
+    /// adds reaches them without a new release.
+    fn agent_post(&self, op: &str, body: Value) -> Result<Value, InfinoError> {
+        read_json(op, self.send(op, "POST", &self.url(op), &[], Some(body))?)
+    }
+
+    /// `POST /v1/find`: the options' fields beside the three required ones.
+    pub(crate) fn find(
+        &self,
+        table: &str,
+        field: &str,
+        literal: &str,
+        options: &FindOptions,
+    ) -> Result<Value, InfinoError> {
+        let mut body = to_body("find", options)?;
+        body["table_name"] = json!(table);
+        body["field_name"] = json!(field);
+        body["literal"] = json!(literal);
+        self.agent_post("find", body)
+    }
+
+    /// `POST /v1/validate`.
+    pub(crate) fn validate(
+        &self,
+        table: &str,
+        field: &str,
+        statement: &str,
+        rows: &[Value],
+        question: Option<&str>,
+    ) -> Result<Value, InfinoError> {
+        let mut body = json!({
+            "table_name": table,
+            "field_name": field,
+            "statement": statement,
+            "rows": rows,
+        });
+        if let Some(question) = question {
+            body["question"] = json!(question);
+        }
+        self.agent_post("validate", body)
+    }
+
+    /// `POST /v1/join_keys`.
+    pub(crate) fn join_keys(&self, tables: &[&str]) -> Result<Value, InfinoError> {
+        self.agent_post("join_keys", json!({ "tables": tables }))
+    }
+
+    /// `GET /v1/table_card?table=`: one table's stored card.
+    pub(crate) fn table_card(
+        &self,
+        table: &str,
+        options: &TableCardOptions,
+    ) -> Result<Value, InfinoError> {
+        let numbers = [
+            ("whole", options.whole),
+            ("families", options.families),
+            ("limit", options.limit),
+        ]
+        .map(|(key, value)| (key, value.map(|n| n.to_string())));
+        let mut query = vec![("table", table)];
+        let texts = [
+            ("tier", options.tier.as_deref()),
+            ("question", options.question.as_deref()),
+            ("pattern", options.pattern.as_deref()),
+        ];
+        query.extend(texts.iter().filter_map(|(k, v)| v.map(|v| (*k, v))));
+        query.extend(
+            numbers
+                .iter()
+                .filter_map(|(k, v)| v.as_deref().map(|v| (*k, v))),
+        );
+        let url = self.url("table_card");
+        read_json(
+            "table_card",
+            self.send("table_card", "GET", &url, &query, None)?,
+        )
+    }
+
+    /// `GET /v1/table_card?tables=`: several tables' cards as prompt text.
+    /// The route takes the names comma-separated.
+    pub(crate) fn prompt_cards(
+        &self,
+        tables: &[&str],
+        options: &PromptCardsOptions,
+    ) -> Result<Value, InfinoError> {
+        // The query form cannot say "no tables", and a name holding the
+        // separator would read as two.
+        if tables.is_empty() {
+            return Err(InfinoError::Config(
+                "prompt_cards: name at least one table".to_string(),
+            ));
+        }
+        if let Some(name) = tables.iter().find(|t| t.contains(TABLES_SEPARATOR)) {
+            return Err(InfinoError::Config(format!(
+                "prompt_cards: {name:?} is not a table name"
+            )));
+        }
+        let tables = tables.join(&TABLES_SEPARATOR.to_string());
+        let mut query = vec![("tables", tables.as_str())];
+        if let Some(tier) = options.tier.as_deref() {
+            query.push(("tier", tier));
+        }
+        if let Some(question) = options.question.as_deref() {
+            query.push(("question", question));
+        }
+        if let Some(overview) = options.overview {
+            query.push(("overview", bool_str(overview)));
+        }
+        let url = self.url("table_card");
+        read_json(
+            "prompt_cards",
+            self.send("prompt_cards", "GET", &url, &query, None)?,
+        )
+    }
+
+    /// `POST /v1/sub_agent`: the options' fields beside the question.
+    pub(crate) fn sub_agent(
+        &self,
+        question: &str,
+        options: &SubAgentOptions,
+    ) -> Result<Value, InfinoError> {
+        let mut body = to_body("sub_agent", options)?;
+        body["question"] = json!(question);
+        self.agent_post("sub_agent", body)
+    }
+
+    /// `POST /v1/graph_expand`.
+    pub(crate) fn graph_expand(
+        &self,
+        table: &str,
+        rows: &[Value],
+        query: Option<&str>,
+        statement: Option<&str>,
+    ) -> Result<Value, InfinoError> {
+        let mut body = json!({ "table_name": table, "rows": rows });
+        if let Some(query) = query {
+            body["query"] = json!(query);
+        }
+        if let Some(statement) = statement {
+            body["statement"] = json!(statement);
+        }
+        self.agent_post("graph_expand", body)
+    }
+
+    /// `POST /v1/graph_facts`.
+    pub(crate) fn graph_facts(&self, sql: &str) -> Result<Value, InfinoError> {
+        self.agent_post("graph_facts", json!({ "sql": sql }))
+    }
+
+    /// `POST /v1/hydrate`: start a load. Returns the answer with its status:
+    /// a dry run is answered 200 and a started load 202, and the typed
+    /// method reads the answer by that.
+    pub(crate) fn load(&self, request: &LoadRequest) -> Result<(u16, Value), InfinoError> {
+        request.check_extra()?;
+        let body = to_body("load", request)?;
+        let url = self.url(LOAD_ROUTE);
+        let response = self.send("load", "POST", &url, &[], Some(body))?;
+        let status = response.status();
+        Ok((status, read_json("load", response)?))
+    }
+
+    /// `GET /v1/hydrate?table=`.
+    pub(crate) fn load_status(&self, table: &str) -> Result<Value, InfinoError> {
+        let url = self.url(LOAD_ROUTE);
+        let query = [("table", table)];
+        read_json(
+            "load_status",
+            self.send("load_status", "GET", &url, &query, None)?,
+        )
+    }
+
+    /// `GET /v1/hydrate?plan=`.
+    pub(crate) fn load_plan_status(&self, plan: &str) -> Result<Value, InfinoError> {
+        let url = self.url(LOAD_ROUTE);
+        let query = [("plan", plan)];
+        read_json(
+            "load_plan_status",
+            self.send("load_plan_status", "GET", &url, &query, None)?,
+        )
+    }
+
+    /// `DELETE /v1/hydrate?table=`. A load that was live answers 202 with
+    /// the load being cancelled; one that had ended answers 200 with no
+    /// body, its record cleared.
+    pub(crate) fn cancel_load(&self, table: &str) -> Result<Option<Value>, InfinoError> {
+        let url = self.url(LOAD_ROUTE);
+        let query = [("table", table)];
+        let response = self.send("cancel_load", "DELETE", &url, &query, None)?;
+        if response.status() == STATUS_ACCEPTED {
+            read_json("cancel_load", response).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// `POST /v1/hydrate/{database}/{table}/sync`, with no body.
+    ///
+    /// The table is a path segment here, and the HTTP client normalizes the
+    /// path it is given, so no name may be able to change it. Refused before
+    /// any request: an empty name, `.` and `..`, and a name holding `/`,
+    /// `\`, `?`, `#`, `%`, whitespace or a control character. What is left
+    /// is sent percent-encoded as one segment.
+    ///
+    /// The route answers 409 for a table that was not loaded with `sync`
+    /// and for one whose load or another pass is still running. Neither is
+    /// "already exists", which is what `status_to_error` reads a 409 as, so
+    /// it is the caller's [`InfinoError::Conflict`] here, as on
+    /// [`apply_schema`](Self::apply_schema).
+    pub(crate) fn sync(&self, table: &str, dry_run: bool) -> Result<Value, InfinoError> {
+        if table.is_empty()
+            || DOT_SEGMENTS.contains(&table)
+            || table
+                .chars()
+                .any(|c| PATH_BREAKING.contains(&c) || c.is_whitespace() || c.is_control())
+        {
+            return Err(InfinoError::Config(format!(
+                "sync: {table:?} is not a table name"
+            )));
+        }
+        let url = format!("{}/{}/sync", self.url(LOAD_ROUTE), path_segment(table));
+        let query = [("dry_run", bool_str(dry_run))];
+        let query: &[(&str, &str)] = if dry_run { &query } else { &[] };
+        match self.send("sync", "POST", &url, query, None) {
+            Ok(response) => read_json("sync", response),
+            Err(InfinoError::AlreadyExists(message)) => Err(InfinoError::Conflict(message)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// `name` as one URL path segment: every byte outside the unreserved set
+/// (letters, digits, `-`, `.`, `_`, `~`) percent-encoded, so nothing in it
+/// reads as path syntax.
+fn path_segment(name: &str) -> String {
+    name.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+/// A boolean as a query parameter.
+fn bool_str(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
+}
+
+/// A request's options as the JSON object its body starts from.
+fn to_body<T: Serialize>(op: &str, value: &T) -> Result<Value, InfinoError> {
+    serde_json::to_value(value)
+        .map_err(|e| InfinoError::Backend(format!("{op}: encoding the request: {e}")))
 }
 
 /// The hosted service builds only `standard` indexes. A service that does

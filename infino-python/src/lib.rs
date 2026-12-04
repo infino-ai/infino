@@ -29,7 +29,7 @@ use datafusion::logical_expr::Expr;
 use numpy::{IntoPyArray, PyArrayMethods};
 use pyo3::create_exception;
 use pyo3::exceptions::{
-    PyException, PyKeyError, PyNotImplementedError, PyRuntimeError, PyValueError,
+    PyException, PyKeyError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -37,6 +37,9 @@ use pyo3::types::{PyDict, PyList, PyModule};
 
 use infino::{
     Bm25FieldsOptions, Bm25SearchOptions, BoolMode, ColdFetchMode, CompactionSettings, ConnectOptions, FieldClause, GcError, IdempotencyToken, InfinoError as CoreError, Metric, OptimizeError, OptimizeOptions, RecalibratePolicy, ReindexError, ReindexMode, ReindexOptions as CoreReindexOptions, SchemaError as SchemaCause, SchemaPatch, Stemmer, Stopwords, TokenStatus, VectorFilter,
+};
+use infino::hosted::{
+    FindOptions, LoadRequest, PromptCardsOptions, SubAgentOptions, TableCardOptions,
 };
 // Vector tuning knobs are a diagnostic-wheel-only surface; the type is off
 // the engine's public API and reachable only under `infino/test-helpers`.
@@ -633,6 +636,278 @@ impl Connection {
     fn query_sql<'py>(&self, py: Python<'py>, sql: &str) -> PyResult<Bound<'py, PyAny>> {
         let batches = py.detach(|| self.inner.query_sql(sql)).map_err(py_err)?;
         batches_to_pyarrow_table(py, batches)
+    }
+
+    // --- Preview operations of Infino Cloud -------------------------------
+    //
+    // Experimental: the signatures may change. Each is available on an
+    // Infino Cloud connection only and raises `NotImplementedError` on a
+    // local one. Each returns the parsed JSON body of the service's answer
+    // as a `dict`, unchanged: fields this version does not name are kept and
+    // fields the service left out are absent.
+
+    /// Find every line of a full-text-indexed column that holds `literal`.
+    /// Experimental. Infino Cloud only; the account needs the agent APIs
+    /// enabled (the service answers 403 otherwise). The keyword options are
+    /// `projection`, `group_by`, `line_base`, `ignore_case`, `limit` and
+    /// `rerank` (a dict with `question` and optionally `k`).
+    #[pyo3(signature = (table, field, literal, **options))]
+    fn find<'py>(
+        &self,
+        py: Python<'py>,
+        table: &str,
+        field: &str,
+        literal: &str,
+        options: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options: FindOptions =
+            serde_json::from_value(options_json(py, options)?).map_err(bad_argument("find", options))?;
+        let found = py
+            .detach(|| self.inner.find_raw(table, field, literal, &options))
+            .map_err(py_err)?;
+        json_to_py(py, &found)
+    }
+
+    /// Ask whether `rows`, which `statement` returned, answer `question`.
+    /// Experimental. Infino Cloud only; the account needs the agent APIs
+    /// enabled (the service answers 403 otherwise).
+    #[pyo3(signature = (table, field, statement, rows, question=None))]
+    fn validate<'py>(
+        &self,
+        py: Python<'py>,
+        table: &str,
+        field: &str,
+        statement: &str,
+        rows: &Bound<'py, PyAny>,
+        question: Option<&str>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let rows = rows_from_py(py, rows)?;
+        let verdict = py
+            .detach(|| {
+                self.inner
+                    .validate_raw(table, field, statement, &rows, question)
+            })
+            .map_err(py_err)?;
+        json_to_py(py, &verdict)
+    }
+
+    /// Every join among `tables`, each as a predicate ready for `ON`.
+    /// Experimental. Infino Cloud only; the account needs the agent APIs
+    /// enabled (the service answers 403 otherwise).
+    fn join_keys<'py>(&self, py: Python<'py>, tables: Vec<String>) -> PyResult<Bound<'py, PyAny>> {
+        let names: Vec<&str> = tables.iter().map(String::as_str).collect();
+        let keys = py
+            .detach(|| self.inner.join_keys_raw(&names))
+            .map_err(py_err)?;
+        json_to_py(py, &keys)
+    }
+
+    /// Read one table's card: its schema with index roles, statistics and
+    /// sample rows. Experimental. Infino Cloud only; the account needs the
+    /// agent APIs enabled (the service answers 403 otherwise). The keyword
+    /// options are `tier`, `question`, `whole`, `families`, `pattern` and
+    /// `limit`.
+    #[pyo3(signature = (table, **options))]
+    fn table_card<'py>(
+        &self,
+        py: Python<'py>,
+        table: &str,
+        options: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options: TableCardOptions = serde_json::from_value(options_json(py, options)?)
+            .map_err(bad_argument("table_card", options))?;
+        let record = py
+            .detach(|| self.inner.table_card_raw(table, &options))
+            .map_err(py_err)?;
+        json_to_py(py, &record)
+    }
+
+    /// Render several tables' cards as one text for a prompt. Experimental.
+    /// Infino Cloud only; the account needs the agent APIs enabled (the
+    /// service answers 403 otherwise). The keyword options are `tier`,
+    /// `question` and `overview`.
+    #[pyo3(signature = (tables, **options))]
+    fn prompt_cards<'py>(
+        &self,
+        py: Python<'py>,
+        tables: Vec<String>,
+        options: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options: PromptCardsOptions = serde_json::from_value(options_json(py, options)?)
+            .map_err(bad_argument("prompt_cards", options))?;
+        let names: Vec<&str> = tables.iter().map(String::as_str).collect();
+        let cards = py
+            .detach(|| self.inner.prompt_cards_raw(&names, &options))
+            .map_err(py_err)?;
+        json_to_py(py, &cards)
+    }
+
+    /// Hand `question` to the service's retrieval sub-agent and get the
+    /// facts back. Each call runs a model loop billed to the account.
+    /// Experimental. Infino Cloud only; the account needs the agent APIs
+    /// enabled (the service answers 403 otherwise). The keyword options are
+    /// `table`, `tables`, `projection`, `k`, `answer`, `context`, `facts`,
+    /// `include_transcript`, `max_turns`, `max_wall_secs` and `playbook`.
+    #[pyo3(signature = (question, **options))]
+    fn sub_agent<'py>(
+        &self,
+        py: Python<'py>,
+        question: &str,
+        options: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options: SubAgentOptions = serde_json::from_value(options_json(py, options)?)
+            .map_err(bad_argument("sub_agent", options))?;
+        let answer = py
+            .detach(|| self.inner.sub_agent_raw(question, &options))
+            .map_err(py_err)?;
+        json_to_py(py, &answer)
+    }
+
+    /// Expand `rows` of `table` to the rows of other tables they point at.
+    /// Returns results only where the service has a graph for the database.
+    /// Experimental. Infino Cloud only; the account needs the agent APIs
+    /// enabled (the service answers 403 otherwise).
+    #[pyo3(signature = (table, rows, query=None, statement=None))]
+    fn graph_expand<'py>(
+        &self,
+        py: Python<'py>,
+        table: &str,
+        rows: &Bound<'py, PyAny>,
+        query: Option<&str>,
+        statement: Option<&str>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let rows = rows_from_py(py, rows)?;
+        let expansion = py
+            .detach(|| self.inner.graph_expand_raw(table, &rows, query, statement))
+            .map_err(py_err)?;
+        json_to_py(py, &expansion)
+    }
+
+    /// Run one SQL statement over `facts`, the facts the service's
+    /// knowledge graph holds. Returns rows only where the service has a
+    /// graph for the database. Experimental. Infino Cloud only; the account
+    /// needs the agent APIs enabled (the service answers 403 otherwise).
+    fn graph_facts<'py>(&self, py: Python<'py>, sql: &str) -> PyResult<Bound<'py, PyAny>> {
+        let facts = py
+            .detach(|| self.inner.graph_facts_raw(sql))
+            .map_err(py_err)?;
+        json_to_py(py, &facts)
+    }
+
+    /// Start a load: the service reads the files at the request's `source`
+    /// and writes their rows into a table. `request` is a dict in the
+    /// service's shape; only `source` is required. Experimental. Infino
+    /// Cloud only.
+    fn load<'py>(
+        &self,
+        py: Python<'py>,
+        request: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request: LoadRequest = serde_json::from_value(py_to_json(py, request)?)
+            .map_err(bad_argument("load", None))?;
+        let submitted = py
+            .detach(|| self.inner.load_raw(&request))
+            .map_err(py_err)?;
+        json_to_py(py, &submitted)
+    }
+
+    /// Where `table`'s load stands. Experimental. Infino Cloud only.
+    fn load_status<'py>(&self, py: Python<'py>, table: &str) -> PyResult<Bound<'py, PyAny>> {
+        let status = py
+            .detach(|| self.inner.load_status_raw(table))
+            .map_err(py_err)?;
+        json_to_py(py, &status)
+    }
+
+    /// Where the plan of a load that named no table stands. Experimental.
+    /// Infino Cloud only.
+    fn load_plan_status<'py>(&self, py: Python<'py>, plan: &str) -> PyResult<Bound<'py, PyAny>> {
+        let status = py
+            .detach(|| self.inner.load_plan_status_raw(plan))
+            .map_err(py_err)?;
+        json_to_py(py, &status)
+    }
+
+    /// Cancel `table`'s load when it is running, or clear its record when it
+    /// has ended. Returns the load being cancelled, or `None` when a record
+    /// was cleared. Experimental. Infino Cloud only.
+    fn cancel_load<'py>(&self, py: Python<'py>, table: &str) -> PyResult<Bound<'py, PyAny>> {
+        let cancelled = py
+            .detach(|| self.inner.cancel_load_raw(table))
+            .map_err(py_err)?;
+        // No body: the record of a load that had ended was cleared.
+        json_to_py(py, &cancelled.unwrap_or(serde_json::Value::Null))
+    }
+
+    /// Bring a table loaded with `sync` back in line with its source now.
+    /// With `dry_run`, report the files that changed and apply nothing.
+    /// Experimental. Infino Cloud only.
+    #[pyo3(signature = (table, dry_run=false))]
+    fn sync<'py>(
+        &self,
+        py: Python<'py>,
+        table: &str,
+        dry_run: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let pass = py
+            .detach(|| self.inner.sync_raw(table, dry_run))
+            .map_err(py_err)?;
+        json_to_py(py, &pass)
+    }
+}
+
+/// A Python object as JSON, through Python's own `json` module.
+fn py_to_json(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
+    let text: String = py.import("json")?.call_method1("dumps", (obj,))?.extract()?;
+    serde_json::from_str(&text).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+/// The service's answer as a Python object, through Python's `json` module:
+/// every field it carried and none added.
+fn json_to_py<'py>(py: Python<'py>, value: &serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
+    py.import("json")?
+        .call_method1("loads", (value.to_string(),))
+}
+
+/// A list of row dicts as JSON documents.
+fn rows_from_py(py: Python<'_>, rows: &Bound<'_, PyAny>) -> PyResult<Vec<serde_json::Value>> {
+    match py_to_json(py, rows)? {
+        serde_json::Value::Array(rows) => Ok(rows),
+        _ => Err(PyValueError::new_err("rows must be a list of dicts")),
+    }
+}
+
+/// A preview operation's keyword options as the JSON its options type reads.
+fn options_json(
+    py: Python<'_>,
+    options: Option<&Bound<'_, PyDict>>,
+) -> PyResult<serde_json::Value> {
+    match options {
+        Some(options) => py_to_json(py, options.as_any()),
+        None => Ok(serde_json::Value::Object(serde_json::Map::new())),
+    }
+}
+
+/// The error for an argument of `op` its type refuses. A keyword `op` does
+/// not take is a `TypeError`, as it is for any Python function; a value of
+/// the wrong kind, or a key a nested dict does not take, is a `ValueError`.
+fn bad_argument<'a>(
+    op: &'static str,
+    keywords: Option<&'a Bound<'_, PyDict>>,
+) -> impl Fn(serde_json::Error) -> PyErr + 'a {
+    move |e| {
+        let message = e.to_string();
+        let unknown = message
+            .strip_prefix("unknown field `")
+            .and_then(|rest| rest.split_once('`'))
+            .map(|(name, _)| name)
+            .filter(|name| keywords.is_some_and(|k| k.contains(name).unwrap_or(false)));
+        match unknown {
+            Some(name) => PyTypeError::new_err(format!(
+                "{op}() got an unexpected keyword argument '{name}'"
+            )),
+            None => PyValueError::new_err(format!("{op}: {message}")),
+        }
     }
 }
 
