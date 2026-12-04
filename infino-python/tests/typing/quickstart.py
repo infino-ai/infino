@@ -7,6 +7,8 @@ stubs drift from the surface or lose their `Literal` constraints. The
 if a `Literal` silently widens to plain `str`.
 """
 
+from typing import Any
+
 import pyarrow as pa
 
 import infino
@@ -87,6 +89,26 @@ def repairs() -> None:
     report: infino.ReindexReport = docs.reindex(infino.ReindexOptions(mode="reanalyze"))
     unrepairable: list[str] = report.unrepairable_columns
     _ = (current, [p.superfile_id for p in plan], unrepairable)
+
+
+def hosted_preview() -> None:
+    db = infino.connect("https://api.example.com/mydb", api_key="ik_example")
+    found: dict[str, Any] = db.find("code", "content", "x1", projection=["path"], limit=2)
+    verdict: dict[str, Any] = db.validate("code", "content", "SELECT 1", [{"path": "a"}], "q")
+    keys: dict[str, Any] = db.join_keys(["logs", "issues"])
+    card: dict[str, Any] = db.table_card("issues", tier="enriched", limit=5)
+    cards: dict[str, Any] = db.prompt_cards(["issues", "logs"], overview=True)
+    answer: dict[str, Any] = db.sub_agent("why?", table="logs", k=2)
+    reached: dict[str, Any] = db.graph_expand("issues", [{"_id": "1"}], query="q")
+    facts: dict[str, Any] = db.graph_facts("SELECT subject FROM facts")
+    load: dict[str, Any] = db.load({"source": {"kind": "prefix", "prefix": "staged/"}})
+    status: dict[str, Any] = db.load_status("t")
+    plan: dict[str, Any] = db.load_plan_status("plan-1")
+    cancelled: dict[str, Any] | None = db.cancel_load("t")
+    synced: dict[str, Any] = db.sync("t", dry_run=True)
+    db.find("code", "content", "x1", limit="2")  # type: ignore[arg-type]
+    _ = (found, verdict, keys, card, cards, answer, reached, facts, load, status, plan)
+    _ = (cancelled, synced)
 
 
 def rejects_invalid_literals() -> None:

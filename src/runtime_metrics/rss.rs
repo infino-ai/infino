@@ -25,8 +25,14 @@ use std::{
 
 use tracing::debug;
 
-/// Force the global allocator (mimalloc, default-on) to return freed-but-
-/// retained arenas to the OS. No-op when mimalloc is not the global allocator.
+/// Force the global allocator to return memory it has freed to the OS.
+///
+/// With mimalloc (default-on) this frees the calling thread's empty pages
+/// and purges every arena, which holds the pages any thread has already
+/// given back. Empty pages another live thread still holds stay with it
+/// until that thread collects them. Without mimalloc on glibc (the
+/// language bindings), `malloc_trim` returns the free memory of every
+/// heap. A no-op on any other allocator.
 pub fn purge_allocator() {
     #[cfg(all(not(miri), feature = "mimalloc"))]
     {
@@ -34,6 +40,20 @@ pub fn purge_allocator() {
         // at any time; `true` forces a synchronous collection that
         // releases deferred pages back to the OS.
         unsafe { libmimalloc_sys::mi_collect(true) };
+    }
+    #[cfg(all(
+        not(miri),
+        not(feature = "mimalloc"),
+        target_os = "linux",
+        target_env = "gnu"
+    ))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: glibc's `malloc_trim` is thread-safe, takes no pointer
+        // and only releases memory no allocation holds.
+        unsafe { malloc_trim(0) };
     }
 }
 

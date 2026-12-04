@@ -120,7 +120,7 @@ use crate::{
             bm25,
             builder::{FrozenLanes, FtsBuilder, LaneView, TermHeadSink},
             reader::{ColumnLengthStats, ColumnMeta, FtsReader},
-            reorder::{BisectParams, ForwardIndex, bisect_order_reported},
+            reorder::{BisectParams, ForwardIndex, bisect_order_reported, orient_shorter_first},
             sorted_merge::SortedInput,
         },
         id_space::{FtsDocId, RowId},
@@ -554,6 +554,34 @@ struct ReorderPlan {
     /// Documents reordered together. Fewer than the merge holds means the
     /// merge is reordered in runs of this many, each independently.
     chunk_docs: usize,
+}
+
+/// Each output row's token count, summed over the full-text columns,
+/// saturating at `u32::MAX`.
+fn merged_row_lengths(
+    readers: &[(Arc<SuperfileReader>, Option<Arc<RoaringBitmap>>)],
+    rows_by_blob: &[Vec<Option<RowId>>],
+    n_fts_columns: u32,
+    n_out_docs: u32,
+) -> Result<Vec<u32>, BuildError> {
+    let mut lengths = vec![0u32; n_out_docs as usize];
+    for ((reader, _), rows) in readers.iter().zip(rows_by_blob) {
+        let fts = reader.fts().expect("checked by the caller");
+        for col in 0..n_fts_columns {
+            let dls = fts.read_doc_lengths(col).map_err(|e| {
+                BuildError::Io(Error::other(format!(
+                    "fts merge column {col}: read doc-lengths failed: {e}"
+                )))
+            })?;
+            for (d, &len) in dls.iter().enumerate() {
+                if let Some(row) = rows.get(d).copied().flatten() {
+                    let total = &mut lengths[row.get() as usize];
+                    *total = total.saturating_add(len);
+                }
+            }
+        }
+    }
+    Ok(lengths)
 }
 
 /// How to reorder this merge, or `None` if there is nothing to group by.
@@ -3443,6 +3471,9 @@ impl SuperfileBuilder {
             return Ok(None);
         };
         let terms_per_doc = plan.terms_per_doc;
+        // Read only once a reorder is admitted: a merge that keeps arrival
+        // order never needs them, and they cost a pass over every FTS column.
+        let row_lengths = merged_row_lengths(readers, &rows_by_blob, n_fts_columns, n_out_docs)?;
 
         // The stretch of output rows each input covers, so a run of documents
         // reads only the inputs it actually holds and the postings are read
@@ -3585,7 +3616,9 @@ impl SuperfileBuilder {
                     .entered();
                     let fwd = ForwardIndex::from_docs(&docs);
                     drop(docs);
-                    let (run_order, report) = bisect_order_reported(&fwd, BisectParams::default());
+                    let (mut run_order, report) =
+                        bisect_order_reported(&fwd, BisectParams::default());
+                    orient_shorter_first(&mut run_order, &row_lengths[first_row..past_row]);
                     let total = report.total();
                     bisect_span.record("reference", report.reference);
                     bisect_span.record("pool_threads", report.pool_threads);
@@ -5987,8 +6020,8 @@ fn adapt_batch(
 /// `{"name":"<escaped>","field_id":<n>,"tokenizer":"standard","k1":<f>,"b":<f>}`.
 /// `field_id` is the column's stable id, omitted when the builder's
 /// schema was never stamped; readers then resolve the column by name.
-/// `tokenizer` names the column's base analyzer, `standard` or
-/// `keyword`. A reader that does not know the name refuses the file, so
+/// `tokenizer` names the column's base analyzer, `standard`, `keyword` or
+/// `pattern`. A reader that does not know the name refuses the file, so
 /// it never queries terms split a different way. A stopword set and a
 /// stemmer ride as
 /// `"stopwords"` / `"stemmer"`, each emitted only when set; the reader
@@ -6975,6 +7008,24 @@ mod tests {
             ),
             "body records its filters: {s}"
         );
+    }
+
+    /// A reader that does not know `pattern` must refuse the file, not read
+    /// the column as `standard`, so the name is recorded.
+    #[test]
+    fn fts_columns_json_records_a_pattern_column_by_name() {
+        let cols = vec![
+            FtsConfig::new("host").analyzer(Analyzer::Pattern),
+            FtsConfig::new("tag").analyzer(Analyzer::Keyword),
+        ];
+        let s = fts_columns_json(&cols, |_| None);
+        assert!(
+            s.contains(
+                r#"{"name":"host","tokenizer":"pattern","k1":1.2,"b":0.75,"analysis_revision":1}"#
+            ),
+            "{s}"
+        );
+        assert!(s.contains(r#""name":"tag","tokenizer":"keyword""#), "{s}");
     }
 
     /// The stored field appears only on index-only columns, and a mixed
@@ -8352,6 +8403,139 @@ mod tests {
         assert!(reorder_plan(1_000, 0, None).is_none());
     }
 
+    /// Documents the oriented merge keeps: enough for five levels of the
+    /// bisection's splits.
+    const ORIENTED_SURVIVORS: u64 = 32 * crate::superfile::fts::posting::BLOCK_LEN as u64;
+    /// Documents in each of the two inputs the reordered input is merged
+    /// from: together past the size at which a merge chooses an order.
+    const ORIENTED_FIRST_INPUTS: u64 = 2_600;
+    /// Rows of the reordered input deleted before it is merged again.
+    const ORIENTED_DELETED: u64 = 1_200;
+    /// Filler words a document may carry beyond its title or body, so the
+    /// documents' lengths vary from one to the next.
+    const ORIENTED_MAX_FILLER: u64 = 12;
+    /// Distinct body words the oriented corpus shares, so the body column
+    /// carries terms the bisection can group by.
+    const ORIENTED_BODY_WORDS: u64 = 50;
+    /// SplitMix64's multipliers, which scatter consecutive ids into
+    /// unrelated filler counts.
+    const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+    const SPLITMIX_MIX: u64 = 0xbf58_476d_1ce4_e5b9;
+
+    /// Filler words a document carries in one column: a hash of its id
+    /// and the column, so lengths vary independently of the topics the
+    /// bisection groups by and of each other.
+    fn oriented_filler(id: u64, column: u64) -> String {
+        let mut h = id.wrapping_mul(SPLITMIX_GAMMA) ^ column;
+        h ^= h >> 31;
+        h = h.wrapping_mul(SPLITMIX_MIX);
+        h ^= h >> 29;
+        (0..h % ORIENTED_MAX_FILLER)
+            .map(|w| format!("f{column}x{w}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Walk the bisection tree over `lengths`, in stored order, and check
+    /// that every split it made puts its shorter half, by mean, first.
+    /// Returns the total length.
+    fn assert_shorter_half_first(lengths: &[u64], at: usize, depth: u32) -> u64 {
+        if crate::superfile::fts::reorder::is_leaf(lengths.len(), depth) {
+            return lengths.iter().sum();
+        }
+        let mid = crate::superfile::fts::reorder::split_point(lengths.len());
+        let left = assert_shorter_half_first(&lengths[..mid], at, depth + 1);
+        let right = assert_shorter_half_first(&lengths[mid..], at + mid, depth + 1);
+        let (left_n, right_n) = (mid as u128, (lengths.len() - mid) as u128);
+        assert!(
+            u128::from(left) * right_n <= u128::from(right) * left_n,
+            "split of {} docs at doc {at}: the first half (total {left}) is longer on \
+             average than the second (total {right})",
+            lengths.len()
+        );
+        left + right
+    }
+
+    /// A merge that chooses its own order lays out every split of it with
+    /// the shorter documents first, measured across every full-text column
+    /// and read through the doc map of a reordered input with deletions.
+    /// The stored doc lengths are in the order the blob keeps its
+    /// documents, so walking them checks the orientation the merge wrote,
+    /// and the lengths it oriented by having been mapped to the right rows.
+    #[test]
+    fn a_reordered_merge_puts_the_shorter_half_first_at_every_split() {
+        let opts = BuilderOptions::new(
+            schema_with_fts(),
+            "doc_id",
+            vec![
+                FtsConfig::new("title").positions(true),
+                FtsConfig::new("body"),
+            ],
+            vec![],
+        );
+        let schema = opts.schema.clone();
+        let input = |lo: u64, hi: u64| {
+            let bytes = corpus_input(
+                &opts,
+                &schema,
+                lo,
+                hi,
+                |i| format!("{} {}", reorder_corpus_title(i), oriented_filler(i, 0)),
+                |i| {
+                    format!(
+                        "body b{} {}",
+                        i % ORIENTED_BODY_WORDS,
+                        oriented_filler(i, 1)
+                    )
+                },
+            );
+            Arc::new(SuperfileReader::open(Bytes::from(bytes)).expect("open an input"))
+        };
+
+        // The first merge stores its documents under an order of its own, so
+        // its blob ids do not run with its rows.
+        let (reordered, _) = SuperfileBuilder::build_from_readers_fts_merge(&[
+            (input(0, ORIENTED_FIRST_INPUTS), None),
+            (
+                input(ORIENTED_FIRST_INPUTS, 2 * ORIENTED_FIRST_INPUTS),
+                None,
+            ),
+        ])
+        .expect("first merge");
+        let reordered = Arc::new(SuperfileReader::open(Bytes::from(reordered)).expect("open"));
+        assert!(
+            reordered.fts().expect("fts").has_doc_map(),
+            "the first merge must reorder for its input to be a reordered one"
+        );
+
+        let kept = 2 * ORIENTED_FIRST_INPUTS - ORIENTED_DELETED;
+        let lo = 2 * ORIENTED_FIRST_INPUTS;
+        let deleted: RoaringBitmap = (0..ORIENTED_DELETED as u32).collect();
+        let inputs = [
+            (Arc::clone(&reordered), Some(Arc::new(deleted))),
+            (input(lo, lo + ORIENTED_SURVIVORS - kept), None),
+        ];
+        let (merged, _) =
+            SuperfileBuilder::build_from_readers_fts_merge(&inputs).expect("second merge");
+        let merged = SuperfileReader::open(Bytes::from(merged)).expect("open merged");
+        let fts = merged.fts().expect("merged fts");
+        assert!(fts.has_doc_map(), "the second merge must choose an order");
+
+        let mut lengths = vec![0u64; ORIENTED_SURVIVORS as usize];
+        for column in 0..fts.fts_columns().count() as u32 {
+            let stored = fts.read_doc_lengths(column).expect("doc-lengths");
+            assert_eq!(
+                stored.len(),
+                lengths.len(),
+                "column {column}: one length per doc"
+            );
+            for (total, &len) in lengths.iter_mut().zip(stored.iter()) {
+                *total += u64::from(len);
+            }
+        }
+        assert_shorter_half_first(&lengths, 0, 0);
+    }
+
     /// One document of the reordering corpus: drawn from a few
     /// vocabularies and interleaved, so no input is a single topic and
     /// arrival order groups nothing. The pair "t0 t1" recurs, giving a
@@ -8537,10 +8721,25 @@ mod tests {
         lo: u64,
         hi: u64,
     ) -> Vec<u8> {
+        corpus_input(opts, schema, lo, hi, reorder_corpus_title, |i| {
+            format!("body {i}")
+        })
+    }
+
+    /// One superfile of ids `lo..hi`, its title and body drawn from the
+    /// given functions of the id.
+    fn corpus_input(
+        opts: &BuilderOptions,
+        schema: &Arc<Schema>,
+        lo: u64,
+        hi: u64,
+        title: impl Fn(u64) -> String,
+        body: impl Fn(u64) -> String,
+    ) -> Vec<u8> {
         let mut b = SuperfileBuilder::new(opts.clone()).expect("new SuperfileBuilder");
         let ids: Vec<u64> = (lo..hi).collect();
-        let titles: Vec<String> = ids.iter().map(|&i| reorder_corpus_title(i)).collect();
-        let bodies: Vec<String> = ids.iter().map(|&i| format!("body {i}")).collect();
+        let titles: Vec<String> = ids.iter().map(|&i| title(i)).collect();
+        let bodies: Vec<String> = ids.iter().map(|&i| body(i)).collect();
         let batch = RecordBatch::try_new(
             schema.clone(),
             vec![

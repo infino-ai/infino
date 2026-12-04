@@ -104,7 +104,10 @@ use crate::{
             candidate::{CandidatePlan, CandidateScope},
             df_object_store::{EXACT_MERGE_GAP_BYTES, merged_within},
             dispatch::{ReplanFuture, fanout_with_ordered, tombstone_deny_set},
-            exec::metered_exec::MeteredExec,
+            exec::{
+                fields_exec::Bm25FieldsTable, fts_exec::Bm25Table, hybrid_exec::HybridSearchTable,
+                match_exec::MatchTable, metered_exec::MeteredExec, vector_exec::VectorSearchTable,
+            },
             read_ahead::BUDGET_SHARE_PERCENT,
             superfile_reader::superfile_reader,
             vector::row_id_from_manifest_entry,
@@ -126,9 +129,8 @@ where
     traced_tvf_rows(span, search, RecordBatch::num_rows)
 }
 
-/// [`traced_tvf`] for a search whose output counts its rows through `rows`:
-/// one that comes out as several batches, one per superfile, records their
-/// sum.
+/// [`traced_tvf`] for a search that reports its row count through `rows`,
+/// such as a streamed match that returns the rows it sent.
 pub(crate) fn traced_tvf_rows<T, F>(
     span: Span,
     search: F,
@@ -283,6 +285,23 @@ pub(crate) fn scope_to_call(
         inner: provider,
         plan,
     }))
+}
+
+/// The table a search table function's scan reads, when `provider` is one
+/// of the search functions' providers (the scan [`scope_to_call`] plans).
+pub(crate) fn searched_reader(provider: &dyn TableProvider) -> Option<&SupertableReader> {
+    let reader = if let Some(table) = provider.downcast_ref::<Bm25Table>() {
+        &table.reader
+    } else if let Some(table) = provider.downcast_ref::<MatchTable>() {
+        &table.reader
+    } else if let Some(table) = provider.downcast_ref::<Bm25FieldsTable>() {
+        &table.reader
+    } else if let Some(table) = provider.downcast_ref::<VectorSearchTable>() {
+        &table.reader
+    } else {
+        &provider.downcast_ref::<HybridSearchTable>()?.reader
+    };
+    Some(reader)
 }
 
 /// One search table-function call with a scan of its own; built by
@@ -2469,8 +2488,8 @@ fn take_prefetch_fallbacks() -> u64 {
 /// pool, or with no prefetch stream through `source`, as does a decode that
 /// reads outside it. The prefetch is reserved from `budget` (at most
 /// [`BUDGET_SHARE_PERCENT`] of it, as the scan's read-ahead), and streams
-/// without room there; without room in the cache's write queue it is fetched
-/// but not cached.
+/// without room there; without room under the cache's write-behind cap it is
+/// fetched but not cached.
 async fn take_prefetched(
     reader: &SuperfileReader,
     source: Source,
@@ -2957,6 +2976,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        runtime_bridge::shared_io_runtime,
         storage::{LocalFsStorageProvider, StorageProvider},
         superfile::{
             builder::{BuilderOptions, FtsConfig, SuperfileBuilder, VectorConfig},
@@ -2966,6 +2986,7 @@ mod tests {
         },
         supertable::{
             Supertable, SupertableOptions,
+            manifest::term_index::{STORAGE_PREFIX, slice_uri},
             query::{fts::TIE_NARROW_BATCH, read_ahead::fixture::Superfile},
             reader_cache::{
                 ColdFetchMode, DiskCacheConfig, DiskCacheStore,
@@ -4501,8 +4522,8 @@ mod tests {
 
     /// A take reserves its prefetch from the connection's budget and gives it
     /// back when done; with no room there it streams instead. With no room
-    /// in the cache's write queue it still prefetches. The same rows either
-    /// way.
+    /// under the cache's write-behind cap it still prefetches. The same rows
+    /// either way.
     #[tokio::test]
     async fn a_take_without_room_streams_the_same_rows() {
         let source = Superfile::new(titled_superfile_bytes(), false);
@@ -4543,7 +4564,7 @@ mod tests {
         assert_eq!(take(Arc::clone(&full)).await, batch);
         assert_eq!(full.peak(), 0, "no room in the budget: nothing reserved");
 
-        source.keeps.store(false, Ordering::Relaxed);
+        source.has_room.store(false, Ordering::Relaxed);
         let roomy = ConnectionMemoryBudget::measured();
         assert_eq!(take(Arc::clone(&roomy)).await, batch);
         assert!(roomy.peak() > 0, "no room in the cache: still prefetched");
@@ -4989,7 +5010,8 @@ mod tests {
         assert!(after_first > 0, "the first take reads storage");
         assert_eq!(take(), first);
         // The FTS subsection is read through, never kept, by design; what the
-        // take read is kept.
+        // take read is kept. Only superfile reads are counted: with no metadata
+        // disk cache, a fresh handle reads the term index from storage again.
         let reader = open().reader().expect("reader");
         let entry = &reader.manifest().superfiles[0];
         let (fts_at, fts_len) = entry
@@ -4997,8 +5019,13 @@ mod tests {
             .as_ref()
             .and_then(|o| o.fts)
             .expect("an FTS subsection");
+        let superfile = entry.storage_path();
+        assert!(
+            !recording.ranges_of_since(&superfile, 0).is_empty(),
+            "the first take reads the superfile by range"
+        );
         let outside: Vec<Range<u64>> = recording
-            .ranges_since(after_first)
+            .ranges_of_since(&superfile, after_first)
             .into_iter()
             .filter(|r| r.start < fts_at || r.end > fts_at + fts_len)
             .collect();
@@ -5007,6 +5034,120 @@ mod tests {
             Vec::<Range<u64>>::new(),
             "the second take reads nothing again"
         );
+    }
+
+    /// Rows of the table whose term index slice is over the small-slice size.
+    const LARGE_SLICE_ROWS: usize = 30_000;
+    /// The size up to which a checked term index slice is read whole.
+    const SMALL_SLICE_BYTES_PINNED: u64 = 256 * 1024;
+    /// Spreads each row's own word over many values, so no two rows share it.
+    const WORD_SPREAD: usize = 7919;
+    /// Rows that also hold [`RARE_WORD`].
+    const RARE_ROWS: [usize; 2] = [7, 20_000];
+    /// A word only [`RARE_ROWS`] hold.
+    const RARE_WORD: &str = "needle";
+
+    /// A search on a table whose term index slice is over the small-slice size
+    /// reads it by range, and answers right.
+    #[test]
+    fn a_search_reads_a_large_term_index_slice_by_range() {
+        // One commit of rows that each hold two words no other row holds, so
+        // its term index slice is far over the small-slice size; two rows also
+        // hold a rare word. No disk cache, the default.
+        //  - a search for the rare word, and one for a row's own word, return
+        //    exactly the rows that hold it;
+        //  - no read of a slice over the small-slice size covers all of it, and
+        //    the first search makes no whole GET of one (the second reuses the
+        //    slice, which reads it whole in the background).
+        // This test pins the ranged slice read under a real search, where the
+        // index's runs and level heads choose the superfiles it reads.
+        let storage_dir = TempDir::new().expect("storage tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let titles: Vec<String> = (0..LARGE_SLICE_ROWS)
+            .map(|i| match RARE_ROWS.contains(&i) {
+                true => format!("row{i} word{} {RARE_WORD}", i * WORD_SPREAD),
+                false => format!("row{i} word{}", i * WORD_SPREAD),
+            })
+            .collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let producer =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&local)))
+                .expect("create producer");
+        let mut w = producer.writer().expect("writer");
+        w.append(&build_title_batch(&refs)).expect("append");
+        w.commit().expect("commit");
+        drop(producer);
+
+        let recording = RecordingStorage::over(local);
+        let table = Supertable::open(
+            default_supertable_options()
+                .with_storage(Arc::clone(&recording) as Arc<dyn StorageProvider>),
+        )
+        .expect("open");
+        let search = |word: &str| -> Vec<String> {
+            let batches = table
+                .reader()
+                .expect("reader")
+                .bm25_search(
+                    "title",
+                    word,
+                    10,
+                    Bm25SearchOptions::new(),
+                    Some(&["title"]),
+                )
+                .expect("bm25");
+            let mut found: Vec<String> = batches
+                .iter()
+                .flat_map(|b| {
+                    let column = b.column_by_name("title").expect("title");
+                    let titles = column
+                        .as_any()
+                        .downcast_ref::<LargeStringArray>()
+                        .expect("large string titles");
+                    (0..titles.len()).map(|i| titles.value(i).to_string())
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        let mut rare: Vec<String> = RARE_ROWS.iter().map(|&i| titles[i].clone()).collect();
+        rare.sort();
+        assert_eq!(search(RARE_WORD), rare);
+        // Taken before the second search, whose reuse of the slice reads it
+        // whole in the background.
+        let whole_reads = recording.gets();
+        assert_eq!(search("row123"), vec![titles[123].clone()]);
+
+        let reader = table.reader().expect("reader");
+        let index = shared_io_runtime()
+            .block_on(reader.manifest().term_index())
+            .expect("term index")
+            .expect("a term index");
+        let large: HashMap<String, u64> = index
+            .root()
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.slices)
+            .filter(|slice| slice.len > SMALL_SLICE_BYTES_PINNED)
+            .map(|slice| (slice_uri(&slice.content_hash), slice.len))
+            .collect();
+        assert!(!large.is_empty(), "a slice over the small-slice size");
+        let reads = recording.ranges_containing(&format!("{STORAGE_PREFIX}slice-"));
+        assert!(
+            reads.iter().any(|(uri, _)| large.contains_key(uri)),
+            "a large slice read by range"
+        );
+        for (uri, range) in &reads {
+            if let Some(&len) = large.get(uri) {
+                assert!(range.end - range.start < len, "{uri} read whole: {range:?}");
+            }
+        }
+        let whole: Vec<&String> = whole_reads
+            .iter()
+            .filter(|uri| large.contains_key(*uri))
+            .collect();
+        assert!(whole.is_empty(), "large slices read whole: {whole:?}");
     }
 
     #[test]

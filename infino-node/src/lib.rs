@@ -46,6 +46,9 @@ use napi_derive::napi;
 use datafusion::common::DFSchema;
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::Expr;
+use infino::hosted::{
+    FindOptions, LoadRequest, PromptCardsOptions, SubAgentOptions, TableCardOptions,
+};
 use infino::{
     Bm25FieldsOptions, Bm25SearchOptions, BoolMode, ColdFetchMode, CompactionSettings, GcError, IdempotencyToken, InfinoError, Metric, OptimizeError, OptimizeOptions as InfinoOptimizeOptions, RecalibratePolicy, ReindexError, ReindexMode, ReindexOptions as InfinoReindexOptions, SchemaPatch, Stemmer, Stopwords, TokenStatus,
 };
@@ -53,6 +56,12 @@ use infino::{
 // ---------------------------------------------------------------------------
 // Error mapping
 // ---------------------------------------------------------------------------
+
+/// The rows a JSON array text carries.
+fn parse_rows(rows_json: &str) -> Result<Vec<serde_json::Value>> {
+    serde_json::from_str::<Vec<serde_json::Value>>(rows_json)
+        .map_err(|e| Error::new(Status::InvalidArg, format!("rows: {e}")))
+}
 
 /// Map a core [`InfinoError`] to a JS error, mirroring the Python
 /// bindings' grouping: not-found vs. bad-argument vs. runtime, plus the
@@ -63,12 +72,6 @@ use infino::{
 //
 // TODO: refine into distinct JS `Error` subclasses once the surface settles,
 // matching Python's `InfinoError` base + `ConnectionMemoryBudgetError`.
-/// The rows a JSON array text carries.
-fn parse_rows(rows_json: &str) -> Result<Vec<serde_json::Value>> {
-    serde_json::from_str::<Vec<serde_json::Value>>(rows_json)
-        .map_err(|e| Error::new(Status::InvalidArg, format!("rows: {e}")))
-}
-
 fn map_err(e: InfinoError) -> Error {
     match e {
         InfinoError::NotFound(m) => Error::new(Status::GenericFailure, format!("NotFound: {m}")),
@@ -895,8 +898,10 @@ struct FtsDecl {
 #[napi(object)]
 #[derive(Clone, Default)]
 pub struct FtsOptions {
-    /// Base tokenizer: `"standard"` (the default) or `"keyword"`, which
-    /// keeps each value as one whole term.
+    /// Base tokenizer: `"standard"` (the default); `"keyword"`, which
+    /// keeps each value as one whole term; or `"pattern"`, which splits at
+    /// every run of characters outside `[A-Za-z0-9_]` and lowercases, as
+    /// Lucene's pattern tokenizer with its default `\W+` does.
     pub analyzer: Option<String>,
     /// Remove this column's stopwords — the very common words whose
     /// presence says almost nothing about what a document is about.
@@ -1203,6 +1208,183 @@ impl Connection {
         let batches = self.inner.query_sql(&sql).map_err(map_err)?;
         batches_to_ipc(&batches)
     }
+
+    // --- Preview operations of Infino Cloud -------------------------------
+    //
+    // Experimental: the signatures may change. Each is available on an
+    // Infino Cloud connection only and throws `Unsupported` on a local one.
+    // Options, rows and requests arrive as JSON text. Each answer leaves as
+    // the JSON text of the service's own body, unchanged: fields this version
+    // does not name are kept and fields the service left out are absent. The
+    // JS wrapper stringifies and parses.
+
+    /// Find every line of a full-text-indexed column that holds `literal`.
+    /// The account needs the agent APIs enabled (403 otherwise).
+    #[napi]
+    pub fn find(
+        &self,
+        table: String,
+        field: String,
+        literal: String,
+        options_json: String,
+    ) -> Result<String> {
+        let options: FindOptions =
+            serde_json::from_str(&options_json).map_err(bad_json("find options"))?;
+        let found = self
+            .inner
+            .find_raw(&table, &field, &literal, &options)
+            .map_err(map_err)?;
+        json_text(serde_json::to_string(&found))
+    }
+
+    /// Ask whether rows a statement returned answer a question. The account
+    /// needs the agent APIs enabled (403 otherwise).
+    #[napi]
+    pub fn validate(
+        &self,
+        table: String,
+        field: String,
+        statement: String,
+        rows_json: String,
+        question: Option<String>,
+    ) -> Result<String> {
+        let rows = parse_rows(&rows_json)?;
+        let verdict = self
+            .inner
+            .validate_raw(&table, &field, &statement, &rows, question.as_deref())
+            .map_err(map_err)?;
+        json_text(serde_json::to_string(&verdict))
+    }
+
+    /// Every join among `tables`, each as a predicate ready for `ON`. The
+    /// account needs the agent APIs enabled (403 otherwise).
+    #[napi]
+    pub fn join_keys(&self, tables: Vec<String>) -> Result<String> {
+        let names: Vec<&str> = tables.iter().map(String::as_str).collect();
+        let keys = self.inner.join_keys_raw(&names).map_err(map_err)?;
+        json_text(serde_json::to_string(&keys))
+    }
+
+    /// Read one table's card. The account needs the agent APIs enabled (403
+    /// otherwise).
+    #[napi]
+    pub fn table_card(&self, table: String, options_json: String) -> Result<String> {
+        let options: TableCardOptions =
+            serde_json::from_str(&options_json).map_err(bad_json("tableCard options"))?;
+        let record = self
+            .inner
+            .table_card_raw(&table, &options)
+            .map_err(map_err)?;
+        json_text(serde_json::to_string(&record))
+    }
+
+    /// Render several tables' cards as one text for a prompt. The account
+    /// needs the agent APIs enabled (403 otherwise).
+    #[napi]
+    pub fn prompt_cards(&self, tables: Vec<String>, options_json: String) -> Result<String> {
+        let options: PromptCardsOptions =
+            serde_json::from_str(&options_json).map_err(bad_json("promptCards options"))?;
+        let names: Vec<&str> = tables.iter().map(String::as_str).collect();
+        let cards = self
+            .inner
+            .prompt_cards_raw(&names, &options)
+            .map_err(map_err)?;
+        json_text(serde_json::to_string(&cards))
+    }
+
+    /// Hand a question to the service's retrieval sub-agent. Each call runs
+    /// a model loop billed to the account. The account needs the agent APIs
+    /// enabled (403 otherwise).
+    #[napi]
+    pub fn sub_agent(&self, question: String, options_json: String) -> Result<String> {
+        let options: SubAgentOptions =
+            serde_json::from_str(&options_json).map_err(bad_json("subAgent options"))?;
+        let answer = self
+            .inner
+            .sub_agent_raw(&question, &options)
+            .map_err(map_err)?;
+        json_text(serde_json::to_string(&answer))
+    }
+
+    /// Expand rows of `table` to the rows of other tables they point at.
+    /// Returns results only where the service has a graph for the database.
+    /// The account needs the agent APIs enabled (403 otherwise).
+    #[napi]
+    pub fn graph_expand(
+        &self,
+        table: String,
+        rows_json: String,
+        query: Option<String>,
+        statement: Option<String>,
+    ) -> Result<String> {
+        let rows = parse_rows(&rows_json)?;
+        let expansion = self
+            .inner
+            .graph_expand_raw(&table, &rows, query.as_deref(), statement.as_deref())
+            .map_err(map_err)?;
+        json_text(serde_json::to_string(&expansion))
+    }
+
+    /// Run one SQL statement over `facts`. Returns rows only where the
+    /// service has a graph for the database. The account needs the agent
+    /// APIs enabled (403 otherwise).
+    #[napi]
+    pub fn graph_facts(&self, sql: String) -> Result<String> {
+        let facts = self.inner.graph_facts_raw(&sql).map_err(map_err)?;
+        json_text(serde_json::to_string(&facts))
+    }
+
+    /// Start a load from a request in the service's shape.
+    #[napi]
+    pub fn load(&self, request_json: String) -> Result<String> {
+        let request: LoadRequest =
+            serde_json::from_str(&request_json).map_err(bad_json("load request"))?;
+        let submitted = self.inner.load_raw(&request).map_err(map_err)?;
+        json_text(serde_json::to_string(&submitted))
+    }
+
+    /// Where `table`'s load stands.
+    #[napi]
+    pub fn load_status(&self, table: String) -> Result<String> {
+        let status = self.inner.load_status_raw(&table).map_err(map_err)?;
+        json_text(serde_json::to_string(&status))
+    }
+
+    /// Where the plan of a load that named no table stands.
+    #[napi]
+    pub fn load_plan_status(&self, plan: String) -> Result<String> {
+        let status = self.inner.load_plan_status_raw(&plan).map_err(map_err)?;
+        json_text(serde_json::to_string(&status))
+    }
+
+    /// Cancel a running load, or clear the record of one that ended. The
+    /// answer is JSON `null` when a record was cleared.
+    #[napi]
+    pub fn cancel_load(&self, table: String) -> Result<String> {
+        let cancelled = self.inner.cancel_load_raw(&table).map_err(map_err)?;
+        json_text(serde_json::to_string(&cancelled))
+    }
+
+    /// Run a sync pass now on a table loaded with `sync`.
+    #[napi]
+    pub fn sync(&self, table: String, dry_run: Option<bool>) -> Result<String> {
+        let pass = self
+            .inner
+            .sync_raw(&table, dry_run.unwrap_or(false))
+            .map_err(map_err)?;
+        json_text(serde_json::to_string(&pass))
+    }
+}
+
+/// The `InvalidArg` error for JSON an argument's type refuses: a field it
+/// does not name, or a value of the wrong kind.
+fn bad_json(what: &'static str) -> impl Fn(serde_json::Error) -> Error {
+    move |e| Error::new(Status::InvalidArg, format!("{what}: {e}"))
+}
+
+/// The service's answer as the JSON text handed to the JS wrapper.
+fn json_text(text: serde_json::Result<String>) -> Result<String> {
+    text.map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
 }
 
 /// A single-table handle. Reports its native size to V8 like [`Connection`].

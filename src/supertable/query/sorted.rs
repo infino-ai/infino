@@ -51,7 +51,7 @@ use crate::{
     InfinoError,
     runtime_bridge::run_on_pool,
     runtime_metrics::op_stats::timed_section,
-    superfile::{SuperfileReader, fts::tokenize::STANDARD_TOKENIZER, range::KeyKind},
+    superfile::{SuperfileReader, range::KeyKind},
     supertable::{
         error::QueryError,
         handle::{Supertable, SupertableReader},
@@ -63,7 +63,7 @@ use crate::{
             exec::common::resolve_hits_named,
             provider::{flatten_or_eq, read_column, scalar_distinct},
             skip::ColumnTypeGuard,
-            text_match::{TextMatchMode, text_match_call},
+            text_match::{TextMatchCall, TextMatchMode, text_match_call},
         },
         reader_cache::disk::ForegroundQueryGuard,
         tombstones::SidecarCache,
@@ -454,11 +454,15 @@ impl SupertableReader {
         conjunct: &Expr,
         files: &[Arc<SuperfileEntry>],
     ) -> Option<Vec<u64>> {
-        let (column, query, mode) = text_match_call(conjunct)?;
+        let TextMatchCall {
+            column,
+            query,
+            mode,
+            analyzer,
+        } = text_match_call(conjunct)?;
         let tokens = query.tokens();
         let manifest = self.manifest();
-        if tokens.is_empty()
-            || manifest.try_fts_tokenizer_for(&column)?.name() != STANDARD_TOKENIZER
+        if tokens.is_empty() || manifest.try_fts_tokenizer_for(&column)?.name() != analyzer.as_str()
         {
             return None;
         }
