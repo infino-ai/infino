@@ -2269,6 +2269,27 @@ fn zero_request_timeout_is_refused_at_connect() {
     );
 }
 
+/// Plain `http://` to a remote host is refused at connect unless the caller
+/// opts in with `with_allow_http`.
+#[test]
+fn http_to_remote_host_needs_allow_http() {
+    // `.invalid` never resolves; connect does not touch the network.
+    let uri = "http://search.invalid:8080/mydb";
+    let refused = infino::connect_with(uri, ConnectOptions::new().with_api_key(KEY));
+    assert!(
+        matches!(&refused, Err(InfinoError::Backend(m)) if m.contains("allow-http")),
+        "got {:?}",
+        refused.err()
+    );
+    let allowed = infino::connect_with(
+        uri,
+        ConnectOptions::new()
+            .with_api_key(KEY)
+            .with_allow_http(true),
+    );
+    assert!(allowed.is_ok(), "got {:?}", allowed.err());
+}
+
 /// Collect the sorted, deduped `<op>` segment from each `/v1/<op>/…` path.
 fn path_segments(paths: impl Iterator<Item = String>) -> Vec<String> {
     let mut segs: Vec<String> = paths

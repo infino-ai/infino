@@ -571,7 +571,7 @@ pub struct ConnectOptions {
     /// from connecting to the last byte of the answer. Default 620000.
     pub request_timeout_ms: Option<f64>,
     /// Allow a hosted connect target over plaintext `http://` to a remote
-    /// host (default `false`: only localhost). The API key is then sent
+    /// host (default `false`: only loopback). The API key is then sent
     /// unencrypted.
     pub allow_http: Option<bool>,
 }

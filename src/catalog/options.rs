@@ -256,9 +256,10 @@ impl ConnectOptions {
 
     /// Allow a hosted connect target over plaintext `http://` to any host,
     /// such as `http://search.internal:8080/<db>` on a private network.
-    /// Default `false`: `http://` is only accepted for `localhost` and
-    /// `127.0.0.1`, and a remote host must use `https://`. When set, the API
-    /// key is sent unencrypted, so only use it on a network you trust.
+    /// Default `false`: `http://` is only accepted for loopback (`localhost`,
+    /// `127.x`, `[::1]`), and a remote host must use `https://`. When set,
+    /// the API key and data are sent unencrypted, so only use it on a network
+    /// you trust.
     /// Ignored by `https://` and local backends. Chainable.
     pub fn with_allow_http(mut self, allow: bool) -> Self {
         self.allow_http = allow;

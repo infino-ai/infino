@@ -257,7 +257,7 @@ fn cold_fetch_from_str(s: &str) -> PyResult<ColdFetchMode> {
 /// ambient-credential object storage.
 ///
 /// `allow_http=True` allows a hosted target over plaintext `http://` to any
-/// host (by default only `localhost` and `127.0.0.1`). The API key is then
+/// host (by default only loopback: `localhost`, `127.x`, `[::1]`). The API key is then
 /// sent unencrypted, so only use it on a network you trust.
 ///
 /// `request_timeout` (seconds, a hosted connection only) is the deadline of
