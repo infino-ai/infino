@@ -30,7 +30,6 @@ use crate::{runtime_metrics::io::UsageMeter, utils::trace::record};
 
 /// Azure Blob-backed `StorageProvider`. Cheap to clone; the inner
 /// `MicrosoftAzure` shares its HTTP client across clones.
-#[derive(Debug)]
 pub struct AzureStorageProvider {
     container: String,
     prefix: String,
@@ -38,6 +37,18 @@ pub struct AzureStorageProvider {
     /// How a delete is issued when the credentials are a SAS; `None` deletes through `store`.
     sas_delete: Option<SasDelete>,
     meter: Arc<UsageMeter>,
+}
+
+/// Written by hand to leave `store` out: its own `Debug` prints the credentials it was built
+/// with, an account key or a SAS among them.
+impl fmt::Debug for AzureStorageProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AzureStorageProvider")
+            .field("container", &self.container)
+            .field("prefix", &self.prefix)
+            .field("sas_delete", &self.sas_delete)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AzureStorageProvider {
@@ -730,6 +741,12 @@ mod tests {
     /// The signature inside [`DIRECTORY_SAS`], which no error may show.
     const SAS_SIGNATURE: &str = "secretSig";
 
+    /// The query parameter a SAS carries its signature in, which no error may show either.
+    const SAS_SIGNATURE_PARAM: &str = "sig=";
+
+    /// An endpoint for a provider that is built and never sends a request.
+    const UNCALLED_ENDPOINT: &str = "http://127.0.0.1:1";
+
     /// The service's answer to a batch signed by a directory SAS, and to any refused request here.
     const REFUSAL_BODY: &str = "<Error><Code>AuthenticationFailed</Code>\
         <AuthenticationErrorDetail>Signed Directory Depth Invalid</AuthenticationErrorDetail></Error>";
@@ -1120,6 +1137,49 @@ mod tests {
         let shown = format!("{raw} {raw:?} {per_blob:?}");
         assert!(shown.contains("Signed Directory Depth Invalid"), "{shown}");
         assert!(!shown.contains(SAS_SIGNATURE), "{shown}");
+    }
+
+    /// A delete that never reaches the service (nothing listens at the endpoint) is transient,
+    /// and its error does not show the SAS, though the request's URL carries it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_under_a_sas_that_cannot_connect_hides_the_sas() {
+        // A port nothing listens on: bound for its number, then closed.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        drop(listener);
+        let endpoint = RecordingEndpoint {
+            url,
+            requests: Arc::default(),
+        };
+        let provider = sas_provider(&endpoint);
+
+        let err = provider
+            .delete_once("data/seg.parquet")
+            .await
+            .expect_err("nothing answers");
+        assert!(matches!(err, StorageError::TransientExhausted { .. }));
+
+        let path = provider.path("data/seg.parquet").expect("path");
+        let per_blob = provider.sas_delete.as_ref().expect("per blob");
+        let raw = per_blob.delete(&path).await.expect_err("nothing answers");
+        assert!(matches!(raw, ObjError::Generic { .. }), "{raw:?}");
+        let shown = format!("{err} {err:?} {raw} {raw:?}");
+        assert!(!shown.contains(SAS_SIGNATURE), "{shown}");
+        assert!(!shown.contains(SAS_SIGNATURE_PARAM), "{shown}");
+    }
+
+    /// A provider's `Debug` shows where it stores, and none of its credentials: the store's own
+    /// `Debug` would print the SAS.
+    #[test]
+    fn a_provider_s_debug_hides_its_credentials() {
+        let endpoint = RecordingEndpoint {
+            url: UNCALLED_ENDPOINT.to_string(),
+            requests: Arc::default(),
+        };
+        let shown = format!("{:?}", sas_provider(&endpoint));
+        assert!(shown.contains(SAS_CONTAINER), "{shown}");
+        assert!(!shown.contains(SAS_SIGNATURE), "{shown}");
+        assert!(!shown.contains(SAS_SIGNATURE_PARAM), "{shown}");
     }
 
     /// A fault of the service's own is transient, as the store's is.
