@@ -570,6 +570,10 @@ pub struct ConnectOptions {
     /// Deadline for each request on a hosted connection, in milliseconds,
     /// from connecting to the last byte of the answer. Default 620000.
     pub request_timeout_ms: Option<f64>,
+    /// Allow a hosted connect target over plaintext `http://` to a remote
+    /// host (default `false`: only localhost). The API key is then sent
+    /// unencrypted.
+    pub allow_http: Option<bool>,
 }
 
 /// Tuning for `optimize`; all fields optional (omitted ⇒ engine default).
@@ -1062,6 +1066,9 @@ pub fn connect(env: Env, uri: String, options: Option<ConnectOptions>) -> Result
             }
             if let Some(key) = o.api_key {
                 opts = opts.with_api_key(key);
+            }
+            if let Some(v) = o.allow_http {
+                opts = opts.with_allow_http(v);
             }
             if let Some(ms) = o.request_timeout_ms {
                 let timeout = Duration::try_from_secs_f64(ms / 1000.0)

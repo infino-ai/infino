@@ -256,6 +256,10 @@ fn cold_fetch_from_str(s: &str) -> PyResult<ColdFetchMode> {
 /// credentials fail there. Omit all for local / `memory://` /
 /// ambient-credential object storage.
 ///
+/// `allow_http=True` allows a hosted target over plaintext `http://` to any
+/// host (by default only `localhost` and `127.0.0.1`). The API key is then
+/// sent unencrypted, so only use it on a network you trust.
+///
 /// `request_timeout` (seconds, a hosted connection only) is the deadline of
 /// each request, from connecting to the last byte of the answer; past it the
 /// call raises `UnavailableError`. The default, 620 s, is a little past the
@@ -274,7 +278,7 @@ fn cold_fetch_from_str(s: &str) -> PyResult<ColdFetchMode> {
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (uri, *, storage_options=None, cache_dir=None, cache_budget_bytes=None,
                     connection_memory_budget_bytes=None, cold_fetch_mode=None, validate=None,
-                    api_key=None, request_timeout=None))]
+                    api_key=None, request_timeout=None, allow_http=None))]
 fn connect(
     py: Python<'_>,
     uri: &str,
@@ -286,6 +290,7 @@ fn connect(
     validate: Option<bool>,
     api_key: Option<String>,
     request_timeout: Option<f64>,
+    allow_http: Option<bool>,
 ) -> PyResult<Connection> {
     // Opening a connection can touch object storage; release the GIL so
     // other Python threads run during the (blocking) I/O.
@@ -332,6 +337,10 @@ fn connect(
                     ))
                 })?;
             opts = opts.with_request_timeout(timeout);
+            has_options = true;
+        }
+        if let Some(v) = allow_http {
+            opts = opts.with_allow_http(v);
             has_options = true;
         }
         // Preserve the plain `connect(uri)` path when no options are set.

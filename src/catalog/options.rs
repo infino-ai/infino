@@ -102,6 +102,9 @@ pub struct ConnectOptions {
     /// the longest a hosted request can run (600 s). Ignored by local
     /// backends.
     pub(crate) request_timeout: Option<Duration>,
+    /// Allow a hosted connect target over plaintext `http://` to a remote
+    /// host. Default `false`: only loopback may use `http://`.
+    pub(crate) allow_http: bool,
     /// Test-only: wraps every storage provider the connection builds (the
     /// catalog root and each table's), so a test can slow or count reads.
     #[cfg(any(test, feature = "test-helpers"))]
@@ -251,6 +254,17 @@ impl ConnectOptions {
         self
     }
 
+    /// Allow a hosted connect target over plaintext `http://` to any host,
+    /// such as `http://search.internal:8080/<db>` on a private network.
+    /// Default `false`: `http://` is only accepted for `localhost` and
+    /// `127.0.0.1`, and a remote host must use `https://`. When set, the API
+    /// key is sent unencrypted, so only use it on a network you trust.
+    /// Ignored by `https://` and local backends. Chainable.
+    pub fn with_allow_http(mut self, allow: bool) -> Self {
+        self.allow_http = allow;
+        self
+    }
+
     /// The configured request deadline, if any (used by the hosted
     /// transport).
     #[cfg_attr(not(feature = "remote"), allow(dead_code))]
@@ -308,5 +322,11 @@ mod tests {
         let o = ConnectOptions::new().with_request_timeout(Duration::from_secs(30));
         assert_eq!(o.request_timeout(), Some(Duration::from_secs(30)));
         assert_eq!(ConnectOptions::new().request_timeout(), None);
+    }
+
+    #[test]
+    fn with_allow_http_round_trips() {
+        assert!(ConnectOptions::new().with_allow_http(true).allow_http);
+        assert!(!ConnectOptions::new().allow_http);
     }
 }

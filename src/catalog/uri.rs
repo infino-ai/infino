@@ -78,8 +78,9 @@ fn join_prefix(prefix: &str, segment: &str) -> String {
 /// `az://container/prefix` (also `azure://`), `gs://bucket/prefix`
 /// (also `gcs://`), `file://path`, a bare path (`./data`, `/abs/path`) →
 /// local filesystem, and `https://host/<database>` (or `http://` for a
-/// local endpoint) → a hosted-service connection.
-pub(crate) fn parse_uri(uri: &str) -> Result<Backend, InfinoError> {
+/// local endpoint, or any host when `allow_http` is set) → a hosted-service
+/// connection.
+pub(crate) fn parse_uri(uri: &str, allow_http: bool) -> Result<Backend, InfinoError> {
     if uri == "memory://" || uri == "memory:" || uri == "memory" {
         return Ok(Backend::Memory);
     }
@@ -135,14 +136,16 @@ pub(crate) fn parse_uri(uri: &str) -> Result<Backend, InfinoError> {
                 "remote URI missing host: {uri}"
             )));
         }
-        // A bearer credential must never travel in the clear: reject plaintext
-        // `http://` for any remote host. Loopback is the one exception, because
-        // the request never leaves the machine — this is what lets the SDK talk
-        // to a service on the same host over `http://127.0.0.1` (the hermetic
-        // test suite connects to a mock server exactly this way).
-        if is_http && !is_localhost(host) {
+        // A bearer credential must not travel in the clear by default: reject
+        // plaintext `http://` for a remote host unless the caller opted in
+        // (e.g. a service on a private network). Loopback needs no opt-in,
+        // because the request never leaves the machine — this is what lets the
+        // SDK talk to a service on the same host over `http://127.0.0.1` (the
+        // hermetic test suite connects to a mock server exactly this way).
+        if is_http && !allow_http && !is_localhost(host) {
             return Err(InfinoError::Backend(format!(
-                "http:// is only allowed for localhost; use https:// for a remote host: {uri}"
+                "http:// is only allowed for localhost; use https:// for a remote host, \
+                 or set allow_http to send the API key unencrypted: {uri}"
             )));
         }
         if database.is_empty() {
@@ -169,8 +172,7 @@ pub(crate) fn parse_uri(uri: &str) -> Result<Backend, InfinoError> {
 }
 
 /// Whether `host` (with an optional `:port`) is a local endpoint — the only
-/// case where plaintext `http://` is allowed. A remote host must use TLS so
-/// the bearer credential is never sent in the clear.
+/// case where plaintext `http://` is allowed without `allow_http`.
 fn is_localhost(host: &str) -> bool {
     let bare = host.split(':').next().unwrap_or(host);
     bare == "localhost" || bare == "127.0.0.1"
@@ -191,12 +193,12 @@ mod tests {
 
     #[test]
     fn parses_memory() {
-        assert!(matches!(parse_uri("memory://"), Ok(Backend::Memory)));
+        assert!(matches!(parse_uri("memory://", false), Ok(Backend::Memory)));
     }
 
     #[test]
     fn parses_bare_path_as_localfs() {
-        match parse_uri("./data").expect("parse") {
+        match parse_uri("./data", false).expect("parse") {
             Backend::LocalFs { root } => assert_eq!(root, PathBuf::from("./data")),
             other => panic!("expected LocalFs, got {other:?}"),
         }
@@ -204,7 +206,7 @@ mod tests {
 
     #[test]
     fn parses_s3_bucket_and_prefix() {
-        match parse_uri("s3://my-bucket/some/prefix").expect("parse") {
+        match parse_uri("s3://my-bucket/some/prefix", false).expect("parse") {
             Backend::S3 { bucket, prefix } => {
                 assert_eq!(bucket, "my-bucket");
                 assert_eq!(prefix, "some/prefix");
@@ -215,7 +217,9 @@ mod tests {
 
     #[test]
     fn join_appends_table_segment() {
-        let b = parse_uri("s3://b/root").expect("parse").join("users");
+        let b = parse_uri("s3://b/root", false)
+            .expect("parse")
+            .join("users");
         match b {
             Backend::S3 { prefix, .. } => assert_eq!(prefix, "root/users"),
             other => panic!("expected S3, got {other:?}"),
@@ -224,12 +228,12 @@ mod tests {
 
     #[test]
     fn rejects_unknown_scheme() {
-        assert!(parse_uri("gdrive://bucket/x").is_err());
+        assert!(parse_uri("gdrive://bucket/x", false).is_err());
     }
 
     #[test]
     fn parses_gcs_bucket_and_prefix() {
-        match parse_uri("gs://my-bucket/some/prefix").expect("parse") {
+        match parse_uri("gs://my-bucket/some/prefix", false).expect("parse") {
             Backend::Gcs { bucket, prefix } => {
                 assert_eq!(bucket, "my-bucket");
                 assert_eq!(prefix, "some/prefix");
@@ -241,14 +245,17 @@ mod tests {
     #[test]
     fn parses_gcs_alias_scheme() {
         assert!(matches!(
-            parse_uri("gcs://b/p").expect("parse"),
+            parse_uri("gcs://b/p", false).expect("parse"),
             Backend::Gcs { .. }
         ));
     }
 
     #[test]
     fn gcs_join_appends_table_segment() {
-        match parse_uri("gs://b/root").expect("parse").join("users") {
+        match parse_uri("gs://b/root", false)
+            .expect("parse")
+            .join("users")
+        {
             Backend::Gcs { prefix, .. } => assert_eq!(prefix, "root/users"),
             other => panic!("expected Gcs, got {other:?}"),
         }
@@ -256,12 +263,12 @@ mod tests {
 
     #[test]
     fn rejects_gcs_uri_without_bucket() {
-        assert!(parse_uri("gs://").is_err());
+        assert!(parse_uri("gs://", false).is_err());
     }
 
     #[test]
     fn parses_https_remote() {
-        match parse_uri("https://base.example.ai/my-db").expect("parse") {
+        match parse_uri("https://base.example.ai/my-db", false).expect("parse") {
             Backend::Remote { base_url, database } => {
                 assert_eq!(base_url, "https://base.example.ai");
                 assert_eq!(database, "my-db");
@@ -273,26 +280,42 @@ mod tests {
     #[test]
     fn http_allowed_only_for_localhost() {
         assert!(matches!(
-            parse_uri("http://localhost:8080/db").expect("parse"),
+            parse_uri("http://localhost:8080/db", false).expect("parse"),
             Backend::Remote { .. }
         ));
         assert!(matches!(
-            parse_uri("http://127.0.0.1:9000/db").expect("parse"),
+            parse_uri("http://127.0.0.1:9000/db", false).expect("parse"),
             Backend::Remote { .. }
         ));
         // A plaintext bearer credential to a remote host is refused.
-        assert!(parse_uri("http://example.com/db").is_err());
+        assert!(parse_uri("http://example.com/db", false).is_err());
+    }
+
+    #[test]
+    fn http_allowed_for_remote_host_when_opted_in() {
+        match parse_uri("http://search.internal:8080/my-db", true).expect("parse") {
+            Backend::Remote { base_url, database } => {
+                assert_eq!(base_url, "http://search.internal:8080");
+                assert_eq!(database, "my-db");
+            }
+            other => panic!("expected Remote, got {other:?}"),
+        }
+        // The opt-in keeps https:// as is.
+        assert!(matches!(
+            parse_uri("https://base.example.ai/my-db", true).expect("parse"),
+            Backend::Remote { base_url, .. } if base_url == "https://base.example.ai"
+        ));
     }
 
     #[test]
     fn remote_requires_db_path() {
-        assert!(parse_uri("https://base.example.ai/").is_err());
-        assert!(parse_uri("https://base.example.ai").is_err());
+        assert!(parse_uri("https://base.example.ai/", false).is_err());
+        assert!(parse_uri("https://base.example.ai", false).is_err());
     }
 
     #[test]
     fn remote_root_join_is_noop() {
-        let root = parse_uri("https://base.example.ai/my-db").expect("parse");
+        let root = parse_uri("https://base.example.ai/my-db", false).expect("parse");
         assert!(
             matches!(root.join("users"), Backend::Remote { database, .. } if database == "my-db")
         );

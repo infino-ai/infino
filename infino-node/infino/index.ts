@@ -166,9 +166,9 @@ export interface LoadRequest {
 /**
  * Storage and cache config the `connect` URI can't carry. All optional.
  *
- * Which options apply depends on the backend: `apiKey` and `requestTimeoutMs`
- * are for a hosted (Infino Cloud) connection, while the storage/cache options —
- * `storageOptions`, `cacheDir`, `cacheBudgetBytes`, `coldFetchMode`, `validate`
+ * Which options apply depends on the backend: `apiKey`, `requestTimeoutMs` and
+ * `allowHttp` are for a hosted (Infino Cloud) connection, while the
+ * storage/cache options — `storageOptions`, `cacheDir`, `cacheBudgetBytes`, `coldFetchMode`, `validate`
  * — apply to **local connections only**; Infino Cloud manages storage, so it
  * ignores them.
  * `connectionMemoryBudgetBytes` applies to both.
@@ -214,6 +214,14 @@ export interface ConnectOptions {
    * may still commit, so check before reissuing it. Ignored by local backends.
    */
   requestTimeoutMs?: number;
+  /**
+   * Allow a hosted target over plaintext `http://` to any host, such as
+   * `http://search.internal:8080/<db>` on a private network. Default
+   * `false`: `http://` is only accepted for `localhost` and `127.0.0.1`. When
+   * set, the API key is sent unencrypted, so only use it on a network you
+   * trust.
+   */
+  allowHttp?: boolean;
 }
 
 /**

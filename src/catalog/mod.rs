@@ -217,7 +217,7 @@ pub fn connect_with(
     uri: impl AsRef<str>,
     options: ConnectOptions,
 ) -> Result<Connection, InfinoError> {
-    let backend = parse_uri(uri.as_ref())?;
+    let backend = parse_uri(uri.as_ref(), options.allow_http)?;
     // A hosted (remote) target forwards over the wire — it never touches the
     // local storage path below.
     if matches!(backend, Backend::Remote { .. }) {
