@@ -7,8 +7,7 @@
 //! [`ConnectOptions`](crate::ConnectOptions) carries only what the URI
 //! can't (credentials, region/endpoint).
 
-use std::net::IpAddr;
-use std::path::PathBuf;
+use std::{net::IpAddr, path::PathBuf};
 
 use crate::InfinoError;
 
