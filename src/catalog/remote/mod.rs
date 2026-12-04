@@ -382,6 +382,7 @@ impl RemoteCatalog {
     ) -> Result<ureq::Response, InfinoError> {
         let mut request = self
             .agent
+            .current()
             .request(method, url)
             .set("Authorization", &self.bearer());
         for (key, value) in query {
