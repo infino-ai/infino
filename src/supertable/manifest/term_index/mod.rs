@@ -4435,7 +4435,7 @@ mod tests {
         ops::Range,
         pin::pin,
         sync::{
-            Arc, Condvar,
+            Arc,
             atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         },
         thread,
@@ -4493,6 +4493,7 @@ mod tests {
             fault_storage::{FaultKind, FaultOp, FaultStorage},
             fid, old_format_fts_fixture, open_old_format_fts_fixture,
             slow_storage::SlowStorage,
+            stall::Stall,
         },
         utils::terms::{DictEntry, TERM_BLOCK_SIZE},
     };
@@ -13484,33 +13485,9 @@ mod tests {
         out
     }
 
-    /// A gate one thread opens and another waits on, up to a deadline.
-    #[derive(Default)]
-    struct Gate {
-        open: Mutex<bool>,
-        opened: Condvar,
-    }
-
-    impl Gate {
-        fn open(&self) {
-            *self.open.lock().expect("gate") = true;
-            self.opened.notify_all();
-        }
-
-        /// Whether the gate opened within `wait`.
-        fn wait(&self, wait: Duration) -> bool {
-            let open = self.open.lock().expect("gate");
-            let (open, _) = self
-                .opened
-                .wait_timeout_while(open, wait, |open| !*open)
-                .expect("gate");
-            *open
-        }
-    }
-
     /// How long a range of the streaming tests waits for what it expects
     /// to happen while it is still building, before calling it missing.
-    const GATE_WAIT: Duration = Duration::from_secs(20);
+    const STALL_WAIT: Duration = Duration::from_secs(20);
 
     /// A build with a sink hands it every slice and tier object it keeps,
     /// each exactly once, across several key ranges, and keeps the same
@@ -13625,13 +13602,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn reserve_layer_uploads_while_its_ranges_build() {
         let dir = TempDir::new().expect("tempdir");
-        let uploaded = Arc::new(Gate::default());
+        let uploaded = Stall::default();
+        let before_upload = uploaded.hold();
         let missed = Arc::new(AtomicBool::new(false));
-        let (gate, flag) = (Arc::clone(&uploaded), Arc::clone(&missed));
+        let flag = Arc::clone(&missed);
         let policy = BuildPolicy {
             merge_ranges: Some(RESERVE_TEST_RANGES),
             after_range: Some(build::RangeHook(Arc::new(move || {
-                if !gate.wait(GATE_WAIT) {
+                if !uploaded.wait_while_held_for(STALL_WAIT) {
                     flag.store(true, AtomicOrdering::SeqCst);
                 }
             }))),
@@ -13642,8 +13620,9 @@ mod tests {
         let local: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(store_dir.path()).expect("local fs"));
         let faults = FaultStorage::wrap(local);
-        let gate = Arc::clone(&uploaded);
-        faults.before(FaultOp::PutAtomic, "term-index/", move || gate.open());
+        faults.before(FaultOp::PutAtomic, "term-index/", move || {
+            drop(before_upload)
+        });
         let storage: Arc<dyn StorageProvider> = faults;
         task::spawn(async move { reserve_layer(&storage, &contributions, &policy).await })
             .await
@@ -13661,13 +13640,14 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn reserve_layer_builds_off_the_runtime_worker() {
         let dir = TempDir::new().expect("tempdir");
-        let ran = Arc::new(Gate::default());
+        let ran = Stall::default();
+        let before_run = ran.hold();
         let missed = Arc::new(AtomicBool::new(false));
-        let (gate, flag) = (Arc::clone(&ran), Arc::clone(&missed));
+        let flag = Arc::clone(&missed);
         let policy = BuildPolicy {
             merge_ranges: Some(RESERVE_TEST_RANGES),
             after_range: Some(build::RangeHook(Arc::new(move || {
-                if !gate.wait(GATE_WAIT) {
+                if !ran.wait_while_held_for(STALL_WAIT) {
                     flag.store(true, AtomicOrdering::SeqCst);
                 }
             }))),
@@ -13679,7 +13659,7 @@ mod tests {
             Arc::new(LocalFsStorageProvider::new(store_dir.path()).expect("local fs"));
         let reserve =
             task::spawn(async move { reserve_layer(&local, &contributions, &policy).await });
-        let other = task::spawn(async move { ran.open() });
+        let other = task::spawn(async move { drop(before_run) });
         reserve.await.expect("the reserve task").expect("reserve");
         other.await.expect("the other task");
         assert!(

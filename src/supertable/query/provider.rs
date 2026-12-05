@@ -8260,7 +8260,7 @@ pub(crate) mod tests {
         // Its block writes done first, so its end's pass keeps only files still downloading:
         // their reservations cover the downloads, and once they land the files are mapped whole,
         // which is not counted.
-        cache.block_writes_settled().await;
+        cache.block_jobs_settled().await;
         drop(ctx);
         assert_eq!(
             reclaimable_lazy_entries(&cache),
