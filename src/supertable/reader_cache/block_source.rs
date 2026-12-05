@@ -62,11 +62,11 @@
 //!   read B ─► same blocks ─► finds A's window in `runs` ─► awaits the same GET ─┤
 //!                                                                              ├─► in memory: later reads get them from here
 //!                                                                              ▼
-//!          wait for a block writer (a task, no thread)
+//!          queued for one of the store's block writers (no thread)
 //!                                                                              ▼
 //!          blocking thread: write ─► mark filled ─► out of memory
 //!                                                                              ▼
-//!          next free block writer: fsync + index, shared by every run that lands meanwhile
+//!          a block writer: fsync + index, shared by every run that lands meanwhile
 //! ```
 //!
 //! - A run is in `runs` from the moment a read registers it, before its GET is
@@ -90,8 +90,11 @@
 //!   its own, and every run that lands before it starts shares it. After a
 //!   failed fsync the source stops writing the file's index; the next open
 //!   fetches what the index misses.
-//! - Each store runs at most [`BLOCK_WRITERS`] writes at once, so a slow disk
-//!   can't take the blocking threads a query needs.
+//! - Each store runs at most [`BLOCK_WRITERS`] writes and flushes at once, so a
+//!   slow disk can't take the blocking threads a query needs.
+//! - A waiting write goes before a waiting flush, unless no flush runs, so slow
+//!   fsyncs don't keep runs waiting to land and flushes still progress. A write
+//!   that comes in while flushes run may still wait for one fsync to end.
 //! - Each store holds up to [`WRITE_BEHIND_CAP_BYTES`] of fetched runs not
 //!   written yet. Past that, a read still gets its bytes, but they are not
 //!   cached. A run bigger than the cap is still let in when nothing else is
@@ -113,8 +116,6 @@
 
 #[cfg(test)]
 use std::io;
-#[cfg(test)]
-use std::sync::Condvar;
 use std::{
     any::Any,
     array,
@@ -143,14 +144,12 @@ use futures::{
 };
 use memmap2::Mmap;
 use roaring::RoaringBitmap;
-use tokio::{
-    select,
-    task::{JoinHandle, spawn_blocking},
-    time::timeout,
-};
+use tokio::{select, sync::oneshot, task::JoinHandle, time::timeout};
 use tracing::{Instrument, warn};
 
-use super::disk::{ArcMmapOwner, DiskCacheStore, Reservation, unix_us};
+use super::disk::{ArcMmapOwner, BlockJob, DiskCacheStore, Reservation, unix_us};
+#[cfg(test)]
+use crate::supertable::reader_cache::disk::test_support::{Stall, StallGuard};
 use crate::{
     runtime_bridge::shared_io_runtime,
     storage::{StorageError, stuck_after},
@@ -296,7 +295,7 @@ pub(crate) struct BlockCachedSource {
     /// Set once the source stops writing the file's index, when:
     /// - a record keeps the file ([`Self::retire`]), and a newer source may have adopted and
     ///   rewritten the index;
-    /// - an fsync of the file failed (see [`Self::flush_index`]).
+    /// - an fsync of the file failed (see [`Self::flush_once`]).
     retired: AtomicBool,
     /// Where this file's FTS hole and aligned region lie.
     layout: SourceLayout,
@@ -332,7 +331,7 @@ pub(crate) struct BlockCachedSource {
     /// Set when blocks are marked filled after the last index write, or when a
     /// flush pass panics before indexing them.
     dirty: AtomicBool,
-    /// Set while an index flush runs; see [`Self::flush_index`].
+    /// Set while a flush pass runs; see [`Self::flush_once`].
     flushing: AtomicBool,
     /// Set while a flush is queued and not started; see [`Self::queue_flush`].
     flush_queued: AtomicBool,
@@ -384,9 +383,8 @@ enum Fill {
 /// - its share of the store's cap on unwritten runs,
 /// - its entry in `runs`, so reads get the bytes from memory.
 ///
-/// [`Self::spawn_write`] writes it. Dropping it gives back whatever it still holds,
-/// whether the write worked, failed or never ran, and queues an index flush if
-/// the blocks were written.
+/// [`Self::spawn_write`] writes it. Dropping it gives back what it still holds,
+/// however the write ended, and queues an index flush if the blocks were written.
 struct FetchedRun {
     source: Arc<BlockCachedSource>,
     store: Arc<DiskCacheStore>,
@@ -402,11 +400,11 @@ struct FetchedRun {
 }
 
 impl FetchedRun {
-    /// Writes the run once one of the store's block writers is free; `false` if
-    /// the write failed.
-    fn spawn_write(self) -> JoinHandle<bool> {
+    /// Queues the run's write on the store's block writers. The receiver gets
+    /// `false` if the write failed, and an error if it panicked.
+    fn spawn_write(self) -> oneshot::Receiver<bool> {
         let store = Arc::clone(&self.store);
-        on_block_writer(&store, move || self.land())
+        on_block_writer(&store, BlockJob::Write, move || self.land())
     }
 
     /// Writes the run to the block file and marks its blocks filled; `false` if
@@ -480,29 +478,27 @@ impl Drop for PendingFlush {
     }
 }
 
-/// Runs `work` on a blocking thread once one of the store's block writers is
-/// free, on the shared I/O runtime: a sync read on a rayon thread runs on a
-/// throwaway runtime, and dropping it would wait for the work or cancel it.
-/// - `work`, and everything it holds, drops before the writer is given back.
-/// - Returns the default value if `work` panicked.
-fn on_block_writer<T: Default + Send + 'static>(
+/// Runs `work` on one of the store's block writers, queued as a `kind` job. The
+/// receiver gets its result, or an error if it panicked. `work` and what it
+/// holds drop before the writer takes its next job.
+fn on_block_writer<T: Send + 'static>(
     store: &Arc<DiskCacheStore>,
+    kind: BlockJob,
     work: impl FnOnce() -> T + Send + 'static,
-) -> JoinHandle<T> {
-    let store = Arc::clone(store);
+) -> oneshot::Receiver<T> {
+    let (done, result) = oneshot::channel();
     #[cfg(test)]
     let ticket = store.block_write_started();
-    shared_io_runtime().spawn(async move {
-        #[cfg(test)]
-        let _ticket = ticket;
-        let writer = store.block_writer().await;
-        spawn_blocking(move || {
-            let _writer = writer;
-            work()
-        })
-        .await
-        .unwrap_or_default()
-    })
+    store.submit_block_job(
+        kind,
+        Box::new(move || {
+            #[cfg(test)]
+            let _ticket = ticket;
+            // The caller may have stopped waiting; the job is done either way.
+            let _ = done.send(work());
+        }),
+    );
+    result
 }
 
 impl Drop for FetchedRun {
@@ -1486,8 +1482,8 @@ impl BlockCachedSource {
         }
     }
 
-    /// Marks `[b0, b1]` filled and flags the index for the next
-    /// [`Self::flush_index`]. Returns the bytes of blocks newly marked (another
+    /// Marks `[b0, b1]` filled and flags the index for the next flush pass
+    /// ([`Self::flush_once`]). Returns the bytes of blocks newly marked (another
     /// fill may have marked some first). Their bytes must already be written.
     fn mark_filled(&self, size: u64, b0: u32, b1: u32) -> u64 {
         let mut filled = self.filled.lock().expect("filled bitmap mutex poisoned");
@@ -1505,9 +1501,10 @@ impl BlockCachedSource {
 
     /// Queues an index flush after a block write, so the write doesn't wait for
     /// its fsync (on a cloud disk, several times the write).
-    /// - The flush waits for a block writer of its own, like a write.
-    /// - Runs of the file that land before it starts share it. Runs that land
-    ///   while it runs are picked up by its next pass.
+    /// - The flush waits behind waiting writes, unless no other flush runs.
+    /// - Runs that land before it starts share its fsync. Runs that land during it
+    ///   go in its next pass, which queues behind other files' flushes, so one busy
+    ///   file can't hold theirs back.
     fn queue_flush(self: &Arc<Self>, store: &Arc<DiskCacheStore>) {
         // No new blocks, a queued or running flush will pick them up, or the
         // source stopped indexing the file, so a flush would only return. A
@@ -1520,91 +1517,95 @@ impl BlockCachedSource {
             return;
         }
         let flush = PendingFlush::new(self);
-        drop(on_block_writer(store, move || {
+        let requeue = Arc::clone(store);
+        drop(on_block_writer(store, BlockJob::Flush, move || {
             #[cfg(test)]
             flush.0.queued_flush_stall.wait_while_held();
             flush.0.flush_queued.store(false, Ordering::SeqCst);
-            flush.0.flush_index();
+            if flush.0.flush_once() {
+                flush.0.queue_flush(&requeue);
+            }
         }));
     }
 
-    /// Fsyncs the block file, then writes the index of the blocks marked filled.
-    /// Blocking: runs once a queued flush has its block writer (see
-    /// [`Self::queue_flush`]).
-    /// - One flush runs per source. A call that finds one running returns at
-    ///   once; the running one covers its blocks.
-    /// - If blocks were marked during the fsync, the running flush goes again.
+    /// One flush pass: fsyncs the block file, then saves the index of the blocks
+    /// marked filled. Blocking; runs on a block writer.
+    /// - Returns `true` if it synced. The caller then checks for blocks marked
+    ///   during the fsync.
+    /// - One pass runs per source at a time. A call that finds one running
+    ///   returns `false`; the running pass covers its blocks.
     /// - A failed fsync stops this source indexing the file; a later open
     ///   fetches the blocks the last index misses.
     /// - A pass that panics leaves its blocks for the next flush.
-    fn flush_index(&self) {
+    fn flush_once(&self) -> bool {
         let Some(bf) = self.created_block_file() else {
-            return;
+            return false;
+        };
+        if !self.dirty.load(Ordering::SeqCst) {
+            return false;
+        }
+        #[cfg(test)]
+        self.pass_stall.wait_while_held();
+        let Some(_pass) = FlushPass::start(self) else {
+            return false;
         };
 
-        while self.dirty.load(Ordering::SeqCst) {
-            #[cfg(test)]
-            self.pass_stall.wait_while_held();
-            let Some(_pass) = FlushPass::start(self) else {
-                return;
-            };
-
-            // Nothing is left to flush if the source stopped indexing the file,
-            // or the file was evicted, erased or replaced at its path. `retired`
-            // is read only now, holding `flushing`: a pass that waited here
-            // while another's fsync failed must see it.
-            if self.retired.load(Ordering::Acquire) || !self.path_names(bf) {
-                self.dirty.store(false, Ordering::SeqCst);
-                return;
-            }
-
-            // Clear the flag before reading the bitmap: a block marked after this
-            // sets it again, and the loop runs once more.
+        // Nothing is left to flush if the source stopped indexing the file, or
+        // the file was evicted, erased or replaced at its path. `retired` is read
+        // only now, holding `flushing`: a pass that waited here while another's
+        // fsync failed must see it.
+        if self.retired.load(Ordering::Acquire) || !self.path_names(bf) {
             self.dirty.store(false, Ordering::SeqCst);
-            let snapshot = self.snapshot_index(bf);
-            #[cfg(test)]
-            self.fsync_stall.wait_while_held();
-            #[cfg(test)]
-            let fault = self
-                .next_fsync_fault
-                .lock()
-                .expect("fsync fault poisoned")
-                .take();
-            #[cfg(test)]
-            if matches!(fault, Some(FsyncFault::Panic)) {
-                panic!("a test made this fsync panic");
-            }
-            let fsync = bf.file.sync_data();
-            #[cfg(test)]
-            let fsync = if matches!(fault, Some(FsyncFault::Fail)) {
-                Err(io::Error::other("a test failed this fsync"))
-            } else {
-                fsync
-            };
-            if let Err(error) = &fsync {
-                // The file is no longer indexed: a later open fetches the blocks
-                // the index misses, so a disk failing every fsync shows here,
-                // not as a quiet slowdown.
-                warn!(
-                    target: "infino::cache",
-                    uri = %self.uri.0,
-                    %error,
-                    "block file fsync failed; no longer indexing it"
-                );
-            }
-            let synced = fsync.is_ok();
-            #[cfg(test)]
-            self.syncs.fetch_add(1, Ordering::AcqRel);
-
-            if !synced {
-                // Stop indexing the file: a retried fsync can succeed although
-                // the failed writes never reached the disk, and its index would
-                // name them.
-                self.retired.store(true, Ordering::Release);
-                return;
-            }
-            self.persist_idx(bf, &snapshot);
+            return false;
         }
+
+        // Clear the flag before reading the bitmap: a block marked after this
+        // sets it again, for another pass.
+        self.dirty.store(false, Ordering::SeqCst);
+        let snapshot = self.snapshot_index(bf);
+        #[cfg(test)]
+        self.fsync_stall.wait_while_held();
+        #[cfg(test)]
+        let fault = self
+            .next_fsync_fault
+            .lock()
+            .expect("fsync fault poisoned")
+            .take();
+        #[cfg(test)]
+        if matches!(fault, Some(FsyncFault::Panic)) {
+            panic!("a test made this fsync panic");
+        }
+        let fsync = bf.file.sync_data();
+        #[cfg(test)]
+        let fsync = if matches!(fault, Some(FsyncFault::Fail)) {
+            Err(io::Error::other("a test failed this fsync"))
+        } else {
+            fsync
+        };
+        if let Err(error) = &fsync {
+            // The file is no longer indexed: a later open fetches the blocks
+            // the index misses, so a disk failing every fsync shows here,
+            // not as a quiet slowdown.
+            warn!(
+                target: "infino::cache",
+                uri = %self.uri.0,
+                %error,
+                "block file fsync failed; no longer indexing it"
+            );
+        }
+        let synced = fsync.is_ok();
+        #[cfg(test)]
+        self.syncs.fetch_add(1, Ordering::AcqRel);
+
+        if !synced {
+            // Stop indexing the file: a retried fsync can succeed although
+            // the failed writes never reached the disk, and its index would
+            // name them.
+            self.retired.store(true, Ordering::Release);
+            return false;
+        }
+        self.persist_idx(bf, &snapshot);
+        true
     }
 
     /// Splits blocks `[b0, b1]` into stretches by where their bytes are. Each
@@ -2166,8 +2167,7 @@ impl BlockCachedSource {
     }
 
     /// Holds this source's block-file writes until the returned guard drops, so a
-    /// test can look at a run before it is written. The guard lets them go even
-    /// if an assert fails, so a failing test can't hang.
+    /// test can look at a run before it is written.
     #[cfg(test)]
     pub(crate) fn stall_writes(&self) -> StallGuard<'_> {
         self.write_stall.hold()
@@ -2303,63 +2303,6 @@ impl BlockCachedSource {
                 }
             }
         }
-    }
-}
-
-/// Where a test holds a source's writes or flushes; see
-/// [`BlockCachedSource::stall_writes`].
-#[cfg(test)]
-#[derive(Default)]
-struct Stall {
-    state: Mutex<StallState>,
-    resume: Condvar,
-}
-
-/// Whether a [`Stall`] holds, and how many wait there.
-#[cfg(test)]
-#[derive(Default)]
-struct StallState {
-    on: bool,
-    waiting: usize,
-}
-
-#[cfg(test)]
-impl Stall {
-    /// Holds whatever reaches the stall until the guard drops.
-    fn hold(&self) -> StallGuard<'_> {
-        self.state.lock().expect("stall poisoned").on = true;
-        StallGuard(self)
-    }
-
-    /// Blocks while the stall is held.
-    fn wait_while_held(&self) {
-        let mut state = self.state.lock().expect("stall poisoned");
-        state.waiting += 1;
-        while state.on {
-            state = self.resume.wait(state).expect("stall poisoned");
-        }
-        state.waiting -= 1;
-    }
-}
-
-/// Lets a [`Stall`] go on drop, even when an assert fails, so a failing test
-/// can't hang.
-#[cfg(test)]
-pub(crate) struct StallGuard<'a>(&'a Stall);
-
-#[cfg(test)]
-impl StallGuard<'_> {
-    /// How many wait at the stall now.
-    pub(crate) fn waiting(&self) -> usize {
-        self.0.state.lock().expect("stall poisoned").waiting
-    }
-}
-
-#[cfg(test)]
-impl Drop for StallGuard<'_> {
-    fn drop(&mut self) {
-        self.0.state.lock().expect("stall poisoned").on = false;
-        self.0.resume.notify_all();
     }
 }
 
@@ -2647,7 +2590,8 @@ mod tests {
     use futures::{FutureExt, poll};
     use tempfile::tempdir;
     use tokio::{
-        sync::{Notify, OwnedSemaphorePermit},
+        spawn,
+        sync::Notify,
         time::{Instant, advance, sleep, timeout},
     };
 
@@ -2659,10 +2603,11 @@ mod tests {
             disk::{
                 BLOCK_WRITERS,
                 test_support::{
-                    OLDER_BUILD_BLOCK_BYTES, WAIT_UNTIL_POLL, unstamped_index, wait_until,
+                    Gate, OLDER_BUILD_BLOCK_BYTES, WAIT_UNTIL_POLL, unstamped_index, wait_until,
                 },
             },
         },
+        test_helpers::child_process::in_child_process,
     };
 
     /// An inode for indexes no test file backs.
@@ -2674,6 +2619,16 @@ mod tests {
 
     /// How long a test waits to see that something does not happen.
     const STAYS_PUT: Duration = Duration::from_millis(50);
+
+    /// How long a block write may take while every worker of the query runtime
+    /// is busy. Short: the write needs no worker, so it takes milliseconds.
+    const BUSY_RUNTIME_WRITE_DEADLINE: Duration = Duration::from_secs(2);
+
+    /// What a test's block write returns, to see it come back.
+    const WRITE_RESULT: u32 = 7;
+
+    /// Set in the child process that runs the busy-runtime test alone.
+    const BUSY_RUNTIME_CHILD_ENV: &str = "INFINO_TEST_BUSY_RUNTIME_WRITE_CHILD";
 
     /// Blocks until `cond` holds, failing with `what` after [`NO_WAIT_DEADLINE`]
     /// of real time. For tests on a paused clock waiting on work on the I/O
@@ -5186,7 +5141,7 @@ mod tests {
     async fn runs_that_land_during_an_fsync_get_one_more_pass() {
         // Runs 1 to 7 land while run 0's flush is in its fsync.
         //  - they are not in that fsync's snapshot, and queue no flush.
-        //  - the running flush goes once more and indexes them: 2 fsyncs.
+        //  - the flush queues itself once more and indexes them: 2 fsyncs.
         // This test pins the second pass.
         let b = CACHE_BLOCK_BYTES;
         let dir = tempdir().expect("tempdir");
@@ -5332,7 +5287,7 @@ mod tests {
         let before_swap = src.pass_stall.hold();
         let pass_two = thread::spawn({
             let src = Arc::clone(&src);
-            move || src.flush_index()
+            move || src.flush_once()
         });
         wait_until(|| before_swap.waiting() == 1, "pass 2").await;
         drop(in_fsync);
@@ -5367,7 +5322,7 @@ mod tests {
         wait_until(|| in_fsync.waiting() == 1, "pass 1's fsync").await;
         src.prefetch(b, b, b, 1).await.expect("prefetch block 1");
 
-        src.flush_index();
+        src.flush_once();
         assert!(
             src.flushing.load(Ordering::SeqCst),
             "pass 1 still holds `flushing`"
@@ -5397,7 +5352,7 @@ mod tests {
             "the panicked flush wrote no index"
         );
 
-        src.flush_index();
+        src.flush_once();
         assert_indexed(&src.path, &src.idx_path(), 2 * b, 0..1);
         store.remove_block_entry_for_test(&uri);
     }
@@ -5418,27 +5373,29 @@ mod tests {
     async fn land_block_zero_behind_held_writers(
         store: &Arc<DiskCacheStore>,
         src: &Arc<BlockCachedSource>,
-    ) -> Vec<OwnedSemaphorePermit> {
+    ) -> [Gate; 3] {
         let b = CACHE_BLOCK_BYTES;
-        let mut writers = Vec::new();
-        for _ in 1..BLOCK_WRITERS {
-            writers.push(store.block_writer().await);
-        }
+        let others = store.hold_block_writers(BlockJob::Write, BLOCK_WRITERS - 2);
+        // A running flush, so the flush this write queues waits behind writes.
+        let running_flush = store.hold_block_writers(BlockJob::Flush, 1);
         let stall = src.stall_writes();
-        let prefetch = tokio::spawn({
+        let prefetch = spawn({
             let src = Arc::clone(src);
             async move { src.prefetch(0, b, b, 1).await }
         });
         wait_until(|| stall.waiting() == 1, "the write").await;
-        let mut last = pin!(store.block_writer());
-        assert!(
-            poll!(last.as_mut()).is_pending(),
-            "the write holds the last writer"
-        );
+        // Queued while the write runs on the last writer: that writer takes it
+        // next, ahead of the flush the write queues as it lands.
+        let last = store.hold_block_writers(BlockJob::Write, 1);
         drop(stall);
-        writers.push(last.await);
         prefetch.await.expect("prefetch task").expect("prefetch");
-        writers
+        assert_eq!(
+            src.pending_flushes.load(Ordering::SeqCst),
+            1,
+            "the flush waits"
+        );
+        assert_eq!(src.syncs.load(Ordering::Acquire), 0, "nothing synced yet");
+        [others, running_flush, last]
     }
 
     #[tokio::test]
@@ -5517,9 +5474,9 @@ mod tests {
         assert_indexed(&path, &idx, 2 * b, 0..1);
     }
 
-    /// A run that is never written, like one a shutting-down runtime drops,
-    /// gives everything back: its budget, its share of the cap, its entry in
-    /// `runs`. No index lists its blocks.
+    /// A run dropped before it is queued for writing gives everything back: its
+    /// budget, its share of the cap, its entry in `runs`. No index lists its
+    /// blocks.
     #[tokio::test]
     async fn a_run_dropped_unrun_gives_everything_back() {
         let b = CACHE_BLOCK_BYTES;
@@ -6180,7 +6137,7 @@ mod tests {
     }
 
     /// However many runs wait, at most `BLOCK_WRITERS` writes run at once, so a
-    /// slow disk can't take every blocking thread. The rest wait as tasks.
+    /// slow disk can't take every blocking thread. The rest wait in the queue.
     #[tokio::test]
     async fn block_writes_run_at_most_block_writers_at_once() {
         let b = UNIT;
@@ -6210,6 +6167,321 @@ mod tests {
             runs as u64 * b
         );
         store.remove_block_entry_for_test(&uri);
+    }
+
+    /// A block write runs while every worker of the query runtime is busy. A
+    /// scan keeps them busy for seconds, and a write that had to be polled there
+    /// would hold its run's bytes against the cap while the disk sat idle.
+    #[tokio::test]
+    async fn a_block_write_runs_while_the_query_runtime_is_busy() {
+        // The test blocks every worker of the process-wide query runtime, which
+        // tests running beside it also use, so it runs in a child process alone.
+        let path = concat!(
+            module_path!(),
+            "::a_block_write_runs_while_the_query_runtime_is_busy"
+        );
+        if !in_child_process(path, BUSY_RUNTIME_CHILD_ENV) {
+            return;
+        }
+
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let workers = shared_io_runtime().metrics().num_workers();
+        let busy = Arc::new(AtomicUsize::new(0));
+        let held = Gate::new();
+        for _ in 0..workers {
+            let (busy, wait) = (Arc::clone(&busy), held.waiter());
+            drop(shared_io_runtime().spawn(async move {
+                busy.fetch_add(1, Ordering::SeqCst);
+                wait();
+            }));
+        }
+        wait_until(
+            || busy.load(Ordering::SeqCst) == workers,
+            "every worker of the query runtime is busy",
+        )
+        .await;
+
+        let written = timeout(
+            BUSY_RUNTIME_WRITE_DEADLINE,
+            on_block_writer(&store, BlockJob::Write, || WRITE_RESULT),
+        )
+        .await;
+        drop(held);
+        assert_eq!(
+            written
+                .expect("written while the query runtime is busy")
+                .expect("the write did not panic"),
+            WRITE_RESULT
+        );
+    }
+
+    /// A write that panics is dropped, its waiter gets an error, and the writes
+    /// queued behind it still run.
+    #[tokio::test]
+    async fn a_panicking_block_write_does_not_stop_the_queue() {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        // One writer left, so both writes below run on it, in order.
+        let others = store.hold_block_writers(BlockJob::Write, BLOCK_WRITERS - 1);
+        let failed = on_block_writer(&store, BlockJob::Write, || -> u32 {
+            panic_any("a failing write")
+        });
+        let next = on_block_writer(&store, BlockJob::Write, || WRITE_RESULT);
+
+        let failed = timeout(NO_WAIT_DEADLINE, failed).await.expect("answered");
+        assert!(failed.is_err(), "the panic reaches its waiter as an error");
+        let next = timeout(NO_WAIT_DEADLINE, next).await.expect("answered");
+        assert_eq!(next.expect("written"), WRITE_RESULT);
+        drop(others);
+        store.block_writes_settled().await;
+    }
+
+    /// What another flush does while the ordering tests queue theirs.
+    enum FlushBefore {
+        /// Still running, on one of the held writers.
+        Running,
+        /// Ran and ended, so it must not count as running.
+        Finished,
+    }
+
+    /// A job queued while every writer is on its way out still runs.
+    /// - every writer finds the queue empty, counts itself out in the same lock
+    ///   hold, and waits before returning.
+    /// - a write comes in: a writer is free to claim, so one starts for it.
+    /// This pins counting out where the queue is found empty.
+    #[tokio::test]
+    async fn a_job_queued_as_every_writer_exits_still_runs() {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let exits = store.stall_writer_exits();
+        for _ in 0..BLOCK_WRITERS {
+            drop(on_block_writer(&store, BlockJob::Write, || ()));
+        }
+        wait_until(|| exits.waiting() == BLOCK_WRITERS, "every writer exiting").await;
+        let late = on_block_writer(&store, BlockJob::Write, || WRITE_RESULT);
+        drop(exits);
+
+        let late = timeout(NO_WAIT_DEADLINE, late).await.expect("ran");
+        assert_eq!(late.expect("no panic"), WRITE_RESULT);
+        store.block_writes_settled().await;
+    }
+
+    /// A refused start gives its claim back before its queued writer runs.
+    /// - the writer waits before taking its claim; the start is refused.
+    /// - the refusal finds the claim untaken and gives it back.
+    /// - the writer then runs, claims a writer of its own, and runs the job.
+    /// This pins giving the claim back, and a late writer claiming its own.
+    #[tokio::test]
+    async fn a_refused_start_gives_its_claim_back_to_a_late_writer() {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let starts = store.stall_writer_starts();
+        store.refuse_writer_threads(1);
+        let job = on_block_writer(&store, BlockJob::Write, {
+            let store = Arc::clone(&store);
+            move || store.block_writers_running()
+        });
+        wait_until(|| starts.waiting() == 1, "the queued writer").await;
+        assert_eq!(
+            store.block_writers_running(),
+            0,
+            "the refusal gave its claim back"
+        );
+        drop(starts);
+
+        let running = timeout(NO_WAIT_DEADLINE, job).await.expect("ran");
+        assert_eq!(
+            running.expect("no panic"),
+            1,
+            "the late writer claimed its own"
+        );
+        store.block_writes_settled().await;
+        wait_until(
+            || store.block_writers_running() == 0,
+            "the writer counted out",
+        )
+        .await;
+    }
+
+    /// A late writer that finds every writer slot taken runs nothing.
+    /// - the start is refused and gives its claim back; its writer waits.
+    /// - every slot is then taken, as busy writers would hold them.
+    /// - the writer runs, finds no slot, and exits: the job stays queued.
+    /// - once the slots free and another job comes in, a writer runs both.
+    /// This pins that a late writer never runs past [`BLOCK_WRITERS`].
+    #[tokio::test]
+    async fn a_late_writer_with_no_slot_left_runs_nothing() {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let starts = store.stall_writer_starts();
+        store.refuse_writer_threads(1);
+        let mut job = pin!(on_block_writer(&store, BlockJob::Write, || WRITE_RESULT));
+        wait_until(|| starts.waiting() == 1, "the queued writer").await;
+        store.take_writer_slots(BLOCK_WRITERS);
+        drop(starts);
+        sleep(STAYS_PUT).await;
+        assert!(
+            poll!(job.as_mut()).is_pending(),
+            "the late writer ran nothing"
+        );
+
+        store.give_writer_slots(BLOCK_WRITERS);
+        let other = on_block_writer(&store, BlockJob::Write, || WRITE_RESULT);
+        for done in [
+            timeout(NO_WAIT_DEADLINE, job).await.expect("ran"),
+            timeout(NO_WAIT_DEADLINE, other).await.expect("ran"),
+        ] {
+            assert_eq!(done.expect("no panic"), WRITE_RESULT);
+        }
+        store.block_writes_settled().await;
+    }
+
+    /// A refused start whose writer already runs leaves the claim to it.
+    /// - the start is refused, and the refusal waits before giving its claim back.
+    /// - the queued writer runs meanwhile, keeps the claim and runs the job.
+    /// - the refusal then finds the claim taken and gives nothing back.
+    /// This pins that a claim goes back at most once.
+    #[tokio::test]
+    async fn a_refused_start_leaves_the_claim_to_a_writer_that_runs() {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let refusals = store.stall_refusals();
+        store.refuse_writer_threads(1);
+        let submit = thread::spawn({
+            let store = Arc::clone(&store);
+            move || {
+                on_block_writer(&store, BlockJob::Write, {
+                    let running = Arc::clone(&store);
+                    move || running.block_writers_running()
+                })
+            }
+        });
+        wait_until(|| refusals.waiting() == 1, "the refusal").await;
+        wait_until(
+            || store.block_writers_running() == 0,
+            "the writer ran and counted out",
+        )
+        .await;
+        drop(refusals);
+        let job = submit.join().expect("the refusal gives nothing back");
+
+        let running = timeout(NO_WAIT_DEADLINE, job).await.expect("ran");
+        assert_eq!(running.expect("no panic"), 1, "the writer kept the claim");
+        assert_eq!(store.block_writers_running(), 0, "counted out once");
+        store.block_writes_settled().await;
+    }
+
+    /// Queues a flush, then a write, frees one writer, and returns the order the
+    /// two ran in on it.
+    async fn order_behind_one_freed_writer(before: FlushBefore) -> Vec<&'static str> {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let others = store.hold_block_writers(BlockJob::Write, BLOCK_WRITERS - 2);
+        let third = match before {
+            FlushBefore::Running => store.hold_block_writers(BlockJob::Flush, 1),
+            FlushBefore::Finished => {
+                let ended = on_block_writer(&store, BlockJob::Flush, || ());
+                timeout(NO_WAIT_DEADLINE, ended)
+                    .await
+                    .expect("ran")
+                    .expect("no panic");
+                store.hold_block_writers(BlockJob::Write, 1)
+            }
+        };
+        let freed = store.hold_block_writers(BlockJob::Write, 1);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let record = |kind: BlockJob, name: &'static str| {
+            let order = Arc::clone(&order);
+            on_block_writer(&store, kind, move || {
+                order.lock().expect("order").push(name)
+            })
+        };
+        let flush = record(BlockJob::Flush, "flush");
+        let write = record(BlockJob::Write, "write");
+
+        drop(freed);
+        for done in [flush, write] {
+            timeout(NO_WAIT_DEADLINE, done)
+                .await
+                .expect("ran")
+                .expect("no panic");
+        }
+        drop((others, third));
+        store.block_writes_settled().await;
+        order.lock().expect("order").clone()
+    }
+
+    /// While a flush runs, a waiting write goes before a waiting flush, so
+    /// fsyncs don't hold the writers while runs wait to land.
+    #[tokio::test]
+    async fn a_waiting_write_goes_before_a_waiting_flush() {
+        assert_eq!(
+            order_behind_one_freed_writer(FlushBefore::Running).await,
+            ["write", "flush"]
+        );
+    }
+
+    /// With no flush running, a waiting flush goes before a waiting write, so a
+    /// steady stream of writes can't hold flushes back. Alone this also passes in
+    /// queue order; with the test above, it pins the rule.
+    #[tokio::test]
+    async fn a_flush_runs_when_none_does_despite_waiting_writes() {
+        assert_eq!(
+            order_behind_one_freed_writer(FlushBefore::Finished).await,
+            ["flush", "write"]
+        );
+    }
+
+    /// A busy file's flush makes way for other files' flushes between passes.
+    /// - its flush waits in its fsync while another of its runs lands.
+    /// - another file's run lands; its flush queues behind waiting writes.
+    /// - the busy file's fsync ends: the other file's flush runs before its next
+    ///   pass.
+    /// So one busy file can't keep other files' flushes waiting.
+    #[tokio::test]
+    async fn a_busy_files_next_pass_waits_behind_other_files_flushes() {
+        let b = CACHE_BLOCK_BYTES;
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let [busy_dir, other_dir] = ["busy", "other"].map(|name| {
+            let path = dir.path().join(name);
+            fs::create_dir(&path).expect("source dir");
+            path
+        });
+        let (busy_uri, _, busy) = counting_source(&busy_dir, &store, 2 * b as usize);
+        let (other_uri, _, other) = counting_source(&other_dir, &store, b as usize);
+        let others = store.hold_block_writers(BlockJob::Write, BLOCK_WRITERS - 2);
+
+        // The busy file's flush waits in its fsync while its next run lands.
+        let busy_fsync = busy.fsync_stall.hold();
+        busy.prefetch(0, b, b, 1).await.expect("prefetch");
+        wait_until(|| busy_fsync.waiting() == 1, "the busy file's fsync").await;
+        busy.prefetch(b, b, b, 1).await.expect("prefetch");
+
+        // The other file's run lands on the last writer, which then takes a held
+        // write, and one more write waits: its flush queues behind writes.
+        let other_write = other.stall_writes();
+        let landing = spawn({
+            let other = Arc::clone(&other);
+            async move { other.prefetch(0, b, b, 1).await }
+        });
+        wait_until(|| other_write.waiting() == 1, "the other file's write").await;
+        let last = store.hold_block_writers(BlockJob::Write, 1);
+        drop(other_write);
+        landing.await.expect("prefetch task").expect("prefetch");
+        let waiting = store.hold_block_writers(BlockJob::Write, 1);
+
+        let other_fsync = other.fsync_stall.hold();
+        drop(busy_fsync);
+        wait_until(|| other_fsync.waiting() == 1, "the other file's fsync").await;
+        assert_eq!(busy.syncs.load(Ordering::Acquire), 1, "the next pass waits");
+
+        drop((other_fsync, others, last, waiting));
+        store.block_writes_settled().await;
+        assert_eq!(busy.syncs.load(Ordering::Acquire), 2, "then it runs");
+        store.remove_block_entry_for_test(&busy_uri);
+        store.remove_block_entry_for_test(&other_uri);
     }
 
     /// A full cap on unwritten runs doesn't stop a prefetch: it waits for its own
@@ -6947,7 +7219,7 @@ mod tests {
         });
         wait_until(|| src.has_runs_in_memory(), "the sync read sends its GET").await;
         let waiter = Arc::clone(&src);
-        let waiting = tokio::spawn(async move { waiter.range(10, 64).await });
+        let waiting = spawn(async move { waiter.range(10, 64).await });
         assert!(gave_up.join().expect("sync read"), "the sync read gave up");
 
         let got = timeout(NO_WAIT_DEADLINE, waiting)
@@ -7120,7 +7392,7 @@ mod tests {
         );
 
         let prefetching = Arc::clone(&src);
-        let chunk = tokio::spawn(async move {
+        let chunk = spawn(async move {
             let bf = prefetching.block_file().expect("block file");
             prefetching.prefetch_chunk(bf, 0, 15).await
         });
