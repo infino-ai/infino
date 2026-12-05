@@ -55,6 +55,7 @@ use crate::{
     memory::ConnectionMemoryBudget,
     supertable::{
         query::{
+            empty_input::EmptyInputPlan,
             filter_in_scan::FilterIntoCachedScan,
             id_order::IdOrderUnderTopK,
             join_build_size::RightSizeJoinBuild,
@@ -282,6 +283,9 @@ pub(crate) fn budgeted_session_context(
     config.options_mut().catalog.information_schema = true;
 
     // DataFusion's rules, with ours at both ends:
+    //  - `EmptyInputPlan` first, so an operator over a scan its filters
+    //    leave empty is planned as no rows before any rule spreads it over
+    //    partitions or wraps it, and nothing of it runs.
     //  - `RowFilterUnderTopK` first, so DataFusion's filter pushdown sees the
     //    marked scans and drops their `FilterExec`.
     //  - `IdOrderUnderTopK` next, on the scans `RowFilterUnderTopK` left as
@@ -314,9 +318,10 @@ pub(crate) fn budgeted_session_context(
     //    to mark the scans a `LIMIT` or top-k can stop early, so their
     //    read-ahead holds to what they read.
     let mut rules = PhysicalOptimizer::new().rules;
-    rules.insert(0, Arc::new(RowFilterUnderTopK));
-    rules.insert(1, Arc::new(IdOrderUnderTopK));
-    rules.insert(2, Arc::new(OrderUnderScalarSubquery));
+    rules.insert(0, Arc::new(EmptyInputPlan));
+    rules.insert(1, Arc::new(RowFilterUnderTopK));
+    rules.insert(2, Arc::new(IdOrderUnderTopK));
+    rules.insert(3, Arc::new(OrderUnderScalarSubquery));
     rules.push(Arc::new(RightSizeJoinBuild));
     rules.push(Arc::new(FilterIntoCachedScan));
     rules.push(Arc::new(KeepSortedRoot));
