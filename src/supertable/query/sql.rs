@@ -121,6 +121,7 @@ use crate::{
             },
             json_functions::register_json_functions,
             provider::{SupertableProvider, TABLE_NAME, view_string_schema},
+            range_counts::RangeBucket,
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
             text_match::{BindTextMatch, register_text_match},
@@ -976,9 +977,16 @@ impl SupertableReader {
                 .with_schema(Arc::new(schema))
                 .build(),
         );
+        // A predicate already one interval on a range-indexed column counts
+        // as it is: simplifying it, a pass of the optimizer's rules each,
+        // would cost a histogram of thousands of buckets more than counting.
+        let provider = op_stats::suppressed(|| self.sql_provider());
         let predicates = predicates
             .iter()
-            .map(|predicate| simplifier.simplify(predicate.clone()))
+            .map(|predicate| match provider.counted_range(predicate) {
+                Some(_) => Ok(predicate.clone()),
+                None => simplifier.simplify(predicate.clone()),
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| QueryError::InvalidQuery(format!("count_where: {e}")))?;
         if let Some(counts) = self.count_where_from_index(&predicates)? {
@@ -1086,13 +1094,30 @@ impl SupertableReader {
             let filters = split_conjunction(predicate).into_iter().cloned().collect();
             counted.push((Some(range), filters));
         }
+        // Intervals on one range-indexed column (a histogram's buckets) are
+        // counted in one pass, each superfile's range index read once for
+        // all of them; any other mix, one predicate at a time.
+        let buckets: Vec<RangeBucket> = counted
+            .into_iter()
+            .map(|(range, filters)| RangeBucket {
+                name: String::new(),
+                range,
+                filters,
+            })
+            .collect();
         let provider = &provider;
-        let mut indexed = self
-            .block_on(try_join_all(counted.iter().map(|(range, filters)| {
-                provider.indexed_rows(range.as_ref(), filters)
-            })))
-            .map_err(QueryError::DataFusion)?
-            .into_iter();
+        let batched = self
+            .block_on(provider.batched_range_counts(&buckets))
+            .map_err(QueryError::DataFusion)?;
+        let mut indexed = match batched {
+            Some(counts) => counts.into_iter().map(Some).collect::<Vec<_>>(),
+            None => self
+                .block_on(try_join_all(buckets.iter().map(|bucket| {
+                    provider.indexed_rows(bucket.range.as_ref(), &bucket.filters)
+                })))
+                .map_err(QueryError::DataFusion)?,
+        }
+        .into_iter();
         Ok(known
             .into_iter()
             .map(|count| count.or_else(|| indexed.next().flatten()))

@@ -25,7 +25,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use datafusion::{
     logical_expr::LogicalPlanBuilder,
-    prelude::{col, in_subquery, lit},
+    prelude::{Expr, col, in_subquery, lit},
 };
 use infino::{
     ColumnIndex, Connection, FieldPatch, IndexSpec, OptimizeOptions, SchemaPatch, connect,
@@ -50,6 +50,16 @@ const QTY_NULL_EVERY: i64 = 17;
 const FIRST_DAY: i32 = 19_000;
 /// Distinct days the rows spread over.
 const DAYS: i64 = 365;
+/// Width of one `price` bucket of the bucketed counts.
+const PRICE_BUCKET: i64 = 50;
+/// `price` buckets of the bucketed counts, from 0 up: past the greatest price.
+const PRICE_BUCKETS: i64 = 21;
+/// Width of one `qty` bucket of the bucketed counts.
+const QTY_BUCKET: i32 = 25;
+/// The bucketed counts' shared lower bound: `qty` above this.
+const QTY_FLOOR: i32 = -100;
+/// Past the greatest `qty`, where the last `qty` bucket ends.
+const QTY_CEILING: i32 = 250;
 /// Rows the delete removes: those with `seq` below this.
 const DELETED_BELOW: i64 = 500;
 /// Rows of the second superfile a later delete removes: more than half, so
@@ -327,6 +337,30 @@ fn assert_same_answers(db: &Connection, queries: &[&str], when: &str) {
     assert_same_counts(db, when);
 }
 
+/// `COUNT(*) FILTER (WHERE p)` of each of `predicates` (SQL) on the plain
+/// table, which counts by scanning: the oracle of a `count_where`.
+fn filtered_counts(db: &Connection, predicates: &[String]) -> Vec<u64> {
+    let sql = format!(
+        "SELECT {} FROM plain",
+        predicates
+            .iter()
+            .map(|p| format!("count(*) FILTER (WHERE {p})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let batches = db.query_sql(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    (0..predicates.len())
+        .map(|i| {
+            let counts = batches[0]
+                .column(i)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("an Int64 count");
+            u64::try_from(counts.value(0)).expect("a count")
+        })
+        .collect()
+}
+
 /// `count_where` on both tables, and the same counts as SQL `COUNT(*) FILTER`
 /// statements on the plain table: ranges the index counts, a `true`, a
 /// conjunct that simplifies away, and shapes it must leave to the aggregate.
@@ -425,6 +459,66 @@ fn assert_same_counts(db: &Connection, when: &str) {
             counts, expected,
             "{when}: count_where of present rows on {table}"
         );
+    }
+
+    // A histogram's buckets, one interval each on one column, counted in one
+    // pass: adjacent buckets, buckets beside a lower bound they share and
+    // the column's IS NOT NULL, and buckets that skip, overlap, hold one
+    // value or lie past every row.
+    let price_buckets: Vec<(Expr, String)> = (0..PRICE_BUCKETS)
+        .map(|i| {
+            let (lo, hi) = (i * PRICE_BUCKET, (i + 1) * PRICE_BUCKET);
+            (
+                col("price")
+                    .gt_eq(lit(lo as f64))
+                    .and(col("price").lt(lit(hi as f64))),
+                format!("price >= {lo} AND price < {hi}"),
+            )
+        })
+        .collect();
+    // From two buckets under the floor's, which the shared bound empties.
+    let qty_buckets: Vec<(Expr, String)> = (QTY_FLOOR / QTY_BUCKET - 2..QTY_CEILING / QTY_BUCKET)
+        .map(|i| {
+            let (lo, hi) = (i * QTY_BUCKET, (i + 1) * QTY_BUCKET);
+            (
+                col("qty")
+                    .is_not_null()
+                    .and(col("qty").gt(lit(QTY_FLOOR)))
+                    .and(col("qty").gt_eq(lit(lo)))
+                    .and(col("qty").lt(lit(hi))),
+                format!("qty IS NOT NULL AND qty > {QTY_FLOOR} AND qty >= {lo} AND qty < {hi}"),
+            )
+        })
+        .collect();
+    let seq_buckets: Vec<(Expr, String)> = vec![
+        (col("seq").lt(lit(50i64)), "seq < 50".into()),
+        (col("seq").eq(lit(777i64)), "seq = 777".into()),
+        (
+            col("seq").between(lit(100i64), lit(2500i64)),
+            "seq BETWEEN 100 AND 2500".into(),
+        ),
+        (
+            col("seq")
+                .gt(lit(2000i64))
+                .and(col("seq").lt_eq(lit(6000i64))),
+            "seq > 2000 AND seq <= 6000".into(),
+        ),
+        (col("seq").gt_eq(lit(999_999i64)), "seq >= 999999".into()),
+    ];
+    for buckets in [price_buckets, qty_buckets, seq_buckets] {
+        let (exprs, sqls): (Vec<Expr>, Vec<String>) = buckets.into_iter().unzip();
+        let expected = filtered_counts(db, &sqls);
+        for table in ["ranged", "plain"] {
+            let counts = db
+                .open_table(table)
+                .expect("open")
+                .count_where(&exprs)
+                .unwrap_or_else(|e| panic!("{when}: count_where of buckets on {table}: {e}"));
+            assert_eq!(
+                counts, expected,
+                "{when}: count_where of buckets on {table}: {sqls:?}"
+            );
+        }
     }
 
     // A predicate that reads another relation, which no FILTER clause can
