@@ -142,6 +142,12 @@ pub struct UsageSnapshot {
     pub list_count: u64,
     pub delete_count: u64,
     pub get_by_class: [ClassIo; N_URI_CLASSES],
+    /// Second requests sent beside a read whose headers were late. The read itself is counted
+    /// once in the GET fields, so those keep meaning reads; the store still bills each hedge as a
+    /// request, which this field makes visible. Defaults to zero when absent, so snapshots
+    /// serialized before the field existed still deserialize.
+    #[serde(default)]
+    pub hedge_count: u64,
 }
 
 impl UsageSnapshot {
@@ -167,6 +173,7 @@ impl UsageSnapshot {
             list_count: self.list_count.saturating_sub(earlier.list_count),
             delete_count: self.delete_count.saturating_sub(earlier.delete_count),
             get_by_class,
+            hedge_count: self.hedge_count.saturating_sub(earlier.hedge_count),
         }
     }
 
@@ -218,8 +225,9 @@ pub struct UsageMeter {
     put_bytes: AtomicU64,
     list_count: AtomicU64,
     delete_count: AtomicU64,
-    /// Second requests sent beside a read whose headers were late. Kept out of the snapshot so its
-    /// GET counts mean reads; the store still bills each hedge as a request.
+    /// Second requests sent beside a read whose headers were late. Kept apart from the GET
+    /// counters so those mean reads; the snapshot reports it as its own field, since the store
+    /// still bills each hedge as a request.
     hedge_count: AtomicU64,
     class_get_count: [AtomicU64; N_URI_CLASSES],
     class_get_bytes: [AtomicU64; N_URI_CLASSES],
@@ -281,6 +289,7 @@ impl UsageMeter {
             list_count: self.list_count.load(Ordering::Relaxed),
             delete_count: self.delete_count.load(Ordering::Relaxed),
             get_by_class,
+            hedge_count: self.hedge_count.load(Ordering::Relaxed),
         }
     }
 
@@ -418,15 +427,44 @@ mod tests {
         assert_eq!(labels.len(), all.len(), "labels must stay distinct");
     }
 
-    /// A hedge is counted as a hedge, never as a read or anything else the snapshot bills.
+    /// A hedge is counted as a hedge in the snapshot, never as a read or anything else it bills.
     #[test]
-    fn a_hedge_leaves_the_snapshot_as_it_was() {
+    fn a_hedge_shows_in_the_snapshot_only_as_a_hedge() {
         let m = UsageMeter::new();
         m.record_get("u", None, 1);
         let before = m.snapshot();
         m.record_hedge();
-        assert_eq!(m.snapshot(), before);
+        let after = m.snapshot();
+        assert_eq!(after.hedge_count, 1);
         assert_eq!(m.hedge_count(), 1);
+        assert_eq!(
+            UsageSnapshot {
+                hedge_count: before.hedge_count,
+                ..after
+            },
+            before,
+            "every other counter is unchanged by the hedge"
+        );
+        let delta = after.since(&before);
+        assert_eq!(delta.hedge_count, 1);
+        assert!(!delta.is_zero(), "a window with only a hedge is not empty");
+    }
+
+    /// A snapshot serialized before `hedge_count` existed still deserializes, with no hedges.
+    #[test]
+    fn a_snapshot_without_hedge_count_deserializes_with_zero_hedges() {
+        let mut json = serde_json::to_value(UsageSnapshot {
+            get_count: 3,
+            ..Default::default()
+        })
+        .expect("serialize");
+        json.as_object_mut()
+            .expect("object")
+            .remove("hedge_count")
+            .expect("field present");
+        let snap: UsageSnapshot = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(snap.get_count, 3);
+        assert_eq!(snap.hedge_count, 0);
     }
 
     /// `read_requests` is the billing-side read count: HEAD probes plus
@@ -479,6 +517,7 @@ mod tests {
         let mut earlier = UsageSnapshot {
             get_count: 10,
             get_bytes: 100,
+            hedge_count: 2,
             ..Default::default()
         };
         earlier.get_by_class[UriClass::HiddenData.index()] = ClassIo {
@@ -488,6 +527,7 @@ mod tests {
         let mut later = UsageSnapshot {
             get_count: 25,
             get_bytes: 400,
+            hedge_count: 5,
             ..Default::default()
         };
         later.get_by_class[UriClass::HiddenData.index()] = ClassIo {
@@ -497,6 +537,7 @@ mod tests {
         let delta = later.since(&earlier);
         assert_eq!(delta.get_count, 15);
         assert_eq!(delta.get_bytes, 300);
+        assert_eq!(delta.hedge_count, 3);
         assert_eq!(
             delta.get_by_class[UriClass::HiddenData.index()],
             ClassIo {
