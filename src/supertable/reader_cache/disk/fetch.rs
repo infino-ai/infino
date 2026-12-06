@@ -3663,7 +3663,7 @@ mod tests {
             );
             // The reopened query's block write may still be queued: its run is charged
             // before it lands.
-            store.block_writes_settled().await;
+            store.block_jobs_settled().await;
             store.assert_budget_consistent();
 
             let fetches = store.stats().n_cold_fetches;
@@ -3717,7 +3717,7 @@ mod tests {
             .range(vec_off, vec_len)
             .await
             .expect("a query touches the vector blocks");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let blocks = source.filled_bytes_handle().load(Ordering::Acquire);
         drop(source);
         drop(reader);
@@ -3894,7 +3894,7 @@ mod tests {
         // The stream open's block write may still be queued: its run is charged before it lands,
         // and it lands on the shared I/O runtime, which under load can run it after the download
         // is done.
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.assert_budget_consistent();
     }
 
@@ -4619,7 +4619,7 @@ mod tests {
             .await
             .expect("served past the budget");
         assert_eq!(tier, OpenTier::Source, "opened against the object store");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         let entry = store
             .cached
@@ -4656,7 +4656,7 @@ mod tests {
             source.range(start, len).await.expect("read") == want,
             "the read returns the file's bytes"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let filled = source.filled_bytes_handle().load(Ordering::Acquire);
         assert!(filled > opened, "the read filled a block");
         assert_eq!(
@@ -4793,7 +4793,7 @@ mod tests {
                 .wait_until_mmap_promoted(&uri, PROMOTE_TIMEOUT)
                 .await
                 .expect("promote");
-            store.block_writes_settled().await;
+            store.block_jobs_settled().await;
             assert!(
                 store.hole_path(&uri).exists() && !store.cache_path(&uri).exists(),
                 "a copy missing its vector blob is kept under its own name"
@@ -5649,7 +5649,7 @@ mod tests {
             .wait_until_mmap_promoted(&uri, PROMOTE_TIMEOUT)
             .await
             .expect("promote");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let restarted = reopen_store(&store, |cfg| {
             cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
         });

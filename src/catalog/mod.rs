@@ -9948,7 +9948,7 @@ mod tests {
         wait_until_quiet(stores);
         let table = conn.open_table_handle("docs").expect("open");
         let cache = table.options().disk_cache.clone().expect("disk cache");
-        table.block_on_query(cache.block_writes_settled());
+        table.block_on_query(cache.block_jobs_settled());
         cache.assert_budget_consistent();
     }
 

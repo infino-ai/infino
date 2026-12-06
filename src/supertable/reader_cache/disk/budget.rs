@@ -4,42 +4,30 @@
 //! Disk-budget accounting: reserve space before a fetch, evict cold entries to
 //! make room, and the idle-page sweeps that trim resident memory.
 
-#[cfg(test)]
-use std::time::Duration;
 use std::{
     fs, mem,
     path::Path,
-    sync::{
-        Arc, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
 use dashmap::mapref::entry::Entry;
 use memmap2::{Mmap, UncheckedAdvice};
-#[cfg(test)]
-use tokio::time::timeout;
 
 #[cfg(test)]
 use crate::{
     memory::ConnectionMemoryBudget,
     supertable::reader_cache::{
         block_source::BlockCachedSource,
-        disk::test_support::{Gate, StallGuard, cache_entry, tiny_superfile_bytes},
+        disk::test_support::{cache_entry, tiny_superfile_bytes},
     },
 };
 use crate::{
-    runtime_bridge::{catch_panic, shared_io_runtime},
     superfile::SuperfileReader,
     supertable::{
         manifest::SuperfileUri,
         reader_cache::{config::EvictionCandidate, disk::*},
     },
 };
-
-/// How long a test waits for queued block writes to finish, before failing instead of hanging.
-#[cfg(test)]
-const BLOCK_WRITES_SETTLE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Cached files the budget of a temp-file charge test holds exactly.
 #[cfg(test)]
@@ -630,158 +618,6 @@ impl DiskCacheStore {
         self.write_behind_bytes.fetch_add(bytes, Ordering::AcqRel);
     }
 
-    /// Queues `job`, and starts a writer if fewer than [`BLOCK_WRITERS`] run. Which
-    /// job runs next: [`BlockWriteQueue::next_job`].
-    pub(crate) fn submit_block_job(self: &Arc<Self>, kind: BlockJob, job: BlockWrite) {
-        let start = {
-            let mut queue = self.lock_block_write_queue();
-            match kind {
-                BlockJob::Write => queue.writes.push_back(job),
-                BlockJob::Flush => queue.flushes.push_back(job),
-            }
-            queue.claim_writer()
-        };
-        if start {
-            self.start_block_writer();
-        }
-    }
-
-    /// Starts a claimed writer on the query runtime's blocking pool, which never shuts down.
-    /// - If the OS refuses a thread, tokio keeps the writer queued and panics. The panic stops
-    ///   here and is logged: a write that panics drops its run, which submits a flush, so a
-    ///   second panic there would abort.
-    /// - The claim then goes back, unless the queued writer already took it, so a later job
-    ///   starts a writer again rather than every claim waiting on a thread the OS refused.
-    /// - A queued writer that runs later and finds its claim gone claims a slot of its own, or
-    ///   exits if every slot is taken, leaving the queue to the writers that hold the slots.
-    fn start_block_writer(self: &Arc<Self>) {
-        let claim = Arc::new(AtomicBool::new(true));
-        let store = Arc::clone(self);
-        let writer_claim = Arc::clone(&claim);
-        let started = catch_panic("block writer start", || {
-            drop(shared_io_runtime().spawn_blocking(move || {
-                #[cfg(test)]
-                store.writer_start_stall.wait_while_held();
-                if writer_claim.swap(false, Ordering::AcqRel)
-                    || store.lock_block_write_queue().claim_writer()
-                {
-                    store.run_block_writes();
-                }
-            }));
-            #[cfg(test)]
-            self.refuse_writer_thread();
-        });
-        if started.is_none() {
-            #[cfg(test)]
-            self.refusal_stall.wait_while_held();
-            if claim.swap(false, Ordering::AcqRel) {
-                self.lock_block_write_queue().writers -= 1;
-            }
-        }
-    }
-
-    /// One writer: runs queued jobs until none is left. It counts itself out in the same lock
-    /// hold that finds the queue empty, so a job queued after that finds a writer free to claim.
-    /// A job that panics is logged and dropped, and its waiter gets an error.
-    fn run_block_writes(self: Arc<Self>) {
-        loop {
-            // Let go of the lock before the job runs: a write queues its file's flush, which
-            // takes it again.
-            let next = {
-                let mut queue = self.lock_block_write_queue();
-                let next = queue.next_job();
-                if next.is_none() {
-                    queue.writers -= 1;
-                }
-                next
-            };
-            let Some((kind, job)) = next else {
-                #[cfg(test)]
-                self.writer_exit_stall.wait_while_held();
-                return;
-            };
-            catch_panic("block write", job);
-            if matches!(kind, BlockJob::Flush) {
-                self.lock_block_write_queue().running_flushes -= 1;
-            }
-        }
-    }
-
-    /// No code panics while holding the lock, so a poisoned lock still holds a valid queue.
-    fn lock_block_write_queue(&self) -> MutexGuard<'_, BlockWriteQueue> {
-        self.block_write_queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Queues `writers` jobs of `kind` that block until the returned gate drops. Each holds a
-    /// writer once it starts, and a held flush counts as running.
-    #[cfg(test)]
-    pub(crate) fn hold_block_writers(self: &Arc<Self>, kind: BlockJob, writers: usize) -> Gate {
-        let gate = Gate::new();
-        for _ in 0..writers {
-            self.submit_block_job(kind, Box::new(gate.waiter()));
-        }
-        gate
-    }
-
-    /// Holds every writer that finds the queue empty, after it counts itself out, until the
-    /// guard drops.
-    #[cfg(test)]
-    pub(crate) fn stall_writer_exits(&self) -> StallGuard<'_> {
-        self.writer_exit_stall.hold()
-    }
-
-    /// Refuses the next `starts` writer threads, as the OS can: each writer is queued, then its
-    /// start panics.
-    #[cfg(test)]
-    pub(crate) fn refuse_writer_threads(&self, starts: usize) {
-        self.refused_writer_threads.store(starts, Ordering::SeqCst);
-    }
-
-    /// Holds every started writer before it takes its claim, until the guard drops.
-    #[cfg(test)]
-    pub(crate) fn stall_writer_starts(&self) -> StallGuard<'_> {
-        self.writer_start_stall.hold()
-    }
-
-    /// Holds every refused start before it gives its claim back, until the guard drops.
-    #[cfg(test)]
-    pub(crate) fn stall_refusals(&self) -> StallGuard<'_> {
-        self.refusal_stall.hold()
-    }
-
-    /// Writers counted as running.
-    #[cfg(test)]
-    pub(crate) fn block_writers_running(&self) -> usize {
-        self.lock_block_write_queue().writers
-    }
-
-    /// Takes `slots` writer slots as busy writers would, with no thread behind them.
-    #[cfg(test)]
-    pub(crate) fn take_writer_slots(&self, slots: usize) {
-        let mut queue = self.lock_block_write_queue();
-        assert!(queue.writers + slots <= BLOCK_WRITERS, "free writer slots");
-        queue.writers += slots;
-    }
-
-    /// Gives back what [`Self::take_writer_slots`] took.
-    #[cfg(test)]
-    pub(crate) fn give_writer_slots(&self, slots: usize) {
-        self.lock_block_write_queue().writers -= slots;
-    }
-
-    /// Panics, as tokio does when the OS refuses a thread, while a test refuses writer starts.
-    #[cfg(test)]
-    fn refuse_writer_thread(&self) {
-        let refused =
-            self.refused_writer_threads
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-        if refused.is_ok() {
-            panic!("a test refused this block writer's thread");
-        }
-    }
-
     /// Gives back what admitting a run took, once the run is written or dropped.
     pub(crate) fn release_write_behind(&self, bytes: u64) {
         self.write_behind_bytes.fetch_sub(bytes, Ordering::AcqRel);
@@ -965,38 +801,10 @@ impl DiskCacheStore {
         self.config.fill_memory_budget.as_ref()
     }
 
-    /// Counts a queued block-file write or flush until the returned ticket drops; see
-    /// [`Self::block_writes_settled`].
-    #[cfg(test)]
-    pub(crate) fn block_write_started(self: &Arc<Self>) -> BlockWriteTicket {
-        self.block_writes.fetch_add(1, Ordering::AcqRel);
-        BlockWriteTicket(Arc::clone(self))
-    }
-
     /// Bytes of fetched runs not written yet.
     #[cfg(test)]
     pub(crate) fn write_behind_in_use(&self) -> u64 {
         self.write_behind_bytes.load(Ordering::Acquire)
-    }
-
-    /// Waits until every queued block-file write, and the index write after it, is done, so a
-    /// test can check the result.
-    #[cfg(test)]
-    pub(crate) async fn block_writes_settled(&self) {
-        let settled = async {
-            loop {
-                let idle = self.block_writes_idle.notified();
-                tokio::pin!(idle);
-                idle.as_mut().enable();
-                if self.block_writes.load(Ordering::Acquire) == 0 {
-                    return;
-                }
-                idle.await;
-            }
-        };
-        timeout(BLOCK_WRITES_SETTLE_DEADLINE, settled)
-            .await
-            .expect("queued block writes finish in time");
     }
 
     /// The budget ledger at rest: every charged byte is backed by a live entry, a scanned cache
@@ -1054,48 +862,6 @@ impl DiskCacheStore {
     #[cfg(test)]
     pub(crate) fn remove_block_entry_for_test(&self, uri: &SuperfileUri) {
         let _ = self.cached.remove(uri);
-    }
-}
-
-impl BlockWriteQueue {
-    /// Counts one more writer if fewer than [`BLOCK_WRITERS`] run.
-    fn claim_writer(&mut self) -> bool {
-        let room = self.writers < BLOCK_WRITERS;
-        if room {
-            self.writers += 1;
-        }
-        room
-    }
-
-    /// The next job to run. A waiting write goes first: its run holds write-behind
-    /// bytes until it lands, and on a slow disk queued fsyncs would hold the
-    /// writers meanwhile. But a flush goes first when none runs, so flushes still
-    /// progress under a steady stream of writes. A flush taken counts in
-    /// `running_flushes`.
-    fn next_job(&mut self) -> Option<(BlockJob, BlockWrite)> {
-        if (self.running_flushes == 0 || self.writes.is_empty())
-            && let Some(flush) = self.flushes.pop_front()
-        {
-            self.running_flushes += 1;
-            return Some((BlockJob::Flush, flush));
-        }
-        self.writes
-            .pop_front()
-            .map(|write| (BlockJob::Write, write))
-    }
-}
-
-/// One queued block-file write or flush, counted by [`DiskCacheStore::block_writes_settled`]
-/// until it drops.
-#[cfg(test)]
-pub(crate) struct BlockWriteTicket(Arc<DiskCacheStore>);
-
-#[cfg(test)]
-impl Drop for BlockWriteTicket {
-    fn drop(&mut self) {
-        if self.0.block_writes.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.block_writes_idle.notify_waiters();
-        }
     }
 }
 
@@ -1606,7 +1372,7 @@ mod tests {
     async fn open_and_fill_a_block(store: &Arc<DiskCacheStore>, uri: &SuperfileUri) {
         let source = open_lazily(store, uri).await;
         source.range(0, 1).await.expect("block read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
     }
 
     /// Three `.blocks` files, least recently used first: one left by the previous run, and two
@@ -1696,7 +1462,7 @@ mod tests {
         // A download ahead fills a block nothing has touched, after the other file's open; it is not
         // a read, so only the write can rank the file.
         scan.range_ahead(0, 1).await.expect("block download");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         drop(scan);
         for uri in [scanned, opened_between] {
             drop(store.release_lazy_entry(&uri));
@@ -1716,7 +1482,7 @@ mod tests {
 
         let scan = open_lazily(&store, &scanned).await;
         scan.range(0, 1).await.expect("block read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         sleep(STEP).await;
         open_and_fill_a_block(&store, &opened_between).await;
         sleep(STEP).await;
@@ -1724,7 +1490,7 @@ mod tests {
         // the sync path cached reads take first.
         let filled = scan.filled_bytes_handle().load(Ordering::Acquire);
         scan.try_get_range_sync(0, 1).expect("cached block read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(
             scan.filled_bytes_handle().load(Ordering::Acquire),
             filled,
@@ -1764,7 +1530,7 @@ mod tests {
         sleep(STEP).await;
         let filled = source.filled_bytes_handle().load(Ordering::Acquire);
         source.try_get_range_sync(0, 1).expect("cached block read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(
             source.filled_bytes_handle().load(Ordering::Acquire),
             filled,
@@ -1860,7 +1626,7 @@ mod tests {
         assert!(store.is_cached(&uri), "the entry waits for its write");
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let filled = source.filled_bytes_handle().load(Ordering::Acquire);
         assert!(filled > 0, "the write landed");
         drop(source);
@@ -1900,7 +1666,7 @@ mod tests {
         assert!(store.is_cached(&uri), "the entry waits for its index flush");
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         drop(source);
         store.sweep_once();
         assert!(!store.is_cached(&uri), "then the idle entry is dropped");

@@ -100,7 +100,7 @@
 //!   cached. A run bigger than the cap is still let in when nothing else is
 //!   waiting, and a prefetch, which waits for its own write, is never refused.
 //!
-//! [`BLOCK_WRITERS`]: super::disk::BLOCK_WRITERS
+//! [`BLOCK_WRITERS`]: super::disk::block_writers::BLOCK_WRITERS
 //! [`WRITE_BEHIND_CAP_BYTES`]: super::disk::WRITE_BEHIND_CAP_BYTES
 //!
 //! Budget integration: each newly filled run reserves its bytes against the
@@ -147,9 +147,13 @@ use roaring::RoaringBitmap;
 use tokio::{select, sync::oneshot, task::JoinHandle, time::timeout};
 use tracing::{Instrument, warn};
 
-use super::disk::{ArcMmapOwner, BlockJob, DiskCacheStore, Reservation, unix_us};
+use super::disk::{
+    ArcMmapOwner, DiskCacheStore, Reservation,
+    block_writers::{JobKind, on_block_writer},
+    unix_us,
+};
 #[cfg(test)]
-use crate::supertable::reader_cache::disk::test_support::{Stall, StallGuard};
+use crate::test_helpers::stall::{Stall, StallGuard};
 use crate::{
     runtime_bridge::shared_io_runtime,
     storage::{StorageError, stuck_after},
@@ -404,7 +408,7 @@ impl FetchedRun {
     /// `false` if the write failed, and an error if it panicked.
     fn spawn_write(self) -> oneshot::Receiver<bool> {
         let store = Arc::clone(&self.store);
-        on_block_writer(&store, BlockJob::Write, move || self.land())
+        on_block_writer(&store, JobKind::Write, move || self.land())
     }
 
     /// Writes the run to the block file and marks its blocks filled; `false` if
@@ -476,29 +480,6 @@ impl Drop for PendingFlush {
     fn drop(&mut self) {
         self.0.pending_flushes.fetch_sub(1, Ordering::SeqCst);
     }
-}
-
-/// Runs `work` on one of the store's block writers, queued as a `kind` job. The
-/// receiver gets its result, or an error if it panicked. `work` and what it
-/// holds drop before the writer takes its next job.
-fn on_block_writer<T: Send + 'static>(
-    store: &Arc<DiskCacheStore>,
-    kind: BlockJob,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> oneshot::Receiver<T> {
-    let (done, result) = oneshot::channel();
-    #[cfg(test)]
-    let ticket = store.block_write_started();
-    store.submit_block_job(
-        kind,
-        Box::new(move || {
-            #[cfg(test)]
-            let _ticket = ticket;
-            // The caller may have stopped waiting; the job is done either way.
-            let _ = done.send(work());
-        }),
-    );
-    result
 }
 
 impl Drop for FetchedRun {
@@ -1518,7 +1499,7 @@ impl BlockCachedSource {
         }
         let flush = PendingFlush::new(self);
         let requeue = Arc::clone(store);
-        drop(on_block_writer(store, BlockJob::Flush, move || {
+        drop(on_block_writer(store, JobKind::Flush, move || {
             #[cfg(test)]
             flush.0.queued_flush_stall.wait_while_held();
             flush.0.flush_queued.store(false, Ordering::SeqCst);
@@ -2169,7 +2150,7 @@ impl BlockCachedSource {
     /// Holds this source's block-file writes until the returned guard drops, so a
     /// test can look at a run before it is written.
     #[cfg(test)]
-    pub(crate) fn stall_writes(&self) -> StallGuard<'_> {
+    pub(crate) fn stall_writes(&self) -> StallGuard {
         self.write_stall.hold()
     }
 
@@ -2182,7 +2163,7 @@ impl BlockCachedSource {
     /// Holds this source's queued flushes, once they have their block writer,
     /// until the guard drops.
     #[cfg(test)]
-    pub(crate) fn stall_queued_flushes(&self) -> StallGuard<'_> {
+    pub(crate) fn stall_queued_flushes(&self) -> StallGuard {
         self.queued_flush_stall.hold()
     }
 
@@ -2601,9 +2582,9 @@ mod tests {
         supertable::reader_cache::{
             ColdFetchMode, DiskCacheConfig, LruPolicy,
             disk::{
-                BLOCK_WRITERS,
+                block_writers::BLOCK_WRITERS,
                 test_support::{
-                    Gate, OLDER_BUILD_BLOCK_BYTES, WAIT_UNTIL_POLL, unstamped_index, wait_until,
+                    OLDER_BUILD_BLOCK_BYTES, WAIT_UNTIL_POLL, unstamped_index, wait_until,
                 },
             },
         },
@@ -2814,7 +2795,7 @@ mod tests {
         assert_eq!(inner.calls(), 1);
 
         // Accounting = 3 whole units (0..=2), not the object size.
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let expected = 3 * UNIT;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), expected);
         assert_eq!(store.stats().current_bytes, expected);
@@ -2822,7 +2803,7 @@ mod tests {
         // Touch the trailing partial block: its length is size - 3 units.
         let tail_start = 3 * UNIT + 10;
         let t = src.range(tail_start, 50).await.expect("tail block read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(
             t,
             inner
@@ -2873,7 +2854,7 @@ mod tests {
         let start = 100u64;
         let len = 2 * UNIT + 500;
         let first = src1.range(start, len).await.expect("gen1 read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(inner1.calls(), 1);
         let filled = src1.filled_bytes_handle().load(Ordering::Acquire);
 
@@ -2928,7 +2909,7 @@ mod tests {
             .range(100, 2 * CACHE_BLOCK_BYTES + 500)
             .await
             .expect("gen1");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
         drop(src1);
 
@@ -3033,7 +3014,7 @@ mod tests {
         let len = 2 * CACHE_BLOCK_BYTES + 500;
         let want = inner_a.blob.slice(start as usize..(start + len) as usize);
         let a_first = a.range(start, len).await.expect("A first read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(a_first, want, "A reads correct bytes before the collision");
         assert_eq!(inner_a.calls(), 1, "A's blocks are on the shared file");
 
@@ -3057,7 +3038,7 @@ mod tests {
             .range(tail, 50)
             .await
             .expect("B read (truncates shared file)");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         // A re-reads the range it already cached. Its bitmap still says filled,
         // so it serves from the now-truncated shared file.
@@ -3136,7 +3117,7 @@ mod tests {
         // A's write runs now and writes its {0} bitmap. WITHOUT the inode fence
         // this renames {0} onto `.blocks.idx`, which now names Y (block 0 = hole).
         drop(a_stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         drop(a);
         assert_eq!(
             fs::read(&idx_path).expect("index"),
@@ -3344,7 +3325,7 @@ mod tests {
         src.prefetch(hole.0, hole.1, b, 2)
             .await
             .expect("first prefetch");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let idx = src.idx_path();
         assert!(idx.exists(), "first prefetch writes the index");
         fs::remove_file(&idx).expect("remove index");
@@ -3353,7 +3334,7 @@ mod tests {
         src.prefetch(hole.0, hole.1, b, 2)
             .await
             .expect("second prefetch");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(inner.calls(), calls, "nothing left to fetch");
         assert!(
             !idx.exists(),
@@ -3525,7 +3506,7 @@ mod tests {
         src.prefetch(0, FILLED_BYTES, GROUP, 2)
             .await
             .expect("prefetch");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(0, (FILLED_BYTES / CACHE_BLOCK_BYTES) as u32 - 1));
         assert!(!mapped(&src), "filling does not map the file");
         (uri, inner, src)
@@ -3597,7 +3578,7 @@ mod tests {
             "the blocks it touches, no more"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -3615,7 +3596,7 @@ mod tests {
         let before = inner.fetched_bytes();
         let _ = src.range(4 * b + 10, 100).await.expect("read block 4");
         assert_eq!(inner.fetched_bytes() - before, MIN_GET_BYTES, "one window");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(1, 8), "three blocks behind it, four ahead");
         for block in 1..=8 {
             let start = block * b + 10;
@@ -3629,7 +3610,7 @@ mod tests {
         let _ = src.range(10, 100).await.expect("past the window");
         assert_eq!(inner.calls(), 3, "and nothing past it");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -3643,7 +3624,7 @@ mod tests {
         let (uri, inner, src) = layout_source(dir.path(), &store, 4 * GROUP as usize, None);
 
         let _ = src.range(4 * b + 10, 100).await.expect("first read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(
             src.all_filled(4, 11),
             "the first read's window starts at it"
@@ -3653,12 +3634,12 @@ mod tests {
             .range(14 * b + 10, 100)
             .await
             .expect("a read further on");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(14, 21), "a later miss ahead, the same");
         assert!(!src.all_filled(12, 13), "nothing behind it either");
         assert_eq!(inner.fetched_bytes(), 2 * MIN_GET_BYTES);
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -3673,7 +3654,7 @@ mod tests {
         let (uri, inner, src) = layout_source(dir.path(), &store, 4 * GROUP as usize, None);
 
         let _ = src.range(10, 100).await.expect("read blocks 0 to 7");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let bf = src.block_file().expect("block file");
         bf.file
             .write_all_at(&inner.blob[24 * b as usize..32 * b as usize], 24 * b)
@@ -3695,7 +3676,7 @@ mod tests {
             .range(10 * b + 10, 100)
             .await
             .expect("a read further on");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(10, 17), "its window still goes ahead");
         assert!(!src.all_filled(8, 9), "nothing behind it");
 
@@ -3713,7 +3694,7 @@ mod tests {
         let (uri, _inner, src) = layout_source(dir.path(), &store, 4 * GROUP as usize, None);
 
         let _ = src.range(10, 100).await.expect("read blocks 0 to 7");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         // Other readers of the file end far ahead, more of them than there
         // are read-end slots.
         for _ in 0..READ_ENDS {
@@ -3722,7 +3703,7 @@ mod tests {
         // This reader reads blocks 8 and 9 from memory.
         src.note_read(8 * b, 2 * b);
         let _ = src.range(10 * b + 10, 100).await.expect("its next read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(10, 17), "its window goes ahead");
         assert!(!src.all_filled(8, 9), "nothing behind it");
 
@@ -3745,7 +3726,7 @@ mod tests {
         assert!(!src.is_local(8 * b, b), "block 8 was never read");
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -3762,12 +3743,12 @@ mod tests {
             .range(5 * b + 10, 100)
             .await
             .expect("fetch blocks 5 to 12");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let before = inner.fetched_bytes();
         let _ = src.range(10, 100).await.expect("read block 0");
         assert_eq!(inner.fetched_bytes() - before, 5 * b, "blocks 0 to 4 only");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -3790,7 +3771,7 @@ mod tests {
         assert_eq!(inner.fetched_bytes() - before, 5 * b, "blocks 0 to 4 only");
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -3811,12 +3792,12 @@ mod tests {
             b + 100,
             "block 2 to the end, nothing behind"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), b + 100);
         assert_eq!(store.stats().current_bytes, b + 100);
         let _ = src.range(b + 10, 100).await.expect("read block 1");
         assert_eq!(inner.fetched_bytes(), size, "then blocks 0 and 1");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(store.stats().current_bytes, size);
 
         store.remove_block_entry_for_test(&uri);
@@ -3855,7 +3836,7 @@ mod tests {
         assert_eq!(two.expect("second read"), at(9 * b + 10));
         assert_eq!(inner.inner.calls(), 1, "one GET for both reads");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let window = u64::from(MIN_GET_BLOCKS) * b;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), window);
         assert_eq!(
@@ -3898,7 +3879,7 @@ mod tests {
             "served from the group, before and after the first read"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -3921,7 +3902,7 @@ mod tests {
         assert_eq!(blocks.reach(&read), GROUP..2 * GROUP);
         let _ = src.range(read.start, 100).await.expect("read");
         assert_eq!(inner.fetched_bytes(), GROUP, "the group its reach names");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
 
         let (uri, _, src) = layout_source(dir.path(), &store, 4 * GROUP as usize, None);
@@ -3970,7 +3951,7 @@ mod tests {
                     inner.fetched_bytes(),
                     blocks.download_len(&read)
                 );
-                store.block_writes_settled().await;
+                store.block_jobs_settled().await;
                 store.remove_block_entry_for_test(&uri);
             }
         }
@@ -3993,7 +3974,7 @@ mod tests {
 
         let _ = src.range(GROUP - 100, 50).await.expect("read outside");
         let _ = src.range(3 * GROUP - 100, 50).await.expect("read inside");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let last_of = |group: u32| (group + 1) * per_group - 1;
         assert!(
             src.all_filled(last_of(0), last_of(0) + MIN_GET_BLOCKS - 1),
@@ -4037,7 +4018,7 @@ mod tests {
             .expect("read the region");
         assert_eq!(inner.calls(), 1, "the region's part of the group is local");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4060,7 +4041,7 @@ mod tests {
             .await
             .expect("read before");
         assert_eq!(inner.fetched_bytes(), 2 * b, "up to the region");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let region_first = (2 * GROUP / b) as u32;
         assert!(
             !src.all_filled(region_first, region_first),
@@ -4072,7 +4053,7 @@ mod tests {
             .expect("read the region");
         assert_eq!(inner.fetched_bytes(), 2 * b + GROUP, "then a whole group");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4106,7 +4087,7 @@ mod tests {
             .await
             .expect("read before the hole");
         assert_eq!(inner.fetched_bytes(), 6 * b, "blocks 13 to 18");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let _ = src
             .range(17 * b + 10, 600)
             .await
@@ -4122,7 +4103,7 @@ mod tests {
             "the group's other five blocks"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4141,7 +4122,7 @@ mod tests {
             .range(GROUP - b + 10, 100)
             .await
             .expect("read before the hole");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let read_block = (GROUP / b) as u32 - 1;
         assert!(
             src.all_filled(read_block, read_block + MIN_GET_BLOCKS - 1),
@@ -4195,7 +4176,7 @@ mod tests {
         assert_eq!(inner.calls(), 1, "one GET for the group");
         assert_eq!(inner.fetched_bytes(), GROUP);
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4224,7 +4205,7 @@ mod tests {
             "the region's group is filled whole or not at all ({filled} blocks)"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4261,7 +4242,7 @@ mod tests {
             inner.calls()
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4289,7 +4270,7 @@ mod tests {
             "eight reads in reverse: the first read's GET, then two"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4304,7 +4285,7 @@ mod tests {
         let (uri, inner, src) = layout_source(dir.path(), &store, 4 * GROUP as usize, None);
 
         let _ = src.range(GROUP + 3 * b, 100).await.expect("sparse read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         for block in 8..24 {
             let _ = src.range(block * b + 10, 1000).await.expect("scan");
         }
@@ -4314,7 +4295,7 @@ mod tests {
             "the sparse read's window, the blocks before it, then one more"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4348,7 +4329,7 @@ mod tests {
         );
         assert_eq!(inner.fetched_bytes(), (1 + row_groups) * MIN_GET_BYTES);
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4378,7 +4359,7 @@ mod tests {
             .expect("read past the stretch");
         assert_eq!(inner.calls(), 1, "already local");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4404,7 +4385,7 @@ mod tests {
             "block 0 only, not through six cached"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4446,7 +4427,7 @@ mod tests {
             "nothing behind any read: partition 1's second column c stops at partition 2's window"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4469,7 +4450,7 @@ mod tests {
             b,
             "a forward read: just the last block"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let _ = src
             .range(2 * GROUP - 3 * b + 10, 100)
             .await
@@ -4482,7 +4463,7 @@ mod tests {
         let _ = src.range(GROUP + 10, 100).await.expect("read its start");
         assert_eq!(inner.calls(), 2, "already local");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4510,7 +4491,7 @@ mod tests {
         assert_eq!(got, inner.blob.slice(0..2 * GROUP as usize));
         assert_eq!(inner.calls(), 2, "one GET per group");
         assert_eq!(inner.fetched_bytes(), 2 * GROUP, "no group fetched twice");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(
             src.all_filled(0, 2 * ALIGNED_GET_BLOCKS - 1),
             "both groups cached"
@@ -4541,7 +4522,7 @@ mod tests {
             "a range across a chunk-size line, one GET"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4567,7 +4548,7 @@ mod tests {
             .expect("prefetch");
         assert_eq!(inner.calls(), 1, "one chunk, as with 512 KiB blocks");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4599,11 +4580,11 @@ mod tests {
             MIN_GET_BYTES,
             "a whole window, shifted back from the region"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let region_first = (2 * GROUP / b) as u32;
         assert!(src.all_filled(region_first - MIN_GET_BLOCKS, region_first - 1));
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4625,7 +4606,7 @@ mod tests {
             .range(GROUP - b + 10, 2 * b)
             .await
             .expect("read across the hole's start");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let read_block = (GROUP / b) as u32 - 1;
         assert!(
             src.all_filled(read_block, read_block + MIN_GET_BLOCKS - 1),
@@ -4661,7 +4642,7 @@ mod tests {
             "the last, partial group"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4760,7 +4741,7 @@ mod tests {
 
         let older = generation(&Arc::new(CountingSource::new(size as usize)));
         let _ = older.range(0, size).await.expect("fill the file");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let idx = older.idx_path();
         store.remove_block_entry_for_test(&uri);
         drop(older);
@@ -4771,7 +4752,7 @@ mod tests {
         let got = later.range(10, 100).await.expect("read block 0");
         assert_eq!(got, inner.blob.slice(10..110));
         assert_eq!(inner.calls(), 1, "not adopted, so fetched again");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let ino = fs::metadata(&path).expect("block file").ino();
         let (bitmap, _) = indexed_filled_bytes(size, &fs::read(&idx).expect("index"), ino)
             .expect("indexed in this build's format");
@@ -4796,7 +4777,7 @@ mod tests {
         // The older generation fills the head of the file and indexes it.
         let older = generation(&Arc::new(CountingSource::new(size as usize)));
         let _ = older.range(0, 100).await.expect("fill the head");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let idx = older.idx_path();
         let older_index = fs::read(&idx).expect("older index");
         // The older generation still holds its file when it renames, so the newer
@@ -4810,7 +4791,7 @@ mod tests {
         fs::remove_file(&idx).expect("unlink index");
         let newer = generation(&Arc::new(CountingSource::new(size as usize)));
         let _ = newer.range(3 * UNIT, 100).await.expect("fill the tail");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
         drop(newer);
         drop(older_file);
@@ -4891,7 +4872,7 @@ mod tests {
             &Arc::new(CountingSource::new(size as usize)),
         );
         let _ = older.range(0, 100).await.expect("fill block 0");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
 
         // A newer generation replaces the file at the path.
@@ -4933,7 +4914,7 @@ mod tests {
             &Arc::new(CountingSource::new(size as usize)),
         );
         let _ = older.range(0, 100).await.expect("fill block 0");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
         store.retain_block_file(&uri, &older, None);
         drop(older);
@@ -4948,7 +4929,7 @@ mod tests {
         let later = generation_at(&store, uri, &path, &inner);
         let _ = later.range(0, 100).await.expect("read block 0");
         assert_eq!(inner.calls(), 1, "not adopted");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(
             store.stats().current_bytes,
             later.filled_bytes_handle().load(Ordering::Acquire),
@@ -5081,7 +5062,7 @@ mod tests {
         );
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), 3 * b);
         assert_eq!(store.stats().current_bytes, 3 * b);
         assert_eq!(store.write_behind_in_use(), 0);
@@ -5126,7 +5107,7 @@ mod tests {
         }
         assert_eq!(stall.waiting(), 1, "one flush queued for {RUNS} runs");
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         assert_eq!(
             src.syncs.load(Ordering::Acquire),
@@ -5166,7 +5147,7 @@ mod tests {
         assert_eq!(queued.waiting(), 0, "the running flush covers them");
         drop(queued);
         drop(in_fsync);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         assert_eq!(
             src.syncs.load(Ordering::Acquire),
@@ -5194,7 +5175,7 @@ mod tests {
         fs::remove_file(&src.path).expect("unlink the block file");
         fs::write(&src.path, b"a newer generation").expect("recreate the path");
         drop(in_fsync);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         assert_eq!(src.syncs.load(Ordering::Acquire), 1);
         assert!(!src.idx_path().exists(), "no index for the newer file");
@@ -5217,7 +5198,7 @@ mod tests {
 
         src.fault_next_fsync(FsyncFault::Fail);
         src.prefetch(0, b, b, 1).await.expect("prefetch block 0");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         // Hold any flush block 1 queues, so it shows as pending.
         let queued = src.queued_flush_stall.hold();
         src.prefetch(b, b, b, 1).await.expect("prefetch block 1");
@@ -5227,7 +5208,7 @@ mod tests {
             "a source no longer indexing its file queues no flush"
         );
         drop(queued);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         assert!(!src.idx_path().exists(), "no index written");
         assert_eq!(
@@ -5250,17 +5231,17 @@ mod tests {
         let store = test_store(dir.path(), u64::MAX);
         let (uri, _inner, src) = counting_source(dir.path(), &store, 3 * b as usize);
         src.prefetch(0, b, b, 1).await.expect("prefetch block 0");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let (idx, path) = (src.idx_path(), src.path.clone());
         assert_indexed(&path, &idx, 3 * b, 0..1);
 
         src.fault_next_fsync(FsyncFault::Fail);
         src.prefetch(b, b, b, 1).await.expect("prefetch block 1");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         src.prefetch(2 * b, b, b, 1)
             .await
             .expect("prefetch block 2");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         assert_indexed(&path, &idx, 3 * b, 0..1);
         store.remove_block_entry_for_test(&uri);
@@ -5291,7 +5272,7 @@ mod tests {
         });
         wait_until(|| before_swap.waiting() == 1, "pass 2").await;
         drop(in_fsync);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         drop(before_swap);
         pass_two.join().expect("pass 2");
 
@@ -5328,7 +5309,7 @@ mod tests {
             "pass 1 still holds `flushing`"
         );
         drop(in_fsync);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_indexed(&src.path, &src.idx_path(), 2 * b, 0..2);
         store.remove_block_entry_for_test(&uri);
     }
@@ -5346,7 +5327,7 @@ mod tests {
 
         src.fault_next_fsync(FsyncFault::Panic);
         src.prefetch(0, b, b, 1).await.expect("prefetch");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(
             !src.idx_path().exists(),
             "the panicked flush wrote no index"
@@ -5373,11 +5354,11 @@ mod tests {
     async fn land_block_zero_behind_held_writers(
         store: &Arc<DiskCacheStore>,
         src: &Arc<BlockCachedSource>,
-    ) -> [Gate; 3] {
+    ) -> [StallGuard; 3] {
         let b = CACHE_BLOCK_BYTES;
-        let others = store.hold_block_writers(BlockJob::Write, BLOCK_WRITERS - 2);
+        let others = store.hold_block_writers(JobKind::Write, BLOCK_WRITERS - 2);
         // A running flush, so the flush this write queues waits behind writes.
-        let running_flush = store.hold_block_writers(BlockJob::Flush, 1);
+        let running_flush = store.hold_block_writers(JobKind::Flush, 1);
         let stall = src.stall_writes();
         let prefetch = spawn({
             let src = Arc::clone(src);
@@ -5386,7 +5367,7 @@ mod tests {
         wait_until(|| stall.waiting() == 1, "the write").await;
         // Queued while the write runs on the last writer: that writer takes it
         // next, ahead of the flush the write queues as it lands.
-        let last = store.hold_block_writers(BlockJob::Write, 1);
+        let last = store.hold_block_writers(JobKind::Write, 1);
         drop(stall);
         prefetch.await.expect("prefetch task").expect("prefetch");
         assert_eq!(
@@ -5412,7 +5393,7 @@ mod tests {
         // Eviction unlinks the block file and its index.
         fs::remove_file(&src.path).expect("unlink the block file");
         drop(writers);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         assert_eq!(src.syncs.load(Ordering::Acquire), 0, "no fsync");
         assert!(!src.idx_path().exists(), "no index");
@@ -5443,7 +5424,7 @@ mod tests {
         assert!(!idx.exists(), "not indexed before the flush runs");
 
         drop(writers);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_indexed(&path, &idx, 2 * b, 0..1);
         assert!(source.upgrade().is_none(), "the flush lets the source go");
     }
@@ -5459,7 +5440,7 @@ mod tests {
         let store = test_store(dir.path(), u64::MAX);
         let (uri, _inner, src) = counting_source(dir.path(), &store, 2 * b as usize);
         src.prefetch(0, b, b, 1).await.expect("prefetch block 0");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let (idx, path) = (src.idx_path(), src.path.clone());
         assert_indexed(&path, &idx, 2 * b, 0..1);
 
@@ -5527,7 +5508,7 @@ mod tests {
         assert_eq!(got.expect("bridged read"), inner.blob.slice(100..164));
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), b);
         assert_eq!(store.stats().current_bytes, b);
         assert_eq!(
@@ -5559,7 +5540,7 @@ mod tests {
         assert_eq!(inner.calls(), 1);
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -5574,7 +5555,7 @@ mod tests {
 
         // Unit 1 filled, then unit 3 in memory behind a stalled writer.
         let _ = src.range(b, 10).await.expect("fill unit 1");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let stall = src.stall_writes();
         let _ = src.range(3 * b, 10).await.expect("unit 3 into memory");
         assert_eq!(inner.calls(), 2);
@@ -5588,7 +5569,7 @@ mod tests {
         assert_eq!(inner.calls(), 5);
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let (b0, b1) = BlockCachedSource::block_span(start, end - start);
         assert!(src.all_filled(b0, b1), "every block of the read is cached");
         assert_eq!(
@@ -5630,7 +5611,7 @@ mod tests {
         assert_eq!(store.stats().current_bytes, b, "only one is charged");
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), b);
         assert_eq!(store.stats().current_bytes, b, "charged once");
         assert_eq!(
@@ -5668,7 +5649,7 @@ mod tests {
             .await
             .expect("the read finishes")
             .expect("read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(!src.is_untouched(0, 64), "held");
         assert!(src.is_untouched(2 * b, b), "still cold");
         store.remove_block_entry_for_test(&uri);
@@ -5709,7 +5690,7 @@ mod tests {
         }
         assert_eq!(inner.inner.calls(), 1, "one GET for all of them");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -5740,7 +5721,7 @@ mod tests {
         assert_eq!(two.expect("second read"), inner.inner.blob.slice(10..74));
         assert_eq!(inner.inner.calls(), 1, "the first read's GET, finished");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), b);
         assert_eq!(store.stats().current_bytes, b, "cached once");
         assert_eq!(store.write_behind_in_use(), 0);
@@ -5784,7 +5765,7 @@ mod tests {
             "the parked read finds its bytes when polled",
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -5851,7 +5832,7 @@ mod tests {
         }
         assert_eq!(inner.inner.calls(), 0, "and no read GETs again");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(store.stats().current_bytes, 0, "nothing was cached");
         assert_eq!(store.write_behind_in_use(), 0);
         assert!(!src.has_runs_in_memory());
@@ -5898,7 +5879,7 @@ mod tests {
         );
         assert_eq!(inner.inner.calls(), 2, "as many GETs as without waiting");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -5945,7 +5926,7 @@ mod tests {
         );
         assert_eq!(inner.inner.calls(), 2, "one GET per window");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -5993,7 +5974,7 @@ mod tests {
             .expect("read");
         assert_eq!(read, inner.inner.blob.slice(0..10));
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(0, 2 * MIN_GET_BLOCKS - 1));
         assert_eq!(store.stats().current_bytes, 2 * b);
         store.remove_block_entry_for_test(&uri);
@@ -6040,7 +6021,7 @@ mod tests {
             "the read's GET, then the prefetch's"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(0, 0), "the prefetch filled it");
         store.release_write_behind(taken);
         store.remove_block_entry_for_test(&uri);
@@ -6069,7 +6050,7 @@ mod tests {
             .await
             .expect("a short prefetch stops quietly");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), 0);
         assert_eq!(store.stats().current_bytes, 0, "nothing stays charged");
         assert_eq!(store.write_behind_in_use(), 0);
@@ -6099,7 +6080,7 @@ mod tests {
         prefetched.expect("prefetch around the run in memory");
         assert_eq!(inner.calls(), 3, "only units 1 and 2 are fetched again");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), 3 * b);
         assert_eq!(store.stats().current_bytes, 3 * b);
         store.remove_block_entry_for_test(&uri);
@@ -6131,7 +6112,7 @@ mod tests {
 
         store.release_write_behind(taken);
         assert_eq!(src.range(0, 64).await.expect("read with room"), want);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), b);
         store.remove_block_entry_for_test(&uri);
     }
@@ -6161,7 +6142,7 @@ mod tests {
         assert_eq!(store.write_behind_in_use(), runs as u64 * b);
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(
             src.filled_bytes_handle().load(Ordering::Acquire),
             runs as u64 * b
@@ -6188,9 +6169,10 @@ mod tests {
         let store = test_store(dir.path(), u64::MAX);
         let workers = shared_io_runtime().metrics().num_workers();
         let busy = Arc::new(AtomicUsize::new(0));
-        let held = Gate::new();
+        let stall = Stall::default();
+        let held = stall.hold();
         for _ in 0..workers {
-            let (busy, wait) = (Arc::clone(&busy), held.waiter());
+            let (busy, wait) = (Arc::clone(&busy), stall.waiter());
             drop(shared_io_runtime().spawn(async move {
                 busy.fetch_add(1, Ordering::SeqCst);
                 wait();
@@ -6204,7 +6186,7 @@ mod tests {
 
         let written = timeout(
             BUSY_RUNTIME_WRITE_DEADLINE,
-            on_block_writer(&store, BlockJob::Write, || WRITE_RESULT),
+            on_block_writer(&store, JobKind::Write, || WRITE_RESULT),
         )
         .await;
         drop(held);
@@ -6223,18 +6205,18 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let store = test_store(dir.path(), u64::MAX);
         // One writer left, so both writes below run on it, in order.
-        let others = store.hold_block_writers(BlockJob::Write, BLOCK_WRITERS - 1);
-        let failed = on_block_writer(&store, BlockJob::Write, || -> u32 {
+        let others = store.hold_block_writers(JobKind::Write, BLOCK_WRITERS - 1);
+        let failed = on_block_writer(&store, JobKind::Write, || -> u32 {
             panic_any("a failing write")
         });
-        let next = on_block_writer(&store, BlockJob::Write, || WRITE_RESULT);
+        let next = on_block_writer(&store, JobKind::Write, || WRITE_RESULT);
 
         let failed = timeout(NO_WAIT_DEADLINE, failed).await.expect("answered");
         assert!(failed.is_err(), "the panic reaches its waiter as an error");
         let next = timeout(NO_WAIT_DEADLINE, next).await.expect("answered");
         assert_eq!(next.expect("written"), WRITE_RESULT);
         drop(others);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
     }
 
     /// What another flush does while the ordering tests queue theirs.
@@ -6256,15 +6238,15 @@ mod tests {
         let store = test_store(dir.path(), u64::MAX);
         let exits = store.stall_writer_exits();
         for _ in 0..BLOCK_WRITERS {
-            drop(on_block_writer(&store, BlockJob::Write, || ()));
+            drop(on_block_writer(&store, JobKind::Write, || ()));
         }
         wait_until(|| exits.waiting() == BLOCK_WRITERS, "every writer exiting").await;
-        let late = on_block_writer(&store, BlockJob::Write, || WRITE_RESULT);
+        let late = on_block_writer(&store, JobKind::Write, || WRITE_RESULT);
         drop(exits);
 
         let late = timeout(NO_WAIT_DEADLINE, late).await.expect("ran");
         assert_eq!(late.expect("no panic"), WRITE_RESULT);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
     }
 
     /// A refused start gives its claim back before its queued writer runs.
@@ -6278,7 +6260,7 @@ mod tests {
         let store = test_store(dir.path(), u64::MAX);
         let starts = store.stall_writer_starts();
         store.refuse_writer_threads(1);
-        let job = on_block_writer(&store, BlockJob::Write, {
+        let job = on_block_writer(&store, JobKind::Write, {
             let store = Arc::clone(&store);
             move || store.block_writers_running()
         });
@@ -6296,7 +6278,7 @@ mod tests {
             1,
             "the late writer claimed its own"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         wait_until(
             || store.block_writers_running() == 0,
             "the writer counted out",
@@ -6316,7 +6298,7 @@ mod tests {
         let store = test_store(dir.path(), u64::MAX);
         let starts = store.stall_writer_starts();
         store.refuse_writer_threads(1);
-        let mut job = pin!(on_block_writer(&store, BlockJob::Write, || WRITE_RESULT));
+        let mut job = pin!(on_block_writer(&store, JobKind::Write, || WRITE_RESULT));
         wait_until(|| starts.waiting() == 1, "the queued writer").await;
         store.take_writer_slots(BLOCK_WRITERS);
         drop(starts);
@@ -6327,14 +6309,14 @@ mod tests {
         );
 
         store.give_writer_slots(BLOCK_WRITERS);
-        let other = on_block_writer(&store, BlockJob::Write, || WRITE_RESULT);
+        let other = on_block_writer(&store, JobKind::Write, || WRITE_RESULT);
         for done in [
             timeout(NO_WAIT_DEADLINE, job).await.expect("ran"),
             timeout(NO_WAIT_DEADLINE, other).await.expect("ran"),
         ] {
             assert_eq!(done.expect("no panic"), WRITE_RESULT);
         }
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
     }
 
     /// A refused start whose writer already runs leaves the claim to it.
@@ -6351,7 +6333,7 @@ mod tests {
         let submit = thread::spawn({
             let store = Arc::clone(&store);
             move || {
-                on_block_writer(&store, BlockJob::Write, {
+                on_block_writer(&store, JobKind::Write, {
                     let running = Arc::clone(&store);
                     move || running.block_writers_running()
                 })
@@ -6369,7 +6351,7 @@ mod tests {
         let running = timeout(NO_WAIT_DEADLINE, job).await.expect("ran");
         assert_eq!(running.expect("no panic"), 1, "the writer kept the claim");
         assert_eq!(store.block_writers_running(), 0, "counted out once");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
     }
 
     /// Queues a flush, then a write, frees one writer, and returns the order the
@@ -6377,28 +6359,28 @@ mod tests {
     async fn order_behind_one_freed_writer(before: FlushBefore) -> Vec<&'static str> {
         let dir = tempdir().expect("tempdir");
         let store = test_store(dir.path(), u64::MAX);
-        let others = store.hold_block_writers(BlockJob::Write, BLOCK_WRITERS - 2);
+        let others = store.hold_block_writers(JobKind::Write, BLOCK_WRITERS - 2);
         let third = match before {
-            FlushBefore::Running => store.hold_block_writers(BlockJob::Flush, 1),
+            FlushBefore::Running => store.hold_block_writers(JobKind::Flush, 1),
             FlushBefore::Finished => {
-                let ended = on_block_writer(&store, BlockJob::Flush, || ());
+                let ended = on_block_writer(&store, JobKind::Flush, || ());
                 timeout(NO_WAIT_DEADLINE, ended)
                     .await
                     .expect("ran")
                     .expect("no panic");
-                store.hold_block_writers(BlockJob::Write, 1)
+                store.hold_block_writers(JobKind::Write, 1)
             }
         };
-        let freed = store.hold_block_writers(BlockJob::Write, 1);
+        let freed = store.hold_block_writers(JobKind::Write, 1);
         let order = Arc::new(Mutex::new(Vec::new()));
-        let record = |kind: BlockJob, name: &'static str| {
+        let record = |kind: JobKind, name: &'static str| {
             let order = Arc::clone(&order);
             on_block_writer(&store, kind, move || {
                 order.lock().expect("order").push(name)
             })
         };
-        let flush = record(BlockJob::Flush, "flush");
-        let write = record(BlockJob::Write, "write");
+        let flush = record(JobKind::Flush, "flush");
+        let write = record(JobKind::Write, "write");
 
         drop(freed);
         for done in [flush, write] {
@@ -6408,7 +6390,7 @@ mod tests {
                 .expect("no panic");
         }
         drop((others, third));
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         order.lock().expect("order").clone()
     }
 
@@ -6451,7 +6433,7 @@ mod tests {
         });
         let (busy_uri, _, busy) = counting_source(&busy_dir, &store, 2 * b as usize);
         let (other_uri, _, other) = counting_source(&other_dir, &store, b as usize);
-        let others = store.hold_block_writers(BlockJob::Write, BLOCK_WRITERS - 2);
+        let others = store.hold_block_writers(JobKind::Write, BLOCK_WRITERS - 2);
 
         // The busy file's flush waits in its fsync while its next run lands.
         let busy_fsync = busy.fsync_stall.hold();
@@ -6467,10 +6449,10 @@ mod tests {
             async move { other.prefetch(0, b, b, 1).await }
         });
         wait_until(|| other_write.waiting() == 1, "the other file's write").await;
-        let last = store.hold_block_writers(BlockJob::Write, 1);
+        let last = store.hold_block_writers(JobKind::Write, 1);
         drop(other_write);
         landing.await.expect("prefetch task").expect("prefetch");
-        let waiting = store.hold_block_writers(BlockJob::Write, 1);
+        let waiting = store.hold_block_writers(JobKind::Write, 1);
 
         let other_fsync = other.fsync_stall.hold();
         drop(busy_fsync);
@@ -6478,7 +6460,7 @@ mod tests {
         assert_eq!(busy.syncs.load(Ordering::Acquire), 1, "the next pass waits");
 
         drop((other_fsync, others, last, waiting));
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(busy.syncs.load(Ordering::Acquire), 2, "then it runs");
         store.remove_block_entry_for_test(&busy_uri);
         store.remove_block_entry_for_test(&other_uri);
@@ -6503,7 +6485,7 @@ mod tests {
         assert_eq!(store.write_behind_in_use(), taken, "its share came back");
 
         store.release_write_behind(taken);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -6545,7 +6527,7 @@ mod tests {
         );
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), b);
         assert_eq!(store.stats().current_bytes, b, "charged once");
         store.remove_block_entry_for_test(&uri);
@@ -6604,7 +6586,7 @@ mod tests {
         assert_eq!(all.expect("wide read"), inner.inner.blob.slice(..));
         assert_eq!(inner.inner.calls(), 3, "one GET per run");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(
             src.all_filled(0, 4 * MIN_GET_BLOCKS - 1),
             "every block is cached"
@@ -6656,7 +6638,7 @@ mod tests {
         );
         assert_eq!(inner.inner.calls(), 1);
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -6730,7 +6712,7 @@ mod tests {
             "now from memory or the block file",
         );
         assert_eq!(inner.inner.calls(), 1);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -6753,7 +6735,7 @@ mod tests {
             Arc::clone(&inner) as Arc<dyn LazyByteSource>,
         );
         let _ = src.range(b + 10, 10).await.expect("fill window 1");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         let calls = inner.inner.calls();
         let _ = src.range(0, 3 * b).await;
@@ -6762,7 +6744,7 @@ mod tests {
             3,
             "windows 0 and 2, then the source"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(!src.has_runs_in_memory());
         assert_eq!(
             store.stats().current_bytes,
@@ -7035,7 +7017,7 @@ mod tests {
             inner.inner.blob.slice((5 * b) as usize..(21 * b) as usize)
         );
         assert_eq!(inner.inner.calls(), 3, "and the held window's own GET");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -7055,7 +7037,7 @@ mod tests {
         let got = src.range(9 * b, 14 * b).await.expect("read");
         assert_eq!(got, inner.blob.slice((9 * b) as usize..(23 * b) as usize));
         assert_eq!(get_blocks(&inner.ranges()), vec![(9, 16), (19, 23)]);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -7087,7 +7069,7 @@ mod tests {
 
         drop(stall);
         assert!(chunk.await.expect("prefetch"));
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -7167,7 +7149,7 @@ mod tests {
         inner.release();
         read.await.expect("the read");
         assert!(src.is_local(10, 10), "in memory once fetched");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -7229,7 +7211,7 @@ mod tests {
             .expect("the waiting read");
         assert_eq!(got, inner.inner.blob.slice(10..74));
         assert_eq!(inner.inner.calls(), 1, "from the one GET");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -7319,7 +7301,7 @@ mod tests {
             inner.inner.blob.slice(10..74)
         );
         assert_eq!(inner.inner.calls(), 1, "one GET for both");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -7372,7 +7354,7 @@ mod tests {
             vec![(0, 7)],
             "the window ran through filled block 1"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -7431,7 +7413,7 @@ mod tests {
             vec![(0, 7), (0, 15), (8, 15)],
             "and fetches what the read's run left missing"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(0, 15), "every block of the chunk is cached");
         store.remove_block_entry_for_test(&uri);
     }
@@ -7475,7 +7457,7 @@ mod tests {
                 .slice((3 * b + 10) as usize..(3 * b + 74) as usize)
         );
         assert_eq!(inner.inner.calls(), 1, "one GET for both");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -7549,7 +7531,7 @@ mod tests {
             inner.inner.ranges().contains(&(3 * b..4 * b)),
             "the waiting read GETs its block"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(3, 3), "and caches it");
         store.remove_block_entry_for_test(&uri);
     }

@@ -32,6 +32,8 @@ pub mod fault_storage;
 #[cfg(unix)]
 pub mod links;
 pub mod slow_storage;
+#[cfg(test)]
+pub(crate) mod stall;
 
 /// Observability probe for the vector query path's EFFECTIVE served
 /// shortlist budget — the regression guard for the serve-the-law scope
