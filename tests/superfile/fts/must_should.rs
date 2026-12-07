@@ -225,6 +225,12 @@ async fn assert_matches_clause_oracle(
     let want = oracle.top_k_clauses(&musts, &shoulds, &negatives, k);
 
     let got_ids: HashSet<u64> = got.iter().map(|(d, _)| *d).collect();
+    // A set hides a doc listed twice: the hits must be distinct docs.
+    assert_eq!(
+        got.len(),
+        got_ids.len(),
+        "query {query:?}: a doc listed twice"
+    );
     let want_ids: HashSet<u64> = want.iter().map(|(d, _)| *d).collect();
     assert_eq!(got_ids, want_ids, "query {query:?}: match sets disagree");
 
@@ -374,16 +380,16 @@ async fn conjunction_split_places_docs_from_both_parts() {
 /// - 140,000 docs of 48 tokens: a quarter hold `a` alone and a quarter `b`
 ///   alone, each with a tf of 1–20, so single-term docs lead the ranking;
 ///   one in sixteen holds both at tf 1.
-/// - About one doc holding both in a thousand has tf 20 for each term:
-///   ranked by one term alone it would tie the best single-term docs, so a
-///   part that failed to leave it out would list it twice.
+/// - About one doc holding both in a thousand has tf 25 for each term,
+///   above any single-term doc's: ranked by one term alone it would top
+///   that part, so a part that failed to leave it out would list it twice.
 #[tokio::test]
 async fn union_split_places_docs_from_every_part() {
     const DOCS: u64 = 140_000;
     const DOC_TOKENS: usize = 48;
     const ALONE_MAX_TF: u64 = 20;
     const RARE_BOTH: u64 = 1_000;
-    const RARE_TF: usize = 20;
+    const RARE_TF: usize = 25;
     let owned: Vec<(u64, String)> = (0..DOCS)
         .map(|i| {
             let h = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
