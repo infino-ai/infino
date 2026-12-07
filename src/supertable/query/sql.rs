@@ -980,9 +980,9 @@ impl SupertableReader {
         if predicates.is_empty() {
             return Ok(Vec::new());
         }
-        let scan_schema = Arc::clone(self.sql_schemas().scan());
         let schema = Arc::new(
-            DFSchema::try_from(scan_schema.as_ref().clone()).map_err(QueryError::DataFusion)?,
+            DFSchema::try_from(self.sql_schemas().scan().as_ref().clone())
+                .map_err(QueryError::DataFusion)?,
         );
         let simplifier = ExprSimplifier::new(
             SimplifyContext::builder()
@@ -994,18 +994,7 @@ impl SupertableReader {
             .map(|predicate| simplifier.simplify(predicate.clone()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| QueryError::InvalidQuery(format!("count_where: {e}")))?;
-        // The index answers without planning a predicate, so a part of one
-        // it never reads (a conjunct beside one the statistics rule out)
-        // would go unchecked: only predicates the analyzer accepts as a WHERE
-        // clause over the table, every column inside them resolved and every
-        // operand coerced, are answered there. The statement refuses any
-        // other as planning a WHERE clause does.
-        let state = self.sql_session_context()?.state();
-        if predicates
-            .iter()
-            .all(|predicate| analyzes_as_predicate(predicate, &scan_schema, &state))
-            && let Some(counts) = self.count_where_from_index(&predicates)?
-        {
+        if let Some(counts) = self.count_where_from_index(&predicates)? {
             return Ok(counts);
         }
         // A FILTER clause cannot hold a subquery: a predicate that reads
@@ -1115,6 +1104,19 @@ impl SupertableReader {
         // again, so until then they are counted apart.
         let ruled_out_prunes = Arc::new(OpStatsCollector::default());
         if !ruled_out.is_empty() {
+            // The statistics read only the conjuncts that rule superfiles
+            // out, so a conjunct beside them (an unknown column, an operand
+            // of the wrong type) would go unchecked: a predicate the
+            // statement could not plan as a WHERE clause is left to the
+            // statement, which refuses it.
+            let schemas = self.sql_schemas();
+            let state = self.sql_session_context()?.state();
+            if !ruled_out
+                .iter()
+                .all(|(at, _)| analyzes_as_predicate(&predicates[*at], schemas.scan(), &state))
+            {
+                return Ok(None);
+            }
             let provider = &provider;
             let none_match = self
                 .block_on(op_stats::attached_to_future(
@@ -1464,14 +1466,13 @@ fn count_where_name(i: usize) -> String {
     format!("count_{i}")
 }
 
-/// Whether `predicate` passes `state`'s analyzer as the `WHERE` clause of a
-/// scan of a table of `schema`: every column anywhere in it resolves, every
-/// operand coerces to what its operator takes, and the whole reads as a
-/// truth value, and the physical planner can build it (a cast between types
-/// with no conversion passes the analyzer). The checks planning the
-/// statement's filter makes, short of optimizing it; checking only the
-/// top-level type is not enough, since an operator such as `LIKE`, `IS TRUE`
-/// or a cast reports its own type without resolving what it reads.
+/// Whether a statement could plan `predicate` as the `WHERE` clause of a
+/// scan of a table of `schema`: it builds a filter over such a scan, runs
+/// `state`'s analyzer on it (every column resolves, every operand coerces to
+/// what its operator takes, the whole reads as a truth value), then checks
+/// that the physical planner can build each expression (a cast between types
+/// with no conversion passes the analyzer). These are the statement's own
+/// checks, short of optimizing it.
 fn analyzes_as_predicate(predicate: &Expr, schema: &SchemaRef, state: &SessionState) -> bool {
     let source = Arc::new(LogicalTableSource::new(Arc::clone(schema)));
     LogicalPlanBuilder::scan(TABLE_NAME, source, None)
