@@ -1110,13 +1110,20 @@ impl SupertableReader {
                 ruled_out.push((at, filters));
             }
         }
+        // Those prunes count as the query's own only once every predicate is
+        // answered here: on a fall back the statement prunes and counts
+        // again, so until then they are counted apart.
+        let ruled_out_prunes = Arc::new(OpStatsCollector::default());
         if !ruled_out.is_empty() {
             let provider = &provider;
             let none_match = self
-                .block_on(try_join_all(
-                    ruled_out
-                        .iter()
-                        .map(|(_, filters)| provider.rules_out_every_superfile(filters)),
+                .block_on(op_stats::attached_to_future(
+                    Some(Arc::clone(&ruled_out_prunes)),
+                    try_join_all(
+                        ruled_out
+                            .iter()
+                            .map(|(_, filters)| provider.rules_out_every_superfile(filters)),
+                    ),
                 ))
                 .map_err(QueryError::DataFusion)?;
             if none_match.contains(&false) {
@@ -1151,10 +1158,16 @@ impl SupertableReader {
             })))
             .map_err(QueryError::DataFusion)?
             .into_iter();
-        Ok(known
+        let counts: Option<Vec<u64>> = known
             .into_iter()
             .map(|count| count.or_else(|| indexed.next().flatten()))
-            .collect())
+            .collect();
+        if counts.is_some()
+            && let Some(stats) = op_stats::current()
+        {
+            stats.add_all(&ruled_out_prunes);
+        }
+        Ok(counts)
     }
 
     /// The pushdown-aware provider over this reader's pinned snapshot,
@@ -1569,7 +1582,7 @@ mod tests {
     use datafusion::{
         common::ScalarValue,
         datasource::MemTable,
-        prelude::{SessionContext, cast, col, lit},
+        prelude::{Expr, SessionContext, cast, col, lit},
     };
     use tokio::runtime::Runtime;
 
@@ -2290,6 +2303,39 @@ mod tests {
                 "SELECT COUNT(*) FROM supertable WHERE rating > 100 OR rating < -1"
             ),
             0
+        );
+    }
+
+    /// A prune that rules out every superfile for one predicate counts as
+    /// the query's own only when the index answers every predicate: when
+    /// another predicate falls back to the statement, which prunes and
+    /// counts again, the superfiles are counted once, as the statement
+    /// alone counts them.
+    #[test]
+    fn count_where_counts_a_ruled_out_prune_once_on_a_fall_back() {
+        let table = rating_table(&[0, 5, 9, 10, 10, 20, 99]);
+        let reader = table.reader().expect("reader");
+        let superfiles = reader.n_superfiles() as u64;
+        let outside = col("rating")
+            .gt(lit(100i64))
+            .or(col("rating").lt(lit(-1i64)));
+        let inside = col("rating").eq(lit(5i64)).or(col("rating").eq(lit(20i64)));
+        let considered = |predicates: &[Expr]| {
+            let (counts, stats) = with_op_stats(|| reader.count_where(predicates));
+            counts.expect("count_where");
+            stats.superfiles_considered
+        };
+        assert_eq!(
+            considered(from_ref(&outside)),
+            superfiles,
+            "answered from the index: the prune stands in for the scan"
+        );
+        let statement_alone = considered(from_ref(&inside));
+        assert_eq!(statement_alone, superfiles, "the statement's own prune");
+        assert_eq!(
+            considered(&[outside, inside]),
+            statement_alone,
+            "the ruled-out prune is not counted beside the statement's"
         );
     }
 
