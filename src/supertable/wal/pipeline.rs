@@ -82,6 +82,7 @@ use crate::{
     supertable::{
         ManifestSnapshot,
         error::{BuildError, CommitError as ManifestCommitError},
+        idempotency::OwnedToken,
         handle::{Supertable, SupertableInner},
         manifest::{ScalarStatsAgg, SuperfileEntry, SuperfileUri},
         query::superfile_reader::superfile_reader,
@@ -214,6 +215,12 @@ pub enum AppendPhaseError {
 }
 
 impl AppendPhaseError {
+    /// True when the append phase's commit was refused because another
+    /// writer took the mutation's fence scope over.
+    pub(crate) fn is_fenced(&self) -> bool {
+        matches!(self, AppendPhaseError::ManifestCommit(e) if e.is_fenced())
+    }
+
     /// True when the append phase lost a compare-and-set race, so reissuing
     /// the mutation against fresh state can succeed.
     pub(crate) fn is_conflict(&self) -> bool {
@@ -318,7 +325,7 @@ pub(crate) async fn run_append_phase(
 /// matching `superfile_id`. O(N) in the number of live
 /// superfiles; called once per append-phase invocation, so the
 /// linear scan is fine at the supertable sizes we target.
-fn manifest_contains(manifest: &ManifestSnapshot, superfile_id: Uuid) -> bool {
+pub(super) fn manifest_contains(manifest: &ManifestSnapshot, superfile_id: Uuid) -> bool {
     manifest
         .get_all_superfiles()
         .iter()
@@ -415,6 +422,10 @@ async fn do_apply(
             &flat_ids,
             preallocated_superfile_id,
             &op_stats,
+            wal_doc
+                .idempotency_token
+                .as_ref()
+                .map(|token| token.for_commit(user_batch.num_rows() as u64)),
         )
         .await
         {
@@ -465,6 +476,7 @@ async fn append_replacement_rows(
     flat_ids: &[i128],
     preallocated_superfile_id: Uuid,
     op_stats: &Option<Arc<OpStatsCollector>>,
+    token: Option<OwnedToken>,
 ) -> Result<(SuperfileUri, Bytes), AppendPhaseError> {
     let base = inner.manifest.load_full();
     let built_against = base.table_schema().schema_id();
@@ -665,6 +677,7 @@ async fn append_replacement_rows(
         CommitListMetadata {
             schema: schema_change,
             expected_schema_id: Some(built_against),
+            idempotency_token: token,
             ..CommitListMetadata::empty()
         },
         term_contribution.into_iter().collect(),
@@ -920,6 +933,16 @@ impl TombstonePhaseError {
             | TombstonePhaseError::SealedSidecarRetryExhausted { .. } => true,
             TombstonePhaseError::Storage(e) => e.is_conflict(),
             TombstonePhaseError::WalStore(e) => e.is_conflict(),
+            _ => false,
+        }
+    }
+
+    /// True when the stamp was refused because another writer took the
+    /// mutation's fence scope over.
+    pub(crate) fn is_fenced(&self) -> bool {
+        match self {
+            TombstonePhaseError::ManifestStamp(e) => e.is_fenced(),
+            TombstonePhaseError::RetiredButUnfinished { source, .. } => source.is_fenced(),
             _ => false,
         }
     }
@@ -1455,7 +1478,9 @@ async fn do_tombstone_apply(
             wal_cur = doc;
             etag_cur = etag;
         }
-        Err(cause) if cause.is_permission_denied() => {
+        // A writer another one replaced must hear it too: its stamp will
+        // never land, and the replacing writer's recovery drops the WAL.
+        Err(cause) if cause.is_permission_denied() || cause.is_fenced() => {
             return Err(TombstonePhaseError::RetiredButUnfinished {
                 n_tombstoned,
                 n_not_found,
@@ -1533,7 +1558,12 @@ async fn finish_retired(
         ids
     };
     if !touched.is_empty() {
-        stamp_tombstone_seqs(inner, &touched)
+        let rows = u64::from(doc.new_row_count.unwrap_or(0));
+        let token = doc
+            .idempotency_token
+            .as_ref()
+            .map(|token| token.for_commit(rows));
+        stamp_tombstone_seqs(inner, &touched, token.as_ref())
             .await
             .map_err(|e| TombstonePhaseError::ManifestStamp(Box::new(e)))?;
     }
@@ -2073,6 +2103,7 @@ mod tests {
                 tombstoned_in_superfile: None,
             }],
             schema_id: None,
+            idempotency_token: None,
         };
         let etag = wal_store.create(&wal_doc).await.expect("wal create");
         (dir, supertable, wal_store, wal_doc, etag)
@@ -2247,6 +2278,7 @@ mod tests {
                     tombstoned_in_superfile: None,
                 })
                 .collect(),
+            idempotency_token: None,
         };
         let etag = wal_store.create(&wal_doc).await.expect("wal create");
         (wal_doc, etag)
@@ -2481,6 +2513,7 @@ mod tests {
                 tombstoned_in_superfile: None,
             }],
             schema_id: None,
+            idempotency_token: None,
         };
         let etag = ws.create(&wal_doc).await.expect("create");
         let err = run_append_phase(&st, &ws, &wal_doc, &etag, None)
@@ -2582,6 +2615,7 @@ mod tests {
                 tombstoned_in_superfile: None,
             }],
             schema_id: None,
+            idempotency_token: None,
         };
         let etag = ws.create(&wal_doc).await.expect("create");
         let err = run_append_phase(&st, &ws, &wal_doc, &etag, None)
@@ -2859,6 +2893,7 @@ mod tests {
                 })
                 .collect(),
             schema_id: None,
+            idempotency_token: None,
         };
         let etag = ws.create(&wal_doc).await.expect("wal create");
         (wal_doc, etag)
@@ -2962,6 +2997,7 @@ mod tests {
             minted_id_spans: Vec::new(),
             tombstone_progress: Vec::new(),
             schema_id: None,
+            idempotency_token: None,
         }
     }
 
@@ -3126,6 +3162,7 @@ mod tests {
             minted_id_spans: Vec::new(),
             tombstone_progress: Vec::new(),
             schema_id: None,
+            idempotency_token: None,
         };
 
         let granted = granted_lease_span(&doc).expect("leased doc has a span");
@@ -3173,6 +3210,7 @@ mod tests {
             minted_id_spans: Vec::new(),
             tombstone_progress: Vec::new(),
             schema_id: None,
+            idempotency_token: None,
         };
         assert!(granted_lease_span(&doc).is_none());
         renew_lease(&mut doc, None, Utc::now());

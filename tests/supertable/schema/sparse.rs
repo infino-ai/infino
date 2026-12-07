@@ -243,7 +243,7 @@ fn files_of_disjoint_columns_answer_and_merge_into_their_union() {
         min_fill_percent: COMPACT_MIN_FILL_PERCENT,
         min_superfiles_for_merge: 2,
         ..CompactionSettings::default()
-    }))
+    }), None)
     .expect("compact");
     let stored = stored_columns(&t);
     assert_eq!(stored.len(), 1, "the two files merged");
@@ -443,6 +443,7 @@ fn an_update_stores_only_the_columns_its_rows_fill() {
         .update(
             col(column(0)).eq(lit("x")),
             &rows_setting(&schema, &[7], "y"),
+            None,
         )
         .expect("update");
     assert_eq!(stats.matched(), ROWS);

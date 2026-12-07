@@ -402,7 +402,7 @@ fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
                         target_superfile_size_mb: COMPACT_TARGET_MB,
                         min_fill_percent: COMPACT_MIN_FILL_PERCENT,
                         ..CompactionSettings::default()
-                    }))
+                    }), None)
                     .expect("compact");
             }
         }

@@ -112,6 +112,15 @@ pub enum InfinoError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// Another writer took over the scope of this writer's fence token (see
+    /// [`IdempotencyToken::Fence`]), so this write was refused. **Not
+    /// retryable**: the writer has been replaced, and every later write
+    /// from it is refused the same way.
+    ///
+    /// [`IdempotencyToken::Fence`]: crate::IdempotencyToken::Fence
+    #[error("fenced: {0}")]
+    Fenced(String),
+
     /// Backend / internal failure that doesn't map to a more specific
     /// variant.
     #[error("backend: {0}")]
@@ -174,6 +183,7 @@ impl InfinoError {
             Self::Query(m) => Self::Query(format!("{prefix}: {m}")),
             Self::OverBudget(m) => Self::OverBudget(format!("{prefix}: {m}")),
             Self::Conflict(m) => Self::Conflict(format!("{prefix}: {m}")),
+            Self::Fenced(m) => Self::Fenced(format!("{prefix}: {m}")),
             Self::Backend(m) => Self::Backend(format!("{prefix}: {m}")),
             Self::Config(m) => Self::Config(format!("{prefix}: {m}")),
             Self::Unsupported(m) => Self::Unsupported(format!("{prefix}: {m}")),
@@ -606,6 +616,8 @@ impl From<SupertableBuildError> for InfinoError {
             }
             // A held idempotency token reused by another write.
             SupertableBuildError::IdempotencyTokenReused(_) => InfinoError::AlreadyExists(message),
+            // A fence token another writer has passed.
+            SupertableBuildError::Fenced(_) => InfinoError::Fenced(message),
             // The cause is already classified; hand it to the caller whole
             // rather than flattening it into its own message.
             SupertableBuildError::Schema(schema) => InfinoError::Schema(schema),
@@ -663,6 +675,9 @@ impl From<SupertableBuildError> for InfinoError {
 impl From<SupertableCommitError> for InfinoError {
     fn from(e: SupertableCommitError) -> Self {
         let msg = e.to_string();
+        if e.is_fenced() {
+            return InfinoError::Fenced(msg);
+        }
         if e.is_permission_denied() {
             return InfinoError::PermissionDenied(msg);
         }
@@ -692,6 +707,9 @@ impl From<OpenError> for InfinoError {
 impl From<MutationError> for InfinoError {
     fn from(e: MutationError) -> Self {
         let msg = e.to_string();
+        if e.is_fenced() {
+            return InfinoError::Fenced(msg);
+        }
         if e.is_conflict() {
             return InfinoError::Conflict(msg);
         }
@@ -709,6 +727,8 @@ impl From<MutationError> for InfinoError {
             MutationError::InvalidNewRows(b) => InfinoError::from(b),
             // Matches the read path: a purged table's name resolves to nothing.
             MutationError::TableGone => InfinoError::NotFound(msg),
+            // As a reused token on an append is.
+            MutationError::TokenReused(_) => InfinoError::AlreadyExists(msg),
             _ => InfinoError::Backend(msg),
         }
     }
@@ -716,6 +736,9 @@ impl From<MutationError> for InfinoError {
 
 impl From<MutationCommitError> for InfinoError {
     fn from(e: MutationCommitError) -> Self {
+        if e.is_fenced() {
+            return InfinoError::Fenced(e.to_string());
+        }
         if let Some(msg) = e.over_budget() {
             return InfinoError::OverBudget(msg.to_string());
         }

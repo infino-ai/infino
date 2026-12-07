@@ -390,7 +390,7 @@ fn do_optimize(stream: &mut TcpStream, srv: &ServeState) -> std::io::Result<()> 
         let mut g = srv.state.write().unwrap();
         let table = g.table.clone().ok_or("optimize before create")?;
         table
-            .optimize(&Default::default())
+            .optimize(&Default::default(), None)
             .map_err(|e| e.to_string())?;
         // Build the `_id` -> dataset-id map once, here, so every search returns
         // the dataset id from memory instead of projecting the id column

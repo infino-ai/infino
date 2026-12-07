@@ -19,13 +19,14 @@ use crate::{
     superfile::fts::reader::{Bm25SearchOptions, BoolMode},
     supertable::{
         Supertable,
+        idempotency::IdempotencyToken,
         query::exec::common::test_support::sql_row_count,
         reader_cache::{ColdFetchMode, DiskCacheConfig, DiskCacheStore},
         wal::{
             WalStore,
             state_doc::{
                 Lease, OpKind, RowId, SCHEMA_VERSION, SupertableHandleId, TombstoneEntry,
-                TombstoneOutcome, WalId, WalState, WalStateDoc,
+                TombstoneOutcome, WalId, WalState, WalStateDoc, WalToken,
             },
         },
     },
@@ -44,6 +45,18 @@ const SIDECAR_FAULTS: usize = 64;
 const SEEDED_TITLES: [&str; 2] = ["alpha", "beta"];
 /// Every row of the table, as a read that finds each row once counts them.
 const ALL_ROWS: &str = "SELECT title FROM supertable";
+/// The scope two writers hand over in the stale-plan test, the number the
+/// replaced writer's plan carries, the later writer's barrier, and a number
+/// past the barrier that a live plan carries.
+const HANDOVER_SCOPE: &str = "shard-0";
+const STALE_PLAN_SEQ: u64 = 1;
+const BARRIER_SEQ: u64 = 2;
+const LIVE_PLAN_SEQ: u64 = 3;
+/// WAL ids of the two seeded plans.
+const STALE_WAL_ID: i128 = 0x5EED_0001;
+const LIVE_WAL_ID: i128 = 0x5EED_0002;
+/// Rows the stale-plan test appends.
+const HANDOVER_TITLES: [&str; 3] = ["alpha", "beta", "gamma"];
 
 fn make_disk_cache(storage: Arc<dyn StorageProvider>, cache_root: &Path) -> Arc<DiskCacheStore> {
     let cfg = DiskCacheConfig {
@@ -83,6 +96,7 @@ pub(crate) fn seed_intent_delete_wal(target_id: i128, wal_id_v: i128) -> WalStat
             tombstoned_in_superfile: None,
         }],
         schema_id: None,
+        idempotency_token: None,
     }
 }
 
@@ -366,4 +380,65 @@ async fn an_open_without_statistics_finishes_a_crashed_update() {
     assert_eq!(wal_ids.len(), 1);
     let (doc, _) = ws.read(wal_ids[0]).await.expect("read wal");
     assert_eq!(doc.state, WalState::Complete);
+}
+
+/// A delete plan whose scope the table holds at a later number belongs to a
+/// writer another one went past: the sweep drops it without applying it.
+/// A plan the table has not passed is finished as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_drops_a_plan_a_later_writer_went_past() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let opts = || default_supertable_options().with_storage(Arc::clone(&storage));
+    let first_id;
+    {
+        let st = Supertable::create(opts()).expect("create");
+        let mut w = st.writer().expect("writer");
+        w.append(&build_title_batch(&HANDOVER_TITLES))
+            .expect("append");
+        w.commit().expect("commit");
+        drop(w);
+        first_id = st
+            .reader()
+            .expect("reader")
+            .manifest()
+            .get_all_superfiles()
+            .first()
+            .expect("superfile present")
+            .id_min;
+        st.commit_staged_idempotent(
+            &[],
+            Some(IdempotencyToken::Fence {
+                scope: HANDOVER_SCOPE,
+                seq: BARRIER_SEQ,
+            }),
+        )
+        .expect("the later writer's barrier");
+    }
+    let plan = |target: i128, wal_id: i128, seq: u64| WalStateDoc {
+        idempotency_token: Some(WalToken::Fence {
+            scope: HANDOVER_SCOPE.into(),
+            seq,
+        }),
+        ..seed_intent_delete_wal(target, wal_id)
+    };
+    let ws = WalStore::new(Arc::clone(&storage));
+    let stale = plan(first_id, STALE_WAL_ID, STALE_PLAN_SEQ);
+    let live = plan(first_id + 1, LIVE_WAL_ID, LIVE_PLAN_SEQ);
+    ws.create(&stale).await.expect("seed stale plan");
+    ws.create(&live).await.expect("seed live plan");
+
+    let st = Supertable::open(opts()).expect("re-open runs the sweep");
+    assert!(
+        ws.read(stale.wal_id).await.is_err(),
+        "the stale plan is dropped"
+    );
+    let (finished, _) = ws.read(live.wal_id).await.expect("live plan");
+    assert_eq!(finished.state, WalState::Complete);
+    assert_eq!(
+        sql_row_count(&st, ALL_ROWS),
+        HANDOVER_TITLES.len() - 1,
+        "only the live plan's row is deleted"
+    );
 }

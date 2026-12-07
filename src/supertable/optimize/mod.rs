@@ -22,6 +22,7 @@ use crate::{
     supertable::{
         Supertable,
         error::{BuildError, GcError, OptimizeError},
+        idempotency::IdempotencyToken,
         wal::gc::GcError as WalGcError,
     },
 };
@@ -44,6 +45,54 @@ impl Supertable {
         )
     )]
     pub fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
+        self.optimize_idempotent(opts, None)
+    }
+
+    /// [`Self::optimize`] guarded by the caller's sequence or fence token:
+    /// refused with [`OptimizeError::Fenced`] when the table holds a later
+    /// number for its scope, so a replaced writer compacts nothing. It
+    /// records nothing. A fence token is held by the handle (see
+    /// `IdempotencyToken::Fence`), so every commit of the compaction is
+    /// refused once another writer goes past it, mid-run included.
+    pub(crate) fn optimize_idempotent(
+        &self,
+        opts: &OptimizeOptions,
+        token: Option<IdempotencyToken<'_>>,
+    ) -> Result<(), OptimizeError> {
+        if let Some(token) = token {
+            self.check_maintenance_token(token)?;
+        }
+        self.optimize_unguarded(opts)
+    }
+
+    /// Refuse maintenance under `token` when the table's newest manifest
+    /// holds a later number for its scope.
+    fn check_maintenance_token(&self, token: IdempotencyToken<'_>) -> Result<(), OptimizeError> {
+        let (scope, seq) = match token {
+            IdempotencyToken::Sequence { scope, seq } | IdempotencyToken::Fence { scope, seq } => {
+                (scope, seq)
+            }
+            IdempotencyToken::Key(_) => {
+                return Err(OptimizeError::Unsupported(
+                    "optimize takes a sequence or fence token; a key names one write".into(),
+                ));
+            }
+        };
+        if let Some((scope, seq)) = token.fence() {
+            self.inner().options.hold_fence(scope, seq);
+        }
+        self.block_on_query(self.refresh())
+            .map_err(|e| OptimizeError::Refresh(e.to_string()))?;
+        if self.inner().manifest.load().idempotency_superseded(token) {
+            return Err(OptimizeError::Fenced(format!(
+                "scope {scope:?} is past seq {seq} on this table: another writer took the scope \
+                 over, so this one's optimize is refused"
+            )));
+        }
+        Ok(())
+    }
+
+    fn optimize_unguarded(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
         // Optimize phase timers ([optphase]); gated, off by default. A measuring
         // stick for compaction scaling — see DiagnosticsSettings.
         let phase_timers = crate::config::global().diagnostics.optimize_phase_timers;

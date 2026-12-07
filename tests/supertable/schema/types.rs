@@ -165,7 +165,7 @@ fn a_widening_is_metadata_and_the_files_catch_up_on_optimize() {
         .expect("the new type is accepted");
     assert_eq!(column(&db, "n"), vec!["1", "2", "3"]);
 
-    table.optimize(&compact()).expect("optimize");
+    table.optimize(&compact(), None).expect("optimize");
     assert_eq!(column(&db, "n"), vec!["1", "2", "3"]);
     assert_eq!(physical_types(path, n), vec![DataType::Int64]);
     assert_eq!(
@@ -232,7 +232,7 @@ fn a_rewrite_flips_at_once_and_compaction_converts_the_files() {
         "{err}"
     );
 
-    table.optimize(&compact()).expect("optimize converts");
+    table.optimize(&compact(), None).expect("optimize converts");
     assert_eq!(column(&db, "s"), vec!["1", "null", "3", "7"]);
     assert_eq!(physical_types(path, s), vec![DataType::Int64]);
     let cleared = db.schema(TABLE).expect("schema");
@@ -273,7 +273,7 @@ fn retyping_back_before_optimize_reads_the_originals() {
     // The unconverted file reads its originals; the int file is cast.
     assert_eq!(column(&db, "s"), vec!["1", "x", "3", "7"]);
 
-    table.optimize(&compact()).expect("optimize");
+    table.optimize(&compact(), None).expect("optimize");
     assert_eq!(column(&db, "s"), vec!["1", "x", "3", "7"]);
     assert!(
         db.schema(TABLE).expect("schema").fields()[0]
@@ -300,7 +300,7 @@ fn a_file_converted_in_between_keeps_the_cast_result() {
         .expect("append strings");
     db.apply_schema(TABLE, &retype("s", DataType::Int64), None)
         .expect("flip");
-    table.optimize(&compact()).expect("convert");
+    table.optimize(&compact(), None).expect("convert");
     db.apply_schema(TABLE, &retype("s", DataType::LargeUtf8), None)
         .expect("flip back");
     assert_eq!(
@@ -343,7 +343,7 @@ fn an_fts_column_retyped_to_integers_loses_its_index() {
         "no full-text index on an integer column"
     );
     assert_eq!(column(&db, "title"), vec!["null", "42"]);
-    table.optimize(&compact()).expect("optimize");
+    table.optimize(&compact(), None).expect("optimize");
     assert_eq!(column(&db, "title"), vec!["null", "42"]);
 }
 
@@ -424,7 +424,7 @@ fn an_index_only_full_text_column_compacts() {
             // Two files are a merge, whatever their size.
             min_superfiles_for_merge: 2,
             ..CompactionSettings::default()
-        }))
+        }), None)
         .expect("compact an index-only column");
     let fresh = connect(dir.path().to_str().expect("utf8")).expect("connect");
     assert_eq!(
@@ -507,7 +507,7 @@ fn an_index_only_column_keeps_its_postings_through_a_rename() {
             min_fill_percent: COMPACT_MIN_FILL_PERCENT,
             min_superfiles_for_merge: 2,
             ..CompactionSettings::default()
-        }))
+        }), None)
         .expect("the rename is a label change, so the postings carry");
     assert_eq!(hits("body", "alpha"), 1, "and they survive the merge");
     assert_eq!(hits("body", "gamma"), 1);

@@ -1594,6 +1594,15 @@ impl ManifestSnapshot {
         let Some(list_to_write) = self.list.as_ref() else {
             return Ok(());
         };
+        // A writer replaced on a fence scope publishes nothing. The list
+        // carries the tokens of the manifest it succeeds, and the pointer
+        // swap below goes through only while that manifest is still current,
+        // so the check holds at the moment of publishing: a fence passed in
+        // between makes the swap lose, and the retry is refused here.
+        self.superfile_list
+            .options
+            .check_held_fences(&list_to_write.idempotency)
+            .map_err(|fenced| CommitError::Fenced(fenced.to_string()))?;
         // Step 1+2: parallel write of (list, parts). `parts_to_write` is
         // every object the touched parts publish, by key: the parts, their
         // routing siblings, their summaries sections and rollups
@@ -1994,11 +2003,19 @@ impl ManifestSnapshot {
     pub(crate) fn holds_idempotency_token(
         &self,
         token: &OwnedToken,
-    ) -> Result<bool, idempotency::TokenReused> {
+    ) -> Result<bool, idempotency::TokenRefused> {
         match &self.list {
             Some(list) => list.idempotency.committed(token),
             None => Ok(false),
         }
+    }
+
+    /// Whether this snapshot's list holds a later number than `token`'s for
+    /// its scope (see [`idempotency::Idempotency::superseded`]).
+    pub(crate) fn idempotency_superseded(&self, token: IdempotencyToken<'_>) -> bool {
+        self.list
+            .as_ref()
+            .is_some_and(|list| list.idempotency.superseded(token))
     }
 
     /// What this snapshot's list records about `token`; see

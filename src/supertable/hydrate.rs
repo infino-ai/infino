@@ -661,7 +661,7 @@ mod tests {
             ingested.append(batch, None).expect("append");
         }
         ingested
-            .optimize(&OptimizeOptions::default())
+            .optimize(&OptimizeOptions::default(), None)
             .expect("optimize");
         ingested.gc(Duration::ZERO).expect("gc");
 
@@ -891,7 +891,7 @@ mod tests {
         ingested.append(&batch(1, 1_500), None).expect("append");
         ingested.append(&batch(1_501, 3_000), None).expect("append");
         ingested
-            .optimize(&OptimizeOptions::default())
+            .optimize(&OptimizeOptions::default(), None)
             .expect("optimize");
         ingested.gc(Duration::ZERO).expect("gc");
 

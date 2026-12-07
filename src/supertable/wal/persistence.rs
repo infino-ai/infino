@@ -629,6 +629,7 @@ mod tests {
                 },
             ],
             schema_id: None,
+            idempotency_token: None,
         }
     }
 

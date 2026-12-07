@@ -1994,7 +1994,7 @@ mod tests {
             let (_dir, db) = table();
             db.open_table("t")
                 .expect("t")
-                .delete(col("k").eq(lit(5i64)))
+                .delete(col("k").eq(lit(5i64)), None)
                 .expect("delete");
             assert_eq!(
                 run(&db, "SELECT k FROM t WHERE k = 5"),
@@ -2024,7 +2024,7 @@ mod tests {
             };
             db.open_table("t")
                 .expect("t")
-                .optimize(&OptimizeOptions::compact(settings))
+                .optimize(&OptimizeOptions::compact(settings), None)
                 .expect("optimize");
             let (_, stats) = with_op_stats(|| db.query_sql("SELECT k FROM t").expect("query"));
             assert_eq!(stats.superfiles_considered, 1, "the three files merged");

@@ -27,6 +27,7 @@ use crate::{
     },
     supertable::{
         ManifestLoadError,
+        idempotency::{TokenRefused, TokenReused},
         manifest::{encoding::BoundRowsError, part, summaries, term_index::TermIndexError},
         schema::error::SchemaError,
     },
@@ -182,6 +183,13 @@ pub enum BuildError {
     #[error("{0}")]
     IdempotencyTokenReused(String),
 
+    /// The table holds a later number for this writer's fence scope: another
+    /// writer took the scope over (see `IdempotencyToken::Fence`). Nothing is
+    /// published, and every later commit from this writer is refused the
+    /// same way. Routes to `InfinoError::Fenced`.
+    #[error("fenced: {0}")]
+    Fenced(String),
+
     /// The table was dropped and purged while this handle was open, so the
     /// commit had no pointer to fence against. Carried as its own variant
     /// rather than folded into [`Self::Store`] so the public mapping can
@@ -246,8 +254,15 @@ impl BuildError {
             BuildError::TableGone => BuildError::TableGone,
             BuildError::WriteContention => BuildError::WriteContention,
             BuildError::SupertableInUse => BuildError::SupertableInUse,
+            BuildError::Fenced(message) => BuildError::Fenced(message.clone()),
             other => BuildError::Store(other.to_string()),
         }
+    }
+
+    /// True when the commit was refused because another writer took this
+    /// writer's fence scope over.
+    pub(crate) fn is_fenced(&self) -> bool {
+        matches!(self, BuildError::Fenced(_))
     }
 
     /// The over-budget message if this is a budget refusal, else `None`.
@@ -327,9 +342,18 @@ impl From<ReadError> for BuildError {
     }
 }
 
-impl From<crate::supertable::idempotency::TokenReused> for BuildError {
-    fn from(e: crate::supertable::idempotency::TokenReused) -> Self {
+impl From<TokenReused> for BuildError {
+    fn from(e: TokenReused) -> Self {
         BuildError::IdempotencyTokenReused(e.to_string())
+    }
+}
+
+impl From<TokenRefused> for BuildError {
+    fn from(e: TokenRefused) -> Self {
+        match e {
+            TokenRefused::Reused(reused) => BuildError::from(reused),
+            TokenRefused::Fenced(fenced) => BuildError::Fenced(fenced.to_string()),
+        }
     }
 }
 
@@ -348,8 +372,11 @@ impl From<CommitError> for BuildError {
             // The commit's own refusals, which say what to do; a stringified
             // `Build` would read as a backend fault.
             CommitError::Build(
-                inner @ (BuildError::IdempotencyTokenReused(_) | BuildError::Unsupported(_)),
+                inner @ (BuildError::IdempotencyTokenReused(_)
+                | BuildError::Unsupported(_)
+                | BuildError::Fenced(_)),
             ) => inner,
+            CommitError::Fenced(message) => BuildError::Fenced(message),
             other if other.is_conflict() => BuildError::WriteContention,
             other if other.is_permission_denied() => {
                 BuildError::PermissionDenied(other.to_string())
@@ -413,9 +440,24 @@ pub enum CommitError {
 
     #[error("the table's schema moved from {expected} to {current} under this commit")]
     SchemaMoved { expected: u32, current: u32 },
+
+    /// The table holds a later number for a fence scope this handle's
+    /// writer passed: another writer took the scope over. Not retryable.
+    #[error("fenced: {0}")]
+    Fenced(String),
 }
 
 impl CommitError {
+    /// True when the commit was refused because another writer took this
+    /// writer's fence scope over.
+    pub(crate) fn is_fenced(&self) -> bool {
+        match self {
+            CommitError::Fenced(_) => true,
+            CommitError::Build(b) => b.is_fenced(),
+            _ => false,
+        }
+    }
+
     /// True when the commit failed because a concurrent writer won the
     /// pointer / part CAS, so reissuing against fresh state can succeed.
     ///
@@ -706,6 +748,10 @@ pub enum OptimizeError {
     /// Another optimize is already running on this handle.
     #[error("optimize already in progress on this handle")]
     AlreadyRunning,
+    /// Another writer took over the fence scope this writer passed (see
+    /// `IdempotencyToken::Fence`), so nothing was published. Not retryable.
+    #[error("fenced: {0}")]
+    Fenced(String),
     /// The post-compaction garbage-collection step failed.
     #[error("gc failed during optimize: {0}")]
     Gc(#[from] GcError),
@@ -749,6 +795,7 @@ impl From<CompactionError> for OptimizeError {
             }
             CompactionError::Refresh(s) => OptimizeError::Refresh(s),
             CompactionError::AlreadyCompacting => OptimizeError::AlreadyRunning,
+            CompactionError::Fenced(s) => OptimizeError::Fenced(s),
         }
     }
 }
@@ -767,6 +814,11 @@ pub(crate) enum CompactionError {
 
     #[error("empty merged superfile")]
     EmptyMergedSuperfile,
+
+    /// Another writer took this writer's fence scope over, so the commit was
+    /// refused. Ends the pass: every later commit is refused too.
+    #[error("fenced: {0}")]
+    Fenced(String),
 
     /// The tombstone sidecar for `superfile_id` is already sealed by
     /// a different compaction run. Caller must drive the abandoned

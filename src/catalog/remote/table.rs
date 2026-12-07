@@ -325,13 +325,26 @@ impl Table for RemoteTable {
         self.append_named(&batch, source_name, idempotency_token)
     }
 
-    fn update_rows(&self, predicate: Expr, rows: &[Value]) -> Result<MutationStats, InfinoError> {
+    fn update_rows(
+        &self,
+        predicate: Expr,
+        rows: &[Value],
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
         let batch = rows_to_batch(rows, &TableSchema::from_user_schema(&self.schema))
             .map_err(|e| InfinoError::Schema(e).with_context("update_rows", None))?;
-        self.update(predicate, &batch)
+        self.update(predicate, &batch, idempotency_token)
     }
 
-    fn update(&self, predicate: Expr, batch: &RecordBatch) -> Result<MutationStats, InfinoError> {
+    fn update(
+        &self,
+        predicate: Expr,
+        batch: &RecordBatch,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
+        if idempotency_token.is_some() {
+            return Err(refuse_token("update"));
+        }
         let predicate = predicate_to_sql(&predicate)?;
         let body = wire::batches_to_ipc(std::slice::from_ref(batch))?;
         let response = self.catalog.post_arrow(
@@ -345,7 +358,14 @@ impl Table for RemoteTable {
         parse_mutation_stats("update", response)
     }
 
-    fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError> {
+    fn delete(
+        &self,
+        predicate: Expr,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
+        if idempotency_token.is_some() {
+            return Err(refuse_token("delete"));
+        }
         let predicate = predicate_to_sql(&predicate)?;
         let response = self.catalog.post_arrow(
             "delete",
@@ -567,7 +587,11 @@ impl Table for RemoteTable {
         read_arrow("hybrid_search", response)
     }
 
-    fn optimize(&self, _opts: &OptimizeOptions) -> Result<(), OptimizeError> {
+    fn optimize(
+        &self,
+        _opts: &OptimizeOptions,
+        _idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<(), OptimizeError> {
         // Compaction on a hosted table is the platform optimizer's job, not a
         // client's; it is deliberately not exposed over the remote transport.
         Err(OptimizeError::NoStorage)

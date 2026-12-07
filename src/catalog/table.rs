@@ -74,9 +74,23 @@ pub(crate) trait Table: Send + Sync {
         token: IdempotencyToken<'_>,
         since_ms: u64,
     ) -> Result<TokenStatus, InfinoError>;
-    fn update(&self, predicate: Expr, batch: &RecordBatch) -> Result<MutationStats, InfinoError>;
-    fn update_rows(&self, predicate: Expr, rows: &[Value]) -> Result<MutationStats, InfinoError>;
-    fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError>;
+    fn update(
+        &self,
+        predicate: Expr,
+        batch: &RecordBatch,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError>;
+    fn update_rows(
+        &self,
+        predicate: Expr,
+        rows: &[Value],
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError>;
+    fn delete(
+        &self,
+        predicate: Expr,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError>;
     fn bm25_search(
         &self,
         column: &str,
@@ -137,7 +151,11 @@ pub(crate) trait Table: Send + Sync {
         k: usize,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError>;
-    fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError>;
+    fn optimize(
+        &self,
+        opts: &OptimizeOptions,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<(), OptimizeError>;
     fn hydrate(
         &self,
         batches: &mut dyn RecordBatchReader,
@@ -216,14 +234,28 @@ impl Table for SupertableHandle {
     ) -> Result<TokenStatus, InfinoError> {
         SupertableHandle::idempotency_token_status(self, token, since_ms)
     }
-    fn update(&self, predicate: Expr, batch: &RecordBatch) -> Result<MutationStats, InfinoError> {
-        SupertableHandle::update(self, predicate, batch)
+    fn update(
+        &self,
+        predicate: Expr,
+        batch: &RecordBatch,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
+        SupertableHandle::update_idempotent(self, predicate, batch, idempotency_token)
     }
-    fn update_rows(&self, predicate: Expr, rows: &[Value]) -> Result<MutationStats, InfinoError> {
-        SupertableHandle::update_rows(self, predicate, rows)
+    fn update_rows(
+        &self,
+        predicate: Expr,
+        rows: &[Value],
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
+        SupertableHandle::update_rows_idempotent(self, predicate, rows, idempotency_token)
     }
-    fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError> {
-        SupertableHandle::delete(self, predicate)
+    fn delete(
+        &self,
+        predicate: Expr,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
+        SupertableHandle::delete_idempotent(self, predicate, idempotency_token)
     }
     fn bm25_search(
         &self,
@@ -316,8 +348,12 @@ impl Table for SupertableHandle {
             projection,
         )
     }
-    fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
-        SupertableHandle::optimize(self, opts)
+    fn optimize(
+        &self,
+        opts: &OptimizeOptions,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<(), OptimizeError> {
+        SupertableHandle::optimize_idempotent(self, opts, idempotency_token)
     }
     fn hydrate(
         &self,
@@ -562,13 +598,22 @@ impl Supertable {
     /// Waits for appends already in flight on this table to commit, so it
     /// can block the calling thread; from async code, call it off the
     /// runtime's workers.
+    ///
+    /// `idempotency_token` works as on [`Self::append`]: a token the table
+    /// already records is a retry of an update that committed, which
+    /// changes nothing and returns empty counts, and a
+    /// [`IdempotencyToken::Fence`] another writer went past is refused with
+    /// [`InfinoError::Fenced`] before anything is written. The token is kept
+    /// with the update until it finishes, so recovery never replays an
+    /// update a later writer went past. `None` updates without a token.
     pub fn update(
         &self,
         predicate: Expr,
         batch: &RecordBatch,
+        idempotency_token: Option<IdempotencyToken<'_>>,
     ) -> Result<MutationStats, InfinoError> {
         ensure_expr_within_connective_cap(&predicate)?;
-        self.inner.update(predicate, batch)
+        self.inner.update(predicate, batch, idempotency_token)
     }
 
     /// [`Self::update`] with the replacement rows given as JSON documents,
@@ -577,16 +622,24 @@ impl Supertable {
         &self,
         predicate: Expr,
         rows: &[Value],
+        idempotency_token: Option<IdempotencyToken<'_>>,
     ) -> Result<MutationStats, InfinoError> {
         ensure_expr_within_connective_cap(&predicate)?;
-        self.inner.update_rows(predicate, rows)
+        self.inner.update_rows(predicate, rows, idempotency_token)
     }
 
     /// Delete rows matching `predicate`. Like [`Self::update`], it waits for
     /// appends already in flight, so it can block the calling thread.
-    pub fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError> {
+    ///
+    /// `idempotency_token` is checked as on [`Self::update`], but a delete
+    /// records none: a retry runs again and matches only the rows left.
+    pub fn delete(
+        &self,
+        predicate: Expr,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
         ensure_expr_within_connective_cap(&predicate)?;
-        self.inner.delete(predicate)
+        self.inner.delete(predicate, idempotency_token)
     }
 
     /// Ranked BM25 full-text search over one FTS column.
@@ -899,8 +952,18 @@ impl Supertable {
     }
 
     /// Optimize (compact) the table.
-    pub fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
-        self.inner.optimize(opts)
+    ///
+    /// With a [`IdempotencyToken::Sequence`] or [`IdempotencyToken::Fence`]
+    /// token, the optimize is refused with [`OptimizeError::Fenced`] when
+    /// the table holds a later number for the token's scope; under a fence
+    /// token every commit it makes is refused once another writer goes
+    /// past. It records no token. A key token is refused.
+    pub fn optimize(
+        &self,
+        opts: &OptimizeOptions,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<(), OptimizeError> {
+        self.inner.optimize(opts, idempotency_token)
     }
 
     /// Bulk-load `batches` into this table as a few big superfiles, for data

@@ -148,6 +148,7 @@ async fn seed_partial_state(
         minted_id_spans: Vec::new(),
         tombstone_progress: progress,
         schema_id: None,
+        idempotency_token: None,
     };
     ws.create(&wal).await.expect("seed wal");
     wal_id

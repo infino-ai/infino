@@ -238,7 +238,7 @@ impl Fixture {
         }
         let list = keys.into_iter().map(lit).collect();
         self.table
-            .delete(col("k").in_list(list, false))
+            .delete(col("k").in_list(list, false), None)
             .expect("delete");
     }
 
@@ -622,7 +622,7 @@ fn ranges_the_planner_rewrites_read_their_deleted_rows_once() {
     // another one read.
     for filter in ["j BETWEEN 0 AND 4", "j >= CAST(1 AS BIGINT) AND j < 5"] {
         let (_dir, conn, table) = table_of(&[file(0..10, 1), file(10..20, 2), file(20..30, 9)]);
-        table.delete(col("k").eq(lit(14i64))).expect("delete");
+        table.delete(col("k").eq(lit(14i64)), None).expect("delete");
         let aggregates = statement("COUNT(*), COUNT(i), SUM(i), MIN(i)", Some(filter), None);
         assert_matches_scan(&conn, &aggregates);
         let explained = explain(&conn, &aggregates.sql(false));
@@ -643,7 +643,7 @@ fn a_float_sum_scans_the_superfile_with_deletes() {
             .collect()
     };
     let (_dir, conn, table) = table_of(&[quarters(0..4), quarters(4..8)]);
-    table.delete(col("k").eq(lit(5i64))).expect("delete");
+    table.delete(col("k").eq(lit(5i64)), None).expect("delete");
     let float = statement("SUM(f), AVG(f)", None, None);
     assert_matches_scan(&conn, &float);
     let explained = explain(&conn, &float.sql(false));
@@ -666,7 +666,7 @@ fn deleted_values_leave_nothing_behind() {
         vec![numbers(3, Some(7), None), numbers(4, None, None)],
     ]);
     table
-        .delete(col("k").lt(lit(4i64)))
+        .delete(col("k").lt(lit(4i64)), None)
         .expect("delete every value");
     for aggregates in [
         statement(
@@ -719,7 +719,7 @@ fn a_pinned_reader_answers_as_its_own_scan_across_deletes_and_compaction() {
     check(&pinned, "pinned, after later deletes");
     fixture
         .table
-        .optimize(&OptimizeOptions::default())
+        .optimize(&OptimizeOptions::default(), None)
         .expect("optimize");
     let compacted = fixture.table.local_handle().reader().expect("reader");
     check(&compacted, "after compaction");
@@ -776,7 +776,7 @@ fn grouped_count_corrects_the_superfile_with_deletes() {
             None,
         )
         .expect("append the one with deletes");
-    table.delete(col("k").eq(lit(4i64))).expect("delete");
+    table.delete(col("k").eq(lit(4i64)), None).expect("delete");
 
     let sql = format!("SELECT g, COUNT(*) FROM {TABLE} GROUP BY g");
     let expected: BTreeMap<Option<String>, i64> = [

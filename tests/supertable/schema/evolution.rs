@@ -980,6 +980,7 @@ fn updates_obey_the_append_rules() {
         .update(
             col("title").eq(lit("a")),
             &batch(vec![("title", titles(&["a"]))]),
+            None,
         )
         .expect("update without score");
     assert_eq!(stats.matched(), 1);
@@ -996,6 +997,7 @@ fn updates_obey_the_append_rules() {
             ("score", ints(vec![Some(3)])),
             ("note", titles(&["n"])),
         ]),
+        None,
     )
     .expect("update with a new column");
     assert_eq!(
@@ -1014,6 +1016,7 @@ fn updates_obey_the_append_rules() {
                 ("title", titles(&["b"])),
                 ("score", Arc::new(StringArray::from(vec!["x"])) as ArrayRef),
             ]),
+            None,
         )
         .expect_err("a frozen type");
     assert!(matches!(err, InfinoError::Schema(_)), "{err}");
@@ -1137,7 +1140,7 @@ fn compaction_merges_the_generations_growth_leaves_behind() {
         target_superfile_size_mb: COMPACT_TARGET_MB,
         min_fill_percent: COMPACT_MIN_FILL_PERCENT,
         ..CompactionSettings::default()
-    }))
+    }), None)
     .expect("compact");
     assert_eq!(
         docs.local_handle().reader().expect("reader").n_superfiles(),
@@ -1236,7 +1239,7 @@ fn compaction_of_a_wide_sparse_table_keeps_every_value() {
         target_superfile_size_mb: COMPACT_TARGET_MB,
         min_fill_percent: COMPACT_MIN_FILL_PERCENT,
         ..CompactionSettings::default()
-    }))
+    }), None)
     .expect("compact");
     assert_eq!(
         wide.local_handle().reader().expect("reader").n_superfiles(),

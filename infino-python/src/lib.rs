@@ -1762,7 +1762,7 @@ impl Table {
         // Parse and mutate both off the GIL — neither touches Python.
         let stats = py.detach(|| {
             let expr = self.parse_predicate(predicate)?;
-            self.inner.delete(expr).map_err(py_err)
+            self.inner.delete(expr, None).map_err(py_err)
         })?;
         Ok(MutationStats::from_core(&stats))
     }
@@ -1784,9 +1784,9 @@ impl Table {
         let stats = py.detach(|| {
             let expr = self.parse_predicate(predicate)?;
             match input {
-                AppendInput::Batch(batch) => self.inner.update(expr, &batch),
-                AppendInput::Rows(rows) => self.inner.update_rows(expr, &rows),
-                AppendInput::Empty => self.inner.update_rows(expr, &[]),
+                AppendInput::Batch(batch) => self.inner.update(expr, &batch, None),
+                AppendInput::Rows(rows) => self.inner.update_rows(expr, &rows, None),
+                AppendInput::Empty => self.inner.update_rows(expr, &[], None),
             }
             .map_err(py_err)
         })?;
@@ -1828,7 +1828,7 @@ impl Table {
             }
         }
         let opts = OptimizeOptions::compact(s);
-        py.detach(|| self.inner.optimize(&opts))
+        py.detach(|| self.inner.optimize(&opts, None))
             .map_err(optimize_err)
     }
 

@@ -148,7 +148,7 @@ fn hydrate_matches_normal_ingest() {
         .append(&rows_batch(101, 200), None)
         .expect("append 2");
     ingested
-        .optimize(&OptimizeOptions::default())
+        .optimize(&OptimizeOptions::default(), None)
         .expect("optimize");
     ingested.gc(Duration::ZERO).expect("gc");
 

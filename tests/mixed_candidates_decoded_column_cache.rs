@@ -223,7 +223,7 @@ fn a_scan_the_index_narrows_in_some_superfiles_reads_kept_decoded_columns() {
         )
         .expect("append");
     }
-    t.delete((col("seq") % lit(DELETED_EVERY)).eq(lit(DELETED_REMAINDER)))
+    t.delete((col("seq") % lit(DELETED_EVERY)).eq(lit(DELETED_REMAINDER)), None)
         .expect("delete");
 
     let plan = explain(&conn, "EXPLAIN", SELECT_X);
@@ -261,7 +261,7 @@ fn a_scan_the_index_narrows_in_some_superfiles_reads_kept_decoded_columns() {
 
     // Delete the rest of the first superfile's `x` rows: the index still
     // selects them, but none is live, so its row group is not read.
-    t.delete(col("k").eq(lit("x")).and(col("seq").lt(lit(ROWS))))
+    t.delete(col("k").eq(lit("x")).and(col("seq").lt(lit(ROWS))), None)
         .expect("delete the sparse rows");
     let plan = explain(&conn, "EXPLAIN", SELECT_X);
     assert!(plan.contains(READS_ONE_ROW_GROUP), "{plan}");

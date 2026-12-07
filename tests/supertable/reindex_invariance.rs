@@ -128,7 +128,7 @@ pub(crate) fn delete_leading_rows(db: &Connection, table: &Supertable) -> HashSe
         .map(|(_, title)| col("title").eq(lit(title.clone())))
         .reduce(Expr::or)
         .expect("at least one row to delete");
-    let stats = table.delete(predicate).expect("delete rows");
+    let stats = table.delete(predicate, None).expect("delete rows");
     assert_eq!(
         stats.n_tombstoned(),
         DELETED_DOCS,

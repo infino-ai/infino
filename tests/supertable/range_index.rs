@@ -572,7 +572,7 @@ fn a_range_indexed_table_answers_as_a_scan_does_through_deletes_compaction_and_r
     for table in ["plain", "ranged"] {
         db.open_table(table)
             .expect("open")
-            .delete(col("seq").lt(lit(DELETED_BELOW)))
+            .delete(col("seq").lt(lit(DELETED_BELOW)), None)
             .expect("delete");
     }
     assert_same_answers(&db, QUERIES, "after a delete");
@@ -597,6 +597,7 @@ fn a_range_indexed_table_answers_as_a_scan_does_through_deletes_compaction_and_r
                 col("seq")
                     .gt_eq(lit(ROWS_PER_FILE))
                     .and(col("seq").lt(lit(ROWS_PER_FILE + MOST_OF_A_FILE))),
+                None,
             )
             .expect("delete");
     }
@@ -620,7 +621,7 @@ fn a_range_indexed_table_answers_as_a_scan_does_through_deletes_compaction_and_r
     for table in ["plain", "ranged"] {
         db.open_table(table)
             .expect("open")
-            .optimize(&OptimizeOptions::default())
+            .optimize(&OptimizeOptions::default(), None)
             .expect("optimize");
     }
     assert_same_answers(&db, QUERIES, "after compaction");
@@ -970,7 +971,7 @@ fn a_range_beside_an_exact_text_filter_answers_as_a_scan_does() {
             t.append(&batch(file * ROWS_PER_FILE), None)
                 .expect("append");
         }
-        t.delete(col("seq").lt(lit(DELETED_BELOW))).expect("delete");
+        t.delete(col("seq").lt(lit(DELETED_BELOW)), None).expect("delete");
     }
     let queries = [
         "SELECT seq FROM {t} WHERE text_match(title, 'rust') AND seq >= 300 AND seq < 4100 ORDER BY seq",

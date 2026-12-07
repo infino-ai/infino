@@ -102,6 +102,9 @@ pub struct RecoveryReport {
     pub total_targets_tombstoned: usize,
     /// Total `NotFound` outcomes across all WALs the sweep drove.
     pub total_targets_not_found: usize,
+    /// WALs whose token the table holds at a later number, whose changes
+    /// were never published, dropped without being replayed.
+    pub n_superseded_dropped: usize,
 }
 
 /// Typed sweep failures. Per-WAL errors aren't terminal — the
@@ -183,6 +186,7 @@ enum OneWalOutcome {
         n_tombstoned: usize,
         n_not_found: usize,
     },
+    SupersededDropped,
 }
 
 impl OneWalOutcome {
@@ -206,6 +210,9 @@ impl OneWalOutcome {
                 report.n_tombstone_only_completed += 1;
                 report.total_targets_tombstoned += n_tombstoned;
                 report.total_targets_not_found += n_not_found;
+            }
+            OneWalOutcome::SupersededDropped => {
+                report.n_superseded_dropped += 1;
             }
         }
     }
@@ -270,6 +277,18 @@ async fn recover_one(
         return Ok(OneWalOutcome::AlreadyComplete);
     }
 
+    // A WAL whose scope the table holds at a later number belongs to a
+    // writer another one went past, or to a write a later one superseded.
+    if let Some(token) = &doc.idempotency_token
+        && supertable
+            .inner()
+            .manifest
+            .load()
+            .idempotency_superseded(token.as_token())
+    {
+        return settle_superseded(supertable, wal_store, doc, owner, lease_duration).await;
+    }
+
     // Acquire (or preempt-expired) the lease. The acquired etag
     // is the one the pipeline drivers will CAS against on their
     // first state advance; from here on contention surfaces as
@@ -298,6 +317,56 @@ async fn recover_one(
         let _ = lease::try_release(wal_store, wal_id, owner).await;
     }
     driven
+}
+
+/// Settle a WAL whose token the table holds at a later number.
+///
+/// Its changes are never replayed: a later writer has committed since, and
+/// replaying an update would bring back rows the later writer replaced or
+/// deleted. So the WAL is dropped, with one exception. An update whose new
+/// rows were already published has its old rows retired as planned, under
+/// no token: the table already shows the new rows, and dropping the WAL
+/// would leave the old ones beside them.
+///
+/// Tombstones a dropped delete wrote before it was cut off stay in the
+/// sidecars. They name only rows committed before the later writer's first
+/// commit.
+async fn settle_superseded(
+    supertable: &Supertable,
+    wal_store: &WalStore,
+    doc: WalStateDoc,
+    owner: SupertableHandleId,
+    lease_duration: Duration,
+) -> Result<OneWalOutcome, SweepStep> {
+    let published = doc.op_kind == OpKind::Update
+        && (doc.state == WalState::Appended
+            || doc.preallocated_superfile_id.is_some_and(|id| {
+                pipeline::manifest_contains(&supertable.inner().manifest.load_full(), id)
+            }));
+    if published {
+        let (doc, etag) =
+            match lease::take_over(wal_store, doc.wal_id, owner, Utc::now(), lease_duration).await
+            {
+                Ok(acquired) => acquired,
+                Err(LeaseError::InvalidPreState { .. }) => {
+                    return Ok(OneWalOutcome::AlreadyComplete);
+                }
+                Err(_) => return Err(SweepStep::CasLost),
+            };
+        let doc = WalStateDoc {
+            idempotency_token: None,
+            ..doc
+        };
+        return drive_to_complete(supertable, wal_store, doc, etag).await;
+    }
+    // The payload first: a failure after it leaves a state doc the next
+    // sweep drops again, never a payload no doc names.
+    if wal_store.delete_arrow(doc.wal_id).await.is_err()
+        || wal_store.delete_state(doc.wal_id).await.is_err()
+    {
+        return Err(SweepStep::CasLost);
+    }
+    Ok(OneWalOutcome::SupersededDropped)
 }
 
 /// Run the remaining pipeline steps based on the WAL's current
@@ -427,6 +496,7 @@ mod tests {
                 tombstoned_in_superfile: None,
             }],
             schema_id: None,
+            idempotency_token: None,
         };
         ws.create(&wal_doc).await.expect("seed");
         let owner = SupertableHandleId(0xC0DE);
@@ -472,6 +542,7 @@ mod tests {
                 tombstoned_in_superfile: Some(Uuid::from_u128(0xCAFE)),
             }],
             schema_id: None,
+            idempotency_token: None,
         };
         // ensure doc_id 1 doesn't collide if we re-run
         wal_doc.predicate_repr = "noop".into();
@@ -522,6 +593,7 @@ mod tests {
                 tombstoned_in_superfile: None,
             }],
             schema_id: None,
+            idempotency_token: None,
         };
         ws.create(&wal_doc).await.expect("seed");
         let report = scan_and_recover(&st, SupertableHandleId(0xBEEF), Duration::from_secs(30))

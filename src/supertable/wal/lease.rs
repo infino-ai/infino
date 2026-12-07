@@ -161,6 +161,33 @@ pub async fn try_acquire(
     now: DateTime<Utc>,
     lease_duration: Duration,
 ) -> Result<(WalStateDoc, Etag), LeaseError> {
+    acquire(store, wal_id, owner, now, lease_duration, false).await
+}
+
+/// [`try_acquire`], taking the lease even while another owner's is live.
+///
+/// For a WAL whose token the table holds at a later number: the commits of
+/// the writer holding the lease are refused, so its lease guards no work
+/// that could land, and waiting it out would only delay the later writer. The etag CAS still orders this against anything the old writer
+/// writes to the state doc.
+pub(crate) async fn take_over(
+    store: &WalStore,
+    wal_id: WalId,
+    owner: SupertableHandleId,
+    now: DateTime<Utc>,
+    lease_duration: Duration,
+) -> Result<(WalStateDoc, Etag), LeaseError> {
+    acquire(store, wal_id, owner, now, lease_duration, true).await
+}
+
+async fn acquire(
+    store: &WalStore,
+    wal_id: WalId,
+    owner: SupertableHandleId,
+    now: DateTime<Utc>,
+    lease_duration: Duration,
+    over_live_lease: bool,
+) -> Result<(WalStateDoc, Etag), LeaseError> {
     let (mut doc, etag) = store.read(wal_id).await?;
     if doc.state == WalState::Complete {
         return Err(LeaseError::InvalidPreState { state: doc.state });
@@ -168,7 +195,8 @@ pub async fn try_acquire(
 
     // Reject only when the lease is held AND un-expired. The "None"
     // and "expired" cases both flow into the CAS path below.
-    if let Some(existing) = &doc.lease
+    if !over_live_lease
+        && let Some(existing) = &doc.lease
         && existing.is_live(now)
         && existing.owner != owner
     {
@@ -499,6 +527,7 @@ mod tests {
                 tombstoned_in_superfile: None,
             }],
             schema_id: None,
+            idempotency_token: None,
         }
     }
 

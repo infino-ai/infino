@@ -2551,7 +2551,9 @@ fn admits_another_merge(
 /// so they drop the batch. Anything else, such as refused credentials or a
 /// dropped table, would fail every batch after it and ends the pass.
 fn commit_failure(e: CommitError) -> CompactionError {
-    if e.is_conflict()
+    if e.is_fenced() {
+        CompactionError::Fenced(e.to_string())
+    } else if e.is_conflict()
         || matches!(
             e,
             CommitError::Storage(StorageError::TransientExhausted { .. })

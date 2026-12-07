@@ -367,7 +367,7 @@ fn nested_schema_survives_reopen_compaction_and_gc() {
 
     // Compaction merges the two committed superfiles, rewriting the Parquet
     // body. Every row and every nested value must survive.
-    docs.optimize(&OptimizeOptions::default())
+    docs.optimize(&OptimizeOptions::default(), None)
         .expect("optimize a table with nested columns");
     let report = docs.gc(Duration::ZERO).expect("gc after optimize");
     assert_eq!(report.delete_errors, 0);

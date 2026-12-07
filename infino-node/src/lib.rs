@@ -1480,7 +1480,7 @@ impl Table {
     pub fn update_rows(&self, predicate: String, rows_json: String) -> Result<MutationStats> {
         let expr = self.parse_predicate(&predicate)?;
         let rows = parse_rows(&rows_json)?;
-        Ok(self.inner.update_rows(expr, &rows).map_err(map_err)?.into())
+        Ok(self.inner.update_rows(expr, &rows, None).map_err(map_err)?.into())
     }
 
     /// `append`, naming the source the rows came from: the superfiles this
@@ -1801,7 +1801,7 @@ impl Table {
     #[napi]
     pub fn delete(&self, predicate: String) -> Result<MutationStats> {
         let expr = self.parse_predicate(&predicate)?;
-        Ok(self.inner.delete(expr).map_err(map_err)?.into())
+        Ok(self.inner.delete(expr, None).map_err(map_err)?.into())
     }
 
     /// Replace every row matching a SQL `predicate` with `rows` (an Arrow IPC
@@ -1819,7 +1819,7 @@ impl Table {
         } else {
             self.merge_batches(batches)?
         };
-        Ok(self.inner.update(expr, &aligned).map_err(map_err)?.into())
+        Ok(self.inner.update(expr, &aligned, None).map_err(map_err)?.into())
     }
 
     /// Merge small / underfilled superfiles into larger ones. `settings` tunes
@@ -1855,7 +1855,7 @@ impl Table {
             }
         }
         let opts = InfinoOptimizeOptions::compact(s);
-        self.inner.optimize(&opts).map_err(optimize_err)
+        self.inner.optimize(&opts, None).map_err(optimize_err)
     }
 
     /// Delete orphaned storage objects left by compaction or interrupted

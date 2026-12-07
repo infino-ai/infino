@@ -19,6 +19,14 @@
 //!    a streaming sink, and lets a resumed writer ask how far it got. The
 //!    engine requires only that the number rises within a scope; the writer
 //!    must not commit two numbers of one scope at once.
+//!  - a **fence** is a sequence whose writer can be replaced. It shares the
+//!    scope's entry with a sequence, but a number below the one the table
+//!    holds is refused rather than skipped: a writer that took the scope
+//!    over committed past it, so the writer passing it has been replaced.
+//!    Its first commit fences the old writer off; that commit may carry no
+//!    rows. A handle that passed a fence also has every other commit it
+//!    makes refused once the table holds a higher number for that scope:
+//!    its compactions, its update and delete stamps, its untokened appends.
 //!
 //! A token names one exact write: each entry records how many rows its write
 //! carried, and a write reusing a held token with a different row count is
@@ -64,6 +72,19 @@ pub enum IdempotencyToken<'a> {
         /// Rises with each commit the writer makes; need not be contiguous.
         seq: u64,
     },
+    /// The `seq`th commit of the writer holding `scope`, where another
+    /// writer may take `scope` over by committing a higher number. A commit
+    /// is skipped when the table holds `seq` for `scope`, and refused with
+    /// `InfinoError::Fenced` when it holds a later one: the writer passing
+    /// it has been replaced. Shares the scope's entry with
+    /// [`Self::Sequence`].
+    Fence {
+        /// The scope the writers take over from one another.
+        scope: &'a str,
+        /// Rises with each commit; a writer taking over starts above every
+        /// number the one before it used.
+        seq: u64,
+    },
 }
 
 impl<'a> From<&'a str> for IdempotencyToken<'a> {
@@ -78,7 +99,7 @@ impl<'a> From<&'a String> for IdempotencyToken<'a> {
     }
 }
 
-impl IdempotencyToken<'_> {
+impl<'a> IdempotencyToken<'a> {
     /// An owned copy for a write of `rows` rows, carried with its commit
     /// across threads and retries.
     pub(crate) fn to_owned_token(self, rows: u64) -> OwnedToken {
@@ -88,8 +109,30 @@ impl IdempotencyToken<'_> {
                 scope: scope.to_owned(),
                 seq,
             },
+            IdempotencyToken::Fence { scope, seq } => OwnedKind::Fence {
+                scope: scope.to_owned(),
+                seq,
+            },
         };
         OwnedToken { kind, rows }
+    }
+
+    /// The scope and number of a fence token; `None` for the other kinds.
+    pub(crate) fn fence(self) -> Option<(&'a str, u64)> {
+        match self {
+            IdempotencyToken::Fence { scope, seq } => Some((scope, seq)),
+            IdempotencyToken::Key(_) | IdempotencyToken::Sequence { .. } => None,
+        }
+    }
+
+    /// The token as a caller reads it in a message.
+    fn describe(self) -> String {
+        match self {
+            IdempotencyToken::Key(key) => format!("{key:?}"),
+            IdempotencyToken::Sequence { scope, seq } | IdempotencyToken::Fence { scope, seq } => {
+                format!("{scope:?} seq {seq}")
+            }
+        }
     }
 }
 
@@ -133,6 +176,7 @@ pub(crate) struct OwnedToken {
 enum OwnedKind {
     Key(String),
     Sequence { scope: String, seq: u64 },
+    Fence { scope: String, seq: u64 },
 }
 
 impl OwnedToken {
@@ -140,7 +184,40 @@ impl OwnedToken {
         match &self.kind {
             OwnedKind::Key(key) => IdempotencyToken::Key(key),
             OwnedKind::Sequence { scope, seq } => IdempotencyToken::Sequence { scope, seq: *seq },
+            OwnedKind::Fence { scope, seq } => IdempotencyToken::Fence { scope, seq: *seq },
         }
+    }
+}
+
+/// Why a token's write is refused rather than committed or skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TokenRefused {
+    /// A held token passed with a write of another row count.
+    Reused(TokenReused),
+    /// A fence below the number the table holds for its scope.
+    Fenced(Fenced),
+}
+
+/// A writer the table's fence has replaced: the table holds a higher number
+/// for the scope than the writer's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fenced {
+    /// The scope.
+    pub(crate) scope: String,
+    /// The number the table holds for it.
+    pub(crate) held: u64,
+    /// The writer's number.
+    pub(crate) seq: u64,
+}
+
+impl fmt::Display for Fenced {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "scope {:?} is at seq {} on this table, past this writer's {}: another writer took \
+             the scope over, so this one's writes are refused",
+            self.scope, self.held, self.seq
+        )
     }
 }
 
@@ -269,7 +346,9 @@ impl Idempotency {
     /// entry is for that very write but recorded a different row count:
     /// the call is not a retry of it. A scope already past the number keeps
     /// no count for it, so there is nothing to compare.
-    pub(crate) fn committed(&self, token: &OwnedToken) -> Result<bool, TokenReused> {
+    ///
+    /// A fence below the scope's number is refused as fenced.
+    pub(crate) fn committed(&self, token: &OwnedToken) -> Result<bool, TokenRefused> {
         let recorded_rows = match token.as_token() {
             IdempotencyToken::Key(key) => self.keys.get(key).map(|e| e.rows),
             IdempotencyToken::Sequence { scope, seq } => match self.sequences.get(scope) {
@@ -277,18 +356,47 @@ impl Idempotency {
                 Some(e) if e.seq == seq => Some(e.rows),
                 _ => None,
             },
+            IdempotencyToken::Fence { scope, seq } => {
+                self.check_fence(scope, seq).map_err(TokenRefused::Fenced)?;
+                self.sequences
+                    .get(scope)
+                    .filter(|e| e.seq == seq)
+                    .map(|e| e.rows)
+            }
         };
         match recorded_rows {
             None => Ok(false),
             Some(recorded_rows) if recorded_rows == token.rows => Ok(true),
-            Some(recorded_rows) => Err(TokenReused {
-                token: match token.as_token() {
-                    IdempotencyToken::Key(key) => format!("{key:?}"),
-                    IdempotencyToken::Sequence { scope, seq } => format!("{scope:?} seq {seq}"),
-                },
+            Some(recorded_rows) => Err(TokenRefused::Reused(TokenReused {
+                token: token.as_token().describe(),
                 recorded_rows,
                 rows: token.rows,
+            })),
+        }
+    }
+
+    /// Refused when the table holds a number past `seq` for `scope`: the
+    /// writer holding `seq` has been replaced.
+    pub(crate) fn check_fence(&self, scope: &str, seq: u64) -> Result<(), Fenced> {
+        match self.sequences.get(scope) {
+            Some(e) if e.seq > seq => Err(Fenced {
+                scope: scope.to_owned(),
+                held: e.seq,
+                seq,
             }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the scope holds a number past `seq`: a write of the
+    /// `Sequence` or `Fence` token `token` would be superseded. False for a
+    /// key, and for a scope at or before `seq`.
+    pub(crate) fn superseded(&self, token: IdempotencyToken<'_>) -> bool {
+        match token {
+            IdempotencyToken::Key(_) => false,
+            IdempotencyToken::Sequence { scope, seq } | IdempotencyToken::Fence { scope, seq } => {
+                self.sequences.get(scope).is_some_and(|e| e.seq > seq)
+            }
         }
     }
 
@@ -313,7 +421,7 @@ impl Idempotency {
                     },
                 );
             }
-            IdempotencyToken::Sequence { scope, seq } => {
+            IdempotencyToken::Sequence { scope, seq } | IdempotencyToken::Fence { scope, seq } => {
                 self.sequences.insert(
                     scope.to_owned(),
                     SeqEntry {
@@ -388,7 +496,8 @@ impl Idempotency {
                 committed_ms: e.committed_ms,
                 seq: None,
             }),
-            IdempotencyToken::Sequence { scope, seq } => match self.sequences.get(scope) {
+            IdempotencyToken::Sequence { scope, seq } | IdempotencyToken::Fence { scope, seq } => {
+                match self.sequences.get(scope) {
                 Some(e) if e.seq >= seq => Some(TokenStatus::Committed {
                     manifest_id: e.manifest_id,
                     committed_ms: e.committed_ms,
@@ -398,7 +507,8 @@ impl Idempotency {
                 // rise: this one has not committed.
                 Some(_) => return TokenStatus::Absent,
                 None => None,
-            },
+                }
+            }
         };
         match held {
             Some(status) => status,
@@ -430,6 +540,44 @@ mod tests {
         IdempotencyToken::Sequence { scope, seq }.to_owned_token(rows)
     }
 
+    fn fence(scope: &str, seq: u64, rows: u64) -> OwnedToken {
+        IdempotencyToken::Fence { scope, seq }.to_owned_token(rows)
+    }
+
+    /// A fence skips its own number, refuses an earlier one, and commits a
+    /// later one. It shares the scope's entry with a sequence.
+    #[test]
+    fn a_fence_refuses_an_earlier_number_and_skips_its_own() {
+        let mut map = Idempotency::default();
+        map.record(&fence("s", 3, 10), 1, 10, WEEK);
+        assert_eq!(
+            map.committed(&fence("s", 1, 10)),
+            Err(TokenRefused::Fenced(Fenced {
+                scope: "s".to_owned(),
+                held: 3,
+                seq: 1,
+            }))
+        );
+        assert_eq!(map.committed(&fence("s", 3, 10)), Ok(true));
+        assert!(matches!(
+            map.committed(&fence("s", 3, 11)),
+            Err(TokenRefused::Reused(_))
+        ));
+        assert_eq!(map.committed(&fence("s", 4, 10)), Ok(false));
+        assert_eq!(
+            map.committed(&seq("s", 1, 10)),
+            Ok(true),
+            "a sequence on the same scope keeps skipping"
+        );
+        assert!(map.superseded(IdempotencyToken::Sequence { scope: "s", seq: 2 }));
+        assert!(!map.superseded(IdempotencyToken::Fence { scope: "s", seq: 3 }));
+        assert!(!map.superseded(IdempotencyToken::Key("s")));
+        assert_eq!(
+            map.status(IdempotencyToken::Fence { scope: "s", seq: 2 }, 0),
+            map.status(IdempotencyToken::Sequence { scope: "s", seq: 2 }, 0),
+        );
+    }
+
     #[test]
     fn a_key_is_committed_once_recorded() {
         let mut map = Idempotency::default();
@@ -453,11 +601,11 @@ mod tests {
         map.record(&key("order-1", 1_000), 7, 1_000, WEEK);
         assert_eq!(
             map.committed(&key("order-1", 1_500)),
-            Err(TokenReused {
+            Err(TokenRefused::Reused(TokenReused {
                 token: "\"order-1\"".to_owned(),
                 recorded_rows: 1_000,
                 rows: 1_500,
-            }),
+            })),
             "a retry carrying more rows would drop the 500 the first write did not"
         );
         assert_eq!(map.committed(&key("order-1", 1_000)), Ok(true));
@@ -475,11 +623,11 @@ mod tests {
         assert_eq!(map.committed(&seq("s", 3, 10)), Ok(true));
         assert_eq!(
             map.committed(&seq("s", 3, 11)),
-            Err(TokenReused {
+            Err(TokenRefused::Reused(TokenReused {
                 token: "\"s\" seq 3".to_owned(),
                 recorded_rows: 10,
                 rows: 11,
-            })
+            }))
         );
         assert_eq!(map.committed(&seq("s", 4, 10)), Ok(false));
         assert_eq!(

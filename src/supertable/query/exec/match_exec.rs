@@ -1923,7 +1923,7 @@ mod tests {
         .expect("append");
         conn.open_table(METERED_TABLE)
             .expect("open")
-            .delete(col("n").eq(lit(1_i64)))
+            .delete(col("n").eq(lit(1_i64)), None)
             .expect("delete");
         for sql in match_path_sqls("rust") {
             let filtered = format!("{sql} WHERE tag = 'y'");
@@ -2929,6 +2929,7 @@ mod tests {
                 col("title")
                     .eq(lit("Zyzzyva"))
                     .and(col("hour").gt_eq(lit(22_i64))),
+                None,
             )
             .expect("delete");
         assert_eq!(
@@ -3076,7 +3077,7 @@ mod tests {
         let top = every[0];
         conn.open_table(METERED_TABLE)
             .expect("table")
-            .delete(col("hour").eq(lit(top)))
+            .delete(col("hour").eq(lit(top)), None)
             .expect("delete");
         let live: Vec<i64> = every.into_iter().filter(|&h| h != top).collect();
         assert_eq!(

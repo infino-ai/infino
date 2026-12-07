@@ -137,7 +137,7 @@ fn assert_maintenance_unsupported(tier: Tier, too_old: &TooOldTable) {
         "{tier:?} reindex: {reindex:?}"
     );
     let optimize = table
-        .optimize(&OptimizeOptions::default())
+        .optimize(&OptimizeOptions::default(), None)
         .expect_err("optimize of an index too old to read");
     assert!(
         matches!(optimize, OptimizeError::Unsupported(_)) && optimize.to_string().contains(FIX),
