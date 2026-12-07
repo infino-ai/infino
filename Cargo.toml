@@ -82,6 +82,14 @@ mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # `test-helpers` across the whole dev-target graph (tests, benches,
 # AND examples), so no in-package example can build with it off.
 test-helpers = []
+# Kernel work counters (`fts::reader::take_work_counts`): blocks, tfs and
+# positions decoded per query, for explaining a timing on a bench box. Off
+# by default and deliberately not part of `test-helpers`, which bench
+# adapters enable for their test-only APIs: a timed build must not carry
+# the counters. Reaching them from outside the crate also needs
+# `test-helpers`, which makes `superfile` public: a counting build enables
+# both.
+work-counts = []
 # Exposes `infino::runtime_metrics` (`io` / `cpu` / `rss`) plus
 # `Connection::usage_snapshot` / `usage_meter` for dependents
 # (e.g. infino-platform Prometheus) without `test-helpers`.
