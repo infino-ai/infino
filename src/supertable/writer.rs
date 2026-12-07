@@ -115,7 +115,7 @@ use tracing::{Instrument, Span, debug, error, info, warn};
 use uuid::Uuid;
 
 #[cfg(not(test))]
-use crate::supertable::gc::{DEFAULT_SUPERFILE_RECLAIM_GRACE, superseded::reclaim};
+use crate::supertable::gc::{DEFAULT_SUPERFILE_RECLAIM_GRACE, superseded::reclaim_after};
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
 use crate::{
@@ -960,9 +960,9 @@ fn split_buffer_into_superfile_inputs(
 }
 
 /// Schedule the deferred sweep for everything this handle's commits dropped since the last one:
-/// after the grace, delete exactly those keys (see [`reclaim`]). Never a listing sweep, so a file
-/// whose commit is still in flight cannot be taken for garbage. Deleting inline instead would race
-/// readers still pinned to the manifest the commit replaced.
+/// after the grace, delete exactly those keys (see [`reclaim_after`]). Never a listing sweep, so
+/// a file whose commit is still in flight cannot be taken for garbage. Deleting inline instead
+/// would race readers still pinned to the manifest the commit replaced.
 pub(super) fn schedule_background_storage_reclaim(inner: Arc<SupertableInner>) {
     // Unit tests take the recorded keys and call `reclaim` themselves; spawning here from a
     // `current_thread` tokio test runtime panics in `block_in_place`.
@@ -979,12 +979,11 @@ pub(super) fn schedule_background_storage_reclaim(inner: Arc<SupertableInner>) {
         }
 
         let rt = inner.query_runtime();
-        rt.spawn(async move {
-            sleep(DEFAULT_SUPERFILE_RECLAIM_GRACE).await;
-            if let Err(e) = reclaim(&inner, superseded).await {
-                warn!(error = %e, "supertable: deferred storage reclaim failed; the next listing sweep reclaims what it left");
-            }
-        });
+        rt.spawn(reclaim_after(
+            &inner,
+            superseded,
+            DEFAULT_SUPERFILE_RECLAIM_GRACE,
+        ));
     }
     #[cfg(test)]
     {

@@ -26,8 +26,14 @@
 //! [`Supertable::gc`](crate::Supertable::gc), whose listing sweep `optimize` runs with a one-day
 //! grace.
 
-use std::{collections::HashSet, mem, sync::Arc};
+use std::{
+    collections::HashSet,
+    mem,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
+use tokio::time::sleep;
 use tracing::{debug, warn};
 
 use crate::{
@@ -176,6 +182,32 @@ pub(in crate::supertable) async fn reclaim(
         "gc: reclaimed superseded objects"
     );
     Ok(report)
+}
+
+/// [`reclaim`] `superseded` once `grace` has passed, holding the table only weakly until then.
+///
+/// A strong hold would keep the whole table, its open readers, manifest, schemas and caches,
+/// alive through the grace after the last handle to it is gone: a process that creates and drops
+/// tables keeps every dropped table's memory for the grace, and one that does so faster than the
+/// grace grows without bound. A table no one holds when the grace ends is not swept here: a drop
+/// purged its objects already, and anything else is left to the next listing sweep, as a sweep
+/// that fails leaves it.
+pub(in crate::supertable) fn reclaim_after(
+    inner: &Arc<SupertableInner>,
+    superseded: Superseded,
+    grace: Duration,
+) -> impl Future<Output = ()> + Send + 'static {
+    let table: Weak<SupertableInner> = Arc::downgrade(inner);
+    async move {
+        sleep(grace).await;
+        let Some(inner) = table.upgrade() else {
+            debug!("supertable: table let go before its deferred storage reclaim; skipped");
+            return;
+        };
+        if let Err(e) = reclaim(&inner, superseded).await {
+            warn!(error = %e, "supertable: deferred storage reclaim failed; the next listing sweep reclaims what it left");
+        }
+    }
 }
 
 /// Everything a table keeps beside its data: the pointer and the manifest objects.
@@ -526,6 +558,40 @@ mod tests {
             );
         }
         assert_eq!(superfile_keys(&st).len(), 3, "the stuck commit landed");
+    }
+
+    /// A deferred sweep holds its table only weakly through the grace: a table whose last handle
+    /// goes meanwhile is freed at once rather than kept whole, readers, manifest and caches, until
+    /// the grace ends, and is not swept.
+    #[test]
+    fn a_pending_sweep_does_not_keep_its_table_alive() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let st = table(&storage);
+        commit_title(&st, "alphatoken marker");
+        commit_title(&st, "betatoken marker");
+        let superseded = st.inner().take_superseded();
+        assert!(
+            !superseded.is_empty(),
+            "each commit supersedes the list before it"
+        );
+        let keys = superseded.keys.clone();
+        let held = Arc::downgrade(st.inner());
+
+        let sweep = reclaim_after(st.inner(), superseded, Duration::ZERO);
+        drop(st);
+        assert!(
+            held.upgrade().is_none(),
+            "the pending sweep kept the table alive"
+        );
+
+        block_on(sweep);
+        for key in keys {
+            assert!(
+                exists(&dir, &key),
+                "{key} was swept for a table no one holds"
+            );
+        }
     }
 
     /// A compaction's inputs, their sidecars, and the manifest list and parts it replaced are
