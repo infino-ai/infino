@@ -2884,14 +2884,8 @@ impl ManifestSnapshot {
         //
         //    Folding only parts no larger than the run keeps what a commit
         //    writes in proportion to what it adds. Rewriting the latest part
-        //    whole at every commit, as the list once did up to the part
-        //    caps, made a commit that adds one superfile re-encode every
-        //    superfile of that part, so a run of small commits wrote bytes
-        //    in the square of their count. Here part sizes fall off
-        //    geometrically toward the end of the list, like the digits of a
-        //    binary counter: over n small commits each entry is rewritten
-        //    about log2(n) times, and the list grows by about log2(n) parts
-        //    between caps.
+        //    whole would make a run of small commits write bytes in the
+        //    square of their count.
         // User tables persist membership in manifest parts. Hidden VectorCell
         // tables persist membership/routing in the slow-CAS blob instead, so
         // `None` skips part creation/rewrite entirely; the existing drain /
@@ -13687,8 +13681,7 @@ mod tests {
     /// the trailing parts no larger than what it gathers, so the superfile
     /// entries all the commits encode grow as n log n rather than as the
     /// square of the updates, the parts stay few, and every superfile stays
-    /// listed. Each commit once rewrote the newest part whole: the entries
-    /// encoded were the sum of 1 to n, 32,896 for these updates.
+    /// listed.
     #[test]
     fn row_by_row_updates_encode_entries_in_proportion_to_the_updates() {
         let dir = TempDir::new().expect("tempdir");
