@@ -106,6 +106,12 @@ const DATA_PAGE_ROW_LIMIT: usize = 4096;
 /// text columns into many more, smaller pages.
 const MAX_WRITE_BYTES: usize = 64 << 20;
 
+/// Average value size, in bytes, past which a column is written without a
+/// dictionary and skips the trial encodes that choose one. Values this long
+/// (documents, JSON sources) rarely repeat, so a dictionary only adds a page,
+/// and each trial compresses every byte again.
+const LONG_VALUE_BYTES: usize = 512;
+
 /// Output of a successful build.
 pub struct ParquetParts {
     /// The complete superfile bytes (valid Parquet + embedded blobs).
@@ -1046,7 +1052,8 @@ impl BodyPlan {
     ///
     /// Each candidate is encoded on its own, once each way, by writers made
     /// for it alone and dropped as soon as its sizes are read (see
-    /// [`Self::measure`]).
+    /// [`Self::measure`]). A candidate of long values ([`has_long_values`])
+    /// is not encoded; it is recorded as smaller plain.
     fn measure_columns(
         &self,
         schema: &Schema,
@@ -1054,6 +1061,9 @@ impl BodyPlan {
         without: &FieldWriters,
         candidates: &[(usize, Vec<ArrayRef>)],
     ) -> Result<(ColumnSizes, ColumnSizes), FooterError> {
+        let (long, candidates): (Vec<_>, Vec<_>) = candidates
+            .iter()
+            .partition(|(_, columns)| has_long_values(columns));
         let measure = |(field, columns): &(usize, Vec<ArrayRef>)| {
             let size = |writers: &FieldWriters| -> Result<u64, FooterError> {
                 Ok(writers
@@ -1069,12 +1079,16 @@ impl BodyPlan {
         let sizes: Vec<(usize, u64, u64)> = match self.encode_groups_together {
             true => candidates
                 .par_iter()
-                .map(measure)
+                .map(|c| measure(c))
                 .collect::<Result<_, _>>()?,
-            false => candidates.iter().map(measure).collect::<Result<_, _>>()?,
+            false => candidates
+                .iter()
+                .map(|c| measure(c))
+                .collect::<Result<_, _>>()?,
         };
         let (mut dictionary, mut plain) = (ColumnSizes::new(), ColumnSizes::new());
-        for (field, with, without) in sizes {
+        let unmeasured = long.iter().map(|(field, _)| (*field, u64::MAX, 0));
+        for (field, with, without) in sizes.into_iter().chain(unmeasured) {
             let name = schema.field(field).name();
             dictionary.insert(name.clone(), with);
             plain.insert(name.clone(), without);
@@ -1088,6 +1102,14 @@ impl BodyPlan {
             .map(|(c, l)| (c.as_str(), *l))
             .collect()
     }
+}
+
+/// Whether `columns`, one field's values in a sample, average over
+/// [`LONG_VALUE_BYTES`] a row, as [`value_bytes`] counts them.
+fn has_long_values(columns: &[ArrayRef]) -> bool {
+    let rows: usize = columns.iter().map(|c| c.len()).sum();
+    let bytes: usize = columns.iter().map(|c| value_bytes(c.as_ref())).sum();
+    rows > 0 && bytes / rows > LONG_VALUE_BYTES
 }
 
 /// Column `at` of each of `slices`: one field's values in a sample.
@@ -2720,6 +2742,32 @@ mod tests {
         assert_eq!(
             plain_where_smaller(&candidates, &with, &without),
             vec!["a".to_string()]
+        );
+    }
+
+    /// A column of long values goes plain without a trial encode, even when
+    /// its four values repeat and a trial would keep the dictionary. The
+    /// short strings beside it are still measured.
+    #[test]
+    fn a_column_of_long_values_goes_plain_without_a_trial() {
+        let (schema, short) = unique_and_status(TEST_GROUP_ROWS);
+        let status = short.column(1).as_string::<i32>();
+        let long: StringArray = status
+            .iter()
+            .map(|v| v.map(|v| v.repeat(LONG_VALUE_BYTES / v.len() + 1)))
+            .collect();
+        let schema = Arc::new(Schema::new(vec![
+            schema.field(1).clone(),
+            Field::new("long", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::clone(short.column(1)), Arc::new(long)],
+        )
+        .expect("build RecordBatch");
+        assert_eq!(
+            plan(&schema).choose(&schema, &[batch]).expect("choose"),
+            vec!["long".to_string()]
         );
     }
 
