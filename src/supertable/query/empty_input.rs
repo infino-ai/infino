@@ -363,9 +363,8 @@ mod tests {
         );
     }
 
-    /// A table of one `Int64` column `n` holding `0..ROWS`.
     /// A table `numbers` of an `Int64` column `n` holding `0..ROWS` and a
-    /// string column `name` holding each number spelled out.
+    /// string column `name` holding each number after an `n` (`n42`).
     fn numbers() -> Connection {
         let conn = connect("memory://").expect("connect");
         let schema = Arc::new(Schema::new(vec![
