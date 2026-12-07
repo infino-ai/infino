@@ -20,7 +20,6 @@ use crate::superfile::{
 };
 
 /// A pushed-down `WHERE`'s set, in rows or in blob ids, as both gates check it.
-#[derive(Clone)]
 pub(super) enum AllowGate {
     /// Rows. The kernel walks blob ids, so each one is turned into its row through `doc_map`, this
     /// blob's doc-id map, before the check; on a reordered blob a blob id is not its row.
@@ -129,13 +128,6 @@ impl ExcludeFilter {
             allow,
             last_doc: 0,
         }
-    }
-
-    /// A second gate over the same negated lists and allow-set, from the
-    /// lists' current positions, with its own monotonic order: for scoring
-    /// a few blocks ahead of the walk this gate serves, without moving it.
-    pub(super) fn fork(&self) -> Self {
-        Self::with_allow(self.cursors.clone(), self.allow.clone())
     }
 
     /// Posting-list bytes the negation cursors index into — see

@@ -2091,13 +2091,9 @@ impl FtsReader {
         // lower bound on the k-th — never a top-k or tied-at-k doc. The seed
         // does not touch `heap`; the main walk re-decodes any seed block it
         // needs and admits in doc-id order, so the top-k (and its tie-break)
-        // is bit-identical to the un-seeded walk. Under a filter (negated
-        // terms, deletes, a pushed-down row set) the seed scores only the docs
-        // a fork of it admits, so its admitted set is a subset of the walk's;
-        // the fork is asked in ascending doc order, as a filter must be, so
-        // the seed blocks are read in block order. A filtered search does not
-        // seed at a large `k`, where the bar barely rises anyway. Only on
-        // lists long enough to have waste to prune.
+        // is bit-identical to the un-seeded walk. Only applied without a
+        // negation filter (so the seed's admitted set matches the final one)
+        // and on lists long enough to have waste to prune.
         let walk = SingleTermWalk {
             term_meta: &term_meta,
             postings,
@@ -2125,9 +2121,8 @@ impl FtsReader {
         if best_first(coarse_enabled, filter.is_none(), k, term_meta.num_blocks) {
             return finish(walk.run_best_first());
         }
-        let seed_under_filter = filter.is_none() || k < BUFFERED_TOPK_MIN_K;
         let seed_threshold: f32 =
-            if coarse_enabled && seed_under_filter && term_meta.num_blocks >= seed::MIN_BLOCKS {
+            if coarse_enabled && filter.is_none() && term_meta.num_blocks >= seed::MIN_BLOCKS {
                 // Seed depth scales with k: a fixed handful of blocks gives a
                 // tight k-th only at small k; at k=100/1000 the top-k spreads
                 // across more blocks, so decode more to raise the threshold.
@@ -2155,26 +2150,13 @@ impl FtsReader {
                 // at a large one, where a sift per admission would cost more than
                 // the walk the seed saves. Clamp the preallocation to the corpus
                 // size: `k` is caller-controlled and may be `usize::MAX`.
-                cand[..m].sort_unstable_by_key(|&(_, bi)| bi);
-                let mut fork = filter.as_deref().map(ExcludeFilter::fork);
                 let mut blocks = cand[..m].iter();
                 let decode = |ids: &mut [u32; BLOCK_LEN], tfs: &mut [u32; BLOCK_LEN]| {
                     let &(_, bi) = blocks.next()?;
                     let range = term_meta.block_range_in_term(postings, bi, None);
                     let n = walk.decode_at(bi, range, ids, tfs);
                     count_work!(SingleTermSeedBlocks, 1);
-                    let Some(gate) = fork.as_mut() else {
-                        return Some(n);
-                    };
-                    let mut kept = 0usize;
-                    for i in 0..n {
-                        if gate.admits(ids[i]) {
-                            ids[kept] = ids[i];
-                            tfs[kept] = tfs[i];
-                            kept += 1;
-                        }
-                    }
-                    Some(kept)
+                    Some(n)
                 };
                 let cap = top_k_initial_capacity(k, u64::from(self.n_docs), None);
                 match k >= BUFFERED_TOPK_MIN_K {
@@ -3440,16 +3422,14 @@ mod tests {
         }
     }
 
-    /// A single-term search long enough to seed its bar seeds it, under a
-    /// filter, only from the docs the filter admits: a seed over docs the
-    /// filter drops would set the bar too high. Here the term's best docs
-    /// are all dropped — by a negated term, or by a pushed-down row set that
-    /// leaves them out — and the docs that do answer sit in blocks whose
-    /// best score is under theirs, so a bar seeded from them would skip
-    /// every answer. Every doc has one length, so tf alone orders the scores.
-    /// The answer is the term ranked alone with the dropped docs removed,
-    /// compared doc for doc and bit for bit, with the heap collector (whose
-    /// `k` seeds under a filter) and the buffer (whose `k` does not).
+    /// A single-term search long enough to seed its bar does not seed it
+    /// under a negation: a seed over docs the negation drops would set the
+    /// bar too high. Here the term's best docs all carry the negated term,
+    /// and the docs that do answer sit in blocks whose best score is under
+    /// theirs, so a bar seeded from them would skip every answer. Every doc
+    /// has one length, so tf alone orders the scores. The answer is the term
+    /// ranked alone with the negated docs dropped, compared doc for doc and
+    /// bit for bit, with the heap collector and the buffer.
     #[tokio::test]
     async fn a_single_term_seed_is_not_taken_over_negated_docs() {
         /// Docs past the single-term walk's seed floor, every one holding
@@ -3487,6 +3467,16 @@ mod tests {
                     .map(|(d, s)| (d.get(), s.to_bits()))
                     .collect()
             };
+            let lists = ClauseLists {
+                shoulds: &["x"],
+                negatives: &["neg"],
+                ..ClauseLists::default()
+            };
+            let got = bits(
+                r.search_excluding("body", lists, k, f32::NEG_INFINITY)
+                    .await
+                    .expect("search"),
+            );
             let mut want = bits(
                 r.search("body", &["x"], N_DOCS as usize, BoolMode::Or)
                     .await
@@ -3495,29 +3485,7 @@ mod tests {
             want.retain(|&(d, _)| d >= k as u32);
             want.truncate(k);
             assert!(want.iter().all(|&(d, _)| answer.contains(&d)), "k {k}");
-            // The rows past the best `k`: the same docs the negation leaves.
-            let past_best: Arc<RoaringBitmap> = Arc::new((k as u32..N_DOCS).collect());
-            let gates = [
-                ("negation", &["neg"][..], None),
-                ("row set", &[][..], Some(Admitted::Rows(past_best))),
-            ];
-            for (gate, negatives, allow) in gates {
-                let lists = ClauseLists {
-                    shoulds: &["x"],
-                    negatives,
-                    allow,
-                    ..ClauseLists::default()
-                };
-                let _ = take_work_counts();
-                let got = bits(
-                    r.search_excluding("body", lists, k, f32::NEG_INFINITY)
-                        .await
-                        .expect("search"),
-                );
-                assert_eq!(got, want, "k {k} {gate}");
-                let seeded = take_work_counts().get(Work::SingleTermSeedBlocks) > 0;
-                assert_eq!(seeded, k < BUFFERED_TOPK_MIN_K, "k {k} {gate}: seeded");
-            }
+            assert_eq!(got, want, "k {k}");
         }
     }
 
