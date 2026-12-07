@@ -2265,6 +2265,16 @@ impl SupertableWriter {
             .map_err(target_resolve_err)?
             .scan_ids_matching(predicate)
             .map_err(MutationError::PredicateEval)?;
+        // A retry of an update that committed matches the rows it left, not
+        // the ones it replaced, so its count is no longer the caller's. The
+        // token decides first, against the manifest just read: a held token
+        // changes nothing, and one another writer went past is refused.
+        if let Some(token) = &self.idempotency_token
+            && self.mutation_token_held(token)?
+        {
+            self.idempotency_token = None;
+            return Ok(PendingUpdate { matched: 0 });
+        }
         let matched = target_ids.len();
         if matched > MAX_TARGETS_PER_MUTATION {
             return Err(MutationError::MatchCountExceedsCap {
