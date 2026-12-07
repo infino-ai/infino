@@ -8495,8 +8495,11 @@ mod tests {
             "Cosine Sq8 must carry per-doc norms to normalize the decoded vector at rerank",
         );
         assert_eq!(norms.len(), n_docs as usize);
+        // k is the row count here; e-means leaves 5 of the 32 centroids with
+        // no row, and the build drops them.
+        const KEPT_CLUSTERS: usize = 27;
         let n_cent = col.n_cent as usize;
-        assert!((1..=n_docs as usize).contains(&n_cent));
+        assert_eq!(n_cent, KEPT_CLUSTERS);
         assert_eq!(scale.len(), n_cent * dim);
         assert_eq!(offset.len(), n_cent * dim);
     }
@@ -10893,12 +10896,11 @@ mod tests {
 
         let (got_n_cent, got_dim, centroids, counts) =
             r.cluster_centroids("embedding").expect("cluster_centroids");
-        // The build drops a centroid no row is nearest to, so up to n_cent remain.
+        // k is the row count here; e-means leaves 14 of the 64 centroids with
+        // no row, and the build drops them.
+        const KEPT_CLUSTERS: usize = 50;
         let got = got_n_cent as usize;
-        assert!(
-            (1..=n_cent).contains(&got),
-            "{got} clusters for {n_cent} requested"
-        );
+        assert_eq!(got, KEPT_CLUSTERS, "clusters kept of {n_cent} requested");
         assert_eq!(got_dim, dim as u32);
         assert_eq!(
             centroids.len(),
@@ -10929,12 +10931,10 @@ mod tests {
         assert_eq!(cols.len(), 1);
         assert_eq!(cols[0].name, "embedding");
         assert_eq!(cols[0].dim, 16);
-        // One centroid per row at most; the build drops any no row is nearest to.
-        assert!(
-            (1..=32).contains(&cols[0].n_cent),
-            "n_cent {}",
-            cols[0].n_cent
-        );
+        // k is the row count here; e-means leaves 3 of the 32 centroids with
+        // no row, and the build drops them.
+        const KEPT_CLUSTERS: u32 = 29;
+        assert_eq!(cols[0].n_cent, KEPT_CLUSTERS);
         assert_eq!(cols[0].metric, Metric::L2Sq);
     }
 
@@ -12035,7 +12035,13 @@ mod tests {
         let r = VectorReader::open(blob, &json).expect("open");
         let (got_n_cent, got_dim, centroids, counts) =
             r.cluster_centroids("embedding").expect("present column");
-        assert!((1..=n_cent).contains(&got_n_cent), "{got_n_cent} clusters");
+        // k is the row count here; e-means leaves 14 of the 64 centroids with
+        // no row, and the build drops them.
+        const KEPT_CLUSTERS: u32 = 50;
+        assert_eq!(
+            got_n_cent, KEPT_CLUSTERS,
+            "clusters kept of {n_cent} requested"
+        );
         assert_eq!(got_dim, dim as u32);
         assert_eq!(centroids.len(), (got_n_cent as usize) * dim);
         assert_eq!(counts.len(), got_n_cent as usize);
@@ -12130,7 +12136,11 @@ mod tests {
         let (blob, json) = build_blob(64, dim, 64, Metric::L2Sq);
         let r = VectorReader::open(blob, &json).expect("open");
         let col = &r.columns[0];
+        // k is the row count here; e-means leaves 14 of the 64 centroids with
+        // no row, and the build drops them.
+        const KEPT_CLUSTERS: u32 = 50;
         let n_cent = col.n_cent;
+        assert_eq!(n_cent, KEPT_CLUSTERS);
         let (_, _, centroids, _) = r.cluster_centroids("embedding").expect("centroids");
 
         // Query equal to centroid 0 → cluster 0 is the nearest.
