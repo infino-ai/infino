@@ -120,8 +120,9 @@ fn returns_no_rows_on_empty_inputs(plan: &dyn ExecutionPlan) -> bool {
 /// returns no row: a plan of projections, filters, sorts, limits of
 /// literal bounds and aliases over one scan of a catalog table, no other
 /// relation, whose filters right over the scan rule out every superfile by
-/// the manifest's statistics. `None` for any other plan, or when a
-/// superfile is kept.
+/// the manifest's statistics. `None` for any other plan, when a superfile
+/// is kept, or when the physical planner cannot build one of the plan's
+/// expressions.
 ///
 /// A filter higher up is not read: a projection under it may have given
 /// another column the name a table column has. The columns are the plan's
@@ -191,7 +192,39 @@ pub(crate) async fn ruled_out_selection(
     let retyped = simplified
         .transform_up(|node| node.recompute_schema().map(Transformed::yes))?
         .data;
+    // Neither the analyzer nor the simplification checks that the physical
+    // planner can build each expression (a cast between types with no
+    // conversion, `CAST(n AS INTERVAL)`, passes both). A statement with one
+    // it cannot build is left to normal planning, which refuses it with
+    // its own error.
+    if !builds_every_expression(&retyped, state)? {
+        return Ok(None);
+    }
     Ok(Some(Arc::clone(retyped.schema().inner())))
+}
+
+/// Whether the physical planner can build every expression of `plan`, each
+/// against the columns its node reads, as planning the statement does.
+pub(crate) fn builds_every_expression(plan: &LogicalPlan, state: &SessionState) -> DfResult<bool> {
+    let mut builds = true;
+    plan.apply(|node| {
+        // A selection's nodes read at most one input; a scan's own filters
+        // read the scan's columns.
+        let columns = match node.inputs()[..] {
+            [input] => input.schema(),
+            _ => node.schema(),
+        };
+        builds = node
+            .expressions()
+            .into_iter()
+            .all(|expr| state.create_physical_expr(expr, columns).is_ok());
+        Ok(if builds {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Stop
+        })
+    })?;
+    Ok(builds)
 }
 
 /// Whether `limit`'s offset and fetch are non-negative literals, the only
@@ -243,6 +276,12 @@ mod tests {
     const UNCASTABLE: &str = "CAST('bad' AS BIGINT)";
     /// A constant of the same shape the optimizer folds to a value.
     const CASTABLE: &str = "CAST('42' AS BIGINT)";
+    /// A cast between types with no conversion, which the analyzer accepts
+    /// and the physical planner refuses, and a value of the type it casts to.
+    const UNSUPPORTED_CAST: (&str, &str) = ("CAST(n AS INTERVAL)", "INTERVAL '1 day'");
+    /// A cast of the same column the physical planner builds, and a value of
+    /// the type it casts to.
+    const SUPPORTED_CAST: (&str, &str) = ("CAST(n AS VARCHAR)", "'1'");
     /// Columns the analyzer types as nullable and folding makes a non-null
     /// literal, so the planned statement returns them non-nullable.
     const FOLDS_NON_NULL: &str =
@@ -477,6 +516,42 @@ mod tests {
                 } else {
                     assert_eq!(rows(&shortcut.expect("ruled out")), 0);
                     assert_eq!(rows(&planned.expect("planned")), 0);
+                }
+            }
+        }
+    }
+
+    /// An expression the physical planner cannot build, in the columns or
+    /// in a filter beside one that rules out every superfile, is refused
+    /// with the same error as when the statement is planned; one it can
+    /// build still answers as no rows of the planned statement's columns.
+    #[test]
+    fn a_ruled_out_selection_with_a_cast_the_planner_cannot_build_is_refused() {
+        let conn = numbers();
+        let ruled_out = format!("n > {PAST_EVERY_ROW}");
+        let kept = format!("n + 0 > {PAST_EVERY_ROW}");
+        for (cast, value) in [UNSUPPORTED_CAST, SUPPORTED_CAST] {
+            // A comparison, not `IS NOT NULL`: on a column that holds no null,
+            // simplification folds that to `true` and drops the cast.
+            for (columns, conjunct) in [
+                (cast.to_string(), "TRUE".to_string()),
+                ("n".to_string(), format!("{cast} <> {value}")),
+            ] {
+                let statement = |filter: &str| {
+                    format!("SELECT {columns} FROM numbers WHERE {filter} AND {conjunct}")
+                };
+                let shortcut = conn.query_sql(&statement(&ruled_out));
+                let planned = conn.query_sql(&statement(&kept));
+                if cast == UNSUPPORTED_CAST.0 {
+                    let shortcut = shortcut.expect_err("refused when ruled out").to_string();
+                    let planned = planned.expect_err("refused when planned").to_string();
+                    assert_eq!(shortcut, planned, "{}", statement(&ruled_out));
+                } else {
+                    let shortcut = shortcut.expect("ruled out");
+                    let planned = planned.expect("planned");
+                    assert_eq!(rows(&shortcut), 0);
+                    assert_eq!(rows(&planned), 0);
+                    assert_eq!(shortcut[0].schema(), planned[0].schema());
                 }
             }
         }

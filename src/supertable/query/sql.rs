@@ -111,6 +111,7 @@ use crate::{
                 non_null_count, prepare_aggregate_inputs, term_count_inputs,
                 term_counts_worth_reading, value_counts_from_statistics,
             },
+            empty_input::builds_every_expression,
             exec::{
                 common::{collect_plan_metered, run_within_process_limit},
                 fields_exec::register_bm25_fields,
@@ -1453,10 +1454,11 @@ fn count_where_name(i: usize) -> String {
 /// Whether `predicate` passes `state`'s analyzer as the `WHERE` clause of a
 /// scan of a table of `schema`: every column anywhere in it resolves, every
 /// operand coerces to what its operator takes, and the whole reads as a
-/// truth value. The checks planning the statement's filter makes, short of
-/// optimizing it; checking only the top-level type is not enough, since an
-/// operator such as `LIKE`, `IS TRUE` or a cast reports its own type without
-/// resolving what it reads.
+/// truth value, and the physical planner can build it (a cast between types
+/// with no conversion passes the analyzer). The checks planning the
+/// statement's filter makes, short of optimizing it; checking only the
+/// top-level type is not enough, since an operator such as `LIKE`, `IS TRUE`
+/// or a cast reports its own type without resolving what it reads.
 fn analyzes_as_predicate(predicate: &Expr, schema: &SchemaRef, state: &SessionState) -> bool {
     let source = Arc::new(LogicalTableSource::new(Arc::clone(schema)));
     LogicalPlanBuilder::scan(TABLE_NAME, source, None)
@@ -1467,7 +1469,8 @@ fn analyzes_as_predicate(predicate: &Expr, schema: &SchemaRef, state: &SessionSt
                 .analyzer()
                 .execute_and_check(plan, state.config_options(), |_, _| {})
         })
-        .is_ok()
+        .and_then(|analyzed| builds_every_expression(&analyzed, state))
+        .unwrap_or(false)
 }
 
 /// Whether `expr` reads another relation: an `IN`, `EXISTS` or scalar
@@ -1562,8 +1565,9 @@ mod tests {
         Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, Int64Array,
         LargeStringArray, RecordBatch, StringArray, StringViewArray,
     };
-    use arrow_schema::{DataType, Field, Schema, SchemaRef};
+    use arrow_schema::{DataType, Field, IntervalUnit, Schema, SchemaRef};
     use datafusion::{
+        common::ScalarValue,
         datasource::MemTable,
         prelude::{SessionContext, cast, col, lit},
     };
@@ -2306,6 +2310,15 @@ mod tests {
             outside.clone().and(col("absent").like(lit("x%"))),
             outside.clone().and(cast(col("absent"), DataType::Boolean)),
             outside.clone().and(col("rating").is_true()),
+            // A comparison, not `IS NOT NULL`: on a column that holds no null,
+            // simplification folds that to `true` and drops the cast.
+            outside.clone().and(
+                cast(
+                    col("rating"),
+                    DataType::Interval(IntervalUnit::MonthDayNano),
+                )
+                .not_eq(lit(ScalarValue::new_interval_mdn(0, 1, 0))),
+            ),
         ];
         let valid = [
             outside.clone().and(col("rating").not_eq(lit(3i64))),
