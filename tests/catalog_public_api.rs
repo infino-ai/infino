@@ -1175,7 +1175,11 @@ fn an_update_retried_under_its_token_lands_once() {
         )
     };
     assert_eq!(replace().expect("update").matched(), 1);
-    assert_eq!(replace().expect("retry").matched(), 0, "the retry is skipped");
+    assert_eq!(
+        replace().expect("retry").matched(),
+        0,
+        "the retry is skipped"
+    );
     let titles = sorted_titles(&db.query_sql("SELECT title FROM docs").expect("sql"));
     assert_eq!(titles, ["alpha v2"]);
 }

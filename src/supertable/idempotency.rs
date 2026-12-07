@@ -498,15 +498,15 @@ impl Idempotency {
             }),
             IdempotencyToken::Sequence { scope, seq } | IdempotencyToken::Fence { scope, seq } => {
                 match self.sequences.get(scope) {
-                Some(e) if e.seq >= seq => Some(TokenStatus::Committed {
-                    manifest_id: e.manifest_id,
-                    committed_ms: e.committed_ms,
-                    seq: Some(e.seq),
-                }),
-                // The scope is held at an earlier number, and its numbers
-                // rise: this one has not committed.
-                Some(_) => return TokenStatus::Absent,
-                None => None,
+                    Some(e) if e.seq >= seq => Some(TokenStatus::Committed {
+                        manifest_id: e.manifest_id,
+                        committed_ms: e.committed_ms,
+                        seq: Some(e.seq),
+                    }),
+                    // The scope is held at an earlier number, and its numbers
+                    // rise: this one has not committed.
+                    Some(_) => return TokenStatus::Absent,
+                    None => None,
                 }
             }
         };

@@ -3384,10 +3384,13 @@ mod tests {
 
         let table = reopened.open_table("kws").expect("open");
         table
-            .optimize(&OptimizeOptions::compact(CompactionSettings {
-                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
-                ..CompactionSettings::default()
-            }), None)
+            .optimize(
+                &OptimizeOptions::compact(CompactionSettings {
+                    min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                    ..CompactionSettings::default()
+                }),
+                None,
+            )
             .expect("optimize");
         let files = reopened
             .open_table("kws")
@@ -3667,10 +3670,13 @@ mod tests {
 
         let table = reopened.open_table("hosts").expect("open");
         table
-            .optimize(&OptimizeOptions::compact(CompactionSettings {
-                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
-                ..CompactionSettings::default()
-            }), None)
+            .optimize(
+                &OptimizeOptions::compact(CompactionSettings {
+                    min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                    ..CompactionSettings::default()
+                }),
+                None,
+            )
             .expect("optimize");
         let files = reopened
             .open_table("hosts")
@@ -7139,10 +7145,13 @@ mod tests {
         };
         let before = files(&table);
         table
-            .optimize(&OptimizeOptions::compact(CompactionSettings {
-                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
-                ..CompactionSettings::default()
-            }), None)
+            .optimize(
+                &OptimizeOptions::compact(CompactionSettings {
+                    min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                    ..CompactionSettings::default()
+                }),
+                None,
+            )
             .expect("optimize");
         let table = conn.open_table("cabs").expect("reopen");
         let after = files(&table);
@@ -7216,7 +7225,9 @@ mod tests {
         let (conn, _dir) = storage_conn();
         create_cab_types(&conn, "cabs");
         let table = conn.open_table("cabs").expect("open");
-        table.delete(col("title").eq(lit("green")), None).expect("delete");
+        table
+            .delete(col("title").eq(lit("green")), None)
+            .expect("delete");
         assert_value_counts(&conn, "cabs", "title", Answered::FromStats);
         assert!(table.value_counts("no_such_column").is_err());
     }
@@ -9393,7 +9404,8 @@ mod tests {
             .map(|i| col("title").eq(lit(format!("t{i}"))))
             .reduce(|acc, term| acc.or(term))
             .expect("nonempty chain");
-        docs.delete(predicate, None).expect("at-cap predicate resolves");
+        docs.delete(predicate, None)
+            .expect("at-cap predicate resolves");
     }
 
     proptest! {

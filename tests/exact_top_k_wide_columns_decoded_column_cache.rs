@@ -156,7 +156,8 @@ fn a_top_k_the_index_answers_reads_a_wide_column_for_its_rows_alone() {
         )
         .expect("append");
     }
-    t.delete(col("ts").lt(lit(DELETED_BELOW)), None).expect("delete");
+    t.delete(col("ts").lt(lit(DELETED_BELOW)), None)
+        .expect("delete");
     let k = i64::try_from(K).expect("k");
     let last = COMMITS * ROWS - 1;
     for (order, want) in [

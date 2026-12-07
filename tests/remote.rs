@@ -721,7 +721,7 @@ async fn update_unparses_predicate_and_returns_stats() {
     let stats = with_connection(server.uri(), |db| {
         db.open_table("posts")
             .expect("open")
-            .update(col("id").gt(lit(1_i32)), &id_batch(vec![7]))
+            .update(col("id").gt(lit(1_i32)), &id_batch(vec![7]), None)
             .expect("update")
     })
     .await;
@@ -746,7 +746,7 @@ async fn delete_unparses_predicate_and_returns_stats() {
     let stats = with_connection(server.uri(), |db| {
         db.open_table("posts")
             .expect("open")
-            .delete(col("id").lt(lit(5_i32)))
+            .delete(col("id").lt(lit(5_i32)), None)
             .expect("delete")
     })
     .await;
@@ -804,7 +804,7 @@ async fn optimize_is_client_unsupported_without_a_request() {
     let err = with_connection(server.uri(), |db| {
         db.open_table("posts")
             .expect("open")
-            .optimize(&OptimizeOptions::default())
+            .optimize(&OptimizeOptions::default(), None)
             .expect_err("optimize is server-side for a hosted table")
     })
     .await;
@@ -2714,15 +2714,15 @@ async fn remote_client_matches_the_published_api_spec() {
         drive_preview_operations(&db);
         if let Ok(table) = db.open_table("posts") {
             let _ = table.append(&id_batch(vec![1]), None);
-            let _ = table.update(col("id").gt(lit(0_i32)), &id_batch(vec![1]));
-            let _ = table.delete(col("id").lt(lit(0_i32)));
+            let _ = table.update(col("id").gt(lit(0_i32)), &id_batch(vec![1]), None);
+            let _ = table.delete(col("id").lt(lit(0_i32)), None);
             let _ = table.bm25_search("id", "x", 1, Bm25SearchOptions::new(), Some(&["_id"]));
             let _ = table.token_match("id", "x", BoolMode::Or, Some(&["_id"]));
             let _ = table.exact_match("id", "x", Some(&["_id"]));
             let _ = table.count("id", "x", BoolMode::Or);
             let _ = table.vector_search("id", &[1.0], 1, None, Some(&["_id"]));
             let _ = table.hybrid_search("id", "x", BoolMode::Or, "id", &[1.0], 1, Some(&["_id"]));
-            let _ = table.optimize(&OptimizeOptions::default());
+            let _ = table.optimize(&OptimizeOptions::default(), None);
             let _ = table.gc(Duration::from_secs(0));
         }
     })

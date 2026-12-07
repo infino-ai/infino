@@ -344,15 +344,21 @@ async fn settle_superseded(
                 pipeline::manifest_contains(&supertable.inner().manifest.load_full(), id)
             }));
     if published {
-        let (doc, etag) =
-            match lease::take_over(wal_store, doc.wal_id, owner, Utc::now(), lease_duration).await
-            {
-                Ok(acquired) => acquired,
-                Err(LeaseError::InvalidPreState { .. }) => {
-                    return Ok(OneWalOutcome::AlreadyComplete);
-                }
-                Err(_) => return Err(SweepStep::CasLost),
-            };
+        let (doc, etag) = match lease::take_over(
+            wal_store,
+            doc.wal_id,
+            owner,
+            Utc::now(),
+            lease_duration,
+        )
+        .await
+        {
+            Ok(acquired) => acquired,
+            Err(LeaseError::InvalidPreState { .. }) => {
+                return Ok(OneWalOutcome::AlreadyComplete);
+            }
+            Err(_) => return Err(SweepStep::CasLost),
+        };
         let doc = WalStateDoc {
             idempotency_token: None,
             ..doc

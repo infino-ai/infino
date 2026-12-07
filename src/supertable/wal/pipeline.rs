@@ -82,8 +82,8 @@ use crate::{
     supertable::{
         ManifestSnapshot,
         error::{BuildError, CommitError as ManifestCommitError},
-        idempotency::OwnedToken,
         handle::{Supertable, SupertableInner},
+        idempotency::OwnedToken,
         manifest::{ScalarStatsAgg, SuperfileEntry, SuperfileUri},
         query::superfile_reader::superfile_reader,
         reader_cache::ReadIntent,

@@ -971,7 +971,8 @@ fn a_range_beside_an_exact_text_filter_answers_as_a_scan_does() {
             t.append(&batch(file * ROWS_PER_FILE), None)
                 .expect("append");
         }
-        t.delete(col("seq").lt(lit(DELETED_BELOW)), None).expect("delete");
+        t.delete(col("seq").lt(lit(DELETED_BELOW)), None)
+            .expect("delete");
     }
     let queries = [
         "SELECT seq FROM {t} WHERE text_match(title, 'rust') AND seq >= 300 AND seq < 4100 ORDER BY seq",

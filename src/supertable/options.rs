@@ -60,8 +60,6 @@ use std::{
 
 use arrow_schema::{DataType, Schema};
 use rayon::{ThreadPool, ThreadPoolBuilder};
-
-use crate::supertable::idempotency::{Fenced, Idempotency};
 use tokio::sync::{Mutex as TokioMutex, OnceCell};
 
 use super::{
@@ -90,6 +88,7 @@ use crate::{
     },
     supertable::{
         companion::CompanionSpec,
+        idempotency::{Fenced, Idempotency},
         manifest::{
             SuperfileUri, UserCentroidCache,
             disk_cache::MetadataDiskCache,
@@ -1715,7 +1714,10 @@ impl SupertableOptions {
     /// Note that this handle's writer passed fence `seq` for `scope`; the
     /// handle keeps the highest it passed.
     pub(crate) fn hold_fence(&self, scope: &str, seq: u64) {
-        let mut held = self.held_fences.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self
+            .held_fences
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let entry = held.entry(scope.to_owned()).or_insert(seq);
         *entry = (*entry).max(seq);
     }
@@ -1723,7 +1725,10 @@ impl SupertableOptions {
     /// Refused when `tokens` holds a later number than this handle's writer
     /// passed for one of its fence scopes: another writer took it over.
     pub(crate) fn check_held_fences(&self, tokens: &Idempotency) -> Result<(), Fenced> {
-        let held = self.held_fences.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = self
+            .held_fences
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         held.iter()
             .try_for_each(|(scope, seq)| tokens.check_fence(scope, *seq))
     }

@@ -223,8 +223,11 @@ fn a_scan_the_index_narrows_in_some_superfiles_reads_kept_decoded_columns() {
         )
         .expect("append");
     }
-    t.delete((col("seq") % lit(DELETED_EVERY)).eq(lit(DELETED_REMAINDER)), None)
-        .expect("delete");
+    t.delete(
+        (col("seq") % lit(DELETED_EVERY)).eq(lit(DELETED_REMAINDER)),
+        None,
+    )
+    .expect("delete");
 
     let plan = explain(&conn, "EXPLAIN", SELECT_X);
     assert!(plan.contains(READS_BOTH_ROW_GROUPS), "{plan}");

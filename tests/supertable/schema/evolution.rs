@@ -1136,11 +1136,14 @@ fn compaction_merges_the_generations_growth_leaves_behind() {
     );
     assert_eq!(before, vec!["a|null|null", "b|2|null", "c|3|n"]);
 
-    docs.optimize(&OptimizeOptions::compact(CompactionSettings {
-        target_superfile_size_mb: COMPACT_TARGET_MB,
-        min_fill_percent: COMPACT_MIN_FILL_PERCENT,
-        ..CompactionSettings::default()
-    }), None)
+    docs.optimize(
+        &OptimizeOptions::compact(CompactionSettings {
+            target_superfile_size_mb: COMPACT_TARGET_MB,
+            min_fill_percent: COMPACT_MIN_FILL_PERCENT,
+            ..CompactionSettings::default()
+        }),
+        None,
+    )
     .expect("compact");
     assert_eq!(
         docs.local_handle().reader().expect("reader").n_superfiles(),
@@ -1235,11 +1238,14 @@ fn compaction_of_a_wide_sparse_table_keeps_every_value() {
         "every generation wrote its own superfiles"
     );
 
-    wide.optimize(&OptimizeOptions::compact(CompactionSettings {
-        target_superfile_size_mb: COMPACT_TARGET_MB,
-        min_fill_percent: COMPACT_MIN_FILL_PERCENT,
-        ..CompactionSettings::default()
-    }), None)
+    wide.optimize(
+        &OptimizeOptions::compact(CompactionSettings {
+            target_superfile_size_mb: COMPACT_TARGET_MB,
+            min_fill_percent: COMPACT_MIN_FILL_PERCENT,
+            ..CompactionSettings::default()
+        }),
+        None,
+    )
     .expect("compact");
     assert_eq!(
         wide.local_handle().reader().expect("reader").n_superfiles(),

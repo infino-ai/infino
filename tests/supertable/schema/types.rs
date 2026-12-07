@@ -418,13 +418,16 @@ fn an_index_only_full_text_column_compacts() {
             .expect("append");
     }
     table
-        .optimize(&OptimizeOptions::compact(CompactionSettings {
-            target_superfile_size_mb: COMPACT_TARGET_MB,
-            min_fill_percent: COMPACT_MIN_FILL_PERCENT,
-            // Two files are a merge, whatever their size.
-            min_superfiles_for_merge: 2,
-            ..CompactionSettings::default()
-        }), None)
+        .optimize(
+            &OptimizeOptions::compact(CompactionSettings {
+                target_superfile_size_mb: COMPACT_TARGET_MB,
+                min_fill_percent: COMPACT_MIN_FILL_PERCENT,
+                // Two files are a merge, whatever their size.
+                min_superfiles_for_merge: 2,
+                ..CompactionSettings::default()
+            }),
+            None,
+        )
         .expect("compact an index-only column");
     let fresh = connect(dir.path().to_str().expect("utf8")).expect("connect");
     assert_eq!(
@@ -502,12 +505,15 @@ fn an_index_only_column_keeps_its_postings_through_a_rename() {
     assert_eq!(hits("body", "gamma"), 1);
 
     table
-        .optimize(&OptimizeOptions::compact(CompactionSettings {
-            target_superfile_size_mb: COMPACT_TARGET_MB,
-            min_fill_percent: COMPACT_MIN_FILL_PERCENT,
-            min_superfiles_for_merge: 2,
-            ..CompactionSettings::default()
-        }), None)
+        .optimize(
+            &OptimizeOptions::compact(CompactionSettings {
+                target_superfile_size_mb: COMPACT_TARGET_MB,
+                min_fill_percent: COMPACT_MIN_FILL_PERCENT,
+                min_superfiles_for_merge: 2,
+                ..CompactionSettings::default()
+            }),
+            None,
+        )
         .expect("the rename is a label change, so the postings carry");
     assert_eq!(hits("body", "alpha"), 1, "and they survive the merge");
     assert_eq!(hits("body", "gamma"), 1);
