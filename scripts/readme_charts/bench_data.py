@@ -237,9 +237,9 @@ VDB_META = {
 
 # (name, version, search ratio, count ratio, is_infino)
 SBG_ROWS: list[tuple[str, str, float, float, bool]] = [
-    ("Infino", "0.11.26", 0.46, 0.38, True),
-    ("Lucene", "10.5.0", 1.00, 1.00, False),
-    ("Tantivy", "0.27", 1.13, 0.79, False),
+    ("Infino", "0.13.3", 0.43, 0.38, True),
+    ("Lucene", "10.6.0", 1.00, 1.00, False),
+    ("Tantivy", "0.27", 1.12, 0.80, False),
 ]
 
 SBG_META = {
