@@ -17,9 +17,6 @@
   <a href="https://pepy.tech/projects/infino"><img src="https://img.shields.io/pepy/dt/infino?label=pypi%20downloads" alt="PyPI downloads"></a>
   <a href="https://www.npmjs.com/package/@infino-ai/infino"><img src="https://img.shields.io/npm/dt/@infino-ai/infino?label=npm%20downloads" alt="npm downloads"></a>
   <a href="https://www.npmjs.com/package/@infino-ai/mcp-server"><img src="https://img.shields.io/npm/dt/@infino-ai/mcp-server?label=mcp%20downloads" alt="MCP server downloads"></a>
-  <a href="https://crates.io/crates/infino"><img src="https://img.shields.io/crates/v/infino.svg" alt="Crates.io"></a>
-  <a href="https://pypi.org/project/infino/"><img src="https://img.shields.io/pypi/v/infino.svg" alt="PyPI"></a>
-  <a href="https://www.npmjs.com/package/@infino-ai/infino"><img src="https://img.shields.io/npm/v/@infino-ai/infino.svg" alt="npm"></a>
   <a href="https://github.com/infino-ai/infino/actions/workflows/ci.yml"><img src="https://github.com/infino-ai/infino/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/infino-ai/infino/commits/main"><img src="https://img.shields.io/github/commit-activity/w/infino-ai/infino" alt="Commit activity"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
