@@ -32,6 +32,9 @@
 //!   INFINO_BENCH_CONCURRENT_ADD_COLUMN_EVERY  writer 0 adds a new column every Nth append (default 0: never)
 //!   INFINO_BENCH_CONCURRENT_HANDLES  independent handles per table the writers spread over,
 //!                                    each standing in for a process (default 1)
+//!   INFINO_BENCH_STORE               when set, tables live on that object store (rustfs, s3,
+//!                                    azure, gcs, local; see `tiers`) instead of a temporary
+//!                                    directory, and their prefix is deleted afterwards
 //!
 //! Invoked as `cargo bench -- concurrent`.
 
@@ -63,6 +66,7 @@ use tempfile::TempDir;
 use crate::{
     markdown::fmt_time,
     report::{Better, Block, Cell, Report, Section, metric, text},
+    tiers::{self, StorageFixture, cleanup_prefix},
 };
 
 const DEFAULT_DOCS: usize = 200_000;
@@ -242,7 +246,44 @@ struct Fixture {
     st: Supertable,
     /// The table's storage, for the extra writer handles.
     storage: Arc<dyn StorageProvider>,
-    _dir: TempDir,
+    _store: FixtureStore,
+}
+
+/// Where a fixture's table lives.
+enum FixtureStore {
+    /// A temporary directory, removed when the fixture goes: held only to
+    /// keep it alive.
+    Local(#[allow(dead_code)] TempDir),
+    /// The object store `INFINO_BENCH_STORE` names, its prefix deleted when
+    /// the fixture goes.
+    Selected(StorageFixture),
+}
+
+impl Drop for FixtureStore {
+    fn drop(&mut self) {
+        if let Self::Selected(fixture) = self
+            && let Some(cleanup) = &fixture.cleanup
+        {
+            cleanup_prefix(cleanup);
+        }
+    }
+}
+
+/// Storage for one table: the object store `INFINO_BENCH_STORE` names when
+/// set, a temporary directory otherwise.
+fn fixture_store() -> (Arc<dyn StorageProvider>, FixtureStore) {
+    if std::env::var_os("INFINO_BENCH_STORE").is_some() {
+        let fixture = tiers::block_on(tiers::supertable_storage_fixture());
+        (
+            Arc::clone(&fixture.storage),
+            FixtureStore::Selected(fixture),
+        )
+    } else {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("localfs"));
+        (storage, FixtureStore::Local(dir))
+    }
 }
 
 impl Fixture {
@@ -334,9 +375,7 @@ fn build_supertable_options(storage: Arc<dyn StorageProvider>) -> SupertableOpti
 }
 
 fn build_fixture(n_docs: usize) -> Fixture {
-    let dir = TempDir::new().expect("tempdir");
-    let storage: Arc<dyn StorageProvider> =
-        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("localfs"));
+    let (storage, store) = fixture_store();
     let st = Supertable::create(build_supertable_options(Arc::clone(&storage)))
         .expect("create supertable");
 
@@ -357,7 +396,7 @@ fn build_fixture(n_docs: usize) -> Fixture {
     Fixture {
         st,
         storage,
-        _dir: dir,
+        _store: store,
     }
 }
 
