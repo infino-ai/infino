@@ -4,8 +4,6 @@
 //! Disk-budget accounting: reserve space before a fetch, evict cold entries to
 //! make room, and the idle-page sweeps that trim resident memory.
 
-#[cfg(test)]
-use std::time::Duration;
 use std::{
     fs, mem,
     path::Path,
@@ -14,9 +12,6 @@ use std::{
 
 use dashmap::mapref::entry::Entry;
 use memmap2::{Mmap, UncheckedAdvice};
-use tokio::sync::OwnedSemaphorePermit;
-#[cfg(test)]
-use tokio::time::timeout;
 
 #[cfg(test)]
 use crate::{
@@ -33,10 +28,6 @@ use crate::{
         reader_cache::{config::EvictionCandidate, disk::*},
     },
 };
-
-/// How long a test waits for queued block writes to finish, before failing instead of hanging.
-#[cfg(test)]
-const BLOCK_WRITES_SETTLE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Cached files the budget of a temp-file charge test holds exactly.
 #[cfg(test)]
@@ -627,14 +618,6 @@ impl DiskCacheStore {
         self.write_behind_bytes.fetch_add(bytes, Ordering::AcqRel);
     }
 
-    /// Waits for one of the store's [`BLOCK_WRITERS`] slots. Waiting holds no thread.
-    pub(crate) async fn block_writer(&self) -> OwnedSemaphorePermit {
-        Arc::clone(&self.block_writers)
-            .acquire_owned()
-            .await
-            .expect("invariant: the block-writer semaphore is never closed")
-    }
-
     /// Gives back what admitting a run took, once the run is written or dropped.
     pub(crate) fn release_write_behind(&self, bytes: u64) {
         self.write_behind_bytes.fetch_sub(bytes, Ordering::AcqRel);
@@ -679,8 +662,8 @@ impl DiskCacheStore {
                 }
 
                 let replaced = mem::replace(occupied.get_mut(), Arc::clone(&entry));
-                // Leave the shard lock before `replaced` drops: its last reference may fsync a
-                // block index or munmap, and every URI in the shard would wait on that.
+                // Leave the shard lock before `replaced` drops: its last reference may munmap,
+                // and every URI in the shard would wait on that.
                 drop(occupied);
                 self.release_entry_accounting(&replaced);
                 entry
@@ -818,38 +801,10 @@ impl DiskCacheStore {
         self.config.fill_memory_budget.as_ref()
     }
 
-    /// Counts a queued block-file write until the returned ticket drops; see
-    /// [`Self::block_writes_settled`].
-    #[cfg(test)]
-    pub(crate) fn block_write_started(self: &Arc<Self>) -> BlockWriteTicket {
-        self.block_writes.fetch_add(1, Ordering::AcqRel);
-        BlockWriteTicket(Arc::clone(self))
-    }
-
     /// Bytes of fetched runs not written yet.
     #[cfg(test)]
     pub(crate) fn write_behind_in_use(&self) -> u64 {
         self.write_behind_bytes.load(Ordering::Acquire)
-    }
-
-    /// Waits until every queued block-file write, and the index write after it, is done, so a
-    /// test can check the result.
-    #[cfg(test)]
-    pub(crate) async fn block_writes_settled(&self) {
-        let settled = async {
-            loop {
-                let idle = self.block_writes_idle.notified();
-                tokio::pin!(idle);
-                idle.as_mut().enable();
-                if self.block_writes.load(Ordering::Acquire) == 0 {
-                    return;
-                }
-                idle.await;
-            }
-        };
-        timeout(BLOCK_WRITES_SETTLE_DEADLINE, settled)
-            .await
-            .expect("queued block writes finish in time");
     }
 
     /// The budget ledger at rest: every charged byte is backed by a live entry, a scanned cache
@@ -907,20 +862,6 @@ impl DiskCacheStore {
     #[cfg(test)]
     pub(crate) fn remove_block_entry_for_test(&self, uri: &SuperfileUri) {
         let _ = self.cached.remove(uri);
-    }
-}
-
-/// One queued block-file write, counted by [`DiskCacheStore::block_writes_settled`] until it
-/// drops.
-#[cfg(test)]
-pub(crate) struct BlockWriteTicket(Arc<DiskCacheStore>);
-
-#[cfg(test)]
-impl Drop for BlockWriteTicket {
-    fn drop(&mut self) {
-        if self.0.block_writes.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.block_writes_idle.notify_waiters();
-        }
     }
 }
 
@@ -1431,7 +1372,7 @@ mod tests {
     async fn open_and_fill_a_block(store: &Arc<DiskCacheStore>, uri: &SuperfileUri) {
         let source = open_lazily(store, uri).await;
         source.range(0, 1).await.expect("block read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
     }
 
     /// Three `.blocks` files, least recently used first: one left by the previous run, and two
@@ -1521,7 +1462,7 @@ mod tests {
         // A download ahead fills a block nothing has touched, after the other file's open; it is not
         // a read, so only the write can rank the file.
         scan.range_ahead(0, 1).await.expect("block download");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         drop(scan);
         for uri in [scanned, opened_between] {
             drop(store.release_lazy_entry(&uri));
@@ -1541,7 +1482,7 @@ mod tests {
 
         let scan = open_lazily(&store, &scanned).await;
         scan.range(0, 1).await.expect("block read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         sleep(STEP).await;
         open_and_fill_a_block(&store, &opened_between).await;
         sleep(STEP).await;
@@ -1549,7 +1490,7 @@ mod tests {
         // the sync path cached reads take first.
         let filled = scan.filled_bytes_handle().load(Ordering::Acquire);
         scan.try_get_range_sync(0, 1).expect("cached block read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(
             scan.filled_bytes_handle().load(Ordering::Acquire),
             filled,
@@ -1589,7 +1530,7 @@ mod tests {
         sleep(STEP).await;
         let filled = source.filled_bytes_handle().load(Ordering::Acquire);
         source.try_get_range_sync(0, 1).expect("cached block read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(
             source.filled_bytes_handle().load(Ordering::Acquire),
             filled,
@@ -1685,7 +1626,7 @@ mod tests {
         assert!(store.is_cached(&uri), "the entry waits for its write");
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let filled = source.filled_bytes_handle().load(Ordering::Acquire);
         assert!(filled > 0, "the write landed");
         drop(source);
@@ -1725,7 +1666,7 @@ mod tests {
         assert!(store.is_cached(&uri), "the entry waits for its index flush");
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         drop(source);
         store.sweep_once();
         assert!(!store.is_cached(&uri), "then the idle entry is dropped");

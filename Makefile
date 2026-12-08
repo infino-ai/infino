@@ -39,6 +39,7 @@ check:
 	# surfaces in a downstream build that turns the feature on. Check them
 	# here instead of finding out there.
 	cargo check --features metering,detailed-tracing,graph-index
+	cargo check --features work-counts
 	$(MAKE) api-parity
 	$(MAKE) version-sync
 	$(MAKE) bench-gate

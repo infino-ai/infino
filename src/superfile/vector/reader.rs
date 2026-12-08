@@ -6738,11 +6738,9 @@ mod tests {
     use std::{
         cmp::Ordering,
         collections::HashSet,
-        env,
         fs::File,
         hint::black_box,
         path::{Path, PathBuf},
-        process::Command,
         sync::Arc,
         time::Duration,
     };
@@ -6763,6 +6761,7 @@ mod tests {
             cell_posting::{EncodedCellRow, MaterializedIvfRow},
             distance::{encode_sq16_row, sq16_decoded_norm_sq},
         },
+        test_helpers::child_process::in_child_process,
     };
 
     /// `checked_dir_bounds` computes `dir_end = offset + count*entry_size + CRC`
@@ -8453,7 +8452,6 @@ mod tests {
     #[test]
     fn open_sq8_cosine_carries_per_doc_norms() {
         let dim = 16usize;
-        let n_cent = 32usize;
         let n_docs = 32u32;
         let mut b = VectorBuilder::new();
         b.register_column(VectorConfig {
@@ -8496,6 +8494,11 @@ mod tests {
             "Cosine Sq8 must carry per-doc norms to normalize the decoded vector at rerank",
         );
         assert_eq!(norms.len(), n_docs as usize);
+        // k is the row count here; e-means leaves 5 of the 32 centroids with
+        // no row, and the build drops them.
+        const KEPT_CLUSTERS: usize = 27;
+        let n_cent = col.n_cent as usize;
+        assert_eq!(n_cent, KEPT_CLUSTERS);
         assert_eq!(scale.len(), n_cent * dim);
         assert_eq!(offset.len(), n_cent * dim);
     }
@@ -9944,27 +9947,11 @@ mod tests {
         const N_CENT: usize = 64;
         /// Set in the child process that runs the measurement alone.
         const CHILD_ENV: &str = "INFINO_TEST_LAZY_OPEN_SMOKE_CHILD";
-        /// What the child's test harness prints when it ran this one test and it passed.
-        const ONE_PASSED: &str = "1 passed";
 
         // RSS is the whole process's, which tests running beside this one move, so the open is
         // measured in a child process that runs only this test.
-        if env::var_os(CHILD_ENV).is_none() {
-            // The harness names a test by its path below the crate.
-            let path = concat!(module_path!(), "::mem_ceiling_lazy_open_smoke");
-            let (_, name) = path.split_once("::").expect("a crate-rooted path");
-            let output = Command::new(env::current_exe().expect("current_exe"))
-                .args(["--exact", "--test-threads=1", "--nocapture", name])
-                .env(CHILD_ENV, "1")
-                .output()
-                .expect("spawn child");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            eprint!("{stderr}");
-            assert!(
-                output.status.success() && stdout.contains(ONE_PASSED),
-                "the measuring child failed: {stdout}"
-            );
+        let path = concat!(module_path!(), "::mem_ceiling_lazy_open_smoke");
+        if !in_child_process(path, CHILD_ENV) {
             return;
         }
 
@@ -10892,14 +10879,22 @@ mod tests {
 
         let (got_n_cent, got_dim, centroids, counts) =
             r.cluster_centroids("embedding").expect("cluster_centroids");
-        assert_eq!(got_n_cent, n_cent as u32);
+        // k is the row count here; e-means leaves 14 of the 64 centroids with
+        // no row, and the build drops them.
+        const KEPT_CLUSTERS: usize = 50;
+        let got = got_n_cent as usize;
+        assert_eq!(got, KEPT_CLUSTERS, "clusters kept of {n_cent} requested");
         assert_eq!(got_dim, dim as u32);
         assert_eq!(
             centroids.len(),
-            n_cent * dim,
+            got * dim,
             "centroids are cluster-major n_cent × dim fp32"
         );
-        assert_eq!(counts.len(), n_cent, "one count per cluster");
+        assert_eq!(counts.len(), got, "one count per cluster");
+        assert!(
+            counts.iter().all(|&c| c > 0),
+            "no empty cluster: {counts:?}"
+        );
         // Every doc lands in exactly one cluster, so the counts sum to
         // n_docs — the contract the manifest staging path relies on.
         let total: u32 = counts.iter().sum();
@@ -10919,7 +10914,10 @@ mod tests {
         assert_eq!(cols.len(), 1);
         assert_eq!(cols[0].name, "embedding");
         assert_eq!(cols[0].dim, 16);
-        assert_eq!(cols[0].n_cent, 32);
+        // k is the row count here; e-means leaves 3 of the 32 centroids with
+        // no row, and the build drops them.
+        const KEPT_CLUSTERS: u32 = 29;
+        assert_eq!(cols[0].n_cent, KEPT_CLUSTERS);
         assert_eq!(cols[0].metric, Metric::L2Sq);
     }
 
@@ -11332,8 +11330,10 @@ mod tests {
             "fixture sanity: candidates from both packed cells, got {cells:?}"
         );
 
-        // Scope to one cell's flat at a time; only that cell may score.
-        for (flat, cell_idx) in [(0u32, 0usize), (2u32, 1usize)] {
+        // Scope to one cell's flat at a time; only that cell may score. Each
+        // cell holds identical rows, which train one cluster, so cell 0 is
+        // flat 0 and cell 1 is flat 1.
+        for (flat, cell_idx) in [(0u32, 0usize), (1u32, 1usize)] {
             let scoped = r
                 .search_clusters_scan_async(
                     "embedding",
@@ -11353,7 +11353,7 @@ mod tests {
                 .expect("scoped scan");
             assert!(
                 !scoped.candidates.is_empty(),
-                "flat {flat} resolves to a non-empty cluster; scoping it must score rows"
+                "flat {flat} holds cell {cell_idx}'s rows; scoping it must score rows"
             );
             for c in &scoped.candidates {
                 assert_eq!(
@@ -11377,8 +11377,13 @@ mod tests {
         use std::collections::HashSet;
         let (blob, json, all) = build_large_corpus(16, 4, 2600, RerankCodec::Fp32, Metric::L2Sq);
         let r = VectorReader::open(blob, &json).expect("open");
-        // k * rerank_mult = 64 * 41 = 2624 >= 2600: nothing truncated.
-        let hits = r.search("v", &all[42], 64, 4, 41).await.expect("search");
+        // k * rerank_mult = 64 * 41 = 2624 >= 2600: nothing truncated. Probe
+        // every cluster: the build may split runs past the 4 planted phases.
+        let probe_all = all.len();
+        let hits = r
+            .search("v", &all[42], 64, probe_all, 41)
+            .await
+            .expect("search");
         assert_eq!(hits[0].0, 42, "recovers planted self");
         let l2sq =
             |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum() };
@@ -12013,10 +12018,16 @@ mod tests {
         let r = VectorReader::open(blob, &json).expect("open");
         let (got_n_cent, got_dim, centroids, counts) =
             r.cluster_centroids("embedding").expect("present column");
-        assert_eq!(got_n_cent, n_cent);
+        // k is the row count here; e-means leaves 14 of the 64 centroids with
+        // no row, and the build drops them.
+        const KEPT_CLUSTERS: u32 = 50;
+        assert_eq!(
+            got_n_cent, KEPT_CLUSTERS,
+            "clusters kept of {n_cent} requested"
+        );
         assert_eq!(got_dim, dim as u32);
-        assert_eq!(centroids.len(), (n_cent as usize) * dim);
-        assert_eq!(counts.len(), n_cent as usize);
+        assert_eq!(centroids.len(), (got_n_cent as usize) * dim);
+        assert_eq!(counts.len(), got_n_cent as usize);
         assert!(centroids.iter().all(|c| c.is_finite()));
         let total: u32 = counts.iter().sum();
         assert_eq!(
@@ -12105,10 +12116,14 @@ mod tests {
     #[test]
     fn score_centroids_truncates_and_sorts() {
         let dim = 16usize;
-        let n_cent = 64u32;
-        let (blob, json) = build_blob(64, dim, n_cent as usize, Metric::L2Sq);
+        let (blob, json) = build_blob(64, dim, 64, Metric::L2Sq);
         let r = VectorReader::open(blob, &json).expect("open");
         let col = &r.columns[0];
+        // k is the row count here; e-means leaves 14 of the 64 centroids with
+        // no row, and the build drops them.
+        const KEPT_CLUSTERS: u32 = 50;
+        let n_cent = col.n_cent;
+        assert_eq!(n_cent, KEPT_CLUSTERS);
         let (_, _, centroids, _) = r.cluster_centroids("embedding").expect("centroids");
 
         // Query equal to centroid 0 → cluster 0 is the nearest.

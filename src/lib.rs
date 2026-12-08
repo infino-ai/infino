@@ -176,6 +176,10 @@ pub use arrow_schema;
 /// concrete handle stays internal (reachable as `supertable::Supertable`
 /// only under `test-helpers`).
 pub use catalog::Supertable;
+/// The preview operations of Infino Cloud and the types they take and
+/// return: the agent operations and the load operations on a hosted
+/// [`Connection`].
+pub use catalog::hosted;
 /// Catalog entry points and handle: open a `Connection`, then create /
 /// open / drop / list tables.
 pub use catalog::{

@@ -3,7 +3,8 @@
 
 //! [`DiskCacheStore`] — Tier 1 cache wrapping a [`StorageProvider`] with parallel cold-fetch and LRU
 //! eviction. Split across sibling files: `read` (open a superfile), `fetch` (cold-fetch it in), `budget`
-//! (reserve and evict), `fill_wait` (when a background fill may download: its defer window, and
+//! (reserve and evict), `block_writers` (the queue of block-file writes and index flushes, and the
+//! writers that run them), `fill_wait` (when a background fill may download: its defer window, and
 //! parking it until a query lets go of its file), `store_files` (the on-disk directory), and
 //! `sources` (mmap).
 
@@ -34,7 +35,7 @@ use crate::{
         reader_cache::{
             block_source::BlockCachedSource,
             config::{ColdFetchMode, DiskCacheConfig},
-            disk::{fill_wait::FillWaiters, scratch::scratch_root},
+            disk::{block_writers::BlockWriters, fill_wait::FillWaiters, scratch::scratch_root},
         },
     },
 };
@@ -63,11 +64,6 @@ pub(super) const WRITE_BEHIND_CAP_BYTES: u64 = 256 * 1024 * 1024;
 /// Share of [`WRITE_BEHIND_CAP_BYTES`], in percent, that downloads ahead of reads may use. The
 /// rest is left for reads' own downloads.
 pub(super) const AHEAD_WRITE_BEHIND_PERCENT: u64 = 50;
-
-/// Block-file writes a store runs at once. Each one holds a thread of the blocking pool, which a
-/// query also needs to hand off its worker in `block_in_place`; more writers would not write faster
-/// anyway, since they wait on the same disk.
-pub(super) const BLOCK_WRITERS: usize = 4;
 
 /// Filename suffix for per-superfile sparse block-cache files.
 const BLOCKS_FILE_SUFFIX: &str = ".blocks";
@@ -454,14 +450,8 @@ pub struct DiskCacheStore {
     /// Room reserved by downloads ahead of reads that are still downloading; see
     /// [`Self::try_reserve_ahead`].
     ahead_bytes: AtomicU64,
-    /// [`BLOCK_WRITERS`] slots; a fetched run waits for one before its write takes a thread.
-    block_writers: Arc<Semaphore>,
-    /// Queued block-file writes not finished yet (index write included), and a wake-up when it
-    /// reaches zero; see [`Self::block_writes_settled`].
-    #[cfg(test)]
-    block_writes: AtomicUsize,
-    #[cfg(test)]
-    block_writes_idle: Notify,
+    /// Block-file writes and index flushes not started yet, and the writers that run them.
+    block_writers: BlockWriters,
     /// Disk budget in bytes, from `config.disk_budget_bytes`.
     budget_bytes: AtomicU64,
     /// Lazy entries no query holds kept past a cold open; see
@@ -537,6 +527,7 @@ impl fmt::Debug for DiskCacheStore {
     }
 }
 
+pub(super) mod block_writers;
 mod budget;
 mod fetch;
 mod fill_wait;
@@ -616,11 +607,7 @@ impl DiskCacheStore {
             current_bytes: AtomicU64::new(0),
             write_behind_bytes: AtomicU64::new(0),
             ahead_bytes: AtomicU64::new(0),
-            block_writers: Arc::new(Semaphore::new(BLOCK_WRITERS)),
-            #[cfg(test)]
-            block_writes: AtomicUsize::new(0),
-            #[cfg(test)]
-            block_writes_idle: Notify::new(),
+            block_writers: BlockWriters::default(),
             budget_bytes: AtomicU64::new(configured_budget),
             lazy_entry_cap: AtomicUsize::new(default_superfiles_in_flight()),
             budget_warned: AtomicBool::new(false),

@@ -21,6 +21,7 @@ use wide::i32x8;
 use super::{
     bounds::BoundDecoder,
     core::{TermIdf, read_u32_le, read_u64_le, short_body_malformed},
+    count_work,
     metadata::ColumnMeta,
 };
 #[cfg(target_arch = "x86_64")]
@@ -1060,6 +1061,7 @@ impl TermCursor {
     #[inline(never)]
     pub(super) fn decode_current_block(&mut self) {
         debug_assert!(!self.predecoded, "a pre-decoded cursor has no block bytes");
+        count_work!(CursorBlockDecodes, 1);
         self.lazy_bit = NOT_LAZY;
         let block = self.blocks[self.current_block];
         // Borrow in place rather than clone an owned `Bytes` (disjoint from the
@@ -1106,7 +1108,8 @@ impl TermCursor {
     /// ascending on the AND-count leapfrog) and, on a **bitset block**,
     /// answers with a single bit-test — no decode. A PACKED block is
     /// decoded once (cached via `decoded_block`) and binary-searched. Used
-    /// only by the count leapfrog; it moves `current_block`, so a cursor
+    /// by the count leapfrog and to leave out a term's docs from a split
+    /// query's single-term part; it moves `current_block`, so a cursor
     /// probed with `contains` must not also be iterated.
     pub(super) fn contains(&mut self, doc: u32) -> bool {
         if !self.advance_current_block_to(doc) {
@@ -1190,14 +1193,18 @@ impl TermCursor {
         }
         while r < n {
             let doc = docs[r];
+            #[cfg(any(test, feature = "work-counts"))]
+            let (from_block, kept_before) = (self.current_block, w);
             if !self.advance_current_block_to(doc) {
                 break;
             }
+            count_work!(RetainSkipSteps, self.current_block - from_block);
             let b = self.current_block as u32;
             let block = self.blocks[self.current_block];
             let block_last = block.last_doc_id;
             let hdr = self.current_header();
             if is_dense_encoding(hdr.encoding) {
+                count_work!(RetainBlocksDense, 1);
                 let raw = &self.bytes[block.block_byte_offset..block.block_byte_end];
                 while r < n && docs[r] <= block_last {
                     let d = docs[r];
@@ -1211,6 +1218,7 @@ impl TermCursor {
                 }
             } else {
                 if self.decoded_block != self.current_block {
+                    count_work!(RetainBlocksDecoded, 1);
                     self.decode_current_block();
                 }
                 let ids = &self.block_doc_ids[..self.block_n];
@@ -1250,6 +1258,7 @@ impl TermCursor {
                 }
                 self.pos = p.min(ids.len().saturating_sub(1));
             }
+            count_work!(RetainBlocksNoSurvivor, w == kept_before);
         }
         docs.truncate(w);
     }

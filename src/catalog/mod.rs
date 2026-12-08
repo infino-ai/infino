@@ -14,6 +14,7 @@
 //! scan, so it never lists a table that can't be opened.
 
 mod cancel;
+pub mod hosted;
 mod index_spec;
 mod manifest;
 mod options;
@@ -80,7 +81,7 @@ use tokio::{
     sync::{Semaphore, SemaphorePermit},
 };
 use tracing::{Instrument, debug, info, warn};
-use uri::{Backend, parse_uri};
+use uri::{Backend, check_plain_http, parse_uri};
 
 /// Most `AND` / `OR` connectives allowed in one SQL statement or mutation predicate: past a few
 /// thousand, DataFusion's planner recursion overflows the stack and aborts. `IN (...)` is one
@@ -219,6 +220,7 @@ pub fn connect_with(
     options: ConnectOptions,
 ) -> Result<Connection, InfinoError> {
     let backend = parse_uri(uri.as_ref())?;
+    check_plain_http(&backend, options.allow_http)?;
     // A hosted (remote) target forwards over the wire — it never touches the
     // local storage path below.
     if matches!(backend, Backend::Remote { .. }) {
@@ -10063,7 +10065,7 @@ mod tests {
         wait_until_quiet(stores);
         let table = conn.open_table_handle("docs").expect("open");
         let cache = table.options().disk_cache.clone().expect("disk cache");
-        table.block_on_query(cache.block_writes_settled());
+        table.block_on_query(cache.block_jobs_settled());
         cache.assert_budget_consistent();
     }
 

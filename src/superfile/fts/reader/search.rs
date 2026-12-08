@@ -21,6 +21,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use super::{
     bounds::BoundDecoder,
     core::*,
+    count_work,
     cursor::{CursorUse, TermCursor, TermMeta},
     filter::{AllowGate, AtomExcludeFilter, ExcludeFilter},
     metadata::NormTable,
@@ -2093,18 +2094,42 @@ impl FtsReader {
         // is bit-identical to the un-seeded walk. Only applied without a
         // negation filter (so the seed's admitted set matches the final one)
         // and on lists long enough to have waste to prune.
+        let walk = SingleTermWalk {
+            term_meta: &term_meta,
+            postings,
+            bounds: &bounds,
+            idf_weight,
+            dl_norm_k1,
+            k,
+            floor_eff,
+            seed_threshold: f32::NEG_INFINITY,
+            coarse_enabled,
+            wide_blocks: self.wide_blocks(),
+        };
+        let finish = |hits| {
+            Ok((
+                hits,
+                MatchWork {
+                    postings_bytes: term_bytes.len() as u64,
+                    planned_ranges: 1,
+                    // The walk's ns travel in the tuple's third element.
+                    kernel_cpu_ns: 0,
+                },
+                thread_cpu_delta_ns(kernel_start),
+            ))
+        };
+        if best_first(coarse_enabled, filter.is_none(), k, term_meta.num_blocks) {
+            return finish(walk.run_best_first());
+        }
         let seed_threshold: f32 =
             if coarse_enabled && filter.is_none() && term_meta.num_blocks >= seed::MIN_BLOCKS {
-                let num_coarse = term_meta.num_blocks.div_ceil(coarse_span);
                 // Seed depth scales with k: a fixed handful of blocks gives a
                 // tight k-th only at small k; at k=100/1000 the top-k spreads
                 // across more blocks, so decode more to raise the threshold.
                 let m_want = seed_blocks_for(k);
                 // Gather enough top spans to contain the top `m_want` blocks
                 // (over-cover: worst case each is in its own span).
-                let mut spans: Vec<(f32, usize)> = (0..num_coarse)
-                    .map(|g| (bounds.bound(term_meta.coarse_slot(postings, g)), g))
-                    .collect();
+                let mut spans = walk.span_bounds();
                 let s = m_want.max(seed::TOP_SPANS).min(spans.len());
                 spans.select_nth_unstable_by(s.saturating_sub(1), |a, b| b.0.total_cmp(&a.0));
                 // Candidate blocks from those spans, then the top blocks by
@@ -2129,13 +2154,9 @@ impl FtsReader {
                 let decode = |ids: &mut [u32; BLOCK_LEN], tfs: &mut [u32; BLOCK_LEN]| {
                     let &(_, bi) = blocks.next()?;
                     let range = term_meta.block_range_in_term(postings, bi, None);
-                    let bytes = &postings[range.start..range.end];
-                    let hdr = BlockHeader::parse(
-                        bytes,
-                        term_meta.prev_last_doc_id(postings, bi),
-                        self.wide_blocks(),
-                    );
-                    Some(decode_block(bytes, &hdr, ids, tfs))
+                    let n = walk.decode_at(bi, range, ids, tfs);
+                    count_work!(SingleTermSeedBlocks, 1);
+                    Some(n)
                 };
                 let cap = top_k_initial_capacity(k, u64::from(self.n_docs), None);
                 match k >= BUFFERED_TOPK_MIN_K {
@@ -2154,16 +2175,8 @@ impl FtsReader {
 
         let capacity = k.min(term_meta.num_blocks * BLOCK_LEN).max(1);
         let walk = SingleTermWalk {
-            term_meta: &term_meta,
-            postings,
-            bounds: &bounds,
-            idf_weight,
-            dl_norm_k1,
-            k,
-            floor_eff,
             seed_threshold,
-            coarse_enabled,
-            wide_blocks: self.wide_blocks(),
+            ..walk
         };
         // At a large `k` most docs the walk scores are admitted, and a heap's
         // sift per admission dominates; the buffer pays an append instead.
@@ -2174,17 +2187,7 @@ impl FtsReader {
                 filter,
             ),
         };
-
-        Ok((
-            hits,
-            MatchWork {
-                postings_bytes: term_bytes.len() as u64,
-                planned_ranges: 1,
-                // The walk's ns travel in the tuple's third element.
-                kernel_cpu_ns: 0,
-            },
-            thread_cpu_delta_ns(kernel_start),
-        ))
+        finish(hits)
     }
 
     /// Build one `TermCursor` per term that resolves in the term dictionary.
@@ -2490,7 +2493,115 @@ struct SingleTermWalk<'a> {
     wide_blocks: bool,
 }
 
+/// Whether a single-term search walks its spans best first
+/// ([`SingleTermWalk::run_best_first`]) rather than seeding a bar and walking
+/// in doc order. Best first reads the highest spans until a span's bound is
+/// under the k-th best, so it decodes about the blocks the seed alone would
+/// and never walks the rest; it needs the coarse table to order spans, a
+/// small `k` (a large one fills from many spans, where the doc-order walk's
+/// buffer is cheaper than a heap admitting out of order), no filter (one
+/// admits docs only in ascending order), and a list long enough to have
+/// spans worth skipping.
+fn best_first(coarse_enabled: bool, unfiltered: bool, k: usize, num_blocks: usize) -> bool {
+    coarse_enabled
+        && unfiltered
+        && k > 0
+        && k < BUFFERED_TOPK_MIN_K
+        && num_blocks >= seed::MIN_BLOCKS
+}
+
 impl SingleTermWalk<'_> {
+    /// Each coarse span's bound, with the span's index, in span order.
+    fn span_bounds(&self) -> Vec<(f32, usize)> {
+        let spans = self
+            .term_meta
+            .num_blocks
+            .div_ceil(format::fts::COARSE_BLOCK_MAX_SPAN);
+        (0..spans)
+            .map(|g| {
+                (
+                    self.bounds
+                        .bound(self.term_meta.coarse_slot(self.postings, g)),
+                    g,
+                )
+            })
+            .collect()
+    }
+
+    /// Decode block `i`, whose bytes are `range` of the postings, into `ids`
+    /// and `tfs`; the count of its docs.
+    #[inline]
+    fn decode_at(
+        &self,
+        i: usize,
+        range: Range<usize>,
+        ids: &mut [u32; BLOCK_LEN],
+        tfs: &mut [u32; BLOCK_LEN],
+    ) -> usize {
+        let bytes = &self.postings[range];
+        let prev = self.term_meta.prev_last_doc_id(self.postings, i);
+        let hdr = BlockHeader::parse(bytes, prev, self.wide_blocks);
+        decode_block(bytes, &hdr, ids, tfs)
+    }
+
+    /// The term's best `k`, reading its coarse spans highest bound first and
+    /// stopping at the first span whose bound is under the k-th best so far
+    /// (or not above the floor): every later span's bound is no higher, and
+    /// the k-th only rises. Within a span, a block is decoded only if its
+    /// bound reaches the k-th. Both tests are strict against the k-th, so a
+    /// span or block holding a doc tied with it is still read; the heap
+    /// admits out of doc order by score and then the smaller doc
+    /// ([`and_heap_push`]), so the top-k and its ties are the doc-order
+    /// walk's.
+    fn run_best_first(&self) -> Vec<(FtsDocId, f32)> {
+        let Self {
+            term_meta,
+            postings,
+            bounds,
+            idf_weight,
+            dl_norm_k1,
+            k,
+            floor_eff,
+            ..
+        } = *self;
+        let coarse_span = format::fts::COARSE_BLOCK_MAX_SPAN;
+        let num_blocks = term_meta.num_blocks;
+        let mut spans = self.span_bounds();
+        spans.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::with_capacity(k);
+        let kth = |heap: &BinaryHeap<TopKEntry>| match heap.len() >= k {
+            true => heap.peek().map_or(f32::NEG_INFINITY, |worst| worst.0),
+            false => f32::NEG_INFINITY,
+        };
+        let (mut ids, mut tfs) = ([0u32; BLOCK_LEN], [0u32; BLOCK_LEN]);
+        let mut scores: Vec<f32> = Vec::with_capacity(BLOCK_LEN);
+        for &(span_bound, g) in &spans {
+            if span_bound <= floor_eff || span_bound < kth(&heap) {
+                break;
+            }
+            let start = g * coarse_span;
+            let mut prev_end: Option<usize> = None;
+            for i in start..(start + coarse_span).min(num_blocks) {
+                let (_, raw) = term_meta.skip_entry(postings, i);
+                let range = term_meta.block_range_in_term(postings, i, prev_end);
+                prev_end = Some(range.end);
+                let bound = bounds.bound(raw);
+                if bound <= floor_eff || bound < kth(&heap) {
+                    continue;
+                }
+                let n = self.decode_at(i, range, &mut ids, &mut tfs);
+                count_work!(SingleTermBestFirstBlocks, 1);
+                score_postings(idf_weight, &ids[..n], &tfs[..n], dl_norm_k1, &mut scores);
+                for (&doc, &score) in ids[..n].iter().zip(&scores) {
+                    if score > floor_eff {
+                        and_heap_push(&mut heap, k, None, score, doc);
+                    }
+                }
+            }
+        }
+        drain_top_k_desc(heap)
+    }
+
     /// Walk the term's blocks in doc order into `heap` and return its best
     /// `k`. The bar is the collector's: a heap's k-th best, or a buffer's
     /// k-th best at its last cut, never above the true one.
@@ -2509,7 +2620,7 @@ impl SingleTermWalk<'_> {
             floor_eff,
             seed_threshold,
             coarse_enabled,
-            wide_blocks,
+            wide_blocks: _,
         } = *self;
         let coarse_span = format::fts::COARSE_BLOCK_MAX_SPAN;
         let mut buf_d = [0u32; BLOCK_LEN];
@@ -2582,16 +2693,8 @@ impl SingleTermWalk<'_> {
                 continue;
             }
 
-            // Locate the block's bytes.
-            let block_bytes = &postings[range.start..range.end];
-            let hdr = BlockHeader::parse(
-                block_bytes,
-                term_meta.prev_last_doc_id(postings, i),
-                wide_blocks,
-            );
-
             //  Actual number of real docs in that block.
-            let n = decode_block(block_bytes, &hdr, &mut buf_d, &mut buf_t);
+            let n = self.decode_at(i, range, &mut buf_d, &mut buf_t);
 
             // The whole block scored eight postings at a time, the same bits
             // as one at a time; the per-doc tests below then read the scores.
@@ -2637,11 +2740,12 @@ mod tests {
 
     use bytes::Bytes;
     use futures::{future::join_all, poll};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
     use roaring::RoaringBitmap;
     use tokio::{join, task::spawn_blocking};
 
     use super::{
-        super::{metadata::OpenOptions, test_util::*},
+        super::{Work, metadata::OpenOptions, take_work_counts, test_util::*},
         *,
     };
     use crate::{
@@ -3383,6 +3487,96 @@ mod tests {
             assert!(want.iter().all(|&(d, _)| answer.contains(&d)), "k {k}");
             assert_eq!(got, want, "k {k}");
         }
+    }
+
+    /// A single-term search at a small `k` walks its spans best first and
+    /// returns what the doc-order walk returns, doc for doc and bit for
+    /// bit, ties included: every doc has one length and a tf of 1–6, so
+    /// thousands tie at each score, across many spans, and the smallest ids
+    /// must win. `k` = 512 takes the doc-order walk.
+    #[tokio::test]
+    async fn best_first_equals_the_doc_order_walk() {
+        /// Docs past the seed floor, every one holding `x` (wide blocks).
+        const N_DOCS: u32 = (seed::MIN_BLOCKS as u32 + 8) * BLOCK_LEN as u32;
+        /// Tokens per doc.
+        const DOC_LEN: usize = 8;
+        /// Largest tf of `x`.
+        const MAX_TF: usize = 6;
+        let mut rng = StdRng::seed_from_u64(0xBE57_F125);
+        let mut b = FtsBuilder::new();
+        b.register_column("body".into(), false).expect("register");
+        for i in 0..N_DOCS {
+            let tf = rng.random_range(1..=MAX_TF);
+            let text = ["x "].repeat(tf).concat() + &["pad "].repeat(DOC_LEN - tf).concat();
+            b.add_doc(0, i, text.trim()).expect("add doc");
+        }
+        let json = r#"[{"name":"body","tokenizer":"standard","k1":1.2,"b":0.75}]"#;
+        let r = FtsReader::open(Bytes::from(b.finish().expect("finish")), json).expect("open");
+        let bits = |hits: Vec<(RowId, f32)>| -> Vec<(u32, u32)> {
+            hits.into_iter()
+                .map(|(d, s)| (d.get(), s.to_bits()))
+                .collect()
+        };
+        let all = bits(
+            r.search("body", &["x"], N_DOCS as usize, BoolMode::Or)
+                .await
+                .expect("ranked in full"),
+        );
+        for k in [
+            1usize,
+            10,
+            100,
+            BUFFERED_TOPK_MIN_K - 1,
+            BUFFERED_TOPK_MIN_K,
+        ] {
+            let _ = take_work_counts();
+            let got = bits(
+                r.search("body", &["x"], k, BoolMode::Or)
+                    .await
+                    .expect("ranked"),
+            );
+            assert_eq!(got, all[..k], "k {k}");
+            let best_first = take_work_counts().get(Work::SingleTermBestFirstBlocks) > 0;
+            assert_eq!(best_first, k < BUFFERED_TOPK_MIN_K, "k {k}: best first");
+        }
+    }
+
+    /// Ties across spans read out of doc order: the span read first (it
+    /// holds the five best docs) fills the heap with its own docs tied at
+    /// the k-th score; a span read after it holds docs at the same score
+    /// with smaller ids, which must replace them, as the doc-order walk
+    /// would keep them.
+    #[tokio::test]
+    async fn best_first_keeps_ties_across_spans() {
+        /// Docs past the seed floor, every one holding `x` (wide blocks).
+        const N_DOCS: u32 = (seed::MIN_BLOCKS as u32 + 8) * BLOCK_LEN as u32;
+        /// Tokens per doc.
+        const DOC_LEN: usize = 5;
+        /// The best docs, all in the last span.
+        const BEST: u32 = 5;
+        const K: usize = 10;
+        /// `x`'s tf in the best docs, and in every other.
+        const BEST_TF: usize = 3;
+        const TIED_TF: usize = 2;
+        let best = N_DOCS - BEST..N_DOCS;
+        let mut b = FtsBuilder::new();
+        b.register_column("body".into(), false).expect("register");
+        for i in 0..N_DOCS {
+            let tf = if best.contains(&i) { BEST_TF } else { TIED_TF };
+            let text = ["x "].repeat(tf).concat() + &["pad "].repeat(DOC_LEN - tf).concat();
+            b.add_doc(0, i, text.trim()).expect("add doc");
+        }
+        let json = r#"[{"name":"body","tokenizer":"standard","k1":1.2,"b":0.75}]"#;
+        let r = FtsReader::open(Bytes::from(b.finish().expect("finish")), json).expect("open");
+        let got: Vec<u32> = r
+            .search("body", &["x"], K, BoolMode::Or)
+            .await
+            .expect("ranked")
+            .into_iter()
+            .map(|(d, _)| d.get())
+            .collect();
+        let want: Vec<u32> = best.chain(0..K as u32 - BEST).collect();
+        assert_eq!(got, want);
     }
 
     /// A floor at exactly the k-th score keeps the documents tied with it,

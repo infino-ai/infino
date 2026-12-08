@@ -122,6 +122,7 @@ use crate::{
             },
             json_functions::register_json_functions,
             provider::{SupertableProvider, TABLE_NAME, view_string_schema},
+            range_counts::RangeBucket,
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
             text_match::{BindTextMatch, register_text_match},
@@ -989,12 +990,19 @@ impl SupertableReader {
                 .with_schema(Arc::clone(&schema))
                 .build(),
         );
+        // A predicate already one interval on a range-indexed column counts
+        // as it is: simplifying it, a pass of the optimizer's rules each,
+        // would cost a histogram of thousands of buckets more than counting.
+        let provider = op_stats::suppressed(|| self.sql_provider());
         let predicates = predicates
             .iter()
-            .map(|predicate| simplifier.simplify(predicate.clone()))
+            .map(|predicate| match provider.counted_range(predicate) {
+                Some(_) => Ok(predicate.clone()),
+                None => simplifier.simplify(predicate.clone()),
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| QueryError::InvalidQuery(format!("count_where: {e}")))?;
-        if let Some(counts) = self.count_where_from_index(&predicates)? {
+        if let Some(counts) = self.count_where_from_index(&provider, &predicates)? {
             return Ok(counts);
         }
         // A FILTER clause cannot hold a subquery: a predicate that reads
@@ -1054,11 +1062,16 @@ impl SupertableReader {
     /// superfile by the manifest's statistics counts no row. `None` when a
     /// predicate is neither answered so nor one interval on one
     /// range-indexed column nor the literal `true`, or a superfile it keeps
-    /// has no range index over the column.
-    fn count_where_from_index(&self, predicates: &[Expr]) -> Result<Option<Vec<u64>>, QueryError> {
+    /// has no range index over the column. `provider` is the caller's
+    /// [`Self::sql_provider`], so one call builds it once.
+    fn count_where_from_index(
+        &self,
+        provider: &SupertableProvider,
+        predicates: &[Expr],
+    ) -> Result<Option<Vec<u64>>, QueryError> {
         // One read of each superfile's deleted rows for every predicate, so
         // the counts agree with each other as one aggregate's would.
-        let provider = op_stats::suppressed(|| self.sql_provider()).reading_tombstones_once();
+        let provider = op_stats::suppressed(|| provider.reading_tombstones_once());
         // Each predicate's count when the statistics give it, else what the
         // index counts it from.
         let mut known = vec![None; predicates.len()];
@@ -1153,13 +1166,30 @@ impl SupertableReader {
             let filters = split_conjunction(predicate).into_iter().cloned().collect();
             counted.push((Some(range), filters));
         }
+        // Intervals on one range-indexed column (a histogram's buckets) are
+        // counted in one pass, each superfile's range index read once for
+        // all of them; any other mix, one predicate at a time.
+        let buckets: Vec<RangeBucket> = counted
+            .into_iter()
+            .map(|(range, filters)| RangeBucket {
+                name: String::new(),
+                range,
+                filters,
+            })
+            .collect();
         let provider = &provider;
-        let mut indexed = self
-            .block_on(try_join_all(counted.iter().map(|(range, filters)| {
-                provider.indexed_rows(range.as_ref(), filters)
-            })))
-            .map_err(QueryError::DataFusion)?
-            .into_iter();
+        let batched = self
+            .block_on(provider.batched_range_counts(&buckets))
+            .map_err(QueryError::DataFusion)?;
+        let mut indexed = match batched {
+            Some(counts) => counts.into_iter().map(Some).collect::<Vec<_>>(),
+            None => self
+                .block_on(try_join_all(buckets.iter().map(|bucket| {
+                    provider.indexed_rows(bucket.range.as_ref(), &bucket.filters)
+                })))
+                .map_err(QueryError::DataFusion)?,
+        }
+        .into_iter();
         let counts: Option<Vec<u64>> = known
             .into_iter()
             .map(|count| count.or_else(|| indexed.next().flatten()))
@@ -2262,6 +2292,7 @@ mod tests {
     fn count_where_counts_a_predicate_no_superfile_holds_as_zero() {
         let table = rating_table(&[0, 5, 9, 10, 10, 20, 99]);
         let reader = table.reader().expect("reader");
+        let provider = reader.sql_provider();
         let outside = col("rating")
             .gt(lit(100i64))
             .or(col("rating").lt(lit(-1i64)));
@@ -2271,19 +2302,19 @@ mod tests {
         // or beside the ruled-out one, is left to the statement.
         assert_eq!(
             reader
-                .count_where_from_index(from_ref(&outside))
+                .count_where_from_index(&provider, from_ref(&outside))
                 .expect("count_where_from_index"),
             Some(vec![0])
         );
         assert_eq!(
             reader
-                .count_where_from_index(from_ref(&inside))
+                .count_where_from_index(&provider, from_ref(&inside))
                 .expect("count_where_from_index"),
             None
         );
         assert_eq!(
             reader
-                .count_where_from_index(&[outside.clone(), inside.clone()])
+                .count_where_from_index(&provider, &[outside.clone(), inside.clone()])
                 .expect("count_where_from_index"),
             None
         );

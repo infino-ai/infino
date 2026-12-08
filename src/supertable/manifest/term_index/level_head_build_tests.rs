@@ -79,18 +79,20 @@ fn contribution(dir: &Path, ordinal: u32, docs: &[Doc], depth: usize) -> Contrib
 }
 
 /// The term's head in a built layer: its floor, its per-bucket maxima and
-/// its entries, level by level in head order.
+/// its entries, level by level in head order. `None` when the term's run
+/// keeps no head, as a merge leaves it when none of its sources' head
+/// entries survive.
 fn head_of(
     layer: &Layer,
     slices: &[(ContentHash, BuiltBytes)],
     objects: &[(ContentHash, BuiltBytes)],
-) -> (
+) -> Option<(
     f32,
     Option<BucketMaxTf>,
     Vec<LevelBlock>,
     Vec<TierEntry>,
     u64,
-) {
+)> {
     assert_eq!(layer.slices.len(), 1, "fixtures build one slice");
     let slice_ref = &layer.slices[0];
     let bytes = slices
@@ -105,7 +107,7 @@ fn head_of(
         .run(&fid(COLUMN).term_key(TERM))
         .expect("run")
         .expect("the term is in the slice");
-    let head = run.head.expect("the term has a head");
+    let head = run.head?;
     let n_entries = head.n_entries();
     let mut blocks = Vec::new();
     if !head.levels.is_empty() {
@@ -128,7 +130,7 @@ fn head_of(
             blocks.append(&mut level_blocks);
         }
     }
-    (head.floor, head.buckets, blocks, head.inline, n_entries)
+    Some((head.floor, head.buckets, blocks, head.inline, n_entries))
 }
 
 /// Check a head against every document of the term (`all`), and the
@@ -280,7 +282,11 @@ proptest! {
         let built = build(&contributions, &policy()).expect("build");
         let all: Vec<Doc> = superfiles.iter().flat_map(|(d, _)| d.iter().copied()).collect();
         let candidates = superfiles.iter().map(|(d, depth)| d.len().min(*depth)).sum();
-        check_head(head_of(&built.root.layers[0], &built.slices, &built.tiers), &all, candidates);
+        check_head(
+            head_of(&built.root.layers[0], &built.slices, &built.tiers).expect("the term has a head"),
+            &all,
+            candidates,
+        );
     }
 
     /// A fold of two layers cuts the merged head from the layers' heads,
@@ -314,7 +320,7 @@ proptest! {
         let ordinals: Vec<Option<u32>> = (0..superfiles.len() as u32).map(Some).collect();
         let merged = merge_layers(&sources, &ordinals, &policy()).expect("merge");
         let all: Vec<Doc> = superfiles.iter().flat_map(|(d, _)| d.iter().copied()).collect();
-        let whole = head_of(&merged.layer, &merged.slices, &merged.tiers);
+        let whole = head_of(&merged.layer, &merged.slices, &merged.tiers).expect("the term has a head");
         // Folded a block at a time, the head is the same, byte for byte in
         // its entries, levels and floor.
         let streamed = merge_layers(
@@ -328,7 +334,8 @@ proptest! {
             },
         )
         .expect("streamed merge");
-        let by_stream = head_of(&streamed.layer, &streamed.slices, &streamed.tiers);
+        let by_stream =
+            head_of(&streamed.layer, &streamed.slices, &streamed.tiers).expect("the term has a head");
         prop_assert_eq!(by_stream.0, whole.0);
         prop_assert_eq!(&by_stream.1, &whole.1);
         prop_assert_eq!(&by_stream.2, &whole.2);
@@ -351,6 +358,16 @@ proptest! {
             .collect();
         let built = build(&contributions, &policy()).expect("build");
         let source = vec![place(dir.path(), &built.root.layers[0], &built.slices, &built.tiers)];
+        // The documents of the superfiles that stay which the built head
+        // kept: a merged head is cut from these, so none means none.
+        let (_, _, built_blocks, built_inline, _) =
+            head_of(&built.root.layers[0], &built.slices, &built.tiers).expect("the term has a head");
+        let kept_of_rest = built_blocks
+            .iter()
+            .flat_map(|b| b.entries.iter())
+            .chain(built_inline.iter())
+            .filter(|e| e.superfile != 0)
+            .count();
         // Superfile 0 is gone; the rest keep their places, one lower.
         let ordinals: Vec<Option<u32>> = (0..superfiles.len() as u32)
             .map(|o| o.checked_sub(1))
@@ -365,7 +382,14 @@ proptest! {
                 },
             )
             .expect("merge");
-            let (floor, _, blocks, inline, _) = head_of(&merged.layer, &merged.slices, &merged.tiers);
+            // A head that kept only the dropped superfile's documents leaves
+            // the merged term without one, which claims nothing.
+            let Some((floor, _, blocks, inline, _)) =
+                head_of(&merged.layer, &merged.slices, &merged.tiers)
+            else {
+                prop_assert_eq!(kept_of_rest, 0, "a head with survivors was dropped");
+                continue;
+            };
             let held: BTreeSet<Doc> = blocks
                 .iter()
                 .flat_map(|b| b.entries.iter())

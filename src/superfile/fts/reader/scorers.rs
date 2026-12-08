@@ -667,6 +667,107 @@ fn union_seed(cursors: &[TermCursor], k: usize, dl_norm: &NormTable) -> f32 {
     seed
 }
 
+/// Terms in the both-terms part of a split query
+/// ([`FtsReader::must_should_split`], [`FtsReader::union_split`]): the
+/// summation margin its `k`-th is lowered by before it floors another part.
+const SPLIT_TERMS: usize = 2;
+
+/// Whether an `+a b` query is ranked as its two disjoint parts
+/// ([`FtsReader::must_should_split`]). Only at a small `k` (a large one admits
+/// most docs whatever the bar), only for a long `a` (a short one costs little
+/// to walk), and only unfiltered: a filter admits docs once each, in order,
+/// so each part would need a copy of it.
+fn must_should_split_applies(
+    must: &[TermCursor],
+    should: &[TermCursor],
+    k: usize,
+    unfiltered: bool,
+) -> bool {
+    must.len() == 1
+        && should.len() == 1
+        && k <= WAND_BMW_2TERM_MAX_K
+        && unfiltered
+        && must[0].blocks.len() >= SPLIT_MIN_BLOCKS
+}
+
+/// Whether a two-term union is ranked as its three parts
+/// ([`FtsReader::union_split`]): two comparable terms (a rare one is led by
+/// it, before this), a small `k`, nothing filtering and no floor, and both
+/// lists long enough that walking each alone skips blocks the joint walk
+/// cannot.
+fn union_split_applies(cursors: &[TermCursor], k: usize, unfiltered: bool) -> bool {
+    cursors.len() == 2
+        && k <= WAND_BMW_2TERM_MAX_K
+        && unfiltered
+        && cursors.iter().all(|c| c.blocks.len() >= SPLIT_MIN_BLOCKS)
+}
+
+/// Shortest list, in blocks, walked alone by a split query: the required
+/// term of `+a b` ([`must_should_split_applies`]) and both terms of a
+/// two-term union ([`union_split_applies`]). Below it the joint walk is
+/// already short, and ranking the both-terms part first costs about as much
+/// as it saves.
+const SPLIT_MIN_BLOCKS: usize = 64;
+
+/// The `k`-th best score of `hits` (best first), lowered by the summation
+/// margin of [`pruning_bar`] and one ulp: the floor a later part of a split
+/// query walks above. A doc tied with the `k`-th stays above it, and no doc
+/// under it can place, since `k` matching docs score at least the `k`-th.
+/// `NEG_INFINITY` when `hits` holds fewer than `k`.
+fn floor_under_kth(hits: &[(FtsDocId, f32)], k: usize) -> f32 {
+    match hits.get(k.wrapping_sub(1)) {
+        Some(&(_, kth)) => pruning_bar(kth, SPLIT_TERMS).next_down(),
+        None => f32::NEG_INFINITY,
+    }
+}
+
+/// Add `more` to `hits` and keep the best `k`, by score and then the smaller
+/// doc, the order every ranked result is returned in.
+fn merge_top_k(
+    hits: &mut Vec<(FtsDocId, f32)>,
+    more: impl IntoIterator<Item = (FtsDocId, f32)>,
+    k: usize,
+) {
+    hits.extend(more);
+    hits.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    hits.truncate(k);
+}
+
+/// The best `k` of `a`'s docs that `b` does not hold, scored by `a` alone and
+/// above `floor`, walked in doc order: a block is decoded only if its own
+/// maximum for `a` beats the bar (the floor, or the k-th best once `k` are
+/// held), and `b` is asked only about a doc that would enter.
+fn lead_without(
+    a: &TermCursor,
+    mut b: TermCursor,
+    k: usize,
+    floor: f32,
+    dl_norm: &NormTable,
+) -> Vec<(FtsDocId, f32)> {
+    let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::with_capacity(k);
+    let mut kth = f32::NEG_INFINITY;
+    let (mut ids, mut tfs) = ([0u32; BLOCK_LEN], [0u32; BLOCK_LEN]);
+    let mut scores: Vec<f32> = Vec::with_capacity(BLOCK_LEN);
+    for (i, block) in a.blocks.iter().enumerate() {
+        let bar = match heap.len() >= k {
+            true => kth.max(floor),
+            false => floor,
+        };
+        if block.block_max_bm25 <= bar {
+            continue;
+        }
+        let n = a.decode_block_into(i, &mut ids, &mut tfs);
+        score_postings(a.idf_weight, &ids[..n], &tfs[..n], dl_norm, &mut scores);
+        for (&doc, &score) in ids[..n].iter().zip(&scores) {
+            if score <= floor || (heap.len() >= k && score <= kth) || b.contains(doc) {
+                continue;
+            }
+            offer_top_k(&mut heap, k, &mut kth, score, doc);
+        }
+    }
+    drain_top_k_desc(heap)
+}
+
 /// A non-essential union term whose estimated docs in a window are at most
 /// this many times the essential terms' is accumulated in that window
 /// rather than probed.
@@ -2217,6 +2318,15 @@ impl FtsReader {
         );
         let dl_norm_k1 = self.columns[column_id as usize].dl_norm_k1();
         let cap = top_k_initial_capacity(k, u64::from(self.n_docs), None);
+        if must_should_split_applies(&must_cursors, &should_cursors, k, filter.is_none()) {
+            return self.must_should_split(
+                column_id,
+                &must_cursors[0],
+                &should_cursors[0],
+                k,
+                floor_eff,
+            );
+        }
         // At a large `k` most scored docs are admitted and a heap's sift per
         // admission dominates; the selection buffer pays an append instead.
         Ok(match k >= BUFFERED_TOPK_MIN_K {
@@ -2247,6 +2357,37 @@ impl FtsReader {
                 heap.into_sorted()
             }
         })
+    }
+
+    /// `+a b` at a small `k` as two disjoint parts, as their top-k: the docs
+    /// holding both, ranked by both ([`Self::run_and_intersect`]), and the
+    /// docs holding `a` alone, ranked by `a` ([`lead_without`]), each part's
+    /// best `k` merged by score and then the smaller doc. Walking `a` alone
+    /// bounds each block by `a`'s maximum only, where the joint walk must add
+    /// `b`'s maximum over the block and, with `b` spread through `a`'s list,
+    /// skips almost nothing; the second part's floor is the first part's
+    /// `k`-th, under which no doc can place. Scores are the joint walk's
+    /// bits: `a` plus `b` for two terms either way, and `a` plus nothing.
+    fn must_should_split(
+        &self,
+        column_id: u32,
+        must: &TermCursor,
+        should: &TermCursor,
+        k: usize,
+        floor_eff: f32,
+    ) -> Result<Vec<(FtsDocId, f32)>, FtsError> {
+        let mut hits = self.run_and_intersect(
+            column_id,
+            vec![must.clone(), should.clone()],
+            k,
+            None,
+            floor_eff,
+        )?;
+        let floor = floor_eff.max(floor_under_kth(&hits, k));
+        let dl_norm_k1 = self.columns[column_id as usize].dl_norm_k1();
+        let alone = lead_without(must, should.clone(), k, floor, dl_norm_k1);
+        merge_top_k(&mut hits, alone, k);
+        Ok(hits)
     }
 
     /// The ranked must+should walk into `heap`, whichever collector it is.
@@ -4053,6 +4194,11 @@ impl FtsReader {
         // `run_wand_bmw` applies no exclude filter; and (d) no cross-segment
         // floor — seeding WAND's threshold from a floor mis-prunes.
         //
+        // A union of two comparable long terms at a small `k` is ranked as its
+        // three disjoint parts (`union_split`): each term's docs without the
+        // other walk that term's block maxima alone, which the joint walk,
+        // adding both terms' maxima, cannot skip on.
+        //
         // Everything else runs the one windowed MaxScore union kernel. Its
         // essential/non-essential partition is continuous in the running k-th
         // threshold: when a term dominates it degenerates to a per-candidate
@@ -4082,6 +4228,8 @@ impl FtsReader {
                     self.run_seeded_union(column_id, cursors, k, f32::NEG_INFINITY)
                 }
             }
+        } else if union_split_applies(&cursors, k, filter.is_none() && no_floor) {
+            self.union_split(column_id, &cursors, k)
         } else {
             let mut floor = floor_eff;
             if cursors.len() > 2
@@ -4106,6 +4254,38 @@ impl FtsReader {
                 }
             }
         }
+    }
+
+    /// A two-term union at a small `k` as its three disjoint parts, as
+    /// their top-k: the docs holding both terms, ranked by both
+    /// ([`Self::run_and_intersect`]), then each term's docs without the
+    /// other, ranked by that term alone ([`lead_without`]), each part
+    /// floored at the `k`-th of the parts before it, and all merged by score
+    /// and then the smaller doc. A doc's union score is its score in its own
+    /// part, the same bits as the joint walk's (two terms, or one), and a
+    /// part's floor is the `k`-th of `k` docs that match, so none it drops
+    /// could place. Walking a term alone bounds each block by that term's
+    /// maximum only, where the joint walk adds the other's.
+    fn union_split(
+        &self,
+        column_id: u32,
+        cursors: &[TermCursor],
+        k: usize,
+    ) -> Result<Vec<(FtsDocId, f32)>, FtsError> {
+        let (a, b) = (&cursors[0], &cursors[1]);
+        let dl_norm_k1 = self.columns[column_id as usize].dl_norm_k1();
+        let mut hits = self.run_and_intersect(
+            column_id,
+            vec![a.clone(), b.clone()],
+            k,
+            None,
+            f32::NEG_INFINITY,
+        )?;
+        let a_alone = lead_without(a, b.clone(), k, floor_under_kth(&hits, k), dl_norm_k1);
+        merge_top_k(&mut hits, a_alone, k);
+        let b_alone = lead_without(b, a.clone(), k, floor_under_kth(&hits, k), dl_norm_k1);
+        merge_top_k(&mut hits, b_alone, k);
+        Ok(hits)
     }
 
     /// The windowed MaxScore walk of a union nothing filters, its bar
@@ -4147,12 +4327,10 @@ impl FtsReader {
         let mut rare_ids: Vec<FtsDocId> = rare_hits.iter().map(|&(d, _)| d).collect();
         rare_ids.sort_unstable();
         let mut merged = rare_hits;
-        merged.extend(
-            rest.into_iter()
-                .filter(|(d, _)| rare_ids.binary_search(d).is_err()),
-        );
-        merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        merged.truncate(k);
+        let others = rest
+            .into_iter()
+            .filter(|(d, _)| rare_ids.binary_search(d).is_err());
+        merge_top_k(&mut merged, others, k);
         Ok(merged)
     }
 

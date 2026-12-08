@@ -131,8 +131,8 @@ use crate::{
         query::{
             SuperfileHit,
             candidate::{
-                CandidatePlan, ExactContains, ExactFilter, ExactText, PoolFile, Resolved,
-                SelectionGate, TermMemos, exact_filter, exact_range, like_prune_leaves,
+                CandidatePlan, ExactContains, ExactFilter, ExactText, PoolFile, RangeColumns,
+                Resolved, SelectionGate, TermMemos, exact_filter, exact_range, like_prune_leaves,
                 single_range,
             },
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
@@ -1779,11 +1779,14 @@ impl SupertableProvider {
     /// superfile's range index is read once for all the buckets, where a
     /// count per bucket opens every superfile once per bucket.
     ///
-    /// The superfiles read are those any bucket's filters keep, each read
-    /// once. One is counted for every bucket, those whose filters prune it
-    /// included: a bucket's interval holds exactly the rows its filters do,
-    /// and a superfile its filters prune holds none of them, so the range
-    /// index counts 0 there, the count of a bucket that skips the superfile.
+    /// The superfiles read are those any bucket's filters keep. They are
+    /// pruned once per run of buckets that overlap or touch
+    /// ([`hull_filters`]): a histogram's buckets form one run, so its manifest
+    /// is pruned once rather than once per bucket. Each is read once and
+    /// counted for every bucket, those whose filters prune it included: a
+    /// bucket's interval holds exactly the rows its filters do, and a
+    /// superfile its filters prune holds none of them, so the range index
+    /// counts 0 there, the count of a bucket that skips the superfile.
     ///
     /// `None` when a bucket is not such an interval, there are fewer than
     /// two, or a superfile read has no range index over the column: the
@@ -1817,12 +1820,19 @@ impl SupertableProvider {
             }
             ranges.push((range.lo, range.hi));
         }
-        let kept = try_join_all(
-            buckets
-                .iter()
-                .map(|bucket| self.select_survivors(&bucket.filters)),
-        )
-        .await?;
+        let kept = match hull_filters(buckets, &self.manifest.table_schema().range_column_types()) {
+            Some(hulls) => {
+                try_join_all(hulls.iter().map(|hull| self.select_survivors(hull))).await?
+            }
+            None => {
+                try_join_all(
+                    buckets
+                        .iter()
+                        .map(|bucket| self.select_survivors(&bucket.filters)),
+                )
+                .await?
+            }
+        };
         let mut seen = HashSet::new();
         let survivors: Vec<Arc<SuperfileEntry>> = kept
             .into_iter()
@@ -4052,6 +4062,84 @@ fn scalar_predicates_to_prune_leaves(
     leaves
 }
 
+/// Filters of the intervals covering `buckets`' intervals, all on the same
+/// range-indexed column, one per run of buckets whose intervals overlap or
+/// touch: the pure lower bounds (`column >`, `>=` a literal) of the run's
+/// bucket starting lowest, and the pure upper bounds of its one ending
+/// highest. The runs together hold exactly the keys the buckets do, so a
+/// superfile every run prunes is one every bucket prunes, and one a run
+/// keeps is one some bucket keeps; pruning once per run picks the
+/// superfiles a batched count reads, where pruning with each bucket's
+/// filters costs a pass over the manifest per bucket. A histogram's
+/// buckets touch, so they form one run. An equality or a `BETWEEN` is read
+/// as its two comparisons ([`bound_comparisons`]), so it bounds the run as
+/// a `>=` and `<=` pair would; were it left out, a histogram written with
+/// them would prune nothing and read every superfile.
+/// `None` when a bucket is not an interval on one column.
+fn hull_filters(buckets: &[RangeBucket], range_cols: &RangeColumns) -> Option<Vec<Vec<Expr>>> {
+    let ranges = buckets
+        .iter()
+        .map(|bucket| bucket.range.as_ref())
+        .collect::<Option<Vec<&CountedRange>>>()?;
+    let first = ranges.first()?;
+    if ranges.iter().any(|range| range.field != first.field) {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..ranges.len()).collect();
+    order.sort_unstable_by_key(|&i| (ranges[i].lo, ranges[i].hi));
+    let bounds = |bucket: usize, keep: &dyn Fn(u64, u64) -> bool| -> Vec<Expr> {
+        buckets[bucket]
+            .filters
+            .iter()
+            .flat_map(bound_comparisons)
+            .filter(|filter| {
+                single_range(slice::from_ref(filter), &first.column, range_cols)
+                    .is_some_and(|(_, _, lo, hi)| keep(lo, hi))
+            })
+            .collect()
+    };
+    let mut hulls = Vec::new();
+    let mut at = 0;
+    while at < order.len() {
+        let low = order[at];
+        let mut high = low;
+        let mut end = at + 1;
+        // Keys are integers, so an interval starting right after a run's
+        // last key touches the run and joins it.
+        while end < order.len() && ranges[order[end]].lo <= ranges[high].hi.saturating_add(1) {
+            if ranges[order[end]].hi > ranges[high].hi {
+                high = order[end];
+            }
+            end += 1;
+        }
+        let mut hull = bounds(low, &|lo, hi| lo == ranges[low].lo && hi == u64::MAX);
+        hull.extend(bounds(high, &|lo, hi| lo == 0 && hi == ranges[high].hi));
+        hulls.push(hull);
+        at = end;
+    }
+    Some(hulls)
+}
+
+/// `filter` as comparisons that each bound one end: a `BETWEEN` as its
+/// `>=` and `<=`, an equality as the same pair on its one value, anything
+/// else as it is. [`hull_filters`] keeps only filters that bound one end.
+fn bound_comparisons(filter: &Expr) -> Vec<Expr> {
+    match filter {
+        Expr::Between(between) if !between.negated => {
+            let expr = between.expr.as_ref();
+            vec![
+                expr.clone().gt_eq(between.low.as_ref().clone()),
+                expr.clone().lt_eq(between.high.as_ref().clone()),
+            ]
+        }
+        Expr::BinaryExpr(be) if be.op == Operator::Eq => vec![
+            be.left.as_ref().clone().gt_eq(be.right.as_ref().clone()),
+            be.left.as_ref().clone().lt_eq(be.right.as_ref().clone()),
+        ],
+        _ => vec![filter.clone()],
+    }
+}
+
 /// Every manifest prune leaf a `WHERE` clause yields: scalar min/max for
 /// `column <op> literal` conjuncts (plus a term bloom when the column is
 /// FTS-indexed), value sets for `IN` and same-column `OR`s of equalities,
@@ -5738,6 +5826,81 @@ pub(crate) mod tests {
             .expect("the buckets are counted in one pass");
         assert_eq!(counts, vec![1, 1, 0]);
         assert_eq!(counts, one_at_a_time(&provider_of(&st), &buckets));
+    }
+
+    /// A histogram's buckets prune the manifest as one interval per run of
+    /// touching buckets, however each bucket is written: a `BETWEEN` or an
+    /// equality bounds that interval as a `>=` and `<` pair does, so a
+    /// histogram inside one superfile opens only that superfile.
+    #[test]
+    fn a_histogram_prunes_to_its_superfiles_however_its_buckets_are_written() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st = Supertable::create(
+            time_hits_opts()
+                .with_storage(storage)
+                .with_range_indexes(&["time".to_string()]),
+        )
+        .expect("create");
+        let mut w = st.writer().expect("writer");
+        for hours in [[0, 1], [2, 3], [4, 5]] {
+            w.append(&time_hits_batch(&hours)).expect("append");
+            w.commit().expect("commit");
+        }
+        drop(w);
+        let rt = query_runtime();
+        let time = || col("time");
+        // Each shape's buckets, all inside the middle superfile (hours 2
+        // and 3), and their counts.
+        let shapes: Vec<(&str, Vec<Expr>, Vec<u64>)> = vec![
+            (
+                ">= and <",
+                vec![
+                    time().gt_eq(at_hour(2)).and(time().lt(at_hour(3))),
+                    time().gt_eq(at_hour(3)).and(time().lt(at_hour(4))),
+                ],
+                vec![1, 1],
+            ),
+            (
+                "BETWEEN",
+                vec![
+                    time().between(at_hour(2), at_hour(3)),
+                    time().between(at_hour(3), at_hour(3)),
+                ],
+                vec![2, 1],
+            ),
+            (
+                "=",
+                vec![time().eq(at_hour(2)), time().eq(at_hour(3))],
+                vec![1, 1],
+            ),
+        ];
+        for (shape, predicates, want) in shapes {
+            let provider = provider_of(&st);
+            let buckets: Vec<RangeBucket> = predicates
+                .iter()
+                .map(|predicate| RangeBucket {
+                    name: format!("{predicate}"),
+                    range: Some(
+                        provider
+                            .counted_range(predicate)
+                            .expect("a range on a range-indexed column"),
+                    ),
+                    filters: split_conjunction(predicate).into_iter().cloned().collect(),
+                })
+                .collect();
+            let counts = rt
+                .block_on(provider.batched_range_counts(&buckets))
+                .expect("count")
+                .expect("the buckets are counted in one pass");
+            assert_eq!(counts, want, "{shape}");
+            assert_eq!(
+                opened_superfiles(&provider),
+                1,
+                "{shape}: the buckets keep only the middle superfile"
+            );
+        }
     }
 
     /// A histogram over superfiles of which some have no range index over
@@ -8281,7 +8444,7 @@ pub(crate) mod tests {
         // Its block writes done first, so its end's pass keeps only files still downloading:
         // their reservations cover the downloads, and once they land the files are mapped whole,
         // which is not counted.
-        cache.block_writes_settled().await;
+        cache.block_jobs_settled().await;
         drop(ctx);
         assert_eq!(
             reclaimable_lazy_entries(&cache),

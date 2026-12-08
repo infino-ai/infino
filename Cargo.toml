@@ -1,6 +1,6 @@
 [package]
 name = "infino"
-version = "0.13.2"
+version = "0.13.5"
 edition = "2024"
 # Pinned to the toolchain in rust-toolchain.toml. The vector SIMD path
 # uses AVX-512 intrinsics stabilized in 1.89 and std APIs from 1.87, so
@@ -82,6 +82,14 @@ mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # `test-helpers` across the whole dev-target graph (tests, benches,
 # AND examples), so no in-package example can build with it off.
 test-helpers = []
+# Kernel work counters (`fts::reader::take_work_counts`): blocks, tfs and
+# positions decoded per query, for explaining a timing on a bench box. Off
+# by default and deliberately not part of `test-helpers`, which bench
+# adapters enable for their test-only APIs: a timed build must not carry
+# the counters. Reaching them from outside the crate also needs
+# `test-helpers`, which makes `superfile` public: a counting build enables
+# both.
+work-counts = []
 # Exposes `infino::runtime_metrics` (`io` / `cpu` / `rss`) plus
 # `Connection::usage_snapshot` / `usage_meter` for dependents
 # (e.g. infino-platform Prometheus) without `test-helpers`.
@@ -184,6 +192,9 @@ unicode-properties = { version = "0.1", default-features = false, features = [
 ] }
 
 # Numerics
+# Mini-batch k-means with cluster revival (port of faiss e-means), used for a
+# superfile's fine centroids. Pure Rust, MIT.
+emeans = "=0.2.3"
 rand = "0.10"
 rand_distr = "0.6"
 rayon = "1"

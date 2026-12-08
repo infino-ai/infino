@@ -62,11 +62,11 @@
 //!   read B ─► same blocks ─► finds A's window in `runs` ─► awaits the same GET ─┤
 //!                                                                              ├─► in memory: later reads get them from here
 //!                                                                              ▼
-//!          wait for a block writer (a task, no thread)
+//!          queued for one of the store's block writers (no thread)
 //!                                                                              ▼
 //!          blocking thread: write ─► mark filled ─► out of memory
 //!                                                                              ▼
-//!          next free block writer: fsync + index, shared by every run that lands meanwhile
+//!          a block writer: fsync + index, shared by every run that lands meanwhile
 //! ```
 //!
 //! - A run is in `runs` from the moment a read registers it, before its GET is
@@ -87,15 +87,20 @@
 //! - The index on disk lists only blocks that were fsynced, so a crash loses at
 //!   most the blocks not synced yet, and later reads fetch them again. A write
 //!   doesn't wait for its fsync: the file's flush waits for a block writer of
-//!   its own, and every run that lands before it starts shares it.
-//! - Each store runs at most [`BLOCK_WRITERS`] writes at once, so a slow disk
-//!   can't take the blocking threads a query needs.
+//!   its own, and every run that lands before it starts shares it. After a
+//!   failed fsync the source stops writing the file's index; the next open
+//!   fetches what the index misses.
+//! - Each store runs at most [`BLOCK_WRITERS`] writes and flushes at once, so a
+//!   slow disk can't take the blocking threads a query needs.
+//! - A waiting write goes before a waiting flush, unless no flush runs, so slow
+//!   fsyncs don't keep runs waiting to land and flushes still progress. A write
+//!   that comes in while flushes run may still wait for one fsync to end.
 //! - Each store holds up to [`WRITE_BEHIND_CAP_BYTES`] of fetched runs not
 //!   written yet. Past that, a read still gets its bytes, but they are not
 //!   cached. A run bigger than the cap is still let in when nothing else is
 //!   waiting, and a prefetch, which waits for its own write, is never refused.
 //!
-//! [`BLOCK_WRITERS`]: super::disk::BLOCK_WRITERS
+//! [`BLOCK_WRITERS`]: super::disk::block_writers::BLOCK_WRITERS
 //! [`WRITE_BEHIND_CAP_BYTES`]: super::disk::WRITE_BEHIND_CAP_BYTES
 //!
 //! Budget integration: each newly filled run reserves its bytes against the
@@ -110,7 +115,7 @@
 //! index stay on disk so a later generation can adopt them.
 
 #[cfg(test)]
-use std::sync::Condvar;
+use std::io;
 use std::{
     any::Any,
     array,
@@ -126,6 +131,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -138,14 +144,16 @@ use futures::{
 };
 use memmap2::Mmap;
 use roaring::RoaringBitmap;
-use tokio::{
-    select,
-    task::{JoinHandle, spawn_blocking},
-    time::timeout,
-};
-use tracing::Instrument;
+use tokio::{select, sync::oneshot, task::JoinHandle, time::timeout};
+use tracing::{Instrument, warn};
 
-use super::disk::{ArcMmapOwner, DiskCacheStore, Reservation, unix_us};
+use super::disk::{
+    ArcMmapOwner, DiskCacheStore, Reservation,
+    block_writers::{JobKind, on_block_writer},
+    unix_us,
+};
+#[cfg(test)]
+use crate::test_helpers::stall::{Stall, StallGuard};
 use crate::{
     runtime_bridge::shared_io_runtime,
     storage::{StorageError, stuck_after},
@@ -288,8 +296,10 @@ pub(crate) struct BlockCachedSource {
     /// Filled bytes a record counts instead of this source ([`Self::retire`]); the source gives
     /// back only what it filled beyond them.
     handed_over: AtomicU64,
-    /// Set once a record keeps this source's file ([`Self::retire`]): the source no longer writes
-    /// the file's index, which a newer source may have adopted and rewritten.
+    /// Set once the source stops writing the file's index, when:
+    /// - a record keeps the file ([`Self::retire`]), and a newer source may have adopted and
+    ///   rewritten the index;
+    /// - an fsync of the file failed (see [`Self::flush_once`]).
     retired: AtomicBool,
     /// Where this file's FTS hole and aligned region lie.
     layout: SourceLayout,
@@ -322,10 +332,10 @@ pub(crate) struct BlockCachedSource {
     runs: Mutex<BTreeMap<u32, MemoryRun>>,
     /// Source of [`MemoryRun::id`].
     next_run_id: AtomicU64,
-    /// Set when blocks are marked filled after the last index write. A failed
-    /// fsync sets it again, so the next flush retries.
+    /// Set when blocks are marked filled after the last index write, or when a
+    /// flush pass panics before indexing them.
     dirty: AtomicBool,
-    /// Set while an index flush runs; see [`Self::flush_index`].
+    /// Set while a flush pass runs; see [`Self::flush_once`].
     flushing: AtomicBool,
     /// Set while a flush is queued and not started; see [`Self::queue_flush`].
     flush_queued: AtomicBool,
@@ -344,6 +354,12 @@ pub(crate) struct BlockCachedSource {
     /// Tests hold a flush here, in its fsync.
     #[cfg(test)]
     fsync_stall: Stall,
+    /// Tests set this to fault the next fsync; see [`Self::fault_next_fsync`].
+    #[cfg(test)]
+    next_fsync_fault: Mutex<Option<FsyncFault>>,
+    /// Tests hold a flush pass here, before it takes `flushing`.
+    #[cfg(test)]
+    pass_stall: Stall,
     /// Tests set this to run once [`Self::block_file`] has created a fresh file,
     /// given its inode, before the index at the path is removed again.
     #[cfg(test)]
@@ -371,9 +387,8 @@ enum Fill {
 /// - its share of the store's cap on unwritten runs,
 /// - its entry in `runs`, so reads get the bytes from memory.
 ///
-/// [`Self::spawn_write`] writes it. Dropping it gives back whatever it still holds,
-/// whether the write worked, failed or never ran, and queues an index flush if
-/// the blocks were written.
+/// [`Self::spawn_write`] writes it. Dropping it gives back what it still holds,
+/// however the write ended, and queues an index flush if the blocks were written.
 struct FetchedRun {
     source: Arc<BlockCachedSource>,
     store: Arc<DiskCacheStore>,
@@ -389,11 +404,11 @@ struct FetchedRun {
 }
 
 impl FetchedRun {
-    /// Writes the run once one of the store's block writers is free; `false` if
-    /// the write failed.
-    fn spawn_write(self) -> JoinHandle<bool> {
+    /// Queues the run's write on the store's block writers. The receiver gets
+    /// `false` if the write failed, and an error if it panicked.
+    fn spawn_write(self) -> oneshot::Receiver<bool> {
         let store = Arc::clone(&self.store);
-        on_block_writer(&store, move || self.land())
+        on_block_writer(&store, JobKind::Write, move || self.land())
     }
 
     /// Writes the run to the block file and marks its blocks filled; `false` if
@@ -418,6 +433,38 @@ impl FetchedRun {
     }
 }
 
+/// An index flush pass in progress: takes its source's `flushing` ([`Self::start`]) and clears it
+/// when dropped, however the pass ends. A pass that panicked sets `dirty` again first, so the next
+/// flush covers its blocks.
+struct FlushPass<'a>(&'a BlockCachedSource);
+
+impl<'a> FlushPass<'a> {
+    /// Takes `source`'s `flushing`, or `None` if another pass holds it. The
+    /// guard is built only once the flag is taken: dropping one would clear a
+    /// flag the running pass holds.
+    fn start(source: &'a BlockCachedSource) -> Option<Self> {
+        (!source.flushing.swap(true, Ordering::SeqCst)).then(|| Self(source))
+    }
+}
+
+impl Drop for FlushPass<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.dirty.store(true, Ordering::SeqCst);
+        }
+        self.0.flushing.store(false, Ordering::SeqCst);
+    }
+}
+
+/// What a test makes the next fsync do.
+#[cfg(test)]
+enum FsyncFault {
+    /// Sync, then report a failure.
+    Fail,
+    /// Panic before syncing.
+    Panic,
+}
+
 /// A queued index flush. Counted in its source's `pending_flushes` until it
 /// drops, however it ends.
 struct PendingFlush(Arc<BlockCachedSource>);
@@ -433,31 +480,6 @@ impl Drop for PendingFlush {
     fn drop(&mut self) {
         self.0.pending_flushes.fetch_sub(1, Ordering::SeqCst);
     }
-}
-
-/// Runs `work` on a blocking thread once one of the store's block writers is
-/// free, on the shared I/O runtime: a sync read on a rayon thread runs on a
-/// throwaway runtime, and dropping it would wait for the work or cancel it.
-/// - `work`, and everything it holds, drops before the writer is given back.
-/// - Returns the default value if `work` panicked.
-fn on_block_writer<T: Default + Send + 'static>(
-    store: &Arc<DiskCacheStore>,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> JoinHandle<T> {
-    let store = Arc::clone(store);
-    #[cfg(test)]
-    let ticket = store.block_write_started();
-    shared_io_runtime().spawn(async move {
-        #[cfg(test)]
-        let _ticket = ticket;
-        let writer = store.block_writer().await;
-        spawn_blocking(move || {
-            let _writer = writer;
-            work()
-        })
-        .await
-        .unwrap_or_default()
-    })
 }
 
 impl Drop for FetchedRun {
@@ -832,6 +854,10 @@ impl BlockCachedSource {
             queued_flush_stall: Stall::default(),
             #[cfg(test)]
             fsync_stall: Stall::default(),
+            #[cfg(test)]
+            next_fsync_fault: Mutex::new(None),
+            #[cfg(test)]
+            pass_stall: Stall::default(),
             #[cfg(test)]
             created_hook: Mutex::new(None),
         })
@@ -1437,8 +1463,8 @@ impl BlockCachedSource {
         }
     }
 
-    /// Marks `[b0, b1]` filled and flags the index for the next
-    /// [`Self::flush_index`]. Returns the bytes of blocks newly marked (another
+    /// Marks `[b0, b1]` filled and flags the index for the next flush pass
+    /// ([`Self::flush_once`]). Returns the bytes of blocks newly marked (another
     /// fill may have marked some first). Their bytes must already be written.
     fn mark_filled(&self, size: u64, b0: u32, b1: u32) -> u64 {
         let mut filled = self.filled.lock().expect("filled bitmap mutex poisoned");
@@ -1456,79 +1482,111 @@ impl BlockCachedSource {
 
     /// Queues an index flush after a block write, so the write doesn't wait for
     /// its fsync (on a cloud disk, several times the write).
-    /// - The flush waits for a block writer of its own, like a write.
-    /// - Runs of the file that land before it starts share it. Runs that land
-    ///   while it runs are picked up by its next pass.
-    /// - It holds the source until done, so `Drop` never fsyncs on a query thread.
+    /// - The flush waits behind waiting writes, unless no other flush runs.
+    /// - Runs that land before it starts share its fsync. Runs that land during it
+    ///   go in its next pass, which queues behind other files' flushes, so one busy
+    ///   file can't hold theirs back.
     fn queue_flush(self: &Arc<Self>, store: &Arc<DiskCacheStore>) {
-        // No new blocks, or a queued or running flush will pick them up.
+        // No new blocks, a queued or running flush will pick them up, or the
+        // source stopped indexing the file, so a flush would only return. A
+        // flush already queued when it stopped checks `retired` itself.
         if !self.dirty.load(Ordering::SeqCst)
+            || self.retired.load(Ordering::Acquire)
             || self.flushing.load(Ordering::SeqCst)
             || self.flush_queued.swap(true, Ordering::SeqCst)
         {
             return;
         }
         let flush = PendingFlush::new(self);
-        drop(on_block_writer(store, move || {
+        let requeue = Arc::clone(store);
+        drop(on_block_writer(store, JobKind::Flush, move || {
             #[cfg(test)]
             flush.0.queued_flush_stall.wait_while_held();
             flush.0.flush_queued.store(false, Ordering::SeqCst);
-            flush.0.flush_index();
+            if flush.0.flush_once() {
+                flush.0.queue_flush(&requeue);
+            }
         }));
     }
 
-    /// Fsyncs the block file, then writes the index of the blocks marked filled.
-    /// Blocking: runs once a queued flush has its block writer (see
-    /// [`Self::queue_flush`]), or in `Drop`.
-    /// - One flush runs per source. A call that finds one running returns at
-    ///   once; the running one covers its blocks.
-    /// - If blocks were marked during the fsync, the running flush goes again.
-    /// - A failed fsync leaves the blocks for the next flush, or for Drop.
-    fn flush_index(&self) {
+    /// One flush pass: fsyncs the block file, then saves the index of the blocks
+    /// marked filled. Blocking; runs on a block writer.
+    /// - Returns `true` if it synced. The caller then checks for blocks marked
+    ///   during the fsync.
+    /// - One pass runs per source at a time. A call that finds one running
+    ///   returns `false`; the running pass covers its blocks.
+    /// - A failed fsync stops this source indexing the file; a later open
+    ///   fetches the blocks the last index misses.
+    /// - A pass that panics leaves its blocks for the next flush.
+    fn flush_once(&self) -> bool {
         let Some(bf) = self.created_block_file() else {
-            return;
+            return false;
         };
-        if self.retired.load(Ordering::Acquire) {
-            return;
+        if !self.dirty.load(Ordering::SeqCst) {
+            return false;
         }
+        #[cfg(test)]
+        self.pass_stall.wait_while_held();
+        let Some(_pass) = FlushPass::start(self) else {
+            return false;
+        };
 
-        while self.dirty.load(Ordering::SeqCst) {
-            if self.flushing.swap(true, Ordering::SeqCst) {
-                return;
-            }
-
-            // The file was evicted, erased or replaced at its path: its blocks can
-            // never be indexed, so nothing is left to flush.
-            if !self.path_names(bf) {
-                self.dirty.store(false, Ordering::SeqCst);
-                self.flushing.store(false, Ordering::SeqCst);
-                return;
-            }
-
-            // Clear the flag before reading the bitmap: a block marked after this
-            // sets it again, and the loop runs once more.
+        // Nothing is left to flush if the source stopped indexing the file, or
+        // the file was evicted, erased or replaced at its path. `retired` is read
+        // only now, holding `flushing`: a pass that waited here while another's
+        // fsync failed must see it.
+        if self.retired.load(Ordering::Acquire) || !self.path_names(bf) {
             self.dirty.store(false, Ordering::SeqCst);
-            let snapshot = self.snapshot_index(bf);
-            #[cfg(test)]
-            self.fsync_stall.wait_while_held();
-            let synced = bf.file.sync_data().is_ok();
-            #[cfg(test)]
-            self.syncs.fetch_add(1, Ordering::AcqRel);
-
-            if synced {
-                self.persist_idx(bf, &snapshot);
-            } else {
-                // Keep the flag set so the next flush retries, instead of looping
-                // on a failing disk.
-                self.dirty.store(true, Ordering::SeqCst);
-            }
-
-            self.flushing.store(false, Ordering::SeqCst);
-
-            if !synced {
-                return;
-            }
+            return false;
         }
+
+        // Clear the flag before reading the bitmap: a block marked after this
+        // sets it again, for another pass.
+        self.dirty.store(false, Ordering::SeqCst);
+        let snapshot = self.snapshot_index(bf);
+        #[cfg(test)]
+        self.fsync_stall.wait_while_held();
+        #[cfg(test)]
+        let fault = self
+            .next_fsync_fault
+            .lock()
+            .expect("fsync fault poisoned")
+            .take();
+        #[cfg(test)]
+        if matches!(fault, Some(FsyncFault::Panic)) {
+            panic!("a test made this fsync panic");
+        }
+        let fsync = bf.file.sync_data();
+        #[cfg(test)]
+        let fsync = if matches!(fault, Some(FsyncFault::Fail)) {
+            Err(io::Error::other("a test failed this fsync"))
+        } else {
+            fsync
+        };
+        if let Err(error) = &fsync {
+            // The file is no longer indexed: a later open fetches the blocks
+            // the index misses, so a disk failing every fsync shows here,
+            // not as a quiet slowdown.
+            warn!(
+                target: "infino::cache",
+                uri = %self.uri.0,
+                %error,
+                "block file fsync failed; no longer indexing it"
+            );
+        }
+        let synced = fsync.is_ok();
+        #[cfg(test)]
+        self.syncs.fetch_add(1, Ordering::AcqRel);
+
+        if !synced {
+            // Stop indexing the file: a retried fsync can succeed although
+            // the failed writes never reached the disk, and its index would
+            // name them.
+            self.retired.store(true, Ordering::Release);
+            return false;
+        }
+        self.persist_idx(bf, &snapshot);
+        true
     }
 
     /// Splits blocks `[b0, b1]` into stretches by where their bytes are. Each
@@ -2090,17 +2148,22 @@ impl BlockCachedSource {
     }
 
     /// Holds this source's block-file writes until the returned guard drops, so a
-    /// test can look at a run before it is written. The guard lets them go even
-    /// if an assert fails, so a failing test can't hang.
+    /// test can look at a run before it is written.
     #[cfg(test)]
-    pub(crate) fn stall_writes(&self) -> StallGuard<'_> {
+    pub(crate) fn stall_writes(&self) -> StallGuard {
         self.write_stall.hold()
+    }
+
+    /// Makes the next fsync of this source's block file `fault`.
+    #[cfg(test)]
+    fn fault_next_fsync(&self, fault: FsyncFault) {
+        *self.next_fsync_fault.lock().expect("fsync fault poisoned") = Some(fault);
     }
 
     /// Holds this source's queued flushes, once they have their block writer,
     /// until the guard drops.
     #[cfg(test)]
-    pub(crate) fn stall_queued_flushes(&self) -> StallGuard<'_> {
+    pub(crate) fn stall_queued_flushes(&self) -> StallGuard {
         self.queued_flush_stall.hold()
     }
 
@@ -2224,63 +2287,6 @@ impl BlockCachedSource {
     }
 }
 
-/// Where a test holds a source's writes or flushes; see
-/// [`BlockCachedSource::stall_writes`].
-#[cfg(test)]
-#[derive(Default)]
-struct Stall {
-    state: Mutex<StallState>,
-    resume: Condvar,
-}
-
-/// Whether a [`Stall`] holds, and how many wait there.
-#[cfg(test)]
-#[derive(Default)]
-struct StallState {
-    on: bool,
-    waiting: usize,
-}
-
-#[cfg(test)]
-impl Stall {
-    /// Holds whatever reaches the stall until the guard drops.
-    fn hold(&self) -> StallGuard<'_> {
-        self.state.lock().expect("stall poisoned").on = true;
-        StallGuard(self)
-    }
-
-    /// Blocks while the stall is held.
-    fn wait_while_held(&self) {
-        let mut state = self.state.lock().expect("stall poisoned");
-        state.waiting += 1;
-        while state.on {
-            state = self.resume.wait(state).expect("stall poisoned");
-        }
-        state.waiting -= 1;
-    }
-}
-
-/// Lets a [`Stall`] go on drop, even when an assert fails, so a failing test
-/// can't hang.
-#[cfg(test)]
-pub(crate) struct StallGuard<'a>(&'a Stall);
-
-#[cfg(test)]
-impl StallGuard<'_> {
-    /// How many wait at the stall now.
-    pub(crate) fn waiting(&self) -> usize {
-        self.0.state.lock().expect("stall poisoned").waiting
-    }
-}
-
-#[cfg(test)]
-impl Drop for StallGuard<'_> {
-    fn drop(&mut self) {
-        self.0.state.lock().expect("stall poisoned").on = false;
-        self.0.resume.notify_all();
-    }
-}
-
 /// The index of the block file with inode `ino`: [`IDX_MAGIC`], the block size,
 /// the inode, then the filled-block bitmap.
 pub(super) fn serialize_index(bitmap: &RoaringBitmap, ino: u64) -> Vec<u8> {
@@ -2332,9 +2338,6 @@ pub(super) fn indexed_filled_bytes(
 
 impl Drop for BlockCachedSource {
     fn drop(&mut self) {
-        // Every queued write and flush holds the source, so none runs now. This
-        // only retries a failed fsync.
-        self.flush_index();
         // Release accounted bytes only; the file and index persist for adoption.
         if self.owns_accounting
             && let Some(store) = self.store.upgrade()
@@ -2568,7 +2571,8 @@ mod tests {
     use futures::{FutureExt, poll};
     use tempfile::tempdir;
     use tokio::{
-        sync::{Notify, OwnedSemaphorePermit},
+        spawn,
+        sync::Notify,
         time::{Instant, advance, sleep, timeout},
     };
 
@@ -2578,12 +2582,13 @@ mod tests {
         supertable::reader_cache::{
             ColdFetchMode, DiskCacheConfig, LruPolicy,
             disk::{
-                BLOCK_WRITERS,
+                block_writers::BLOCK_WRITERS,
                 test_support::{
                     OLDER_BUILD_BLOCK_BYTES, WAIT_UNTIL_POLL, unstamped_index, wait_until,
                 },
             },
         },
+        test_helpers::child_process::in_child_process,
     };
 
     /// An inode for indexes no test file backs.
@@ -2595,6 +2600,16 @@ mod tests {
 
     /// How long a test waits to see that something does not happen.
     const STAYS_PUT: Duration = Duration::from_millis(50);
+
+    /// How long a block write may take while every worker of the query runtime
+    /// is busy. Short: the write needs no worker, so it takes milliseconds.
+    const BUSY_RUNTIME_WRITE_DEADLINE: Duration = Duration::from_secs(2);
+
+    /// What a test's block write returns, to see it come back.
+    const WRITE_RESULT: u32 = 7;
+
+    /// Set in the child process that runs the busy-runtime test alone.
+    const BUSY_RUNTIME_CHILD_ENV: &str = "INFINO_TEST_BUSY_RUNTIME_WRITE_CHILD";
 
     /// Blocks until `cond` holds, failing with `what` after [`NO_WAIT_DEADLINE`]
     /// of real time. For tests on a paused clock waiting on work on the I/O
@@ -2780,7 +2795,7 @@ mod tests {
         assert_eq!(inner.calls(), 1);
 
         // Accounting = 3 whole units (0..=2), not the object size.
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let expected = 3 * UNIT;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), expected);
         assert_eq!(store.stats().current_bytes, expected);
@@ -2788,7 +2803,7 @@ mod tests {
         // Touch the trailing partial block: its length is size - 3 units.
         let tail_start = 3 * UNIT + 10;
         let t = src.range(tail_start, 50).await.expect("tail block read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(
             t,
             inner
@@ -2839,7 +2854,7 @@ mod tests {
         let start = 100u64;
         let len = 2 * UNIT + 500;
         let first = src1.range(start, len).await.expect("gen1 read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(inner1.calls(), 1);
         let filled = src1.filled_bytes_handle().load(Ordering::Acquire);
 
@@ -2894,7 +2909,7 @@ mod tests {
             .range(100, 2 * CACHE_BLOCK_BYTES + 500)
             .await
             .expect("gen1");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
         drop(src1);
 
@@ -2999,7 +3014,7 @@ mod tests {
         let len = 2 * CACHE_BLOCK_BYTES + 500;
         let want = inner_a.blob.slice(start as usize..(start + len) as usize);
         let a_first = a.range(start, len).await.expect("A first read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(a_first, want, "A reads correct bytes before the collision");
         assert_eq!(inner_a.calls(), 1, "A's blocks are on the shared file");
 
@@ -3023,7 +3038,7 @@ mod tests {
             .range(tail, 50)
             .await
             .expect("B read (truncates shared file)");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         // A re-reads the range it already cached. Its bitmap still says filled,
         // so it serves from the now-truncated shared file.
@@ -3102,7 +3117,7 @@ mod tests {
         // A's write runs now and writes its {0} bitmap. WITHOUT the inode fence
         // this renames {0} onto `.blocks.idx`, which now names Y (block 0 = hole).
         drop(a_stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         drop(a);
         assert_eq!(
             fs::read(&idx_path).expect("index"),
@@ -3125,40 +3140,6 @@ mod tests {
             d_read, want,
             "D must serve real bytes, not zeros from a successor inode's hole \
              claimed by a dropped generation's stale bitmap"
-        );
-    }
-
-    /// A source whose file a record took over, still owing an index write (an earlier fsync
-    /// failed), dropped after a newer source adopted the file and wrote its own index.
-    /// This test pins that a retired source leaves the newer index in place.
-    #[tokio::test]
-    async fn a_retired_source_leaves_the_index_alone_when_it_drops() {
-        const OBJ: usize = 4 * CACHE_BLOCK_BYTES as usize + 1000;
-        let dir = tempdir().expect("tempdir");
-        let store = test_store(dir.path(), u64::MAX);
-        let uri = SuperfileUri::new_v4();
-        let inner = Arc::new(CountingSource::new(OBJ));
-        let old = BlockCachedSource::new(
-            Arc::clone(&inner) as Arc<dyn LazyByteSource>,
-            Arc::downgrade(&store),
-            uri,
-            dir.path().join("retired.blocks"),
-        );
-        store.install_block_entry_for_test(uri, Arc::clone(&old));
-        let _ = old.range(100, 50).await.expect("fill");
-        store.block_writes_settled().await;
-        let idx_path = old.idx_path();
-        wait_until(|| idx_path.exists(), "the index is written").await;
-        store.remove_block_entry_for_test(&uri);
-
-        let _ = old.retire(old.filled_bytes_handle().load(Ordering::Acquire));
-        fs::write(&idx_path, b"newer").expect("a newer source's index");
-        old.dirty.store(true, Ordering::SeqCst);
-        drop(old);
-        assert_eq!(
-            fs::read(&idx_path).expect("index"),
-            b"newer",
-            "left in place"
         );
     }
 
@@ -3344,7 +3325,7 @@ mod tests {
         src.prefetch(hole.0, hole.1, b, 2)
             .await
             .expect("first prefetch");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let idx = src.idx_path();
         assert!(idx.exists(), "first prefetch writes the index");
         fs::remove_file(&idx).expect("remove index");
@@ -3353,7 +3334,7 @@ mod tests {
         src.prefetch(hole.0, hole.1, b, 2)
             .await
             .expect("second prefetch");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(inner.calls(), calls, "nothing left to fetch");
         assert!(
             !idx.exists(),
@@ -3525,7 +3506,7 @@ mod tests {
         src.prefetch(0, FILLED_BYTES, GROUP, 2)
             .await
             .expect("prefetch");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(0, (FILLED_BYTES / CACHE_BLOCK_BYTES) as u32 - 1));
         assert!(!mapped(&src), "filling does not map the file");
         (uri, inner, src)
@@ -3597,7 +3578,7 @@ mod tests {
             "the blocks it touches, no more"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -3615,7 +3596,7 @@ mod tests {
         let before = inner.fetched_bytes();
         let _ = src.range(4 * b + 10, 100).await.expect("read block 4");
         assert_eq!(inner.fetched_bytes() - before, MIN_GET_BYTES, "one window");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(1, 8), "three blocks behind it, four ahead");
         for block in 1..=8 {
             let start = block * b + 10;
@@ -3629,7 +3610,7 @@ mod tests {
         let _ = src.range(10, 100).await.expect("past the window");
         assert_eq!(inner.calls(), 3, "and nothing past it");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -3643,7 +3624,7 @@ mod tests {
         let (uri, inner, src) = layout_source(dir.path(), &store, 4 * GROUP as usize, None);
 
         let _ = src.range(4 * b + 10, 100).await.expect("first read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(
             src.all_filled(4, 11),
             "the first read's window starts at it"
@@ -3653,12 +3634,12 @@ mod tests {
             .range(14 * b + 10, 100)
             .await
             .expect("a read further on");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(14, 21), "a later miss ahead, the same");
         assert!(!src.all_filled(12, 13), "nothing behind it either");
         assert_eq!(inner.fetched_bytes(), 2 * MIN_GET_BYTES);
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -3673,7 +3654,7 @@ mod tests {
         let (uri, inner, src) = layout_source(dir.path(), &store, 4 * GROUP as usize, None);
 
         let _ = src.range(10, 100).await.expect("read blocks 0 to 7");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let bf = src.block_file().expect("block file");
         bf.file
             .write_all_at(&inner.blob[24 * b as usize..32 * b as usize], 24 * b)
@@ -3695,7 +3676,7 @@ mod tests {
             .range(10 * b + 10, 100)
             .await
             .expect("a read further on");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(10, 17), "its window still goes ahead");
         assert!(!src.all_filled(8, 9), "nothing behind it");
 
@@ -3713,7 +3694,7 @@ mod tests {
         let (uri, _inner, src) = layout_source(dir.path(), &store, 4 * GROUP as usize, None);
 
         let _ = src.range(10, 100).await.expect("read blocks 0 to 7");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         // Other readers of the file end far ahead, more of them than there
         // are read-end slots.
         for _ in 0..READ_ENDS {
@@ -3722,7 +3703,7 @@ mod tests {
         // This reader reads blocks 8 and 9 from memory.
         src.note_read(8 * b, 2 * b);
         let _ = src.range(10 * b + 10, 100).await.expect("its next read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(10, 17), "its window goes ahead");
         assert!(!src.all_filled(8, 9), "nothing behind it");
 
@@ -3745,7 +3726,7 @@ mod tests {
         assert!(!src.is_local(8 * b, b), "block 8 was never read");
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -3762,12 +3743,12 @@ mod tests {
             .range(5 * b + 10, 100)
             .await
             .expect("fetch blocks 5 to 12");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let before = inner.fetched_bytes();
         let _ = src.range(10, 100).await.expect("read block 0");
         assert_eq!(inner.fetched_bytes() - before, 5 * b, "blocks 0 to 4 only");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -3790,7 +3771,7 @@ mod tests {
         assert_eq!(inner.fetched_bytes() - before, 5 * b, "blocks 0 to 4 only");
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -3811,12 +3792,12 @@ mod tests {
             b + 100,
             "block 2 to the end, nothing behind"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), b + 100);
         assert_eq!(store.stats().current_bytes, b + 100);
         let _ = src.range(b + 10, 100).await.expect("read block 1");
         assert_eq!(inner.fetched_bytes(), size, "then blocks 0 and 1");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(store.stats().current_bytes, size);
 
         store.remove_block_entry_for_test(&uri);
@@ -3855,7 +3836,7 @@ mod tests {
         assert_eq!(two.expect("second read"), at(9 * b + 10));
         assert_eq!(inner.inner.calls(), 1, "one GET for both reads");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let window = u64::from(MIN_GET_BLOCKS) * b;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), window);
         assert_eq!(
@@ -3898,7 +3879,7 @@ mod tests {
             "served from the group, before and after the first read"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -3921,7 +3902,7 @@ mod tests {
         assert_eq!(blocks.reach(&read), GROUP..2 * GROUP);
         let _ = src.range(read.start, 100).await.expect("read");
         assert_eq!(inner.fetched_bytes(), GROUP, "the group its reach names");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
 
         let (uri, _, src) = layout_source(dir.path(), &store, 4 * GROUP as usize, None);
@@ -3970,7 +3951,7 @@ mod tests {
                     inner.fetched_bytes(),
                     blocks.download_len(&read)
                 );
-                store.block_writes_settled().await;
+                store.block_jobs_settled().await;
                 store.remove_block_entry_for_test(&uri);
             }
         }
@@ -3993,7 +3974,7 @@ mod tests {
 
         let _ = src.range(GROUP - 100, 50).await.expect("read outside");
         let _ = src.range(3 * GROUP - 100, 50).await.expect("read inside");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let last_of = |group: u32| (group + 1) * per_group - 1;
         assert!(
             src.all_filled(last_of(0), last_of(0) + MIN_GET_BLOCKS - 1),
@@ -4037,7 +4018,7 @@ mod tests {
             .expect("read the region");
         assert_eq!(inner.calls(), 1, "the region's part of the group is local");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4060,7 +4041,7 @@ mod tests {
             .await
             .expect("read before");
         assert_eq!(inner.fetched_bytes(), 2 * b, "up to the region");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let region_first = (2 * GROUP / b) as u32;
         assert!(
             !src.all_filled(region_first, region_first),
@@ -4072,7 +4053,7 @@ mod tests {
             .expect("read the region");
         assert_eq!(inner.fetched_bytes(), 2 * b + GROUP, "then a whole group");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4106,7 +4087,7 @@ mod tests {
             .await
             .expect("read before the hole");
         assert_eq!(inner.fetched_bytes(), 6 * b, "blocks 13 to 18");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let _ = src
             .range(17 * b + 10, 600)
             .await
@@ -4122,7 +4103,7 @@ mod tests {
             "the group's other five blocks"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4141,7 +4122,7 @@ mod tests {
             .range(GROUP - b + 10, 100)
             .await
             .expect("read before the hole");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let read_block = (GROUP / b) as u32 - 1;
         assert!(
             src.all_filled(read_block, read_block + MIN_GET_BLOCKS - 1),
@@ -4195,7 +4176,7 @@ mod tests {
         assert_eq!(inner.calls(), 1, "one GET for the group");
         assert_eq!(inner.fetched_bytes(), GROUP);
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4224,7 +4205,7 @@ mod tests {
             "the region's group is filled whole or not at all ({filled} blocks)"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4261,7 +4242,7 @@ mod tests {
             inner.calls()
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4289,7 +4270,7 @@ mod tests {
             "eight reads in reverse: the first read's GET, then two"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4304,7 +4285,7 @@ mod tests {
         let (uri, inner, src) = layout_source(dir.path(), &store, 4 * GROUP as usize, None);
 
         let _ = src.range(GROUP + 3 * b, 100).await.expect("sparse read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         for block in 8..24 {
             let _ = src.range(block * b + 10, 1000).await.expect("scan");
         }
@@ -4314,7 +4295,7 @@ mod tests {
             "the sparse read's window, the blocks before it, then one more"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4348,7 +4329,7 @@ mod tests {
         );
         assert_eq!(inner.fetched_bytes(), (1 + row_groups) * MIN_GET_BYTES);
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4378,7 +4359,7 @@ mod tests {
             .expect("read past the stretch");
         assert_eq!(inner.calls(), 1, "already local");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4404,7 +4385,7 @@ mod tests {
             "block 0 only, not through six cached"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4446,7 +4427,7 @@ mod tests {
             "nothing behind any read: partition 1's second column c stops at partition 2's window"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4469,7 +4450,7 @@ mod tests {
             b,
             "a forward read: just the last block"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let _ = src
             .range(2 * GROUP - 3 * b + 10, 100)
             .await
@@ -4482,7 +4463,7 @@ mod tests {
         let _ = src.range(GROUP + 10, 100).await.expect("read its start");
         assert_eq!(inner.calls(), 2, "already local");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4510,7 +4491,7 @@ mod tests {
         assert_eq!(got, inner.blob.slice(0..2 * GROUP as usize));
         assert_eq!(inner.calls(), 2, "one GET per group");
         assert_eq!(inner.fetched_bytes(), 2 * GROUP, "no group fetched twice");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(
             src.all_filled(0, 2 * ALIGNED_GET_BLOCKS - 1),
             "both groups cached"
@@ -4541,7 +4522,7 @@ mod tests {
             "a range across a chunk-size line, one GET"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4567,7 +4548,7 @@ mod tests {
             .expect("prefetch");
         assert_eq!(inner.calls(), 1, "one chunk, as with 512 KiB blocks");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4599,11 +4580,11 @@ mod tests {
             MIN_GET_BYTES,
             "a whole window, shifted back from the region"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let region_first = (2 * GROUP / b) as u32;
         assert!(src.all_filled(region_first - MIN_GET_BLOCKS, region_first - 1));
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4625,7 +4606,7 @@ mod tests {
             .range(GROUP - b + 10, 2 * b)
             .await
             .expect("read across the hole's start");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let read_block = (GROUP / b) as u32 - 1;
         assert!(
             src.all_filled(read_block, read_block + MIN_GET_BLOCKS - 1),
@@ -4661,7 +4642,7 @@ mod tests {
             "the last, partial group"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -4760,7 +4741,7 @@ mod tests {
 
         let older = generation(&Arc::new(CountingSource::new(size as usize)));
         let _ = older.range(0, size).await.expect("fill the file");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let idx = older.idx_path();
         store.remove_block_entry_for_test(&uri);
         drop(older);
@@ -4771,7 +4752,7 @@ mod tests {
         let got = later.range(10, 100).await.expect("read block 0");
         assert_eq!(got, inner.blob.slice(10..110));
         assert_eq!(inner.calls(), 1, "not adopted, so fetched again");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let ino = fs::metadata(&path).expect("block file").ino();
         let (bitmap, _) = indexed_filled_bytes(size, &fs::read(&idx).expect("index"), ino)
             .expect("indexed in this build's format");
@@ -4796,7 +4777,7 @@ mod tests {
         // The older generation fills the head of the file and indexes it.
         let older = generation(&Arc::new(CountingSource::new(size as usize)));
         let _ = older.range(0, 100).await.expect("fill the head");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let idx = older.idx_path();
         let older_index = fs::read(&idx).expect("older index");
         // The older generation still holds its file when it renames, so the newer
@@ -4810,7 +4791,7 @@ mod tests {
         fs::remove_file(&idx).expect("unlink index");
         let newer = generation(&Arc::new(CountingSource::new(size as usize)));
         let _ = newer.range(3 * UNIT, 100).await.expect("fill the tail");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
         drop(newer);
         drop(older_file);
@@ -4891,7 +4872,7 @@ mod tests {
             &Arc::new(CountingSource::new(size as usize)),
         );
         let _ = older.range(0, 100).await.expect("fill block 0");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
 
         // A newer generation replaces the file at the path.
@@ -4933,7 +4914,7 @@ mod tests {
             &Arc::new(CountingSource::new(size as usize)),
         );
         let _ = older.range(0, 100).await.expect("fill block 0");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
         store.retain_block_file(&uri, &older, None);
         drop(older);
@@ -4948,7 +4929,7 @@ mod tests {
         let later = generation_at(&store, uri, &path, &inner);
         let _ = later.range(0, 100).await.expect("read block 0");
         assert_eq!(inner.calls(), 1, "not adopted");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(
             store.stats().current_bytes,
             later.filled_bytes_handle().load(Ordering::Acquire),
@@ -5081,7 +5062,7 @@ mod tests {
         );
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), 3 * b);
         assert_eq!(store.stats().current_bytes, 3 * b);
         assert_eq!(store.write_behind_in_use(), 0);
@@ -5126,7 +5107,7 @@ mod tests {
         }
         assert_eq!(stall.waiting(), 1, "one flush queued for {RUNS} runs");
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         assert_eq!(
             src.syncs.load(Ordering::Acquire),
@@ -5141,7 +5122,7 @@ mod tests {
     async fn runs_that_land_during_an_fsync_get_one_more_pass() {
         // Runs 1 to 7 land while run 0's flush is in its fsync.
         //  - they are not in that fsync's snapshot, and queue no flush.
-        //  - the running flush goes once more and indexes them: 2 fsyncs.
+        //  - the flush queues itself once more and indexes them: 2 fsyncs.
         // This test pins the second pass.
         let b = CACHE_BLOCK_BYTES;
         let dir = tempdir().expect("tempdir");
@@ -5166,7 +5147,7 @@ mod tests {
         assert_eq!(queued.waiting(), 0, "the running flush covers them");
         drop(queued);
         drop(in_fsync);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         assert_eq!(
             src.syncs.load(Ordering::Acquire),
@@ -5194,10 +5175,166 @@ mod tests {
         fs::remove_file(&src.path).expect("unlink the block file");
         fs::write(&src.path, b"a newer generation").expect("recreate the path");
         drop(in_fsync);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         assert_eq!(src.syncs.load(Ordering::Acquire), 1);
         assert!(!src.idx_path().exists(), "no index for the newer file");
+        store.remove_block_entry_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fsync_stops_the_file_being_indexed() {
+        // Block 0's fsync fails, then block 1 lands.
+        //  - a retried fsync can succeed although block 0's writes never
+        //    reached the disk.
+        //  - so block 1's flush must not write an index, which would name block 0;
+        //    the source queues no flush for it at all.
+        // This test pins that a failed fsync stops the file being indexed, and
+        // that the source then queues no flush for later runs.
+        let b = CACHE_BLOCK_BYTES;
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let (uri, _inner, src) = counting_source(dir.path(), &store, 2 * b as usize);
+
+        src.fault_next_fsync(FsyncFault::Fail);
+        src.prefetch(0, b, b, 1).await.expect("prefetch block 0");
+        store.block_jobs_settled().await;
+        // Hold any flush block 1 queues, so it shows as pending.
+        let queued = src.queued_flush_stall.hold();
+        src.prefetch(b, b, b, 1).await.expect("prefetch block 1");
+        assert_eq!(
+            src.pending_flushes.load(Ordering::SeqCst),
+            0,
+            "a source no longer indexing its file queues no flush"
+        );
+        drop(queued);
+        store.block_jobs_settled().await;
+
+        assert!(!src.idx_path().exists(), "no index written");
+        assert_eq!(
+            src.syncs.load(Ordering::Acquire),
+            1,
+            "no fsync after it failed"
+        );
+        store.remove_block_entry_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fsync_leaves_the_index_already_on_disk_as_it_was() {
+        // Block 0 is indexed; block 1's fsync then fails; block 2 lands after.
+        //  - the index on disk still names block 0 only: block 1 may not be on
+        //    disk, and block 2 is not indexed either, since the source stopped
+        //    indexing the file.
+        // This test pins that a failed fsync keeps the existing index valid.
+        let b = CACHE_BLOCK_BYTES;
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let (uri, _inner, src) = counting_source(dir.path(), &store, 3 * b as usize);
+        src.prefetch(0, b, b, 1).await.expect("prefetch block 0");
+        store.block_jobs_settled().await;
+        let (idx, path) = (src.idx_path(), src.path.clone());
+        assert_indexed(&path, &idx, 3 * b, 0..1);
+
+        src.fault_next_fsync(FsyncFault::Fail);
+        src.prefetch(b, b, b, 1).await.expect("prefetch block 1");
+        store.block_jobs_settled().await;
+        src.prefetch(2 * b, b, b, 1)
+            .await
+            .expect("prefetch block 2");
+        store.block_jobs_settled().await;
+
+        assert_indexed(&path, &idx, 3 * b, 0..1);
+        store.remove_block_entry_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn a_pass_waiting_while_another_fsync_fails_writes_no_index() {
+        // Pass 1 is in its fsync, which will fail. Block 1 lands meanwhile, and
+        // pass 2 stops just before it takes `flushing`.
+        //  - pass 1's failed fsync stops the source indexing the file.
+        //  - pass 2 then runs alone, and must not write an index naming block 0.
+        // This test pins that a pass checks `retired` once it runs alone.
+        let b = CACHE_BLOCK_BYTES;
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let (uri, _inner, src) = counting_source(dir.path(), &store, 2 * b as usize);
+
+        src.fault_next_fsync(FsyncFault::Fail);
+        let in_fsync = src.fsync_stall.hold();
+        src.prefetch(0, b, b, 1).await.expect("prefetch block 0");
+        wait_until(|| in_fsync.waiting() == 1, "pass 1's fsync").await;
+        src.prefetch(b, b, b, 1).await.expect("prefetch block 1");
+
+        let before_swap = src.pass_stall.hold();
+        let pass_two = thread::spawn({
+            let src = Arc::clone(&src);
+            move || src.flush_once()
+        });
+        wait_until(|| before_swap.waiting() == 1, "pass 2").await;
+        drop(in_fsync);
+        store.block_jobs_settled().await;
+        drop(before_swap);
+        pass_two.join().expect("pass 2");
+
+        assert!(!src.idx_path().exists(), "no index names block 0");
+        assert_eq!(
+            src.syncs.load(Ordering::Acquire),
+            1,
+            "pass 2 does not fsync"
+        );
+        store.remove_block_entry_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn a_flush_that_finds_one_running_leaves_its_flag_set() {
+        // Pass 1 waits in its fsync, holding `flushing`. Block 1 lands, and a
+        // second caller flushes.
+        //  - the second caller finds pass 1 running and returns.
+        //  - it must leave `flushing` set: clearing it would let a third pass
+        //    run beside pass 1.
+        // This test pins that a pass that is not started changes no flag.
+        let b = CACHE_BLOCK_BYTES;
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let (uri, _inner, src) = counting_source(dir.path(), &store, 2 * b as usize);
+
+        let in_fsync = src.fsync_stall.hold();
+        src.prefetch(0, b, b, 1).await.expect("prefetch block 0");
+        wait_until(|| in_fsync.waiting() == 1, "pass 1's fsync").await;
+        src.prefetch(b, b, b, 1).await.expect("prefetch block 1");
+
+        src.flush_once();
+        assert!(
+            src.flushing.load(Ordering::SeqCst),
+            "pass 1 still holds `flushing`"
+        );
+        drop(in_fsync);
+        store.block_jobs_settled().await;
+        assert_indexed(&src.path, &src.idx_path(), 2 * b, 0..2);
+        store.remove_block_entry_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn a_flush_runs_again_after_one_panics() {
+        // Block 0's flush panics in its fsync.
+        //  - the panic must not leave the file marked as flushing.
+        //  - the next flush still indexes block 0.
+        // This test pins the flush pass guard.
+        let b = CACHE_BLOCK_BYTES;
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let (uri, _inner, src) = counting_source(dir.path(), &store, 2 * b as usize);
+
+        src.fault_next_fsync(FsyncFault::Panic);
+        src.prefetch(0, b, b, 1).await.expect("prefetch");
+        store.block_jobs_settled().await;
+        assert!(
+            !src.idx_path().exists(),
+            "the panicked flush wrote no index"
+        );
+
+        src.flush_once();
+        assert_indexed(&src.path, &src.idx_path(), 2 * b, 0..1);
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -5217,27 +5354,29 @@ mod tests {
     async fn land_block_zero_behind_held_writers(
         store: &Arc<DiskCacheStore>,
         src: &Arc<BlockCachedSource>,
-    ) -> Vec<OwnedSemaphorePermit> {
+    ) -> [StallGuard; 3] {
         let b = CACHE_BLOCK_BYTES;
-        let mut writers = Vec::new();
-        for _ in 1..BLOCK_WRITERS {
-            writers.push(store.block_writer().await);
-        }
+        let others = store.hold_block_writers(JobKind::Write, BLOCK_WRITERS - 2);
+        // A running flush, so the flush this write queues waits behind writes.
+        let running_flush = store.hold_block_writers(JobKind::Flush, 1);
         let stall = src.stall_writes();
-        let prefetch = tokio::spawn({
+        let prefetch = spawn({
             let src = Arc::clone(src);
             async move { src.prefetch(0, b, b, 1).await }
         });
         wait_until(|| stall.waiting() == 1, "the write").await;
-        let mut last = pin!(store.block_writer());
-        assert!(
-            poll!(last.as_mut()).is_pending(),
-            "the write holds the last writer"
-        );
+        // Queued while the write runs on the last writer: that writer takes it
+        // next, ahead of the flush the write queues as it lands.
+        let last = store.hold_block_writers(JobKind::Write, 1);
         drop(stall);
-        writers.push(last.await);
         prefetch.await.expect("prefetch task").expect("prefetch");
-        writers
+        assert_eq!(
+            src.pending_flushes.load(Ordering::SeqCst),
+            1,
+            "the flush waits"
+        );
+        assert_eq!(src.syncs.load(Ordering::Acquire), 0, "nothing synced yet");
+        [others, running_flush, last]
     }
 
     #[tokio::test]
@@ -5254,7 +5393,7 @@ mod tests {
         // Eviction unlinks the block file and its index.
         fs::remove_file(&src.path).expect("unlink the block file");
         drop(writers);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         assert_eq!(src.syncs.load(Ordering::Acquire), 0, "no fsync");
         assert!(!src.idx_path().exists(), "no index");
@@ -5264,9 +5403,9 @@ mod tests {
     #[tokio::test]
     async fn a_source_let_go_while_its_flush_waits_flushes_on_a_writer() {
         // The cache lets the source go while its flush waits for a writer.
-        //  - the queued flush keeps it alive, so nothing fsyncs on this thread.
+        //  - the queued flush keeps it alive, so block 0 is still indexed.
         //  - the flush then runs on a writer, indexes block 0, and lets it go.
-        // This test pins where the fsync runs.
+        // This test pins that a queued flush outlives the cache's hold.
         let b = CACHE_BLOCK_BYTES;
         let dir = tempdir().expect("tempdir");
         let store = test_store(dir.path(), u64::MAX);
@@ -5282,17 +5421,43 @@ mod tests {
             source.upgrade().is_some(),
             "the queued flush keeps the source"
         );
-        assert!(!idx.exists(), "no fsync and index on the caller's thread");
+        assert!(!idx.exists(), "not indexed before the flush runs");
 
         drop(writers);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_indexed(&path, &idx, 2 * b, 0..1);
         assert!(source.upgrade().is_none(), "the flush lets the source go");
     }
 
-    /// A run that is never written, like one a shutting-down runtime drops,
-    /// gives everything back: its budget, its share of the cap, its entry in
-    /// `runs`. No index lists its blocks.
+    #[tokio::test]
+    async fn dropping_a_source_writes_no_index() {
+        // Block 0 is indexed; block 1 is then marked filled with no flush
+        // queued, and the source is dropped.
+        //  - dropping a source runs no flush: the index still names block 0 only.
+        // This test pins that `Drop` does no index I/O on the dropping thread.
+        let b = CACHE_BLOCK_BYTES;
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let (uri, _inner, src) = counting_source(dir.path(), &store, 2 * b as usize);
+        src.prefetch(0, b, b, 1).await.expect("prefetch block 0");
+        store.block_jobs_settled().await;
+        let (idx, path) = (src.idx_path(), src.path.clone());
+        assert_indexed(&path, &idx, 2 * b, 0..1);
+
+        src.mark_filled(2 * b, 1, 1);
+        store.remove_block_entry_for_test(&uri);
+        let source = Arc::downgrade(&src);
+        drop(src);
+        assert!(
+            source.upgrade().is_none(),
+            "the source dropped, so Drop ran"
+        );
+        assert_indexed(&path, &idx, 2 * b, 0..1);
+    }
+
+    /// A run dropped before it is queued for writing gives everything back: its
+    /// budget, its share of the cap, its entry in `runs`. No index lists its
+    /// blocks.
     #[tokio::test]
     async fn a_run_dropped_unrun_gives_everything_back() {
         let b = CACHE_BLOCK_BYTES;
@@ -5343,7 +5508,7 @@ mod tests {
         assert_eq!(got.expect("bridged read"), inner.blob.slice(100..164));
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), b);
         assert_eq!(store.stats().current_bytes, b);
         assert_eq!(
@@ -5375,7 +5540,7 @@ mod tests {
         assert_eq!(inner.calls(), 1);
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -5390,7 +5555,7 @@ mod tests {
 
         // Unit 1 filled, then unit 3 in memory behind a stalled writer.
         let _ = src.range(b, 10).await.expect("fill unit 1");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let stall = src.stall_writes();
         let _ = src.range(3 * b, 10).await.expect("unit 3 into memory");
         assert_eq!(inner.calls(), 2);
@@ -5404,7 +5569,7 @@ mod tests {
         assert_eq!(inner.calls(), 5);
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         let (b0, b1) = BlockCachedSource::block_span(start, end - start);
         assert!(src.all_filled(b0, b1), "every block of the read is cached");
         assert_eq!(
@@ -5446,7 +5611,7 @@ mod tests {
         assert_eq!(store.stats().current_bytes, b, "only one is charged");
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), b);
         assert_eq!(store.stats().current_bytes, b, "charged once");
         assert_eq!(
@@ -5484,7 +5649,7 @@ mod tests {
             .await
             .expect("the read finishes")
             .expect("read");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(!src.is_untouched(0, 64), "held");
         assert!(src.is_untouched(2 * b, b), "still cold");
         store.remove_block_entry_for_test(&uri);
@@ -5525,7 +5690,7 @@ mod tests {
         }
         assert_eq!(inner.inner.calls(), 1, "one GET for all of them");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -5556,7 +5721,7 @@ mod tests {
         assert_eq!(two.expect("second read"), inner.inner.blob.slice(10..74));
         assert_eq!(inner.inner.calls(), 1, "the first read's GET, finished");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), b);
         assert_eq!(store.stats().current_bytes, b, "cached once");
         assert_eq!(store.write_behind_in_use(), 0);
@@ -5600,7 +5765,7 @@ mod tests {
             "the parked read finds its bytes when polled",
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -5667,7 +5832,7 @@ mod tests {
         }
         assert_eq!(inner.inner.calls(), 0, "and no read GETs again");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(store.stats().current_bytes, 0, "nothing was cached");
         assert_eq!(store.write_behind_in_use(), 0);
         assert!(!src.has_runs_in_memory());
@@ -5714,7 +5879,7 @@ mod tests {
         );
         assert_eq!(inner.inner.calls(), 2, "as many GETs as without waiting");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -5761,7 +5926,7 @@ mod tests {
         );
         assert_eq!(inner.inner.calls(), 2, "one GET per window");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -5809,7 +5974,7 @@ mod tests {
             .expect("read");
         assert_eq!(read, inner.inner.blob.slice(0..10));
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(0, 2 * MIN_GET_BLOCKS - 1));
         assert_eq!(store.stats().current_bytes, 2 * b);
         store.remove_block_entry_for_test(&uri);
@@ -5856,7 +6021,7 @@ mod tests {
             "the read's GET, then the prefetch's"
         );
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(0, 0), "the prefetch filled it");
         store.release_write_behind(taken);
         store.remove_block_entry_for_test(&uri);
@@ -5885,7 +6050,7 @@ mod tests {
             .await
             .expect("a short prefetch stops quietly");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), 0);
         assert_eq!(store.stats().current_bytes, 0, "nothing stays charged");
         assert_eq!(store.write_behind_in_use(), 0);
@@ -5915,7 +6080,7 @@ mod tests {
         prefetched.expect("prefetch around the run in memory");
         assert_eq!(inner.calls(), 3, "only units 1 and 2 are fetched again");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), 3 * b);
         assert_eq!(store.stats().current_bytes, 3 * b);
         store.remove_block_entry_for_test(&uri);
@@ -5947,13 +6112,13 @@ mod tests {
 
         store.release_write_behind(taken);
         assert_eq!(src.range(0, 64).await.expect("read with room"), want);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), b);
         store.remove_block_entry_for_test(&uri);
     }
 
     /// However many runs wait, at most `BLOCK_WRITERS` writes run at once, so a
-    /// slow disk can't take every blocking thread. The rest wait as tasks.
+    /// slow disk can't take every blocking thread. The rest wait in the queue.
     #[tokio::test]
     async fn block_writes_run_at_most_block_writers_at_once() {
         let b = UNIT;
@@ -5977,12 +6142,328 @@ mod tests {
         assert_eq!(store.write_behind_in_use(), runs as u64 * b);
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(
             src.filled_bytes_handle().load(Ordering::Acquire),
             runs as u64 * b
         );
         store.remove_block_entry_for_test(&uri);
+    }
+
+    /// A block write runs while every worker of the query runtime is busy. A
+    /// scan keeps them busy for seconds, and a write that had to be polled there
+    /// would hold its run's bytes against the cap while the disk sat idle.
+    #[tokio::test]
+    async fn a_block_write_runs_while_the_query_runtime_is_busy() {
+        // The test blocks every worker of the process-wide query runtime, which
+        // tests running beside it also use, so it runs in a child process alone.
+        let path = concat!(
+            module_path!(),
+            "::a_block_write_runs_while_the_query_runtime_is_busy"
+        );
+        if !in_child_process(path, BUSY_RUNTIME_CHILD_ENV) {
+            return;
+        }
+
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let workers = shared_io_runtime().metrics().num_workers();
+        let busy = Arc::new(AtomicUsize::new(0));
+        let stall = Stall::default();
+        let held = stall.hold();
+        for _ in 0..workers {
+            let (busy, wait) = (Arc::clone(&busy), stall.waiter());
+            drop(shared_io_runtime().spawn(async move {
+                busy.fetch_add(1, Ordering::SeqCst);
+                wait();
+            }));
+        }
+        wait_until(
+            || busy.load(Ordering::SeqCst) == workers,
+            "every worker of the query runtime is busy",
+        )
+        .await;
+
+        let written = timeout(
+            BUSY_RUNTIME_WRITE_DEADLINE,
+            on_block_writer(&store, JobKind::Write, || WRITE_RESULT),
+        )
+        .await;
+        drop(held);
+        assert_eq!(
+            written
+                .expect("written while the query runtime is busy")
+                .expect("the write did not panic"),
+            WRITE_RESULT
+        );
+    }
+
+    /// A write that panics is dropped, its waiter gets an error, and the writes
+    /// queued behind it still run.
+    #[tokio::test]
+    async fn a_panicking_block_write_does_not_stop_the_queue() {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        // One writer left, so both writes below run on it, in order.
+        let others = store.hold_block_writers(JobKind::Write, BLOCK_WRITERS - 1);
+        let failed = on_block_writer(&store, JobKind::Write, || -> u32 {
+            panic_any("a failing write")
+        });
+        let next = on_block_writer(&store, JobKind::Write, || WRITE_RESULT);
+
+        let failed = timeout(NO_WAIT_DEADLINE, failed).await.expect("answered");
+        assert!(failed.is_err(), "the panic reaches its waiter as an error");
+        let next = timeout(NO_WAIT_DEADLINE, next).await.expect("answered");
+        assert_eq!(next.expect("written"), WRITE_RESULT);
+        drop(others);
+        store.block_jobs_settled().await;
+    }
+
+    /// What another flush does while the ordering tests queue theirs.
+    enum FlushBefore {
+        /// Still running, on one of the held writers.
+        Running,
+        /// Ran and ended, so it must not count as running.
+        Finished,
+    }
+
+    /// A job queued while every writer is on its way out still runs.
+    /// - every writer finds the queue empty, counts itself out in the same lock
+    ///   hold, and waits before returning.
+    /// - a write comes in: a writer is free to claim, so one starts for it.
+    /// This pins counting out where the queue is found empty.
+    #[tokio::test]
+    async fn a_job_queued_as_every_writer_exits_still_runs() {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let exits = store.stall_writer_exits();
+        for _ in 0..BLOCK_WRITERS {
+            drop(on_block_writer(&store, JobKind::Write, || ()));
+        }
+        wait_until(|| exits.waiting() == BLOCK_WRITERS, "every writer exiting").await;
+        let late = on_block_writer(&store, JobKind::Write, || WRITE_RESULT);
+        drop(exits);
+
+        let late = timeout(NO_WAIT_DEADLINE, late).await.expect("ran");
+        assert_eq!(late.expect("no panic"), WRITE_RESULT);
+        store.block_jobs_settled().await;
+    }
+
+    /// A refused start gives its claim back before its queued writer runs.
+    /// - the writer waits before taking its claim; the start is refused.
+    /// - the refusal finds the claim untaken and gives it back.
+    /// - the writer then runs, claims a writer of its own, and runs the job.
+    /// This pins giving the claim back, and a late writer claiming its own.
+    #[tokio::test]
+    async fn a_refused_start_gives_its_claim_back_to_a_late_writer() {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let starts = store.stall_writer_starts();
+        store.refuse_writer_threads(1);
+        let job = on_block_writer(&store, JobKind::Write, {
+            let store = Arc::clone(&store);
+            move || store.block_writers_running()
+        });
+        wait_until(|| starts.waiting() == 1, "the queued writer").await;
+        assert_eq!(
+            store.block_writers_running(),
+            0,
+            "the refusal gave its claim back"
+        );
+        drop(starts);
+
+        let running = timeout(NO_WAIT_DEADLINE, job).await.expect("ran");
+        assert_eq!(
+            running.expect("no panic"),
+            1,
+            "the late writer claimed its own"
+        );
+        store.block_jobs_settled().await;
+        wait_until(
+            || store.block_writers_running() == 0,
+            "the writer counted out",
+        )
+        .await;
+    }
+
+    /// A late writer that finds every writer slot taken runs nothing.
+    /// - the start is refused and gives its claim back; its writer waits.
+    /// - every slot is then taken, as busy writers would hold them.
+    /// - the writer runs, finds no slot, and exits: the job stays queued.
+    /// - once the slots free and another job comes in, a writer runs both.
+    /// This pins that a late writer never runs past [`BLOCK_WRITERS`].
+    #[tokio::test]
+    async fn a_late_writer_with_no_slot_left_runs_nothing() {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let starts = store.stall_writer_starts();
+        store.refuse_writer_threads(1);
+        let mut job = pin!(on_block_writer(&store, JobKind::Write, || WRITE_RESULT));
+        wait_until(|| starts.waiting() == 1, "the queued writer").await;
+        store.take_writer_slots(BLOCK_WRITERS);
+        drop(starts);
+        sleep(STAYS_PUT).await;
+        assert!(
+            poll!(job.as_mut()).is_pending(),
+            "the late writer ran nothing"
+        );
+
+        store.give_writer_slots(BLOCK_WRITERS);
+        let other = on_block_writer(&store, JobKind::Write, || WRITE_RESULT);
+        for done in [
+            timeout(NO_WAIT_DEADLINE, job).await.expect("ran"),
+            timeout(NO_WAIT_DEADLINE, other).await.expect("ran"),
+        ] {
+            assert_eq!(done.expect("no panic"), WRITE_RESULT);
+        }
+        store.block_jobs_settled().await;
+    }
+
+    /// A refused start whose writer already runs leaves the claim to it.
+    /// - the start is refused, and the refusal waits before giving its claim back.
+    /// - the queued writer runs meanwhile, keeps the claim and runs the job.
+    /// - the refusal then finds the claim taken and gives nothing back.
+    /// This pins that a claim goes back at most once.
+    #[tokio::test]
+    async fn a_refused_start_leaves_the_claim_to_a_writer_that_runs() {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let refusals = store.stall_refusals();
+        store.refuse_writer_threads(1);
+        let submit = thread::spawn({
+            let store = Arc::clone(&store);
+            move || {
+                on_block_writer(&store, JobKind::Write, {
+                    let running = Arc::clone(&store);
+                    move || running.block_writers_running()
+                })
+            }
+        });
+        wait_until(|| refusals.waiting() == 1, "the refusal").await;
+        wait_until(
+            || store.block_writers_running() == 0,
+            "the writer ran and counted out",
+        )
+        .await;
+        drop(refusals);
+        let job = submit.join().expect("the refusal gives nothing back");
+
+        let running = timeout(NO_WAIT_DEADLINE, job).await.expect("ran");
+        assert_eq!(running.expect("no panic"), 1, "the writer kept the claim");
+        assert_eq!(store.block_writers_running(), 0, "counted out once");
+        store.block_jobs_settled().await;
+    }
+
+    /// Queues a flush, then a write, frees one writer, and returns the order the
+    /// two ran in on it.
+    async fn order_behind_one_freed_writer(before: FlushBefore) -> Vec<&'static str> {
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let others = store.hold_block_writers(JobKind::Write, BLOCK_WRITERS - 2);
+        let third = match before {
+            FlushBefore::Running => store.hold_block_writers(JobKind::Flush, 1),
+            FlushBefore::Finished => {
+                let ended = on_block_writer(&store, JobKind::Flush, || ());
+                timeout(NO_WAIT_DEADLINE, ended)
+                    .await
+                    .expect("ran")
+                    .expect("no panic");
+                store.hold_block_writers(JobKind::Write, 1)
+            }
+        };
+        let freed = store.hold_block_writers(JobKind::Write, 1);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let record = |kind: JobKind, name: &'static str| {
+            let order = Arc::clone(&order);
+            on_block_writer(&store, kind, move || {
+                order.lock().expect("order").push(name)
+            })
+        };
+        let flush = record(JobKind::Flush, "flush");
+        let write = record(JobKind::Write, "write");
+
+        drop(freed);
+        for done in [flush, write] {
+            timeout(NO_WAIT_DEADLINE, done)
+                .await
+                .expect("ran")
+                .expect("no panic");
+        }
+        drop((others, third));
+        store.block_jobs_settled().await;
+        order.lock().expect("order").clone()
+    }
+
+    /// While a flush runs, a waiting write goes before a waiting flush, so
+    /// fsyncs don't hold the writers while runs wait to land.
+    #[tokio::test]
+    async fn a_waiting_write_goes_before_a_waiting_flush() {
+        assert_eq!(
+            order_behind_one_freed_writer(FlushBefore::Running).await,
+            ["write", "flush"]
+        );
+    }
+
+    /// With no flush running, a waiting flush goes before a waiting write, so a
+    /// steady stream of writes can't hold flushes back. Alone this also passes in
+    /// queue order; with the test above, it pins the rule.
+    #[tokio::test]
+    async fn a_flush_runs_when_none_does_despite_waiting_writes() {
+        assert_eq!(
+            order_behind_one_freed_writer(FlushBefore::Finished).await,
+            ["flush", "write"]
+        );
+    }
+
+    /// A busy file's flush makes way for other files' flushes between passes.
+    /// - its flush waits in its fsync while another of its runs lands.
+    /// - another file's run lands; its flush queues behind waiting writes.
+    /// - the busy file's fsync ends: the other file's flush runs before its next
+    ///   pass.
+    /// So one busy file can't keep other files' flushes waiting.
+    #[tokio::test]
+    async fn a_busy_files_next_pass_waits_behind_other_files_flushes() {
+        let b = CACHE_BLOCK_BYTES;
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let [busy_dir, other_dir] = ["busy", "other"].map(|name| {
+            let path = dir.path().join(name);
+            fs::create_dir(&path).expect("source dir");
+            path
+        });
+        let (busy_uri, _, busy) = counting_source(&busy_dir, &store, 2 * b as usize);
+        let (other_uri, _, other) = counting_source(&other_dir, &store, b as usize);
+        let others = store.hold_block_writers(JobKind::Write, BLOCK_WRITERS - 2);
+
+        // The busy file's flush waits in its fsync while its next run lands.
+        let busy_fsync = busy.fsync_stall.hold();
+        busy.prefetch(0, b, b, 1).await.expect("prefetch");
+        wait_until(|| busy_fsync.waiting() == 1, "the busy file's fsync").await;
+        busy.prefetch(b, b, b, 1).await.expect("prefetch");
+
+        // The other file's run lands on the last writer, which then takes a held
+        // write, and one more write waits: its flush queues behind writes.
+        let other_write = other.stall_writes();
+        let landing = spawn({
+            let other = Arc::clone(&other);
+            async move { other.prefetch(0, b, b, 1).await }
+        });
+        wait_until(|| other_write.waiting() == 1, "the other file's write").await;
+        let last = store.hold_block_writers(JobKind::Write, 1);
+        drop(other_write);
+        landing.await.expect("prefetch task").expect("prefetch");
+        let waiting = store.hold_block_writers(JobKind::Write, 1);
+
+        let other_fsync = other.fsync_stall.hold();
+        drop(busy_fsync);
+        wait_until(|| other_fsync.waiting() == 1, "the other file's fsync").await;
+        assert_eq!(busy.syncs.load(Ordering::Acquire), 1, "the next pass waits");
+
+        drop((other_fsync, others, last, waiting));
+        store.block_jobs_settled().await;
+        assert_eq!(busy.syncs.load(Ordering::Acquire), 2, "then it runs");
+        store.remove_block_entry_for_test(&busy_uri);
+        store.remove_block_entry_for_test(&other_uri);
     }
 
     /// A full cap on unwritten runs doesn't stop a prefetch: it waits for its own
@@ -6004,7 +6485,7 @@ mod tests {
         assert_eq!(store.write_behind_in_use(), taken, "its share came back");
 
         store.release_write_behind(taken);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -6046,7 +6527,7 @@ mod tests {
         );
 
         drop(stall);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert_eq!(src.filled_bytes_handle().load(Ordering::Acquire), b);
         assert_eq!(store.stats().current_bytes, b, "charged once");
         store.remove_block_entry_for_test(&uri);
@@ -6105,7 +6586,7 @@ mod tests {
         assert_eq!(all.expect("wide read"), inner.inner.blob.slice(..));
         assert_eq!(inner.inner.calls(), 3, "one GET per run");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(
             src.all_filled(0, 4 * MIN_GET_BLOCKS - 1),
             "every block is cached"
@@ -6157,7 +6638,7 @@ mod tests {
         );
         assert_eq!(inner.inner.calls(), 1);
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -6231,7 +6712,7 @@ mod tests {
             "now from memory or the block file",
         );
         assert_eq!(inner.inner.calls(), 1);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -6254,7 +6735,7 @@ mod tests {
             Arc::clone(&inner) as Arc<dyn LazyByteSource>,
         );
         let _ = src.range(b + 10, 10).await.expect("fill window 1");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         let calls = inner.inner.calls();
         let _ = src.range(0, 3 * b).await;
@@ -6263,7 +6744,7 @@ mod tests {
             3,
             "windows 0 and 2, then the source"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(!src.has_runs_in_memory());
         assert_eq!(
             store.stats().current_bytes,
@@ -6536,7 +7017,7 @@ mod tests {
             inner.inner.blob.slice((5 * b) as usize..(21 * b) as usize)
         );
         assert_eq!(inner.inner.calls(), 3, "and the held window's own GET");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -6556,7 +7037,7 @@ mod tests {
         let got = src.range(9 * b, 14 * b).await.expect("read");
         assert_eq!(got, inner.blob.slice((9 * b) as usize..(23 * b) as usize));
         assert_eq!(get_blocks(&inner.ranges()), vec![(9, 16), (19, 23)]);
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -6588,7 +7069,7 @@ mod tests {
 
         drop(stall);
         assert!(chunk.await.expect("prefetch"));
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -6668,7 +7149,7 @@ mod tests {
         inner.release();
         read.await.expect("the read");
         assert!(src.is_local(10, 10), "in memory once fetched");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -6720,7 +7201,7 @@ mod tests {
         });
         wait_until(|| src.has_runs_in_memory(), "the sync read sends its GET").await;
         let waiter = Arc::clone(&src);
-        let waiting = tokio::spawn(async move { waiter.range(10, 64).await });
+        let waiting = spawn(async move { waiter.range(10, 64).await });
         assert!(gave_up.join().expect("sync read"), "the sync read gave up");
 
         let got = timeout(NO_WAIT_DEADLINE, waiting)
@@ -6730,7 +7211,7 @@ mod tests {
             .expect("the waiting read");
         assert_eq!(got, inner.inner.blob.slice(10..74));
         assert_eq!(inner.inner.calls(), 1, "from the one GET");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -6820,7 +7301,7 @@ mod tests {
             inner.inner.blob.slice(10..74)
         );
         assert_eq!(inner.inner.calls(), 1, "one GET for both");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -6873,7 +7354,7 @@ mod tests {
             vec![(0, 7)],
             "the window ran through filled block 1"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -6893,7 +7374,7 @@ mod tests {
         );
 
         let prefetching = Arc::clone(&src);
-        let chunk = tokio::spawn(async move {
+        let chunk = spawn(async move {
             let bf = prefetching.block_file().expect("block file");
             prefetching.prefetch_chunk(bf, 0, 15).await
         });
@@ -6932,7 +7413,7 @@ mod tests {
             vec![(0, 7), (0, 15), (8, 15)],
             "and fetches what the read's run left missing"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(0, 15), "every block of the chunk is cached");
         store.remove_block_entry_for_test(&uri);
     }
@@ -6976,7 +7457,7 @@ mod tests {
                 .slice((3 * b + 10) as usize..(3 * b + 74) as usize)
         );
         assert_eq!(inner.inner.calls(), 1, "one GET for both");
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         store.remove_block_entry_for_test(&uri);
     }
 
@@ -7050,7 +7531,7 @@ mod tests {
             inner.inner.ranges().contains(&(3 * b..4 * b)),
             "the waiting read GETs its block"
         );
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
         assert!(src.all_filled(3, 3), "and caches it");
         store.remove_block_entry_for_test(&uri);
     }
