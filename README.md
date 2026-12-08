@@ -23,7 +23,7 @@
 </p>
 
 <p align="center">
-  <a href="https://infino.ai/parquet/#try"><b>Try it live</b></a> ·
+  <a href="#try-it"><b>Try it live</b></a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#search-is-a-sql-table">Search in SQL</a> ·
   <a href="#built-for-agents">For agents</a> ·
@@ -39,7 +39,8 @@
   <a href="https://infino.ai/parquet/#try"><img src="docs/assets/readme/playground.gif" alt="Keyword, vector and hybrid search over one Parquet table in the Infino playground" width="800"></a>
 </p>
 
-<p align="center">
+<p align="center" id="try-it">
+  <a name="try-it"></a>
   <a href="https://infino.ai/parquet/#try"><img src="https://img.shields.io/badge/Try%20it%20online-E36D2C?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Try it online" height="36"></a>
   &nbsp;&nbsp;
   <a href="https://colab.research.google.com/github/infino-ai/infino/blob/main/infino-python/examples/quickstart/01_quickstart.ipynb"><img src="https://img.shields.io/badge/Open%20in%20Colab-E36D2C?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Open in Colab" height="36"></a>
