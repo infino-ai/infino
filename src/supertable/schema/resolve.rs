@@ -22,7 +22,7 @@ use arrow_schema::{DataType, Field, Schema};
 
 use super::{
     ColumnIndex, IDENTITY_META_KEY, INDEX_META_KEY, TableSchema, change::SchemaChange,
-    error::SchemaError, index_from_json, user_metadata,
+    dictionary_choice, error::SchemaError, index_from_json, user_metadata,
 };
 use crate::{
     superfile::fts::{
@@ -146,6 +146,7 @@ pub fn resolve_batch(
             continue;
         }
         let index = requested_index(field)?;
+        dictionary_choice(field)?;
         check_term_lengths(field.name(), index.as_ref(), batch.column(i))?;
         added.push(AddColumn {
             name: field.name().clone(),
@@ -284,6 +285,7 @@ pub fn union_schema<'a>(
                 }
                 None => {
                     added_at.insert(field.name().clone(), added.len());
+                    dictionary_choice(field)?;
                     added.push(AddColumn {
                         name: field.name().clone(),
                         data_type: field.data_type().clone(),
@@ -367,7 +369,9 @@ mod tests {
     use arrow_array::{Array, Decimal128Array, Int64Array, LargeStringArray};
 
     use super::{
-        super::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId, index_to_json},
+        super::{
+            DECIMAL128_PRECISION, DECIMAL128_SCALE, DICTIONARY_META_KEY, FieldId, index_to_json,
+        },
         *,
     };
     use crate::superfile::builder::FtsConfig;
@@ -521,6 +525,36 @@ mod tests {
             2,
             "score is null-filled"
         );
+    }
+
+    /// A column a batch adds keeps a valid dictionary choice and is refused,
+    /// with its batch, for any other value, by both resolve paths.
+    #[test]
+    fn a_column_added_with_an_unknown_dictionary_choice_is_refused() {
+        let t = table();
+        let with_choice = |choice: &str| {
+            let tag = Field::new("tag", DataType::LargeUtf8, true)
+                .with_metadata([(DICTIONARY_META_KEY.to_string(), choice.to_string())].into());
+            let schema = Schema::new(vec![Field::new("title", DataType::LargeUtf8, true), tag]);
+            RecordBatch::try_new(Arc::new(schema), vec![titles(), titles()]).expect("batch")
+        };
+        let plain = resolve_batch(&with_choice("off"), &t, "_id").expect("resolve");
+        assert_eq!(
+            plain.added[0]
+                .metadata
+                .get(DICTIONARY_META_KEY)
+                .map(String::as_str),
+            Some("off")
+        );
+        let bad = with_choice("plain");
+        assert!(matches!(
+            resolve_batch(&bad, &t, "_id"),
+            Err(SchemaError::Invalid { reason }) if reason.contains("`tag`")
+        ));
+        assert!(matches!(
+            union_schema(&t, [&bad], "_id"),
+            Err(SchemaError::Invalid { reason }) if reason.contains("`tag`")
+        ));
     }
 
     #[test]

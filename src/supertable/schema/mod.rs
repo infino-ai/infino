@@ -92,6 +92,43 @@ pub const INDEX_META_KEY: &str = "infino:index";
 /// to nothing.
 pub const IDENTITY_META_KEY: &str = "infino:identity";
 
+/// Arrow field-metadata key that sets whether a flat column's Parquet pages
+/// use a dictionary: `on` keeps one, `off` writes the values without one,
+/// and `auto`, like no key, has the column's first row group of each body
+/// encoded both ways so the smaller is kept, at two extra encodes of that
+/// column per body. The column keeps the key in its metadata, so the choice
+/// holds for every body written after it is set.
+pub const DICTIONARY_META_KEY: &str = "infino:dictionary";
+
+/// A dictionary [`DICTIONARY_META_KEY`] turns on or off for a column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dictionary {
+    /// Values written through a dictionary.
+    On,
+    /// Values written as they are, with no dictionary page.
+    Off,
+}
+
+/// The dictionary `field`'s [`DICTIONARY_META_KEY`] sets, `None` when it is
+/// `auto` or absent; an error names the column for any other value.
+pub(crate) fn dictionary_choice(field: &Field) -> Result<Option<Dictionary>, error::SchemaError> {
+    match field
+        .metadata()
+        .get(DICTIONARY_META_KEY)
+        .map(String::as_str)
+    {
+        None | Some("auto") => Ok(None),
+        Some("on") => Ok(Some(Dictionary::On)),
+        Some("off") => Ok(Some(Dictionary::Off)),
+        Some(other) => Err(error::SchemaError::Invalid {
+            reason: format!(
+                "column `{}` sets {DICTIONARY_META_KEY} to `{other}`; use `on`, `off` or `auto`",
+                field.name()
+            ),
+        }),
+    }
+}
+
 /// Precision of the id column's `Decimal128`: the most a `Decimal128` can
 /// carry, so every 128-bit id fits without truncation, Parquet annotates
 /// the column as `DECIMAL(38, 0)`, and sort order matches the `i128`.

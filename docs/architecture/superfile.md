@@ -105,6 +105,19 @@ only the search indexes carries the column data over unchanged. Each
 column chunk records its own encoding, so superfiles written either way
 read the same, in infino and in any Parquet reader.
 
+The trial costs two extra encodes of each measured column per
+superfile, which on long values (a stored JSON document, page text) can
+be most of a build. A column whose data you know sets the choice in its
+Arrow field metadata instead, under `infino:dictionary`: `off` writes
+plain values, `on` keeps the dictionary, and `auto` (the same as no
+key) measures. The value is checked when the table is created or a
+batch adds the column, and the column keeps it, so every superfile
+written after is encoded that way without a trial:
+
+```python
+pa.field("body", pa.large_utf8(), metadata={"infino:dictionary": "off"})
+```
+
 ## Full-text index
 
 The full-text index is an inverted index supporting

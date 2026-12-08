@@ -94,7 +94,7 @@ use crate::{
             list::PartitionStrategy,
             term_index::{BuildPolicy, HEAD_DEPTH, HEAD_DEPTH_MAX},
         },
-        schema::{FieldId, TableSchema},
+        schema::{FieldId, TableSchema, dictionary_choice},
         slow_vector_state::{CentroidSection, ResidentVectorIndex},
         wal::pipeline::DEFAULT_MAX_SEALED_RETRIES,
     },
@@ -863,6 +863,12 @@ impl SupertableOptions {
         //    error from Arrow at first append.
         if schema.fields().iter().any(|f| f.name() == &id_column) {
             return Err(BuildError::IdColumnReserved(id_column.clone()));
+        }
+
+        // A column's dictionary choice is read each time a body is written;
+        // a misspelt one fails the create rather than a later commit.
+        for field in schema.fields() {
+            dictionary_choice(field)?;
         }
 
         // 2. Each FTS column must exist in schema and be LargeUtf8.
@@ -1736,6 +1742,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::supertable::schema::{DICTIONARY_META_KEY, error::SchemaError};
 
     /// The default superfiles in flight follow the host's memory: a quarter
     /// of it at 64 MB each, never below the floor or past the ceiling.
@@ -1827,6 +1834,24 @@ mod tests {
         let err =
             SupertableOptions::new(s, vec![fc("absent")], vec![]).expect_err("expected error");
         assert!(matches!(err, BuildError::FtsColumnMissing { column } if column == "absent"));
+    }
+
+    #[test]
+    fn a_dictionary_choice_other_than_on_off_or_auto_rejected() {
+        let field = |choice: &str| {
+            Field::new("body", DataType::LargeUtf8, false)
+                .with_metadata([(DICTIONARY_META_KEY.to_string(), choice.to_string())].into())
+        };
+        for choice in ["on", "off", "auto"] {
+            let s = Arc::new(Schema::new(vec![field(choice)]));
+            SupertableOptions::new(s, vec![], vec![]).expect(choice);
+        }
+        let s = Arc::new(Schema::new(vec![field("plain")]));
+        let err = SupertableOptions::new(s, vec![], vec![]).expect_err("expected error");
+        assert!(
+            matches!(&err, BuildError::Schema(SchemaError::Invalid { reason }) if reason.contains("`body`") && reason.contains("`plain`")),
+            "{err}"
+        );
     }
 
     #[test]
