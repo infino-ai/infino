@@ -81,49 +81,36 @@ pip install infino              # or: npm install @infino-ai/infino, cargo add i
 ```
 
 ```python
-import infino
-import pyarrow as pa
+import infino, pyarrow as pa
 
-def embed(text):
-    # Stand-in for a real model such as all-MiniLM-L6-v2.
-    v = [0.0] * 16
-    v[len(text) % 16] = 1.0
-    return v
+embed = lambda text: [float(text.count(c)) for c in "abcdefghijklmnop"]  # stand-in model
 
 db = infino.connect("memory://")  # or a local path, s3://, gs://
-
 docs = db.create_table(
     "docs",
-    pa.schema([
-        pa.field("body", pa.large_utf8(), nullable=False),
-        pa.field("embedding", pa.list_(pa.float32(), 16), nullable=False),
-    ]),
+    pa.schema([("body", pa.large_string()), ("embedding", pa.list_(pa.float32(), 16))]),
     infino.IndexSpec().fts("body").vector("embedding", 16, "cosine"),
 )
-texts = ["disk full on the build server", "rotate the logs to free disk space", "the login page times out"]
+texts = ["disk full on the build server", "rotate logs to free disk space", "login page times out"]
 docs.append([{"body": t, "embedding": embed(t)} for t in texts])
 
 # Keyword + vector in one call, one fused ranking.
-hits = docs.hybrid_search("body", "disk full", "embedding", embed("disk full"), k=3,
-                          projection=["body", "score"])
-for hit in hits.to_pylist():
-    print(f"{hit['score']:.4f}  {hit['body']}")
+q = "disk full"
+hits = docs.hybrid_search("body", q, "embedding", embed(q), k=3, projection=["body"])
+for hit in hits.to_pylist(): print(hit["body"])
 
 # Every search is also a SQL table: filter it, join it, aggregate it.
-rows = db.query_sql("""
-    SELECT body, score FROM bm25_search('docs', 'body', 'disk', 10)
-    WHERE  body LIKE '%server%'
-""")
-print(rows.to_pylist())
+sql = "SELECT body FROM bm25_search('docs', 'body', 'disk', 10) WHERE body LIKE '%server%'"
+print(db.query_sql(sql).to_pylist())
 ```
 
 It prints:
 
 ```text
-0.0328  disk full on the build server
-0.0320  rotate the logs to free disk space
-0.0161  the login page times out
-[{'body': 'disk full on the build server', 'score': 0.21363800764083862}]
+disk full on the build server
+rotate logs to free disk space
+login page times out
+[{'body': 'disk full on the build server'}]
 ```
 
 Swap `memory://` for an `s3://` bucket and the same code runs against object storage.
