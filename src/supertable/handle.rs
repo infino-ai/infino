@@ -326,9 +326,9 @@ pub(super) enum PausePoint {
 /// A one-shot pause at one [`PausePoint`].
 #[cfg(test)]
 pub(super) struct PublishPause {
-    /// Told when compaction reaches the pause.
+    /// Told when the commit reaches the pause.
     reached: Sender<()>,
-    /// Waited on before compaction goes on.
+    /// Waited on before the commit goes on.
     resume: Arc<Notify>,
 }
 

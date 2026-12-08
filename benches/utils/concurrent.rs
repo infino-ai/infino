@@ -39,6 +39,7 @@
 //! Invoked as `cargo bench -- concurrent`.
 
 use std::{
+    env,
     hint::black_box,
     sync::{
         Arc,
@@ -103,14 +104,14 @@ const FALLBACK_SIM_WORKERS: usize = 4;
 const THREAD_SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
 
 fn env_usize(key: &str, default: usize) -> usize {
-    std::env::var(key)
+    env::var(key)
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
 }
 
 fn env_u64(key: &str, default: u64) -> u64 {
-    std::env::var(key)
+    env::var(key)
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
@@ -163,7 +164,7 @@ fn n_handles() -> usize {
 }
 
 fn run_baseline() -> bool {
-    std::env::var("INFINO_BENCH_CONCURRENT_BASELINE")
+    env::var("INFINO_BENCH_CONCURRENT_BASELINE")
         .map(|v| v != "0")
         .unwrap_or(true)
 }
@@ -251,9 +252,8 @@ struct Fixture {
 
 /// Where a fixture's table lives.
 enum FixtureStore {
-    /// A temporary directory, removed when the fixture goes: held only to
-    /// keep it alive.
-    Local(#[allow(dead_code)] TempDir),
+    /// A temporary directory, removed when the fixture goes.
+    Local { _dir: TempDir },
     /// The object store `INFINO_BENCH_STORE` names, its prefix deleted when
     /// the fixture goes.
     Selected(StorageFixture),
@@ -272,7 +272,7 @@ impl Drop for FixtureStore {
 /// Storage for one table: the object store `INFINO_BENCH_STORE` names when
 /// set, a temporary directory otherwise.
 fn fixture_store() -> (Arc<dyn StorageProvider>, FixtureStore) {
-    if std::env::var_os("INFINO_BENCH_STORE").is_some() {
+    if env::var_os("INFINO_BENCH_STORE").is_some() {
         let fixture = tiers::block_on(tiers::supertable_storage_fixture());
         (
             Arc::clone(&fixture.storage),
@@ -282,7 +282,7 @@ fn fixture_store() -> (Arc<dyn StorageProvider>, FixtureStore) {
         let dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("localfs"));
-        (storage, FixtureStore::Local(dir))
+        (storage, FixtureStore::Local { _dir: dir })
     }
 }
 

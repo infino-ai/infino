@@ -1640,6 +1640,13 @@ impl WriterSlot {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Wait for the next release.
+    fn wait<'a>(&self, state: MutexGuard<'a, WriterSlotState>) -> MutexGuard<'a, WriterSlotState> {
+        self.released
+            .wait(state)
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// `false` when an exclusive writer holds or has claimed the slot,
     /// including one that claims it while a mutation waits its turn.
     fn acquire(&self, kind: SlotKind) -> bool {
@@ -1651,10 +1658,7 @@ impl WriterSlot {
             SlotKind::Shared => state.shared += 1,
             SlotKind::Mutation => {
                 while state.mutating {
-                    state = self
-                        .released
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
+                    state = self.wait(state);
                     if state.exclusive {
                         return false;
                     }
@@ -1664,10 +1668,7 @@ impl WriterSlot {
             SlotKind::Exclusive => {
                 state.exclusive = true;
                 while state.shared > 0 || state.mutating {
-                    state = self
-                        .released
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
+                    state = self.wait(state);
                 }
             }
         }
@@ -21301,36 +21302,12 @@ mod tests {
     /// Updates each of two threads makes to the one row they share.
     const SAME_ROW_UPDATES: usize = 25;
 
-    /// A table over a fresh local directory: updates and deletes need
-    /// storage.
-    fn table_on_disk(dir: &TempDir) -> Supertable {
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        Supertable::create(default_supertable_options().with_storage(storage)).expect("create")
-    }
-
     /// Every live title, sorted.
     fn all_titles(st: &Supertable) -> Vec<String> {
-        let batches = st
-            .reader()
-            .expect("reader")
-            .query_sql("SELECT title FROM supertable")
-            .expect("query");
-        let mut titles: Vec<String> = batches
-            .iter()
-            .flat_map(|batch| {
-                let column = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<LargeStringArray>()
-                    .expect("title is a large string");
-                (0..column.len())
-                    .map(|row| column.value(row).to_string())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        titles.sort();
-        titles
+        titles_with(st, &[])
+            .into_iter()
+            .map(|row| row[0].clone().expect("every row has a title"))
+            .collect()
     }
 
     /// A delete runs beside an append in flight instead of waiting for it to
@@ -21338,7 +21315,7 @@ mod tests {
     #[test]
     fn a_delete_runs_beside_an_append_in_flight() {
         let dir = TempDir::new().expect("tempdir");
-        let st = table_on_disk(&dir);
+        let st = storage_backed_st(&dir);
         st.append(&build_title_batch(&["doomed", "kept"]))
             .expect("append");
         let mut in_flight = st.acquire_writer(SlotKind::Shared).expect("append writer");
@@ -21372,7 +21349,7 @@ mod tests {
     #[test]
     fn mixed_appends_and_mutations_match_a_serial_replay() {
         let dir = TempDir::new().expect("tempdir");
-        let st = table_on_disk(&dir);
+        let st = storage_backed_st(&dir);
         let seeded: Vec<String> = (0..SEEDED_ROWS).map(|i| format!("seed {i}")).collect();
         let seeded_refs: Vec<&str> = seeded.iter().map(String::as_str).collect();
         st.append(&build_title_batch(&seeded_refs)).expect("seed");
@@ -21427,7 +21404,7 @@ mod tests {
     #[test]
     fn updates_of_one_row_from_two_threads_take_turns() {
         let dir = TempDir::new().expect("tempdir");
-        let st = table_on_disk(&dir);
+        let st = storage_backed_st(&dir);
         st.append(&build_title_batch(&["row start"]))
             .expect("append");
         let updaters: Vec<_> = (0..2)
@@ -21474,9 +21451,11 @@ mod tests {
     /// `(title, column...)` for every live row, sorted by title, each value
     /// read as text and `None` for null.
     fn titles_with(st: &Supertable, columns: &[&str]) -> Vec<Vec<Option<String>>> {
+        let mut selected = vec!["title"];
+        selected.extend_from_slice(columns);
         let sql = format!(
-            "SELECT title, {} FROM supertable ORDER BY title",
-            columns.join(", ")
+            "SELECT {} FROM supertable ORDER BY title",
+            selected.join(", ")
         );
         let batches = st.reader().expect("reader").query_sql(&sql).expect("query");
         batches
@@ -21503,6 +21482,23 @@ mod tests {
             .collect()
     }
 
+    /// Runs `held` on its own thread up to the publish of the next append on
+    /// `paused` (so `held` must append through `paused`), runs `meanwhile`
+    /// to completion, then lets the held append publish. Returns what `held`
+    /// returned: the race every commit-precondition test sets up.
+    fn publish_after<T: Send + 'static>(
+        paused: &Supertable,
+        held: impl FnOnce() -> T + Send + 'static,
+        meanwhile: impl FnOnce(),
+    ) -> T {
+        let (built, publish) = paused.inner().arm_pause(PausePoint::AppendBeforePublish);
+        let held = thread::spawn(held);
+        built.recv().expect("the held append built its superfiles");
+        meanwhile();
+        publish.notify_one();
+        held.join().expect("join the held append")
+    }
+
     /// An append that adds a column commits while another append, built
     /// before it, waits to publish: the column add does not wait for it, and
     /// the waiting append lands on the wider schema without a rebuild, its
@@ -21510,7 +21506,7 @@ mod tests {
     #[test]
     fn a_column_add_does_not_rebuild_appends_in_flight() {
         let dir = TempDir::new().expect("tempdir");
-        let st = table_on_disk(&dir);
+        let st = storage_backed_st(&dir);
         st.append(&build_title_batch(&["before"])).expect("append");
         let (built, publish) = st.inner().arm_pause(PausePoint::AppendBeforePublish);
         let in_flight = {
@@ -21555,18 +21551,17 @@ mod tests {
     #[test]
     fn racing_column_adds_rebuild_once_and_keep_their_columns_apart() {
         let dir = TempDir::new().expect("tempdir");
-        let st = table_on_disk(&dir);
+        let st = storage_backed_st(&dir);
         st.append(&build_title_batch(&["before"])).expect("append");
-        let (built, publish) = st.inner().arm_pause(PausePoint::AppendBeforePublish);
         let first = {
             let st = st.clone();
-            thread::spawn(move || st.append(&titled_with("a row", "first", text("one"))))
+            move || st.append(&titled_with("a row", "first", text("one")))
         };
-        built.recv().expect("the first add built its superfiles");
-        st.append(&titled_with("b row", "second", text("two")))
-            .expect("the second add commits");
-        publish.notify_one();
-        first.join().expect("join").expect("the first add commits");
+        publish_after(&st, first, || {
+            st.append(&titled_with("b row", "second", text("two")))
+                .expect("the second add commits");
+        })
+        .expect("the first add commits");
 
         assert_eq!(st.inner().schema_rebuilds.load(Ordering::Relaxed), 1);
         assert_eq!(
@@ -21584,29 +21579,91 @@ mod tests {
     #[test]
     fn racing_adds_of_one_column_in_two_types_refuse_the_second() {
         let dir = TempDir::new().expect("tempdir");
-        let st = table_on_disk(&dir);
+        let st = storage_backed_st(&dir);
         st.append(&build_title_batch(&["before"])).expect("append");
-        let (built, publish) = st.inner().arm_pause(PausePoint::AppendBeforePublish);
         let first = {
             let st = st.clone();
-            thread::spawn(move || st.append(&titled_with("a row", "score", text("high"))))
+            move || st.append(&titled_with("a row", "score", text("high")))
         };
-        built.recv().expect("the text add built its superfiles");
-        st.append(&titled_with(
-            "b row",
-            "score",
-            Arc::new(Int64Array::from(vec![7])),
-        ))
-        .expect("the integer add commits");
-        publish.notify_one();
-        let refused = first
-            .join()
-            .expect("join")
-            .expect_err("the text add is refused");
+        let refused = publish_after(&st, first, || {
+            st.append(&titled_with(
+                "b row",
+                "score",
+                Arc::new(Int64Array::from(vec![7])),
+            ))
+            .expect("the integer add commits");
+        })
+        .expect_err("the text add is refused");
         assert!(
             refused.to_string().contains("score"),
             "unexpected refusal: {refused}"
         );
+    }
+
+    // ---- what a commit checks against the manifest it lands on --------
+
+    /// `CommitListMetadata` for superfiles built under `built`, adding the
+    /// columns `adds` names when given.
+    fn built_under(built: &Arc<TableSchema>, adds: Option<Arc<TableSchema>>) -> CommitListMetadata {
+        CommitListMetadata {
+            schema: adds,
+            expected_schema_id: Some(built.schema_id()),
+            built_schema: Some(Arc::clone(built)),
+            ..CommitListMetadata::default()
+        }
+    }
+
+    /// A commit that adds no column lands on a schema that only gained a
+    /// nullable column since its build. One that adds columns, or that does
+    /// not carry the schema it was built under, is refused as moved.
+    #[test]
+    fn a_commit_lands_on_added_columns_only_when_it_adds_none() {
+        let st = Supertable::create(options_id_title()).expect("create");
+        st.append(&build_title_batch(&["before"])).expect("append");
+        let built = st.inner().manifest.load().table_schema();
+        st.append(&titled_with("wide", "extra", text("x")))
+            .expect("add a column");
+        let moved = st.inner().manifest.load_full();
+        assert_ne!(moved.table_schema().schema_id(), built.schema_id());
+
+        built_under(&built, None)
+            .check_base(&moved)
+            .expect("no column of its own: lands on the added one");
+        assert!(matches!(
+            built_under(&built, Some(moved.table_schema())).check_base(&moved),
+            Err(SupertableCommitError::SchemaMoved { .. })
+        ));
+        let without_schema = CommitListMetadata {
+            built_schema: None,
+            ..built_under(&built, None)
+        };
+        assert!(matches!(
+            without_schema.check_base(&moved),
+            Err(SupertableCommitError::SchemaMoved { .. })
+        ));
+    }
+
+    /// A commit that trained the table's grid is refused on a base that has
+    /// one, and lands on one that has none.
+    #[test]
+    fn a_commit_that_trained_the_grid_is_refused_once_the_table_has_one() {
+        let st = Supertable::create(options_title_emb_sq16(32)).expect("create");
+        let trained = CommitListMetadata {
+            bootstrap_grid: true,
+            ..CommitListMetadata::default()
+        };
+        trained
+            .check_base(&st.inner().manifest.load())
+            .expect("no grid yet");
+        st.append(&build_axis_vector_batch(64, 32))
+            .expect("the first batch trains the grid");
+        assert!(matches!(
+            trained.check_base(&st.inner().manifest.load()),
+            Err(SupertableCommitError::GridMoved)
+        ));
+        CommitListMetadata::default()
+            .check_base(&st.inner().manifest.load())
+            .expect("a commit that trained nothing lands on the grid");
     }
 
     // ---- single-writer end-to-end (serial pool) ----------------------
@@ -24322,14 +24379,13 @@ supertable:
         );
     }
 
-    /// Runs `exclusive` while a shared append is open, and checks that it
-    /// claims the slot (new appends are refused) and gets it once the append
-    /// is dropped.
-    fn assert_waits_for_appends_in_flight<F>(st: &Supertable, exclusive: F)
+    /// Runs `exclusive` while `held` (an append or a mutation) is open, and
+    /// checks that it claims the slot (new appends are refused) and gets it
+    /// once `held` is dropped.
+    fn assert_waits_for_writer_in_flight<F>(st: &Supertable, held: SupertableWriter, exclusive: F)
     where
         F: FnOnce() -> Result<SupertableWriter, BuildError> + Send,
     {
-        let shared = st.append_writer().expect("shared");
         thread::scope(|scope| {
             let waiting = scope.spawn(move || exclusive().map(drop));
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -24340,11 +24396,76 @@ supertable:
                 );
                 thread::yield_now();
             }
-            drop(shared);
+            drop(held);
             assert!(
                 waiting.join().expect("join").is_ok(),
-                "the exclusive writer gets the slot once the append drains"
+                "the exclusive writer gets the slot once the writer in flight drains"
             );
+        });
+    }
+
+    /// An exclusive writer claims the slot from a mutation in flight and
+    /// gets it once the mutation is done, as it does from appends.
+    #[test]
+    fn an_exclusive_writer_waits_for_a_mutation_in_flight() {
+        let st = Supertable::create(options_id_title()).expect("create");
+        assert_waits_for_writer_in_flight(&st, st.mutation_writer().expect("mutation"), || {
+            st.writer()
+        });
+    }
+
+    /// A mutation runs beside appends but not beside an exclusive writer.
+    #[test]
+    fn a_mutation_shares_the_slot_with_appends_and_not_an_exclusive_writer() {
+        let st = Supertable::create(options_id_title()).expect("create");
+        let append = st.append_writer().expect("append");
+        let mutation = st.mutation_writer().expect("a mutation beside an append");
+        assert_eq!(mutation.kind, SlotKind::Mutation);
+        drop((append, mutation));
+
+        let _exclusive = st.writer().expect("exclusive");
+        assert!(matches!(
+            st.mutation_writer(),
+            Err(BuildError::SupertableInUse)
+        ));
+    }
+
+    /// A mutation waiting for another to finish gives up when an exclusive
+    /// writer claims the slot meanwhile, rather than running under it.
+    #[test]
+    fn a_mutation_waiting_its_turn_gives_up_to_an_exclusive_writer() {
+        let st = Supertable::create(options_id_title()).expect("create");
+        let first = st.mutation_writer().expect("first mutation");
+        let st = &st;
+        thread::scope(|scope| {
+            let second = scope.spawn(move || st.mutation_writer().map(drop));
+            let (got, holding) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let exclusive = scope.spawn(move || {
+                let writer = st.writer().expect("exclusive");
+                got.send(()).expect("report the slot");
+                released.recv().expect("wait for the release");
+                drop(writer);
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while st.append_writer().is_ok() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the exclusive writer never claimed the slot"
+                );
+                thread::yield_now();
+            }
+            drop(first);
+            holding.recv().expect("the exclusive writer holds the slot");
+            // The exclusive writer holds the slot from its claim until it is
+            // released below, so the second mutation, waiting or just
+            // arriving, can only have given up.
+            assert!(matches!(
+                second.join().expect("join"),
+                Err(BuildError::SupertableInUse)
+            ));
+            release.send(()).expect("release");
+            exclusive.join().expect("join");
         });
     }
 
@@ -24356,7 +24477,7 @@ supertable:
         let second = st.append_writer().expect("appends share the slot");
         drop((first, second));
 
-        assert_waits_for_appends_in_flight(&st, || st.writer());
+        assert_waits_for_writer_in_flight(&st, st.append_writer().expect("shared"), || st.writer());
 
         let _exclusive = st.writer().expect("exclusive");
         assert!(matches!(
@@ -24815,11 +24936,42 @@ supertable:
             .centroids
     }
 
-    /// Two handles on one table, standing in for two processes, each write
-    /// the table's first vector batch, from different directions. The one
-    /// that publishes second rebuilds against the grid the first published
-    /// instead of stamping its own over it, which would leave the first
-    /// writer's rows in cells the table no longer routes by.
+    /// Races two first vector batches from different directions: `late`
+    /// trains its grid and is held at its publish while `early` publishes
+    /// its own. Returns the grid `early` published, after checking `late`
+    /// rebuilt once against it rather than stamping its own over it, which
+    /// would leave `early`'s rows in cells the table no longer routes by.
+    fn race_first_vector_batches(late: &Supertable, early: &Supertable) -> Vec<f32> {
+        let held = {
+            let late = late.clone();
+            move || {
+                late.append(&build_axis_vector_batch_range(
+                    RACE_ROWS,
+                    RACE_DIM,
+                    0,
+                    RACE_DIM / 2,
+                ))
+            }
+        };
+        let mut first_grid = Vec::new();
+        publish_after(late, held, || {
+            early
+                .append(&build_axis_vector_batch_range(
+                    RACE_ROWS,
+                    RACE_DIM,
+                    RACE_DIM / 2,
+                    RACE_DIM,
+                ))
+                .expect("the early batch publishes first");
+            first_grid = grid_of(early);
+        })
+        .expect("the late batch commits");
+        assert_eq!(late.inner().grid_rebuilds.load(Ordering::Relaxed), 1);
+        first_grid
+    }
+
+    /// Two handles on one table, standing in for two processes, race the
+    /// table's first vector batch: the table keeps the grid published first.
     #[test]
     fn racing_first_vector_batches_across_handles_keep_the_first_grid() {
         let dir = TempDir::new().expect("tempdir");
@@ -24829,35 +24981,7 @@ supertable:
         let late = Supertable::create(options()).expect("create");
         let early = Supertable::open(options()).expect("open");
 
-        let (built, publish) = late.inner().arm_pause(PausePoint::AppendBeforePublish);
-        let late_append = {
-            let late = late.clone();
-            thread::spawn(move || {
-                late.append(&build_axis_vector_batch_range(
-                    RACE_ROWS,
-                    RACE_DIM,
-                    0,
-                    RACE_DIM / 2,
-                ))
-            })
-        };
-        built.recv().expect("the late batch trained its grid");
-        early
-            .append(&build_axis_vector_batch_range(
-                RACE_ROWS,
-                RACE_DIM,
-                RACE_DIM / 2,
-                RACE_DIM,
-            ))
-            .expect("the early batch publishes first");
-        let first_grid = grid_of(&early);
-        publish.notify_one();
-        late_append
-            .join()
-            .expect("join")
-            .expect("the late batch commits");
-
-        assert_eq!(late.inner().grid_rebuilds.load(Ordering::Relaxed), 1);
+        let first_grid = race_first_vector_batches(&late, &early);
         let reopened = Supertable::open(options()).expect("open");
         assert_eq!(
             grid_of(&reopened),
@@ -24874,34 +24998,7 @@ supertable:
     #[test]
     fn racing_first_vector_batches_in_one_handle_keep_the_first_grid() {
         let st = Supertable::create(options_title_emb_sq16(RACE_DIM)).expect("create");
-        let (built, publish) = st.inner().arm_pause(PausePoint::AppendBeforePublish);
-        let late_append = {
-            let st = st.clone();
-            thread::spawn(move || {
-                st.append(&build_axis_vector_batch_range(
-                    RACE_ROWS,
-                    RACE_DIM,
-                    0,
-                    RACE_DIM / 2,
-                ))
-            })
-        };
-        built.recv().expect("the late batch trained its grid");
-        st.append(&build_axis_vector_batch_range(
-            RACE_ROWS,
-            RACE_DIM,
-            RACE_DIM / 2,
-            RACE_DIM,
-        ))
-        .expect("the early batch publishes first");
-        let first_grid = grid_of(&st);
-        publish.notify_one();
-        late_append
-            .join()
-            .expect("join")
-            .expect("the late batch commits");
-
-        assert_eq!(st.inner().grid_rebuilds.load(Ordering::Relaxed), 1);
+        let first_grid = race_first_vector_batches(&st, &st);
         assert_eq!(grid_of(&st), first_grid);
         assert_eq!(
             st.reader().expect("reader").n_docs_total(),
