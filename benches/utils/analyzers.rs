@@ -10,8 +10,9 @@
 //!     Median of repeated passes; reported as input bandwidth and tokens
 //!     per second.
 //!   - **build**: one table with the lines in one full-text column under
-//!     that analyzer, with positions (the phrase query needs them), appended and optimized to settled; the wall time and
-//!     the bytes the table holds on disk.
+//!     that analyzer, with positions (the phrase query needs them),
+//!     appended and optimized to settled; the wall time and the bytes the
+//!     table holds on disk.
 //!   - **query**: warm latency of a BM25 term and phrase, a `text_match`
 //!     count and two `ILIKE '%word%'` counts on that table, median of
 //!     repeated runs, with the rows each returns (which differ by
