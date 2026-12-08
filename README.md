@@ -2,10 +2,10 @@
 
 # Infino
 
-**Search 2× faster than Lucene, with the index stored as plain Parquet on S3.**
+**2× faster than Lucene. The index is plain Parquet on S3.**
 
 Full-text, vector, hybrid and SQL search over one copy of your data.<br>
-An embedded library for Rust, Python and Node.js, with no servers to run.
+`pip install infino`: an embedded library for Python, Rust and Node.js. No servers.
 
 [![Crates.io](https://img.shields.io/crates/v/infino.svg)](https://crates.io/crates/infino)
 [![PyPI](https://img.shields.io/pypi/v/infino.svg)](https://pypi.org/project/infino/)
