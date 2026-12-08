@@ -186,16 +186,23 @@ lists every function and argument.
 
 ## Built for agents
 
-One SQL statement in place of a chain of tool calls means fewer round trips and fewer tokens.
-Keep an agent's memory, its corpora and its transcripts in one table, and recall them by
-keyword, meaning or SQL, in memory or on object storage.
+Agents ask compound questions. With Infino, one SQL tool call answers a question that would
+otherwise be a chain of search, filter and join calls: fewer round trips, fewer tokens. Keep an
+agent's memory, corpora and transcripts in one table, and recall them by keyword, meaning or SQL,
+in memory or on object storage.
 
 - [**infino-mcp**](https://github.com/infino-ai/infino-mcp): keyword, semantic, hybrid and SQL
   retrieval for any MCP client (Claude Code, Claude Desktop, Cursor, VS Code). Local embedding
   model, read-only by default. `npm i @infino-ai/mcp-server`, or from the MCP Registry.
-- [**code-context**](https://github.com/infino-ai/code-context): index a repository and search
-  it from your coding agent.
-- [**infino-cli**](https://github.com/infino-ai/infino-cli): the same tables from your shell.
+- [**supergrep**](https://github.com/infino-ai/supergrep): code search for coding agents such as
+  Claude Code. `find`, ranked `search` and SQL over an Infino index of your repositories, so
+  agents find answers faster and at lower cost.
+- [**hermes-infino**](https://github.com/infino-ai/hermes-infino): a
+  [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that keeps memory,
+  conversations, traces and skills in Infino tables and gives each turn the context it needs,
+  shared across a team of agents.
+- [**infino-cli**](https://github.com/infino-ai/infino-cli): the same tables from your shell, with
+  SQL, full-text and vector search against a path or a bucket.
 - [**infino-analytics**](https://github.com/infino-ai/infino-analytics): a reference kit for
   analytics products and a conversational agent over Infino tables.
 
