@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/infino-ai/infino/stargazers"><img src="https://img.shields.io/github/stars/infino-ai/infino?style=flat" alt="GitHub stars"></a>
+  <a href="https://pepy.tech/projects/infino"><img src="https://img.shields.io/pepy/dt/infino?label=downloads" alt="PyPI downloads"></a>
   <a href="https://crates.io/crates/infino"><img src="https://img.shields.io/crates/v/infino.svg" alt="Crates.io"></a>
   <a href="https://pypi.org/project/infino/"><img src="https://img.shields.io/pypi/v/infino.svg" alt="PyPI"></a>
   <a href="https://www.npmjs.com/package/@infino-ai/infino"><img src="https://img.shields.io/npm/v/@infino-ai/infino.svg" alt="npm"></a>
