@@ -1,26 +1,41 @@
-<div align="center">
+<p align="center">
+  <a href="https://infino.ai"><img src="docs/assets/readme/logo.png" alt="Infino" width="200"></a>
+</p>
 
-# Infino
+<h3 align="center">Full-text, vector, hybrid and SQL search over one copy of your data.</h3>
 
-**2× faster than Lucene. The index is plain Parquet on S3.**
+<p align="center">
+  No servers. The index is plain Parquet, on object storage or your own disk.<br>
+  <a href="#benchmarks"><b>2× faster than Lucene.</b></a>
+</p>
 
-Full-text, vector, hybrid and SQL search over one copy of your data.<br>
-`pip install infino`: an embedded library for Python, Rust and Node.js. No servers.
+<p align="center">
+  <code>pip install infino</code> · <code>npm i @infino-ai/infino</code> · <code>cargo add infino</code> · <a href="https://github.com/infino-ai/infino-mcp">MCP server for agents</a>
+</p>
 
-[![Crates.io](https://img.shields.io/crates/v/infino.svg)](https://crates.io/crates/infino)
-[![PyPI](https://img.shields.io/pypi/v/infino.svg)](https://pypi.org/project/infino/)
-[![npm](https://img.shields.io/npm/v/@infino-ai/infino.svg)](https://www.npmjs.com/package/@infino-ai/infino)
-[![CI](https://github.com/infino-ai/infino/actions/workflows/ci.yml/badge.svg)](https://github.com/infino-ai/infino/actions/workflows/ci.yml)
-[![Commit activity](https://img.shields.io/github/commit-activity/w/infino-ai/infino)](https://github.com/infino-ai/infino/commits/main)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+<p align="center">
+  <a href="https://github.com/infino-ai/infino/stargazers"><img src="https://img.shields.io/github/stars/infino-ai/infino?style=flat" alt="GitHub stars"></a>
+  <a href="https://crates.io/crates/infino"><img src="https://img.shields.io/crates/v/infino.svg" alt="Crates.io"></a>
+  <a href="https://pypi.org/project/infino/"><img src="https://img.shields.io/pypi/v/infino.svg" alt="PyPI"></a>
+  <a href="https://www.npmjs.com/package/@infino-ai/infino"><img src="https://img.shields.io/npm/v/@infino-ai/infino.svg" alt="npm"></a>
+  <a href="https://github.com/infino-ai/infino/actions/workflows/ci.yml"><img src="https://github.com/infino-ai/infino/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/infino-ai/infino/commits/main"><img src="https://img.shields.io/github/commit-activity/w/infino-ai/infino" alt="Commit activity"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
+</p>
 
-[**Try it live**](https://infino.ai/parquet/#try) · [Docs](https://infino.ai/docs) · [Benchmarks](#benchmarks) · [Discussions](https://github.com/infino-ai/infino/discussions)
+<p align="center">
+  <a href="https://infino.ai/parquet/#try"><b>Try it live</b></a> ·
+  <a href="https://infino.ai/docs">Docs</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="https://github.com/infino-ai/infino/discussions">Discussions</a>
+</p>
 
-</div>
+---
 
-![Full-text latency relative to Lucene, Search Benchmark the Game](docs/assets/readme/compare-fts.svg)
+[![Keyword, vector and hybrid search over one Parquet table in the Infino playground](docs/assets/readme/playground.gif)](https://infino.ai/parquet/#try)
 
-<sub>Top-k query latency relative to Lucene on [Search Benchmark, the Game](https://infino-ai.github.io/search-benchmark-game/full/), lower is faster ([reproduce](https://github.com/infino-ai/search-benchmark-game)).</sub>
+<p align="center"><sub>Keyword, vector and hybrid search over 45,012 arXiv abstracts in one Parquet table. <a href="https://infino.ai/parquet/#try">Try it in your browser</a>, no install and no account.</sub></p>
 
 > ⭐ **If Infino looks useful, star the repo.** It is how other developers find it, and how you hear about new releases.
 
@@ -95,11 +110,6 @@ Swap `memory://` for an `s3://` bucket and the same code runs against object sto
 Rust and Node.js examples are in [examples/](examples/) and
 [infino-node/examples/](infino-node/examples/).
 
-**[Try it in your browser](https://infino.ai/parquet/#try)**, no install and no account:
-keyword, vector and hybrid search over 45,012 arXiv abstracts in one Parquet table.
-
-[![Keyword, vector and hybrid search over one Parquet table in the Infino playground](docs/assets/readme/playground.gif)](https://infino.ai/parquet/#try)
-
 ## Search is a SQL table
 
 Take the question *"how many errors last night mention 'disk full' or look like a capacity
@@ -153,8 +163,12 @@ keyword, meaning or SQL, in memory or on object storage.
 
 ## Benchmarks
 
-Full-text against Lucene is [at the top](#infino). Vector search against vector databases
-and Lucene-based services, on [VectorDBBench](https://vdbbench-viewer-q6unoyyhua-uc.a.run.app/results)
+Full-text top-k latency relative to Lucene, on [Search Benchmark, the Game](https://infino-ai.github.io/search-benchmark-game/full/)
+([reproduce](https://github.com/infino-ai/search-benchmark-game)):
+
+![Full-text latency relative to Lucene, Search Benchmark the Game](docs/assets/readme/compare-fts.svg)
+
+Vector search against vector databases and Lucene-based services, on [VectorDBBench](https://vdbbench-viewer-q6unoyyhua-uc.a.run.app/results)
 ([reproduce](https://github.com/infino-ai/retrievalbench)):
 
 ![Vector search p99 vs vector databases, VectorDBBench Cohere 1M](docs/assets/readme/compare-vdb.svg)
