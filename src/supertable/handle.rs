@@ -11,8 +11,8 @@
 //! even after the writer has swapped in a new manifest.
 //!
 //! `SupertableInner.writer_slot` is the writer slot — held by one
-//! exclusive writer, or shared by any number of same-schema append
-//! writers, and released via `Drop`.
+//! exclusive writer, or by any number of append writers beside at most
+//! one update or delete, and released via `Drop`.
 
 #[cfg(test)]
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -143,7 +143,8 @@ pub(super) struct SupertableInner {
     /// Held while one caller reads the statistics into a handle opened without them, so callers
     /// arriving together fetch them once (`load_statistics`).
     pub(super) statistics_loading: AsyncMutex<()>,
-    /// Held by one exclusive writer, or shared by same-schema appends.
+    /// Held by one exclusive writer, or by appends beside at most one
+    /// update or delete.
     pub(super) writer_slot: WriterSlot,
     /// Orders the publishes of shared append writers.
     pub(super) append_queue: AppendQueue,

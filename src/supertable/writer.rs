@@ -13,9 +13,9 @@
 //!
 //! Acquired via [`Supertable::writer`](crate::supertable::Supertable::writer);
 //! at most one exclusive writer is outstanding per supertable at a time,
-//! while same-schema appends share the slot and build in parallel
-//! (enforced by the inner state's `writer_slot`, with release on
-//! `Drop`). Holds an in-memory buffer of
+//! while appends share the slot and build in parallel beside at most one
+//! update or delete (enforced by the inner state's `writer_slot`, with
+//! release on `Drop`). Holds an in-memory buffer of
 //! `(scalar_batch, vectors_per_column)` payloads that
 //! [`SupertableWriter::commit`] partitions across the writer
 //! pool's rayon workers — each worker constructs its own
@@ -422,14 +422,16 @@ const BUILD_FTS_NUM: usize = 3;
 /// Append + commit handle.
 ///
 /// At most one exclusive writer per supertable, acquired via
-/// [`Supertable::writer`]; same-schema appends share the slot instead.
+/// [`Supertable::writer`]; appends share the slot instead, beside at most
+/// one update or delete (see [`SlotKind`]).
 /// Uncommitted buffer data is **lost on drop** (no implicit flush) —
 /// callers must invoke `commit()` to publish.
 pub struct SupertableWriter {
     inner: Arc<SupertableInner>,
-    /// Holds a shared append slot rather than the exclusive one, and
-    /// publishes through [`SupertableInner::append_queue`].
-    shared: bool,
+    /// How this writer holds the table's writer slot. A
+    /// [`SlotKind::Shared`] writer publishes through
+    /// [`SupertableInner::append_queue`].
+    kind: SlotKind,
     /// Accumulated input from append() calls. The writer (not the
     /// SuperfileBuilder) owns the buffer so commit() can rayon-
     /// shard it across workers, each running its own builder.
@@ -1239,7 +1241,7 @@ impl Supertable {
         // vector grid: staging refuses both, and an exclusive slot taken
         // only to refuse would turn concurrent appends away meanwhile.
         let mut w = self
-            .acquire_writer(true)
+            .acquire_writer(SlotKind::Shared)
             .map_err(|e| InfinoError::from(e).with_context("stage", None))?;
         w.stage_batch(batch)
             .map_err(|e| InfinoError::from(e).with_context("stage", None))
@@ -1269,7 +1271,7 @@ impl Supertable {
     ) -> Result<(), InfinoError> {
         let rows = staged.iter().map(StagedAppend::rows).sum();
         let mut w = self
-            .acquire_writer(true)
+            .acquire_writer(SlotKind::Shared)
             .map_err(|e| InfinoError::from(e).with_context("commit_staged", None))?;
         w.set_idempotency_token(token, rows)
             .map_err(|e| InfinoError::from(e).with_context("commit_staged", None))?;
@@ -1423,11 +1425,13 @@ impl Supertable {
     /// commit. `new_rows.num_rows()` must equal the match count.
     /// Durable when this returns.
     ///
-    /// Takes the writer exclusively, so it first waits for appends in
-    /// flight to commit (their conflict retries included) and blocks the
+    /// Runs beside appends in flight: the rows it replaces are the ones
+    /// committed when `predicate` is resolved, and a row an append commits
+    /// after that is left alone. Updates and deletes on one handle run one
+    /// at a time, so it can wait for another to finish and blocks the
     /// calling thread meanwhile; from async code, call it off the runtime's
-    /// workers. Fails with [`InfinoError::Conflict`] only when another
-    /// update, delete, schema change or hydrate holds the writer.
+    /// workers. Fails with [`InfinoError::Conflict`] only when a schema
+    /// change holds the table, or claims it while this waits.
     ///
     /// A predicate matching no rows is a no-op rather than an error — the 1:1
     /// rule holds at zero, and every returned count is zero.
@@ -1459,7 +1463,7 @@ impl Supertable {
         new_rows: &RecordBatch,
     ) -> Result<MutationStats, InfinoError> {
         let mut w = self
-            .writer()
+            .mutation_writer()
             .map_err(|e| InfinoError::from(e).with_context("update", None))?;
         let pending = w
             .update(predicate, new_rows.clone())
@@ -1477,8 +1481,9 @@ impl Supertable {
     }
 
     /// Tombstone every row matching `predicate`, then commit. Durable
-    /// when this returns. Waits for appends in flight first, as
-    /// [`Self::update`] does.
+    /// when this returns. Runs beside appends in flight, and one at a time
+    /// with other updates and deletes on this handle, as [`Self::update`]
+    /// does.
     ///
     /// ```
     /// # use std::sync::Arc;
@@ -1502,7 +1507,7 @@ impl Supertable {
     )]
     pub fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError> {
         let mut w = self
-            .writer()
+            .mutation_writer()
             .map_err(|e| InfinoError::from(e).with_context("delete", None))?;
         w.delete(predicate)
             .map_err(|e| InfinoError::from(e).with_context("delete", None))?;
@@ -1534,8 +1539,19 @@ impl Supertable {
     /// stripped summaries into the durable full wire form. Refused
     /// here — at acquisition, not deep inside a commit.
     fn writer(&self) -> Result<SupertableWriter, BuildError> {
-        self.acquire_writer(false)
+        self.acquire_writer(SlotKind::Exclusive)
     }
+    }
+
+    /// The writer for one update or delete: beside appends, one at a time
+    /// with other mutations. A mutation needs no more than that: its
+    /// targets resolve against the committed manifest, its tombstones land
+    /// by a compare-and-swap per sidecar, and its replacement rows commit
+    /// through the same pointer swap as an append's. Running mutations of
+    /// one handle one at a time keeps a later one's predicate resolving
+    /// after an earlier one's rows are retired.
+    fn mutation_writer(&self) -> Result<SupertableWriter, BuildError> {
+        self.acquire_writer(SlotKind::Mutation)
     }
 
     /// The writer for appending `batch`: shared with other appends when the
@@ -1551,10 +1567,14 @@ impl Supertable {
             .all(|field| schema.id_of(field.name()).is_some());
         let has_grid =
             manifest.vector_configs().is_empty() || manifest.get_global_vector_index().is_some();
-        self.acquire_writer(adds_no_column && has_grid)
+        self.acquire_writer(if adds_no_column && has_grid {
+            SlotKind::Shared
+        } else {
+            SlotKind::Exclusive
+        })
     }
 
-    fn acquire_writer(&self, shared: bool) -> Result<SupertableWriter, BuildError> {
+    fn acquire_writer(&self, kind: SlotKind) -> Result<SupertableWriter, BuildError> {
         if self.inner().options.summary_centroids_from_superfiles {
             return Err(BuildError::Store(
                 "this handle opened in consumer memory mode \
@@ -1563,14 +1583,14 @@ impl Supertable {
                     .into(),
             ));
         }
-        if !self.inner().writer_slot.acquire(shared) {
+        if !self.inner().writer_slot.acquire(kind) {
             return Err(BuildError::SupertableInUse);
         }
         Ok(SupertableWriter {
             pending_stem: None,
             idempotency_token: None,
             inner: Arc::clone(self.inner()),
-            shared,
+            kind,
             buffer: Vec::new(),
             buffer_scalar_bytes: 0,
             buffer_visible_scalar_bytes: 0,
@@ -1586,20 +1606,33 @@ impl Supertable {
     }
 }
 
-/// The writer slot: held by one exclusive writer, or shared by any number of
-/// same-schema appends. An exclusive writer that finds appends in flight
-/// refuses new ones and waits for those to finish, so a steady stream of
-/// appends cannot starve it.
+/// How a writer holds the table's writer slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SlotKind {
+    /// An append: any number share the slot.
+    Shared,
+    /// An update or delete: beside appends, one at a time per handle.
+    Mutation,
+    /// The table alone: a schema change, or a writer from `writer()`.
+    Exclusive,
+}
+
+/// The writer slot: held by one exclusive writer, or by any number of
+/// appends beside at most one mutation. An exclusive writer that finds
+/// appends or a mutation in flight refuses new ones and waits for those to
+/// finish, so a steady stream of either cannot starve it.
 #[derive(Default)]
 pub(super) struct WriterSlot {
     state: Mutex<WriterSlotState>,
-    drained: Condvar,
+    released: Condvar,
 }
 
 #[derive(Default)]
 struct WriterSlotState {
     shared: usize,
-    /// Held, or claimed by a writer waiting for `shared` to drain.
+    /// An update or delete holds the slot.
+    mutating: bool,
+    /// Held, or claimed by a writer waiting for the others to drain.
     exclusive: bool,
 }
 
@@ -1608,36 +1641,49 @@ impl WriterSlot {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `false` when an exclusive writer holds or has claimed the slot.
-    fn acquire(&self, shared: bool) -> bool {
+    /// `false` when an exclusive writer holds or has claimed the slot,
+    /// including one that claims it while a mutation waits its turn.
+    fn acquire(&self, kind: SlotKind) -> bool {
         let mut state = self.lock();
         if state.exclusive {
             return false;
         }
-        if shared {
-            state.shared += 1;
-            return true;
-        }
-        state.exclusive = true;
-        while state.shared > 0 {
-            state = self
-                .drained
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+        match kind {
+            SlotKind::Shared => state.shared += 1,
+            SlotKind::Mutation => {
+                while state.mutating {
+                    state = self
+                        .released
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if state.exclusive {
+                        return false;
+                    }
+                }
+                state.mutating = true;
+            }
+            SlotKind::Exclusive => {
+                state.exclusive = true;
+                while state.shared > 0 || state.mutating {
+                    state = self
+                        .released
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
         }
         true
     }
 
-    fn release(&self, shared: bool) {
+    fn release(&self, kind: SlotKind) {
         let mut state = self.lock();
-        if !shared {
-            state.exclusive = false;
-            return;
+        match kind {
+            SlotKind::Shared => state.shared -= 1,
+            SlotKind::Mutation => state.mutating = false,
+            SlotKind::Exclusive => state.exclusive = false,
         }
-        state.shared -= 1;
-        if state.shared == 0 {
-            self.drained.notify_all();
-        }
+        drop(state);
+        self.released.notify_all();
     }
 }
 
@@ -3972,7 +4018,7 @@ impl SupertableWriter {
     ) -> Result<bool, BuildError> {
         let runtime = self.inner.query_runtime();
         let uploads = mem::take(&mut batch.uploads);
-        if !self.shared || batch.new_entries.is_empty() {
+        if self.kind != SlotKind::Shared || batch.new_entries.is_empty() {
             bridge_on_runtime(await_uploads(uploads), &runtime)?;
             return bridge_on_runtime(
                 persist_superfile_publish_batch_async(&self.inner, batch, list_metadata, None),
@@ -4104,7 +4150,7 @@ impl Drop for SupertableWriter {
         // Release the writer slot. Uncommitted buffer is
         // intentionally lost — callers must invoke commit()
         // explicitly to publish.
-        self.inner.writer_slot.release(self.shared);
+        self.inner.writer_slot.release(self.kind);
     }
 }
 
@@ -16406,6 +16452,7 @@ mod tests {
         sync::{
             Arc, Barrier,
             atomic::{AtomicUsize, Ordering},
+            mpsc,
         },
         thread,
         time::{Duration, Instant, UNIX_EPOCH},
@@ -21136,6 +21183,171 @@ mod tests {
         );
     }
 
+    // ---- updates and deletes beside appends ----------------------------
+
+    /// How long a delete may take beside an append in flight before the
+    /// test reads it as waiting for that append.
+    const MUTATION_BESIDE_APPEND_WAIT: Duration = Duration::from_secs(5);
+    /// Rows seeded for the mutator of the mixed-workload test to retire.
+    const SEEDED_ROWS: usize = 40;
+    /// Appending threads in the mixed-workload test.
+    const APPEND_THREADS: usize = 4;
+    /// Appends each of those threads commits.
+    const APPENDS_PER_THREAD: usize = 10;
+    /// Updates each of two threads makes to the one row they share.
+    const SAME_ROW_UPDATES: usize = 25;
+
+    /// A table over a fresh local directory: updates and deletes need
+    /// storage.
+    fn table_on_disk(dir: &TempDir) -> Supertable {
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        Supertable::create(default_supertable_options().with_storage(storage)).expect("create")
+    }
+
+    /// Every live title, sorted.
+    fn all_titles(st: &Supertable) -> Vec<String> {
+        let batches = st
+            .reader()
+            .expect("reader")
+            .query_sql("SELECT title FROM supertable")
+            .expect("query");
+        let mut titles: Vec<String> = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<LargeStringArray>()
+                    .expect("title is a large string");
+                (0..column.len())
+                    .map(|row| column.value(row).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        titles.sort();
+        titles
+    }
+
+    /// A delete runs beside an append in flight instead of waiting for it to
+    /// commit.
+    #[test]
+    fn a_delete_runs_beside_an_append_in_flight() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = table_on_disk(&dir);
+        st.append(&build_title_batch(&["doomed", "kept"]))
+            .expect("append");
+        let mut in_flight = st.acquire_writer(SlotKind::Shared).expect("append writer");
+        in_flight
+            .append(&build_title_batch(&["in flight"]))
+            .expect("buffer");
+
+        let (finished, heard) = mpsc::channel();
+        let deleting = {
+            let st = st.clone();
+            thread::spawn(move || {
+                let outcome = st.delete(col("title").eq(lit("doomed")));
+                let _ = finished.send(());
+                outcome
+            })
+        };
+        let beside = heard.recv_timeout(MUTATION_BESIDE_APPEND_WAIT).is_ok();
+        // Committed either way, so a delete that waited still finishes.
+        in_flight.commit().expect("commit the append in flight");
+        drop(in_flight);
+        let stats = deleting.join().expect("join").expect("delete");
+
+        assert!(beside, "the delete waited for the append in flight");
+        assert_eq!(stats.n_tombstoned(), 1);
+        assert_eq!(all_titles(&st), ["in flight", "kept"]);
+    }
+
+    /// Appending threads and a thread updating and deleting rows already
+    /// committed leave the table as the operations would one after another:
+    /// every appended row once, no retired row, one replacement per update.
+    #[test]
+    fn mixed_appends_and_mutations_match_a_serial_replay() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = table_on_disk(&dir);
+        let seeded: Vec<String> = (0..SEEDED_ROWS).map(|i| format!("seed {i}")).collect();
+        let seeded_refs: Vec<&str> = seeded.iter().map(String::as_str).collect();
+        st.append(&build_title_batch(&seeded_refs)).expect("seed");
+
+        let appenders: Vec<_> = (0..APPEND_THREADS)
+            .map(|thread_no| {
+                let st = st.clone();
+                thread::spawn(move || {
+                    for k in 0..APPENDS_PER_THREAD {
+                        st.append(&build_title_batch(&[&format!("app {thread_no} {k}")]))
+                            .expect("append");
+                    }
+                })
+            })
+            .collect();
+        let mutator = {
+            let st = st.clone();
+            thread::spawn(move || {
+                for i in 0..SEEDED_ROWS {
+                    let target = col("title").eq(lit(format!("seed {i}")));
+                    let stats = if i % 2 == 0 {
+                        st.delete(target).expect("delete")
+                    } else {
+                        st.update(target, &build_title_batch(&[&format!("updated {i}")]))
+                            .expect("update")
+                    };
+                    assert_eq!(stats.matched(), 1, "seed {i} matched once");
+                }
+            })
+        };
+        for appender in appenders {
+            appender.join().expect("join appender");
+        }
+        mutator.join().expect("join mutator");
+
+        let mut expected: Vec<String> = (0..APPEND_THREADS)
+            .flat_map(|thread_no| {
+                (0..APPENDS_PER_THREAD).map(move |k| format!("app {thread_no} {k}"))
+            })
+            .chain(
+                (0..SEEDED_ROWS)
+                    .filter(|i| i % 2 == 1)
+                    .map(|i| format!("updated {i}")),
+            )
+            .collect();
+        expected.sort();
+        assert_eq!(all_titles(&st), expected);
+    }
+
+    /// Two threads updating the same row take turns: each update finds the
+    /// one live version, so none is refused and one row is left.
+    #[test]
+    fn updates_of_one_row_from_two_threads_take_turns() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = table_on_disk(&dir);
+        st.append(&build_title_batch(&["row start"]))
+            .expect("append");
+        let updaters: Vec<_> = (0..2)
+            .map(|thread_no| {
+                let st = st.clone();
+                thread::spawn(move || {
+                    for k in 0..SAME_ROW_UPDATES {
+                        let stats = st
+                            .update(
+                                col("title").like(lit("row%")),
+                                &build_title_batch(&[&format!("row {thread_no} {k}")]),
+                            )
+                            .expect("update");
+                        assert_eq!(stats.matched(), 1, "one live version");
+                    }
+                })
+            })
+            .collect();
+        for updater in updaters {
+            updater.join().expect("join");
+        }
+        assert_eq!(all_titles(&st).len(), 1);
+    }
+
     // ---- single-writer end-to-end (serial pool) ----------------------
 
     #[test]
@@ -22800,8 +23012,12 @@ mod tests {
         let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
         let st = Supertable::create(live_options(2, 1, 4096, false).with_storage(storage))
             .expect("create");
-        let mut w = st.acquire_writer(true).expect("shared writer");
-        assert!(w.shared, "the writer shares the slot with other appends");
+        let mut w = st.acquire_writer(SlotKind::Shared).expect("shared writer");
+        assert_eq!(
+            w.kind,
+            SlotKind::Shared,
+            "the writer shares the slot with other appends"
+        );
         for b in 0..SHARED_LIVE_BATCHES {
             let batch = live_batch(b, SHARED_LIVE_ROWS);
             match stem {

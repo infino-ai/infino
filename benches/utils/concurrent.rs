@@ -27,6 +27,8 @@
 //!   INFINO_BENCH_CONCURRENT_DURATION  measurement window in seconds (default 15)
 //!   INFINO_BENCH_CONCURRENT_WARMUP    warmup seconds to discard (default 3)
 //!   INFINO_BENCH_CONCURRENT_BASELINE  set to 0 to skip the no-writer phase
+//!   INFINO_BENCH_CONCURRENT_MUTATORS  deleting threads per table beside the writers (default 0)
+//!   INFINO_BENCH_CONCURRENT_MUTATE_EVERY_MS  pause between one mutator's deletes (default 2000)
 //!
 //! Invoked as `cargo bench -- concurrent`.
 
@@ -42,6 +44,7 @@ use std::{
 
 use arrow_array::{FixedSizeListArray, Float32Array, LargeStringArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
+use datafusion::prelude::{Expr, col, lit};
 use futures::future::join_all;
 use infino::{
     Bm25SearchOptions, VectorSearchOptions,
@@ -65,6 +68,13 @@ const DEFAULT_WRITERS: usize = 1;
 const DEFAULT_TENANTS: usize = 1;
 const DEFAULT_DURATION_SECS: u64 = 15;
 const DEFAULT_WARMUP_SECS: u64 = 3;
+const DEFAULT_MUTATORS: usize = 0;
+/// Pause between one mutator's deletes.
+const DEFAULT_MUTATE_EVERY_MS: u64 = 2_000;
+/// Corpus rows one delete retires.
+const DELETE_BATCH: usize = 100;
+/// How often a mutator waiting out its pause checks for the phase's end.
+const MUTATOR_STOP_POLL: Duration = Duration::from_millis(50);
 const QUERY_FIELD: &str = "title";
 const QUERY_TERM: &str = "alpha";
 const VEC_COLUMN: &str = "emb";
@@ -116,6 +126,17 @@ fn duration_secs() -> u64 {
 
 fn warmup_secs() -> u64 {
     env_u64("INFINO_BENCH_CONCURRENT_WARMUP", DEFAULT_WARMUP_SECS)
+}
+
+fn n_mutators() -> usize {
+    env_usize("INFINO_BENCH_CONCURRENT_MUTATORS", DEFAULT_MUTATORS)
+}
+
+fn mutate_every() -> Duration {
+    Duration::from_millis(env_u64(
+        "INFINO_BENCH_CONCURRENT_MUTATE_EVERY_MS",
+        DEFAULT_MUTATE_EVERY_MS,
+    ))
 }
 
 fn run_baseline() -> bool {
@@ -360,6 +381,44 @@ fn writer_loop(st: Supertable, stop: Arc<AtomicBool>) -> usize {
     commits
 }
 
+// Mutator loop: deletes the next `DELETE_BATCH` corpus rows of its own
+// stripe every `mutate_every()`, timing each delete, so the phase shows what
+// a delete costs beside the writers' appends and what the writers lose to it.
+// Stops early once its stripe runs past the corpus.
+fn mutator_loop(
+    st: Supertable,
+    stop: Arc<AtomicBool>,
+    stripe: (usize, usize),
+    n_docs: usize,
+    phase_start: Instant,
+    warmup: Duration,
+) -> Vec<Duration> {
+    let (mutator, mutators) = stripe;
+    let mut latencies = Vec::new();
+    let mut round = 0usize;
+    while !stop.load(Ordering::Relaxed) {
+        let start = (round * mutators + mutator) * DELETE_BATCH;
+        if start + DELETE_BATCH > n_docs {
+            break;
+        }
+        let titles: Vec<Expr> = (start..start + DELETE_BATCH)
+            .map(|i| lit(format!("alpha row{i:08}")))
+            .collect();
+        let t0 = Instant::now();
+        st.delete(col(QUERY_FIELD).in_list(titles, false))
+            .expect("delete");
+        if phase_start.elapsed() > warmup {
+            latencies.push(t0.elapsed());
+        }
+        round += 1;
+        let resume = Instant::now() + mutate_every();
+        while Instant::now() < resume && !stop.load(Ordering::Relaxed) {
+            thread::sleep(MUTATOR_STOP_POLL);
+        }
+    }
+    latencies
+}
+
 // Vector reader loop: rides the supertable fan-out, so its shortlist+rerank
 // CPU lands on each table's reader_pool.
 async fn vector_reader_loop(
@@ -396,6 +455,8 @@ struct PhaseResult {
     vec: PhaseStat,
     /// Total commits across all tables' writers.
     commits: usize,
+    /// Every mutator's delete latencies, after warmup.
+    deletes: Vec<Duration>,
     /// Peak OS thread count observed during the phase (0 if unavailable).
     peak_threads: usize,
     /// Per-table query counts (fts, vec) — fairness check across tenants.
@@ -403,10 +464,12 @@ struct PhaseResult {
 }
 
 // Drives n_readers fts + n_readers vec tasks per table on all tables at
-// once, plus `n_writers()` writers per table when `with_writer`. Writers run
-// on blocking threads, the way async code should call `append`.
+// once, plus `n_writers()` writers and `n_mutators()` mutators per table when
+// `with_writer`. Writers and mutators run on blocking threads, the way async
+// code should call `append` and `delete`.
 fn run_phase(
     tables: &[Supertable],
+    n_docs: usize,
     n_readers: usize,
     with_writer: bool,
     total: Duration,
@@ -425,6 +488,22 @@ fn run_phase(
                 let st_w = st.clone();
                 let stop_w = Arc::clone(&stop);
                 rt.spawn_blocking(move || writer_loop(st_w, stop_w))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mutators: Vec<_> = if with_writer {
+        let count = n_mutators();
+        tables
+            .iter()
+            .flat_map(|st| (0..count).map(move |m| (st, m)))
+            .map(|(st, m)| {
+                let st_m = st.clone();
+                let stop_m = Arc::clone(&stop);
+                rt.spawn_blocking(move || {
+                    mutator_loop(st_m, stop_m, (m, count), n_docs, phase_start, warmup)
+                })
             })
             .collect()
     } else {
@@ -494,6 +573,13 @@ fn run_phase(
             .map(|r| r.expect("writer task"))
             .sum()
     });
+    let deletes: Vec<Duration> = rt.block_on(async {
+        join_all(mutators)
+            .await
+            .into_iter()
+            .flat_map(|r| r.expect("mutator task"))
+            .collect()
+    });
 
     let peak_threads = threads.stop();
 
@@ -510,6 +596,7 @@ fn run_phase(
         fts: stat_from(fts_all, measure_secs),
         vec: stat_from(vec_all, measure_secs),
         commits,
+        deletes,
         peak_threads,
         per_table_n,
     }
@@ -552,15 +639,29 @@ pub fn run() {
 
     let base = if with_baseline {
         eprintln!("[concurrent] baseline: readers on all {tenants} table(s), no writers...");
-        Some(run_phase(&tables, readers, false, dur, warmup))
+        Some(run_phase(&tables, docs, readers, false, dur, warmup))
     } else {
         eprintln!("[concurrent] skipping baseline (INFINO_BENCH_CONCURRENT_BASELINE=0)");
         None
     };
 
-    eprintln!("[concurrent] contention: readers + 1 writer per table on all {tenants} table(s)...");
-    let contend = run_phase(&tables, readers, true, dur, warmup);
+    eprintln!(
+        "[concurrent] contention: readers + {} writer(s) + {} mutator(s) per table on all {tenants} table(s)...",
+        n_writers(),
+        n_mutators()
+    );
+    let contend = run_phase(&tables, docs, readers, true, dur, warmup);
     let commits = contend.commits;
+    let delete_stat = stat_from(contend.deletes.clone(), measure_secs);
+    if n_mutators() > 0 {
+        eprintln!(
+            "[concurrent] mutators: {} deletes | p50 {} | p99 {} | writers {:.1} commits/s",
+            delete_stat.n,
+            fmt_time(delete_stat.p50.as_nanos() as f64),
+            fmt_time(delete_stat.p99.as_nanos() as f64),
+            commits as f64 / measure_secs,
+        );
+    }
 
     for (t, (f_n, v_n)) in contend.per_table_n.iter().enumerate() {
         eprintln!(
@@ -635,7 +736,7 @@ pub fn run() {
         };
         rows.push(vec![
             text(format!("{label} / {modality}")),
-            text(format!("{readers}r+{}w", n_writers())),
+            text(format!("{readers}r+{}w+{}m", n_writers(), n_mutators())),
             metric(cp50, fmt_time(cp50), Better::Lower),
             metric(cp95, fmt_time(cp95), Better::Lower),
             metric(cp99, fmt_time(cp99), Better::Lower),
@@ -719,6 +820,35 @@ pub fn run() {
                     "n / commits".into(),
                 ],
                 rows,
+            },
+            Block {
+                subtitle: "Deletes beside the writers".into(),
+                headers: vec![
+                    "Mutators".into(),
+                    "p50".into(),
+                    "p99".into(),
+                    "deletes".into(),
+                    "writer commits/s".into(),
+                ],
+                rows: vec![vec![
+                    text(format!("{}", n_mutators())),
+                    metric(
+                        delete_stat.p50.as_nanos() as f64,
+                        fmt_time(delete_stat.p50.as_nanos() as f64),
+                        Better::Lower,
+                    ),
+                    metric(
+                        delete_stat.p99.as_nanos() as f64,
+                        fmt_time(delete_stat.p99.as_nanos() as f64),
+                        Better::Lower,
+                    ),
+                    text(format!("{}", delete_stat.n)),
+                    metric(
+                        commits as f64 / measure_secs,
+                        format!("{:.1}", commits as f64 / measure_secs),
+                        Better::Higher,
+                    ),
+                ]],
             },
             Block {
                 subtitle: "OS threads".into(),
