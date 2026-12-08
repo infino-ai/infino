@@ -14,6 +14,8 @@
 //! exclusive writer, or shared by any number of same-schema append
 //! writers, and released via `Drop`.
 
+#[cfg(test)]
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
@@ -30,6 +32,8 @@ use arrow_schema::SchemaRef;
 use chrono::Utc;
 use datafusion::{execution::context::SessionContext, logical_expr::LogicalPlan};
 use futures::future::join_all;
+#[cfg(test)]
+use tokio::sync::Notify;
 use tokio::{runtime::Runtime, sync::Mutex as AsyncMutex};
 use tracing::{Instrument, debug, warn};
 
@@ -114,8 +118,8 @@ impl Supertable {
 
 /// Internal shared state. Every `Supertable` clone holds one Arc
 /// pointing at the same `SupertableInner`. The writer module
-/// reaches in to mutate `manifest` (via `ArcSwap::store`) on
-/// commit and to acquire `writer_slot`.
+/// reaches in to move `manifest` forward on commit (via
+/// [`SupertableInner::advance_manifest`]) and to acquire `writer_slot`.
 pub(super) struct SupertableInner {
     /// Which of the two tables this handle drives — the user's own rows,
     /// or the derived vector index. Both run the same code, so without
@@ -180,7 +184,7 @@ pub(super) struct SupertableInner {
     /// SQL where the kernel itself runs in microseconds.
     ///
     /// Invalidation is automatic: every commit publishes a new
-    /// `Arc<ManifestSnapshot>` via `manifest.store(...)`, so on the next
+    /// `Arc<ManifestSnapshot>` via `advance_manifest`, so on the next
     /// `query_sql` the `Arc::ptr_eq` check fails and the cache
     /// is rebuilt against the fresh snapshot.
     pub(super) sql_session_cache: Mutex<Option<(Arc<ManifestSnapshot>, SessionContext)>>,
@@ -290,6 +294,30 @@ pub(super) struct SupertableInner {
     /// before a pass returns and, failing that, when the table goes. See
     /// [`RetiredScratch`].
     pub(super) retired_scratch: RetiredScratch,
+    /// One-shot pauses in compaction's publish; see [`PublishPause`].
+    #[cfg(test)]
+    pub(super) compaction_publish_pauses: Mutex<HashMap<PublishStep, PublishPause>>,
+}
+
+/// Where in compaction's publish a test may pause it: around the in-memory
+/// store of the manifest it just won the pointer swap with.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum PublishStep {
+    /// The pointer swap is won; the manifest is not yet stored in memory.
+    BeforeStore,
+    /// The manifest is stored in memory; nothing after it has run.
+    AfterStore,
+}
+
+/// A one-shot pause at one [`PublishStep`], for tests that need another
+/// commit, or a look at the handle, to land in that window.
+#[cfg(test)]
+pub(super) struct PublishPause {
+    /// Told when compaction reaches the pause.
+    reached: Sender<()>,
+    /// Waited on before compaction goes on.
+    resume: Arc<Notify>,
 }
 
 /// What a table handle knows of one hidden companion table.
@@ -311,6 +339,89 @@ pub(super) enum CompanionSlot {
 }
 
 impl SupertableInner {
+    /// Arm a one-shot pause at `step` of this table's next compaction
+    /// publish. The receiver hears when compaction reaches it; notifying the
+    /// returned handle lets it go on.
+    #[cfg(test)]
+    pub(super) fn pause_compaction_publish(
+        &self,
+        step: PublishStep,
+    ) -> (Receiver<()>, Arc<Notify>) {
+        let (reached, heard) = channel();
+        let resume = Arc::new(Notify::new());
+        self.compaction_publish_pauses
+            .lock()
+            .expect("compaction_publish_pauses mutex poisoned")
+            .insert(
+                step,
+                PublishPause {
+                    reached,
+                    resume: Arc::clone(&resume),
+                },
+            );
+        (heard, resume)
+    }
+
+    /// Wait at the pause [`Self::pause_compaction_publish`] armed at `step`,
+    /// if any.
+    #[cfg(test)]
+    pub(super) async fn compaction_publish_paused(&self, step: PublishStep) {
+        let pause = self
+            .compaction_publish_pauses
+            .lock()
+            .expect("compaction_publish_pauses mutex poisoned")
+            .remove(&step);
+        if let Some(pause) = pause {
+            // The test may have stopped listening; the pause still holds.
+            let _ = pause.reached.send(());
+            pause.resume.notified().await;
+        }
+    }
+
+    /// Serve `next` from this handle unless it already serves a newer
+    /// manifest. Returns whether `next` took.
+    ///
+    /// Every commit stores the manifest it published once its pointer swap
+    /// lands, and two commits in one process — an append and a compaction,
+    /// say — can store in the other order from the one they swapped in. An
+    /// unconditional store would then put the older manifest back, and the
+    /// handle would stop serving rows that were committed and acknowledged
+    /// until something refreshed it. A published manifest's id is unique and
+    /// grows with every swap, so the larger id is the newer manifest.
+    pub(super) fn advance_manifest(&self, next: Arc<ManifestSnapshot>) -> bool {
+        let mut took = false;
+        self.manifest.rcu(|current| {
+            took = next.get_manifest_id() > current.get_manifest_id();
+            if took {
+                Arc::clone(&next)
+            } else {
+                Arc::clone(current)
+            }
+        });
+        took
+    }
+
+    /// Replace this handle's manifest with `derive` of it, on a table with no
+    /// storage. With no pointer to swap, the in-memory manifest is the
+    /// table, so a change is derived from the manifest it replaces and
+    /// swapped in only if that manifest is still the one served; otherwise
+    /// it is derived again from the one that replaced it. A stamp that
+    /// changes no superfile keeps the manifest's id, which is why this path
+    /// cannot use [`Self::advance_manifest`].
+    pub(super) fn update_manifest<E>(
+        &self,
+        mut derive: impl FnMut(&ManifestSnapshot) -> Result<ManifestSnapshot, E>,
+    ) -> Result<(), E> {
+        loop {
+            let current = self.manifest.load_full();
+            let next = Arc::new(derive(&current)?);
+            let previous = self.manifest.compare_and_swap(&current, next);
+            if Arc::ptr_eq(&previous, &current) {
+                return Ok(());
+            }
+        }
+    }
+
     /// Builder options for a superfile this table is about to commit: the
     /// static configuration plus the table-wide FTS length statistics as
     /// of the current manifest, so the new file bakes — and is scored at
@@ -2364,6 +2475,8 @@ async fn build_handle(
         term_index_objects_seen: Mutex::default(),
         retired_scratch: RetiredScratch::default(),
         statistics_loading: AsyncMutex::new(()),
+        #[cfg(test)]
+        compaction_publish_pauses: Mutex::default(),
     });
     install_disk_cache_pinning(&inner);
     let st = Supertable { inner };
@@ -3020,6 +3133,7 @@ mod tests {
             Arc,
             atomic::{AtomicBool, Ordering},
         },
+        thread,
         time::Duration,
     };
 
@@ -3061,6 +3175,69 @@ mod tests {
         },
         test_helpers::{build_title_batch, default_supertable_options, default_tokenizer},
     };
+
+    // ---- moving the served manifest forward ----------------------------
+
+    /// Threads racing [`SupertableInner::update_manifest`].
+    const UPDATE_RACE_THREADS: u64 = 8;
+    /// Updates each racing thread makes.
+    const UPDATE_RACE_ROUNDS: u64 = 200;
+
+    /// An older or equal manifest never replaces the one a handle serves; a
+    /// newer one does.
+    #[test]
+    fn advance_manifest_keeps_the_newer() {
+        let st = Supertable::create(default_supertable_options()).expect("create");
+        let older = st.inner.manifest.load_full();
+        st.append(&build_title_batch(&["one row"])).expect("append");
+        let served = st.inner.manifest.load_full();
+        assert!(served.get_manifest_id() > older.get_manifest_id());
+
+        assert!(!st.inner.advance_manifest(Arc::clone(&older)), "older took");
+        assert!(Arc::ptr_eq(&st.inner.manifest.load_full(), &served));
+
+        let same_id = Arc::new(served.with_drained_ranges(served.get_drained_ranges()));
+        assert_eq!(same_id.get_manifest_id(), served.get_manifest_id());
+        assert!(!st.inner.advance_manifest(same_id), "an equal id took");
+        assert!(Arc::ptr_eq(&st.inner.manifest.load_full(), &served));
+
+        let newer = Arc::new(served.with_appended(Vec::new()));
+        assert!(
+            st.inner.advance_manifest(Arc::clone(&newer)),
+            "newer refused"
+        );
+        assert!(Arc::ptr_eq(&st.inner.manifest.load_full(), &newer));
+    }
+
+    /// Racing updates of a storage-less table each land: none is derived from
+    /// a manifest another replaced and then stored over it.
+    #[test]
+    fn update_manifest_loses_no_racing_update() {
+        let st = Supertable::create(default_supertable_options()).expect("create");
+        let start = st.inner.manifest.load().get_manifest_id();
+        let racers: Vec<_> = (0..UPDATE_RACE_THREADS)
+            .map(|_| {
+                let st = st.clone();
+                thread::spawn(move || {
+                    for _ in 0..UPDATE_RACE_ROUNDS {
+                        st.inner
+                            .update_manifest(|old| {
+                                Ok::<_, BuildError>(old.with_appended(Vec::new()))
+                            })
+                            .expect("update");
+                    }
+                })
+            })
+            .collect();
+        for racer in racers {
+            racer.join().expect("join");
+        }
+        assert_eq!(
+            st.inner.manifest.load().get_manifest_id(),
+            start + UPDATE_RACE_THREADS * UPDATE_RACE_ROUNDS,
+            "an update was lost"
+        );
+    }
 
     /// Files in the cached-session download test's table.
     const HELD_FILES: usize = 3;

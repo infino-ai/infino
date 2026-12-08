@@ -648,18 +648,16 @@ pub(in crate::supertable) async fn persist_list_metadata_async(
             )
             .await
             .map_err(build_error_from_commit)?;
-            inner.manifest.store(new_manifest);
+            inner.advance_manifest(new_manifest);
             inner.reconcile_tombstone_seqs();
             Ok(())
         }
-        None => {
-            let old = inner.manifest.load();
+        None => inner.update_manifest(|old| {
             metadata
-                .check_schema(&old)
+                .check_schema(old)
                 .map_err(build_error_from_commit)?;
-            inner.manifest.store(Arc::new(metadata.apply(&old)));
-            Ok(())
-        }
+            Ok(metadata.apply(old))
+        }),
     }
 }
 
@@ -6456,7 +6454,7 @@ pub(super) async fn persist_superfile_publish_batch_async(
             CommitLanding::Published(manifest) => manifest,
             CommitLanding::TokenHeld => return Ok(false),
         };
-        inner.manifest.store(new_manifest);
+        inner.advance_manifest(new_manifest);
         apply_pending_store_inserts(inner, batch.pending_store_inserts);
         // Already async — await the warm-cache fill directly. Do NOT call
         // `warm_cache_after_commit` here: its sync `block_in_place` + nested
@@ -6473,15 +6471,9 @@ pub(super) async fn persist_superfile_publish_batch_async(
         }
         return Ok(true);
     }
-    let old = inner.manifest.load();
-    list_metadata.check_schema(&old)?;
-    // Local (no-storage) path: stamp list metadata onto the OCC base, then
-    // append — `with_appended` preserves the stamped fields.
-    let new = if list_metadata.is_empty() {
-        old.with_appended(batch.new_entries)
-    } else {
-        list_metadata.apply(&old).with_appended(batch.new_entries)
-    };
+    // Checked before the bytes go in, so a refused commit inserts nothing;
+    // checked again below against the manifest it actually replaces.
+    list_metadata.check_schema(&inner.manifest.load())?;
     // Insert the bytes BEFORE publishing the manifest, and fail on error:
     // with no storage attached the in-memory store is the ONLY copy, so
     // publishing first would expose entries whose bytes a reader can't
@@ -6495,7 +6487,17 @@ pub(super) async fn persist_superfile_publish_batch_async(
             .insert(uri, bytes)
             .map_err(|e| BuildError::Store(format!("store insert for {uri:?}: {e}")))?;
     }
-    inner.manifest.store(Arc::new(new));
+    // Local (no-storage) path: stamp list metadata onto the manifest this
+    // replaces, then append — `with_appended` preserves the stamped fields.
+    inner.update_manifest(|old| {
+        list_metadata.check_schema(old)?;
+        let entries = batch.new_entries.clone();
+        Ok::<_, BuildError>(if list_metadata.is_empty() {
+            old.with_appended(entries)
+        } else {
+            list_metadata.apply(old).with_appended(entries)
+        })
+    })?;
     Ok(true)
 }
 
@@ -9233,7 +9235,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         .instrument(detail_span!("drain.commit"))
         .await
         .map_err(BuildError::from)?;
-        hidden_inner.manifest.store(new_manifest);
+        hidden_inner.advance_manifest(new_manifest);
         // Simulate a crash AFTER the membership commit landed but BEFORE settle.
         // With the atomic fix the commit already carries the graph, so the
         // just-drained rows stay visible without the settle; a test asserts
@@ -11787,7 +11789,7 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
             return Err(unpin_after_failed_publish(inner, BuildError::from(error)).await);
         }
     };
-    inner.manifest.store(new_manifest);
+    inner.advance_manifest(new_manifest);
     apply_pending_store_inserts(inner, pending_store_inserts);
 
     schedule_background_storage_reclaim(Arc::clone(inner));
@@ -12350,7 +12352,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
             return Err(unpin_after_failed_publish(inner, BuildError::from(error)).await);
         }
     };
-    inner.manifest.store(new_manifest);
+    inner.advance_manifest(new_manifest);
     apply_pending_store_inserts(inner, pending_store_inserts);
     schedule_background_storage_reclaim(Arc::clone(inner));
 
@@ -12696,7 +12698,7 @@ pub(in crate::supertable) async fn split_overflow_cells(
         )
         .await
         .map_err(BuildError::from)?;
-        inner.manifest.store(committed);
+        inner.advance_manifest(committed);
     }
     Ok(())
 }
@@ -13365,7 +13367,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
         {
             Ok(new_manifest) => {
                 inner.note_superseded(&manifest, &new_manifest, &no_removals);
-                inner.manifest.store(Arc::new(new_manifest));
+                inner.advance_manifest(Arc::new(new_manifest));
                 info!(
                     "supertable optimize: probe laws recalibrated over {} cells at k={WIDTH_LAW_KS:?}: width {:?}, fine depth {:?}, rerank {:?}",
                     clusters.n_cent, routing.width_for_k, routing.fine_for_k, routing.rerank_for_k
@@ -13980,7 +13982,7 @@ where
             {
                 Ok(()) => {
                     inner.note_superseded(&old, &new_manifest, &[]);
-                    inner.manifest.store(Arc::new(new_manifest));
+                    inner.advance_manifest(Arc::new(new_manifest));
                     return Ok(());
                 }
                 Err(SupertableCommitError::WriteContentionExhausted) => {
@@ -15308,7 +15310,7 @@ pub(in crate::supertable) fn persist_commit(
         term_contributions,
     );
     let new_manifest = bridge_on_runtime(drive, &inner.query_runtime())?;
-    inner.manifest.store(new_manifest);
+    inner.advance_manifest(new_manifest);
     inner.reconcile_tombstone_seqs();
     Ok(())
 }
@@ -15918,7 +15920,7 @@ pub(in crate::supertable) async fn refresh_inner_state_async(
             ));
         }
     };
-    inner.manifest.store(manifest);
+    inner.advance_manifest(manifest);
     inner.reconcile_tombstone_seqs();
     Ok(())
 }
@@ -16082,7 +16084,7 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
         {
             Ok(()) => {
                 inner.note_superseded(&old, &new_manifest, &[]);
-                inner.manifest.store(Arc::new(new_manifest));
+                inner.advance_manifest(Arc::new(new_manifest));
                 inner.reconcile_tombstone_seqs();
                 return Ok(());
             }
