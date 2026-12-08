@@ -12,6 +12,13 @@ Every snippet below runs as-is in the notebook. To run it locally instead:
 pip install infino sentence-transformers duckdb
 ```
 
+Prefer to give your coding agent the same search? Add Infino as an MCP server for Claude Code
+(Cursor and VS Code take the same `npx` command in their config):
+
+```sh
+claude mcp add infino -- npx -y @infino-ai/mcp-server
+```
+
 ## The data
 
 Six movies, each with a title, a year and a one-line plot:
