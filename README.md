@@ -35,10 +35,6 @@
 
 ---
 
-<p align="center">
-  <a href="https://infino.ai/parquet/#try"><img src="docs/assets/readme/playground.gif" alt="Keyword, vector and hybrid search over one Parquet table in the Infino playground" width="800"></a>
-</p>
-
 <p align="center" id="try-it">
   <a name="try-it"></a>
   <a href="https://infino.ai/parquet/#try"><img src="https://img.shields.io/badge/Try%20it%20online-E36D2C?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Try it online" height="36"></a>
@@ -47,6 +43,10 @@
 </p>
 
 <p align="center"><sub>Keyword, vector and hybrid search over 45,012 arXiv abstracts in one Parquet table, live in your browser. Or run the quickstart in Colab and change the code yourself.</sub></p>
+
+<p align="center">
+  <a href="https://infino.ai/parquet/#try"><img src="docs/assets/readme/playground.gif" alt="Keyword, vector and hybrid search over one Parquet table in the Infino playground" width="800"></a>
+</p>
 
 > ⭐ **If Infino looks useful, star the repo.** It is how other developers find it, and how you hear about new releases.
 
