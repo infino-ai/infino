@@ -257,8 +257,6 @@ welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md).
   <img src="https://contrib.rocks/image?repo=infino-ai/infino" alt="Contributors" />
 </a>
 
-[![Star history](https://api.star-history.com/svg?repos=infino-ai/infino&type=Date)](https://star-history.com/#infino-ai/infino&Date)
-
 ## Development
 
 ```sh
