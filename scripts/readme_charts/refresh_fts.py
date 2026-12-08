@@ -6,9 +6,9 @@
 
 Fetches the latest Search Benchmark, the Game results and recomputes the
 full-text comparison chart's rows with the dashboard's own summary formula,
-so the chart prints the numbers a reader sees on the dashboard: each query
-shape's average latency relative to Lucene's, then the mean of those ratios
-over the top-k shapes and over the count shapes. The engines are
+so the chart prints the number a reader sees on the dashboard: each top-k
+query shape's average latency relative to Lucene's, then the mean of those
+ratios. Count shapes are left out. The engines are
 the newest published infino crate, the Lucene baseline, and the newest
 Tantivy — the same roster the chart has always shown. Run generate.py
 afterwards to redraw the SVG.
@@ -69,12 +69,11 @@ def main() -> None:
     with urllib.request.urlopen(url) as response:
         results = json.load(response)["results"]
 
-    # Chart columns: "search (top-k)" and "count". Like the dashboard, any
-    # shape whose name mentions COUNT (COUNT, TOP_*_COUNT) is a count shape.
-    count_shapes = [c for c in results if "COUNT" in c.upper()]
-    families = ([c for c in results if c not in count_shapes], count_shapes)
+    # The chart shows top-k search only. Like the dashboard, any shape whose
+    # name mentions COUNT (COUNT, TOP_*_COUNT) is a count shape and is left out.
+    search_shapes = [c for c in results if "COUNT" not in c.upper()]
 
-    engines = sorted(results[families[0][0]].keys())
+    engines = sorted(results[search_shapes[0]].keys())
     baseline = newest(engines, "lucene")
     roster = [
         ("Infino", newest(engines, "infino"), True),
@@ -84,16 +83,13 @@ def main() -> None:
 
     rows = []
     for name, engine, is_infino in roster:
-        search, count = (
-            family_ratio(results, family, engine, baseline) for family in families
-        )
-        version = engine.split("-", 1)[1]
-        rows.append(f'    ("{name}", "{version}", {search:.2f}, {count:.2f}, {is_infino}),')
+        search = family_ratio(results, search_shapes, engine, baseline)
+        rows.append(f'    ("{name}", {search:.2f}, {is_infino}),')
 
     source = BENCH_DATA.read_text()
-    block = "SBG_ROWS: list[tuple[str, str, float, float, bool]] = [\n" + "\n".join(rows) + "\n]"
+    block = "SBG_ROWS: list[tuple[str, float, bool]] = [\n" + "\n".join(rows) + "\n]"
     updated, substitutions = re.subn(
-        r"SBG_ROWS: list\[tuple\[str, str, float, float, bool\]\] = \[\n(?:.*?\n)*?\]",
+        r"SBG_ROWS: list\[tuple\[str, float, bool\]\] = \[\n(?:.*?\n)*?\]",
         block,
         source,
         count=1,
