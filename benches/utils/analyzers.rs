@@ -4,7 +4,7 @@
 //! What each full-text analyzer costs on log text: `standard`, `pattern`
 //! and `split_by_non_alpha` over the same lines.
 //!
-//! Two measurements per analyzer:
+//! Three measurements per analyzer:
 //!   - **tokenize**: the analyzer's inline scan over every line, the path
 //!     the index build takes, with a callback that only counts tokens.
 //!     Median of repeated passes; reported as input bandwidth and tokens
@@ -12,6 +12,10 @@
 //!   - **build**: one table with the lines in one full-text column under
 //!     that analyzer, appended and optimized to settled; the wall time and
 //!     the bytes the table holds on disk.
+//!   - **query**: warm latency of a BM25 term and phrase, a `text_match`
+//!     count and two `ILIKE '%word%'` counts on that table, median of
+//!     repeated runs, with the rows each returns (which differ by
+//!     analyzer: that is the point of choosing one).
 //!
 //! The lines are synthetic but log-shaped: access logs, JSON bodies, stack
 //! frames, `key=value` pairs and hex ids, joined by `_`, `.`, `/`, `:` and
@@ -28,10 +32,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use arrow_array::Int64Array;
 use arrow_array::{LargeStringArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use infino::{
-    FtsField, IndexSpec, OptimizeOptions, connect,
+    Bm25SearchOptions, Connection, FtsField, IndexSpec, OptimizeOptions, connect,
     superfile::fts::tokenize::{PatternTokenizer, SplitByNonAlphaTokenizer, StandardTokenizer},
 };
 use tempfile::TempDir;
@@ -46,6 +51,8 @@ use crate::{
 const DEFAULT_LINES: usize = 1_000_000;
 /// Timed tokenize passes per analyzer; override with `INFINO_DIAG_ITERS`.
 const DEFAULT_ITERS: usize = 7;
+/// The table each build creates.
+const TABLE: &str = "logs";
 /// Lines per append during the build.
 const APPEND_LINES: usize = 100_000;
 /// Median.
@@ -55,6 +62,41 @@ const NS_PER_SEC: f64 = 1e9;
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 /// The three analyzers, by the name a column declares.
 const ANALYZERS: [&str; 3] = ["standard", "pattern", "split_by_non_alpha"];
+/// Hits a top-k query asks for.
+const TOP_K: usize = 10;
+/// Warm runs per query, after one untimed run; override with
+/// `INFINO_DIAG_QUERY_ITERS`.
+const DEFAULT_QUERY_ITERS: usize = 21;
+
+/// What each timed query is.
+enum Query {
+    /// `bm25_search` top-[`TOP_K`] for this query string.
+    Bm25(&'static str),
+    /// A SQL statement returning one count; `{t}` is the table.
+    Count(&'static str),
+}
+
+/// The timed queries, by label.
+const QUERIES: [(&str, Query); 5] = [
+    ("bm25 `email`", Query::Bm25("email")),
+    (
+        "bm25 \"failed to place order\"",
+        Query::Bm25("\"failed to place order\""),
+    ),
+    (
+        "count text_match `email`",
+        Query::Count("SELECT count(*) FROM {t} WHERE text_match(body, 'email')"),
+    ),
+    (
+        "count ILIKE '%email%'",
+        Query::Count("SELECT count(*) FROM {t} WHERE body ILIKE '%email%'"),
+    ),
+    (
+        "count ILIKE '%conn%'",
+        Query::Count("SELECT count(*) FROM {t} WHERE body ILIKE '%conn%'"),
+    ),
+];
+
 /// Seed of the line generator, so every run indexes the same text.
 const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -149,9 +191,18 @@ fn dir_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-/// Build a table of `lines` with `body` under `analyzer`; the wall time to
+/// A built table, kept for the query timings; its directory lives as long
+/// as it does.
+struct Built {
+    _dir: TempDir,
+    conn: Connection,
+    elapsed: Duration,
+    bytes: u64,
+}
+
+/// Build a table of `lines` with `body` under `analyzer`: the wall time to
 /// settled and the bytes it holds.
-fn build(analyzer: &str, lines: &[String]) -> (Duration, u64) {
+fn build(analyzer: &str, lines: &[String]) -> Built {
     let dir = TempDir::new().expect("table dir");
     let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
     let schema = Arc::new(Schema::new(vec![Field::new(
@@ -162,7 +213,7 @@ fn build(analyzer: &str, lines: &[String]) -> (Duration, u64) {
     let started = Instant::now();
     let table = conn
         .create_table(
-            "logs",
+            TABLE,
             Arc::clone(&schema),
             IndexSpec::new().fts(FtsField::new("body").analyzer(analyzer)),
         )
@@ -177,13 +228,65 @@ fn build(analyzer: &str, lines: &[String]) -> (Duration, u64) {
         .optimize(&OptimizeOptions::default())
         .expect("optimize");
     let elapsed = started.elapsed();
-    (elapsed, dir_bytes(dir.path()))
+    let bytes = dir_bytes(dir.path());
+    Built {
+        _dir: dir,
+        conn,
+        elapsed,
+        bytes,
+    }
+}
+
+/// Run `query` once on `conn`'s table: the rows it returned.
+fn run_query(conn: &Connection, query: &Query) -> usize {
+    match query {
+        Query::Bm25(q) => {
+            let table = conn.open_table(TABLE).expect("open");
+            table
+                .bm25_search("body", q, TOP_K, Bm25SearchOptions::new(), None)
+                .expect("bm25_search")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum()
+        }
+        Query::Count(sql) => {
+            let batches = conn
+                .query_sql(&sql.replace("{t}", TABLE))
+                .expect("count query");
+            let count = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("a count")
+                .value(0);
+            usize::try_from(count).expect("a count is not negative")
+        }
+    }
+}
+
+/// Median warm latency (ns) of each of [`QUERIES`] on `conn`'s table, after
+/// one untimed run, with the rows each returned.
+fn time_queries(conn: &Connection, iters: usize) -> Vec<(f64, usize)> {
+    QUERIES
+        .iter()
+        .map(|(_, query)| {
+            let rows = run_query(conn, query);
+            let mut times = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let started = Instant::now();
+                black_box(run_query(conn, query));
+                times.push(started.elapsed());
+            }
+            (percentile(&mut times, P50).as_secs_f64() * NS_PER_SEC, rows)
+        })
+        .collect()
 }
 
 /// Run the diagnostic.
 pub fn run() {
     let n_lines = env_usize("INFINO_BENCH_ANALYZER_LINES", DEFAULT_LINES).max(1);
     let iters = env_usize("INFINO_DIAG_ITERS", DEFAULT_ITERS).max(1);
+    let query_iters = env_usize("INFINO_DIAG_QUERY_ITERS", DEFAULT_QUERY_ITERS).max(1);
     let mut generator = Lines(SEED);
     let lines: Vec<String> = (0..n_lines).map(|_| generator.line()).collect();
     let input_bytes: usize = lines.iter().map(String::len).sum();
@@ -194,6 +297,7 @@ pub fn run() {
     );
 
     let mut rows: Vec<Vec<Cell>> = Vec::new();
+    let mut query_rows: Vec<Vec<Cell>> = Vec::new();
     for analyzer in ANALYZERS {
         let mut times = Vec::with_capacity(iters);
         let mut tokens = 0;
@@ -205,9 +309,9 @@ pub fn run() {
         let p50 = percentile(&mut times, P50).as_secs_f64();
         let bandwidth = input_bytes as f64 / p50;
         let token_rate = tokens as f64 / p50;
-        let (build_time, stored) = build(analyzer, &lines);
-        let build_ns = build_time.as_secs_f64() * NS_PER_SEC;
-        let stored_mib = stored as f64 / BYTES_PER_MIB;
+        let built = build(analyzer, &lines);
+        let build_ns = built.elapsed.as_secs_f64() * NS_PER_SEC;
+        let stored_mib = built.bytes as f64 / BYTES_PER_MIB;
         eprintln!(
             "[analyzers] {analyzer}: {} tokens, tokenize {} ({}), build {}, stored {stored_mib:.1} MiB",
             fmt_count(tokens),
@@ -223,6 +327,20 @@ pub fn run() {
             metric(build_ns, fmt_time(build_ns), Better::Lower),
             metric(stored_mib, format!("{stored_mib:.1} MiB"), Better::Lower),
         ]);
+        for ((label, _), (p50, hits)) in QUERIES.iter().zip(time_queries(&built.conn, query_iters))
+        {
+            eprintln!(
+                "[analyzers] {analyzer}: {label}: {} rows, p50 {}",
+                fmt_count(hits),
+                fmt_time(p50)
+            );
+            query_rows.push(vec![
+                text(analyzer),
+                text(*label),
+                text(fmt_count(hits)),
+                metric(p50, fmt_time(p50), Better::Lower),
+            ]);
+        }
     }
 
     let mut report = Report::load("analyzers");
@@ -233,23 +351,36 @@ pub fn run() {
             "{} synthetic log lines ({} bytes). Tokenize: the analyzer's inline scan, the index \
              build's path, median of {iters} passes. Build: one full-text column under the \
              analyzer, appended in {} -line batches and optimized; stored is the table's bytes \
-             on disk.",
+             on disk. Queries: warm, on that table, median of {query_iters} runs after one \
+             untimed run; rows differ by analyzer because the terms do.",
             fmt_count(n_lines),
             fmt_count(input_bytes),
             fmt_count(APPEND_LINES)
         ),
-        blocks: vec![Block {
-            subtitle: String::new(),
-            headers: vec![
-                "Analyzer".into(),
-                "Tokens".into(),
-                "Tokenize".into(),
-                "Tokens/s".into(),
-                "Build".into(),
-                "Stored".into(),
-            ],
-            rows,
-        }],
+        blocks: vec![
+            Block {
+                subtitle: "Tokenize, build and size".into(),
+                headers: vec![
+                    "Analyzer".into(),
+                    "Tokens".into(),
+                    "Tokenize".into(),
+                    "Tokens/s".into(),
+                    "Build".into(),
+                    "Stored".into(),
+                ],
+                rows,
+            },
+            Block {
+                subtitle: "Warm queries".into(),
+                headers: vec![
+                    "Analyzer".into(),
+                    "Query".into(),
+                    "Rows".into(),
+                    "p50".into(),
+                ],
+                rows: query_rows,
+            },
+        ],
     });
     report.save();
 }
