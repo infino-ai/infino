@@ -10,7 +10,7 @@
 //!     Median of repeated passes; reported as input bandwidth and tokens
 //!     per second.
 //!   - **build**: one table with the lines in one full-text column under
-//!     that analyzer, appended and optimized to settled; the wall time and
+//!     that analyzer, with positions (the phrase query needs them), appended and optimized to settled; the wall time and
 //!     the bytes the table holds on disk.
 //!   - **query**: warm latency of a BM25 term and phrase, a `text_match`
 //!     count and two `ILIKE '%word%'` counts on that table, median of
@@ -215,7 +215,7 @@ fn build(analyzer: &str, lines: &[String]) -> Built {
         .create_table(
             TABLE,
             Arc::clone(&schema),
-            IndexSpec::new().fts(FtsField::new("body").analyzer(analyzer)),
+            IndexSpec::new().fts(FtsField::new("body").analyzer(analyzer).positions(true)),
         )
         .expect("create table");
     for chunk in lines.chunks(APPEND_LINES) {
