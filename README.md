@@ -14,7 +14,9 @@
 </p>
 
 <p align="center">
-  <a href="https://pepy.tech/projects/infino"><img src="https://img.shields.io/pepy/dt/infino?label=downloads" alt="PyPI downloads"></a>
+  <a href="https://pepy.tech/projects/infino"><img src="https://img.shields.io/pepy/dt/infino?label=pypi%20downloads" alt="PyPI downloads"></a>
+  <a href="https://www.npmjs.com/package/@infino-ai/infino"><img src="https://img.shields.io/npm/dt/@infino-ai/infino?label=npm%20downloads" alt="npm downloads"></a>
+  <a href="https://www.npmjs.com/package/@infino-ai/mcp-server"><img src="https://img.shields.io/npm/dt/@infino-ai/mcp-server?label=mcp%20downloads" alt="MCP server downloads"></a>
   <a href="https://crates.io/crates/infino"><img src="https://img.shields.io/crates/v/infino.svg" alt="Crates.io"></a>
   <a href="https://pypi.org/project/infino/"><img src="https://img.shields.io/pypi/v/infino.svg" alt="PyPI"></a>
   <a href="https://www.npmjs.com/package/@infino-ai/infino"><img src="https://img.shields.io/npm/v/@infino-ai/infino.svg" alt="npm"></a>
