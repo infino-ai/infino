@@ -29,24 +29,26 @@ movies_data = [
 
 ## The 10 lines
 
+Ten lines of code, plus the six movies above:
+
 ```python
 import infino, pyarrow as pa
 from sentence_transformers import SentenceTransformer
 
 embed = SentenceTransformer("all-MiniLM-L6-v2").encode
 db = infino.connect("memory://")
-schema = pa.schema({"title": pa.large_string(), "year": pa.int64(),
-                    "plot": pa.large_string(), "vec": pa.list_(pa.float32(), 384)})
+schema = pa.schema({"plot": pa.large_string(), "vec": pa.list_(pa.float32(), 384)})
 movies = db.create_table("movies", schema, infino.IndexSpec().fts("plot").vector("vec", 384, "cosine"))
-movies.append([{"title": t, "year": y, "plot": p, "vec": embed(p)} for t, y, p in movies_data])
+movies.append([{"title": t, "year": y, "plot": p, "vec": embed(p).tolist()} for t, y, p in movies_data])
 
-print(movies.hybrid_search("plot", "lost at sea", "vec", embed("lost at sea"), k=2, projection=["title"]).to_pylist())
-print(db.query_sql("SELECT title, year FROM bm25_search('movies', 'plot', 'space', 10) WHERE year > 2000").to_pylist())
+q = "lost at sea"
+print(movies.hybrid_search("plot", q, "vec", embed(q), k=2, projection=["title"]).to_pylist())
+print(db.query_sql("SELECT title FROM bm25_search('movies', 'plot', 'space', 9) WHERE year > 2000").to_pylist())
 ```
 
 ```text
 [{'title': 'Finding Nemo'}, {'title': 'Jaws'}]
-[{'title': 'Interstellar', 'year': 2014}, {'title': 'Gravity', 'year': 2013}]
+[{'title': 'Interstellar'}, {'title': 'Gravity'}]
 ```
 
 No plot contains the words "lost at sea", yet *Finding Nemo* comes first.
@@ -57,10 +59,10 @@ No plot contains the words "lost at sea", yet *Finding Nemo* comes first.
 |---|---|
 | `embed = SentenceTransformer(...).encode` | A small embedding model (384 dimensions, about 90 MB) that turns text into vectors on your CPU. |
 | `infino.connect("memory://")` | Opens a database in memory. A folder path, `s3://` or `gs://` works the same way. |
-| `pa.schema(...)` | Four columns: title, year, plot, and the plot's embedding. |
+| `pa.schema(...)` | The two indexed columns: the plot and its embedding. |
 | `db.create_table(..., IndexSpec().fts("plot").vector("vec", ...))` | Creates the table with a full-text (BM25) index on `plot` and a vector index on `vec`. |
-| `movies.append(...)` | Writes the rows. The indexes are built as part of the write; there is nothing else to run. |
-| `movies.hybrid_search(...)` | Runs keyword and vector search together and fuses them into one ranking. |
+| `movies.append(...)` | Writes the rows. `title` and `year` join the table as new columns, and the indexes are built as part of the write; there is nothing else to run. |
+| `q = ...`, `movies.hybrid_search(...)` | Runs keyword and vector search together and fuses them into one ranking. |
 | `db.query_sql(...)` | Plain SQL, with `bm25_search` as a table in the `FROM` clause, filtered by `year`. |
 
 ## Try it: keyword search vs search by meaning
@@ -116,7 +118,7 @@ import duckdb, tempfile
 folder = tempfile.mkdtemp()  # any folder; or "s3://bucket/path", "gs://bucket/path"
 disk = infino.connect(folder)
 on_disk = disk.create_table("movies", schema, infino.IndexSpec().fts("plot").vector("vec", 384, "cosine"))
-on_disk.append([{"title": t, "year": y, "plot": p, "vec": embed(p)} for t, y, p in movies_data])
+on_disk.append([{"title": t, "year": y, "plot": p, "vec": embed(p).tolist()} for t, y, p in movies_data])
 
 duckdb.sql(f"SELECT title, year FROM '{folder}/movies-*/data/*.parquet' ORDER BY year").show()
 ```
