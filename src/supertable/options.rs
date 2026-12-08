@@ -730,13 +730,15 @@ pub struct SupertableOptions {
     /// `ManifestSnapshot::part(id).await` directly; legacy
     /// flat-iteration queries return empty results.
     pub eager_load_threshold_parts: u32,
-    /// Max OCC retry attempts before `writer.commit()` surfaces
+    /// Lost commit races in a row, with no other writer publishing in
+    /// between, before `writer.commit()` surfaces
     /// [`CommitError::WriteContentionExhausted`](crate::supertable::CommitError::WriteContentionExhausted).
-    /// Each retry refreshes the in-memory state from storage,
-    /// rebuilds the commit on top, and re-issues with jittered
-    /// exponential backoff. Default `10` — enough for typical
-    /// concurrent-writer contention; writer-heavy workloads can
-    /// raise via [`Self::with_max_commit_retries`].
+    /// Each retry refreshes the in-memory state from storage and
+    /// rebuilds the commit on top. A race lost to a writer that published
+    /// is retried at once and not counted, since the table made progress;
+    /// one lost with nobody publishing counts and waits a jittered
+    /// exponential backoff. A commit that keeps losing to publishing
+    /// writers still stops after 256 attempts in all. Default `10`.
     pub max_commit_retries: u32,
     /// How long the table remembers an idempotency token after the commit
     /// that recorded it. Past it the token's entry is dropped when the next

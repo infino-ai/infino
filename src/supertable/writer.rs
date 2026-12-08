@@ -411,6 +411,17 @@ fn maybe_fail_drain_for_test(
 // Stored as numerator over DENOM so the estimate stays integer-only (halves).
 const BUILD_SCRATCH_DENOM: usize = 2;
 
+/// Most attempts one commit makes while other writers keep publishing
+/// ahead of it. A lost race only counts against `max_commit_retries` when
+/// nobody published (see `persist_commit_with_layer_async`), so this is
+/// what bounds how long a writer that keeps losing to a busy table waits:
+/// each attempt costs a manifest list write and a pointer swap, so at the
+/// tens of milliseconds an object store takes for those, this is seconds
+/// of losing, against one winner per round however many writers there
+/// are. Not a multiple of `max_commit_retries`, which counts stalls, not
+/// writers.
+const MAX_COMMIT_ATTEMPTS: u32 = 256;
+
 // Scalar columns, held then serialized into the Parquet body: ~2.5x.
 const BUILD_SCALAR_NUM: usize = 5;
 
@@ -13455,11 +13466,9 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
 }
 
 // OCC retry budget — read from
-// `SupertableOptions::max_commit_retries` (default 10) so
-// callers with high contention can raise it. The
-// `attempt + 1 < retries` check + the final
-// `WriteContentionExhausted` return keep the loop bounded
-// regardless of the configured value.
+// `SupertableOptions::max_commit_retries` (default 10): lost races in a
+// row with no other writer publishing. `MAX_COMMIT_ATTEMPTS` bounds the
+// attempts in all, so the loop ends whatever the configured value.
 
 /// Jittered exponential backoff between OCC retries.
 ///
@@ -13505,10 +13514,11 @@ pub(super) fn backoff_delay(attempt: u32) -> time::Duration {
 ///     from storage (inheriting unchanged parts via
 ///     content-addressed Arc::clone). If it already lists this
 ///     commit's superfiles, the attempt published behind a lost
-///     response: return it. Otherwise sleep with jittered
-///     backoff, loop.
-///  5. After `opts.max_commit_retries` exhausted: surface
-///     `CommitError::WriteContentionExhausted` to the caller.
+///     response: return it. If another writer published, loop at
+///     once; if nobody did, sleep with jittered backoff, loop.
+///  5. After `opts.max_commit_retries` lost races in a row with nobody
+///     publishing, or `MAX_COMMIT_ATTEMPTS` attempts in all: surface
+///     `CommitError::WriteContentionExhausted`.
 ///
 /// **Idempotency across retries.** Superfile URIs are UUID v4 —
 /// statically random, so a retry uses the same URIs as the
@@ -15198,8 +15208,18 @@ async fn persist_commit_with_layer_async(
         // Ids this call's attempts tried to publish: a refreshed list that
         // records the token under one of them is this call's own publish.
         let mut attempted_ids = Vec::new();
-        for attempt in 0..max_retries {
+        // A lost race spends the retry budget only when no other writer
+        // published: then the table is stuck (a crash-orphaned list, a
+        // store that refuses the swap) and waiting may help. When another
+        // writer did publish, the table made progress, the next attempt
+        // starts from that fresh manifest, and neither counting the attempt
+        // nor backing off before it serves anything. A busy table would
+        // otherwise exhaust the budget while committing fine.
+        let max_attempts = MAX_COMMIT_ATTEMPTS.max(max_retries);
+        let mut stalled: u32 = 0;
+        for _ in 0..max_attempts {
             let old = inner.manifest.load_full();
+            let base_id = old.get_manifest_id();
             // A prior attempt found its id occupied by a crash-orphaned
             // manifest list — derive this attempt's successor past it.
             let old = if next_id_floor > 0 {
@@ -15275,19 +15295,11 @@ async fn persist_commit_with_layer_async(
                     return Ok(CommitLanding::Published(Arc::new(new_manifest)));
                 }
                 Err(SupertableCommitError::WriteContentionExhausted) => {
-                    let last_attempt = attempt + 1 == max_retries;
-                    // After the last attempt, refresh only to learn whether it
-                    // published: a plain refresh, since no retry needs the
-                    // orphan-skipping id floor, and none for a commit that adds
-                    // no superfiles, which can't show that it published.
-                    if !last_attempt {
-                        next_id_floor = next_id_floor.max(
-                            refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id)
-                                .await?,
-                        );
-                    } else if !new_entries.is_empty() || list_metadata.idempotency_token.is_some() {
-                        refresh_inner_state_async(inner, &storage_async).await?;
-                    }
+                    next_id_floor = next_id_floor.max(
+                        refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id).await?,
+                    );
+                    let progressed = inner.manifest.load().get_manifest_id() > base_id;
+                    stalled = if progressed { 0 } else { stalled + 1 };
                     // A refreshed list that records the token settles it: an
                     // earlier attempt, or an earlier call, published these rows.
                     let refreshed = inner.manifest.load_full();
@@ -15312,8 +15324,11 @@ async fn persist_commit_with_layer_async(
                             return Err(e);
                         }
                     }
-                    if !last_attempt {
-                        sleep(backoff_delay(attempt)).await;
+                    if stalled >= max_retries {
+                        break;
+                    }
+                    if !progressed {
+                        sleep(backoff_delay(stalled - 1)).await;
                     }
                 }
                 Err(e) => {
@@ -20154,6 +20169,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Retry budget for [`a_pointer_that_never_moves_still_exhausts_the_retries`].
+    const STUCK_POINTER_RETRIES: u32 = 3;
+
+    /// A pointer swap that keeps failing with nobody publishing still ends
+    /// the commit after `max_commit_retries` attempts: only a race lost to
+    /// a writer that published goes uncounted.
+    #[test]
+    fn a_pointer_that_never_moves_still_exhausts_the_retries() {
+        let options = || options_id_title_serial().with_max_commit_retries(STUCK_POINTER_RETRIES);
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let st = Supertable::create(options().with_storage(storage)).expect("create");
+
+        let mut w = st.writer().expect("writer");
+        w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("append buffers");
+        faults.fail_with(
+            FaultKind::Precondition,
+            FaultOp::PutIfMatch,
+            POINTER_PATH,
+            usize::MAX,
+        );
+        let err = w
+            .commit()
+            .expect_err("a pointer that never moves fails the commit");
+        assert!(
+            format!("{err:?}").contains("WriteContention"),
+            "a lost race: {err:?}"
+        );
+        assert_eq!(
+            faults.fired(),
+            STUCK_POINTER_RETRIES as usize,
+            "one pointer swap per counted attempt"
+        );
     }
 
     /// Assert `handle` lists each superfile once, holding `LOST_RESPONSE_ROWS`
