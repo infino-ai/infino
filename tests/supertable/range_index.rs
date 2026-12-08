@@ -621,7 +621,7 @@ fn a_range_indexed_table_answers_as_a_scan_does_through_deletes_compaction_and_r
     for table in ["plain", "ranged"] {
         db.open_table(table)
             .expect("open")
-            .optimize(&OptimizeOptions::default(), None)
+            .optimize(&OptimizeOptions::default())
             .expect("optimize");
     }
     assert_same_answers(&db, QUERIES, "after compaction");

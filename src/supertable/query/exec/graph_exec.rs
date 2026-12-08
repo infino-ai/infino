@@ -710,7 +710,6 @@ mod tests {
                     "dst_table",
                     "dst_id",
                 ),
-                None,
             )
             .expect("optimize");
     }

@@ -1828,7 +1828,7 @@ impl Table {
             }
         }
         let opts = OptimizeOptions::compact(s);
-        py.detach(|| self.inner.optimize(&opts, None))
+        py.detach(|| self.inner.optimize(&opts))
             .map_err(optimize_err)
     }
 

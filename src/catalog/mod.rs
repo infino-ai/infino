@@ -3384,13 +3384,10 @@ mod tests {
 
         let table = reopened.open_table("kws").expect("open");
         table
-            .optimize(
-                &OptimizeOptions::compact(CompactionSettings {
-                    min_superfiles_for_merge: MERGE_AT_SUPERFILES,
-                    ..CompactionSettings::default()
-                }),
-                None,
-            )
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                ..CompactionSettings::default()
+            }))
             .expect("optimize");
         let files = reopened
             .open_table("kws")
@@ -3670,13 +3667,10 @@ mod tests {
 
         let table = reopened.open_table("hosts").expect("open");
         table
-            .optimize(
-                &OptimizeOptions::compact(CompactionSettings {
-                    min_superfiles_for_merge: MERGE_AT_SUPERFILES,
-                    ..CompactionSettings::default()
-                }),
-                None,
-            )
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                ..CompactionSettings::default()
+            }))
             .expect("optimize");
         let files = reopened
             .open_table("hosts")
@@ -7145,13 +7139,10 @@ mod tests {
         };
         let before = files(&table);
         table
-            .optimize(
-                &OptimizeOptions::compact(CompactionSettings {
-                    min_superfiles_for_merge: MERGE_AT_SUPERFILES,
-                    ..CompactionSettings::default()
-                }),
-                None,
-            )
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                ..CompactionSettings::default()
+            }))
             .expect("optimize");
         let table = conn.open_table("cabs").expect("reopen");
         let after = files(&table);

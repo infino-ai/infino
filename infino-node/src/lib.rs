@@ -1855,7 +1855,7 @@ impl Table {
             }
         }
         let opts = InfinoOptimizeOptions::compact(s);
-        self.inner.optimize(&opts, None).map_err(optimize_err)
+        self.inner.optimize(&opts).map_err(optimize_err)
     }
 
     /// Delete orphaned storage objects left by compaction or interrupted

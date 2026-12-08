@@ -233,7 +233,7 @@ fn public_surface_search_maintain_query_and_drop() {
     // Maintenance through the wrapper: optimize compacts the two small
     // superfiles, gc reclaims what the swap orphaned. Every row must
     // survive the rewrite.
-    docs.optimize(&OptimizeOptions::default(), None)
+    docs.optimize(&OptimizeOptions::default())
         .expect("optimize");
     let report = docs.gc(Duration::ZERO).expect("gc");
     assert_eq!(report.delete_errors, 0);
@@ -1089,8 +1089,10 @@ fn a_fence_barrier_cuts_the_old_writer_off() {
         before,
         "a refused delete or update writes no WAL and no tombstone"
     );
+    // Optimize takes no token: the replaced handle is refused because its
+    // writer passed a fence the table has gone past.
     assert!(matches!(
-        old.optimize(&OptimizeOptions::default(), fence(OLD_NEXT_SEQ)),
+        old.optimize(&OptimizeOptions::default()),
         Err(OptimizeError::Fenced(_))
     ));
 
@@ -1098,6 +1100,8 @@ fn a_fence_barrier_cuts_the_old_writer_off() {
         .expect("the new writer writes");
     new.append(&title_batch(&["delta"]), fence(NEW_NEXT_SEQ))
         .expect("a retry of a held number is skipped");
+    new.optimize(&OptimizeOptions::default())
+        .expect("the live writer optimizes");
     let titles = sorted_titles(&new_db.query_sql("SELECT title FROM docs").expect("sql"));
     assert_eq!(titles, ["alpha", "bravo", "delta"]);
 }

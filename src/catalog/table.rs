@@ -151,11 +151,7 @@ pub(crate) trait Table: Send + Sync {
         k: usize,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError>;
-    fn optimize(
-        &self,
-        opts: &OptimizeOptions,
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), OptimizeError>;
+    fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError>;
     fn hydrate(
         &self,
         batches: &mut dyn RecordBatchReader,
@@ -348,12 +344,8 @@ impl Table for SupertableHandle {
             projection,
         )
     }
-    fn optimize(
-        &self,
-        opts: &OptimizeOptions,
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), OptimizeError> {
-        SupertableHandle::optimize_idempotent(self, opts, idempotency_token)
+    fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
+        SupertableHandle::optimize(self, opts)
     }
     fn hydrate(
         &self,
@@ -953,17 +945,13 @@ impl Supertable {
 
     /// Optimize (compact) the table.
     ///
-    /// With a [`IdempotencyToken::Sequence`] or [`IdempotencyToken::Fence`]
-    /// token, the optimize is refused with [`OptimizeError::Fenced`] when
-    /// the table holds a later number for the token's scope; under a fence
-    /// token every commit it makes is refused once another writer goes
-    /// past. It records no token. A key token is refused.
-    pub fn optimize(
-        &self,
-        opts: &OptimizeOptions,
-        idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), OptimizeError> {
-        self.inner.optimize(opts, idempotency_token)
+    /// Takes no token: only the writer optimizes, and the manifest's
+    /// compare-and-swap keeps a merge from losing a concurrent write. A
+    /// handle whose writer passed an [`IdempotencyToken::Fence`] that
+    /// another writer has since gone past is refused with
+    /// [`OptimizeError::Fenced`], like every other commit from it.
+    pub fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
+        self.inner.optimize(opts)
     }
 
     /// Bulk-load `batches` into this table as a few big superfiles, for data

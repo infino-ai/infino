@@ -119,7 +119,7 @@ fn optimize_once(rows: &RecordBatch, dim: usize) -> Duration {
     table.append(rows, None).expect("append");
     let started = Instant::now();
     table
-        .optimize(&OptimizeOptions::default(), None)
+        .optimize(&OptimizeOptions::default())
         .expect("optimize");
     started.elapsed()
 }

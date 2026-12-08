@@ -430,7 +430,7 @@ pub fn run() {
     let sampler = PeakSampler::start_default();
     let started = Instant::now();
     table
-        .optimize(&OptimizeOptions::default(), None)
+        .optimize(&OptimizeOptions::default())
         .expect("optimize wide table");
     let optimize_ns = started.elapsed().as_secs_f64() * NS_PER_SEC;
     let rss = sampler.stop_stats();

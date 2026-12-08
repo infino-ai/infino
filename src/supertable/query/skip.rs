@@ -2024,7 +2024,7 @@ mod tests {
             };
             db.open_table("t")
                 .expect("t")
-                .optimize(&OptimizeOptions::compact(settings), None)
+                .optimize(&OptimizeOptions::compact(settings))
                 .expect("optimize");
             let (_, stats) = with_op_stats(|| db.query_sql("SELECT k FROM t").expect("query"));
             assert_eq!(stats.superfiles_considered, 1, "the three files merged");

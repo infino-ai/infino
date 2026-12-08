@@ -719,7 +719,7 @@ fn a_pinned_reader_answers_as_its_own_scan_across_deletes_and_compaction() {
     check(&pinned, "pinned, after later deletes");
     fixture
         .table
-        .optimize(&OptimizeOptions::default(), None)
+        .optimize(&OptimizeOptions::default())
         .expect("optimize");
     let compacted = fixture.table.local_handle().reader().expect("reader");
     check(&compacted, "after compaction");

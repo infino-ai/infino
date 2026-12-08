@@ -140,7 +140,7 @@ fn run_child(data: &Path) {
                 thread::sleep(WATCH_EVERY);
             }
         });
-        let optimized = table.optimize(&OptimizeOptions::compact(settings), None);
+        let optimized = table.optimize(&OptimizeOptions::compact(settings));
         optimizing.store(false, Ordering::Release);
         optimized.expect("optimize");
     });

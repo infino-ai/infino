@@ -238,15 +238,12 @@ fn files_of_disjoint_columns_answer_and_merge_into_their_union() {
     let expected = [rows, rows, rows, 0, rows, 0];
     assert_eq!(answers(&db), expected);
 
-    t.optimize(
-        &OptimizeOptions::compact(CompactionSettings {
-            target_superfile_size_mb: COMPACT_TARGET_MB,
-            min_fill_percent: COMPACT_MIN_FILL_PERCENT,
-            min_superfiles_for_merge: 2,
-            ..CompactionSettings::default()
-        }),
-        None,
-    )
+    t.optimize(&OptimizeOptions::compact(CompactionSettings {
+        target_superfile_size_mb: COMPACT_TARGET_MB,
+        min_fill_percent: COMPACT_MIN_FILL_PERCENT,
+        min_superfiles_for_merge: 2,
+        ..CompactionSettings::default()
+    }))
     .expect("compact");
     let stored = stored_columns(&t);
     assert_eq!(stored.len(), 1, "the two files merged");

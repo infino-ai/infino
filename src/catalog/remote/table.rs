@@ -587,11 +587,7 @@ impl Table for RemoteTable {
         read_arrow("hybrid_search", response)
     }
 
-    fn optimize(
-        &self,
-        _opts: &OptimizeOptions,
-        _idempotency_token: Option<IdempotencyToken<'_>>,
-    ) -> Result<(), OptimizeError> {
+    fn optimize(&self, _opts: &OptimizeOptions) -> Result<(), OptimizeError> {
         // Compaction on a hosted table is the platform optimizer's job, not a
         // client's; it is deliberately not exposed over the remote transport.
         Err(OptimizeError::NoStorage)

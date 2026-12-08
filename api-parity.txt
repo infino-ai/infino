@@ -38,7 +38,7 @@ Supertable::gc	covered	(&self, Duration) -> Result<GcReport, GcError>
 Supertable::hybrid_search	covered	(&self, &str, &str, BoolMode, &str, &[f32], usize, Option<&[&str]>) -> Result<Vec<RecordBatch>, InfinoError>
 Supertable::idempotency_token_status	covered	(&self, IdempotencyToken<'_>, u64) -> Result<TokenStatus, InfinoError>
 Supertable::index_staleness	covered	(&self, &ReindexOptions) -> Result<StalenessReport, ReindexError>
-Supertable::optimize	covered	(&self, &OptimizeOptions, Option<IdempotencyToken<'_>>) -> Result<(), OptimizeError>
+Supertable::optimize	covered	(&self, &OptimizeOptions) -> Result<(), OptimizeError>
 Supertable::reindex	covered	(&self, &ReindexOptions) -> Result<ReindexReport, ReindexError>
 Supertable::reindex_plan	covered	(&self, &ReindexOptions) -> Result<Vec<PlannedRepair>, ReindexError>
 Supertable::schema	covered	(&self) -> SchemaRef

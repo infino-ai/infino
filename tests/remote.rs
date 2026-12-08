@@ -804,7 +804,7 @@ async fn optimize_is_client_unsupported_without_a_request() {
     let err = with_connection(server.uri(), |db| {
         db.open_table("posts")
             .expect("open")
-            .optimize(&OptimizeOptions::default(), None)
+            .optimize(&OptimizeOptions::default())
             .expect_err("optimize is server-side for a hosted table")
     })
     .await;
@@ -2722,7 +2722,7 @@ async fn remote_client_matches_the_published_api_spec() {
             let _ = table.count("id", "x", BoolMode::Or);
             let _ = table.vector_search("id", &[1.0], 1, None, Some(&["_id"]));
             let _ = table.hybrid_search("id", "x", BoolMode::Or, "id", &[1.0], 1, Some(&["_id"]));
-            let _ = table.optimize(&OptimizeOptions::default(), None);
+            let _ = table.optimize(&OptimizeOptions::default());
             let _ = table.gc(Duration::from_secs(0));
         }
     })

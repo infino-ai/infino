@@ -2497,7 +2497,7 @@ pub fn infino::Supertable::hybrid_search(&self, &str, &str, infino::BoolMode, &s
 pub fn infino::Supertable::hydrate(&self, impl arrow_array::record_batch::RecordBatchReader, usize) -> core::result::Result<usize, infino::InfinoError>
 pub fn infino::Supertable::idempotency_token_status(&self, infino::IdempotencyToken<'_>, u64) -> core::result::Result<infino::TokenStatus, infino::InfinoError>
 pub fn infino::Supertable::index_staleness(&self, &infino::ReindexOptions) -> core::result::Result<infino::StalenessReport, infino::ReindexError>
-pub fn infino::Supertable::optimize(&self, &infino::OptimizeOptions, core::option::Option<infino::IdempotencyToken<'_>>) -> core::result::Result<(), infino::OptimizeError>
+pub fn infino::Supertable::optimize(&self, &infino::OptimizeOptions) -> core::result::Result<(), infino::OptimizeError>
 pub fn infino::Supertable::reindex(&self, &infino::ReindexOptions) -> core::result::Result<infino::ReindexReport, infino::ReindexError>
 pub fn infino::Supertable::reindex_plan(&self, &infino::ReindexOptions) -> core::result::Result<alloc::vec::Vec<infino::PlannedRepair>, infino::ReindexError>
 pub fn infino::Supertable::schema(&self) -> arrow_schema::schema::SchemaRef

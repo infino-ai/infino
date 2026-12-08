@@ -2018,6 +2018,20 @@ impl ManifestSnapshot {
             .is_some_and(|list| list.idempotency.superseded(token))
     }
 
+    /// Refused when this snapshot's list holds a later number than the
+    /// writer of `options`' handle passed for one of its fence scopes:
+    /// another writer took the scope over. A snapshot with no list holds no
+    /// tokens.
+    pub(crate) fn check_held_fences(
+        &self,
+        options: &SupertableOptions,
+    ) -> Result<(), idempotency::Fenced> {
+        match &self.list {
+            Some(list) => options.check_held_fences(&list.idempotency),
+            None => Ok(()),
+        }
+    }
+
     /// What this snapshot's list records about `token`; see
     /// [`idempotency::Idempotency::status`]. A snapshot with no list holds
     /// no tokens.
