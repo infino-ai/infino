@@ -28,7 +28,7 @@
   <a href="#search-is-a-sql-table">Search in SQL</a> ·
   <a href="#built-for-agents">For agents</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#infino-and-lucene">vs Lucene</a> ·
+  <a href="#infino-vs-lucene">vs Lucene</a> ·
   <a href="https://infino.ai/docs">Docs</a> ·
   <a href="#community">Community</a>
 </p>
@@ -208,22 +208,27 @@ in memory or on object storage.
 
 ## Benchmarks
 
-Full-text top-k latency relative to Lucene, on [Search Benchmark, the Game](https://infino-ai.github.io/search-benchmark-game/full/)
+Three public benchmarks, one per kind of search, each with the steps to reproduce it.
+
+**Full-text: 2× faster than Lucene.** Top-k latency relative to Lucene on
+[Search Benchmark, the Game](https://infino-ai.github.io/search-benchmark-game/full/)
 ([reproduce](https://github.com/infino-ai/search-benchmark-game)):
 
 ![Full-text latency relative to Lucene, Search Benchmark the Game](docs/assets/readme/compare-fts.svg)
 
-Vector search against vector databases and Lucene-based services, on [VectorDBBench](https://vdbbench-viewer-q6unoyyhua-uc.a.run.app/results)
+**Vector: faster than Milvus and Pinecone.** p99 latency against vector databases and
+Lucene-based services on [VectorDBBench](https://vdbbench-viewer-q6unoyyhua-uc.a.run.app/results)
 ([reproduce](https://github.com/infino-ai/retrievalbench)):
 
 ![Vector search p99 vs vector databases, VectorDBBench Cohere 1M](docs/assets/readme/compare-vdb.svg)
 
-SQL against search engines, Elasticsearch included, on [ClickBench](https://benchmark.clickhouse.com/#system=-&type=+sac&machine=+c6a.4xlarge&cluster_size=-&opensource=-&hardware=+c&tuned=+n&metric=hot&queries=-)
+**SQL: 13× less compute than Elasticsearch.** vCPU-seconds per query against search engines on
+[ClickBench](https://benchmark.clickhouse.com/#system=-&type=+sac&machine=+c6a.4xlarge&cluster_size=-&opensource=-&hardware=+c&tuned=+n&metric=hot&queries=-)
 ([reproduce](https://github.com/infino-ai/retrievalbench)):
 
 ![SQL vs search engines, ClickBench vCPU-seconds per query](docs/assets/readme/compare-sql-search.svg)
 
-Infino on its own, warm p50 with the tables on object storage:
+**On its own: sub-millisecond at 1M rows.** Warm p50, with the tables on object storage:
 
 | | 1M docs | 10M docs |
 |---|---|---|
@@ -440,10 +445,11 @@ Supertable FTS; the SQL shapes are `agg_max_title` (metadata), `WHERE key = ?` (
 
 </details>
 
-## Infino and Lucene
+## Infino vs Lucene
 
 Lucene is the engine inside Elasticsearch, OpenSearch and Solr. Infino does the same job, an
-in-process library you index into and search, with a different storage design:
+in-process library you index into and search, but its index is Parquet, it lives on object
+storage, and it answers SQL:
 
 | | Lucene | Infino |
 |---|---|---|
@@ -455,8 +461,7 @@ in-process library you index into and search, with a different storage design:
 | Runtime | Java | Rust, with Python and Node.js bindings |
 
 Lucene still has features Infino lacks: fuzzy matching, highlighting, geo queries and a wider
-set of language analyzers. [Open a feature request](https://github.com/infino-ai/infino/issues/new)
-for the one you need.
+set of language analyzers. Need one? [Open a feature request](https://github.com/infino-ai/infino/issues/new).
 
 **Already on OpenSearch?** [opensearch-infino](https://github.com/infino-ai/opensearch-infino)
 is an Apache-2.0 plugin that replaces Lucene in each shard with an Infino table. Index, bulk,
@@ -465,6 +470,8 @@ storage, and the same indices answer SQL. It installs into released OpenSearch v
 no fork.
 
 ## How it works
+
+One Parquet copy serves every kind of search, from write to query.
 
 ![Your app queries Infino, which caches in RAM and on disk over Parquet on object storage](docs/assets/readme/one-parquet-copy.svg)
 
@@ -563,8 +570,8 @@ Every knob, and the measurement behind each default, is documented inline in
 
 ## Limitations
 
-Each one is a deliberate trade; [Tradeoffs](https://infino.ai/docs/tradeoffs) has the
-workarounds.
+Each one is a deliberate trade, and [Tradeoffs](https://infino.ai/docs/tradeoffs) has the
+workaround for each.
 
 - **Append-only, not an OLTP store.** Updates are delete plus insert, and there are no
   cross-table transactions. Keep high-rate mutations in your OLTP database.
@@ -597,6 +604,8 @@ The crate is 0.x: breaking changes ship only in a new minor release, checked aga
 
 Questions, bugs and feature requests go in [issues](https://github.com/infino-ai/infino/issues). Contributions are
 welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md).
+
+⭐ **Made it this far? [Star Infino](https://github.com/infino-ai/infino/stargazers)** so other developers find it too.
 
 <a href="https://github.com/infino-ai/infino/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=infino-ai/infino" alt="Contributors" />
