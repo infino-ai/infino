@@ -30,8 +30,7 @@
   <a href="#built-for-agents">For agents</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#infino-and-lucene">vs Lucene</a> ·
-  <a href="https://infino.ai/docs">Docs</a> ·
-  <a href="https://github.com/infino-ai/infino/discussions">Discussions</a>
+  <a href="https://infino.ai/docs">Docs</a>
 </p>
 
 ---
@@ -553,8 +552,7 @@ The crate is 0.x: breaking changes ship only in a new minor release, checked aga
 
 ## Community
 
-Questions, ideas and things you've built go in [Discussions](https://github.com/infino-ai/infino/discussions);
-bugs and feature requests in [issues](https://github.com/infino-ai/infino/issues). Contributions are
+Questions, bugs and feature requests go in [issues](https://github.com/infino-ai/infino/issues). Contributions are
 welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
 <a href="https://github.com/infino-ai/infino/graphs/contributors">
