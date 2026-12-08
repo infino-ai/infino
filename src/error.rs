@@ -648,7 +648,8 @@ impl From<SupertableBuildError> for InfinoError {
             // has had the retries spent on its behalf.
             SupertableBuildError::SupertableInUse
             | SupertableBuildError::WriteContention
-            | SupertableBuildError::SchemaMoved { .. } => InfinoError::Conflict(message),
+            | SupertableBuildError::SchemaMoved { .. }
+            | SupertableBuildError::GridMoved => InfinoError::Conflict(message),
             // Ours: a store, scratch file, thread pool or cache directory
             // failing while the write ran, none of it the caller's to fix.
             SupertableBuildError::Store(_)

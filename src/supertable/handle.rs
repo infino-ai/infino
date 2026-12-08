@@ -303,6 +303,10 @@ pub(super) struct SupertableInner {
     /// Appends rebuilt because the schema moved under their build.
     #[cfg(test)]
     pub(super) schema_rebuilds: AtomicUsize,
+    /// Appends rebuilt because another writer gave the table its vector
+    /// grid while they trained one.
+    #[cfg(test)]
+    pub(super) grid_rebuilds: AtomicUsize,
 }
 
 /// Where in a commit a test may pause it, so another commit, or a look at
@@ -2483,6 +2487,8 @@ async fn build_handle(
         test_pauses: Mutex::default(),
         #[cfg(test)]
         schema_rebuilds: AtomicUsize::default(),
+        #[cfg(test)]
+        grid_rebuilds: AtomicUsize::default(),
     });
     install_disk_cache_pinning(&inner);
     let st = Supertable { inner };
@@ -7197,6 +7203,7 @@ mod tests {
             schema: None,
             expected_schema_id: None,
             built_schema: None,
+            bootstrap_grid: false,
             idempotency_token: None,
         };
         let no_removals = Vec::new();
@@ -7402,6 +7409,7 @@ mod tests {
             schema: None,
             expected_schema_id: None,
             built_schema: None,
+            bootstrap_grid: false,
             idempotency_token: None,
         };
         let no_removals = Vec::new();
@@ -7484,6 +7492,7 @@ mod tests {
             schema: None,
             expected_schema_id: None,
             built_schema: None,
+            bootstrap_grid: false,
             idempotency_token: None,
         };
         let zero_manifest = hidden
@@ -7691,6 +7700,7 @@ mod tests {
             schema: None,
             expected_schema_id: None,
             built_schema: None,
+            bootstrap_grid: false,
             idempotency_token: None,
         };
         let no_removals = Vec::new();
@@ -7877,6 +7887,7 @@ mod tests {
             schema: None,
             expected_schema_id: None,
             built_schema: None,
+            bootstrap_grid: false,
             idempotency_token: None,
         };
         let hidden_storage = hidden

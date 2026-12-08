@@ -657,9 +657,7 @@ pub(in crate::supertable) async fn persist_list_metadata_async(
             Ok(())
         }
         None => inner.update_manifest(|old| {
-            metadata
-                .check_schema(old)
-                .map_err(build_error_from_commit)?;
+            metadata.check_base(old).map_err(build_error_from_commit)?;
             Ok(metadata.apply(old))
         }),
     }
@@ -1556,21 +1554,12 @@ impl Supertable {
         self.acquire_writer(SlotKind::Mutation)
     }
 
-    /// The writer for an append: shared with other appends when the
-    /// table already has its vector grid, so the grid does not change under
-    /// them; exclusive otherwise. A batch that adds columns shares the slot
-    /// too: the appends it races land on its columns without a rebuild, and
-    /// it rebuilds itself when another added columns first (see
-    /// [`CommitListMetadata::check_schema`]).
-    fn append_writer(&self) -> Result<SupertableWriter, BuildError> {
-        let manifest = self.inner().manifest.load();
-        let has_grid =
-            manifest.vector_configs().is_empty() || manifest.get_global_vector_index().is_some();
-        self.acquire_writer(if has_grid {
-            SlotKind::Shared
-        } else {
-            SlotKind::Exclusive
-        })
+    /// The writer for an append: shared with other appends. One that adds
+    /// columns lands beside the others, or rebuilds when another added
+    /// columns first; one that trains the table's vector grid rebuilds when
+    /// another published a grid first (see [`CommitListMetadata::check_base`]).
+    pub(super) fn append_writer(&self) -> Result<SupertableWriter, BuildError> {
+        self.acquire_writer(SlotKind::Shared)
     }
 
     fn acquire_writer(&self, kind: SlotKind) -> Result<SupertableWriter, BuildError> {
@@ -3006,6 +2995,7 @@ impl SupertableWriter {
             schema: None,
             expected_schema_id: Some(built_against),
             built_schema: Some(built_under),
+            bootstrap_grid: false,
             idempotency_token: self.idempotency_token.clone(),
         };
         let scalar_schema = manifest.scalar_schema();
@@ -3183,7 +3173,8 @@ impl SupertableWriter {
     }
 
     /// [`Self::commit_appends_with_taken_buffer`], rebuilt when the table's
-    /// schema moved under the build. The commit that found it moved had
+    /// schema moved under the build, or another writer gave the table the
+    /// vector grid this build trained for itself. The commit that found it moved had
     /// refreshed the manifest first, so the next build resolves the buffer
     /// against the winner's schema; a buffer that cannot be resolved against
     /// it is refused whole.
@@ -3206,6 +3197,13 @@ impl SupertableWriter {
                         expected,
                         current,
                         "schema moved under the commit; rebuilding against the current one"
+                    );
+                }
+                Err(BuildError::GridMoved) if attempt + 1 < attempts => {
+                    #[cfg(test)]
+                    self.inner.grid_rebuilds.fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        "the table gained its vector grid under the commit; rebuilding against it"
                     );
                 }
                 other => return other,
@@ -3245,7 +3243,7 @@ impl SupertableWriter {
         // so `expected` cannot notice it and a stale handle would tighten
         // a column over a million committed nulls. The commit re-checks
         // the membership on every attempt — see
-        // [`CommitListMetadata::check_schema`] — so the refresh here is
+        // [`CommitListMetadata::check_base`] — so the refresh here is
         // what makes the common case a clean refusal rather than a lost
         // race.
         if let Some(storage) = self.inner.options.storage.clone() {
@@ -3419,6 +3417,7 @@ impl SupertableWriter {
             schema: schema_change,
             expected_schema_id: Some(built_against),
             built_schema: Some(built_under),
+            bootstrap_grid: pending_gvi.is_some(),
             idempotency_token: self.idempotency_token.clone(),
         };
 
@@ -4047,7 +4046,7 @@ impl SupertableWriter {
                 return held.map(|_| false);
             }
         }
-        if let Err(error) = list_metadata.check_schema(&current) {
+        if let Err(error) = list_metadata.check_base(&current) {
             settle_abandoned_uploads(&runtime, uploads);
             return Err(error.into());
         }
@@ -6529,7 +6528,7 @@ pub(super) async fn persist_superfile_publish_batch_async(
     }
     // Checked before the bytes go in, so a refused commit inserts nothing;
     // checked again below against the manifest it actually replaces.
-    list_metadata.check_schema(&inner.manifest.load())?;
+    list_metadata.check_base(&inner.manifest.load())?;
     // Insert the bytes BEFORE publishing the manifest, and fail on error:
     // with no storage attached the in-memory store is the ONLY copy, so
     // publishing first would expose entries whose bytes a reader can't
@@ -6546,7 +6545,7 @@ pub(super) async fn persist_superfile_publish_batch_async(
     // Local (no-storage) path: stamp list metadata onto the manifest this
     // replaces, then append — `with_appended` preserves the stamped fields.
     inner.update_manifest(|old| {
-        list_metadata.check_schema(old)?;
+        list_metadata.check_base(old)?;
         let entries = batch.new_entries.clone();
         Ok::<_, BuildError>(if list_metadata.is_empty() {
             old.with_appended(entries)
@@ -9211,6 +9210,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             schema: None,
             expected_schema_id: None,
             built_schema: None,
+            bootstrap_grid: false,
             idempotency_token: None,
         };
         let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
@@ -11827,6 +11827,7 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
         schema: None,
         expected_schema_id: None,
         built_schema: None,
+        bootstrap_grid: false,
         idempotency_token: None,
     };
     let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
@@ -12390,6 +12391,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
         schema: None,
         expected_schema_id: None,
         built_schema: None,
+        bootstrap_grid: false,
         idempotency_token: None,
     };
     let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
@@ -13404,6 +13406,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             schema: None,
             expected_schema_id: None,
             built_schema: None,
+            bootstrap_grid: false,
             idempotency_token: None,
         };
         let base = Arc::new(list_metadata.apply(&manifest));
@@ -14979,6 +14982,14 @@ pub(crate) struct CommitListMetadata {
     /// read as null, exactly as a rebuild would have written them. Without
     /// it, any move is refused.
     pub(crate) built_schema: Option<Arc<TableSchema>>,
+    /// The commit trained `global_vector_index` itself, from its own rows,
+    /// because the table had no grid, and placed its rows in that grid's
+    /// cells. Refused with [`SupertableCommitError::GridMoved`] on a base
+    /// that has a grid: another writer's first batch published first, and
+    /// stamping this grid over it would strand that writer's rows in cells
+    /// the table no longer routes by. The caller rebuilds against the
+    /// table's grid.
+    pub(crate) bootstrap_grid: bool,
     /// The caller's idempotency token. The commit records it in the list it
     /// publishes, and an attempt whose base already records it publishes
     /// nothing: the rows it names are committed. Never grouped with another
@@ -15044,8 +15055,9 @@ impl CommitListMetadata {
     }
 
     /// Refuse `base` when the state this commit was decided against has
-    /// moved under it: its schema, and — for a document that makes a
-    /// column start requiring a value — its membership.
+    /// moved under it: its schema, its vector cell grid when the commit
+    /// trained one, and — for a document that makes a column start
+    /// requiring a value — its membership.
     ///
     /// The second check is not redundant. A column may only stop admitting
     /// nulls while the table holds no rows, and an append moves the
@@ -15055,10 +15067,10 @@ impl CommitListMetadata {
     /// committed with nulls in it. Re-reading it from `base` on every
     /// attempt ties the decision to the state the commit actually lands
     /// on.
-    pub(crate) fn check_schema(
-        &self,
-        base: &ManifestSnapshot,
-    ) -> Result<(), SupertableCommitError> {
+    pub(crate) fn check_base(&self, base: &ManifestSnapshot) -> Result<(), SupertableCommitError> {
+        if self.bootstrap_grid && base.get_global_vector_index().is_some() {
+            return Err(SupertableCommitError::GridMoved);
+        }
         if let Some(expected) = self.expected_schema_id {
             let current = base.table_schema();
             if current.schema_id() != expected && !self.lands_on_added_columns(&current) {
@@ -15208,7 +15220,7 @@ async fn persist_commit_with_layer_async(
             {
                 return Ok(list_metadata.token_landing(old, &attempted_ids));
             }
-            list_metadata.check_schema(&old)?;
+            list_metadata.check_base(&old)?;
             // Re-apply call-site stamps on every attempt. A pre-store of these
             // fields is not OCC-safe: contention refresh reloads from storage
             // and would drop them before a successful CAS.
@@ -16581,7 +16593,7 @@ mod tests {
         );
         let metadata = CommitListMetadata::schema_change(next, base.schema_id());
         metadata
-            .check_schema(&empty)
+            .check_base(&empty)
             .expect("an empty table admits it");
 
         writer
@@ -16596,7 +16608,7 @@ mod tests {
             "an append over known columns does not move the schema"
         );
         let err = metadata
-            .check_schema(&filled)
+            .check_base(&filled)
             .expect_err("the committed rows forbid it");
         assert!(
             matches!(
@@ -24723,13 +24735,123 @@ supertable:
         }
     }
 
+    /// A vector table's first appends share the slot: each trains a grid,
+    /// and all but the first to publish rebuild against that one.
     #[test]
-    fn the_first_append_to_a_vector_table_is_exclusive() {
+    fn the_first_appends_to_a_vector_table_share_the_slot() {
         let st = Supertable::create(options_title_emb_sq16(32)).expect("create");
         let _first = st.append_writer().expect("writer");
-        assert!(
-            matches!(st.append_writer(), Err(BuildError::SupertableInUse)),
-            "no grid yet, so the append trains it alone"
+        let second = st.append_writer().expect("no grid yet, still shared");
+        assert_eq!(second.kind, SlotKind::Shared);
+    }
+
+    /// Dimension of the vectors the first-batch race tests write.
+    const RACE_DIM: usize = 32;
+    /// Rows in each racing first batch.
+    const RACE_ROWS: usize = 256;
+
+    /// The centroids of the grid `st` routes by.
+    fn grid_of(st: &Supertable) -> Vec<f32> {
+        st.inner()
+            .manifest
+            .load()
+            .get_global_vector_index()
+            .expect("the table has its grid")
+            .grid
+            .centroids
+    }
+
+    /// Two handles on one table, standing in for two processes, each write
+    /// the table's first vector batch, from different directions. The one
+    /// that publishes second rebuilds against the grid the first published
+    /// instead of stamping its own over it, which would leave the first
+    /// writer's rows in cells the table no longer routes by.
+    #[test]
+    fn racing_first_vector_batches_across_handles_keep_the_first_grid() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let options = || options_title_emb_sq16(RACE_DIM).with_storage(Arc::clone(&storage));
+        let late = Supertable::create(options()).expect("create");
+        let early = Supertable::open(options()).expect("open");
+
+        let (built, publish) = late.inner().arm_pause(PausePoint::AppendBeforePublish);
+        let late_append = {
+            let late = late.clone();
+            thread::spawn(move || {
+                late.append(&build_axis_vector_batch_range(
+                    RACE_ROWS,
+                    RACE_DIM,
+                    0,
+                    RACE_DIM / 2,
+                ))
+            })
+        };
+        built.recv().expect("the late batch trained its grid");
+        early
+            .append(&build_axis_vector_batch_range(
+                RACE_ROWS,
+                RACE_DIM,
+                RACE_DIM / 2,
+                RACE_DIM,
+            ))
+            .expect("the early batch publishes first");
+        let first_grid = grid_of(&early);
+        publish.notify_one();
+        late_append
+            .join()
+            .expect("join")
+            .expect("the late batch commits");
+
+        assert_eq!(late.inner().grid_rebuilds.load(Ordering::Relaxed), 1);
+        let reopened = Supertable::open(options()).expect("open");
+        assert_eq!(
+            grid_of(&reopened),
+            first_grid,
+            "the table routes by the grid published first"
+        );
+        assert_eq!(
+            reopened.reader().expect("reader").n_docs_total(),
+            (2 * RACE_ROWS) as u64
+        );
+    }
+
+    /// The same race between two threads of one handle.
+    #[test]
+    fn racing_first_vector_batches_in_one_handle_keep_the_first_grid() {
+        let st = Supertable::create(options_title_emb_sq16(RACE_DIM)).expect("create");
+        let (built, publish) = st.inner().arm_pause(PausePoint::AppendBeforePublish);
+        let late_append = {
+            let st = st.clone();
+            thread::spawn(move || {
+                st.append(&build_axis_vector_batch_range(
+                    RACE_ROWS,
+                    RACE_DIM,
+                    0,
+                    RACE_DIM / 2,
+                ))
+            })
+        };
+        built.recv().expect("the late batch trained its grid");
+        st.append(&build_axis_vector_batch_range(
+            RACE_ROWS,
+            RACE_DIM,
+            RACE_DIM / 2,
+            RACE_DIM,
+        ))
+        .expect("the early batch publishes first");
+        let first_grid = grid_of(&st);
+        publish.notify_one();
+        late_append
+            .join()
+            .expect("join")
+            .expect("the late batch commits");
+
+        assert_eq!(st.inner().grid_rebuilds.load(Ordering::Relaxed), 1);
+        assert_eq!(grid_of(&st), first_grid);
+        assert_eq!(
+            st.reader().expect("reader").n_docs_total(),
+            (2 * RACE_ROWS) as u64
         );
     }
 

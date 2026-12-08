@@ -134,6 +134,12 @@ pub enum BuildError {
     )]
     SchemaMoved { expected: u32, current: u32 },
 
+    #[error(
+        "another writer gave the table its vector cell grid while this commit trained one; \
+         it is rebuilt against that grid"
+    )]
+    GridMoved,
+
     #[error("error from underlying superfile layer: {0}")]
     Superfile(#[from] SuperfileBuildError),
 
@@ -243,6 +249,7 @@ impl BuildError {
                 expected: *expected,
                 current: *current,
             },
+            BuildError::GridMoved => BuildError::GridMoved,
             BuildError::TableGone => BuildError::TableGone,
             BuildError::WriteContention => BuildError::WriteContention,
             BuildError::SupertableInUse => BuildError::SupertableInUse,
@@ -268,6 +275,9 @@ impl BuildError {
             // The schema moved under this build: rebuilding against the
             // winner's schema and reissuing can succeed.
             BuildError::SchemaMoved { .. } => true,
+            // Another writer gave the table its grid first: rebuilding against
+            // it and reissuing can succeed.
+            BuildError::GridMoved => true,
             BuildError::Schema(SchemaError::SchemaConflict { .. }) => true,
             BuildError::StorageConstruction(e) => e.is_conflict(),
             _ => false,
@@ -345,6 +355,7 @@ impl From<CommitError> for BuildError {
             CommitError::SchemaMoved { expected, current } => {
                 BuildError::SchemaMoved { expected, current }
             }
+            CommitError::GridMoved => BuildError::GridMoved,
             // The commit's own refusals, which say what to do; a stringified
             // `Build` would read as a backend fault.
             CommitError::Build(
@@ -413,6 +424,13 @@ pub enum CommitError {
 
     #[error("the table's schema moved from {expected} to {current} under this commit")]
     SchemaMoved { expected: u32, current: u32 },
+
+    /// The commit trained the table's vector cell grid, and the table has
+    /// one now: another writer's first batch published first. The commit's
+    /// rows are placed in cells of its own grid, so it is rebuilt against
+    /// the table's.
+    #[error("the table gained its vector cell grid under this commit")]
+    GridMoved,
 }
 
 impl CommitError {
@@ -427,7 +445,8 @@ impl CommitError {
             // All three are a race lost to another writer with nothing published.
             CommitError::WriteContentionExhausted
             | CommitError::InputsChanged { .. }
-            | CommitError::SchemaMoved { .. } => true,
+            | CommitError::SchemaMoved { .. }
+            | CommitError::GridMoved => true,
             CommitError::Storage(e) => e.is_conflict(),
             CommitError::Build(b) => b.is_conflict(),
             _ => false,

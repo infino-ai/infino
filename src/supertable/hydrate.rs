@@ -79,11 +79,14 @@ fn hydrate_with_budget(
     if target_rows == 0 {
         return Err(BuildError::HydrateZeroTargetRows);
     }
-    // Take the writer slot for the whole load, as `append` does. Without a storage
-    // backend a commit has no CAS, so only this slot stops a concurrent commit
-    // from overwriting ours. Released on drop.
-    let _writer = handle.writer()?;
-    // Read the schema once, under the slot, so it can't change mid-load.
+    // Share the writer slot for the whole load, as an append does: each wave
+    // commits beside other appends, through the pointer swap on storage and
+    // a replace of the manifest it read without. Only an exclusive writer
+    // (a schema change) can rename, drop or retype a column, and it waits
+    // for the load. Released on drop.
+    let _writer = handle.append_writer()?;
+    // Read the schema once, under the slot. A column an append adds
+    // meanwhile reads as null in the hydrated superfiles.
     let manifest = inner.manifest.load();
 
     // Reject an indexed table: hydrate writes empty FTS/vector blobs, so its
@@ -921,12 +924,21 @@ mod tests {
         }
     }
 
-    /// Hydrate holds the writer slot like `append`, so it can't race another writer.
-    ///  - while another writer is held, hydrate fails with `SupertableInUse`.
+    /// Hydrate shares the writer slot like `append`.
+    ///  - beside an append in flight, it runs.
+    ///  - while an exclusive writer is held, it fails with `SupertableInUse`.
     ///  - once that writer drops, hydrate runs, then releases the slot.
     #[test]
-    fn hydrate_takes_the_writer_slot() {
+    fn hydrate_runs_beside_appends_and_not_beside_an_exclusive_writer() {
         let (_dir, _db, table) = table_with(user_schema());
+
+        let in_flight = table.append_writer().expect("append writer");
+        assert_eq!(
+            hydrate(&table, user_schema(), vec![rows_batch(1, 10)], 1_000)
+                .expect("hydrate beside an append"),
+            10
+        );
+        drop(in_flight);
 
         let held = table.writer().expect("writer");
         let err = hydrate(&table, user_schema(), vec![rows_batch(1, 10)], 1_000)
@@ -935,7 +947,7 @@ mod tests {
         drop(held);
 
         let committed =
-            hydrate(&table, user_schema(), vec![rows_batch(1, 10)], 1_000).expect("hydrate");
+            hydrate(&table, user_schema(), vec![rows_batch(11, 20)], 1_000).expect("hydrate");
         assert_eq!(committed, 10);
         table.writer().expect("hydrate released the slot");
     }
