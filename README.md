@@ -8,69 +8,20 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![GitHub Discussions](https://img.shields.io/badge/chat-Discussions-blue)](https://github.com/infino-ai/infino/discussions)
 
-**Infino is a retrieval library for agents. Its full-text and vector
-indexes live inside ordinary Parquet files, on local disk or object storage, so one copy of the data
-answers BM25, vector, hybrid, and SQL queries, and any Parquet reader opens it.**
+**Infino is a search library built as an alternative to Lucene, and more: its full-text and vector indexes live
+inside ordinary Parquet files, on local disk or object storage, so one copy of the data answers BM25,
+vector, hybrid, and SQL queries.**
 
-## One statement, the whole question
+On [Search Benchmark, the Game](https://infino-ai.github.io/search-benchmark-game/full/), as of this writing
+Infino 0.11.26 takes 0.46× of Lucene's time on top-k queries
+([repro](https://github.com/infino-ai/search-benchmark-game)):
 
-An agent asks: *how many errors last night mention "disk full" or look like a capacity incident,
-which service had them, and which team owns it?* That is a keyword search, a semantic search, two
-filters, a count, a group and a join. In Infino, search functions are SQL tables, so all of it is
-one query:
-
-```sql
-SELECT   o.team, h.service, count(*) AS hits    -- how many, which team, which service
-FROM     hybrid_search(                         -- keyword + vector, fused by RRF
-           'logs', 'body', 'disk full',         --   mentions "disk full"
-           'embedding', :q, 1000                --   or looks like a capacity incident
-         ) AS h
-JOIN     owners o ON o.service = h.service      -- who owns it
-WHERE    h.level = 'error'                      -- errors
-  AND    h.ts > now() - interval '24 hours'     -- last night
-GROUP BY o.team, h.service
-ORDER BY hits DESC;
-```
-
-The search functions are `bm25_search`, `bm25_search_fields`, `vector_search`, `hybrid_search`,
-`token_match` and `exact_match`, and the whole statement reads one pinned snapshot of the data.
-`:q` is the question's embedding. Run it with `db.query_sql(...)` in Python. With a search engine,
-a vector database and a warehouse, the same question is several calls that the agent stitches
-together in its own code.
-
-Graph search can join the same statement: with the Rust `graph-index` feature (off by default),
-`graph_walk` and `graph_rank` return the rows within some hops of seed rows, walked over an edge
-table.
+![Full-text latency relative to Lucene, Search Benchmark the Game](docs/assets/readme/compare-fts.svg)
 
 **[Try it live in your browser](https://infino.ai/parquet/#try)**, no account needed. Keyword, vector and hybrid
 search over one Parquet table of 45,012 arXiv abstracts, running on Infino Cloud:
 
 [![Keyword, vector and hybrid search over one Parquet table in the Infino playground](docs/assets/readme/playground.gif)](https://infino.ai/parquet/#try)
-
-## Fast on all three
-
-Keyword search, on [Search Benchmark, the Game](https://infino-ai.github.io/search-benchmark-game/full/). As of this
-writing Infino 0.11.26 takes 0.46× of Lucene's time on top-k queries
-([repro](https://github.com/infino-ai/search-benchmark-game)):
-
-![Full-text latency relative to Lucene, Search Benchmark the Game](docs/assets/readme/compare-fts.svg)
-
-Vector search, against the Lucene-based services and vector databases:
-
-![Vector search p99 vs vector databases, VectorDBBench Cohere 1M](docs/assets/readme/compare-vdb.svg)
-
-[VectorDBBench](https://vdbbench-viewer-q6unoyyhua-uc.a.run.app/results)
-([Repro](https://github.com/infino-ai/retrievalbench))
-
-SQL, against search engines, Elasticsearch included:
-
-![SQL vs search engines, ClickBench vCPU-seconds per query](docs/assets/readme/compare-sql-search.svg)
-
-[ClickBench](https://benchmark.clickhouse.com/#system=-&type=+sac&machine=+c6a.4xlarge&cluster_size=-&opensource=-&hardware=+c&tuned=+n&metric=hot&queries=-)
-([Repro](https://github.com/infino-ai/retrievalbench))
-
-Latency at 1M and 10M rows, analytic engines, embedded vector libraries and how to reproduce every
-chart are under [Performance](#performance).
 
 ### ⭐ Star Infino to get latest updates
 
@@ -140,31 +91,6 @@ or in Cargo.toml:
 infino = "0.13"
 ```
 
-## Building an agent?
-
-Infino is a powerful agent data layer. Hybrid search and SQL allow more expressive
-queries in more compact form, with less token spend on LLMs.
-Use for agent memory, storing corpora for searching, or agent exhaust in general. 
-Transcripts, embeddings, and metadata can be stored in one table, recalled by meaning, 
-keyword, or SQL — in memory or over object storage, with no service to run:
-
-- [infino-mcp](https://github.com/infino-ai/infino-mcp) — give any MCP client (Claude Code,
-  Claude Desktop, Cursor, VS Code) keyword, semantic, hybrid, and SQL retrieval over your
-  tables. Local embedding model, read-only by default, writes behind one flag.
-  `npm i @infino-ai/mcp-server`, or straight from the MCP Registry.
-- [infino-cli](https://github.com/infino-ai/infino-cli) — the same tables from your shell:
-  SQL, full-text, and vector search against a path or bucket. Inspect what the agent
-  stored, script the parts that don't need a model.
-- [supergrep](https://github.com/infino-ai/supergrep) — code search for coding agents such as
-  Claude Code: `find`, ranked `search` and SQL over an Infino index of your repositories, so
-  agents find answers faster and at lower cost.
-- [hermes-infino](https://github.com/infino-ai/hermes-infino) — a [Hermes Agent](https://github.com/NousResearch/hermes-agent)
-  plugin that captures memory, conversations, traces and skills in Infino tables and gives each
-  turn the context it needs, shared across a team of agents.
-- [infino-analytics](https://github.com/infino-ai/infino-analytics) — a reference kit for
-  building analytics products on Infino: visualization and dashboard API, plus Fino, a
-  conversational layer — a complete worked example of an agent over Infino tables.
-
 ## Infino and Lucene
 
 Lucene is the engine inside Elasticsearch, OpenSearch, and Solr. Infino does the same job, 
@@ -194,106 +120,6 @@ A node with an empty data directory brings every index back from storage. It ins
 released OpenSearch versions, with no fork. The tables can live on your own storage or on an
 Infino Cloud account.
 
-## How it works
-
-![Your app queries Infino, which caches in RAM and on disk over Parquet on object storage](docs/assets/readme/one-parquet-copy.svg)
-
-### Summary
-
-- One Parquet file per data batch, with the BM25 and vector indexes inside it.
-  DuckDB, pyarrow, and DataFusion open the same file as a normal table
-  ([example](infino-python/examples/parquet_interop.py)).
-- The storage target is determined by a connection string: `memory://`, a local path, or
-  `s3://`, `gs://`, Azure.
-- No daemon, no cluster, no lock service is necessary. Infino writes append-only, immutable
-  files so readers pin a snapshot and never block on writers.
-- Tables much larger than RAM work: queries read byte ranges.
-
-<details>
-<summary><b>How each part works: indexes inside Parquet, byte-range reads, the per-query text scorer, the vector funnel, manifest commits, and <code>optimize()</code></b></summary>
-
-### The indexes live inside the Parquet file
-
-- Each write produces one Parquet file with the BM25 and vector indexes embedded in it.
-- Any Parquet reader — DuckDB, pyarrow, DataFusion — opens that file and sees a normal
-  table. Infino opens the same file and also finds its indexes.
-- There is no separate index artifact to build, ship, or keep in sync, and nothing to load
-  at startup. A Lucene index is its own copy of the data; teams that also want it in a data
-  lake run a pipeline to keep the two in step.
-
-### A query reads byte ranges, not files
-
-- The indexes are sorted by term and by vector cluster, so a top-10 turns into a short list
-  of byte offsets. On object storage, that is a few HTTP range requests, not a download.
-- One object-store request takes 20–100 ms.
-- Fetched ranges are kept in a local disk cache and memory-mapped. A repeated query makes
-  zero network requests and answers in 125 µs.
-- The cache shrinks under memory pressure and empties on an idle table. Queries refill it.
-
-### The text scorer is picked per query
-
-Posting lists store, for each term, how many documents contain it and the best possible
-score in each block. With that on hand, the engine picks the cheapest correct algorithm for
-each query:
-
-- A query mixing a rare word and a common word skips through the common word's list instead
-  of reading it (WAND / Block-Max WAND).
-- A query of comparably common words scores documents in fixed-size windows, dropping words
-  that can no longer reach the top 10 as the threshold rises (MaxScore).
-- Counting matches for a query dominated by one very common word reads a stored count
-  instead of walking the posting list.
-- Very dense queries switch to bitsets. Very sparse ANDs walk the shortest list and probe
-  the others.
-- The switch points were set by benchmark, and every algorithm is tested against a
-  brute-force BM25 implementation. The choice changes speed, never results.
-
-### Vector search is a three-stage funnel
-
-- Vectors are grouped into clusters. A query is compared to the cluster centers first, and
-  only the nearest clusters are read — 62 of 255, for a top-10 on a 1M-row table.
-- Rows in those clusters are scored with 1-bit-per-dimension codes: 192 bytes per
-  1536-dimension vector, instead of 6 KiB as float32.
-- The best candidates — 155 rows for that same top-10 — are re-scored with
-  2-byte-per-dimension codes to get the exact order.
-- How many clusters to read and how many rows to re-score are measured per table when the
-  index is built, and measured again when the data changes shape.
-- Measured recall@10 at 1M rows: 0.992, tested against exact brute-force nearest neighbors.
-- Distance kernels are runtime-dispatched: AVX-512, AVX2, a portable 256-bit path, and an
-  int8 VNNI kernel for graph navigation.
-
-### Commits swap a manifest
-
-- A table is a set of immutable files plus a manifest that lists them. A commit writes new
-  files, then replaces the manifest in one atomic step: all of its rows appear, or none.
-- A reader keeps the manifest it opened and finishes on that version. It never waits on a
-  writer and never sees half a commit.
-- No lock service, no leader election.
-
-### `optimize()` fits the index to the data
-
-- You set one number — `target_recall: 0.99`. `optimize()` measures the table and sizes
-  everything else: how many clusters, how many a query reads, how many rows get re-scored.
-- If you select the graph or flat index mode, it is built and its recall is measured. It
-  serves only if it reaches the bar on this data; otherwise the default index keeps serving
-  and nothing changes for the caller.
-- The measurements are redone whenever compaction or a cluster split changes the data.
-
-```yaml
-# infino.yaml
-vector:
-  target_recall: 0.99
-  search_mode: ivf         # ivf (default) | hnsw_ivf | flat_ivf
-```
-
-```python
-table.optimize()    # drain, compact, recalibrate, sweep
-```
-
-Every knob, and the measurement behind each default, is documented inline in
-[`src/config/config.yaml`](src/config/config.yaml).
-
-</details>
-
 ## Performance
 
 Warm p50, tables on object storage:
@@ -306,9 +132,6 @@ Warm p50, tables on object storage:
 
 Every battery's full recorded tables — per-shape rows, RSS, cold GET counts, the 1M
 run these summaries quote — live in [benches/README.md](benches/README.md).
-
-<details>
-<summary><b>Charts per modality, cold first queries, hardware, and how to reproduce them</b></summary>
 
 ![Vector search latency, log scale, 1M and 10M documents](docs/assets/readme/vector.svg)
 
@@ -419,10 +242,25 @@ Supertable FTS; the SQL shapes are `agg_max_title` (metadata), `WHERE key = ?` (
 
 </details>
 
-</details>
+### Against other engines
+
+Full-text against Lucene is [above](#infino-and-lucene). Vector search against the Lucene-based
+services and vector databases:
+
+![Vector search p99 vs vector databases, VectorDBBench Cohere 1M](docs/assets/readme/compare-vdb.svg)
+
+[VectorDBBench](https://vdbbench-viewer-q6unoyyhua-uc.a.run.app/results)
+([Repro](https://github.com/infino-ai/retrievalbench))
+
+SQL against search engines, Elasticsearch included:
+
+![SQL vs search engines, ClickBench vCPU-seconds per query](docs/assets/readme/compare-sql-search.svg)
+
+[ClickBench](https://benchmark.clickhouse.com/#system=-&type=+sac&machine=+c6a.4xlarge&cluster_size=-&opensource=-&hardware=+c&tuned=+n&metric=hot&queries=-)
+([Repro](https://github.com/infino-ai/retrievalbench))
 
 <details>
-<summary><b>Against analytic engines and embedded vector libraries</b></summary>
+<summary>Against analytic engines and embedded vector libraries</summary>
 
 ![SQL vs analytic engines, ClickBench vCPU-seconds per query](docs/assets/readme/compare-sql.svg)
 
@@ -433,6 +271,106 @@ Supertable FTS; the SQL shapes are `agg_max_title` (metadata), `WHERE key = ?` (
 
 [RetrievalBench](https://github.com/infino-ai/retrievalbench)
 ([Repro](https://github.com/infino-ai/retrievalbench))
+
+</details>
+
+## How it works
+
+![Your app queries Infino, which caches in RAM and on disk over Parquet on object storage](docs/assets/readme/one-parquet-copy.svg)
+
+### Summary
+
+- One Parquet file per data batch, with the BM25 and vector indexes inside it.
+  DuckDB, pyarrow, and DataFusion open the same file as a normal table
+  ([example](infino-python/examples/parquet_interop.py)).
+- The storage target is determined by a connection string: `memory://`, a local path, or
+  `s3://`, `gs://`, Azure.
+- No daemon, no cluster, no lock service is necessary. Infino writes append-only, immutable
+  files so readers pin a snapshot and never block on writers.
+- Tables much larger than RAM work: queries read byte ranges.
+
+<details>
+<summary><b>How each part works: indexes inside Parquet, byte-range reads, the per-query text scorer, the vector funnel, manifest commits, and <code>optimize()</code></b></summary>
+
+### The indexes live inside the Parquet file
+
+- Each write produces one Parquet file with the BM25 and vector indexes embedded in it.
+- Any Parquet reader — DuckDB, pyarrow, DataFusion — opens that file and sees a normal
+  table. Infino opens the same file and also finds its indexes.
+- There is no separate index artifact to build, ship, or keep in sync, and nothing to load
+  at startup. A Lucene index is its own copy of the data; teams that also want it in a data
+  lake run a pipeline to keep the two in step.
+
+### A query reads byte ranges, not files
+
+- The indexes are sorted by term and by vector cluster, so a top-10 turns into a short list
+  of byte offsets. On object storage, that is a few HTTP range requests, not a download.
+- One object-store request takes 20–100 ms.
+- Fetched ranges are kept in a local disk cache and memory-mapped. A repeated query makes
+  zero network requests and answers in 125 µs.
+- The cache shrinks under memory pressure and empties on an idle table. Queries refill it.
+
+### The text scorer is picked per query
+
+Posting lists store, for each term, how many documents contain it and the best possible
+score in each block. With that on hand, the engine picks the cheapest correct algorithm for
+each query:
+
+- A query mixing a rare word and a common word skips through the common word's list instead
+  of reading it (WAND / Block-Max WAND).
+- A query of comparably common words scores documents in fixed-size windows, dropping words
+  that can no longer reach the top 10 as the threshold rises (MaxScore).
+- Counting matches for a query dominated by one very common word reads a stored count
+  instead of walking the posting list.
+- Very dense queries switch to bitsets. Very sparse ANDs walk the shortest list and probe
+  the others.
+- The switch points were set by benchmark, and every algorithm is tested against a
+  brute-force BM25 implementation. The choice changes speed, never results.
+
+### Vector search is a three-stage funnel
+
+- Vectors are grouped into clusters. A query is compared to the cluster centers first, and
+  only the nearest clusters are read — 62 of 255, for a top-10 on a 1M-row table.
+- Rows in those clusters are scored with 1-bit-per-dimension codes: 192 bytes per
+  1536-dimension vector, instead of 6 KiB as float32.
+- The best candidates — 155 rows for that same top-10 — are re-scored with
+  2-byte-per-dimension codes to get the exact order.
+- How many clusters to read and how many rows to re-score are measured per table when the
+  index is built, and measured again when the data changes shape.
+- Measured recall@10 at 1M rows: 0.992, tested against exact brute-force nearest neighbors.
+- Distance kernels are runtime-dispatched: AVX-512, AVX2, a portable 256-bit path, and an
+  int8 VNNI kernel for graph navigation.
+
+### Commits swap a manifest
+
+- A table is a set of immutable files plus a manifest that lists them. A commit writes new
+  files, then replaces the manifest in one atomic step: all of its rows appear, or none.
+- A reader keeps the manifest it opened and finishes on that version. It never waits on a
+  writer and never sees half a commit.
+- No lock service, no leader election.
+
+### `optimize()` fits the index to the data
+
+- You set one number — `target_recall: 0.99`. `optimize()` measures the table and sizes
+  everything else: how many clusters, how many a query reads, how many rows get re-scored.
+- If you select the graph or flat index mode, it is built and its recall is measured. It
+  serves only if it reaches the bar on this data; otherwise the default index keeps serving
+  and nothing changes for the caller.
+- The measurements are redone whenever compaction or a cluster split changes the data.
+
+```yaml
+# infino.yaml
+vector:
+  target_recall: 0.99
+  search_mode: ivf         # ivf (default) | hnsw_ivf | flat_ivf
+```
+
+```python
+table.optimize()    # drain, compact, recalibrate, sweep
+```
+
+Every knob, and the measurement behind each default, is documented inline in
+[`src/config/config.yaml`](src/config/config.yaml).
 
 </details>
 
@@ -520,6 +458,42 @@ The battery emits both arms — the same query through the index lookup and thro
 
 </details>
 
+## Hybrid Search
+
+The combination of SQL and search functions makes it simpler to express complex queries.
+`bm25_search`, `bm25_search_fields`, `vector_search`, `hybrid_search`, `token_match`, and
+`exact_match` are SQL table-valued functions that let search results compose as ordinary SQL tables. 
+
+The ranked result sets are relations so operations like retrieval, filters, joins,
+and aggregation compose in one statement against one pinned snapshot. 
+
+```sql
+SELECT   _id, title, score
+FROM     hybrid_search(                       -- FTS + vector, fused by RRF
+           'logs', 'body', 'disk full',       --   the text side
+           'embedding', :q, 50                --   the vector side, top 50
+         )
+WHERE    level = 'error'                      -- pushed-down filter
+  AND    ts > now() - interval '24 hours'     -- on the same pass
+ORDER BY score DESC                           -- one fused ranking
+LIMIT    10;
+```
+
+Follow-up questions can stay in SQL, inline in the same query. 
+Getting from “find disk-full errors” to “which team had them” takes a single query.
+
+```sql
+SELECT   s.team,
+         count(*)      AS hits,
+         avg(h.score)  AS relevance
+FROM     hybrid_search('logs', 'body', 'disk full', 'embedding', :q, 1000) AS h
+JOIN     services s ON s.id = h.service_id
+WHERE    h.ts > now() - interval '7 days'
+GROUP BY s.team
+ORDER BY hits DESC;
+```
+
+
 ## Limitations
 
 Each of these is a deliberate trade. The full list, with workarounds, is in
@@ -553,6 +527,25 @@ crate release ([versioning](docs/versioning.md)).
 - DuckDB, pyarrow, and DataFusion read Infino tables as plain Parquet
   ([Parquet interop](https://infino.ai/docs/guides/parquet-interop)).
 - Python, Node.js, and Rust bindings ([below](#documentation)).
+
+## Building an agent?
+
+Infino is a powerful agent data layer. Hybrid search and SQL allow more expressive
+queries in more compact form, with less token spend on LLMs.
+Use for agent memory, storing corpora for searching, or agent exhaust in general. 
+Transcripts, embeddings, and metadata can be stored in one table, recalled by meaning, 
+keyword, or SQL — in memory or over object storage, with no service to run:
+
+- [infino-mcp](https://github.com/infino-ai/infino-mcp) — give any MCP client (Claude Code,
+  Claude Desktop, Cursor, VS Code) keyword, semantic, hybrid, and SQL retrieval over your
+  tables. Local embedding model, read-only by default, writes behind one flag.
+  `npm i @infino-ai/mcp-server`, or straight from the MCP Registry.
+- [infino-cli](https://github.com/infino-ai/infino-cli) — the same tables from your shell:
+  SQL, full-text, and vector search against a path or bucket. Inspect what the agent
+  stored, script the parts that don't need a model.
+- [infino-analytics](https://github.com/infino-ai/infino-analytics) — a reference kit for
+  building analytics products on Infino: visualization and dashboard API, plus Fino, a
+  conversational layer — a complete worked example of an agent over Infino tables.
 
 ## Documentation
 
