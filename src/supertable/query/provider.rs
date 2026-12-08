@@ -4104,10 +4104,13 @@ fn hull_filters(buckets: &[RangeBucket], range_cols: &RangeColumns) -> Option<Ve
 /// else as it is. [`hull_filters`] keeps only filters that bound one end.
 fn bound_comparisons(filter: &Expr) -> Vec<Expr> {
     match filter {
-        Expr::Between(between) if !between.negated => vec![
-            between.expr.as_ref().clone().gt_eq(between.low.as_ref().clone()),
-            between.expr.as_ref().clone().lt_eq(between.high.as_ref().clone()),
-        ],
+        Expr::Between(between) if !between.negated => {
+            let expr = between.expr.as_ref();
+            vec![
+                expr.clone().gt_eq(between.low.as_ref().clone()),
+                expr.clone().lt_eq(between.high.as_ref().clone()),
+            ]
+        }
         Expr::BinaryExpr(be) if be.op == Operator::Eq => vec![
             be.left.as_ref().clone().gt_eq(be.right.as_ref().clone()),
             be.left.as_ref().clone().lt_eq(be.right.as_ref().clone()),
