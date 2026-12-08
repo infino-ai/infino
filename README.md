@@ -39,6 +39,19 @@
 
 > ⭐ **If Infino looks useful, star the repo.** It is how other developers find it, and how you hear about new releases.
 
+<p align="center">
+  <a href="#why-infino">Why Infino</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#search-is-a-sql-table">Search is a SQL table</a> ·
+  <a href="#built-for-agents">Built for agents</a> ·
+  <a href="#benchmarks">Benchmarks</a><br>
+  <a href="#infino-and-lucene">Infino and Lucene</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#limitations">Limitations</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="#community">Community</a>
+</p>
+
 ## Why Infino
 
 - **Faster than Lucene.** Each query picks its own BM25 algorithm (WAND, Block-Max WAND,
@@ -186,8 +199,214 @@ Infino on its own, warm p50 with the tables on object storage:
 | Vector top-10 (recall@10 0.992 at 1M) | 591 µs | 5 ms |
 | SQL, metadata → crosstab shapes | 186 µs – 7.6 ms | 260 µs – 75 ms |
 
-[docs/performance.md](docs/performance.md) has every chart, cold numbers, the vector index
-modes, analytic engines, embedded vector libraries and the command that reproduces each one.
+<details>
+<summary><b>Latency, cold numbers and ingest at 1M and 10M rows, with the command behind each chart</b></summary>
+
+![Vector search latency, log scale, 1M and 10M documents](docs/assets/readme/vector.svg)
+
+<details>
+<summary>Reproduce</summary>
+
+```sh
+cargo bench -- supertable vector warm cold
+```
+
+Bare `cargo bench` runs the 10M tier; the 1M rows (what CI runs) are
+`INFINO_BENCH_SUPERTABLE_DOCS=1000000` prefixed to the same command.
+</details>
+
+![BM25 full-text search latency, log scale, 1M and 10M documents](docs/assets/readme/fts.svg)
+
+<details>
+<summary>Reproduce</summary>
+
+```sh
+cargo bench -- supertable fts warm cold
+```
+
+Bare `cargo bench` runs the 10M tier; the 1M rows (what CI runs) are
+`INFINO_BENCH_SUPERTABLE_DOCS=1000000` prefixed to the same command.
+</details>
+
+![SQL query shape latency, log scale, 1M and 10M rows](docs/assets/readme/sql.svg)
+
+<details>
+<summary>Reproduce</summary>
+
+```sh
+cargo bench -- supertable sql warm
+```
+
+Bare `cargo bench` runs the 10M tier; the 1M rows (what CI runs) are
+`INFINO_BENCH_SUPERTABLE_DOCS=1000000` prefixed to the same command.
+</details>
+
+![Ingest throughput, 1M docs](docs/assets/readme/ingest.svg)
+
+<details>
+<summary>Reproduce</summary>
+
+```sh
+INFINO_BENCH_SUPERTABLE_DOCS=1000000 cargo bench -- supertable build
+```
+
+One command, all three modalities' ingest cells.
+</details>
+
+- Cold first query = file opens + cache fill: 114 ms (1M) and 314 ms (10M) for vector,
+  16 ms and 275 ms for BM25. Warm and cold sit ~200× apart; the charts use a log scale.
+- 1M: CI — Azure Blob, 4 pinned cores, commit `3aaffb64`
+  ([run 33245831329](https://github.com/infino-ai/infino/actions/runs/33245831329)).
+- 10M: same harness at its default scale — 8-vCPU AMD EPYC 9V74 (AVX-512, 62 GiB),
+  Azure Blob, commit `339e621`. Compare each scale against its own baseline.
+
+</details>
+
+<details>
+<summary><b>Vector index modes: trade memory for latency</b></summary>
+
+You can trade memory for latency, depending on your workload.
+
+A million 1536-dimension vectors are 5.7 GiB of RAM as float32. `flat_ivf` serves them from
+841 MiB, all-in.
+
+![RAM to serve vector search, 100K and 1M vectors, versus the float32 baseline](docs/assets/readme/vector-modes-memory.svg)
+
+<details>
+<summary>Reproduce</summary>
+
+```sh
+printf 'vector:\n  search_mode: flat_ivf\n' > infino.yaml   # or hnsw_ivf; rm for ivf
+INFINO_BENCH_SUPERTABLE_DOCS=1000000 \
+  cargo bench -- supertable vector build warm \
+  corpus=hf:KShivendu/dbpedia-entities-openai-1M corpus-dir=./corpora
+```
+
+One run per mode: the config line selects it, `optimize()` builds it, the battery reports serving RSS and latency.
+</details>
+
+![Vector mode warm p50 at the recall each serves, 100K and 1M vectors](docs/assets/readme/vector-modes-latency.svg)
+
+![flat_ivf vs ivf warm p50 across table sizes](docs/assets/readme/vector-crossover.svg)
+
+Measured serving figures, each row on its own corpus:
+
+| Mode | Corpus | RAM to serve | recall@10 | warm p50 |
+|---|---|---|---|---|
+| `flat_ivf` | dbpedia 1M × 1536d | 841 MiB, pinned | 0.938 | 20 ms |
+| `ivf` (default) | dbpedia 1M × 1536d | 3.16 GiB working set, 109 MiB pinned | 0.988 | 6.2 ms |
+| `hnsw_ivf` | Cohere 1M × 768d | 2.5 GiB, pinned | 0.995 | 0.59 ms |
+
+- `flat_ivf` — exhaustive scan over a 4-bit plane; no clusters, no graph, no rerank plane.
+  Fetches nothing to serve, so cold equals warm and the quoted latency is a worst case.
+  Linear in rows: 1.6 ms at 100K, 20 ms at 1M. Recall is codec-set (~0.94) and does not
+  move with scale. Faster than the routed path below ~130K rows (chart above). Cosine only.
+- `ivf` (default) — the only mode that scales past RAM. The index lives on object storage
+  and pages through the reclaimable cache; pinned memory stays near 100 MiB at any scale.
+- `hnsw_ivf` — graph walk on an int8 plane, exact re-rank on the final beam. Needs the graph
+  resident, which bounds it to ~10M rows.
+- Every mode falls back to the routed scan when it cannot serve a query; changing the mode
+  can cost recall or latency, never correctness.
+
+</details>
+
+<details>
+<summary><b>SQL: the index lookup underneath DataFusion, on and off</b></summary>
+
+SQL planning and execution is Apache DataFusion. Infino leverages the indexes it maintains for FTS
+to accelerate SQL queries by pruning bytes it does not need to touch. For example, DataFusion
+prunes ordered, numeric columns via min/max limits, but Infino uses Bloom filters, FSTs, bitmaps,
+and other data structures not usually available in DataFusion. For example, when a `WHERE` clause 
+hits a column that has a full-text index, Infino looks the value up in that index first and hands DataFusion
+the matching row numbers, so the scan decodes only those rows instead of the whole column.
+
+The chart is that lookup switched on and off — same query, same files:
+
+![SQL latency with and without the index lookup, same query, same files](docs/assets/readme/sql-pushdown.svg)
+
+<details>
+<summary>Reproduce</summary>
+
+```sh
+INFINO_BENCH_SUPERTABLE_DOCS=1000000 cargo bench -- supertable sql warm
+```
+
+The battery emits both arms — the same query through the index lookup and through the plain scan.
+</details>
+
+- Equality on an unsorted column, where Parquet min/max stats can't skip anything:
+  21.9 ms without the index lookup, 1.44 ms with it. COUNT and AVG over the same
+  predicate: ~22.5 ms → ~1.8 ms.
+- Before any of that, per-file min/max, Bloom, and term summaries drop whole files, and an
+  aggregate fully answered by the table's statistics never scans at all.
+
+</details>
+
+<details>
+<summary><b>Against analytic engines and embedded vector libraries</b></summary>
+
+![SQL vs analytic engines, ClickBench vCPU-seconds per query](docs/assets/readme/compare-sql.svg)
+
+[ClickBench](https://benchmark.clickhouse.com/#system=+ClickHouse%7CDuckDB%7CInfino%7CDataFusion%20%28Parquet%2C%20single%29&machine=+c6a.4xlarge&cluster_size=-&type=-&metric=hot)
+([Repro](https://github.com/infino-ai/retrievalbench))
+
+![Quantized vector indexes vs embedded libraries, dbpedia-1536 100K, same queries and ground truth](docs/assets/readme/compare-embedded.svg)
+
+[RetrievalBench](https://github.com/infino-ai/retrievalbench)
+([Repro](https://github.com/infino-ai/retrievalbench))
+
+</details>
+
+<details>
+<summary><b>Methodology: config, real corpora, matching CI</b></summary>
+
+Engine behavior is configured in YAML only; environment variables never override it. The
+shipped defaults are what the charts measure:
+
+```sh
+cp src/config/config.yaml infino.yaml    # or $XDG_CONFIG_HOME/infino/config.yaml
+```
+
+The `vector:` block holds probe depth, rerank codec, and cell counts. The `supertable:`
+block holds commit and cache behavior. Leave both alone to reproduce the published charts.
+
+Corpus size is the one bench knob that reads an environment variable, and it takes a plain
+integer (`1000000`, not `1M`); each chart's own Reproduce fold carries its exact command.
+
+To run against a real dataset instead of the synthetic corpus, pass a `corpus=` spec.
+It applies to one selected cell, so name a single tier and modality:
+
+```sh
+# Hugging Face parquet dataset — downloaded once into corpus-dir, reused after
+INFINO_BENCH_SUPERTABLE_DOCS=1000000 \
+  cargo bench -- supertable vector \
+  corpus=hf:KShivendu/dbpedia-entities-openai-1M corpus-dir=./corpora
+
+# Any local parquet shards (e.g. Cohere embeddings you already hold)
+cargo bench -- supertable vector corpus=parquet:/path/to/shards
+```
+
+`INFINO_BENCH_SUPERTABLE_DOCS` caps how many rows are ingested from the dataset. Recall is
+graded against brute-force exact ground truth on held-out queries, real corpus or synthetic.
+
+That runs against a local RustFS daemon, an HTTPS S3 stand-in, by default. To match CI:
+
+```sh
+INFINO_BENCH_SUPERTABLE_DOCS=1000000 \
+INFINO_BENCH_STORE=azure \
+INFINO_REAL_AZURE_CONTAINER=$CONTAINER \
+AZURE_STORAGE_ACCOUNT_NAME=$ACCOUNT \
+AZURE_STORAGE_ACCOUNT_KEY=$KEY \
+  cargo bench -- supertable vector warm cold
+```
+
+Reading the output: vector is the post-drain `default` row; BM25 is `single_rare` under
+Supertable FTS; the SQL shapes are `agg_max_title` (metadata), `WHERE key = ?` (lookup),
+`AVG(rating) GROUP BY category` (scan), and `COUNT(*) GROUP BY bucket, category`
+(crosstab). Structured results land in `target/infino-bench/*.json`. Methodology is in
+[benches/README.md](benches/README.md).
+
+</details>
 
 ## Infino and Lucene
 
@@ -225,8 +444,90 @@ no fork.
 - `optimize()` compacts the table and sizes the vector index to one setting,
   `target_recall: 0.99`.
 
-[How Infino works](docs/architecture/how-it-works.md) covers the query-time scorer choice, the
-vector funnel and commits in detail.
+<details>
+<summary><b>How each part works: indexes inside Parquet, byte-range reads, the per-query text scorer, the vector funnel, manifest commits, and <code>optimize()</code></b></summary>
+
+### The indexes live inside the Parquet file
+
+- Each write produces one Parquet file with the BM25 and vector indexes embedded in it.
+- Any Parquet reader — DuckDB, pyarrow, DataFusion — opens that file and sees a normal
+  table. Infino opens the same file and also finds its indexes.
+- There is no separate index artifact to build, ship, or keep in sync, and nothing to load
+  at startup. A Lucene index is its own copy of the data; teams that also want it in a data
+  lake run a pipeline to keep the two in step.
+
+### A query reads byte ranges, not files
+
+- The indexes are sorted by term and by vector cluster, so a top-10 turns into a short list
+  of byte offsets. On object storage, that is a few HTTP range requests, not a download.
+- One object-store request takes 20–100 ms.
+- Fetched ranges are kept in a local disk cache and memory-mapped. A repeated query makes
+  zero network requests and answers in 125 µs.
+- The cache shrinks under memory pressure and empties on an idle table. Queries refill it.
+
+### The text scorer is picked per query
+
+Posting lists store, for each term, how many documents contain it and the best possible
+score in each block. With that on hand, the engine picks the cheapest correct algorithm for
+each query:
+
+- A query mixing a rare word and a common word skips through the common word's list instead
+  of reading it (WAND / Block-Max WAND).
+- A query of comparably common words scores documents in fixed-size windows, dropping words
+  that can no longer reach the top 10 as the threshold rises (MaxScore).
+- Counting matches for a query dominated by one very common word reads a stored count
+  instead of walking the posting list.
+- Very dense queries switch to bitsets. Very sparse ANDs walk the shortest list and probe
+  the others.
+- The switch points were set by benchmark, and every algorithm is tested against a
+  brute-force BM25 implementation. The choice changes speed, never results.
+
+### Vector search is a three-stage funnel
+
+- Vectors are grouped into clusters. A query is compared to the cluster centers first, and
+  only the nearest clusters are read — 62 of 255, for a top-10 on a 1M-row table.
+- Rows in those clusters are scored with 1-bit-per-dimension codes: 192 bytes per
+  1536-dimension vector, instead of 6 KiB as float32.
+- The best candidates — 155 rows for that same top-10 — are re-scored with
+  2-byte-per-dimension codes to get the exact order.
+- How many clusters to read and how many rows to re-score are measured per table when the
+  index is built, and measured again when the data changes shape.
+- Measured recall@10 at 1M rows: 0.992, tested against exact brute-force nearest neighbors.
+- Distance kernels are runtime-dispatched: AVX-512, AVX2, a portable 256-bit path, and an
+  int8 VNNI kernel for graph navigation.
+
+### Commits swap a manifest
+
+- A table is a set of immutable files plus a manifest that lists them. A commit writes new
+  files, then replaces the manifest in one atomic step: all of its rows appear, or none.
+- A reader keeps the manifest it opened and finishes on that version. It never waits on a
+  writer and never sees half a commit.
+- No lock service, no leader election.
+
+### `optimize()` fits the index to the data
+
+- You set one number — `target_recall: 0.99`. `optimize()` measures the table and sizes
+  everything else: how many clusters, how many a query reads, how many rows get re-scored.
+- If you select the graph or flat index mode, it is built and its recall is measured. It
+  serves only if it reaches the bar on this data; otherwise the default index keeps serving
+  and nothing changes for the caller.
+- The measurements are redone whenever compaction or a cluster split changes the data.
+
+```yaml
+# infino.yaml
+vector:
+  target_recall: 0.99
+  search_mode: ivf         # ivf (default) | hnsw_ivf | flat_ivf
+```
+
+```python
+table.optimize()    # drain, compact, recalibrate, sweep
+```
+
+Every knob, and the measurement behind each default, is documented inline in
+[`src/config/config.yaml`](src/config/config.yaml).
+
+</details>
 
 ## Limitations
 
@@ -256,8 +557,7 @@ The crate is 0.x: breaking changes ship only in a new minor release, checked aga
   The source is in [infino-ai/docs](https://github.com/infino-ai/docs).
 - API references: [docs.rs/infino](https://docs.rs/infino), [Python](infino-python/),
   [Node.js](infino-node/).
-- In this repo: [FAQ](docs/faq.md), [how Infino compares](docs/comparisons.md),
-  [performance](docs/performance.md), [how it works](docs/architecture/how-it-works.md) and the
+- In this repo: [FAQ](docs/faq.md), [how Infino compares](docs/comparisons.md), the
   [architecture overview](docs/architecture/overview.md), [superfile format](docs/architecture/superfile.md)
   and [supertable layer](docs/architecture/supertable.md).
 
