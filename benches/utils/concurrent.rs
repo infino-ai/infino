@@ -29,6 +29,9 @@
 //!   INFINO_BENCH_CONCURRENT_BASELINE  set to 0 to skip the no-writer phase
 //!   INFINO_BENCH_CONCURRENT_MUTATORS  deleting threads per table beside the writers (default 0)
 //!   INFINO_BENCH_CONCURRENT_MUTATE_EVERY_MS  pause between one mutator's deletes (default 2000)
+//!   INFINO_BENCH_CONCURRENT_ADD_COLUMN_EVERY  writer 0 adds a new column every Nth append (default 0: never)
+//!   INFINO_BENCH_CONCURRENT_HANDLES  independent handles per table the writers spread over,
+//!                                    each standing in for a process (default 1)
 //!
 //! Invoked as `cargo bench -- concurrent`.
 
@@ -73,6 +76,11 @@ const DEFAULT_MUTATORS: usize = 0;
 const DEFAULT_MUTATE_EVERY_MS: u64 = 2_000;
 /// Corpus rows one delete retires.
 const DELETE_BATCH: usize = 100;
+const DEFAULT_ADD_COLUMN_EVERY: usize = 0;
+const DEFAULT_HANDLES: usize = 1;
+/// The appends a writer numbers from: clear of the corpus rows the
+/// mutators delete.
+const WRITER_ROWS_FROM: usize = 1_000_000;
 /// How often a mutator waiting out its pause checks for the phase's end.
 const MUTATOR_STOP_POLL: Duration = Duration::from_millis(50);
 const QUERY_FIELD: &str = "title";
@@ -137,6 +145,17 @@ fn mutate_every() -> Duration {
         "INFINO_BENCH_CONCURRENT_MUTATE_EVERY_MS",
         DEFAULT_MUTATE_EVERY_MS,
     ))
+}
+
+fn add_column_every() -> usize {
+    env_usize(
+        "INFINO_BENCH_CONCURRENT_ADD_COLUMN_EVERY",
+        DEFAULT_ADD_COLUMN_EVERY,
+    )
+}
+
+fn n_handles() -> usize {
+    env_usize("INFINO_BENCH_CONCURRENT_HANDLES", DEFAULT_HANDLES).max(1)
 }
 
 fn run_baseline() -> bool {
@@ -221,7 +240,24 @@ fn build_sim_runtime() -> tokio::runtime::Runtime {
 
 struct Fixture {
     st: Supertable,
+    /// The table's storage, for the extra writer handles.
+    storage: Arc<dyn StorageProvider>,
     _dir: TempDir,
+}
+
+impl Fixture {
+    /// `n_handles()` handles on this table for its writers: the fixture's
+    /// own, then independent ones opened over the same storage, which
+    /// share nothing in memory and meet only at the manifest pointer, as
+    /// separate processes would.
+    fn writer_handles(&self) -> Vec<Supertable> {
+        let mut handles = vec![self.st.clone()];
+        handles.extend((1..n_handles()).map(|_| {
+            Supertable::open(build_supertable_options(Arc::clone(&self.storage)))
+                .expect("open a writer handle")
+        }));
+        handles
+    }
 }
 
 fn concurrent_schema() -> Arc<Schema> {
@@ -236,6 +272,23 @@ fn concurrent_schema() -> Arc<Schema> {
             false,
         ),
     ]))
+}
+
+/// [`build_batch`] with one more column, `column`, nullable text, set on
+/// every row: an append that adds the column to the table.
+fn build_batch_with_column(start: usize, n: usize, column: &str) -> RecordBatch {
+    let base = build_batch(start, n);
+    let mut fields: Vec<Field> = base
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    fields.push(Field::new(column, DataType::LargeUtf8, true));
+    let mut columns = base.columns().to_vec();
+    columns.push(Arc::new(LargeStringArray::from(vec![column; n])));
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+        .expect("batch with an added column")
 }
 
 fn build_batch(start: usize, n: usize) -> RecordBatch {
@@ -284,7 +337,8 @@ fn build_fixture(n_docs: usize) -> Fixture {
     let dir = TempDir::new().expect("tempdir");
     let storage: Arc<dyn StorageProvider> =
         Arc::new(LocalFsStorageProvider::new(dir.path()).expect("localfs"));
-    let st = Supertable::create(build_supertable_options(storage)).expect("create supertable");
+    let st = Supertable::create(build_supertable_options(Arc::clone(&storage)))
+        .expect("create supertable");
 
     let chunk_size = n_docs.div_ceil(CORPUS_CHUNKS);
     let mut w = st.writer().expect("writer");
@@ -300,7 +354,11 @@ fn build_fixture(n_docs: usize) -> Fixture {
     }
     drop(w);
 
-    Fixture { st, _dir: dir }
+    Fixture {
+        st,
+        storage,
+        _dir: dir,
+    }
 }
 
 // ─── Measurement ──────────────────────────────────────────────────────────────
@@ -365,20 +423,42 @@ async fn reader_loop(
     latencies
 }
 
+/// What one writer did over a phase.
+#[derive(Default)]
+struct WriterTally {
+    commits: usize,
+    /// Appends refused or failed: a writer slot taken, or a commit race
+    /// lost past the retry budget.
+    failed: usize,
+}
+
 // Writer loop: continuous append+commit for the entire phase window.
-// Counts only the appends that committed; a refused one yields and retries.
-fn writer_loop(st: Supertable, stop: Arc<AtomicBool>) -> usize {
-    let mut commits = 0usize;
-    let mut batch_start = 1_000_000usize;
+// Counts the appends that committed and the ones that failed; a failed one
+// yields and retries. Writer 0 of a table adds a new column every
+// `add_column_every()` appends when that is set.
+fn writer_loop(st: Supertable, stop: Arc<AtomicBool>, writer: usize) -> WriterTally {
+    let mut tally = WriterTally::default();
+    let every = if writer == 0 { add_column_every() } else { 0 };
+    let mut batch_start = WRITER_ROWS_FROM;
+    let mut appends = 0usize;
+    let mut added = 0usize;
     while !stop.load(Ordering::Relaxed) {
-        if st.append(&build_batch(batch_start, WRITER_BATCH)).is_ok() {
-            batch_start += WRITER_BATCH;
-            commits += 1;
+        appends += 1;
+        let batch = if every > 0 && appends.is_multiple_of(every) {
+            added += 1;
+            build_batch_with_column(batch_start, WRITER_BATCH, &format!("extra_{added}"))
         } else {
+            build_batch(batch_start, WRITER_BATCH)
+        };
+        if st.append(&batch).is_ok() {
+            batch_start += WRITER_BATCH;
+            tally.commits += 1;
+        } else {
+            tally.failed += 1;
             thread::yield_now();
         }
     }
-    commits
+    tally
 }
 
 // Mutator loop: deletes the next `DELETE_BATCH` corpus rows of its own
@@ -455,6 +535,8 @@ struct PhaseResult {
     vec: PhaseStat,
     /// Total commits across all tables' writers.
     commits: usize,
+    /// Appends that failed across all tables' writers.
+    failed_appends: usize,
     /// Every mutator's delete latencies, after warmup.
     deletes: Vec<Duration>,
     /// Peak OS thread count observed during the phase (0 if unavailable).
@@ -469,6 +551,7 @@ struct PhaseResult {
 // code should call `append` and `delete`.
 fn run_phase(
     tables: &[Supertable],
+    writer_handles: &[Vec<Supertable>],
     n_docs: usize,
     n_readers: usize,
     with_writer: bool,
@@ -481,13 +564,15 @@ fn run_phase(
     let threads = ThreadSampler::start();
 
     let writers: Vec<_> = if with_writer {
-        tables
+        writer_handles
             .iter()
-            .flat_map(|st| (0..n_writers()).map(move |_| st))
-            .map(|st| {
+            .flat_map(|handles| {
+                (0..n_writers()).map(move |writer| (&handles[writer % handles.len()], writer))
+            })
+            .map(|(st, writer)| {
                 let st_w = st.clone();
                 let stop_w = Arc::clone(&stop);
-                rt.spawn_blocking(move || writer_loop(st_w, stop_w))
+                rt.spawn_blocking(move || writer_loop(st_w, stop_w, writer))
             })
             .collect()
     } else {
@@ -566,13 +651,15 @@ fn run_phase(
             (fts, vec_l)
         });
 
-    let commits: usize = rt.block_on(async {
+    let tallies: Vec<WriterTally> = rt.block_on(async {
         join_all(writers)
             .await
             .into_iter()
             .map(|r| r.expect("writer task"))
-            .sum()
+            .collect()
     });
+    let commits = tallies.iter().map(|t| t.commits).sum();
+    let failed_appends = tallies.iter().map(|t| t.failed).sum();
     let deletes: Vec<Duration> = rt.block_on(async {
         join_all(mutators)
             .await
@@ -596,6 +683,7 @@ fn run_phase(
         fts: stat_from(fts_all, measure_secs),
         vec: stat_from(vec_all, measure_secs),
         commits,
+        failed_appends,
         deletes,
         peak_threads,
         per_table_n,
@@ -628,6 +716,8 @@ pub fn run() {
         })
         .collect();
     let tables: Vec<Supertable> = fixtures.iter().map(|f| f.st.clone()).collect();
+    let writer_handles: Vec<Vec<Supertable>> =
+        fixtures.iter().map(Fixture::writer_handles).collect();
 
     let idle_threads = current_thread_count().unwrap_or(0);
     eprintln!("[concurrent] {idle_threads} OS threads after build, before load");
@@ -639,7 +729,15 @@ pub fn run() {
 
     let base = if with_baseline {
         eprintln!("[concurrent] baseline: readers on all {tenants} table(s), no writers...");
-        Some(run_phase(&tables, docs, readers, false, dur, warmup))
+        Some(run_phase(
+            &tables,
+            &writer_handles,
+            docs,
+            readers,
+            false,
+            dur,
+            warmup,
+        ))
     } else {
         eprintln!("[concurrent] skipping baseline (INFINO_BENCH_CONCURRENT_BASELINE=0)");
         None
@@ -650,9 +748,16 @@ pub fn run() {
         n_writers(),
         n_mutators()
     );
-    let contend = run_phase(&tables, docs, readers, true, dur, warmup);
+    let contend = run_phase(&tables, &writer_handles, docs, readers, true, dur, warmup);
     let commits = contend.commits;
     let delete_stat = stat_from(contend.deletes.clone(), measure_secs);
+    eprintln!(
+        "[concurrent] writers: {} handle(s)/table, column add every {} | {:.1} commits/s | {} failed appends",
+        n_handles(),
+        add_column_every(),
+        commits as f64 / measure_secs,
+        contend.failed_appends,
+    );
     if n_mutators() > 0 {
         eprintln!(
             "[concurrent] mutators: {} deletes | p50 {} | p99 {} | writers {:.1} commits/s",
@@ -822,8 +927,11 @@ pub fn run() {
                 rows,
             },
             Block {
-                subtitle: "Deletes beside the writers".into(),
+                subtitle: "Writers and mutators".into(),
                 headers: vec![
+                    "Handles".into(),
+                    "Column add every".into(),
+                    "Failed appends".into(),
                     "Mutators".into(),
                     "p50".into(),
                     "p99".into(),
@@ -831,6 +939,13 @@ pub fn run() {
                     "writer commits/s".into(),
                 ],
                 rows: vec![vec![
+                    text(format!("{}", n_handles())),
+                    text(format!("{}", add_column_every())),
+                    metric(
+                        contend.failed_appends as f64,
+                        format!("{}", contend.failed_appends),
+                        Better::Lower,
+                    ),
                     text(format!("{}", n_mutators())),
                     metric(
                         delete_stat.p50.as_nanos() as f64,
