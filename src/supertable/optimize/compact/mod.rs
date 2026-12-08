@@ -45,7 +45,7 @@ use tracing::{Instrument, Span, debug, info, warn};
 use uuid::Uuid;
 
 #[cfg(test)]
-use crate::supertable::handle::PublishStep;
+use crate::supertable::handle::PausePoint;
 use crate::{
     config::{CompactionSettings, RecalibratePolicy, global},
     runtime_bridge::{
@@ -1636,14 +1636,10 @@ impl Supertable {
                     // retry that found fewer inputs records only those.
                     inner.note_superseded(&current, &new_manifest, &entries_to_remove);
                     #[cfg(test)]
-                    inner
-                        .compaction_publish_paused(PublishStep::BeforeStore)
-                        .await;
+                    inner.pause_at(PausePoint::CompactionBeforeStore).await;
                     inner.advance_manifest(Arc::new(new_manifest));
                     #[cfg(test)]
-                    inner
-                        .compaction_publish_paused(PublishStep::AfterStore)
-                        .await;
+                    inner.pause_at(PausePoint::CompactionAfterStore).await;
                     // Point the sidecar cache at the manifest just published;
                     // until then a carried sidecar has no seq and reads as absent.
                     inner.reconcile_tombstone_seqs();
@@ -4001,10 +3997,8 @@ mod tests {
         let st = make_st(&dir);
         commit_ten_small_files(&st);
         let docs_before = st.inner().manifest.load().n_docs_total();
-        let (before_store, store) = st
-            .inner()
-            .pause_compaction_publish(PublishStep::BeforeStore);
-        let (after_store, go_on) = st.inner().pause_compaction_publish(PublishStep::AfterStore);
+        let (before_store, store) = st.inner().arm_pause(PausePoint::CompactionBeforeStore);
+        let (after_store, go_on) = st.inner().arm_pause(PausePoint::CompactionAfterStore);
         let compacting = {
             let st = st.clone();
             thread::spawn(move || st.compact(&small_compact_cfg()))

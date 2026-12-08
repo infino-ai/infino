@@ -116,6 +116,8 @@ use uuid::Uuid;
 
 #[cfg(not(test))]
 use crate::supertable::gc::{DEFAULT_SUPERFILE_RECLAIM_GRACE, superseded::reclaim_after};
+#[cfg(test)]
+use crate::supertable::handle::PausePoint;
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
 use crate::{
@@ -1205,7 +1207,7 @@ impl Supertable {
             return Ok(());
         }
         let mut w = self
-            .append_writer(batch)
+            .append_writer()
             .map_err(|e| InfinoError::from(e).with_context(op, None))?;
         w.set_idempotency_token(token, rows)
             .map_err(|e| InfinoError::from(e).with_context(op, None))?;
@@ -1554,20 +1556,17 @@ impl Supertable {
         self.acquire_writer(SlotKind::Mutation)
     }
 
-    /// The writer for appending `batch`: shared with other appends when the
-    /// batch adds no column and the table already has its vector grid, so
-    /// neither the schema nor the grid changes under them; exclusive otherwise.
-    fn append_writer(&self, batch: &RecordBatch) -> Result<SupertableWriter, BuildError> {
+    /// The writer for an append: shared with other appends when the
+    /// table already has its vector grid, so the grid does not change under
+    /// them; exclusive otherwise. A batch that adds columns shares the slot
+    /// too: the appends it races land on its columns without a rebuild, and
+    /// it rebuilds itself when another added columns first (see
+    /// [`CommitListMetadata::check_schema`]).
+    fn append_writer(&self) -> Result<SupertableWriter, BuildError> {
         let manifest = self.inner().manifest.load();
-        let schema = manifest.table_schema();
-        let adds_no_column = batch
-            .schema()
-            .fields()
-            .iter()
-            .all(|field| schema.id_of(field.name()).is_some());
         let has_grid =
             manifest.vector_configs().is_empty() || manifest.get_global_vector_index().is_some();
-        self.acquire_writer(if adds_no_column && has_grid {
+        self.acquire_writer(if has_grid {
             SlotKind::Shared
         } else {
             SlotKind::Exclusive
@@ -2973,8 +2972,9 @@ impl SupertableWriter {
         mut lanes: Vec<LiveLane>,
         buffer: &[BufferedBatch],
         stem: Option<&str>,
-        built_against: u32,
+        built_under: Arc<TableSchema>,
     ) -> Result<bool, BuildError> {
+        let built_against = built_under.schema_id();
         let manifest = Arc::clone(&live.manifest);
         let sealing = Instant::now();
         let total_rows: usize = buffer.iter().map(|b| b.scalar.num_rows()).sum();
@@ -3005,6 +3005,7 @@ impl SupertableWriter {
             graph_ref: None,
             schema: None,
             expected_schema_id: Some(built_against),
+            built_schema: Some(built_under),
             idempotency_token: self.idempotency_token.clone(),
         };
         let scalar_schema = manifest.scalar_schema();
@@ -3199,6 +3200,8 @@ impl SupertableWriter {
         for attempt in 0..attempts {
             match self.commit_appends_with_taken_buffer(buffer, stem, live.take(), scratch) {
                 Err(BuildError::SchemaMoved { expected, current }) if attempt + 1 < attempts => {
+                    #[cfg(test)]
+                    self.inner.schema_rebuilds.fetch_add(1, Ordering::Relaxed);
                     warn!(
                         expected,
                         current,
@@ -3307,7 +3310,8 @@ impl SupertableWriter {
         // to it, and the superfiles and the schema land in one list, which
         // is refused if the table's schema has moved since.
         let base = self.inner.manifest.load_full();
-        let built_against = base.table_schema().schema_id();
+        let built_under = base.table_schema();
+        let built_against = built_under.schema_id();
         let schema_change = union_schema(
             &base.table_schema(),
             buffer.iter().map(|b| &b.scalar),
@@ -3341,7 +3345,7 @@ impl SupertableWriter {
                 // the failure.
                 match live.join() {
                     Ok(lanes) => {
-                        return self.commit_live(live, lanes, buffer, stem, built_against);
+                        return self.commit_live(live, lanes, buffer, stem, built_under);
                     }
                     Err(error) => {
                         debug!(%error, "live lane feed failed; the commit builds from the buffer");
@@ -3414,6 +3418,7 @@ impl SupertableWriter {
             graph_ref: None,
             schema: schema_change,
             expected_schema_id: Some(built_against),
+            built_schema: Some(built_under),
             idempotency_token: self.idempotency_token.clone(),
         };
 
@@ -4025,6 +4030,11 @@ impl SupertableWriter {
                 &runtime,
             );
         }
+        #[cfg(test)]
+        bridge_on_runtime(
+            self.inner.pause_at(PausePoint::AppendBeforePublish),
+            &runtime,
+        );
         // A schema that already moved fails this publish, unless the table
         // records its token: those rows are committed. A live commit's
         // uploads started as its pieces were built, so they are waited out
@@ -9200,6 +9210,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
+            built_schema: None,
             idempotency_token: None,
         };
         let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
@@ -11815,6 +11826,7 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
         graph_ref: None,
         schema: None,
         expected_schema_id: None,
+        built_schema: None,
         idempotency_token: None,
     };
     let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
@@ -12377,6 +12389,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
         graph_ref: None,
         schema: None,
         expected_schema_id: None,
+        built_schema: None,
         idempotency_token: None,
     };
     let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
@@ -13390,6 +13403,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
+            built_schema: None,
             idempotency_token: None,
         };
         let base = Arc::new(list_metadata.apply(&manifest));
@@ -14958,6 +14972,13 @@ pub(crate) struct CommitListMetadata {
     /// schema it was not built for and ids are minted by one list at a
     /// time; the caller re-resolves against the winner and retries.
     pub(crate) expected_schema_id: Option<u32>,
+    /// The document at `expected_schema_id`, when the commit carries
+    /// superfiles built under it. A commit that adds no column lands on a
+    /// schema that has only gained nullable columns since (see
+    /// [`TableSchema::extends`]): its superfiles lack those columns, which
+    /// read as null, exactly as a rebuild would have written them. Without
+    /// it, any move is refused.
+    pub(crate) built_schema: Option<Arc<TableSchema>>,
     /// The caller's idempotency token. The commit records it in the list it
     /// publishes, and an attempt whose base already records it publishes
     /// nothing: the rows it names are committed. Never grouped with another
@@ -15039,9 +15060,12 @@ impl CommitListMetadata {
         base: &ManifestSnapshot,
     ) -> Result<(), SupertableCommitError> {
         if let Some(expected) = self.expected_schema_id {
-            let current = base.table_schema().schema_id();
-            if current != expected {
-                return Err(SupertableCommitError::SchemaMoved { expected, current });
+            let current = base.table_schema();
+            if current.schema_id() != expected && !self.lands_on_added_columns(&current) {
+                return Err(SupertableCommitError::SchemaMoved {
+                    expected,
+                    current: current.schema_id(),
+                });
             }
         }
         if let Some(next) = &self.schema
@@ -15053,6 +15077,20 @@ impl CommitListMetadata {
             )));
         }
         Ok(())
+    }
+
+    /// Whether this commit's superfiles may land on `current`, a schema its
+    /// expected one has moved to: they may when the commit adds no column
+    /// itself and `current` only added nullable columns since. A commit
+    /// that adds columns minted their ids from the schema it was built
+    /// under, and a peer that added columns meanwhile minted the same ids,
+    /// so it rebuilds instead.
+    fn lands_on_added_columns(&self, current: &TableSchema) -> bool {
+        self.schema.is_none()
+            && self
+                .built_schema
+                .as_ref()
+                .is_some_and(|built| current.extends(built))
     }
 
     /// Overlay stamped fields onto `base`. `ManifestSnapshot` is not
@@ -16812,7 +16850,7 @@ mod tests {
             .expect("the first append trains the grid");
 
         let early_rows = build_axis_vector_batch_range(rows, dim, 16, 24);
-        let mut early = table.append_writer(&early_rows).expect("shared");
+        let mut early = table.append_writer().expect("shared");
         early.append(&early_rows).expect("mints its ids first");
         table
             .append(&build_axis_vector_batch_range(rows, dim, 8, 16))
@@ -21348,6 +21386,163 @@ mod tests {
         assert_eq!(all_titles(&st).len(), 1);
     }
 
+    // ---- appends that add columns beside appends ----------------------
+
+    /// A batch of one row: `title`, plus `column` holding `value`.
+    fn titled_with(title: &str, column: &str, value: ArrayRef) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("title", DataType::LargeUtf8, false),
+                Field::new(column, value.data_type().clone(), true),
+            ])),
+            vec![Arc::new(LargeStringArray::from(vec![title])), value],
+        )
+        .expect("batch")
+    }
+
+    /// One string value, as a column.
+    fn text(value: &str) -> ArrayRef {
+        Arc::new(LargeStringArray::from(vec![value]))
+    }
+
+    /// `(title, column...)` for every live row, sorted by title, each value
+    /// read as text and `None` for null.
+    fn titles_with(st: &Supertable, columns: &[&str]) -> Vec<Vec<Option<String>>> {
+        let sql = format!(
+            "SELECT title, {} FROM supertable ORDER BY title",
+            columns.join(", ")
+        );
+        let batches = st.reader().expect("reader").query_sql(&sql).expect("query");
+        batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows())
+                    .map(|row| {
+                        (0..batch.num_columns())
+                            .map(|c| {
+                                let column = batch.column(c);
+                                (!column.is_null(row)).then(|| {
+                                    column
+                                        .as_any()
+                                        .downcast_ref::<LargeStringArray>()
+                                        .expect("text column")
+                                        .value(row)
+                                        .to_string()
+                                })
+                            })
+                            .collect()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// An append that adds a column commits while another append, built
+    /// before it, waits to publish: the column add does not wait for it, and
+    /// the waiting append lands on the wider schema without a rebuild, its
+    /// rows reading the new column as null.
+    #[test]
+    fn a_column_add_does_not_rebuild_appends_in_flight() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = table_on_disk(&dir);
+        st.append(&build_title_batch(&["before"])).expect("append");
+        let (built, publish) = st.inner().arm_pause(PausePoint::AppendBeforePublish);
+        let in_flight = {
+            let st = st.clone();
+            thread::spawn(move || st.append(&build_title_batch(&["in flight"])))
+        };
+        built.recv().expect("the append built its superfiles");
+
+        let (added, heard) = mpsc::channel();
+        let adding = {
+            let st = st.clone();
+            thread::spawn(move || {
+                let outcome = st.append(&titled_with("wide", "extra", text("x")));
+                let _ = added.send(());
+                outcome
+            })
+        };
+        let beside = heard.recv_timeout(MUTATION_BESIDE_APPEND_WAIT).is_ok();
+        publish.notify_one();
+        in_flight.join().expect("join").expect("append in flight");
+        adding.join().expect("join").expect("column add");
+
+        assert!(beside, "the column add waited for the append in flight");
+        assert_eq!(
+            st.inner().schema_rebuilds.load(Ordering::Relaxed),
+            0,
+            "the append in flight was rebuilt"
+        );
+        assert_eq!(
+            titles_with(&st, &["extra"]),
+            [
+                vec![Some("before".to_string()), None],
+                vec![Some("in flight".to_string()), None],
+                vec![Some("wide".to_string()), Some("x".to_string())],
+            ]
+        );
+    }
+
+    /// Two appends adding different columns race: the one that publishes
+    /// second rebuilds, because both minted their column's id from the same
+    /// schema, and each value reads back under its own column's name.
+    #[test]
+    fn racing_column_adds_rebuild_once_and_keep_their_columns_apart() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = table_on_disk(&dir);
+        st.append(&build_title_batch(&["before"])).expect("append");
+        let (built, publish) = st.inner().arm_pause(PausePoint::AppendBeforePublish);
+        let first = {
+            let st = st.clone();
+            thread::spawn(move || st.append(&titled_with("a row", "first", text("one"))))
+        };
+        built.recv().expect("the first add built its superfiles");
+        st.append(&titled_with("b row", "second", text("two")))
+            .expect("the second add commits");
+        publish.notify_one();
+        first.join().expect("join").expect("the first add commits");
+
+        assert_eq!(st.inner().schema_rebuilds.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            titles_with(&st, &["first", "second"]),
+            [
+                vec![Some("a row".to_string()), Some("one".to_string()), None],
+                vec![Some("b row".to_string()), None, Some("two".to_string())],
+                vec![Some("before".to_string()), None, None],
+            ]
+        );
+    }
+
+    /// Two appends add the same column in different types: whichever
+    /// publishes second is refused when it rebuilds against the first's.
+    #[test]
+    fn racing_adds_of_one_column_in_two_types_refuse_the_second() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = table_on_disk(&dir);
+        st.append(&build_title_batch(&["before"])).expect("append");
+        let (built, publish) = st.inner().arm_pause(PausePoint::AppendBeforePublish);
+        let first = {
+            let st = st.clone();
+            thread::spawn(move || st.append(&titled_with("a row", "score", text("high"))))
+        };
+        built.recv().expect("the text add built its superfiles");
+        st.append(&titled_with(
+            "b row",
+            "score",
+            Arc::new(Int64Array::from(vec![7])),
+        ))
+        .expect("the integer add commits");
+        publish.notify_one();
+        let refused = first
+            .join()
+            .expect("join")
+            .expect_err("the text add is refused");
+        assert!(
+            refused.to_string().contains("score"),
+            "unexpected refusal: {refused}"
+        );
+    }
+
     // ---- single-writer end-to-end (serial pool) ----------------------
 
     #[test]
@@ -24068,11 +24263,11 @@ supertable:
     where
         F: FnOnce() -> Result<SupertableWriter, BuildError> + Send,
     {
-        let shared = st.append_writer(&row("held")).expect("shared");
+        let shared = st.append_writer().expect("shared");
         thread::scope(|scope| {
             let waiting = scope.spawn(move || exclusive().map(drop));
             let deadline = Instant::now() + Duration::from_secs(10);
-            while st.append_writer(&row("probe")).is_ok() {
+            while st.append_writer().is_ok() {
                 assert!(
                     Instant::now() < deadline,
                     "the exclusive writer never claimed the slot"
@@ -24091,35 +24286,30 @@ supertable:
     fn an_exclusive_writer_waits_for_appends_in_flight_and_turns_new_ones_away() {
         let st = Supertable::create(options_id_title()).expect("create");
 
-        let first = st.append_writer(&row("a")).expect("shared");
-        let second = st.append_writer(&row("b")).expect("appends share the slot");
+        let first = st.append_writer().expect("shared");
+        let second = st.append_writer().expect("appends share the slot");
         drop((first, second));
 
         assert_waits_for_appends_in_flight(&st, || st.writer());
 
         let _exclusive = st.writer().expect("exclusive");
         assert!(matches!(
-            st.append_writer(&row("c")),
+            st.append_writer(),
             Err(BuildError::SupertableInUse)
         ));
         assert!(matches!(st.writer(), Err(BuildError::SupertableInUse)));
     }
 
+    /// An append that adds a column shares the slot with the appends in
+    /// flight: they land on its column without a rebuild.
     #[test]
-    fn an_append_that_adds_a_column_takes_the_exclusive_slot() {
+    fn an_append_that_adds_a_column_shares_the_slot() {
         let st = Supertable::create(options_id_title()).expect("create");
-        let wider = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("title", DataType::LargeUtf8, false),
-                Field::new("extra", DataType::LargeUtf8, true),
-            ])),
-            vec![
-                Arc::new(LargeStringArray::from(vec!["e"])),
-                Arc::new(LargeStringArray::from(vec!["x"])),
-            ],
-        )
-        .expect("wider batch");
-        assert_waits_for_appends_in_flight(&st, || st.append_writer(&wider));
+        let _in_flight = st.append_writer().expect("shared");
+        let wider = st
+            .append_writer()
+            .expect("a column-adding append shares the slot");
+        assert_eq!(wider.kind, SlotKind::Shared);
     }
 
     #[test]
@@ -24536,10 +24726,9 @@ supertable:
     #[test]
     fn the_first_append_to_a_vector_table_is_exclusive() {
         let st = Supertable::create(options_title_emb_sq16(32)).expect("create");
-        let batch = build_axis_vector_batch(8, 32);
-        let _first = st.append_writer(&batch).expect("writer");
+        let _first = st.append_writer().expect("writer");
         assert!(
-            matches!(st.append_writer(&batch), Err(BuildError::SupertableInUse)),
+            matches!(st.append_writer(), Err(BuildError::SupertableInUse)),
             "no grid yet, so the append trains it alone"
         );
     }

@@ -15,6 +15,8 @@
 //! one update or delete, and released via `Drop`.
 
 #[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+#[cfg(test)]
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -295,24 +297,29 @@ pub(super) struct SupertableInner {
     /// before a pass returns and, failing that, when the table goes. See
     /// [`RetiredScratch`].
     pub(super) retired_scratch: RetiredScratch,
-    /// One-shot pauses in compaction's publish; see [`PublishPause`].
+    /// One-shot pauses in this table's commits; see [`PausePoint`].
     #[cfg(test)]
-    pub(super) compaction_publish_pauses: Mutex<HashMap<PublishStep, PublishPause>>,
+    pub(super) test_pauses: Mutex<HashMap<PausePoint, PublishPause>>,
+    /// Appends rebuilt because the schema moved under their build.
+    #[cfg(test)]
+    pub(super) schema_rebuilds: AtomicUsize,
 }
 
-/// Where in compaction's publish a test may pause it: around the in-memory
-/// store of the manifest it just won the pointer swap with.
+/// Where in a commit a test may pause it, so another commit, or a look at
+/// the handle, lands in that window.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum PublishStep {
-    /// The pointer swap is won; the manifest is not yet stored in memory.
-    BeforeStore,
-    /// The manifest is stored in memory; nothing after it has run.
-    AfterStore,
+pub(super) enum PausePoint {
+    /// Compaction won its pointer swap; the manifest is not yet stored in
+    /// memory.
+    CompactionBeforeStore,
+    /// Compaction stored its manifest in memory; nothing after it has run.
+    CompactionAfterStore,
+    /// A shared append built its superfiles and is about to publish them.
+    AppendBeforePublish,
 }
 
-/// A one-shot pause at one [`PublishStep`], for tests that need another
-/// commit, or a look at the handle, to land in that window.
+/// A one-shot pause at one [`PausePoint`].
 #[cfg(test)]
 pub(super) struct PublishPause {
     /// Told when compaction reaches the pause.
@@ -340,21 +347,18 @@ pub(super) enum CompanionSlot {
 }
 
 impl SupertableInner {
-    /// Arm a one-shot pause at `step` of this table's next compaction
-    /// publish. The receiver hears when compaction reaches it; notifying the
+    /// Arm a one-shot pause at `point` of this table's next commit to reach
+    /// it. The receiver hears when the commit gets there; notifying the
     /// returned handle lets it go on.
     #[cfg(test)]
-    pub(super) fn pause_compaction_publish(
-        &self,
-        step: PublishStep,
-    ) -> (Receiver<()>, Arc<Notify>) {
+    pub(super) fn arm_pause(&self, point: PausePoint) -> (Receiver<()>, Arc<Notify>) {
         let (reached, heard) = channel();
         let resume = Arc::new(Notify::new());
-        self.compaction_publish_pauses
+        self.test_pauses
             .lock()
-            .expect("compaction_publish_pauses mutex poisoned")
+            .expect("test_pauses mutex poisoned")
             .insert(
-                step,
+                point,
                 PublishPause {
                     reached,
                     resume: Arc::clone(&resume),
@@ -363,15 +367,14 @@ impl SupertableInner {
         (heard, resume)
     }
 
-    /// Wait at the pause [`Self::pause_compaction_publish`] armed at `step`,
-    /// if any.
+    /// Wait at the pause [`Self::arm_pause`] armed at `point`, if any.
     #[cfg(test)]
-    pub(super) async fn compaction_publish_paused(&self, step: PublishStep) {
+    pub(super) async fn pause_at(&self, point: PausePoint) {
         let pause = self
-            .compaction_publish_pauses
+            .test_pauses
             .lock()
-            .expect("compaction_publish_pauses mutex poisoned")
-            .remove(&step);
+            .expect("test_pauses mutex poisoned")
+            .remove(&point);
         if let Some(pause) = pause {
             // The test may have stopped listening; the pause still holds.
             let _ = pause.reached.send(());
@@ -2477,7 +2480,9 @@ async fn build_handle(
         retired_scratch: RetiredScratch::default(),
         statistics_loading: AsyncMutex::new(()),
         #[cfg(test)]
-        compaction_publish_pauses: Mutex::default(),
+        test_pauses: Mutex::default(),
+        #[cfg(test)]
+        schema_rebuilds: AtomicUsize::default(),
     });
     install_disk_cache_pinning(&inner);
     let st = Supertable { inner };
@@ -7191,6 +7196,7 @@ mod tests {
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
+            built_schema: None,
             idempotency_token: None,
         };
         let no_removals = Vec::new();
@@ -7395,6 +7401,7 @@ mod tests {
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
+            built_schema: None,
             idempotency_token: None,
         };
         let no_removals = Vec::new();
@@ -7476,6 +7483,7 @@ mod tests {
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
+            built_schema: None,
             idempotency_token: None,
         };
         let zero_manifest = hidden
@@ -7682,6 +7690,7 @@ mod tests {
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
+            built_schema: None,
             idempotency_token: None,
         };
         let no_removals = Vec::new();
@@ -7867,6 +7876,7 @@ mod tests {
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
+            built_schema: None,
             idempotency_token: None,
         };
         let hidden_storage = hidden
