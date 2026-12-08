@@ -1458,10 +1458,10 @@ impl core::marker::UnsafeUnpin for infino::GcError
 impl !core::panic::unwind_safe::RefUnwindSafe for infino::GcError
 impl !core::panic::unwind_safe::UnwindSafe for infino::GcError
 pub enum infino::IdempotencyToken<'a>
-pub infino::IdempotencyToken::Key(&'a str)
 pub infino::IdempotencyToken::Fence
 pub infino::IdempotencyToken::Fence::scope: &'a str
 pub infino::IdempotencyToken::Fence::seq: u64
+pub infino::IdempotencyToken::Key(&'a str)
 pub infino::IdempotencyToken::Sequence
 pub infino::IdempotencyToken::Sequence::scope: &'a str
 pub infino::IdempotencyToken::Sequence::seq: u64
