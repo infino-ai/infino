@@ -25,9 +25,12 @@
 
 <p align="center">
   <a href="https://infino.ai/parquet/#try"><b>Try it live</b></a> ·
-  <a href="https://infino.ai/docs">Docs</a> ·
   <a href="#quickstart">Quickstart</a> ·
+  <a href="#search-is-a-sql-table">Search in SQL</a> ·
+  <a href="#built-for-agents">For agents</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#infino-and-lucene">vs Lucene</a> ·
+  <a href="https://infino.ai/docs">Docs</a> ·
   <a href="https://github.com/infino-ai/infino/discussions">Discussions</a>
 </p>
 
@@ -38,19 +41,6 @@
 <p align="center"><sub>Keyword, vector and hybrid search over 45,012 arXiv abstracts in one Parquet table. <a href="https://infino.ai/parquet/#try">Try it in your browser</a>, no install and no account.</sub></p>
 
 > ⭐ **If Infino looks useful, star the repo.** It is how other developers find it, and how you hear about new releases.
-
-<p align="center">
-  <a href="#why-infino">Why Infino</a> ·
-  <a href="#quickstart">Quickstart</a> ·
-  <a href="#search-is-a-sql-table">Search is a SQL table</a> ·
-  <a href="#built-for-agents">Built for agents</a> ·
-  <a href="#benchmarks">Benchmarks</a><br>
-  <a href="#infino-and-lucene">Infino and Lucene</a> ·
-  <a href="#how-it-works">How it works</a> ·
-  <a href="#limitations">Limitations</a> ·
-  <a href="#documentation">Documentation</a> ·
-  <a href="#community">Community</a>
-</p>
 
 ## Why Infino
 
