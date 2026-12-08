@@ -559,8 +559,8 @@ Every knob, and the measurement behind each default, is documented inline in
 Each one is a deliberate trade, and [Tradeoffs](https://infino.ai/docs/tradeoffs) has the
 workaround for each.
 
-- **Updates are delete plus insert**, as in Elasticsearch: an update marks the old row deleted
-  and writes the new one. There are no cross-table transactions, so keep high-rate row
+- **Updates are insert plus delete**, as in Elasticsearch: an update writes the new row and
+  marks the old one deleted. There are no cross-table transactions, so keep high-rate row
   mutations in your OLTP database.
 - **One writer per table per process**, or per replica in Infino Cloud. Several processes can
   write the same table: an atomic swap of the table's manifest orders their commits, and a
