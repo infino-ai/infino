@@ -51,7 +51,7 @@
 
 use std::{
     cmp,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     future::Future,
     slice,
@@ -4227,9 +4227,9 @@ pub(crate) fn exprs_to_scalar_predicates(
 /// Build prune leaves for the `column IN (...)` and same-column
 /// `a = x OR a = y` filters in `filters`. Each yields:
 ///  i)  a `ScalarValueSet` (min/max) leaf — on every column;
-///  ii) plus, on an FTS-indexed column, a `TermPresence{Or}` leaf over the
-///      values' tokens, which prunes on which superfiles hold the term,
-///      unless a value has no token (see [`emit_value_set_leaves`]).
+///  ii) plus, on an FTS-indexed column, a term leaf that keeps only the
+///      superfiles that may hold all of some value's tokens, unless a value
+///      has no token (see [`emit_value_set_leaves`]).
 ///
 /// A `NOT IN`, a non-literal item, a function-wrapped or unknown column,
 /// or a mixed/cross-column `OR` yields no leaf — that filter just isn't
@@ -4301,15 +4301,13 @@ fn collect_value_set_leaves(
 }
 
 /// Push the prune leaves for a recognized `column IN (values)` shape:
-///  - on an FTS-indexed column, a `TermPresence{Or}` bloom over the
-///    values' tokens — `'Orange Juice', 'Pineapple'` → `[juice, orange,
-///    pineapple]`, shared words deduped so a term is probed once;
+///  - on an FTS-indexed column, a term leaf that keeps a superfile only
+///    if it may hold *every* token of *some* value (see
+///    [`value_set_term_leaf`]);
 ///  - always, a `ScalarValueSet` min/max leaf over the raw values.
 ///
-/// The bloom flattens all tokens into one `Or`, so a superfile holding
-/// only `orange` is kept though no value matches; FilterExec verifies.
 /// A value with no token (`'!!'`, or a stopword the column drops) matches
-/// rows the bloom cannot see, so then there is no bloom leaf at all.
+/// rows no term can see, so then there is no term leaf at all.
 fn emit_value_set_leaves(
     column: String,
     values: Vec<ScalarValue>,
@@ -4318,8 +4316,8 @@ fn emit_value_set_leaves(
     out: &mut Vec<PruneLeaf>,
 ) {
     // Per-column analyzer: tokenize the value set with this column's own
-    // tokenizer so the bloom probe matches how it was indexed. A column
-    // `resolve` cannot answer for gets no bloom leaf — probing it with
+    // tokenizer so the term probe matches how it was indexed. A column
+    // `resolve` cannot answer for gets no term leaf — probing it with
     // some other analyzer's tokens could drop a matching superfile.
     // A NULL matches no row, so it needs no term; any other value must be text with a token.
     if let Some(tok) = resolve(&column).filter(|_| fts_cols.contains(column.as_str()))
@@ -4328,17 +4326,60 @@ fn emit_value_set_leaves(
             .filter(|value| !value.is_null())
             .map(scalar_as_str)
             .collect::<Option<Vec<_>>>()
-        && let Some(terms) = unique_tokens(tok.as_ref(), texts)
-        && !terms.is_empty()
+        && let Some(leaf) = value_set_term_leaf(&column, tok.as_ref(), texts)
     {
-        out.push(PruneLeaf::TermPresence {
-            column: column.clone(),
-            terms,
+        out.push(leaf);
+    }
+    // `column` moves into the last leaf — cloned above only for the term leaf.
+    out.push(PruneLeaf::ScalarValueSet { column, values });
+}
+
+/// The term leaf for `column IN (texts)`: an `OR` over the values of the
+/// `AND` of each value's tokens. A row equal to a value holds every one of
+/// its tokens, so a superfile that lacks one token of each value holds no
+/// matching row and is skipped.
+///
+/// One `OR` over every value's tokens would keep any superfile sharing a
+/// single token with any value. For values that split into common pieces
+/// (a uuid's four-hex-digit groups, `user` in `user-1`) that is nearly
+/// every superfile, though none holds a whole value.
+///
+/// When every value is one token the two forms are the same, and the single
+/// `OR` leaf is kept: it is one index lookup, not one per value. `None` when
+/// a value has no token (its rows are invisible to the term index) or the
+/// set is empty.
+fn value_set_term_leaf<'a>(
+    column: &str,
+    tok: &dyn Tokenizer,
+    texts: impl IntoIterator<Item = &'a str>,
+) -> Option<PruneLeaf> {
+    let mut per_value: BTreeSet<Vec<String>> = BTreeSet::new();
+    for text in texts {
+        per_value.insert(unique_tokens(tok, [text])?);
+    }
+    if per_value.is_empty() {
+        return None;
+    }
+    if per_value.iter().all(|terms| terms.len() == 1) {
+        let terms: BTreeSet<String> = per_value.into_iter().flatten().collect();
+        return Some(PruneLeaf::TermPresence {
+            column: column.to_owned(),
+            terms: terms.into_iter().collect(),
             mode: BoolMode::Or,
         });
     }
-    // `column` moves into the last leaf — cloned above only for the bloom.
-    out.push(PruneLeaf::ScalarValueSet { column, values });
+    PruneLeaf::any_of(
+        per_value
+            .into_iter()
+            .map(|terms| {
+                vec![PruneLeaf::TermPresence {
+                    column: column.to_owned(),
+                    terms,
+                    mode: BoolMode::And,
+                }]
+            })
+            .collect(),
+    )
 }
 
 /// Flatten a same-column `OR` of equalities into `(column, values)` — e.g.
@@ -5163,7 +5204,7 @@ pub(crate) mod tests {
             );
             leaves
                 .iter()
-                .any(|l| matches!(l, PruneLeaf::TermPresence { .. }))
+                .any(|l| matches!(l, PruneLeaf::TermPresence { .. } | PruneLeaf::AnyOf(_)))
         };
         assert!(
             !has_bloom(vec![lit("!!"), lit("Foo Bar")]),
@@ -5181,10 +5222,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn or_on_fts_column_also_emits_term_presence_bloom() {
+    fn or_on_fts_column_also_emits_a_term_leaf_per_value() {
         let s = Arc::new(Schema::new(vec![Field::new("title", DataType::Utf8, true)]));
         let fts = HashSet::from(["title"]);
-        // OR form of an FTS-column IN — same bloom + min/max as the IN arm.
+        // OR form of an FTS-column IN — same term + min/max leaves as the IN arm.
         let expr = col("title")
             .eq(lit("Foo Bar"))
             .or(col("title").eq(lit("Bar Baz")));
@@ -5196,18 +5237,47 @@ pub(crate) mod tests {
                 .any(|l| matches!(l, PruneLeaf::ScalarValueSet { .. })),
             "scalar min/max leaf still emitted"
         );
+        let branches = leaves
+            .iter()
+            .find_map(|l| match l {
+                PruneLeaf::AnyOf(branches) => Some(branches),
+                _ => None,
+            })
+            .expect("FTS column also emits an OR of per-value term leaves");
+        let per_value: Vec<(&Vec<String>, BoolMode)> = branches
+            .iter()
+            .map(|branch| match branch.as_slice() {
+                [PruneLeaf::TermPresence { terms, mode, .. }] => (terms, *mode),
+                _ => panic!("one term leaf per value"),
+            })
+            .collect();
+        assert_eq!(
+            per_value,
+            vec![
+                (&vec!["bar".to_string(), "baz".to_string()], BoolMode::And),
+                (&vec!["bar".to_string(), "foo".to_string()], BoolMode::And),
+            ],
+            "a superfile is kept only if it may hold all of one value's tokens"
+        );
+    }
+
+    #[test]
+    fn a_value_set_of_one_token_values_is_one_or_of_its_terms() {
+        // Each value is one token, so the OR of per-value ANDs is the plain OR,
+        // and one leaf asks the index once for every value.
+        let s = Arc::new(Schema::new(vec![Field::new("title", DataType::Utf8, true)]));
+        let fts = HashSet::from(["title"]);
+        let expr = col("title").in_list(vec![lit("Foo"), lit("bar"), lit("FOO")], false);
+        let leaves = exprs_to_value_set_leaves(&[expr], &s, &fts, &standard_resolver);
         let terms = leaves
             .iter()
             .find_map(|l| match l {
                 PruneLeaf::TermPresence { terms, mode, .. } if *mode == BoolMode::Or => Some(terms),
                 _ => None,
             })
-            .expect("FTS column also emits a TermPresence{Or} bloom leaf");
-        assert_eq!(
-            terms,
-            &vec!["bar".to_string(), "baz".to_string(), "foo".to_string()],
-            "tokens deduped (shared `bar`) and sorted"
-        );
+            .expect("one TermPresence{Or} leaf");
+        assert_eq!(terms, &vec!["bar".to_string(), "foo".to_string()]);
+        assert!(!leaves.iter().any(|l| matches!(l, PruneLeaf::AnyOf(_))));
     }
 
     #[test]
