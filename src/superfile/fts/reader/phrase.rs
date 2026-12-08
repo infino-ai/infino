@@ -9,11 +9,12 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::mem::take;
+use std::{iter::once, mem::take};
 
 use bytes::Bytes;
 
 use super::{
+    count_work,
     cursor::{TermCursor, TermMeta},
     metadata::NormTable,
 };
@@ -55,8 +56,9 @@ pub(super) struct PhraseMember {
     /// across blocks, so a block crossing allocates nothing.
     pub(super) group_index: GroupIndex,
     pub(super) group_block: usize,
-    /// Block `tfs_block`'s tfs, decoded without its doc ids, for reading
-    /// candidates by located pair ([`Self::located_positions`]).
+    /// Block `tfs_block`'s tfs, copied from a cursor that holds them or
+    /// decoded without the block's doc ids, for reading candidates by
+    /// located pair ([`Self::located_positions`]).
     tfs: Vec<u32>,
     tfs_block: usize,
 }
@@ -85,19 +87,30 @@ impl PhraseMember {
 }
 
 impl PhraseMember {
-    /// Decode block `block`'s tfs into the member's cache, unless they are
-    /// the ones it holds.
+    /// Fill the member's cache with block `block`'s tfs, unless they are the
+    /// ones it holds: copied from the probe or the walk cursor when either
+    /// holds them, else decoded.
     fn ensure_tfs(&mut self, block: usize) {
         if self.tfs_block == block {
             return;
         }
-        let c = &self.cursor;
-        if !c.predecoded && c.decoded_block == block && c.tf_decoded_block == block {
-            // The walk cursor already holds this block's tfs.
-            self.tfs.clear();
-            self.tfs.extend_from_slice(&c.block_tfs[..c.block_n]);
-        } else {
-            c.block_tfs_into(block, &mut self.tfs);
+        // A batch filter decodes a packed member block's doc ids and tfs
+        // through the probe; the walk cursor holds the tfs of the block it
+        // walked to. Either one already holding `block` is copied, not
+        // decoded again.
+        let holder = [&self.probe, &self.cursor]
+            .into_iter()
+            .find(|c| !c.predecoded && c.decoded_block == block && c.tf_decoded_block == block);
+        match holder {
+            Some(c) => {
+                count_work!(PhraseTfCopy, 1);
+                self.tfs.clear();
+                self.tfs.extend_from_slice(&c.block_tfs[..c.block_n]);
+            }
+            None => {
+                count_work!(PhraseTfDecode, 1);
+                self.cursor.block_tfs_into(block, &mut self.tfs);
+            }
         }
         self.tfs_block = block;
     }
@@ -135,7 +148,10 @@ impl PhraseMember {
                     ))
                 })?;
             self.group_block = block;
+            count_work!(PhraseGroupLocates, 1);
         }
+        count_work!(PhraseRunsDecoded, 1);
+        count_work!(PhraseLanesDecoded, self.tfs[pair]);
         self.group_index
             .run_positions(&self.positions, pair, self.tfs[pair], &mut self.pos_scratch)
             .ok_or_else(|| {
@@ -166,6 +182,7 @@ fn verify_members(
     starts: &mut Vec<u32>,
     mut positions_of: impl FnMut(&mut PhraseMember, usize) -> Result<(), FtsError>,
 ) -> Result<u32, FtsError> {
+    count_work!(PhraseVerifyCalls, 1);
     let anchor = order[0];
     let mut read = member_at[anchor];
     positions_of(&mut members[read], read)?;
@@ -184,7 +201,20 @@ fn verify_members(
         if m != read {
             positions_of(&mut members[m], m)?;
             read = m;
+            count_work!(PhraseLanesPastBound, {
+                let plist = &members[m].pos_scratch;
+                let bound = starts.last().map_or(0, |&s| s.saturating_add(offsets[q]));
+                plist.len() - plist.partition_point(|&p| p <= bound)
+            });
         }
+        count_work!(
+            PhraseStartsAtLastMember,
+            if Some(&q) == order.last() {
+                starts.len()
+            } else {
+                0
+            }
+        );
         let plist = &members[m].pos_scratch;
         let off = offsets[q];
         // Compacted in place without a branch on the outcome, which on a
@@ -201,6 +231,7 @@ fn verify_members(
         }
         starts.truncate(w);
     }
+    count_work!(PhraseVerifiedDocs, !starts.is_empty());
     Ok(starts.len() as u32)
 }
 
@@ -606,6 +637,7 @@ impl PhraseCursor {
                     }
                     let ub = bm25::score_with_dl_norm_k1(self.idf_weight, min_tf, norm.get(s));
                     if ub < bar {
+                        count_work!(PhrasePrefilterDropped, 1);
                         continue;
                     }
                 }
@@ -635,6 +667,7 @@ impl PhraseCursor {
             // A skip into a dense block may hold just the one doc it landed
             // on; the batch needs the whole block.
             d.hold_whole_block();
+            count_work!(PhraseDriverBlocks, 1);
             let first = d.current_doc_id();
             let block_last = d.current_block_last_doc_id();
             self.refill_from = block_last.checked_add(1);
@@ -642,13 +675,15 @@ impl PhraseCursor {
             // smallest member block max over its range scaled to the
             // phrase idf. Under the bar, the block is skipped whole before
             // any of its docs is aligned or its positions read.
-            if bar_norm.is_some() && self.block_max_in_range(first, block_last) < bar {
+            if bar_norm.is_some() && self.block_bound_under(first, block_last, bar, driver) {
+                count_work!(PhraseDriverBlocksBoundSkipped, 1);
                 continue;
             }
             let d = source_cursor(&mut self.members, &mut self.filters, driver, true);
             self.cands.clear();
             self.cands
                 .extend_from_slice(&d.block_doc_ids[d.pos..d.block_n]);
+            count_work!(PhraseCandsFromDriver, self.cands.len());
             self.cand_next = 0;
             // A driving member's candidates sit at their own pair indices in
             // its decoded block; each other member's filter records where it
@@ -661,6 +696,27 @@ impl PhraseCursor {
             }
             if driver < n_members {
                 self.cand_locs[driver].extend((0..self.cands.len() as u32).map(|i| (b, pos0 + i)));
+                // The phrase's tf at a doc is at most the driver's, so the
+                // score at the driver's tf bounds the phrase's: a candidate
+                // under the bar there is dropped before any other source
+                // filters it. Its tfs are the driver's decoded block.
+                if let Some(norm) = bar_norm {
+                    let (cands, locs) = (&mut self.cands, &mut self.cand_locs[driver]);
+                    let lead = &mut self.members[driver];
+                    let mut w = 0usize;
+                    for r in 0..cands.len() {
+                        let (s, (lb, lp)) = (cands[r], locs[r]);
+                        let tf = lead.located_tf(lb as usize, lp as usize);
+                        let keep =
+                            bm25::score_with_dl_norm_k1(self.idf_weight, tf, norm.get(s)) >= bar;
+                        count_work!(PhraseLeadPrefilterDropped, !keep);
+                        cands[w] = s;
+                        locs[w] = (lb, lp);
+                        w += usize::from(keep);
+                    }
+                    cands.truncate(w);
+                    locs.truncate(w);
+                }
             }
             for oi in 1..self.batch_order.len() {
                 if self.cands.is_empty() {
@@ -673,6 +729,13 @@ impl PhraseCursor {
                 };
                 source_cursor(&mut self.members, &mut self.filters, si, false)
                     .retain_contained_located(&mut self.cands, &mut locs, &mut self.kept);
+                #[cfg(any(test, feature = "work-counts"))]
+                match oi {
+                    1 => count_work!(PhraseCandsAfterSource1, self.cands.len()),
+                    2 => count_work!(PhraseCandsAfterSource2, self.cands.len()),
+                    3 => count_work!(PhraseCandsAfterSource3, self.cands.len()),
+                    _ => count_work!(PhraseCandsAfterSource4, self.cands.len()),
+                }
                 match si < n_members {
                     true => self.cand_locs[si] = locs,
                     false => self.filter_locs = locs,
@@ -738,6 +801,35 @@ impl PhraseCursor {
     #[inline]
     pub(super) fn score_current(&self, dl_norm_k1: f32) -> f32 {
         bm25::score_with_dl_norm_k1(self.idf_weight, self.current_tf, dl_norm_k1)
+    }
+
+    /// Whether the phrase's block-level bound over `[range_start,
+    /// range_end]` ([`Self::block_max_in_range`]) is under `bar`, reading
+    /// member `lead`'s bound first and the others only while the minimum
+    /// so far is not already under. The answer is the full bound's: a
+    /// minimum read in any order is the same minimum. The lead's bound is
+    /// its one block's, the cheapest to read.
+    fn block_bound_under(
+        &mut self,
+        range_start: u32,
+        range_end: u32,
+        bar: f32,
+        lead: usize,
+    ) -> bool {
+        if lead >= self.members.len() {
+            return self.block_max_in_range(range_start, range_end) < bar;
+        }
+        let mut min_scaled = f32::INFINITY;
+        let others = (0..self.members.len()).filter(|&m| m != lead);
+        for m in once(lead).chain(others) {
+            let c = &mut self.members[m].cursor;
+            min_scaled =
+                min_scaled.min(c.block_max_in_range(range_start, range_end) / c.idf_weight);
+            if self.idf_weight * min_scaled < bar {
+                return true;
+            }
+        }
+        false
     }
 
     /// Phrase-scaled block-level upper bound over `[range_start,
@@ -977,10 +1069,12 @@ mod tests {
         superfile::{
             fts::{
                 builder::FtsBuilder,
+                posting::BLOCK_LEN,
                 reader::{
-                    BoolMode, FtsReader, OpenOptions, QueryIdf,
+                    BoolMode, FtsReader, OpenOptions, QueryIdf, Work,
                     core::{ClauseLists, on_pool_or_here},
                     cursor::CursorUse,
+                    take_work_counts,
                 },
                 tokenize::Phrase,
             },
@@ -1200,6 +1294,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A ranked phrase walk drops a candidate on the driver's own tf
+    /// before any other member filters it, and skips a block on the
+    /// driver's bound first; the top-k is unchanged, ties included.
+    /// - Every 7th doc: `the movement of the people`, one occurrence, all
+    ///   the same length, so many tie at the k-th score.
+    /// - Every 91st: `the movement the movement`, two occurrences.
+    /// - Every 7th + 3: `movement` four times and no phrase: a high driver
+    ///   tf that never verifies.
+    #[tokio::test]
+    async fn lead_gates_keep_topk_exact() {
+        const N_DOCS: u32 = BLOCK_LEN as u32 * 20;
+        let r = open_positional((0..N_DOCS).map(|d| {
+            match (d % 91, d % 7) {
+                (0, _) => "the movement the movement",
+                (_, 0) => "the movement of the people",
+                (_, 3) => "movement movement movement movement filler",
+                _ => "the people of the town",
+            }
+            .to_string()
+        }));
+        let phrases = phrase(&["the", "movement"]);
+        let clauses = || ClauseLists {
+            should_phrases: &phrases,
+            ..ClauseLists::default()
+        };
+        // k above the match count: the bar stays at negative infinity and
+        // nothing is pruned — the reference.
+        let mut all = r
+            .search_excluding("title", clauses(), N_DOCS as usize + 1, f32::NEG_INFINITY)
+            .await
+            .expect("unpruned");
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let _ = take_work_counts();
+        for k in [1usize, 5, 20, 60, 61, 200] {
+            let pruned = r
+                .search_excluding("title", clauses(), k, f32::NEG_INFINITY)
+                .await
+                .expect("pruned");
+            let want: Vec<_> = all.iter().take(k).map(|h| (h.0, h.1.to_bits())).collect();
+            let got: Vec<_> = pruned.iter().map(|h| (h.0, h.1.to_bits())).collect();
+            assert_eq!(got, want, "k={k}");
+        }
+        assert!(
+            take_work_counts().get(Work::PhraseLeadPrefilterDropped) > 0,
+            "the lead's tf dropped candidates"
+        );
     }
 
     /// The block-batched ranked walk and the doc-at-a-time unranked walk
@@ -1800,6 +1942,87 @@ mod tests {
                 .expect("seek");
         }
         assert_eq!(seen, vec![(0, 2), (2, 1), (4, 3)]);
+    }
+
+    /// The work counters see one phrase walk: one driver block (the rare
+    /// member's ten docs), ten candidates verified, every one a match.
+    #[tokio::test]
+    async fn phrase_work_counters_track_one_driver_block() {
+        const DOCS: u32 = 100;
+        const EVERY: u32 = 10;
+        let r = open_positional((0..DOCS).map(|d| match d % EVERY {
+            0 => "rare common".to_string(),
+            _ => "common filler".to_string(),
+        }));
+        // Reset first: building the cursor already seeks its first match.
+        let _ = take_work_counts();
+        let mut pc = phrase_cursor(&r, &["rare", "common"], CursorUse::Match).await;
+        let mut matches = 0u64;
+        while !pc.is_exhausted() {
+            matches += 1;
+            let next = pc.current_doc_id() + 1;
+            pc.seek_match(next, f32::NEG_INFINITY, None).expect("seek");
+        }
+        let w = take_work_counts();
+        let rare_docs = u64::from(DOCS / EVERY);
+        assert_eq!(matches, rare_docs);
+        assert_eq!(w.get(Work::PhraseDriverBlocks), 1);
+        assert_eq!(w.get(Work::PhraseCandsFromDriver), rare_docs);
+        assert_eq!(w.get(Work::PhraseCandsAfterSource1), rare_docs);
+        assert_eq!(w.get(Work::PhraseVerifyCalls), rare_docs);
+        assert_eq!(w.get(Work::PhraseVerifiedDocs), rare_docs);
+    }
+
+    /// A packed member block the batch filter just decoded is not decoded
+    /// again. The filter decodes doc ids and tfs through the probe, which
+    /// ends the batch on the last member block it reached; reading a
+    /// survivor's positions there copies those tfs. Every block whose
+    /// positions are located has its tfs either copied or decoded, once.
+    /// - 20,000 docs; `mid` in every 20th (packed blocks, one doc with
+    ///   tf 200); `rare mid` in every 500th.
+    #[tokio::test]
+    async fn packed_member_block_tfs_are_decoded_once() {
+        const DOCS: u32 = 20_000;
+        const MID_EVERY: u32 = 20;
+        const RARE_EVERY: u32 = 500;
+        const HIGH_TF_DOC: u32 = 40;
+        const HIGH_TF: usize = 200;
+        let r = open_positional((0..DOCS).map(|d| {
+            if d % RARE_EVERY == 0 {
+                "rare mid".to_string()
+            } else if d == HIGH_TF_DOC {
+                vec!["mid"; HIGH_TF].join(" ")
+            } else if d % MID_EVERY == 0 {
+                "mid filler".to_string()
+            } else {
+                "filler".to_string()
+            }
+        }));
+        let layout = r
+            .term_layout("title", "mid")
+            .await
+            .expect("layout")
+            .expect("mid present");
+        assert!(layout.packed_blocks > 0, "fixture needs packed mid blocks");
+        let _ = take_work_counts();
+        let mut pc = phrase_cursor(&r, &["rare", "mid"], CursorUse::Match).await;
+        let mut matches = 0u32;
+        while !pc.is_exhausted() {
+            matches += 1;
+            let next = pc.current_doc_id() + 1;
+            pc.seek_match(next, f32::NEG_INFINITY, None).expect("seek");
+        }
+        let w = take_work_counts();
+        assert_eq!(matches, DOCS / RARE_EVERY);
+        assert!(
+            w.get(Work::PhraseTfCopy) >= 1,
+            "the probe's block is copied"
+        );
+        assert_eq!(
+            w.get(Work::PhraseTfDecode) + w.get(Work::PhraseTfCopy),
+            w.get(Work::PhraseGroupLocates),
+            "one tf read per located block"
+        );
     }
 
     /// A ranked walk under a finite bar pre-screens each candidate by the

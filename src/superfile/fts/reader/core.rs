@@ -506,7 +506,9 @@ pub(crate) const OR_WINDOW_MIN_TERMS: usize = 3;
 /// falls until WAND can no longer prune and its per-iteration cursor
 /// re-sort becomes pure overhead — so above this `k` MaxScore wins. The
 /// cutoff sits between the common small-`k` page sizes and the rare deep
-/// `k`; large-`k` 2-term ORs stay on MaxScore.
+/// `k`; large-`k` 2-term ORs stay on MaxScore. The same small-`k` cut gates
+/// the two-term split queries (`+a b`, and a union of two comparable terms),
+/// which likewise pay only while the `k`-th score stays high.
 pub(super) const WAND_BMW_2TERM_MAX_K: usize = 128;
 
 /// Route a 2-term OR to WAND+BMW only when one term's posting list is at

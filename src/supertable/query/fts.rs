@@ -991,6 +991,14 @@ pub(crate) async fn index_locations_for(
     terms: &[&str],
     kept: &[Arc<SuperfileEntry>],
 ) -> Result<IndexLocations, QueryError> {
+    // A table without a term index lists nothing: answer before the terms
+    // are copied and sorted for a lookup that would find no index.
+    if manifest.term_index_ref().is_none() {
+        return Ok(Arc::new(LocatedTerms {
+            terms: Vec::new(),
+            by_superfile: HashMap::new(),
+        }));
+    }
     let mut owned: Vec<String> = terms.iter().map(|t| (*t).to_owned()).collect();
     owned.sort_unstable();
     owned.dedup();
