@@ -30,7 +30,8 @@
   <a href="#built-for-agents">For agents</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#infino-and-lucene">vs Lucene</a> ·
-  <a href="https://infino.ai/docs">Docs</a>
+  <a href="https://infino.ai/docs">Docs</a> ·
+  <a href="#community">Community</a>
 </p>
 
 ---
