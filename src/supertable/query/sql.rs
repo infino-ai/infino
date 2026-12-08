@@ -989,7 +989,7 @@ impl SupertableReader {
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| QueryError::InvalidQuery(format!("count_where: {e}")))?;
-        if let Some(counts) = self.count_where_from_index(&predicates)? {
+        if let Some(counts) = self.count_where_from_index(&provider, &predicates)? {
             return Ok(counts);
         }
         // A FILTER clause cannot hold a subquery: a predicate that reads
@@ -1048,10 +1048,16 @@ impl SupertableReader {
     /// as any other predicate. `None` when a predicate is neither answered
     /// so nor one interval on one range-indexed column nor the literal
     /// `true`, or a superfile it keeps has no range index over the column.
-    fn count_where_from_index(&self, predicates: &[Expr]) -> Result<Option<Vec<u64>>, QueryError> {
+    /// `provider` is the caller's [`Self::sql_provider`], so one call builds
+    /// it once.
+    fn count_where_from_index(
+        &self,
+        provider: &SupertableProvider,
+        predicates: &[Expr],
+    ) -> Result<Option<Vec<u64>>, QueryError> {
         // One read of each superfile's deleted rows for every predicate, so
         // the counts agree with each other as one aggregate's would.
-        let provider = op_stats::suppressed(|| self.sql_provider()).reading_tombstones_once();
+        let provider = op_stats::suppressed(|| provider.reading_tombstones_once());
         // Each predicate's count when the statistics give it, else what the
         // index counts it from.
         let mut known = vec![None; predicates.len()];
