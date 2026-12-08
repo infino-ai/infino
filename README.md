@@ -54,18 +54,19 @@
 
 - **2× faster than Lucene.** Each query picks the fastest exact BM25 algorithm for its shape
   (WAND, Block-Max WAND, MaxScore or bitsets), and every one is checked against brute-force BM25.
+- **Vector search faster than Milvus and Pinecone.** 1.1 ms p99 on VectorDBBench, against 2.0 ms
+  for Zilliz Cloud (managed Milvus) and 13.7 ms for Pinecone.
 - **Tested at a trillion rows.** Full-text and SQL search over 1 trillion Wikipedia pageviews,
   straight from object storage.
-- **Search is just SQL.** `bm25_search`, `vector_search` and `hybrid_search` are tables: filter,
-  join and aggregate results in one statement.
+- **Search is just SQL, and lean.** `bm25_search`, `vector_search` and `hybrid_search` are tables:
+  filter, join and aggregate results in one statement. On ClickBench it uses 13× less compute per
+  query than Elasticsearch.
 - **One copy of your data.** The indexes live inside ordinary Parquet files, so DuckDB, pyarrow
   and DataFusion read the same files you search.
 - **Bigger than RAM, straight from S3.** Tables live on S3, GCS, Azure or local disk. Queries
   fetch only the byte ranges they need, and repeats answer from cache in 125 µs.
 - **Nothing to operate.** A library, not a cluster: no daemon, no lock service, and readers never
   wait on writers.
-- **Vector search without the RAM bill.** 1-bit codes paged from object storage, recall@10 of
-  0.992 at 1M rows. HNSW is there when you want it in memory.
 
 ## Quickstart
 
