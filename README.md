@@ -70,7 +70,11 @@
 
 ## Quickstart
 
-[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/infino-ai/infino/blob/main/infino-python/examples/quickstart/01_quickstart.ipynb) to run this in your browser, or:
+Run it in your browser, nothing to install:
+
+<a href="https://colab.research.google.com/github/infino-ai/infino/blob/main/infino-python/examples/quickstart/01_quickstart.ipynb"><img src="https://img.shields.io/badge/Open%20in%20Colab-E36D2C?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Open in Colab" height="36"></a>
+
+Or install it locally:
 
 ```sh
 pip install infino              # or: npm install @infino-ai/infino, cargo add infino
