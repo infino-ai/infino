@@ -48,7 +48,7 @@
   <a href="https://infino.ai/parquet/#try"><img src="docs/assets/readme/playground.gif" alt="Keyword, vector and hybrid search over one Parquet table in the Infino playground" width="800"></a>
 </p>
 
-> ⭐ **Star Infino to follow along: 98 releases in under six months, and every star helps other developers find it.**
+> ⭐ **Star Infino to follow along: 3 releases a week since launch, and every star helps other developers find it.**
 
 ## Why Infino
 
