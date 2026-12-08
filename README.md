@@ -6,7 +6,7 @@
 
 <p align="center">
   No servers. The index is plain Parquet, on object storage or your own disk.<br>
-  <a href="#benchmarks"><b>2× faster than Lucene.</b></a> <b>Tested at a trillion rows.</b>
+  <a href="#benchmarks"><b>2× faster than Lucene.</b></a> Tested at a trillion rows.
 </p>
 
 <p align="center">
