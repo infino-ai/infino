@@ -4050,8 +4050,10 @@ fn scalar_predicates_to_prune_leaves(
 /// keeps is one some bucket keeps; pruning once per run picks the
 /// superfiles a batched count reads, where pruning with each bucket's
 /// filters costs a pass over the manifest per bucket. A histogram's
-/// buckets touch, so they form one run. A bound that is also the other end
-/// (an equality, a `BETWEEN`) is left out, which only widens the interval.
+/// buckets touch, so they form one run. An equality or a `BETWEEN` is read
+/// as its two comparisons ([`bound_comparisons`]), so it bounds the run as
+/// a `>=` and `<=` pair would; were it left out, a histogram written with
+/// them would prune nothing and read every superfile.
 /// `None` when a bucket is not an interval on one column.
 fn hull_filters(buckets: &[RangeBucket], range_cols: &RangeColumns) -> Option<Vec<Vec<Expr>>> {
     let ranges = buckets
@@ -4068,11 +4070,11 @@ fn hull_filters(buckets: &[RangeBucket], range_cols: &RangeColumns) -> Option<Ve
         buckets[bucket]
             .filters
             .iter()
+            .flat_map(bound_comparisons)
             .filter(|filter| {
-                single_range(slice::from_ref(*filter), &first.column, range_cols)
+                single_range(slice::from_ref(filter), &first.column, range_cols)
                     .is_some_and(|(_, _, lo, hi)| keep(lo, hi))
             })
-            .cloned()
             .collect()
     };
     let mut hulls = Vec::new();
@@ -4095,6 +4097,23 @@ fn hull_filters(buckets: &[RangeBucket], range_cols: &RangeColumns) -> Option<Ve
         at = end;
     }
     Some(hulls)
+}
+
+/// `filter` as comparisons that each bound one end: a `BETWEEN` as its
+/// `>=` and `<=`, an equality as the same pair on its one value, anything
+/// else as it is. [`hull_filters`] keeps only filters that bound one end.
+fn bound_comparisons(filter: &Expr) -> Vec<Expr> {
+    match filter {
+        Expr::Between(between) if !between.negated => vec![
+            between.expr.as_ref().clone().gt_eq(between.low.as_ref().clone()),
+            between.expr.as_ref().clone().lt_eq(between.high.as_ref().clone()),
+        ],
+        Expr::BinaryExpr(be) if be.op == Operator::Eq => vec![
+            be.left.as_ref().clone().gt_eq(be.right.as_ref().clone()),
+            be.left.as_ref().clone().lt_eq(be.right.as_ref().clone()),
+        ],
+        _ => vec![filter.clone()],
+    }
 }
 
 /// Every manifest prune leaf a `WHERE` clause yields: scalar min/max for
@@ -5783,6 +5802,81 @@ pub(crate) mod tests {
             .expect("the buckets are counted in one pass");
         assert_eq!(counts, vec![1, 1, 0]);
         assert_eq!(counts, one_at_a_time(&provider_of(&st), &buckets));
+    }
+
+    /// A histogram's buckets prune the manifest as one interval per run of
+    /// touching buckets, however each bucket is written: a `BETWEEN` or an
+    /// equality bounds that interval as a `>=` and `<` pair does, so a
+    /// histogram inside one superfile opens only that superfile.
+    #[test]
+    fn a_histogram_prunes_to_its_superfiles_however_its_buckets_are_written() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st = Supertable::create(
+            time_hits_opts()
+                .with_storage(storage)
+                .with_range_indexes(&["time".to_string()]),
+        )
+        .expect("create");
+        let mut w = st.writer().expect("writer");
+        for hours in [[0, 1], [2, 3], [4, 5]] {
+            w.append(&time_hits_batch(&hours)).expect("append");
+            w.commit().expect("commit");
+        }
+        drop(w);
+        let rt = query_runtime();
+        let time = || col("time");
+        // Each shape's buckets, all inside the middle superfile (hours 2
+        // and 3), and their counts.
+        let shapes: Vec<(&str, Vec<Expr>, Vec<u64>)> = vec![
+            (
+                ">= and <",
+                vec![
+                    time().gt_eq(at_hour(2)).and(time().lt(at_hour(3))),
+                    time().gt_eq(at_hour(3)).and(time().lt(at_hour(4))),
+                ],
+                vec![1, 1],
+            ),
+            (
+                "BETWEEN",
+                vec![
+                    time().between(at_hour(2), at_hour(3)),
+                    time().between(at_hour(3), at_hour(3)),
+                ],
+                vec![2, 1],
+            ),
+            (
+                "=",
+                vec![time().eq(at_hour(2)), time().eq(at_hour(3))],
+                vec![1, 1],
+            ),
+        ];
+        for (shape, predicates, want) in shapes {
+            let provider = provider_of(&st);
+            let buckets: Vec<RangeBucket> = predicates
+                .iter()
+                .map(|predicate| RangeBucket {
+                    name: format!("{predicate}"),
+                    range: Some(
+                        provider
+                            .counted_range(predicate)
+                            .expect("a range on a range-indexed column"),
+                    ),
+                    filters: split_conjunction(predicate).into_iter().cloned().collect(),
+                })
+                .collect();
+            let counts = rt
+                .block_on(provider.batched_range_counts(&buckets))
+                .expect("count")
+                .expect("the buckets are counted in one pass");
+            assert_eq!(counts, want, "{shape}");
+            assert_eq!(
+                opened_superfiles(&provider),
+                1,
+                "{shape}: the buckets keep only the middle superfile"
+            );
+        }
     }
 
     /// A histogram over superfiles of which some have no range index over
