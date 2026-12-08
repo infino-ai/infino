@@ -1,6 +1,6 @@
-# Search in 10 lines of Python
+# Keyword, vector and SQL search over plain Parquet, in 10 lines of Python
 
-Keyword search, search by meaning and SQL, over one table, with no servers to run. This walkthrough
+One table answers all three, with no servers to run. This walkthrough
 builds a small movie search with [Infino](https://github.com/infino-ai/infino) in ten lines, then
 shows what else the same table can do.
 
