@@ -821,6 +821,8 @@ pub(crate) struct ScanShape {
     /// Bytes of each column before compression. A list or struct column is stored as several
     /// parts; bytes are kept per part, in the file's order.
     pub(crate) leaf_bytes: Arc<[u64]>,
+    /// The decoded size of the page-indexed footer this shape was read from.
+    pub(crate) footer_bytes: u64,
 }
 
 impl SuperfileReader {
