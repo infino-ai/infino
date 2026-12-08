@@ -39,7 +39,7 @@
   <a name="try-it"></a>
   <a href="https://infino.ai/parquet/#try"><img src="https://img.shields.io/badge/Try%20it%20online-E36D2C?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Try it online" height="36"></a>
   &nbsp;&nbsp;
-  <a href="https://colab.research.google.com/github/infino-ai/infino/blob/main/infino-python/examples/quickstart/01_quickstart.ipynb"><img src="https://img.shields.io/badge/Open%20in%20Colab-E36D2C?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Open in Colab" height="36"></a>
+  <a href="https://colab.research.google.com/github/infino-ai/infino/blob/main/infino-python/examples/ten_lines/01_search_in_ten_lines.ipynb"><img src="https://img.shields.io/badge/Open%20in%20Colab-E36D2C?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Open in Colab" height="36"></a>
 </p>
 
 <p align="center"><sub>Keyword, vector and hybrid search over 45,012 arXiv abstracts in one Parquet table, live in your browser. Or run the quickstart in Colab and change the code yourself.</sub></p>
@@ -72,7 +72,7 @@
 
 Run it in your browser, nothing to install:
 
-<a href="https://colab.research.google.com/github/infino-ai/infino/blob/main/infino-python/examples/quickstart/01_quickstart.ipynb"><img src="https://img.shields.io/badge/Open%20in%20Colab-E36D2C?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Open in Colab" height="36"></a>
+<a href="https://colab.research.google.com/github/infino-ai/infino/blob/main/infino-python/examples/ten_lines/01_search_in_ten_lines.ipynb"><img src="https://img.shields.io/badge/Open%20in%20Colab-E36D2C?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Open in Colab" height="36"></a>
 
 Or install it locally:
 
@@ -80,59 +80,44 @@ Or install it locally:
 pip install infino sentence-transformers   # or: npm install @infino-ai/infino, cargo add infino
 ```
 
+Ten lines of code, plus six movies of data:
+
 ```python
 import infino, pyarrow as pa
 from sentence_transformers import SentenceTransformer
 
-model = SentenceTransformer("all-MiniLM-L6-v2")  # small: 384 dims, runs on CPU
-embed = lambda text: model.encode(text, normalize_embeddings=True).tolist()
-
-db = infino.connect("memory://")  # or a local path, s3://, gs://
-movies = db.create_table(
-    "movies",
-    pa.schema([("title", pa.large_string()), ("year", pa.int64()), ("genre", pa.large_string()),
-               ("plot", pa.large_string()), ("embedding", pa.list_(pa.float32(), 384))]),
-    infino.IndexSpec().fts("plot").vector("embedding", 384, "cosine"),
-)
-rows = [
-    ("Alien", 1979, "horror", "a crew in deep space is hunted by a deadly creature"),
-    ("Interstellar", 2014, "sci-fi", "astronauts cross a wormhole in space to save humanity"),
-    ("Gravity", 2013, "sci-fi", "an astronaut is stranded in space after debris hits her shuttle"),
-    ("The Martian", 2015, "sci-fi", "an astronaut stranded on mars must survive alone"),
-    ("Jaws", 1975, "horror", "a giant shark hunts swimmers off a beach town"),
-    ("Finding Nemo", 2003, "animation", "a clownfish crosses the ocean to find his son"),
+movies_data = [
+    ("Alien", 1979, "a crew in deep space is hunted by a deadly creature"),
+    ("Interstellar", 2014, "astronauts cross a wormhole in space to save humanity"),
+    ("Gravity", 2013, "an astronaut is stranded in space after debris hits her shuttle"),
+    ("The Martian", 2015, "an astronaut stranded on mars must survive alone"),
+    ("Jaws", 1975, "a giant shark hunts swimmers off a beach town"),
+    ("Finding Nemo", 2003, "a clownfish crosses the ocean to find his son"),
 ]
-movies.append([dict(title=t, year=y, genre=g, plot=p, embedding=embed(p)) for t, y, g, p in rows])
 
-# Keyword search matches words; vector search matches meaning.
-for q in ["lost at sea", "monster on a spaceship"]:
-    kw = movies.bm25_search("plot", q, k=2, projection=["title"]).to_pylist()
-    vec = movies.vector_search("embedding", embed(q), k=2, projection=["title"]).to_pylist()
-    print(q, "| keyword:", [r["title"] for r in kw], "| meaning:", [r["title"] for r in vec])
+embed = SentenceTransformer("all-MiniLM-L6-v2").encode
+db = infino.connect("memory://")
+schema = pa.schema({"plot": pa.large_string(), "vec": pa.list_(pa.float32(), 384)})
+movies = db.create_table("movies", schema, infino.IndexSpec().fts("plot").vector("vec", 384, "cosine"))
+movies.append([{"title": t, "year": y, "plot": p, "vec": embed(p).tolist()} for t, y, p in movies_data])
 
-# Keyword + vector in one call, one fused ranking.
-q = "stranded astronaut"
-hits = movies.hybrid_search("plot", q, "embedding", embed(q), k=3, projection=["title", "year"])
-for hit in hits.to_pylist(): print(hit)
-
-# Search results are a SQL table: filter, group and aggregate them in one statement.
-print(db.query_sql("""
-    SELECT genre, count(*) AS movies, min(year) AS earliest
-    FROM bm25_search('movies', 'plot', 'space hunted stranded', 10)
-    GROUP BY genre ORDER BY movies DESC
-""").to_pylist())
+q = "lost at sea"
+print(movies.hybrid_search("plot", q, "vec", embed(q), k=2, projection=["title"]).to_pylist())
+print(db.query_sql("SELECT title FROM bm25_search('movies', 'plot', 'space', 9) WHERE year > 2000").to_pylist())
 ```
 
 It prints:
 
 ```text
-lost at sea | keyword: [] | meaning: ['Finding Nemo', 'Jaws']
-monster on a spaceship | keyword: ['The Martian', 'Jaws'] | meaning: ['Alien', 'Interstellar']
-{'title': 'The Martian', 'year': 2015}
-{'title': 'Gravity', 'year': 2013}
-{'title': 'Interstellar', 'year': 2014}
-[{'genre': 'sci-fi', 'movies': 3, 'earliest': 2013}, {'genre': 'horror', 'movies': 1, 'earliest': 1979}]
+[{'title': 'Finding Nemo'}, {'title': 'Jaws'}]
+[{'title': 'Interstellar'}, {'title': 'Gravity'}]
 ```
+
+No plot contains the words "lost at sea", yet *Finding Nemo* comes first: the vector index matches
+meaning, and hybrid search fuses it with the keyword ranking. The second query is SQL with a
+search function in the `FROM` clause. The [10-line walkthrough](infino-python/examples/ten_lines/search-in-10-lines.md)
+explains each line and goes further: keyword vs meaning, SQL over search results, and DuckDB
+reading the same files.
 
 Swap `memory://` for an `s3://` bucket and the same code runs against object storage.
 Rust and Node.js examples are in [examples/](examples/) and
