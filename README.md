@@ -35,12 +35,14 @@
 
 ---
 
-[![Keyword, vector and hybrid search over one Parquet table in the Infino playground](docs/assets/readme/playground.gif)](https://infino.ai/parquet/#try)
+<p align="center">
+  <a href="https://infino.ai/parquet/#try"><img src="docs/assets/readme/playground.gif" alt="Keyword, vector and hybrid search over one Parquet table in the Infino playground" width="800"></a>
+</p>
 
 <p align="center">
-  <a href="https://infino.ai/parquet/#try"><img src="https://img.shields.io/badge/%E2%96%B6%20Try%20it%20live-no%20install-E36D2C?style=for-the-badge" alt="Try it live, no install" height="36"></a>
-  &nbsp;
-  <a href="https://colab.research.google.com/github/infino-ai/infino/blob/main/infino-python/examples/quickstart/01_quickstart.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open in Colab" height="36"></a>
+  <a href="https://infino.ai/parquet/#try"><img src="https://img.shields.io/badge/Try%20it%20online-E36D2C?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Try it online" height="36"></a>
+  &nbsp;&nbsp;
+  <a href="https://colab.research.google.com/github/infino-ai/infino/blob/main/infino-python/examples/quickstart/01_quickstart.ipynb"><img src="https://img.shields.io/badge/Open%20in%20Colab-E36D2C?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Open in Colab" height="36"></a>
 </p>
 
 <p align="center"><sub>Keyword, vector and hybrid search over 45,012 arXiv abstracts in one Parquet table, live in your browser. Or run the quickstart in Colab and change the code yourself.</sub></p>
