@@ -77,20 +77,22 @@ Run it in your browser, nothing to install:
 Or install it locally:
 
 ```sh
-pip install infino              # or: npm install @infino-ai/infino, cargo add infino
+pip install infino sentence-transformers   # or: npm install @infino-ai/infino, cargo add infino
 ```
 
 ```python
 import infino, pyarrow as pa
+from sentence_transformers import SentenceTransformer
 
-embed = lambda text: [float(text.count(c)) for c in "abcdefghijklmnop"]  # stand-in model
+model = SentenceTransformer("all-MiniLM-L6-v2")  # small: 384 dims, runs on CPU
+embed = lambda text: model.encode(text, normalize_embeddings=True).tolist()
 
 db = infino.connect("memory://")  # or a local path, s3://, gs://
 movies = db.create_table(
     "movies",
     pa.schema([("title", pa.large_string()), ("year", pa.int64()), ("genre", pa.large_string()),
-               ("plot", pa.large_string()), ("embedding", pa.list_(pa.float32(), 16))]),
-    infino.IndexSpec().fts("plot").vector("embedding", 16, "cosine"),
+               ("plot", pa.large_string()), ("embedding", pa.list_(pa.float32(), 384))]),
+    infino.IndexSpec().fts("plot").vector("embedding", 384, "cosine"),
 )
 rows = [
     ("Alien", 1979, "horror", "a crew in deep space is hunted by a deadly creature"),
