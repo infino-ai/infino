@@ -717,9 +717,22 @@ other. A reader holds an immutable manifest snapshot; a writer builds
 new superfiles and a new manifest independently.
 - **Atomic publication.** A reader sees either the manifest before a
 commit or the manifest after it, never an intermediate state.
-- **Writers.** Appends that keep the table's schema build in parallel and
-publish one at a time; updates, deletes and schema changes take the table's
-writer exclusively, waiting for appends in flight to finish.
+- **Writers.** Appends, updates and deletes run side by side, from any
+number of threads and processes. Within one process, appends build in
+parallel, beside at most one update or delete at a time per table handle,
+and publish one at a time; across processes, the compare-and-swap on the
+manifest pointer orders commits, and one that loses re-stacks its
+superfiles on the winner's manifest and swaps again without rebuilding
+them. A race lost to a writer that published is retried at once and costs
+no retry budget.
+- **Schema and grid.** An append that adds a column runs beside other
+appends: one that adds no column lands on a schema that only gained
+nullable columns since it was built, reading those columns as null; one
+that adds columns rebuilds if another added columns first, since both
+minted ids from the same schema. A vector table's first appends each
+train a cell grid, and all but the first to publish rebuild against that
+one. Schema writes that rename, drop or retype a column take the table's
+writer exclusively and wait for the writes in flight.
 - **Separate pools.** Query fan-out and superfile builds use separate
 worker pools, so background writes do not starve foreground reads.
 
@@ -727,7 +740,8 @@ worker pools, so background writes do not starve foreground reads.
 
 - Superfiles are immutable; updates are expressed by publishing a new
 manifest over different superfiles.
-- Within one process, commits to a table publish one at a time;
-appends that keep the schema build in parallel before publishing.
+- Within one process, commits to a table publish one at a time, and the
+handle's in-memory manifest only ever moves forward; writes build in
+parallel before publishing.
 - Full-text and vector search are distinct query paths; combined
 relevance scoring is left to the caller.

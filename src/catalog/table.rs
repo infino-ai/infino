@@ -920,11 +920,11 @@ impl Supertable {
     ///   vector search.
     /// - Columns are matched by name, like `append`. Unlike `append`, a column the
     ///   table doesn't have is refused: hydrate doesn't grow the schema.
-    /// - Takes the table's writer slot for the whole load. It first waits for
-    ///   the appends, updates and deletes already in flight to commit, turning
-    ///   new ones away; another hydrate or schema change holding the slot
-    ///   fails it with [`InfinoError::Conflict`], as does any write while it
-    ///   holds it.
+    /// - Runs beside appends, updates, deletes and other loads on the table,
+    ///   as an append does. A schema change that renames, drops or retypes a
+    ///   column holding the table fails it with [`InfinoError::Conflict`]; a
+    ///   column an append adds during the load reads as null in the rows it
+    ///   loaded.
     /// - Not atomic: superfiles commit in waves to bound memory, so an error part
     ///   way leaves the waves already committed. Don't retry on the same table
     ///   (that adds those rows again); drop it and hydrate again.

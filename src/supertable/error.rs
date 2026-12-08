@@ -269,7 +269,7 @@ impl BuildError {
     /// compare-and-set race, so reissuing against fresh state can succeed.
     pub(crate) fn is_conflict(&self) -> bool {
         match self {
-            // Another writer holds this table's single writer slot: the same
+            // An exclusive writer holds this table's writer slot: the same
             // retry-after-the-other-writer answer as a lost commit race.
             BuildError::WriteContention | BuildError::SupertableInUse => true,
             // The schema moved under this build: rebuilding against the
