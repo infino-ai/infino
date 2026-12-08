@@ -130,7 +130,7 @@ use crate::{
             reader::{ColumnLengthStats, TopKEntry, finish_head, select_head},
             short::{SHORT_MAX_DF, encode_short},
             sorted_merge::{SortedInput, merge_column},
-            tokenize::{PatternTokenizer, StandardTokenizer, Tokenizer},
+            tokenize::{PatternTokenizer, SplitByNonAlphaTokenizer, StandardTokenizer, Tokenizer},
         },
         id_space::FtsDocId,
     },
@@ -2439,6 +2439,11 @@ impl FtsBuilder {
             .as_ref()
             .as_any()
             .downcast_ref::<PatternTokenizer>();
+        // `split_by_non_alpha` drops no token either.
+        let split_tok = tokenizer
+            .as_ref()
+            .as_any()
+            .downcast_ref::<SplitByNonAlphaTokenizer>();
         let positional = self.columns[col_idx].positions;
         let lane_mode = self.lane_mode;
         let mut tokens_in_doc: u64 = 0;
@@ -2488,6 +2493,8 @@ impl FtsBuilder {
                     chain.tokenize_each_inline(text, &mut on_token);
                 } else if let Some(pattern) = pattern_tok {
                     pattern.tokenize_each_inline(text, &mut on_token);
+                } else if let Some(split) = split_tok {
+                    split.tokenize_each_inline(text, &mut on_token);
                 } else {
                     tokenizer.tokenize_each(text, &mut on_token);
                 }
@@ -2575,6 +2582,12 @@ impl FtsBuilder {
                 } else if let Some(pattern) = pattern_tok {
                     // No token is dropped, so the token count is the position.
                     pattern.tokenize_each_inline(text, |tok| {
+                        record(tok, tokens_in_doc);
+                        tokens_in_doc += 1;
+                    });
+                } else if let Some(split) = split_tok {
+                    // No token is dropped here either.
+                    split.tokenize_each_inline(text, |tok| {
                         record(tok, tokens_in_doc);
                         tokens_in_doc += 1;
                     });

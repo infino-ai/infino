@@ -91,7 +91,8 @@ impl FtsField {
     }
 
     /// Set the column's base tokenizer: `"standard"` (the default),
-    /// `"keyword"` or `"pattern"`. `create_table` refuses any other name.
+    /// `"keyword"`, `"pattern"` or `"split_by_non_alpha"`. `create_table`
+    /// refuses any other name.
     ///
     /// `keyword` indexes each value as one term, exactly as written. It
     /// does not split, lowercase or trim, so `Foo`, `foo` and `foo.` are
@@ -111,6 +112,17 @@ impl FtsField {
     /// in Lucene; an append with a run over 32,766 bytes is refused with
     /// [`SchemaError::PatternTermTooLong`](crate::SchemaError::PatternTermTooLong).
     /// It takes no stopwords or stemmer, and no other pattern setting.
+    ///
+    /// `split_by_non_alpha` is for log text. It splits at every ASCII
+    /// character outside `[A-Za-z0-9]`, underscore included, and lowercases
+    /// ASCII letters, as ClickHouse's `splitByNonAlpha` tokenizer with a
+    /// `lower` preprocessor. So `send_email`, `email.sent`, `/v1/email` and
+    /// `email=x` all hold the term `email`, which `standard` and `pattern`
+    /// keep inside `send_email`. A non-ASCII character stays inside its
+    /// term and keeps its case (but for the Kelvin sign, which lowercases
+    /// to `k`): `Café` is `café`, `CAFÉ` is `cafÉ`. A run longer than 255
+    /// characters is cut into pieces, as `standard` cuts one. It takes no
+    /// stopwords or stemmer.
     pub fn analyzer(mut self, name: impl Into<String>) -> Self {
         let name = name.into();
         match Analyzer::from_name(&name) {
@@ -530,17 +542,19 @@ impl IndexSpec {
     }
 
     /// Refuses an FTS column that names an unknown analyzer, or a
-    /// `keyword` or `pattern` column with stopwords or a stemmer. Every
+    /// `keyword`, `pattern` or `split_by_non_alpha` column with stopwords
+    /// or a stemmer. Every
     /// path that builds a table from a spec runs this first.
     pub(crate) fn check_analyzers(&self) -> Result<(), InfinoError> {
         for f in &self.fts {
             if let Some(name) = &f.unknown_analyzer {
                 return Err(InfinoError::Config(format!(
                     "FTS column {:?}: unsupported analyzer {name:?}; the analyzers are \
-                     {STANDARD_TOKENIZER:?}, {:?} and {:?}",
+                     {STANDARD_TOKENIZER:?}, {:?}, {:?} and {:?}",
                     f.column,
                     Analyzer::Keyword.as_str(),
-                    Analyzer::Pattern.as_str()
+                    Analyzer::Pattern.as_str(),
+                    Analyzer::SplitByNonAlpha.as_str()
                 )));
             }
             check_chain(f.analyzer, f.stopwords, f.stemmer).map_err(|reason| {

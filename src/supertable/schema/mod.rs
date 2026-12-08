@@ -1207,6 +1207,27 @@ mod tests {
         assert!(err.contains("pattern"), "{err}");
     }
 
+    /// A `split_by_non_alpha` index round-trips by name and refuses a
+    /// filter when read, as `pattern` does.
+    #[test]
+    fn a_split_by_non_alpha_column_round_trips_by_name() {
+        let (user, _, _) = indexed();
+        let fts = vec![FtsConfig::new("title").analyzer(Analyzer::SplitByNonAlpha)];
+        let ts = TableSchema::from_options(&user, &fts, &[]);
+        let json = ts.to_json();
+        assert_eq!(json["fields"][0]["index"]["analyzer"], "split_by_non_alpha");
+        let back = TableSchema::from_json(&json).expect("decode");
+        assert_eq!(back, ts);
+        assert_eq!(
+            back.fts_tokenizer_for("title").expect("indexed").name(),
+            "split_by_non_alpha"
+        );
+        let mut filtered = json.clone();
+        filtered["fields"][0]["index"]["stopwords"] = Value::from("english");
+        let err = TableSchema::from_json(&filtered).expect_err("a filtered index");
+        assert!(err.contains("split_by_non_alpha"), "{err}");
+    }
+
     #[test]
     fn a_document_missing_its_counters_or_with_an_unknown_index_is_refused() {
         let (user, fts, vectors) = indexed();

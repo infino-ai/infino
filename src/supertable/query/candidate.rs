@@ -47,7 +47,10 @@
 //! head or tail of a longer indexed term and is widened, per superfile,
 //! to every term that starts with / ends with / contains it. Which edges
 //! count as closed, and which open tokens can be used at all, follows the
-//! `standard` word rules — see `hard_separator` and `admits`. `ILIKE` is bounded the same way for
+//! `standard` word rules — see `hard_separator` and `admits` — or, on a
+//! `split_by_non_alpha` column, its simpler rule that every ASCII
+//! character outside `[A-Za-z0-9]` closes a token (`non_alpha_separator`).
+//! Other analyzers are not bounded. `ILIKE` is bounded the same way for
 //! ASCII tokens: Arrow folds case under Unicode simple case folding, so
 //! a matching row may spell `s` as `ſ` and `k` as `K`, and the expansion
 //! compares dictionary terms with those folded back (`fold_term`). Tokens
@@ -57,7 +60,8 @@
 //! ## The exact shape
 //!
 //! One `LIKE` shape skips pass 2 entirely: `col ILIKE '%word%'` on a
-//! `standard` column, where `word` is one whole ASCII token, and any `AND`
+//! `standard` or `split_by_non_alpha` column, where `word` is one whole
+//! ASCII token, and any `AND`
 //! / `OR` of such filters. The dictionary decides their rows (see
 //! [`exact_contains`] and [`ExactFilter`]), the provider reports them
 //! `Exact`, and the scan selects exactly those rows — every other shape
@@ -74,7 +78,13 @@
 //! dotted capital I, which the walk marks doubtful. A word longer than the
 //! tokenizer's cut is indexed in pieces, and a match across a cut is marked
 //! doubtful too. Doubtful rows are checked against their text; every other
-//! row is decided by the dictionary. What the rule leaves out needs the
+//! row is decided by the dictionary. On a `split_by_non_alpha` column the
+//! one-token condition means `f` is ASCII letters and digits, which are
+//! token characters, as are `ſ` and the Kelvin sign, so the same holds: the
+//! analyzer lowercases `A`-`Z` and the Kelvin sign as `standard` does and
+//! keeps every other character, `ſ` included, which the walk folds back.
+//! A dotted capital I stays `İ` in its term, which Arrow does not match
+//! against `i` either. What the rule leaves out needs the
 //! text: an anchored `f%` or `%f` (the dictionary does not know which word
 //! starts or ends a value, nor the punctuation beside it), case-sensitive
 //! `LIKE` (terms are lowercased), `_` and several literals (order and
@@ -126,7 +136,10 @@ use crate::{
                 BoolMode, ContainsRows, FetchedTermMemo, LONG_S_ASCII, MatchWork, QueryDict,
                 TermPattern,
             },
-            tokenize::{KEYWORD_TOKENIZER, MAX_TOKEN_CHARS, STANDARD_TOKENIZER, Tokenizer},
+            tokenize::{
+                KEYWORD_TOKENIZER, MAX_TOKEN_CHARS, SPLIT_BY_NON_ALPHA_TOKENIZER,
+                STANDARD_TOKENIZER, Tokenizer,
+            },
         },
         id_space::{Admitted, blob_id_bitmap, row_bitmap},
         range::{KeyKind, float_key, signed_key, unsigned_key},
@@ -1702,8 +1715,9 @@ struct LikeParts<'a> {
 /// Parse `like` for the index, or `None` for a leaf it cannot bound:
 /// `NOT LIKE` (no term set bounds an exclusion), a non-column or
 /// non-literal operand, a non-FTS column, an escape other than `\`, a
-/// column whose analysis is not plain `standard` (see
-/// [`is_plain_standard`]), or a pattern the executor rejects.
+/// column whose analysis is neither plain `standard` nor
+/// `split_by_non_alpha` (see [`like_bounded_by`]), or a pattern the
+/// executor rejects.
 fn like_parts<'a>(
     like: &'a Like,
     fts_cols: &HashSet<&str>,
@@ -1721,7 +1735,7 @@ fn like_parts<'a>(
     }
     let pattern = like_fragments(scalar_str(v)?)?;
     let tok = resolve(&c.name)?;
-    if !is_plain_standard(tok.as_ref()) {
+    if !like_bounded_by(tok.as_ref()) {
         return None;
     }
     Some(LikeParts {
@@ -1768,7 +1782,7 @@ pub(crate) struct ExactText {
 ///
 /// Exact only when all of these hold:
 ///  - `ILIKE`, not `NOT ILIKE` or case-sensitive `LIKE`;
-///  - a bare FTS column indexed by `standard`;
+///  - a bare FTS column indexed by `standard` or `split_by_non_alpha`;
 ///  - the pattern is `%f%` with one literal `f` and no `_`;
 ///  - `f` is ASCII and tokenizes to exactly one token, `f` lowercased.
 ///
@@ -2149,8 +2163,13 @@ impl Fragment {
             .collect();
         // A cut piece, or the piece its cut edge runs into.
         let beside_cut = |i: usize| cut_piece[i] || (i > 0 && cut_piece[i - 1]);
-        let left_closed = self.at_start || self.text.chars().next().is_some_and(hard_separator);
-        let right_closed = self.at_end || self.text.chars().next_back().is_some_and(hard_separator);
+        let separator: fn(char) -> bool = if tok.name() == SPLIT_BY_NON_ALPHA_TOKENIZER {
+            non_alpha_separator
+        } else {
+            hard_separator
+        };
+        let left_closed = self.at_start || self.text.chars().next().is_some_and(separator);
+        let right_closed = self.at_end || self.text.chars().next_back().is_some_and(separator);
         texts
             .into_iter()
             .enumerate()
@@ -2231,6 +2250,24 @@ fn like_fragments(pattern: &str) -> Option<LikePattern> {
 /// the name comparison excludes it.
 fn is_plain_standard(tok: &dyn Tokenizer) -> bool {
     tok.name() == STANDARD_TOKENIZER
+}
+
+/// Whether the dictionary bounds a `LIKE` on a column `tok` analyzes:
+/// plain `standard`, whose word rules [`hard_separator`] encodes, and
+/// `split_by_non_alpha`, whose rule is simpler (see
+/// [`non_alpha_separator`]). Both fold every ASCII letter, and a term of
+/// either never holds the Kelvin sign, which the `ILIKE` walk relies on.
+/// A stemmed or stopworded chain changes terms, `keyword` keeps whole
+/// values and `pattern` keeps `_` inside words by rules not encoded here.
+fn like_bounded_by(tok: &dyn Tokenizer) -> bool {
+    is_plain_standard(tok) || tok.name() == SPLIT_BY_NON_ALPHA_TOKENIZER
+}
+
+/// A character that ends a `split_by_non_alpha` token wherever it
+/// appears: every ASCII character outside `[A-Za-z0-9]`. There are no
+/// joiners, and every non-ASCII character belongs to a token.
+fn non_alpha_separator(c: char) -> bool {
+    c.is_ascii() && !c.is_ascii_alphanumeric()
 }
 
 /// A character that ends a token wherever it appears, so a token next
@@ -2437,7 +2474,7 @@ mod tests {
             builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
             fts::{
                 analysis::{Analyzer, Stemmer, Stopwords, chain_tokenizer},
-                tokenize::{STANDARD_TOKENIZER, StandardTokenizer},
+                tokenize::{STANDARD_TOKENIZER, SplitByNonAlphaTokenizer, StandardTokenizer},
             },
             vector::layout::VectorLayout,
         },
@@ -2983,6 +3020,70 @@ mod tests {
     /// Resolver for the Unicode-aware analyzer.
     fn standard_resolver(_col: &str) -> Option<Arc<dyn Tokenizer>> {
         Some(Arc::new(StandardTokenizer))
+    }
+
+    fn split_resolver(_col: &str) -> Option<Arc<dyn Tokenizer>> {
+        Some(Arc::new(SplitByNonAlphaTokenizer))
+    }
+
+    fn split_plan(expr: Expr) -> CandidatePlan {
+        CandidatePlan::from_filters(
+            &[expr],
+            &fts_cols(),
+            &RangeColumns::new(),
+            &split_resolver,
+            &|_| None,
+        )
+    }
+
+    /// On a `split_by_non_alpha` column every ASCII non-alphanumeric closes
+    /// a token, `_` and the `standard` joiners included, so the same
+    /// fragments bound more tightly than under `standard`.
+    #[test]
+    fn like_on_a_split_by_non_alpha_column_closes_tokens_at_every_ascii_separator() {
+        assert_eq!(
+            split_plan(col("title").like(lit("%send\\_email%"))),
+            terms_like(vec![
+                like_token("send", true, false),
+                like_token("email", false, true)
+            ])
+        );
+        assert_eq!(
+            split_plan(col("title").like(lit("%don'%"))),
+            terms_like(vec![like_token("don", true, false)])
+        );
+        assert_eq!(
+            split_plan(col("title").like(lit("%.fox %"))),
+            terms_all(&["fox"])
+        );
+        assert_eq!(
+            split_plan(col("title").ilike(lit("conn%"))),
+            terms_ilike(vec![like_token("conn", false, true)])
+        );
+        // A non-ASCII character is a token character, not a separator.
+        assert_eq!(
+            split_plan(col("title").like(lit("%café%"))),
+            terms_like(vec![like_token("café", true, true)])
+        );
+    }
+
+    /// The exact `ILIKE '%word%'` shape applies on a `split_by_non_alpha`
+    /// column to a needle of letters and digits; one holding `_` or another
+    /// separator is two tokens there and stays a verified bound.
+    #[test]
+    fn exact_contains_on_a_split_by_non_alpha_column_takes_letters_and_digits() {
+        let exact_split = |pattern: &str| {
+            exact_contains(
+                &col("title").ilike(lit(pattern)),
+                &fts_cols(),
+                &split_resolver,
+            )
+        };
+        assert_eq!(exact_split("%EMAIL%"), needle("email"));
+        assert_eq!(exact_split("%k8s%"), needle("k8s"));
+        for rejected in ["%send\\_email%", "%don't%", "%3.5%", "email%", "%café%"] {
+            assert_eq!(exact_split(rejected), None, "{rejected}");
+        }
     }
 
     fn like_token(text: &str, open_left: bool, open_right: bool) -> LikeToken {

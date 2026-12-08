@@ -930,7 +930,8 @@ pub struct FtsColumnConfig {
     #[serde(default)]
     pub field_id: Option<u32>,
     /// Base tokenizer name. Absent means `"standard"`; `"standard"`,
-    /// `"keyword"` and `"pattern"` open; any other name refuses the file
+    /// `"keyword"`, `"pattern"` and `"split_by_non_alpha"` open; any other
+    /// name refuses the file
     /// (see `check_recorded_tokenizer`).
     #[serde(default)]
     pub tokenizer: Option<String>,

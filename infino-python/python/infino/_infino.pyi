@@ -253,7 +253,11 @@ class IndexSpec:
     # whole term, case and all; `"pattern"` splits at every run of
     # characters outside [A-Za-z0-9_] and lowercases, as Lucene's pattern
     # tokenizer with its default `\W+` does, so `www.Example.com` is `www`,
-    # `example`, `com`. `keyword` and `pattern` take no stopwords or stemmer.
+    # `example`, `com`; `"split_by_non_alpha"`, for log text, splits at every
+    # ASCII character outside [A-Za-z0-9], underscore included, and
+    # lowercases ASCII letters, as ClickHouse's `splitByNonAlpha` does, so
+    # `send_email` holds `email`. `keyword`, `pattern` and
+    # `split_by_non_alpha` take no stopwords or stemmer.
     # The three analysis options are keyword-only and come after `b`, so
     # existing positional calls keep their meaning.
     def fts(

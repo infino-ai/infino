@@ -56,11 +56,14 @@
 //! the scan leaves the predicate to DataFusion, which calls the function on
 //! each row.
 //!
-//! ## A `pattern` column
+//! ## A `pattern` or `split_by_non_alpha` column
 //!
 //! On a column indexed by `pattern`, the value and the query are both split
 //! by `pattern` instead, so `text_match(host, 'google')` holds for
-//! `www.google.com`, as a search on that column does. The column's analyzer
+//! `www.google.com`, as a search on that column does. A `split_by_non_alpha`
+//! column is split by `split_by_non_alpha` the same way, so
+//! `text_match(body, 'email')` holds for `send_email`. What follows says
+//! `pattern`; it holds for both. The column's analyzer
 //! is bound into the call when the statement is analyzed ([`BindTextMatch`]):
 //! the call's column is followed down the plan to the table it is read from
 //! (a table's scan, or a search function's rows), and the call is replaced
@@ -104,7 +107,10 @@ use crate::{
     superfile::fts::{
         analysis::Analyzer,
         reader::BoolMode,
-        tokenize::{PatternTokenizer, Phrase, StandardTokenizer, Tokenizer, quoted_phrase},
+        tokenize::{
+            PatternTokenizer, Phrase, SplitByNonAlphaTokenizer, StandardTokenizer, Tokenizer,
+            quoted_phrase,
+        },
     },
     supertable::query::{exec::common::searched_reader, provider::SupertableProvider},
 };
@@ -145,10 +151,12 @@ impl TextMatchMode {
 }
 
 /// The analyzer `text_match` splits a column's values and its query by:
-/// `pattern` on a `pattern` column, `standard` on any other.
+/// `pattern` on a `pattern` column, `split_by_non_alpha` on a
+/// `split_by_non_alpha` column, `standard` on any other.
 pub(crate) fn text_match_analyzer(column: Analyzer) -> Analyzer {
     match column {
         Analyzer::Pattern => Analyzer::Pattern,
+        Analyzer::SplitByNonAlpha => Analyzer::SplitByNonAlpha,
         _ => Analyzer::Standard,
     }
 }
@@ -158,12 +166,14 @@ pub(crate) fn text_match_analyzer(column: Analyzer) -> Analyzer {
 enum TextTokenizer {
     Standard(StandardTokenizer),
     Pattern(PatternTokenizer),
+    SplitByNonAlpha(SplitByNonAlphaTokenizer),
 }
 
 impl TextTokenizer {
     fn of(analyzer: Analyzer) -> Self {
         match text_match_analyzer(analyzer) {
             Analyzer::Pattern => Self::Pattern(PatternTokenizer),
+            Analyzer::SplitByNonAlpha => Self::SplitByNonAlpha(SplitByNonAlphaTokenizer),
             _ => Self::Standard(StandardTokenizer::new()),
         }
     }
@@ -172,6 +182,7 @@ impl TextTokenizer {
         match self {
             Self::Standard(tokenizer) => tokenizer.tokenize_each_inline(text, f),
             Self::Pattern(tokenizer) => tokenizer.tokenize_each_inline(text, f),
+            Self::SplitByNonAlpha(tokenizer) => tokenizer.tokenize_each_inline(text, f),
         }
     }
 
@@ -179,6 +190,7 @@ impl TextTokenizer {
         match self {
             Self::Standard(tokenizer) => tokenizer,
             Self::Pattern(tokenizer) => tokenizer,
+            Self::SplitByNonAlpha(tokenizer) => tokenizer,
         }
     }
 }

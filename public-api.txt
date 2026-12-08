@@ -1324,6 +1324,7 @@ impl core::panic::unwind_safe::UnwindSafe for infino::hosted::Validation
 #[non_exhaustive] pub enum infino::Analyzer
 pub infino::Analyzer::Keyword
 pub infino::Analyzer::Pattern
+pub infino::Analyzer::SplitByNonAlpha
 pub infino::Analyzer::Standard
 impl core::clone::Clone for infino::Analyzer
 pub fn infino::Analyzer::clone(&self) -> Self
