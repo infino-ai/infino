@@ -104,6 +104,12 @@ rows = [
 ]
 movies.append([dict(title=t, year=y, genre=g, plot=p, embedding=embed(p)) for t, y, g, p in rows])
 
+# Keyword search matches words; vector search matches meaning.
+for q in ["lost at sea", "monster on a spaceship"]:
+    kw = movies.bm25_search("plot", q, k=2, projection=["title"]).to_pylist()
+    vec = movies.vector_search("embedding", embed(q), k=2, projection=["title"]).to_pylist()
+    print(q, "| keyword:", [r["title"] for r in kw], "| meaning:", [r["title"] for r in vec])
+
 # Keyword + vector in one call, one fused ranking.
 q = "stranded astronaut"
 hits = movies.hybrid_search("plot", q, "embedding", embed(q), k=3, projection=["title", "year"])
@@ -120,6 +126,8 @@ print(db.query_sql("""
 It prints:
 
 ```text
+lost at sea | keyword: [] | meaning: ['Finding Nemo', 'Jaws']
+monster on a spaceship | keyword: ['The Martian', 'Jaws'] | meaning: ['Alien', 'Interstellar']
 {'title': 'The Martian', 'year': 2015}
 {'title': 'Gravity', 'year': 2013}
 {'title': 'Interstellar', 'year': 2014}
