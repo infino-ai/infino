@@ -37,7 +37,13 @@
 
 [![Keyword, vector and hybrid search over one Parquet table in the Infino playground](docs/assets/readme/playground.gif)](https://infino.ai/parquet/#try)
 
-<p align="center"><sub>Keyword, vector and hybrid search over 45,012 arXiv abstracts in one Parquet table. <a href="https://infino.ai/parquet/#try">Try it in your browser</a>, no install and no account.</sub></p>
+<p align="center">
+  <a href="https://infino.ai/parquet/#try"><img src="https://img.shields.io/badge/%E2%96%B6%20Try%20it%20live-no%20install-E36D2C?style=for-the-badge" alt="Try it live, no install" height="36"></a>
+  &nbsp;
+  <a href="https://colab.research.google.com/github/infino-ai/infino/blob/main/infino-python/examples/quickstart/01_quickstart.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open in Colab" height="36"></a>
+</p>
+
+<p align="center"><sub>Keyword, vector and hybrid search over 45,012 arXiv abstracts in one Parquet table, live in your browser. Or run the quickstart in Colab and change the code yourself.</sub></p>
 
 > ⭐ **If Infino looks useful, star the repo.** It is how other developers find it, and how you hear about new releases.
 
@@ -57,6 +63,8 @@
   at 1M rows. HNSW and flat modes are there when you want them.
 
 ## Quickstart
+
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/infino-ai/infino/blob/main/infino-python/examples/quickstart/01_quickstart.ipynb) to run this in your browser, or:
 
 ```sh
 pip install infino              # or: npm install @infino-ai/infino, cargo add infino
