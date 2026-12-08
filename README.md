@@ -77,7 +77,8 @@ Run it in your browser, nothing to install:
 Or install it locally:
 
 ```sh
-pip install infino sentence-transformers   # or: npm install @infino-ai/infino, cargo add infino
+pip install infino sentence-transformers                # or: npm install @infino-ai/infino, cargo add infino
+claude mcp add infino -- npx -y @infino-ai/mcp-server  # or as an MCP server for Claude Code, Cursor, VS Code
 ```
 
 Ten lines of code, plus six movies of data:
