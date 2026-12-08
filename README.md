@@ -48,7 +48,7 @@
   <a href="https://infino.ai/parquet/#try"><img src="docs/assets/readme/playground.gif" alt="Keyword, vector and hybrid search over one Parquet table in the Infino playground" width="800"></a>
 </p>
 
-> ⭐ **If Infino looks useful, star the repo.** It is how other developers find it, and how you hear about new releases.
+> ⭐ **Star Infino to follow along: 98 releases in under six months, and every star helps other developers find it.**
 
 ## Why Infino
 
