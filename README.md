@@ -140,11 +140,20 @@ Rust and Node.js examples are in [examples/](examples/) and
 
 ## Search is a SQL table
 
-Take the question *"how many errors last night mention 'disk full' or look like a capacity
-incident, which service had them, and which team owns it?"* It needs a keyword search, a
-semantic search, two filters, a join, a count and a group. Search engines, vector databases
-and warehouses split that into several calls that your code stitches together. In Infino, it
-is one statement:
+Every search in Infino is a table you can filter, join and aggregate. One SQL statement replaces
+the search engine, the vector database, the warehouse and the glue code between them.
+
+| The question needs | The usual stack | Infino |
+|---|---|---|
+| Keyword search | A search engine | `bm25_search` |
+| Search by meaning | A vector database | `vector_search` |
+| Both, in one ranking | Merge code in your app | `hybrid_search`, fused by RRF |
+| Filters, joins, counts | A warehouse, fed by a pipeline | The same SQL statement |
+| One consistent answer | Three systems, three refresh lags | One pinned snapshot |
+
+Take *"how many errors last night mention 'disk full' or look like a capacity incident, which
+service had them, and which team owns it?"* That is a keyword search, a semantic search, two
+filters, a join, a count and a group. In Infino, it is one statement:
 
 ```sql
 SELECT   o.team, h.service, count(*) AS hits    -- how many, which team, which service
@@ -159,16 +168,17 @@ GROUP BY o.team, h.service
 ORDER BY hits DESC;
 ```
 
-- The search functions are `bm25_search`, `bm25_search_fields`, `vector_search`,
-  `hybrid_search`, `token_match` and `exact_match`. Each returns a ranked relation with a
-  `score` column. `:q` above is the question's embedding.
-- The whole statement reads one pinned snapshot, so concurrent writes never tear a result.
-- SQL runs on [Apache DataFusion](https://datafusion.apache.org/). Infino adds its own index
-  lookups underneath: when a `WHERE` clause hits an indexed column, only the matching rows
-  are decoded (21.9 ms → 1.44 ms on an unsorted key at 1M rows).
-- Graph search joins the same statement: with the Rust `graph-index` feature (off by default),
-  `graph_walk` and `graph_rank` return the rows within some hops of seed rows over an edge
-  table.
+`:q` is the question's embedding. And it is fast, not just convenient:
+
+- **The indexes work under the SQL.** SQL runs on [Apache DataFusion](https://datafusion.apache.org/),
+  and Infino answers indexed `WHERE` clauses from its own indexes, so only matching rows are
+  decoded: 21.9 ms → 1.44 ms on an unsorted key at 1M rows.
+- **13× less compute than Elasticsearch** per query on ClickBench, the standard analytics benchmark.
+- **Six search functions:** `bm25_search`, `bm25_search_fields` (one query over several text
+  columns), `vector_search`, `hybrid_search`, `token_match` and `exact_match`. Each returns
+  rows with a `score` column.
+- **Graph search joins in too.** With the Rust `graph-index` feature (off by default),
+  `graph_walk` and `graph_rank` return the rows within some hops of seed rows over an edge table.
 
 Run it with `db.query_sql(...)` in Python, `conn.query_sql(...)` in Rust, or from the
 [CLI](https://github.com/infino-ai/infino-cli). The [SQL reference](https://infino.ai/docs/sql-reference)
