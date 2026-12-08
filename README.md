@@ -6,7 +6,7 @@
 
 <p align="center">
   No servers. The index is plain Parquet, on object storage or your own disk.<br>
-  <a href="#benchmarks"><b>2× faster than Lucene.</b></a>
+  <a href="#benchmarks"><b>2× faster than Lucene.</b></a> <b>Tested at a trillion rows.</b>
 </p>
 
 <p align="center">
@@ -52,18 +52,20 @@
 
 ## Why Infino
 
-- **Faster than Lucene.** Each query picks its own BM25 algorithm (WAND, Block-Max WAND,
-  MaxScore, stored counts or bitsets), and every one is tested against brute-force BM25.
-- **One copy of your data.** The full-text and vector indexes live *inside* ordinary Parquet
-  files. DuckDB, pyarrow and DataFusion open the same files as normal tables.
-- **Runs on object storage.** Tables live on local disk, S3, GCS or Azure and can be far larger
-  than RAM: a query reads byte ranges, and a local cache answers repeats in 125 µs.
-- **Search is SQL.** `bm25_search`, `vector_search` and `hybrid_search` are SQL tables, so
-  you can filter, join and aggregate search results in a single statement.
-- **No servers.** It is a library: no daemon, no cluster, no lock service. Readers never block
-  writers.
-- **Vectors without a RAM bill.** 1-bit IVF codes paged from object storage, recall@10 of 0.992
-  at 1M rows. HNSW and flat modes are there when you want them.
+- **2× faster than Lucene.** Each query picks the fastest exact BM25 algorithm for its shape
+  (WAND, Block-Max WAND, MaxScore or bitsets), and every one is checked against brute-force BM25.
+- **Tested at a trillion rows.** Full-text and SQL search over 1 trillion Wikipedia pageviews,
+  straight from object storage.
+- **Search is just SQL.** `bm25_search`, `vector_search` and `hybrid_search` are tables: filter,
+  join and aggregate results in one statement.
+- **One copy of your data.** The indexes live inside ordinary Parquet files, so DuckDB, pyarrow
+  and DataFusion read the same files you search.
+- **Bigger than RAM, straight from S3.** Tables live on S3, GCS, Azure or local disk. Queries
+  fetch only the byte ranges they need, and repeats answer from cache in 125 µs.
+- **Nothing to operate.** A library, not a cluster: no daemon, no lock service, and readers never
+  wait on writers.
+- **Vector search without the RAM bill.** 1-bit codes paged from object storage, recall@10 of
+  0.992 at 1M rows. HNSW is there when you want it in memory.
 
 ## Quickstart
 
