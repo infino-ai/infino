@@ -86,31 +86,42 @@ import infino, pyarrow as pa
 embed = lambda text: [float(text.count(c)) for c in "abcdefghijklmnop"]  # stand-in model
 
 db = infino.connect("memory://")  # or a local path, s3://, gs://
-docs = db.create_table(
-    "docs",
-    pa.schema([("body", pa.large_string()), ("embedding", pa.list_(pa.float32(), 16))]),
-    infino.IndexSpec().fts("body").vector("embedding", 16, "cosine"),
+movies = db.create_table(
+    "movies",
+    pa.schema([("title", pa.large_string()), ("year", pa.int64()), ("genre", pa.large_string()),
+               ("plot", pa.large_string()), ("embedding", pa.list_(pa.float32(), 16))]),
+    infino.IndexSpec().fts("plot").vector("embedding", 16, "cosine"),
 )
-texts = ["disk full on the build server", "rotate logs to free disk space", "login page times out"]
-docs.append([{"body": t, "embedding": embed(t)} for t in texts])
+rows = [
+    ("Alien", 1979, "horror", "a crew in deep space is hunted by a deadly creature"),
+    ("Interstellar", 2014, "sci-fi", "astronauts cross a wormhole in space to save humanity"),
+    ("Gravity", 2013, "sci-fi", "an astronaut is stranded in space after debris hits her shuttle"),
+    ("The Martian", 2015, "sci-fi", "an astronaut stranded on mars must survive alone"),
+    ("Jaws", 1975, "horror", "a giant shark hunts swimmers off a beach town"),
+    ("Finding Nemo", 2003, "animation", "a clownfish crosses the ocean to find his son"),
+]
+movies.append([dict(title=t, year=y, genre=g, plot=p, embedding=embed(p)) for t, y, g, p in rows])
 
 # Keyword + vector in one call, one fused ranking.
-q = "disk full"
-hits = docs.hybrid_search("body", q, "embedding", embed(q), k=3, projection=["body"])
-for hit in hits.to_pylist(): print(hit["body"])
+q = "stranded astronaut"
+hits = movies.hybrid_search("plot", q, "embedding", embed(q), k=3, projection=["title", "year"])
+for hit in hits.to_pylist(): print(hit)
 
-# Every search is also a SQL table: filter it, join it, aggregate it.
-sql = "SELECT body FROM bm25_search('docs', 'body', 'disk', 10) WHERE body LIKE '%server%'"
-print(db.query_sql(sql).to_pylist())
+# Search results are a SQL table: filter, group and aggregate them in one statement.
+print(db.query_sql("""
+    SELECT genre, count(*) AS movies, min(year) AS earliest
+    FROM bm25_search('movies', 'plot', 'space hunted stranded', 10)
+    GROUP BY genre ORDER BY movies DESC
+""").to_pylist())
 ```
 
 It prints:
 
 ```text
-disk full on the build server
-rotate logs to free disk space
-login page times out
-[{'body': 'disk full on the build server'}]
+{'title': 'The Martian', 'year': 2015}
+{'title': 'Gravity', 'year': 2013}
+{'title': 'Interstellar', 'year': 2014}
+[{'genre': 'sci-fi', 'movies': 3, 'earliest': 2013}, {'genre': 'horror', 'movies': 1, 'earliest': 1979}]
 ```
 
 Swap `memory://` for an `s3://` bucket and the same code runs against object storage.
