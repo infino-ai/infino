@@ -559,10 +559,12 @@ Every knob, and the measurement behind each default, is documented inline in
 Each one is a deliberate trade, and [Tradeoffs](https://infino.ai/docs/tradeoffs) has the
 workaround for each.
 
-- **Append-only, not an OLTP store.** Updates are delete plus insert, and there are no
-  cross-table transactions. Keep high-rate mutations in your OLTP database.
-- **One writer per table**, like Lucene's one `IndexWriter` per index. Readers are unlimited.
-  For many writers, use one table per tenant or source.
+- **Updates are delete plus insert**, as in Elasticsearch: an update marks the old row deleted
+  and writes the new one. There are no cross-table transactions, so keep high-rate row
+  mutations in your OLTP database.
+- **One writer per table per process**, or per replica in Infino Cloud. Several processes can
+  write the same table: an atomic swap of the table's manifest orders their commits, and a
+  commit that loses the race retries. Readers are unlimited and never wait on writers.
 - **Write through Infino.** Any Parquet reader can read the files, but a tool that rewrites
   them drops the indexes.
 - **Linux and macOS.** No Windows builds yet; use WSL2 or Infino Cloud.
