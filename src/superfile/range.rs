@@ -916,6 +916,58 @@ impl RangeColumn<'_> {
         Ok(n)
     }
 
+    /// [`Self::count`] of each of `ranges` (`lo..=hi` pairs), with each block
+    /// of `boundary` checked and its keys decoded once, however many ranges
+    /// cut it: a histogram's adjacent buckets share their cut blocks. A cut
+    /// block's keys are in order, so a range's share of them is found by
+    /// two binary searches, and no row id is decoded.
+    pub(crate) fn counts(
+        &self,
+        ranges: &[(u64, u64)],
+        boundary: &[(usize, &[u8])],
+    ) -> Result<Vec<u64>, String> {
+        let mut keys = boundary
+            .iter()
+            .map(|&(b, bytes)| Ok((b, self.block_keys(b, bytes)?)))
+            .collect::<Result<Vec<(usize, Vec<u64>)>, String>>()?;
+        keys.sort_unstable_by_key(|(b, _)| *b);
+        ranges
+            .iter()
+            .map(|&(lo, hi)| {
+                let mut n = 0u64;
+                for b in self.blocks_in(lo, hi) {
+                    if self.covered(b, lo, hi) {
+                        n += u64::from(self.directory.blocks[b].n);
+                        continue;
+                    }
+                    let at = keys
+                        .binary_search_by_key(&b, |(at, _)| *at)
+                        .map_err(|_| "range index: a boundary block was not fetched")?;
+                    let block = &keys[at].1;
+                    let inside =
+                        block.partition_point(|&k| k <= hi) - block.partition_point(|&k| k < lo);
+                    n += inside as u64;
+                }
+                Ok(n)
+            })
+            .collect()
+    }
+
+    /// The keys of block `b` (its `bytes`), in key order, its CRC checked.
+    fn block_keys(&self, b: usize, bytes: &[u8]) -> Result<Vec<u64>, String> {
+        let block = &self.directory.blocks[b];
+        if crc32c(bytes) != block.crc {
+            return Err("range index: block CRC mismatch".into());
+        }
+        let n = usize::from(block.n);
+        let mut keys = Vec::with_capacity(n);
+        for_each_lane(bytes, 0, n, block.key_width, |delta| {
+            keys.push(block.first_key + delta);
+        })
+        .ok_or_else(|| "range index: block shorter than its payload".to_string())?;
+        Ok(keys)
+    }
+
     /// Every row holding a value in `lo..=hi`, from `span`, the bytes of
     /// [`Self::span_of`]`(`[`Self::blocks_in`]`(lo, hi))`.
     pub(crate) fn rows(&self, lo: u64, hi: u64, span: &[u8]) -> Result<RoaringBitmap, String> {
@@ -1259,6 +1311,43 @@ mod tests {
             let want = oracle(&values, |v: f64| lo <= v && v <= hi);
             assert_eq!(rows, want, "rows of [{lo}, {hi}]");
             assert_eq!(count, want.len(), "count of [{lo}, {hi}]");
+        }
+
+        // Every range at once, as a histogram's buckets are counted: each
+        // cut block read once for all of them, adjacent buckets sharing
+        // theirs, beside an empty range and a single value.
+        /// Width of one bucket of the many-range count.
+        const BUCKET: f64 = 100.0;
+        /// Buckets of the many-range count, from -1000 up.
+        const BUCKETS: usize = 20;
+        let mut ranges: Vec<(f64, f64)> = (0..BUCKETS)
+            .map(|i| {
+                let lo = -1000.0 + i as f64 * BUCKET;
+                (lo, lo + BUCKET - 0.25)
+            })
+            .collect();
+        ranges.extend([(10.0, 5.0), (500.25, 500.25), (-5000.0, 5000.0)]);
+        let keyed: Vec<(u64, u64)> = ranges
+            .iter()
+            .map(|&(lo, hi)| (float_key(lo), float_key(hi)))
+            .collect();
+        let mut cut: Vec<usize> = keyed
+            .iter()
+            .flat_map(|&(lo, hi)| column.boundary_blocks(lo, hi))
+            .collect();
+        cut.sort_unstable();
+        cut.dedup();
+        let boundary: Vec<(usize, &[u8])> = cut
+            .into_iter()
+            .map(|b| {
+                let at = column.block_span(b);
+                (b, &region[at.start as usize..at.end as usize])
+            })
+            .collect();
+        let counts = column.counts(&keyed, &boundary).expect("counts");
+        for (&(lo, hi), count) in ranges.iter().zip(counts) {
+            let want = oracle(&values, |v: f64| lo <= v && v <= hi).len();
+            assert_eq!(count, want, "count of [{lo}, {hi}] among many");
         }
     }
 
