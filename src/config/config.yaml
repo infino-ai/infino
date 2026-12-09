@@ -263,13 +263,12 @@ vector:
   # never disables an engaged graph. Ignored under ivf_router = stamped.
   global_fine_fanout: 1024
 
-  # For ivf_router = centroid_graph: exact-rerank over-fetch multiplier
-  # (a caller-set rerank_mult still wins). With global_fine_per_cluster_budget
-  # on (default), applied PER FINE CLUSTER: each scanned cluster keeps
-  # k*rerank_mult candidates, pool = fanout*k*rerank_mult (grid-independent),
-  # all reranked. 12 => ~120/cluster (the 1B knee, recall@10 ~0.98). Scoped to
-  # this path only.
-  global_fine_rerank_mult: 12
+  # For ivf_router = centroid_graph: exact-rerank depth per scanned fine
+  # cluster. 0 (default) sizes it from the vector width and k: about 25 rows
+  # at 768 dims and k=10, four times that each time the width halves, and
+  # never under k + 40. A non-zero value keeps k*rerank_mult rows per cluster
+  # instead. A caller-set rerank_mult wins over both. Scoped to this path only.
+  global_fine_rerank_mult: 0
 
   # For ivf_router = centroid_graph: per-cluster rerank budget + rerank-all
   # (grid-independent) vs the legacy per-cell budget + global 1-bit cut.
@@ -280,13 +279,6 @@ vector:
   # small change per drain, instead of whole after every drain. Turn on only
   # after every reader runs a version that can load it. Off by default.
   centroid_graph_as_steps: false
-
-  # For ivf_router = centroid_graph (per-cluster budget on): minimum pooled,
-  # fully reranked candidate count. Boosts the per-cluster budget at small N
-  # so recall does not turn depth-limited; a no-op at large N. Higher trades
-  # latency for recall, and the cost scales with the vector width (candidate
-  # count, not a byte budget).
-  global_fine_rerank_pool_floor: 30000
 
   # For ivf_router = centroid_graph: coalesce the selected clusters within
   # each cell into contiguous reads. Ignored under ivf_router = stamped.
