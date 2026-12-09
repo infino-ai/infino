@@ -5069,6 +5069,7 @@ pub(crate) mod tests {
                 summaries::MANIFEST_SUMMARIES_DIR,
             },
             query::{
+                column_cache::DecodedColumnCache,
                 read_ahead::{PAGE_READ_THROUGH_BYTES, file_pruning, fixture, statistics_pruned},
                 sql::sql_session_context,
             },
@@ -8363,6 +8364,16 @@ pub(crate) mod tests {
     /// A budget no test table fills.
     const ROOMY_BUDGET: u64 = 1 << 40;
 
+    /// Decoded columns the kept-columns test's cache may hold.
+    const DECODED_KEPT_BYTES: usize = 1 << 20;
+
+    /// Files in the table the long-scan test reads one after another.
+    const LONG_SCAN_FILES: usize = 8;
+
+    /// Files the long-scan test's table opens at once: more than it has, so the cap on cached
+    /// files no query holds (sized from it) never drops one, and only the budget's pass can.
+    const LONG_SCAN_IN_FLIGHT: usize = 2 * LONG_SCAN_FILES;
+
     /// Run `sql` over `table` through a provider of its own, as one catalog statement has. Returns
     /// the provider, the session holding the statement open, and the sorted `title`s it returned.
     async fn titles_of(
@@ -8540,6 +8551,182 @@ pub(crate) mod tests {
             2,
             "planning opened the first file and the one with a delete"
         );
+    }
+
+    /// A file planning already prepared, or one whose size the manifest does not record, is never
+    /// left to the scan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_an_unprepared_file_of_known_size_is_left_to_the_scan() {
+        // Three files, none deleted from.
+        //  - an unprepared file of known size may be left to the scan;
+        //  - once prepared, it is not: the scan would open it a second time;
+        //  - a file from an older writer, with no size in the manifest, is not: the scan is handed
+        //    each file it opens with its size.
+        // This test pins the two checks the deleted-rows test does not reach.
+        let (_storage, _cache_dir, _cache, table, _) =
+            table_charged_to(HeapBudget::with_budget(None));
+        let provider = provider_of(&table);
+        let now = Instant::now();
+        let first = Arc::clone(&provider.manifest().superfiles[0]);
+        assert!(provider.left_to_scan(&first, now).expect("check"));
+        provider
+            .prepared_scan_file(Arc::clone(&first))
+            .await
+            .expect("prepare");
+        assert!(
+            !provider.left_to_scan(&first, now).expect("check"),
+            "prepared"
+        );
+        let no_size = SuperfileEntry {
+            subsection_offsets: None,
+            ..provider.manifest().superfiles[1].as_ref().clone()
+        };
+        assert!(
+            !provider.left_to_scan(&no_size, now).expect("check"),
+            "size unknown"
+        );
+    }
+
+    /// A table that keeps decoded columns opens every file in planning, whatever its share.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_table_keeping_decoded_columns_opens_every_file_in_planning() {
+        // Three files, a planning share of nothing, a cache of decoded columns, and a plain scan.
+        // This test pins that the kept columns, read through each file's reader at planning, keep
+        // every file there.
+        let (_storage, _measure_dir, _measure_cache, _measured, storage) =
+            table_charged_to(HeapBudget::with_budget(None));
+        let mut options = default_supertable_options().with_storage(storage);
+        options.decoded_columns = Some(Arc::new(DecodedColumnCache::new(DECODED_KEPT_BYTES)));
+        let budget = HeapBudget::with_budget(Some(NO_PLANNING_SHARE_BUDGET));
+        let (_cache_dir, _cache, table) = opened_charged_to(options, budget);
+        budget.set_short_of_memory(false);
+        let plain = format!("SELECT title FROM {TABLE_NAME}");
+        let (provider, _ctx, titles) = titles_of(&table, &plain).await;
+        assert_eq!(titles, budget_test_titles());
+        assert_eq!(provider.prepared_scan_files.files.len(), BUDGET_TEST_FILES);
+    }
+
+    /// A file the scan opens starts no download of the whole file: the scan reads it once, so a
+    /// copy on disk would cost its bytes twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_the_scan_opens_starts_no_download() {
+        // Three files, a planning share of nothing, memory to spare, a plain scan.
+        //  - planning opens the first file, which starts its download;
+        //  - the scan opens the other two, which start none;
+        //  - once the statement ends (a download waits while a statement holds its file), the
+        //    first file lands and the other two stay unfetched.
+        // This test pins the scan's opens to a stream that leaves nothing on disk.
+        let budget = HeapBudget::with_budget(Some(NO_PLANNING_SHARE_BUDGET));
+        let (_storage, _cache_dir, cache, table, _) = table_charged_to(budget);
+        budget.set_short_of_memory(false);
+        let plain = format!("SELECT title FROM {TABLE_NAME}");
+        let (provider, ctx, titles) = titles_of(&table, &plain).await;
+        assert_eq!(titles, budget_test_titles());
+        drop(ctx);
+        drop(provider);
+        cache
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("downloads settle");
+        assert_eq!(
+            lazy_entries(&cache),
+            BUDGET_TEST_FILES - 1,
+            "only the file planning opened was downloaded"
+        );
+    }
+
+    /// A file already on disk whole costs planning nothing, so it does not count toward the share.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_already_on_disk_whole_do_not_count_toward_the_planning_share() {
+        // Three files, a share one byte past the first file's metadata.
+        //  - an index statement opens all three in planning, and their downloads land;
+        //  - a plain scan then prepares all three: mapped whole, none counts.
+        // Counted, the second file would fill the share and the scan would open the third.
+        // This test pins that mapped files stay out of the count.
+        let (_storage, _cache_dir, _cache, measured, storage) =
+            table_charged_to(HeapBudget::with_budget(None));
+        let provider = provider_of(&measured);
+        let first = Arc::clone(&provider.manifest().superfiles[0]);
+        let first_bytes = provider
+            .prepared_scan_file(first)
+            .await
+            .expect("prepare")
+            .metadata_bytes();
+        let budget = HeapBudget::with_budget(Some((first_bytes + 1) * BUDGET_PER_PLANNING_SHARE));
+        let options = default_supertable_options()
+            .with_storage(storage)
+            .with_superfiles_in_flight(1);
+        let (_cache_dir, cache, table) = opened_charged_to(options, budget);
+        budget.set_short_of_memory(false);
+        let indexed = format!("SELECT title FROM {TABLE_NAME} WHERE title ILIKE '%file%'");
+        drop(titles_of(&table, &indexed).await);
+        cache
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("downloads settle");
+        assert_eq!(lazy_entries(&cache), 0, "every file is mapped whole");
+        let plain = format!("SELECT title FROM {TABLE_NAME}");
+        let (provider, _ctx, titles) = titles_of(&table, &plain).await;
+        assert_eq!(titles, budget_test_titles());
+        assert_eq!(provider.prepared_scan_files.files.len(), BUDGET_TEST_FILES);
+    }
+
+    /// Short of memory, a long scan lets go of the files it finished as it opens later ones, not
+    /// only when the statement ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_long_scan_short_of_memory_lets_finished_files_go_before_it_ends() {
+        // Eight files read one after another, a planning share of nothing, short of memory.
+        //  - planning opens the first file; the scan opens the rest in turn;
+        //  - each open past the budget drops files earlier ones finished with;
+        //  - after the scan, with the statement still open, fewer files are cached than it read.
+        // This test pins the pass a scan's opens run, which a table of tens of thousands of files
+        // needs to stay inside its budget.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let options = || {
+            default_supertable_options()
+                .with_storage(Arc::clone(&storage))
+                .with_superfiles_in_flight(LONG_SCAN_IN_FLIGHT)
+        };
+        {
+            let table = Supertable::create(options()).expect("create");
+            for file in 0..LONG_SCAN_FILES {
+                let mut writer = table.writer().expect("writer");
+                writer
+                    .append(&build_title_batch(&[&format!("file {file}")]))
+                    .expect("append");
+                writer.commit().expect("commit");
+            }
+        }
+        let budget = HeapBudget::with_budget(Some(NO_PLANNING_SHARE_BUDGET));
+        let (_cache_dir, cache, table) = opened_charged_to(options(), budget);
+        budget.set_short_of_memory(true);
+        let reader = table.reader().expect("reader");
+        let ctx = statement_over(&table, &reader);
+        ctx.sql("SET datafusion.execution.target_partitions = 1")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("one partition");
+        let rows: usize = ctx
+            .sql(&format!("SELECT title FROM {TABLE_NAME}"))
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("run")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(rows, LONG_SCAN_FILES);
+        assert!(
+            cache.stats().n_entries < LONG_SCAN_FILES as u64,
+            "{} of {LONG_SCAN_FILES} files still cached",
+            cache.stats().n_entries
+        );
+        drop(ctx);
     }
 
     /// The memory a statement's files keep goes back to the budget when the last statement holding
