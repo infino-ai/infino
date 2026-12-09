@@ -30,8 +30,9 @@
 //!   INFINO_BENCH_CONCURRENT_MUTATORS  deleting threads per table beside the writers (default 0)
 //!   INFINO_BENCH_CONCURRENT_MUTATE_EVERY_MS  pause between one mutator's deletes (default 2000)
 //!   INFINO_BENCH_CONCURRENT_ADD_COLUMN_EVERY  writer 0 adds a new column every Nth append (default 0: never)
-//!   INFINO_BENCH_CONCURRENT_HANDLES  independent handles per table the writers spread over,
-//!                                    each standing in for a process (default 1)
+//!   INFINO_BENCH_CONCURRENT_HANDLES  handles per table the writers spread over, each standing
+//!                                    in for a process; the first is the readers' own (default 1,
+//!                                    at most the writer count)
 //!   INFINO_BENCH_STORE               when set, tables live on that object store (rustfs, s3,
 //!                                    azure, gcs, local; see `tiers`) instead of a temporary
 //!                                    directory, and their prefix is deleted afterwards
@@ -159,8 +160,11 @@ fn add_column_every() -> usize {
     )
 }
 
+/// Handles the writers spread over, never more than there are writers:
+/// writer `i` writes through handle `i % n_handles()`, so a handle past the
+/// writer count would sit unused while the report counted it.
 fn n_handles() -> usize {
-    env_usize("INFINO_BENCH_CONCURRENT_HANDLES", DEFAULT_HANDLES).max(1)
+    env_usize("INFINO_BENCH_CONCURRENT_HANDLES", DEFAULT_HANDLES).clamp(1, n_writers().max(1))
 }
 
 fn run_baseline() -> bool {
@@ -287,10 +291,12 @@ fn fixture_store() -> (Arc<dyn StorageProvider>, FixtureStore) {
 }
 
 impl Fixture {
-    /// `n_handles()` handles on this table for its writers: the fixture's
-    /// own, then independent ones opened over the same storage, which
-    /// share nothing in memory and meet only at the manifest pointer, as
-    /// separate processes would.
+    /// `n_handles()` handles on this table for its writers. The first is
+    /// the fixture's own, which the readers and mutators also use: the
+    /// process that queries the table writes to it too. The rest are opened
+    /// over the same storage and share nothing in memory with it or each
+    /// other, meeting only at the manifest pointer, as other processes
+    /// would.
     fn writer_handles(&self) -> Vec<Supertable> {
         let mut handles = vec![self.st.clone()];
         handles.extend((1..n_handles()).map(|_| {
