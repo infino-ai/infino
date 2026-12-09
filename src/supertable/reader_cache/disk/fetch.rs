@@ -325,7 +325,8 @@ impl DiskCacheStore {
 
     /// Remove `uri`'s entry and cancel its download, under the entry's lock as
     /// [`Self::remove_entry_cancelling_fill`] does, unless a query holds it then: both stay. A
-    /// query may still take it just after, as it may any entry eviction removes.
+    /// query may still take it just after, as it may any entry eviction removes. With no entry,
+    /// the download is cancelled all the same.
     pub(super) fn remove_unheld_entry_cancelling_fill(
         &self,
         uri: &SuperfileUri,
@@ -335,7 +336,12 @@ impl DiskCacheStore {
                 self.cancel_fill(uri);
                 Some(entry.remove())
             }
-            Entry::Occupied(_) | Entry::Vacant(_) => None,
+            Entry::Occupied(_) => None,
+            // The idle cap may have dropped it: nothing holds its download now.
+            Entry::Vacant(_) => {
+                self.cancel_fill(uri);
+                None
+            }
         }
     }
 
@@ -4469,6 +4475,14 @@ mod tests {
         assert!(!store.is_cached(&uri));
         assert!(fill.cancelled.load(Ordering::Acquire));
         assert!(!store.fills.contains_key(&uri));
+
+        let orphan: Arc<BackgroundFill> = Arc::default();
+        store.fills.insert(uri, Arc::clone(&orphan));
+        assert!(store.remove_unheld_entry_cancelling_fill(&uri).is_none());
+        assert!(
+            orphan.cancelled.load(Ordering::Acquire),
+            "no entry, no reason to download"
+        );
     }
 
     /// A fill waiting to download holds only a weak reference to its store, so dropping the store

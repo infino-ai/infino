@@ -860,11 +860,13 @@ impl DiskCacheStore {
                     );
                     freed += entry.charged_bytes();
                 }
-                // Ranked again by the use that kept it; gone already, nothing to rank.
-                None => others.extend(
+                // Ranked again by the use that kept it. One another eviction took stays as
+                // scanned: the policy picking it sends the caller back to the budget, which that
+                // eviction lowered, instead of to `BudgetExceeded`.
+                None => others.push(
                     self.cached
                         .get(&uri)
-                        .map(|entry| EvictionCandidate::of(uri, &entry)),
+                        .map_or(candidate, |entry| EvictionCandidate::of(uri, &entry)),
                 ),
             }
         }
@@ -2151,6 +2153,14 @@ mod tests {
             others[0].last_access_us > scanned_use,
             "ranked by the query's use"
         );
+
+        let taken_by_another_eviction = EvictionCandidate {
+            uri: SuperfileUri::new_v4(),
+            size_bytes: 1,
+            last_access_us: 0,
+        };
+        store.evict_replaced_entries(1, vec![taken_by_another_eviction], &mut others);
+        assert_eq!(others.len(), 2, "still left to the policy");
     }
 
     #[tokio::test]
