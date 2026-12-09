@@ -132,8 +132,10 @@ pub(crate) fn builds_every_expression(plan: &LogicalPlan, state: &SessionState) 
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Array, Int64Array, LargeStringArray, RecordBatch};
-    use arrow_schema::{DataType, Field, Schema, SchemaRef};
+    use arrow_array::{
+        Array, Int64Array, LargeStringArray, RecordBatch, TimestampMicrosecondArray,
+    };
+    use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
     use datafusion::{
         config::ConfigOptions,
         datasource::memory::MemorySourceConfig,
@@ -162,6 +164,11 @@ mod tests {
     const PAST_EVERY_ROW: i64 = 1_000;
     /// A row the SQL tests' table holds.
     const SOME_ROW: i64 = 42;
+    /// 2024-01-01T00:00:00Z in microseconds: the first row of the timestamp
+    /// test's table; its rows are one microsecond apart.
+    const FIRST_TS_MICROS: i64 = 1_704_067_200_000_000;
+    /// A day after every row of the timestamp test's table, as a string.
+    const AFTER_EVERY_TS: &str = "2100-01-01";
     /// A `LIMIT` or `OFFSET` bound the planner refuses.
     const NEGATIVE_BOUND: i64 = -1;
     /// A constant whose evaluation fails when the optimizer folds it.
@@ -282,6 +289,18 @@ mod tests {
         batches.iter().map(RecordBatch::num_rows).sum()
     }
 
+    /// Asserts that `sql` returns no row and is planned as a plan of no rows:
+    /// no filter is left to run over the scan.
+    fn assert_plans_as_no_rows(conn: &Connection, sql: &str) {
+        assert_eq!(rows(&conn.query_sql(sql).expect("query")), 0);
+        let explained = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+        let text = format!("{:?}", explained);
+        assert!(
+            text.contains("EmptyExec") && !text.contains("FilterExec"),
+            "planned as no rows: {text}"
+        );
+    }
+
     #[test]
     fn a_query_no_superfile_can_match_plans_and_returns_no_rows() {
         let conn = numbers();
@@ -294,12 +313,7 @@ mod tests {
             "the query's columns"
         );
 
-        let explained = conn.query_sql(&format!("EXPLAIN {none}")).expect("explain");
-        let text = format!("{:?}", explained);
-        assert!(
-            text.contains("EmptyExec") && !text.contains("FilterExec"),
-            "planned as no rows: {text}"
-        );
+        assert_plans_as_no_rows(&conn, &none);
 
         let sorted =
             format!("SELECT n FROM numbers WHERE n > {PAST_EVERY_ROW} ORDER BY n DESC LIMIT 10");
@@ -326,6 +340,41 @@ mod tests {
             .query_sql(&format!("SELECT n FROM numbers WHERE n = {SOME_ROW}"))
             .expect("match");
         assert_eq!(rows(&one), 1, "a row a superfile holds is still found");
+    }
+
+    /// A table alias only renames the scan's columns, so a ruled-out filter
+    /// through it still plans as no rows.
+    #[test]
+    fn a_ruled_out_filter_through_a_table_alias_plans_as_no_rows() {
+        let conn = numbers();
+        let none = format!("SELECT t.n FROM numbers t WHERE t.n > {PAST_EVERY_ROW}");
+        assert_plans_as_no_rows(&conn, &none);
+    }
+
+    /// A string literal compared with a timestamp column, the usual log
+    /// query, reaches the scan already cast to a timestamp, so the
+    /// statistics rule out every superfile and the plan folds to no rows.
+    #[test]
+    fn a_string_bound_on_a_timestamp_column_plans_as_no_rows() {
+        let conn = connect("memory://").expect("connect");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            false,
+        )]));
+        let table = conn
+            .create_table("events", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let values =
+            TimestampMicrosecondArray::from((0..ROWS).map(|i| FIRST_TS_MICROS + i).collect::<Vec<_>>());
+        table
+            .append(
+                &RecordBatch::try_new(schema, vec![Arc::new(values)]).expect("batch"),
+                None,
+            )
+            .expect("append");
+        let none = format!("SELECT ts FROM events WHERE ts >= '{AFTER_EVERY_TS}' LIMIT 10");
+        assert_plans_as_no_rows(&conn, &none);
     }
 
     /// Operators that make rows of their own keep them over a ruled-out
