@@ -15211,14 +15211,15 @@ async fn persist_commit_with_layer_async(
         let mut attempted_ids = Vec::new();
         // A lost race spends the retry budget only when no other writer
         // published: then the table is stuck (a crash-orphaned list, a
-        // store that refuses the swap) and waiting may help. When another
-        // writer did publish, the table made progress, the next attempt
-        // starts from that fresh manifest, and neither counting the attempt
-        // nor backing off before it serves anything. A busy table would
-        // otherwise exhaust the budget while committing fine.
+        // store that refuses the swap). When another writer did publish,
+        // the table made progress and the attempt is not counted; a busy
+        // table would otherwise exhaust the budget while committing fine.
+        // Every lost race still backs off, by how many this commit has lost:
+        // writers that all lost to one publish and retried at once would
+        // collide again and spend the CPU the next winner needs.
         let max_attempts = MAX_COMMIT_ATTEMPTS.max(max_retries);
         let mut stalled: u32 = 0;
-        for _ in 0..max_attempts {
+        for lost in 0..max_attempts {
             let old = inner.manifest.load_full();
             let base_id = old.get_manifest_id();
             // A prior attempt found its id occupied by a crash-orphaned
@@ -15328,9 +15329,7 @@ async fn persist_commit_with_layer_async(
                     if stalled >= max_retries {
                         break;
                     }
-                    if !progressed {
-                        sleep(backoff_delay(stalled - 1)).await;
-                    }
+                    sleep(backoff_delay(lost)).await;
                 }
                 Err(e) => {
                     inner.note_commit_error(&e);
