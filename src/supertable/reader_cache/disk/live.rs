@@ -6,7 +6,7 @@
 
 use std::sync::{
     Arc, Mutex, PoisonError, Weak,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 
 use rustc_hash::FxHashSet;
@@ -25,9 +25,17 @@ pub(crate) trait LiveSuperfiles: Send + Sync {
 #[derive(Default)]
 pub(super) struct LiveTables {
     tables: Mutex<Vec<Weak<dyn LiveSuperfiles>>>,
-    /// Commits under way whose files are cached already: no table names those files yet.
-    commits_cached_ahead: Arc<AtomicUsize>,
+    /// Commits under way whose files are cached already: no table names those files yet. The
+    /// low half counts the ones under way, the high half every one that started, so an
+    /// eviction can tell one started since it asked the tables ([`LiveSets::still_current`]).
+    commits_cached_ahead: Arc<AtomicU64>,
 }
+
+/// One commit cached ahead, in [`LiveTables::commits_cached_ahead`]: one more under way, and one
+/// more started.
+const ONE_CACHED_AHEAD: u64 = 1 | 1 << 32;
+/// The commits under way, in [`LiveTables::commits_cached_ahead`].
+const UNDER_WAY: u64 = u32::MAX as u64;
 
 impl LiveTables {
     pub(super) fn register(&self, table: Weak<dyn LiveSuperfiles>) {
@@ -37,15 +45,18 @@ impl LiveTables {
     }
 
     pub(super) fn cache_ahead_of_commit(&self) -> CachedAheadOfCommit {
-        self.commits_cached_ahead.fetch_add(1, Ordering::AcqRel);
+        self.commits_cached_ahead
+            .fetch_add(ONE_CACHED_AHEAD, Ordering::AcqRel);
         CachedAheadOfCommit(Arc::clone(&self.commits_cached_ahead))
     }
 
     /// What every open table on the store names. `None` when no file is known to be replaced: no
     /// table is open, one cannot name all its files, or a commit's files are cached ahead of it.
-    /// Each table is asked outside the lock.
+    /// Each table is asked outside the lock. A commit can start caching ahead while the tables
+    /// are asked or the cache is scanned: check [`LiveSets::still_current`] after each scan.
     pub(super) fn live(&self) -> Option<LiveSets> {
-        if self.commits_cached_ahead.load(Ordering::Acquire) > 0 {
+        let cached_ahead = self.commits_cached_ahead.load(Ordering::Acquire);
+        if cached_ahead & UNDER_WAY > 0 {
             return None;
         }
         let tables: Vec<Arc<dyn LiveSuperfiles>> = {
@@ -59,27 +70,44 @@ impl LiveTables {
             .iter()
             .map(|table| table.live_superfiles())
             .collect::<Option<Vec<_>>>()
-            .map(LiveSets)
+            .map(|live| LiveSets {
+                live,
+                cached_ahead,
+                commits_cached_ahead: Arc::clone(&self.commits_cached_ahead),
+            })
     }
 }
 
 /// Held by a writer from before it caches a commit's files until the commit names them, or
 /// fails. An eviction that starts while one is held takes no file for replaced.
-pub(crate) struct CachedAheadOfCommit(Arc<AtomicUsize>);
+pub(crate) struct CachedAheadOfCommit(Arc<AtomicU64>);
 
 impl Drop for CachedAheadOfCommit {
     fn drop(&mut self) {
+        // Only the count under way: the count started stays, for `LiveSets::still_current`.
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 /// The live superfiles of every table on a store, one set per table.
-pub(crate) struct LiveSets(Vec<Arc<FxHashSet<SuperfileUri>>>);
+pub(crate) struct LiveSets {
+    live: Vec<Arc<FxHashSet<SuperfileUri>>>,
+    /// [`LiveTables::commits_cached_ahead`] when the tables were asked: none under way.
+    cached_ahead: u64,
+    commits_cached_ahead: Arc<AtomicU64>,
+}
 
 impl LiveSets {
     /// Whether no table names `uri` any more.
     pub(super) fn replaced(&self, uri: &SuperfileUri) -> bool {
-        !self.0.iter().any(|live| live.contains(uri))
+        !self.live.iter().any(|live| live.contains(uri))
+    }
+
+    /// Whether no commit started caching ahead since the tables were asked. Check it after
+    /// scanning the cache and before evicting what the scan took for replaced: a file a scan
+    /// saw cached after a commit started may be that commit's, which no table names yet.
+    pub(super) fn still_current(&self) -> bool {
+        self.commits_cached_ahead.load(Ordering::Acquire) == self.cached_ahead
     }
 }
 
@@ -87,13 +115,16 @@ impl LiveSets {
 mod tests {
     use std::{
         fs::File,
-        sync::{Arc, Mutex, Weak, atomic::Ordering},
+        sync::{
+            Arc, Barrier, Mutex, Weak,
+            atomic::{AtomicBool, Ordering},
+        },
         time::{Duration, SystemTime},
     };
 
     use rustc_hash::FxHashSet;
     use tempfile::TempDir;
-    use tokio::time::sleep;
+    use tokio::{runtime::Handle, task::spawn_blocking, time::sleep};
 
     use crate::supertable::{
         manifest::SuperfileUri,
@@ -119,6 +150,25 @@ mod tests {
     impl LiveSuperfiles for Table {
         fn live_superfiles(&self) -> Option<Arc<FxHashSet<SuperfileUri>>> {
             self.0.lock().expect("lock").clone()
+        }
+    }
+
+    /// A table naming a fixed set of files that, the first time it is asked, waits there: once
+    /// when asked, once to answer.
+    struct PausingTable {
+        live: Arc<FxHashSet<SuperfileUri>>,
+        paused: AtomicBool,
+        asked: Arc<Barrier>,
+        answer: Arc<Barrier>,
+    }
+
+    impl LiveSuperfiles for PausingTable {
+        fn live_superfiles(&self) -> Option<Arc<FxHashSet<SuperfileUri>>> {
+            if !self.paused.swap(true, Ordering::AcqRel) {
+                self.asked.wait();
+                self.answer.wait();
+            }
+            Some(Arc::clone(&self.live))
         }
     }
 
@@ -265,6 +315,43 @@ mod tests {
         store.evict_at_least(1).await.expect("evict");
         assert!(store.cached.contains_key(&ahead), "named by now");
         assert!(!store.cached.contains_key(&replaced));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn files_cached_ahead_of_a_commit_during_an_eviction_are_not_taken_for_replaced() {
+        let (_dir, store) = test_store();
+        let named = SuperfileUri::new_v4();
+        read_and_release(&store, &named).await;
+        let table = Arc::new(PausingTable {
+            live: Arc::new([named].into_iter().collect()),
+            paused: AtomicBool::new(false),
+            asked: Arc::new(Barrier::new(2)),
+            answer: Arc::new(Barrier::new(2)),
+        });
+        store.register_live_superfiles(Arc::downgrade(&table) as Weak<dyn LiveSuperfiles>);
+
+        // The eviction checks no commit is caching ahead, then asks the table and waits there.
+        let evicting = spawn_blocking({
+            let store = Arc::clone(&store);
+            move || Handle::current().block_on(store.evict_at_least(1))
+        });
+        let asked = Arc::clone(&table.asked);
+        spawn_blocking(move || asked.wait()).await.expect("asked");
+
+        // Meanwhile a writer caches a commit's file, which the table's answer does not name.
+        let ahead = SuperfileUri::new_v4();
+        let _commit = store.cache_ahead_of_commit();
+        store
+            .insert_warm(&ahead, tiny_superfile_bytes())
+            .await
+            .expect("insert");
+        let answer = Arc::clone(&table.answer);
+        spawn_blocking(move || answer.wait()).await.expect("answer");
+        evicting.await.expect("join").expect("evict");
+
+        assert!(store.cached.contains_key(&ahead), "the commit's file stays");
+        assert!(!store.cached.contains_key(&named), "least recently used");
+        store.assert_budget_consistent();
     }
 
     #[tokio::test]

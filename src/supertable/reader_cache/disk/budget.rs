@@ -380,6 +380,9 @@ impl DiskCacheStore {
             .filter(|e| only_replaced.is_none_or(|live| live.replaced(e.key())))
             .map(|e| (*e.key(), e.value().size_bytes, e.value().mtime_us))
             .collect();
+        if only_replaced.is_some_and(|live| !live.still_current()) {
+            return 0;
+        }
 
         candidates.sort_by_key(|(_, _, mtime_us)| *mtime_us);
 
@@ -429,6 +432,9 @@ impl DiskCacheStore {
             .filter(|e| only_replaced.is_none_or(|live| live.replaced(e.key())))
             .map(|e| (*e.key(), e.value().size_bytes, e.value().mtime_us))
             .collect();
+        if only_replaced.is_some_and(|live| !live.still_current()) {
+            return 0;
+        }
 
         candidates.sort_by_key(|(_, _, mtime_us)| *mtime_us);
 
@@ -815,7 +821,7 @@ impl DiskCacheStore {
 
     /// One scan of the opened entries: the ones `live` no longer names and no query holds, least
     /// recently used first, and the rest, for the eviction policy. A held entry is left to the
-    /// policy.
+    /// policy, and so is every entry when a commit started caching ahead since `live` was taken.
     fn split_entries(
         &self,
         live: &LiveSets,
@@ -830,6 +836,10 @@ impl DiskCacheStore {
             } else {
                 others.push(candidate);
             }
+        }
+        // A commit that started caching ahead since `live` was taken may own some of these.
+        if !live.still_current() {
+            others.append(&mut replaced);
         }
         replaced.sort_unstable_by_key(|candidate| candidate.last_access_us);
         (replaced, others)
