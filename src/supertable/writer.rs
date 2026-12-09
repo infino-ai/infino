@@ -378,8 +378,8 @@ fn inject_drain_test_failure(epoch_id: String, phase: DrainTestFailurePhase, com
     map.insert(epoch_id, DrainTestFailure { phase, completed });
 }
 
-/// Run by a drain just before its membership commit, for the test that registered it under
-/// the drain's epoch.
+/// Run by a drain after it caches its cells for the index build and before it builds the index,
+/// for the test that registered it under the drain's epoch.
 #[cfg(test)]
 type DrainTestProbe = Box<dyn FnOnce() + Send>;
 
@@ -404,6 +404,31 @@ fn run_drain_probe_for_test(epoch_id: &str) {
     if let Some(probe) = probe {
         probe();
     }
+}
+
+/// The resident index a drain builds in place of `vector.search_mode`, by epoch: the config is
+/// read once per process, and a test of one index build cannot change it.
+#[cfg(test)]
+static DRAIN_TEST_INDEX_MODES: StdMutex<Option<HashMap<String, config::VectorSearchMode>>> =
+    StdMutex::new(None);
+
+#[cfg(test)]
+fn build_index_in_drain_for_test(epoch_id: String, mode: config::VectorSearchMode) {
+    let mut guard = DRAIN_TEST_INDEX_MODES
+        .lock()
+        .expect("drain test index mode lock");
+    guard
+        .get_or_insert_with(HashMap::new)
+        .insert(epoch_id, mode);
+}
+
+#[cfg(test)]
+fn drain_index_mode_for_test(epoch_id: &str) -> Option<config::VectorSearchMode> {
+    DRAIN_TEST_INDEX_MODES
+        .lock()
+        .expect("drain test index mode lock")
+        .as_mut()
+        .and_then(|modes| modes.remove(epoch_id))
 }
 
 #[cfg(test)]
@@ -9281,6 +9306,9 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         // carries whichever it is, and the envelope states its kind, so adding
         // a kind here does not widen the manifest.
         let index_mode = crate::config::global().vector.search_mode;
+        #[cfg(test)]
+        let index_mode =
+            drain_index_mode_for_test(&remote_state.checkpoint.epoch_id).unwrap_or(index_mode);
         let building_graph = index_mode == crate::config::VectorSearchMode::HnswIvf;
         let building_flat = index_mode == crate::config::VectorSearchMode::FlatIvf;
         // Warm the DISK CACHE with the just-drained cell bytes — already
@@ -9311,6 +9339,8 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             drain_scratch.hand_over_to_cache();
             warm_cache_after_commit(&hidden_inner, cache, mem::take(&mut pending_cache_inserts));
         }
+        #[cfg(test)]
+        run_drain_probe_for_test(&remote_state.checkpoint.epoch_id);
         let graph_ref = if building_graph {
             build_hnsw_graph_ref(storage.as_ref(), &prospective)
                 .instrument(detail_span!("drain.index_build", kind = "hnsw"))
@@ -9323,8 +9353,6 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             None
         };
         list_metadata.graph_ref = Some(graph_ref);
-        #[cfg(test)]
-        run_drain_probe_for_test(&remote_state.checkpoint.epoch_id);
         // Commit A (membership). Visibility-gating state MUST land here,
         // atomically with `drained_ranges`: cells, watermark, and the resident
         // graph in one CAS. Do not defer any of it to the settle below.
@@ -18710,6 +18738,19 @@ mod tests {
         dir: &TempDir,
         disk_budget_bytes: u64,
     ) -> (Supertable, Arc<DiskCacheStore>) {
+        drain_table_of_with_disk_cache(
+            dir,
+            disk_budget_bytes,
+            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM),
+        )
+    }
+
+    /// Like [`drain_table_with_disk_cache`], over a table of `options`.
+    fn drain_table_of_with_disk_cache(
+        dir: &TempDir,
+        disk_budget_bytes: u64,
+        options: SupertableOptions,
+    ) -> (Supertable, Arc<DiskCacheStore>) {
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path().join("store")).expect("provider"));
         let cache = DiskCacheStore::new_unpinned(
@@ -18722,7 +18763,7 @@ mod tests {
         )
         .expect("cache store");
         let table = Supertable::create(
-            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
+            options
                 .with_storage(storage)
                 .with_disk_cache(Arc::clone(&cache))
                 .with_drain_batch_superfiles(1),
@@ -18764,6 +18805,79 @@ mod tests {
             cache.takes_replaced_files_first(),
             "and again once it landed"
         );
+    }
+
+    /// Rows enough for a drain to build its graph over.
+    const GRAPH_DRAIN_TEST_ROWS: usize = 256;
+
+    /// While a drain builds its graph over cells its commit does not name yet, eviction takes
+    /// the least recently used file, a live one older than those cells, and not the cells.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_building_its_graph_keeps_its_uncommitted_cells_from_eviction() {
+        let dir = TempDir::new().expect("tempdir");
+        // Sq16 rows, enough of them: the graph is built over nothing else.
+        let (table, cache) = drain_table_of_with_disk_cache(
+            &dir,
+            roomy_disk_budget(),
+            options_title_emb_sq16(COMMIT_AS_DRAIN_TEST_DIM),
+        );
+        commit_axis_vectors(&table, GRAPH_DRAIN_TEST_ROWS);
+        let older = user_superfile_uris(&table).await;
+        assert!(
+            older.iter().all(|uri| cache.is_cached(uri)),
+            "the commit cached its files"
+        );
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        build_index_in_drain_for_test(epoch_id.clone(), config::VectorSearchMode::HnswIvf);
+        let evicted = Arc::new(StdMutex::new(None));
+        let seen = Arc::clone(&evicted);
+        let probed = Arc::clone(&cache);
+        let runtime = table.query_runtime();
+        let live = older.clone();
+        probe_drain_before_commit(
+            epoch_id,
+            Box::new(move || {
+                bridge_on_runtime(probed.evict_at_least(1), &runtime).expect("evict");
+                *seen.lock().expect("probe result") =
+                    Some(live.iter().filter(|uri| !probed.is_cached(uri)).count());
+            }),
+        );
+
+        drain_once(&table).await.expect("drain");
+
+        assert_eq!(
+            *evicted.lock().expect("probe result"),
+            Some(1),
+            "the least recently used file went, though the table still names it"
+        );
+        let hidden_manifest = hidden.inner().manifest.load_full();
+        assert!(
+            hidden_manifest.resident_vector_index_blob().is_some(),
+            "the drain built its graph"
+        );
+        let cells = hidden_manifest
+            .get_all_superfiles_loaded()
+            .await
+            .expect("hidden superfiles");
+        assert!(!cells.is_empty(), "the drain committed its cells");
+        assert!(
+            cells.iter().all(|cell| cache.is_cached(&cell.uri)),
+            "no cell went before the commit named it"
+        );
+    }
+
+    /// The superfiles `table` names.
+    async fn user_superfile_uris(table: &Supertable) -> Vec<SuperfileUri> {
+        table
+            .inner()
+            .manifest
+            .load_full()
+            .get_all_superfiles_loaded()
+            .await
+            .expect("user superfiles")
+            .iter()
+            .map(|entry| entry.uri)
+            .collect()
     }
 
     /// Commit `rows` rows of axis vectors to `table`.
