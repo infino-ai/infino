@@ -324,7 +324,8 @@ impl DiskCacheStore {
     }
 
     /// Remove `uri`'s entry and cancel its download, under the entry's lock as
-    /// [`Self::remove_entry_cancelling_fill`] does, unless a query holds it: then both stay.
+    /// [`Self::remove_entry_cancelling_fill`] does, unless a query holds it then: both stay. A
+    /// query may still take it just after, as it may any entry eviction removes.
     pub(super) fn remove_unheld_entry_cancelling_fill(
         &self,
         uri: &SuperfileUri,

@@ -838,7 +838,7 @@ impl DiskCacheStore {
     /// Evict `replaced`, in order, until `bytes_needed` is freed. Returns the bytes freed. The
     /// eviction policy is not asked: it ranks files by when they may be read again, and no new
     /// query reads these. One a query took since the scan stays, with its download, and goes
-    /// back to the policy's `others`.
+    /// back to the policy's `others` with its new last use.
     fn evict_replaced_entries(
         &self,
         bytes_needed: u64,
@@ -860,7 +860,12 @@ impl DiskCacheStore {
                     );
                     freed += entry.charged_bytes();
                 }
-                None => others.push(candidate),
+                // Ranked again by the use that kept it; gone already, nothing to rank.
+                None => others.extend(
+                    self.cached
+                        .get(&uri)
+                        .map(|entry| EvictionCandidate::of(uri, &entry)),
+                ),
             }
         }
         freed
@@ -1165,7 +1170,10 @@ mod tests {
             reader_cache::{
                 block_source::CACHE_BLOCK_BYTES,
                 config::ColdFetchMode,
-                disk::{budget::*, created_at_us, file_mtime_us, test_support::*, unix_us},
+                disk::{
+                    BackgroundFill, budget::*, created_at_us, file_mtime_us, test_support::*,
+                    unix_us,
+                },
             },
         },
     };
@@ -2115,6 +2123,34 @@ mod tests {
         );
         assert!(!reopened.blocks_path(&uri).exists());
         assert!(!reopened.blocks_idx_path(&uri).exists());
+    }
+
+    #[tokio::test]
+    async fn a_replaced_entry_a_query_took_since_the_scan_keeps_its_download() {
+        let (_dir, store) = test_store();
+        let uri = SuperfileUri::new_v4();
+        read_and_release(&store, &uri).await;
+        let scanned = EvictionCandidate::of(uri, &store.cached.get(&uri).expect("cached"));
+        let scanned_use = scanned.last_access_us;
+        let fill: Arc<BackgroundFill> = Arc::default();
+        store.fills.insert(uri, Arc::clone(&fill));
+        let _query = store.reader(&uri).await.expect("reader");
+        let mut others = Vec::new();
+
+        assert_eq!(
+            store.evict_replaced_entries(1, vec![scanned], &mut others),
+            0
+        );
+        assert!(store.is_cached(&uri));
+        assert!(
+            !fill.cancelled.load(Ordering::Acquire),
+            "its download goes on"
+        );
+        assert_eq!(others.len(), 1, "left to the policy");
+        assert!(
+            others[0].last_access_us > scanned_use,
+            "ranked by the query's use"
+        );
     }
 
     #[tokio::test]
