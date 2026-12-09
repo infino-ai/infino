@@ -815,7 +815,7 @@ impl DiskCacheStore {
 
     /// One scan of the opened entries: the ones `live` no longer names and no query holds, least
     /// recently used first, and the rest, for the eviction policy. A held entry is left to the
-    /// policy: removing it here would cancel its download, and a held entry is not removed.
+    /// policy.
     fn split_entries(
         &self,
         live: &LiveSets,
@@ -837,8 +837,8 @@ impl DiskCacheStore {
 
     /// Evict `replaced`, in order, until `bytes_needed` is freed. Returns the bytes freed. The
     /// eviction policy is not asked: it ranks files by when they may be read again, and no new
-    /// query reads these. One a query took since the scan stays, losing its download until the
-    /// next read starts it again, and goes back to the policy's `others`.
+    /// query reads these. One a query took since the scan stays, with its download, and goes
+    /// back to the policy's `others`.
     fn evict_replaced_entries(
         &self,
         bytes_needed: u64,
@@ -851,7 +851,7 @@ impl DiskCacheStore {
                 break;
             }
             let uri = candidate.uri;
-            match self.remove_entry_cancelling_fill(&uri, |entry| !entry.held_by_query()) {
+            match self.remove_unheld_entry_cancelling_fill(&uri) {
                 Some(entry) => {
                     self.evict_removed(
                         &uri,

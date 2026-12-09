@@ -334,11 +334,8 @@ mod tests {
     #[tokio::test]
     async fn replaced_entries_make_up_only_what_replaced_never_opened_files_do_not_cover() {
         let (_dir, before_restart) = test_store();
-        let freed_first = seed_cache_file(
-            &before_restart,
-            &SuperfileUri::new_v4(),
-            &tiny_superfile_bytes(),
-        );
+        let never_opened = SuperfileUri::new_v4();
+        let freed_first = seed_cache_file(&before_restart, &never_opened, &tiny_superfile_bytes());
         let store = reopen_store(&before_restart, |_| {});
         let older = SuperfileUri::new_v4();
         let newer = SuperfileUri::new_v4();
@@ -349,6 +346,7 @@ mod tests {
 
         store.evict_at_least(freed_first + 1).await.expect("evict");
 
+        assert!(!store.cache_path(&never_opened).exists(), "went first");
         assert!(!store.cached.contains_key(&older));
         assert!(store.cached.contains_key(&newer), "the room was made");
         store.assert_budget_consistent();

@@ -316,12 +316,32 @@ impl DiskCacheStore {
         removable: impl Fn(&CachedEntry) -> bool,
     ) -> Option<Arc<CachedEntry>> {
         let slot = self.cached.entry(*uri);
-        if let Some((_, fill)) = self.fills.remove(uri) {
-            fill.cancelled.store(true, Ordering::Release);
-        }
+        self.cancel_fill(uri);
         match slot {
             Entry::Occupied(entry) if removable(entry.get()) => Some(entry.remove()),
             Entry::Occupied(_) | Entry::Vacant(_) => None,
+        }
+    }
+
+    /// Remove `uri`'s entry and cancel its download, under the entry's lock as
+    /// [`Self::remove_entry_cancelling_fill`] does, unless a query holds it: then both stay.
+    pub(super) fn remove_unheld_entry_cancelling_fill(
+        &self,
+        uri: &SuperfileUri,
+    ) -> Option<Arc<CachedEntry>> {
+        match self.cached.entry(*uri) {
+            Entry::Occupied(entry) if !entry.get().held_by_query() => {
+                self.cancel_fill(uri);
+                Some(entry.remove())
+            }
+            Entry::Occupied(_) | Entry::Vacant(_) => None,
+        }
+    }
+
+    /// Unregister `uri`'s download and tell it to stop at its next check.
+    fn cancel_fill(&self, uri: &SuperfileUri) {
+        if let Some((_, fill)) = self.fills.remove(uri) {
+            fill.cancelled.store(true, Ordering::Release);
         }
     }
 
@@ -4425,6 +4445,29 @@ mod tests {
             "nothing stays charged"
         );
         assert!(store.is_cached(&uri), "and evicted nothing");
+    }
+
+    /// Eviction passes over a held entry without cancelling its download, and takes it, download
+    /// and all, once the query lets go.
+    #[tokio::test]
+    async fn a_held_entry_keeps_its_download_until_the_query_lets_go() {
+        let (_dir, store, uri, query) = store_with_held_file();
+        let fill: Arc<BackgroundFill> = Arc::default();
+        store.fills.insert(uri, Arc::clone(&fill));
+
+        assert!(store.remove_unheld_entry_cancelling_fill(&uri).is_none());
+        assert!(store.is_cached(&uri));
+        assert!(
+            !fill.cancelled.load(Ordering::Acquire),
+            "its download goes on"
+        );
+        assert!(store.fills.contains_key(&uri));
+
+        drop(query);
+        assert!(store.remove_unheld_entry_cancelling_fill(&uri).is_some());
+        assert!(!store.is_cached(&uri));
+        assert!(fill.cancelled.load(Ordering::Acquire));
+        assert!(!store.fills.contains_key(&uri));
     }
 
     /// A fill waiting to download holds only a weak reference to its store, so dropping the store
