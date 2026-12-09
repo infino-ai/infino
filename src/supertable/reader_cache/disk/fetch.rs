@@ -4455,7 +4455,7 @@ mod tests {
     }
 
     /// Eviction passes over a held entry without cancelling its download, and takes it, download
-    /// and all, once the query lets go.
+    /// and all, once the query lets go. A download whose entry is gone is cancelled.
     #[tokio::test]
     async fn a_held_entry_keeps_its_download_until_the_query_lets_go() {
         let (_dir, store, uri, query) = store_with_held_file();
@@ -4482,6 +4482,10 @@ mod tests {
         assert!(
             orphan.cancelled.load(Ordering::Acquire),
             "no entry, no reason to download"
+        );
+        assert!(
+            !store.fills.contains_key(&uri),
+            "so the next read can start one"
         );
     }
 
