@@ -9492,6 +9492,65 @@ mod tests {
         assert!(!hits.is_empty(), "search serves from the hydrated view");
     }
 
+    /// Commits in the metadata-cache retirement test.
+    const RETIRING_COMMITS: usize = 4;
+    /// Budget of the metadata cache in the retirement test: room for every
+    /// version, so nothing goes by last use.
+    const RETIRING_TEST_CACHE_BUDGET_BYTES: u64 = 1 << 30;
+
+    /// A reader that opens each new version keeps only the parts the newest
+    /// list names in its metadata cache: one a commit replaced goes when the
+    /// next version's parts are put, not when the cache fills.
+    #[test]
+    fn a_reader_keeps_only_the_parts_the_newest_list_names() {
+        let storage_dir = TempDir::new().expect("storage tempdir");
+        let cache_dir = TempDir::new().expect("cache tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let cache = MetadataDiskCache::new(
+            cache_dir.path().to_path_buf(),
+            RETIRING_TEST_CACHE_BUDGET_BYTES,
+            None,
+        )
+        .expect("metadata cache");
+        let producer =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
+        let mut ever_listed = HashSet::new();
+        let mut newest = HashSet::new();
+        for commit in 0..RETIRING_COMMITS {
+            let mut writer = producer.writer().expect("writer");
+            writer
+                .append(&build_title_batch(&[&format!("alpha {commit}")]))
+                .expect("append");
+            writer.commit().expect("commit");
+            let reader = Supertable::open(
+                default_supertable_options()
+                    .with_storage(Arc::clone(&storage))
+                    .with_metadata_disk_cache(Arc::clone(&cache)),
+            )
+            .expect("open");
+            newest = reader
+                .reader()
+                .expect("reader")
+                .manifest()
+                .get_all_list_entries()
+                .iter()
+                .map(|entry| entry.content_hash)
+                .collect();
+            ever_listed.extend(newest.iter().copied());
+        }
+
+        let replaced: Vec<_> = ever_listed.difference(&newest).collect();
+        assert!(!replaced.is_empty(), "commits replaced parts");
+        for hash in replaced {
+            assert!(!cache.contains(hash), "a replaced part left the cache");
+        }
+        for hash in &newest {
+            assert!(cache.contains(hash), "a listed part stays");
+        }
+    }
+
     /// Budget of the metadata cache in the vector-state cache tests.
     const VECTOR_STATE_TEST_CACHE_BUDGET_BYTES: u64 = 1 << 30;
 
