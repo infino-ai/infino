@@ -44,6 +44,8 @@ use tracing::info_span;
 use tracing::{Instrument, Span, debug, info, warn};
 use uuid::Uuid;
 
+#[cfg(test)]
+use crate::supertable::handle::PausePoint;
 use crate::{
     config::{CompactionSettings, RecalibratePolicy, global},
     runtime_bridge::{
@@ -1633,7 +1635,11 @@ impl Supertable {
                     // This attempt's own removals, resolved against its own base above, so a
                     // retry that found fewer inputs records only those.
                     inner.note_superseded(&current, &new_manifest, &entries_to_remove);
-                    inner.manifest.store(Arc::new(new_manifest));
+                    #[cfg(test)]
+                    inner.pause_at(PausePoint::CompactionBeforeStore).await;
+                    inner.advance_manifest(Arc::new(new_manifest));
+                    #[cfg(test)]
+                    inner.pause_at(PausePoint::CompactionAfterStore).await;
                     // Point the sidecar cache at the manifest just published;
                     // until then a carried sidecar has no seq and reads as absent.
                     inner.reconcile_tombstone_seqs();
@@ -3979,6 +3985,46 @@ mod tests {
         assert!(
             !still_stuck,
             "the stale-sealed superfile must have been merged, not left behind"
+        );
+    }
+
+    /// A commit that lands while compaction sits between its pointer swap and
+    /// its in-memory store stays visible once compaction stores: the handle
+    /// never moves back to the older manifest compaction published.
+    #[test]
+    fn compaction_publish_never_hides_a_later_append() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = make_st(&dir);
+        commit_ten_small_files(&st);
+        let docs_before = st.inner().manifest.load().n_docs_total();
+        let (before_store, store) = st.inner().arm_pause(PausePoint::CompactionBeforeStore);
+        let (after_store, go_on) = st.inner().arm_pause(PausePoint::CompactionAfterStore);
+        let compacting = {
+            let st = st.clone();
+            thread::spawn(move || st.compact(&small_compact_cfg()))
+        };
+        before_store
+            .recv()
+            .expect("compaction won its pointer swap");
+        commit_titles(&st, &["written while compaction publishes"]);
+        let after_append = st.manifest_id();
+        store.notify_one();
+        after_store.recv().expect("compaction stored its manifest");
+
+        // Looked at before anything after the store runs: a later commit
+        // that loses its swap would refresh the handle and hide the step back.
+        let served = st.inner().manifest.load_full();
+        go_on.notify_one();
+        compacting.join().expect("join").expect("compact");
+        assert!(
+            served.get_manifest_id() >= after_append,
+            "the handle moved back from manifest {after_append} to {}",
+            served.get_manifest_id()
+        );
+        assert_eq!(
+            served.n_docs_total(),
+            docs_before + 1,
+            "the row committed during compaction's publish is missing"
         );
     }
 

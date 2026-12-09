@@ -136,7 +136,7 @@ src/
 │   ├── vector/            ← IVF + rotation + quantization codecs
 │   └── lazy_source.rs     ← byte-source abstraction for object-store reads
 ├── supertable/            ← table layer (composes many superfiles)
-│   ├── handle.rs          ← Supertable, ArcSwap<Manifest>, single-writer slot
+│   ├── handle.rs          ← Supertable, ArcSwap<Manifest>, writer slot
 │   ├── writer.rs          ← append + commit
 │   ├── manifest/          ← superfile list + Bloom + min/max + partition strategies
 │   ├── query/             ← cross-superfile fanout (fts, vector, sql)

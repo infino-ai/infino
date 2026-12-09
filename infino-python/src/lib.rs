@@ -1756,8 +1756,9 @@ impl Table {
     }
 
     /// Delete rows matching a SQL predicate string, e.g. `"status = 'spam'"`.
-    /// Needs durable storage — a `memory://` table raises. Waits for appends
-    /// already in flight on the table to commit.
+    /// Needs durable storage — a `memory://` table raises. Runs beside
+    /// appends in flight, and waits for another update or delete on the
+    /// table to finish.
     fn delete(&self, py: Python<'_>, predicate: &str) -> PyResult<MutationStats> {
         // Parse and mutate both off the GIL — neither touches Python.
         let stats = py.detach(|| {
@@ -1769,8 +1770,9 @@ impl Table {
 
     /// Replace rows matching a SQL predicate with `new_rows` (same shapes as
     /// `append`). Replacement is 1:1 — the match count must equal the number
-    /// of rows supplied. Needs durable storage. Waits for appends already in
-    /// flight on the table to commit.
+    /// of rows supplied. Needs durable storage. Runs beside appends in
+    /// flight, and waits for another update or delete on the table to
+    /// finish.
     fn update(
         &self,
         py: Python<'_>,
