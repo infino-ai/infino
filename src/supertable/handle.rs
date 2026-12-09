@@ -321,6 +321,9 @@ pub(super) enum PausePoint {
     CompactionAfterStore,
     /// A shared append built its superfiles and is about to publish them.
     AppendBeforePublish,
+    /// A ranked full-text query has planned which superfiles it reads and
+    /// whether any has deleted rows; no superfile is read yet.
+    FtsAfterPlan,
 }
 
 /// A one-shot pause at one [`PausePoint`].
