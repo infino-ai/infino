@@ -124,7 +124,13 @@ const PROSE_QUERIES: [(&str, Query); 5] = [
 /// Seed of the line generator, so every run indexes the same text.
 const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// Log-line templates; `{n}` is a number, `{h}` a 32-digit hex id, `{w}`
+/// Exclusive upper bound of a `{n}` slot's number.
+const NUMBER_SLOT_BOUND: u64 = 10_000;
+
+/// Bytes a line reserves beyond its template for the filled slots.
+const LINE_SLOT_SLACK: usize = 64;
+
+/// Log-line templates; `{n}` is a number below [`NUMBER_SLOT_BOUND`], `{h}` a 32-digit hex id, `{w}`
 /// a word from [`WORDS`].
 const TEMPLATES: [&str; 10] = [
     r#"10.28.{n}.65 - - [21/Sep/2025:00:00:{n} +0000] "POST /send_order_confirmation HTTP/1.1" 500 - 0.0{n}"#,
@@ -168,13 +174,13 @@ impl Lines {
 
     fn line(&mut self) -> String {
         let template = TEMPLATES[(self.next_u64() % TEMPLATES.len() as u64) as usize];
-        let mut out = String::with_capacity(template.len() + 64);
+        let mut out = String::with_capacity(template.len() + LINE_SLOT_SLACK);
         let mut rest = template;
         while let Some(at) = rest.find('{') {
             out.push_str(&rest[..at]);
             let (slot, tail) = rest[at..].split_at(3);
             match slot {
-                "{n}" => out.push_str(&(self.next_u64() % 10_000).to_string()),
+                "{n}" => out.push_str(&(self.next_u64() % NUMBER_SLOT_BOUND).to_string()),
                 "{h}" => out.push_str(&format!("{:016x}{:016x}", self.next_u64(), self.next_u64())),
                 "{w}" => out.push_str(WORDS[(self.next_u64() % WORDS.len() as u64) as usize]),
                 _ => out.push_str(slot),

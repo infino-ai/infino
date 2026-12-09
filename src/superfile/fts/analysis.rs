@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
 //! The per-column analysis chain: a base tokenizer (`standard`,
-//! `keyword`, `pattern` or `split_by_non_alpha`) plus, for `standard`, optional stopword
-//! removal and stemming, in that order.
+//! `keyword`, `pattern` or `split_by_non_alpha`) plus, for `standard`,
+//! optional stopword removal and stemming, in that order.
 //!
 //! ## Shape
 //!
@@ -258,8 +258,8 @@ pub enum Analyzer {
 
 impl Analyzer {
     /// Resolve an analyzer by name — `"standard"`, `"keyword"`,
-    /// `"pattern"` or `"split_by_non_alpha"` — or `None` for a name this engine does not ship. Exact
-    /// match, like [`Stopwords::from_name`].
+    /// `"pattern"` or `"split_by_non_alpha"` — or `None` for a name this
+    /// engine does not ship. Exact match, like [`Stopwords::from_name`].
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name {
             STANDARD_TOKENIZER => Some(Self::Standard),

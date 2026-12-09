@@ -543,8 +543,8 @@ impl IndexSpec {
 
     /// Refuses an FTS column that names an unknown analyzer, or a
     /// `keyword`, `pattern` or `split_by_non_alpha` column with stopwords
-    /// or a stemmer. Every
-    /// path that builds a table from a spec runs this first.
+    /// or a stemmer. Every path that builds a table from a spec runs this
+    /// first.
     pub(crate) fn check_analyzers(&self) -> Result<(), InfinoError> {
         for f in &self.fts {
             if let Some(name) = &f.unknown_analyzer {
