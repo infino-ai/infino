@@ -967,6 +967,20 @@ impl SupertableProvider {
             && self.deleted_rows(entry.superfile_id, now)?.is_empty())
     }
 
+    /// The opens of `files` this provider's scan leaves to its partitions, at most
+    /// `superfiles_in_flight` at once across them, as planning opens its own.
+    fn deferred_opens(&self, files: HashMap<ObjPath, Arc<SuperfileEntry>>) -> DeferredOpens {
+        DeferredOpens {
+            files,
+            store: Arc::clone(&self.store),
+            disk_cache: self.disk_cache.clone(),
+            storage: self.manifest.options.storage.clone(),
+            scan_store: Arc::clone(&self.scan_store),
+            statistics: self.manifest.statistics_loaded(),
+            open_slots: Semaphore::new(self.manifest.options.superfiles_in_flight.max(1)),
+        }
+    }
+
     /// A clone sharing this provider's snapshot and caches, with its own
     /// object-store registry key so the clone's scan registration cannot
     /// collide with the parent's.
@@ -3355,21 +3369,42 @@ impl TableProvider for SupertableProvider {
             files = survivor_entries.len(),
             deferred = tracing::field::Empty,
         );
+        // Opens running at once are not counted until each finishes, so each one that may be left
+        // to the scan holds a reservation of the first file's metadata until it is counted itself:
+        // otherwise `superfiles_in_flight` opens all find the share empty and planning keeps every
+        // one. The first file is opened alone for that size; the join below finds it prepared.
+        let open_estimate = match (planning_share, survivor_entries.first()) {
+            (Some(_), Some(first)) => Some(
+                self.prepared_scan_file(Arc::clone(first))
+                    .instrument(open_span.clone())
+                    .await?
+                    .metadata_bytes(),
+            ),
+            _ => None,
+        };
+        let reserved_bytes = &atomic::AtomicU64::new(0);
         let opened: Vec<Option<Arc<PreparedScanFile>>> = try_join_bounded(
             survivor_entries
                 .iter()
                 .cloned()
                 .enumerate()
                 .map(|(place, entry)| async move {
+                    let mut reservation = 0;
                     if let Some(share) = planning_share
+                        && let Some(estimate) = open_estimate
                         && place > 0
-                        && planned_bytes.load(atomic::Ordering::Acquire) >= share
                         && self.left_to_scan(&entry, now)?
                     {
-                        return Ok(None);
+                        let pending = reserved_bytes.fetch_add(estimate, atomic::Ordering::AcqRel);
+                        if planned_bytes.load(atomic::Ordering::Acquire) + pending >= share {
+                            reserved_bytes.fetch_sub(estimate, atomic::Ordering::AcqRel);
+                            return Ok(None);
+                        }
+                        reservation = estimate;
                     }
-                    let prepared = self.prepared_scan_file(entry).await?;
-                    Ok::<_, DataFusionError>(Some(prepared))
+                    let prepared = self.prepared_scan_file(entry).await;
+                    reserved_bytes.fetch_sub(reservation, atomic::Ordering::AcqRel);
+                    Ok::<_, DataFusionError>(Some(prepared?))
                 }),
             in_flight,
         )
@@ -3761,16 +3796,8 @@ impl TableProvider for SupertableProvider {
         ));
         // The statement end checks the files the scan opens too: planning always prepared the
         // first file, so the provider's prepared files are never empty when some are deferred.
-        let deferred = (!deferred_files.is_empty()).then(|| {
-            Arc::new(DeferredOpens {
-                files: deferred_files,
-                store: Arc::clone(&self.store),
-                disk_cache: self.disk_cache.clone(),
-                storage: self.manifest.options.storage.clone(),
-                scan_store: Arc::clone(&self.scan_store),
-                statistics: self.manifest.statistics_loaded(),
-            })
-        });
+        let deferred =
+            (!deferred_files.is_empty()).then(|| Arc::new(self.deferred_opens(deferred_files)));
         source = source.with_parquet_file_reader_factory(Arc::new(ScanReaderFactory {
             read_ahead: Arc::clone(&read_ahead),
             footers: Arc::clone(&self.scan_footers),
@@ -4121,6 +4148,9 @@ struct DeferredOpens {
     scan_store: Arc<SuperfileObjectStore>,
     /// Whether the snapshot has statistics: without them a file keeps its own footer.
     statistics: bool,
+    /// Opens running at once, across the scan's partitions: `superfiles_in_flight`, so a scan
+    /// holds no more opens' requests and buffers together than planning does.
+    open_slots: Semaphore,
 }
 
 impl DeferredOpens {
@@ -4148,6 +4178,11 @@ impl DeferredOpens {
             &entry.storage_path(),
             ReadIntent::Stream,
         );
+        let open_slot = self
+            .open_slots
+            .acquire()
+            .await
+            .map_err(|e| DataFusionError::Internal(format!("scan open slot: {e}")))?;
         let (reader, _, indexed) = open_indexed(
             &self.store,
             self.disk_cache.as_ref(),
@@ -4157,6 +4192,7 @@ impl DeferredOpens {
             resident,
         )
         .await?;
+        drop(open_slot);
         let footer = scan_footer_of(entry, &reader, Arc::clone(&indexed), self.statistics)?;
         charge_footer(self.disk_cache.as_ref(), entry, &reader, &footer, || {
             indexed.memory_size() as u64
@@ -5085,6 +5121,7 @@ pub(crate) mod tests {
             build_title_batch, default_supertable_options, default_tokenizer,
             fault_storage::{FaultOp, FaultStorage},
             fid, lazy_foreground_disk_cache,
+            slow_storage::SlowStorage,
         },
     };
 
@@ -8367,6 +8404,12 @@ pub(crate) mod tests {
     /// Decoded columns the kept-columns test's cache may hold.
     const DECODED_KEPT_BYTES: usize = 1 << 20;
 
+    /// How long each read takes in the scan-opens test, so opens started together overlap.
+    const SCAN_OPEN_READ_DELAY: Duration = Duration::from_millis(50);
+
+    /// What every superfile's storage path holds, and no other object's.
+    const SUPERFILE_PATH_FRAGMENT: &str = "seg-";
+
     /// Files in the table the long-scan test reads one after another.
     const LONG_SCAN_FILES: usize = 8;
 
@@ -8484,6 +8527,96 @@ pub(crate) mod tests {
                 provider.prepared_scan_files.files.len(),
                 planned,
                 "budget {budget}"
+            );
+        }
+    }
+
+    /// Planning's opens running at once see each other's metadata: it stops at its share as it
+    /// does opening one file at a time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn planning_opening_files_at_once_stops_at_its_share() {
+        // Three cold files, all opened at once.
+        //  - with a share no table fills, planning prepares all three;
+        //  - with a share one byte past the first file's metadata, it prepares two;
+        //  - with a share the first file fills, it prepares that one alone.
+        // Every case returns every row. This test pins that opens still in flight count toward
+        // the share: counted only once finished, all three find it empty and planning keeps them.
+        let (_storage, _cache_dir, _cache, measured, storage) =
+            table_charged_to(HeapBudget::with_budget(None));
+        let provider = provider_of(&measured);
+        let first = Arc::clone(&provider.manifest().superfiles[0]);
+        let first_bytes = provider
+            .prepared_scan_file(first)
+            .await
+            .expect("prepare")
+            .metadata_bytes();
+        for (budget, planned) in [
+            (ROOMY_BUDGET, BUDGET_TEST_FILES),
+            ((first_bytes + 1) * BUDGET_PER_PLANNING_SHARE, 2),
+            (first_bytes * BUDGET_PER_PLANNING_SHARE, 1),
+        ] {
+            let options = default_supertable_options()
+                .with_storage(Arc::clone(&storage))
+                .with_superfiles_in_flight(BUDGET_TEST_FILES);
+            let (_cache_dir, _cache, table) =
+                opened_charged_to(options, HeapBudget::with_budget(Some(budget)));
+            let plain = format!("SELECT title FROM {TABLE_NAME}");
+            let (provider, _ctx, titles) = titles_of(&table, &plain).await;
+            assert_eq!(titles, budget_test_titles(), "budget {budget}");
+            assert_eq!(
+                provider.prepared_scan_files.files.len(),
+                planned,
+                "budget {budget}"
+            );
+        }
+    }
+
+    /// The scan's own opens, from every partition together, run at most `superfiles_in_flight`
+    /// at once, as planning's do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scans_own_opens_run_at_most_superfiles_in_flight_at_once() {
+        // Three cold files with no open bytes inline in the manifest, so each open reads its file;
+        // every read is slowed so opens started together overlap.
+        //  - one open in flight: the three opens, started together, read one file at a time;
+        //  - three in flight: they overlap.
+        // This test pins the cap shared by the partitions a scan opens files from.
+        let (_storage_dir, _measure_dir, _measure_cache, _measured, storage) =
+            table_charged_to(HeapBudget::with_budget(None));
+        for (in_flight, overlap) in [(1, false), (BUDGET_TEST_FILES, true)] {
+            let slow = SlowStorage::wrap(Arc::clone(&storage), SCAN_OPEN_READ_DELAY);
+            let options = default_supertable_options()
+                .with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>)
+                .with_superfiles_in_flight(in_flight);
+            let (_cache_dir, _cache, table) =
+                opened_charged_to(options, HeapBudget::with_budget(None));
+            let provider = provider_of(&table);
+            let files: HashMap<ObjPath, Arc<SuperfileEntry>> = provider
+                .manifest()
+                .superfiles
+                .iter()
+                .map(|entry| {
+                    let mut offsets = entry.subsection_offsets.clone().expect("sized");
+                    offsets.open_blob.clear();
+                    let entry = SuperfileEntry {
+                        subsection_offsets: Some(offsets),
+                        ..entry.as_ref().clone()
+                    };
+                    (ObjPath::from(entry.storage_path()), Arc::new(entry))
+                })
+                .collect();
+            let paths: Vec<ObjPath> = files.keys().cloned().collect();
+            let opens = Arc::new(provider.deferred_opens(files));
+            try_join_all(paths.into_iter().map(|path| Arc::clone(&opens).open(path)))
+                .await
+                .expect("open");
+            assert!(
+                slow.reads_of(SUPERFILE_PATH_FRAGMENT) > 0,
+                "the opens read their files"
+            );
+            assert_eq!(
+                slow.max_objects_in_flight_of(SUPERFILE_PATH_FRAGMENT) > 1,
+                overlap,
+                "{in_flight} in flight"
             );
         }
     }
