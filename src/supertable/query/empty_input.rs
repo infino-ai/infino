@@ -22,25 +22,15 @@
 //! that make rows from no input are left alone: an aggregate without
 //! `GROUP BY` still returns its one row (`COUNT(*)` of nothing is 0), and
 //! a join is left as DataFusion planned it.
-//!
-//! [`ruled_out_selection`] goes further for the commonest such statement, a
-//! selection from one table: its filters, read against the manifest's
-//! statistics before the statement is optimized, can rule out every
-//! superfile, and then the statement returns no row whatever the optimizer
-//! and the physical planner would make of it. Planning those is most of
-//! what such a statement costs once its scan reads nothing, so the caller
-//! answers it as no rows of the statement's own columns instead.
 
 use std::sync::Arc;
 
-use arrow_schema::SchemaRef;
 use datafusion::{
     common::tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     config::ConfigOptions,
     error::Result as DfResult,
     execution::session_state::SessionState,
-    logical_expr::{Expr, FetchType, Limit, LogicalPlan, SkipType, utils::split_conjunction},
-    optimizer::{Optimizer, simplify_expressions::SimplifyExpressions},
+    logical_expr::LogicalPlan,
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
         ExecutionPlan, ExecutionPlanProperties,
@@ -55,8 +45,6 @@ use datafusion::{
         union::UnionExec,
     },
 };
-
-use crate::supertable::query::{covered_agg::supertable_provider, provider::SupertableProvider};
 
 /// Rule name, as DataFusion lists it in `EXPLAIN VERBOSE`.
 const RULE_NAME: &str = "EmptyInputPlan";
@@ -116,93 +104,6 @@ fn returns_no_rows_on_empty_inputs(plan: &dyn ExecutionPlan) -> bool {
         || plan.downcast_ref::<UnionExec>().is_some()
 }
 
-/// The columns `plan` returns when it is a selection from one table that
-/// returns no row: a plan of projections, filters, sorts, limits of
-/// literal bounds and aliases over one scan of a catalog table, no other
-/// relation, whose filters right over the scan rule out every superfile by
-/// the manifest's statistics. `None` for any other plan, when a superfile
-/// is kept, or when the physical planner cannot build one of the plan's
-/// expressions.
-///
-/// A filter higher up is not read: a projection under it may have given
-/// another column the name a table column has. The columns are the plan's
-/// once analyzed and its expressions simplified, as the optimizer first
-/// does, then typed again from those expressions: they already carry the
-/// output types the optimizer would leave (string views widened back) and
-/// the nullability folding settles, as the planned statement's do.
-pub(crate) async fn ruled_out_selection(
-    plan: &LogicalPlan,
-    state: &SessionState,
-) -> DfResult<Option<SchemaRef>> {
-    let mut scans: Vec<SupertableProvider> = Vec::new();
-    let mut filters: Vec<Expr> = Vec::new();
-    let mut selection = true;
-    plan.apply_with_subqueries(|node| {
-        match node {
-            LogicalPlan::Projection(_) | LogicalPlan::Sort(_) | LogicalPlan::SubqueryAlias(_) => {}
-            LogicalPlan::Limit(limit) => {
-                if !has_literal_bounds(limit) {
-                    selection = false;
-                }
-            }
-            LogicalPlan::Filter(filter) => {
-                if matches!(filter.input.as_ref(), LogicalPlan::TableScan(_)) {
-                    filters.extend(split_conjunction(&filter.predicate).into_iter().cloned());
-                }
-            }
-            LogicalPlan::TableScan(scan) => match supertable_provider(&scan.source) {
-                Some(provider) => {
-                    scans.push(provider.share());
-                    filters.extend(scan.filters.iter().cloned());
-                }
-                None => selection = false,
-            },
-            _ => selection = false,
-        }
-        Ok(if selection {
-            TreeNodeRecursion::Continue
-        } else {
-            TreeNodeRecursion::Stop
-        })
-    })?;
-    let [provider] = &scans[..] else {
-        return Ok(None);
-    };
-    if !selection || filters.is_empty() || !provider.rules_out_every_superfile(&filters).await? {
-        return Ok(None);
-    }
-    let analyzed =
-        state
-            .analyzer()
-            .execute_and_check(plan.clone(), state.config_options(), |_, _| {})?;
-    // The optimizer's expression simplification folds constants, and a
-    // constant that does not evaluate (`CAST('bad' AS BIGINT)`) fails the
-    // statement there; the analyzer folds nothing. Running that one rule as
-    // the optimizer runs it keeps such a statement refused, with the same
-    // error, whatever its filters rule out.
-    let simplified = Optimizer::with_rules(vec![Arc::new(SimplifyExpressions::new())]).optimize(
-        analyzed,
-        state,
-        |_, _| {},
-    )?;
-    // The rule keeps each node's schema as the analyzer typed it, so a
-    // column folded to a non-null literal (`TRY_CAST('42' AS BIGINT)`) is
-    // still nullable there. The physical planner types the columns from the
-    // folded expressions; typing them again bottom-up returns the same.
-    let retyped = simplified
-        .transform_up(|node| node.recompute_schema().map(Transformed::yes))?
-        .data;
-    // Neither the analyzer nor the simplification checks that the physical
-    // planner can build each expression (a cast between types with no
-    // conversion, `CAST(n AS INTERVAL)`, passes both). A statement with one
-    // it cannot build is left to normal planning, which refuses it with
-    // its own error.
-    if !builds_every_expression(&retyped, state)? {
-        return Ok(None);
-    }
-    Ok(Some(Arc::clone(retyped.schema().inner())))
-}
-
 /// Whether the physical planner can build every expression of `plan`, each
 /// against the columns its node reads, as planning the statement does.
 pub(crate) fn builds_every_expression(plan: &LogicalPlan, state: &SessionState) -> DfResult<bool> {
@@ -225,15 +126,6 @@ pub(crate) fn builds_every_expression(plan: &LogicalPlan, state: &SessionState) 
         })
     })?;
     Ok(builds)
-}
-
-/// Whether `limit`'s offset and fetch are non-negative literals, the only
-/// bounds the optimizer and the physical planner accept as they are. A
-/// negative bound, or an expression still to be folded, is left to them,
-/// so the statement is refused or planned as it would be with no shortcut.
-fn has_literal_bounds(limit: &Limit) -> bool {
-    matches!(limit.get_skip_type(), Ok(SkipType::Literal(_)))
-        && matches!(limit.get_fetch_type(), Ok(FetchType::Literal(_)))
 }
 
 #[cfg(test)]
@@ -436,6 +328,37 @@ mod tests {
         assert_eq!(rows(&one), 1, "a row a superfile holds is still found");
     }
 
+    /// Operators that make rows of their own keep them over a ruled-out
+    /// input: a `UNION ALL` returns its other branch's rows, a `LEFT JOIN`
+    /// returns every row of its left side, and a `GROUP BY` over no rows
+    /// returns no group.
+    #[test]
+    fn unions_joins_and_groups_over_a_ruled_out_scan_keep_their_rows() {
+        let conn = numbers();
+        let union = conn
+            .query_sql(&format!(
+                "SELECT n FROM numbers WHERE n > {PAST_EVERY_ROW} \
+                 UNION ALL SELECT n FROM numbers WHERE n = {SOME_ROW}"
+            ))
+            .expect("union");
+        assert_eq!(rows(&union), 1, "the matching branch's row");
+
+        let joined = conn
+            .query_sql(&format!(
+                "SELECT a.n, b.n FROM numbers a LEFT JOIN \
+                 (SELECT n FROM numbers WHERE n > {PAST_EVERY_ROW}) b ON a.n = b.n"
+            ))
+            .expect("left join");
+        assert_eq!(rows(&joined) as i64, ROWS, "every left row, unmatched");
+
+        let grouped = conn
+            .query_sql(&format!(
+                "SELECT n, COUNT(*) FROM numbers WHERE n > {PAST_EVERY_ROW} GROUP BY n"
+            ))
+            .expect("group by");
+        assert_eq!(rows(&grouped), 0, "no group");
+    }
+
     /// A selection whose filters rule out every superfile is answered as no
     /// rows of the columns the planned statement returns: the same names,
     /// types and nullability as a selection that plans, reads and finds
@@ -470,8 +393,8 @@ mod tests {
     }
 
     /// A negative `LIMIT` or `OFFSET` is refused whether or not the filters
-    /// rule out every superfile: the shortcut does not skip the planner's
-    /// check of the bounds.
+    /// rule out every superfile: planning the scan as no rows does not skip
+    /// the planner's check of the bounds.
     #[test]
     fn a_ruled_out_selection_with_a_negative_bound_is_refused() {
         let conn = numbers();
@@ -506,14 +429,14 @@ mod tests {
                 let statement = |filter: &str| {
                     format!("SELECT {columns} FROM numbers WHERE {filter} AND {conjunct}")
                 };
-                let shortcut = conn.query_sql(&statement(&ruled_out));
+                let ruled = conn.query_sql(&statement(&ruled_out));
                 let planned = conn.query_sql(&statement(&kept));
                 if cast == UNCASTABLE {
-                    let shortcut = shortcut.expect_err("refused when ruled out").to_string();
+                    let ruled = ruled.expect_err("refused when ruled out").to_string();
                     let planned = planned.expect_err("refused when planned").to_string();
-                    assert_eq!(shortcut, planned, "{}", statement(&ruled_out));
+                    assert_eq!(ruled, planned, "{}", statement(&ruled_out));
                 } else {
-                    assert_eq!(rows(&shortcut.expect("ruled out")), 0);
+                    assert_eq!(rows(&ruled.expect("ruled out")), 0);
                     assert_eq!(rows(&planned.expect("planned")), 0);
                 }
             }
@@ -539,18 +462,18 @@ mod tests {
                 let statement = |filter: &str| {
                     format!("SELECT {columns} FROM numbers WHERE {filter} AND {conjunct}")
                 };
-                let shortcut = conn.query_sql(&statement(&ruled_out));
+                let ruled = conn.query_sql(&statement(&ruled_out));
                 let planned = conn.query_sql(&statement(&kept));
                 if cast == UNSUPPORTED_CAST.0 {
-                    let shortcut = shortcut.expect_err("refused when ruled out").to_string();
+                    let ruled = ruled.expect_err("refused when ruled out").to_string();
                     let planned = planned.expect_err("refused when planned").to_string();
-                    assert_eq!(shortcut, planned, "{}", statement(&ruled_out));
+                    assert_eq!(ruled, planned, "{}", statement(&ruled_out));
                 } else {
-                    let shortcut = shortcut.expect("ruled out");
+                    let ruled = ruled.expect("ruled out");
                     let planned = planned.expect("planned");
-                    assert_eq!(rows(&shortcut), 0);
+                    assert_eq!(rows(&ruled), 0);
                     assert_eq!(rows(&planned), 0);
-                    assert_eq!(shortcut[0].schema(), planned[0].schema());
+                    assert_eq!(ruled[0].schema(), planned[0].schema());
                 }
             }
         }
