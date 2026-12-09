@@ -378,6 +378,34 @@ fn inject_drain_test_failure(epoch_id: String, phase: DrainTestFailurePhase, com
     map.insert(epoch_id, DrainTestFailure { phase, completed });
 }
 
+/// Run by a drain just before its membership commit, for the test that registered it under
+/// the drain's epoch.
+#[cfg(test)]
+type DrainTestProbe = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static DRAIN_TEST_PROBES: StdMutex<Option<HashMap<String, DrainTestProbe>>> = StdMutex::new(None);
+
+#[cfg(test)]
+fn probe_drain_before_commit(epoch_id: String, probe: DrainTestProbe) {
+    let mut guard = DRAIN_TEST_PROBES.lock().expect("drain test probe lock");
+    guard
+        .get_or_insert_with(HashMap::new)
+        .insert(epoch_id, probe);
+}
+
+#[cfg(test)]
+fn run_drain_probe_for_test(epoch_id: &str) {
+    let probe = DRAIN_TEST_PROBES
+        .lock()
+        .expect("drain test probe lock")
+        .as_mut()
+        .and_then(|probes| probes.remove(epoch_id));
+    if let Some(probe) = probe {
+        probe();
+    }
+}
+
 #[cfg(test)]
 fn maybe_fail_drain_for_test(
     epoch_id: &str,
@@ -9269,6 +9297,13 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         // are unreferenced and evicted under budget pressure. The in-memory
         // store tier is NOT warmed here: it has no eviction, so pre-committing
         // to it would pin bytes on a failed drain.
+        // The index build reads the drained cells through the disk cache before the commit names
+        // them. Held until it does, or fails.
+        let cached_ahead = hidden_inner
+            .options
+            .disk_cache
+            .as_ref()
+            .map(|cache| cache.cache_ahead_of_commit());
         if building_graph
             && !pending_cache_inserts.is_empty()
             && let Some(cache) = hidden_inner.options.disk_cache.as_ref()
@@ -9288,6 +9323,8 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             None
         };
         list_metadata.graph_ref = Some(graph_ref);
+        #[cfg(test)]
+        run_drain_probe_for_test(&remote_state.checkpoint.epoch_id);
         // Commit A (membership). Visibility-gating state MUST land here,
         // atomically with `drained_ranges`: cells, watermark, and the resident
         // graph in one CAS. Do not defer any of it to the settle below.
@@ -9305,6 +9342,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         .await
         .map_err(BuildError::from)?;
         hidden_inner.advance_manifest(new_manifest);
+        drop(cached_ahead);
         // Simulate a crash AFTER the membership commit landed but BEFORE settle.
         // With the atomic fix the commit already carries the graph, so the
         // just-drained rows stay visible without the settle; a test asserts
@@ -18691,6 +18729,41 @@ mod tests {
         )
         .expect("create");
         (table, cache)
+    }
+
+    /// A drain's index build reads cells its commit does not name yet, so until that commit lands
+    /// the disk cache takes no file for one no table names.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_keeps_its_uncommitted_cells_from_counting_as_replaced() {
+        let dir = TempDir::new().expect("tempdir");
+        let (table, cache) = drain_table_with_disk_cache(&dir, roomy_disk_budget());
+        commit_axis_vectors(&table, COMMIT_AS_DRAIN_TEST_ROWS);
+        assert!(
+            cache.takes_replaced_files_first(),
+            "every table names its files"
+        );
+        let (_hidden, epoch_id) = current_drain_epoch(&table).await;
+        let before_commit = Arc::new(StdMutex::new(None));
+        let seen = Arc::clone(&before_commit);
+        let probed = Arc::clone(&cache);
+        probe_drain_before_commit(
+            epoch_id,
+            Box::new(move || {
+                *seen.lock().expect("probe result") = Some(probed.takes_replaced_files_first());
+            }),
+        );
+
+        drain_once(&table).await.expect("drain");
+
+        assert_eq!(
+            *before_commit.lock().expect("probe result"),
+            Some(false),
+            "not while the drain's cells wait for their commit"
+        );
+        assert!(
+            cache.takes_replaced_files_first(),
+            "and again once it landed"
+        );
     }
 
     /// Commit `rows` rows of axis vectors to `table`.

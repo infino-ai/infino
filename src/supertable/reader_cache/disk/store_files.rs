@@ -1679,7 +1679,7 @@ mod tests {
 
         // The phantom is gone, so nothing can unlink the replacement out from under its entry.
         assert_eq!(
-            opened.evict_unindexed(u64::MAX, None),
+            opened.evict_unindexed(u64::MAX, None, None),
             0,
             "no unindexed leftovers"
         );

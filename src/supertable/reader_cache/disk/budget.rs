@@ -61,6 +61,16 @@ impl Drop for AheadRoom {
     }
 }
 
+impl EvictionCandidate {
+    fn of(uri: SuperfileUri, entry: &CachedEntry) -> Self {
+        Self {
+            uri,
+            size_bytes: entry.size_bytes.load(Ordering::Acquire),
+            last_access_us: entry.last_access_us.load(Ordering::Acquire),
+        }
+    }
+}
+
 impl DiskCacheStore {
     /// Whether dropping `uri`'s `entry` would actually release memory: it must be a
     /// lazy entry (no mmap — its cost is anonymous heap that `madvise` cannot
@@ -330,15 +340,34 @@ impl DiskCacheStore {
             return;
         }
         let over = cur - budget;
-        let freed = self.evict_unindexed(over, None);
-        if freed < over {
-            self.evict_block_files(over - freed, None);
+        self.evict_unopened(over, None, None);
+    }
+
+    /// Evict files no entry holds, never-opened files before block files, until `bytes_needed`
+    /// is freed. Returns the bytes freed. With `only_replaced`, only files those sets no longer
+    /// name.
+    fn evict_unopened(
+        &self,
+        bytes_needed: u64,
+        keep: Option<&SuperfileUri>,
+        only_replaced: Option<&LiveSets>,
+    ) -> u64 {
+        let freed = self.evict_unindexed(bytes_needed, keep, only_replaced);
+        if freed >= bytes_needed {
+            return freed;
         }
+        freed + self.evict_block_files(bytes_needed - freed, keep, only_replaced)
     }
 
     /// Delete never-opened files, oldest first, until `bytes_needed` is freed. Returns the bytes
-    /// freed. These go before live entries: nothing holds them, so deleting one is safe and cheap.
-    pub(crate) fn evict_unindexed(&self, bytes_needed: u64, keep: Option<&SuperfileUri>) -> u64 {
+    /// freed. These go before opened entries: nothing holds them, so deleting one is safe and
+    /// cheap. With `only_replaced`, only files those sets no longer name.
+    pub(crate) fn evict_unindexed(
+        &self,
+        bytes_needed: u64,
+        keep: Option<&SuperfileUri>,
+        only_replaced: Option<&LiveSets>,
+    ) -> u64 {
         // Usually empty after warmup; skip the snapshot allocation.
         if self.unindexed.is_empty() {
             return 0;
@@ -348,6 +377,7 @@ impl DiskCacheStore {
             .unindexed
             .iter()
             .filter(|e| Some(e.key()) != keep)
+            .filter(|e| only_replaced.is_none_or(|live| live.replaced(e.key())))
             .map(|e| (*e.key(), e.value().size_bytes, e.value().mtime_us))
             .collect();
 
@@ -381,7 +411,13 @@ impl DiskCacheStore {
         freed
     }
 
-    pub(crate) fn evict_block_files(&self, bytes_needed: u64, keep: Option<&SuperfileUri>) -> u64 {
+    /// [`Self::evict_unindexed`] for block files no entry holds.
+    pub(crate) fn evict_block_files(
+        &self,
+        bytes_needed: u64,
+        keep: Option<&SuperfileUri>,
+        only_replaced: Option<&LiveSets>,
+    ) -> u64 {
         if self.block_files.is_empty() {
             return 0;
         }
@@ -390,6 +426,7 @@ impl DiskCacheStore {
             .block_files
             .iter()
             .filter(|e| Some(e.key()) != keep)
+            .filter(|e| only_replaced.is_none_or(|live| live.replaced(e.key())))
             .map(|e| (*e.key(), e.value().size_bytes, e.value().mtime_us))
             .collect();
 
@@ -719,38 +756,40 @@ impl DiskCacheStore {
         bytes_needed: u64,
         keep: Option<&SuperfileUri>,
     ) -> Result<(), DiskCacheError> {
-        // Never-opened files go first; freeing one cannot hurt a live reader.
-        let freed = self.evict_unindexed(bytes_needed, keep);
+        // Files no open table names any more go first, whatever their kind and however recently
+        // they were read: no new query will read them.
+        let live = self.live_tables.live();
+        let mut freed = match &live {
+            Some(live) => self.evict_unopened(bytes_needed, keep, Some(live)),
+            None => 0,
+        };
         if freed >= bytes_needed {
             return Ok(());
         }
-        let freed = freed + self.evict_block_files(bytes_needed - freed, keep);
+        let pinned = self.pinned_with(keep);
+        // With a live set, one scan of the entries serves this pass and the policy's below.
+        let mut candidates = None;
+        if let Some(live) = &live {
+            let (replaced, mut others) = self.split_entries(live, &pinned);
+            freed += self.evict_replaced_entries(bytes_needed - freed, replaced, &mut others);
+            if freed >= bytes_needed {
+                return Ok(());
+            }
+            candidates = Some(others);
+        }
+        // Then the other files no entry holds; freeing one cannot hurt a live reader.
+        freed += self.evict_unopened(bytes_needed - freed, keep, None);
         if freed >= bytes_needed {
             return Ok(());
         }
         let bytes_needed = bytes_needed - freed;
 
-        // Clone the current pinned_fn out of the mutex
-        // before invoking it — the closure itself may
-        // acquire other locks (e.g., the supertable's
-        // manifest ArcSwap), and holding the cache's
-        // pinned_fn mutex across that call invites
-        // deadlocks.
-        let pinned_fn = {
-            let g = self.pinned_fn.lock().expect("pinned_fn mutex poisoned");
-            Arc::clone(&g)
-        };
-        let mut pinned = pinned_fn();
-        pinned.extend(keep.copied());
-        let candidates: Vec<EvictionCandidate> = self
-            .cached
-            .iter()
-            .map(|e| EvictionCandidate {
-                uri: *e.key(),
-                size_bytes: e.value().size_bytes.load(Ordering::Acquire),
-                last_access_us: e.value().last_access_us.load(Ordering::Acquire),
-            })
-            .collect();
+        let candidates = candidates.unwrap_or_else(|| {
+            self.cached
+                .iter()
+                .map(|e| EvictionCandidate::of(*e.key(), e.value()))
+                .collect()
+        });
         let victims = self
             .config
             .eviction
@@ -764,33 +803,101 @@ impl DiskCacheStore {
             return Err(DiskCacheError::BudgetExceeded);
         }
         for uri in victims {
-            // Atomic gate against concurrent eviction: only
-            // the caller that wins the removal runs
-            // unlink + decrement. Without this gate, two
-            // reservations evicting the same victim could
-            // double-decrement current_bytes. The removal
-            // also cancels the file's download.
+            // Only the caller that wins the removal unlinks and subtracts, so two reservations
+            // evicting the same file cannot count it twice. The removal also cancels the file's
+            // download.
             if let Some(entry) = self.remove_entry_cancelling_fill(&uri, |_| true) {
-                tracing::info!(
-                    target: "infino::cache",
-                    uri = %uri.0,
-                    size = entry.charged_bytes(),
-                    cached_at_us = self.cached_at_us(&uri),
-                    last_used_us = unix_us(self.store_time(entry.last_access_us.load(Ordering::Acquire))),
-                    "evict: live cached entry (budget pressure)"
-                );
-
-                // A leftover coordinator would keep the evicted entry, and its budget, alive.
-                self.coordinators.remove(&uri);
-
-                self.remove_local_copy(&uri);
-                let _ = fs::remove_file(self.blocks_path(&uri));
-                let _ = fs::remove_file(self.blocks_idx_path(&uri));
-                self.release_entry_accounting(&entry);
-                self.n_evictions.fetch_add(1, Ordering::AcqRel);
+                self.evict_removed(&uri, &entry, "evict: live cached entry (budget pressure)");
             }
         }
         Ok(())
+    }
+
+    /// One scan of the opened entries: the ones `live` no longer names and no query holds, least
+    /// recently used first, and the rest, for the eviction policy. A held entry is left to the
+    /// policy: removing it here would cancel its download, and a held entry is not removed.
+    fn split_entries(
+        &self,
+        live: &LiveSets,
+        pinned: &HashSet<SuperfileUri>,
+    ) -> (Vec<EvictionCandidate>, Vec<EvictionCandidate>) {
+        let mut replaced = Vec::new();
+        let mut others = Vec::with_capacity(self.cached.len());
+        for e in self.cached.iter() {
+            let candidate = EvictionCandidate::of(*e.key(), e.value());
+            if live.replaced(e.key()) && !pinned.contains(e.key()) && !e.value().held_by_query() {
+                replaced.push(candidate);
+            } else {
+                others.push(candidate);
+            }
+        }
+        replaced.sort_unstable_by_key(|candidate| candidate.last_access_us);
+        (replaced, others)
+    }
+
+    /// Evict `replaced`, in order, until `bytes_needed` is freed. Returns the bytes freed. The
+    /// eviction policy is not asked: it ranks files by when they may be read again, and no new
+    /// query reads these. One a query took since the scan stays, losing its download until the
+    /// next read starts it again, and goes back to the policy's `others`.
+    fn evict_replaced_entries(
+        &self,
+        bytes_needed: u64,
+        replaced: Vec<EvictionCandidate>,
+        others: &mut Vec<EvictionCandidate>,
+    ) -> u64 {
+        let mut freed = 0;
+        for candidate in replaced {
+            if freed >= bytes_needed {
+                break;
+            }
+            let uri = candidate.uri;
+            match self.remove_entry_cancelling_fill(&uri, |entry| !entry.held_by_query()) {
+                Some(entry) => {
+                    self.evict_removed(
+                        &uri,
+                        &entry,
+                        "evict: cached entry no table names (budget pressure)",
+                    );
+                    freed += entry.charged_bytes();
+                }
+                None => others.push(candidate),
+            }
+        }
+        freed
+    }
+
+    /// What eviction may not take: what the installed `pinned_fn` names, and `keep`.
+    fn pinned_with(&self, keep: Option<&SuperfileUri>) -> HashSet<SuperfileUri> {
+        // The closure is called outside the mutex: it may take other locks.
+        let pinned_fn = {
+            let g = self.pinned_fn.lock().expect("pinned_fn mutex poisoned");
+            Arc::clone(&g)
+        };
+        let mut pinned = pinned_fn();
+        pinned.extend(keep.copied());
+        pinned
+    }
+
+    /// Delete the files of `entry`, just removed from the cache under `uri`, and give its bytes
+    /// back.
+    fn evict_removed(&self, uri: &SuperfileUri, entry: &CachedEntry, what: &'static str) {
+        tracing::info!(
+            target: "infino::cache",
+            uri = %uri.0,
+            size = entry.charged_bytes(),
+            cached_at_us = self.cached_at_us(uri),
+            last_used_us = unix_us(self.store_time(entry.last_access_us.load(Ordering::Acquire))),
+            "{what}"
+        );
+
+        // A leftover coordinator would keep the evicted entry, and its budget, alive.
+        self.coordinators.remove(uri);
+
+        self.remove_local_copy(uri);
+        let _ = fs::remove_file(self.blocks_path(uri));
+        let _ = fs::remove_file(self.blocks_idx_path(uri));
+        self.release_entry_accounting(entry);
+        self.n_evictions.fetch_add(1, Ordering::AcqRel);
     }
 
     // Test helpers. Compiled only for tests, never into the shipped library.
@@ -1056,7 +1163,6 @@ mod tests {
         supertable::{
             manifest::{SuperfileUri, disk_cache::MetadataDiskCache, part::ContentHash},
             reader_cache::{
-                DiskCacheConfig,
                 block_source::CACHE_BLOCK_BYTES,
                 config::ColdFetchMode,
                 disk::{budget::*, created_at_us, file_mtime_us, test_support::*, unix_us},
@@ -1172,8 +1278,8 @@ mod tests {
             .await
             .expect("adopt the whole copy");
 
-        reopened.evict_unindexed(u64::MAX, None);
-        reopened.evict_block_files(u64::MAX, None);
+        reopened.evict_unindexed(u64::MAX, None, None);
+        reopened.evict_block_files(u64::MAX, None, None);
         reopened
             .evict_at_least(bytes.len() as u64)
             .await
@@ -1352,29 +1458,6 @@ mod tests {
         store.assert_budget_consistent();
     }
 
-    /// Opens `uri` lazily for streaming and returns its block source.
-    async fn open_lazily(
-        store: &Arc<DiskCacheStore>,
-        uri: &SuperfileUri,
-    ) -> Arc<BlockCachedSource> {
-        store
-            .open_for_query(uri, &uri.storage_path(), None, None, ReadIntent::Stream)
-            .await
-            .expect("stream lazy open");
-        store
-            .cached
-            .get(uri)
-            .and_then(|entry| entry.block_source().map(Arc::clone))
-            .expect("a lazy entry")
-    }
-
-    /// Opens `uri` lazily for streaming and reads its first byte, so one block is filled.
-    async fn open_and_fill_a_block(store: &Arc<DiskCacheStore>, uri: &SuperfileUri) {
-        let source = open_lazily(store, uri).await;
-        source.range(0, 1).await.expect("block read");
-        store.block_jobs_settled().await;
-    }
-
     /// Three `.blocks` files, least recently used first: one left by the previous run, and two
     /// this run wrote in one order, used in the other and released in write order.
     async fn three_block_files_by_last_use() -> (TempDir, Arc<DiskCacheStore>, [SuperfileUri; 3]) {
@@ -1407,15 +1490,13 @@ mod tests {
         (dir, store, [last_run, written_last, written_first])
     }
 
-    fn lazy_streaming(cfg: &mut DiskCacheConfig) {
-        cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
-        cfg.promotion_defer_timeout = Duration::MAX;
-    }
-
     /// Evicts one block file at a time, checking each goes in the order of `by_last_use`.
     fn assert_evicted_in_order(store: &DiskCacheStore, by_last_use: &[SuperfileUri]) {
         for (at, uri) in by_last_use.iter().enumerate() {
-            assert!(store.evict_block_files(1, None) > 0, "one file evicted");
+            assert!(
+                store.evict_block_files(1, None, None) > 0,
+                "one file evicted"
+            );
             assert!(
                 !store.blocks_path(uri).exists(),
                 "the least recently used goes first"
@@ -2037,6 +2118,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn block_files_make_up_only_what_never_opened_files_do_not_cover() {
+        let (_dir, before_restart) = test_store();
+        let block = usize::try_from(CACHE_BLOCK_BYTES).expect("block size");
+        let freed_first = seed_cache_file(
+            &before_restart,
+            &SuperfileUri::new_v4(),
+            &Bytes::from(vec![0; block]),
+        );
+        let block_files = [SuperfileUri::new_v4(), SuperfileUri::new_v4()];
+        for uri in &block_files {
+            seed_valid_block_file(&before_restart, uri, CACHE_BLOCK_BYTES, &[0]);
+        }
+        let store = reopen_store(&before_restart, |_| {});
+
+        store.evict_at_least(freed_first + 1).await.expect("evict");
+
+        let left = block_files
+            .iter()
+            .filter(|uri| store.blocks_path(uri).exists())
+            .count();
+        assert_eq!(left, 1, "one block file covers the last byte");
+        store.assert_budget_consistent();
+    }
+
+    #[tokio::test]
     async fn reopen_trims_retained_block_files_to_budget() {
         let (_dir, store) = test_store();
         let mut total = 0;
@@ -2047,10 +2153,10 @@ mod tests {
 
         let budget = total / 2;
         let reopened = reopen_store(&store, |cfg| cfg.disk_budget_bytes = budget);
-        assert!(
-            reopened.stats().current_bytes <= budget,
-            "a read-only reopen trims retained blocks to budget at scan, current={} budget={budget}",
-            reopened.stats().current_bytes
+        assert_eq!(
+            reopened.stats().current_bytes,
+            budget,
+            "a read-only reopen trims retained blocks to budget at scan, and no further"
         );
     }
 
