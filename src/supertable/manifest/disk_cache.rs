@@ -168,8 +168,8 @@ pub struct MetadataDiskCache {
     pins: DashMap<ContentHash, usize>,
     /// The newest manifest list a loader over this cache was built from.
     listed: Mutex<Option<Listed>>,
-    /// Objects an older list named and the newest does not. No load reads
-    /// them again, so the next put removes them first.
+    /// Objects an older list named and the newest does not. No load of the
+    /// newest list reads them, so the next put removes them first.
     unlisted: Mutex<HashSet<ContentHash>>,
     current_bytes: AtomicU64,
     /// The table's disk cache, whose budget what this cache holds is charged
@@ -477,7 +477,7 @@ impl MetadataDiskCache {
     /// is of no use to its readers.
     pub(crate) fn pin(self: &Arc<Self>, hash: ContentHash) -> Option<CachePin> {
         // The pin is counted before the entry is looked up, and eviction
-        // checks it under the entry's lock (see `evict_at_least`), so an
+        // checks it under the entry's lock (see `evict_unpinned`), so an
         // object is either pinned before eviction looks or gone when the
         // lookup runs, never evicted pinned.
         *self.pins.entry(hash).or_insert(0) += 1;
@@ -1319,23 +1319,24 @@ mod tests {
     }
 
     /// A pinned object no list names stays while the pin lives, and goes at
-    /// the first put after.
+    /// the first put after. Lists never name the objects handles pin today
+    /// (summaries sections), so this guards the sweep should one be pinned.
     #[tokio::test]
     async fn a_pinned_object_no_list_names_waits_for_its_pin() {
         let root = tmp_root("unlisted-pinned");
         let _ = fs::remove_dir_all(&root);
         let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
-        let section = put_object(&cache, b"summaries section a handle reads").await;
-        cache.note_listed(1, HashSet::from([section]));
-        let pin = cache.pin(section).expect("cached");
+        let part = put_object(&cache, b"part a handle has pinned").await;
+        cache.note_listed(1, HashSet::from([part]));
+        let pin = cache.pin(part).expect("cached");
         cache.note_listed(2, HashSet::new());
 
         put_object(&cache, b"first part after").await;
-        assert!(cache.contains(&section), "pinned");
+        assert!(cache.contains(&part), "pinned");
 
         drop(pin);
         put_object(&cache, b"second part after").await;
-        assert!(!cache.contains(&section));
+        assert!(!cache.contains(&part));
         let _ = fs::remove_dir_all(&root);
     }
 
