@@ -22,11 +22,16 @@
 //! frames, `key=value` pairs and hex ids, joined by `_`, `.`, `/`, `:` and
 //! `=`, with a little non-ASCII.
 //!
+//! `INFINO_BENCH_ANALYZER_PARQUET=<dir>` reads the documents from that
+//! directory's parquet shards instead (its `text` column, as the corpus
+//! loader reads one), for prose such as a web crawl, and times a query set
+//! made for prose.
+//!
 //! Invoked as `cargo bench -- analyzers`. `INFINO_BENCH_ANALYZER_LINES`
-//! sets the line count, `INFINO_DIAG_ITERS` the tokenize passes.
+//! sets the line (document) count, `INFINO_DIAG_ITERS` the tokenize passes.
 
 use std::{
-    fs,
+    env, fs,
     hint::black_box,
     path::Path,
     sync::Arc,
@@ -43,6 +48,7 @@ use infino::{
 use tempfile::TempDir;
 
 use crate::{
+    corpus::{CorpusSource, parquet_shards_for, parquet_text_docs},
     diag_common::{env_usize, percentile},
     markdown::{fmt_bandwidth, fmt_count, fmt_throughput, fmt_time},
     report::{Better, Block, Cell, Report, Section, metric, text},
@@ -77,13 +83,31 @@ enum Query {
     Count(&'static str),
 }
 
-/// The timed queries, by label.
-const QUERIES: [(&str, Query); 5] = [
+/// The timed queries on log lines, by label.
+const LOG_QUERIES: [(&str, Query); 5] = [
     ("bm25 `email`", Query::Bm25("email")),
     (
         "bm25 \"failed to place order\"",
         Query::Bm25("\"failed to place order\""),
     ),
+    (
+        "count text_match `email`",
+        Query::Count("SELECT count(*) FROM {t} WHERE text_match(body, 'email')"),
+    ),
+    (
+        "count ILIKE '%email%'",
+        Query::Count("SELECT count(*) FROM {t} WHERE body ILIKE '%email%'"),
+    ),
+    (
+        "count ILIKE '%conn%'",
+        Query::Count("SELECT count(*) FROM {t} WHERE body ILIKE '%conn%'"),
+    ),
+];
+
+/// The timed queries on a parquet corpus of prose, by label.
+const PROSE_QUERIES: [(&str, Query); 5] = [
+    ("bm25 `email`", Query::Bm25("email")),
+    ("bm25 \"united states\"", Query::Bm25("\"united states\"")),
     (
         "count text_match `email`",
         Query::Count("SELECT count(*) FROM {t} WHERE text_match(body, 'email')"),
@@ -265,10 +289,10 @@ fn run_query(conn: &Connection, query: &Query) -> usize {
     }
 }
 
-/// Median warm latency (ns) of each of [`QUERIES`] on `conn`'s table, after
+/// Median warm latency (ns) of each of `queries` on `conn`'s table, after
 /// one untimed run, with the rows each returned.
-fn time_queries(conn: &Connection, iters: usize) -> Vec<(f64, usize)> {
-    QUERIES
+fn time_queries(conn: &Connection, queries: &[(&str, Query)], iters: usize) -> Vec<(f64, usize)> {
+    queries
         .iter()
         .map(|(_, query)| {
             let rows = run_query(conn, query);
@@ -288,11 +312,23 @@ pub fn run() {
     let n_lines = env_usize("INFINO_BENCH_ANALYZER_LINES", DEFAULT_LINES).max(1);
     let iters = env_usize("INFINO_DIAG_ITERS", DEFAULT_ITERS).max(1);
     let query_iters = env_usize("INFINO_DIAG_QUERY_ITERS", DEFAULT_QUERY_ITERS).max(1);
-    let mut generator = Lines(SEED);
-    let lines: Vec<String> = (0..n_lines).map(|_| generator.line()).collect();
+    let parquet = env::var("INFINO_BENCH_ANALYZER_PARQUET").ok();
+    let (lines, queries, corpus): (Vec<String>, &[(&str, Query)], String) = match &parquet {
+        Some(dir) => {
+            let shards = parquet_shards_for(&CorpusSource::LocalParquet { dir: dir.into() });
+            let docs = parquet_text_docs(&shards, n_lines);
+            (docs, &PROSE_QUERIES, format!("documents from `{dir}`"))
+        }
+        None => {
+            let mut generator = Lines(SEED);
+            let lines = (0..n_lines).map(|_| generator.line()).collect();
+            (lines, &LOG_QUERIES, "synthetic log lines".to_owned())
+        }
+    };
+    let n_lines = lines.len();
     let input_bytes: usize = lines.iter().map(String::len).sum();
     eprintln!(
-        "[analyzers] {} lines, {} bytes",
+        "[analyzers] {} {corpus}, {} bytes",
         fmt_count(n_lines),
         fmt_count(input_bytes)
     );
@@ -328,7 +364,10 @@ pub fn run() {
             metric(build_ns, fmt_time(build_ns), Better::Lower),
             metric(stored_mib, format!("{stored_mib:.1} MiB"), Better::Lower),
         ]);
-        for ((label, _), (p50, hits)) in QUERIES.iter().zip(time_queries(&built.conn, query_iters))
+        for ((label, _), (p50, hits)) in
+            queries
+                .iter()
+                .zip(time_queries(&built.conn, queries, query_iters))
         {
             eprintln!(
                 "[analyzers] {analyzer}: {label}: {} rows, p50 {}",
@@ -349,7 +388,7 @@ pub fn run() {
         anchor: "bench/diagnostic/analyzers".into(),
         title: "Full-text analyzers on log text".into(),
         note: format!(
-            "{} synthetic log lines ({} bytes). Tokenize: the analyzer's inline scan, the index \
+            "{} {corpus} ({} bytes). Tokenize: the analyzer's inline scan, the index \
              build's path, median of {iters} passes. Build: one full-text column under the \
              analyzer, appended in {} -line batches and optimized; stored is the table's bytes \
              on disk. Queries: warm, on that table, median of {query_iters} runs after one \
