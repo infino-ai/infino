@@ -4758,7 +4758,7 @@ pub(crate) mod tests {
         },
         physical_expr_adapter::PhysicalExprAdapterFactory,
         physical_plan::{collect, execute_stream},
-        prelude::{SessionContext, cast, col, lit},
+        prelude::{Expr, SessionContext, cast, col, lit},
         scalar::ScalarValue,
     };
     use futures::StreamExt;
@@ -5221,14 +5221,12 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn or_on_fts_column_also_emits_a_term_leaf_per_value() {
+    /// Assert that `expr`, a value set `'Foo Bar', 'Bar Baz'` on the FTS
+    /// column `title`, yields the min/max leaf plus an `OR` with one
+    /// `AND` term leaf per value.
+    fn assert_one_and_leaf_per_value(expr: Expr) {
         let s = Arc::new(Schema::new(vec![Field::new("title", DataType::Utf8, true)]));
         let fts = HashSet::from(["title"]);
-        // OR form of an FTS-column IN — same term + min/max leaves as the IN arm.
-        let expr = col("title")
-            .eq(lit("Foo Bar"))
-            .or(col("title").eq(lit("Bar Baz")));
         let leaves = exprs_to_value_set_leaves(&[expr], &s, &fts, &standard_resolver);
 
         assert!(
@@ -5244,20 +5242,53 @@ pub(crate) mod tests {
                 _ => None,
             })
             .expect("FTS column also emits an OR of per-value term leaves");
-        let per_value: Vec<(&Vec<String>, BoolMode)> = branches
+        let per_value: Vec<(&str, &Vec<String>, BoolMode)> = branches
             .iter()
             .map(|branch| match branch.as_slice() {
-                [PruneLeaf::TermPresence { terms, mode, .. }] => (terms, *mode),
+                [
+                    PruneLeaf::TermPresence {
+                        column,
+                        terms,
+                        mode,
+                    },
+                ] => (column.as_str(), terms, *mode),
                 _ => panic!("one term leaf per value"),
             })
             .collect();
         assert_eq!(
             per_value,
             vec![
-                (&vec!["bar".to_string(), "baz".to_string()], BoolMode::And),
-                (&vec!["bar".to_string(), "foo".to_string()], BoolMode::And),
+                (
+                    "title",
+                    &vec!["bar".to_string(), "baz".to_string()],
+                    BoolMode::And
+                ),
+                (
+                    "title",
+                    &vec!["bar".to_string(), "foo".to_string()],
+                    BoolMode::And
+                ),
             ],
             "a superfile is kept only if it may hold all of one value's tokens"
+        );
+    }
+
+    #[test]
+    fn in_list_on_fts_column_also_emits_a_term_leaf_per_value() {
+        // 'Foo Bar' -> [bar, foo]; 'Bar Baz' -> [bar, baz]. Each value's
+        // tokens come out sorted-unique, in their own AND leaf.
+        assert_one_and_leaf_per_value(
+            col("title").in_list(vec![lit("Foo Bar"), lit("Bar Baz")], false),
+        );
+    }
+
+    #[test]
+    fn or_on_fts_column_also_emits_a_term_leaf_per_value() {
+        // OR form of an FTS-column IN — same term + min/max leaves as the IN arm.
+        assert_one_and_leaf_per_value(
+            col("title")
+                .eq(lit("Foo Bar"))
+                .or(col("title").eq(lit("Bar Baz"))),
         );
     }
 
@@ -5349,41 +5380,6 @@ pub(crate) mod tests {
         let expr = col("z").in_list(vec![lit(1_i64)], false);
         assert!(
             exprs_to_value_set_leaves(&[expr], &s, &HashSet::new(), &standard_resolver).is_empty()
-        );
-    }
-
-    #[test]
-    fn in_list_on_fts_column_also_emits_term_presence_bloom() {
-        let s = Arc::new(Schema::new(vec![Field::new("title", DataType::Utf8, true)]));
-        let fts = HashSet::from(["title"]);
-        // 'Foo Bar' → [foo, bar]; 'Bar Baz' → [bar, baz]. The shared `bar`
-        // is deduped, and the terms come out sorted-unique.
-        let expr = col("title").in_list(vec![lit("Foo Bar"), lit("Bar Baz")], false);
-        let leaves = exprs_to_value_set_leaves(&[expr], &s, &fts, &standard_resolver);
-
-        assert!(
-            leaves
-                .iter()
-                .any(|l| matches!(l, PruneLeaf::ScalarValueSet { .. })),
-            "scalar min/max leaf still emitted"
-        );
-        let (col_name, terms, mode) = leaves
-            .iter()
-            .find_map(|l| match l {
-                PruneLeaf::TermPresence {
-                    column,
-                    terms,
-                    mode,
-                } => Some((column.as_str(), terms, *mode)),
-                _ => None,
-            })
-            .expect("FTS column also emits a TermPresence bloom leaf");
-        assert_eq!(col_name, "title");
-        assert_eq!(mode, BoolMode::Or);
-        assert_eq!(
-            terms,
-            &vec!["bar".to_string(), "baz".to_string(), "foo".to_string()],
-            "tokens are deduped (shared `bar`) and sorted"
         );
     }
 
