@@ -269,27 +269,48 @@ fn prepare_scan_file(
     parquet_meta: Arc<ParquetMetaData>,
     statistics: bool,
 ) -> DfResult<Arc<PreparedScanFile>> {
+    let prepared = describe_scan_file(entry, reader, tier, parquet_meta, statistics)?;
+    register_scan_file(scan_store, scan_footers, &prepared);
+    Ok(Arc::new(prepared))
+}
+
+/// Describe an opened superfile for the scan, without registering it: what
+/// [`prepare_scan_file`] hands the scan, before the scan holds it.
+fn describe_scan_file(
+    entry: &SuperfileEntry,
+    reader: Arc<SuperfileReader>,
+    tier: OpenTier,
+    parquet_meta: Arc<ParquetMetaData>,
+    statistics: bool,
+) -> DfResult<PreparedScanFile> {
     let path = ObjPath::from(entry.storage_path());
-    let source = reader.byte_source();
-    let size = source.size();
+    let size = reader.byte_source().size();
     let shape = reader.scan_shape(|| scan_shape(&reader, &parquet_meta));
     let footer = scan_footer_of(entry, &reader, parquet_meta, statistics)?;
-    scan_store.insert_source(path.clone(), source);
-    scan_footers.insert(
-        path.clone(),
-        Arc::new(ScanFooter::new(
-            Arc::clone(&footer),
-            Arc::clone(&shape.leaf_bytes),
-        )),
-    );
-    Ok(Arc::new(PreparedScanFile {
+    Ok(PreparedScanFile {
         reader,
         path,
         size,
         shape,
         footer,
         tier,
-    }))
+    })
+}
+
+/// Register `prepared` with the scan's store and footers, which hold it until the statement ends.
+fn register_scan_file(
+    scan_store: &SuperfileObjectStore,
+    scan_footers: &ScanFooters,
+    prepared: &PreparedScanFile,
+) {
+    scan_store.insert_source(prepared.path.clone(), prepared.reader.byte_source());
+    scan_footers.insert(
+        prepared.path.clone(),
+        Arc::new(ScanFooter::new(
+            Arc::clone(&prepared.footer),
+            Arc::clone(&prepared.shape.leaf_bytes),
+        )),
+    );
 }
 
 /// Work out what a scan needs from `parquet_meta`, the page-indexed footer of `reader`'s file:
@@ -480,9 +501,21 @@ impl PreparedFiles {
         entry: &SuperfileEntry,
         prepared: &PreparedScanFile,
     ) {
-        if !cache.is_some_and(|cache| cache.holds_mapped(&entry.uri, &prepared.reader)) {
-            self.planned_bytes
-                .fetch_add(prepared.metadata_bytes(), atomic::Ordering::AcqRel);
+        self.planned_bytes.fetch_add(
+            Self::planned_bytes_of(cache, entry, prepared),
+            atomic::Ordering::AcqRel,
+        );
+    }
+
+    /// What `count_planned` counts for `prepared`, opened for `entry`.
+    fn planned_bytes_of(
+        cache: Option<&Arc<DiskCacheStore>>,
+        entry: &SuperfileEntry,
+        prepared: &PreparedScanFile,
+    ) -> u64 {
+        match cache.is_some_and(|cache| cache.holds_mapped(&entry.uri, &prepared.reader)) {
+            true => 0,
+            false => prepared.metadata_bytes(),
         }
     }
 }
@@ -2479,6 +2512,97 @@ impl SupertableProvider {
         }
     }
 
+    /// `entry` opened for planning as `prepared_scan_file` opens it, but neither registered with
+    /// the scan nor counted toward the statement's planning: a plain scan sees what the file's
+    /// metadata weighs before it decides to hold it (see `scan`). Dropped, the statement holds
+    /// nothing of it.
+    fn opened_scan_file(
+        &self,
+        entry: Arc<SuperfileEntry>,
+    ) -> impl Future<Output = DfResult<PreparedScanFile>> + Send + 'static {
+        let store = Arc::clone(&self.store);
+        let disk_cache = self.disk_cache.clone();
+        let open_intent = self.open_intent;
+        let storage = self.manifest.options.storage.clone();
+        let statistics = self.manifest.statistics_loaded();
+        async move {
+            let resident = superfile_reader_in_memory(
+                &store,
+                disk_cache.as_ref(),
+                storage.as_ref(),
+                &entry.uri,
+                &entry.storage_path(),
+                open_intent,
+            );
+            let describe = |reader, tier, parquet_meta| {
+                describe_scan_file(&entry, reader, tier, parquet_meta, statistics).inspect(
+                    |opened: &PreparedScanFile| {
+                        charge_footer(
+                            disk_cache.as_ref(),
+                            &entry,
+                            &opened.reader,
+                            &opened.footer,
+                            || opened.shape.footer_bytes,
+                        );
+                    },
+                )
+            };
+            if let Some((reader, tier)) = &resident
+                && let Some(parquet_meta) = reader.loaded_parquet_metadata_with_page_index()
+            {
+                return describe(Arc::clone(reader), *tier, parquet_meta);
+            }
+            // On a task of its own, as `prepared_scan_file` opens a file, for its decodes.
+            let open = {
+                let entry = Arc::clone(&entry);
+                let store = Arc::clone(&store);
+                let disk_cache = disk_cache.clone();
+                let storage = storage.clone();
+                async move {
+                    open_indexed(
+                        &store,
+                        disk_cache.as_ref(),
+                        storage.as_ref(),
+                        &entry,
+                        open_intent,
+                        resident,
+                    )
+                    .await
+                }
+            };
+            let (reader, tier, parquet_meta) = SpawnedTask::spawn(open.in_current_span())
+                .join_unwind()
+                .await
+                .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
+            describe(reader, tier, parquet_meta)
+        }
+    }
+
+    /// `opened`, from `opened_scan_file`, held by the statement's planning: registered with the
+    /// scan and counted, as `prepared_scan_file` does. A file another scan of the statement
+    /// prepared meanwhile is that one, and `opened` is dropped.
+    async fn planned_scan_file(
+        &self,
+        entry: &SuperfileEntry,
+        opened: PreparedScanFile,
+    ) -> Arc<PreparedScanFile> {
+        let cell = self
+            .prepared_scan_files
+            .files
+            .entry(entry.superfile_id)
+            .or_insert_with(|| Arc::new(OnceCell::new()))
+            .clone();
+        let prepared = cell
+            .get_or_init(|| async {
+                register_scan_file(&self.scan_store, &self.scan_footers, &opened);
+                self.prepared_scan_files
+                    .count_planned(self.disk_cache.as_ref(), entry, &opened);
+                Arc::new(opened)
+            })
+            .await;
+        Arc::clone(prepared)
+    }
+
     /// Test hook: how many superfiles survive pruning for `filters` — the
     /// observable behind "did the index prune more than min/max?".
     #[cfg(test)]
@@ -3369,42 +3493,46 @@ impl TableProvider for SupertableProvider {
             files = survivor_entries.len(),
             deferred = tracing::field::Empty,
         );
-        // Opens running at once are not counted until each finishes, so each one that may be left
-        // to the scan holds a reservation of the first file's metadata until it is counted itself:
-        // otherwise `superfiles_in_flight` opens all find the share empty and planning keeps every
-        // one. The first file is opened alone for that size; the join below finds it prepared.
-        let open_estimate = match (planning_share, survivor_entries.first()) {
-            (Some(_), Some(first)) => Some(
-                self.prepared_scan_file(Arc::clone(first))
-                    .instrument(open_span.clone())
-                    .await?
-                    .metadata_bytes(),
-            ),
-            _ => None,
-        };
+        // Opens running at once are not counted until each finishes, and files' metadata differ
+        // in size, so a file that may be left to the scan is opened before planning decides to
+        // hold it. Its metadata is then reserved until it is counted, and planning holds it only
+        // if what it holds and has reserved before it is under the share, as it would opening one
+        // file at a time; otherwise it is dropped unregistered, and the scan opens it again. The
+        // first file is opened alone, so the others see what it holds.
+        if planning_share.is_some()
+            && let Some(first) = survivor_entries.first()
+        {
+            self.prepared_scan_file(Arc::clone(first))
+                .instrument(open_span.clone())
+                .await?;
+        }
         let reserved_bytes = &atomic::AtomicU64::new(0);
+        let held_before = |pending: u64| planned_bytes.load(atomic::Ordering::Acquire) + pending;
         let opened: Vec<Option<Arc<PreparedScanFile>>> = try_join_bounded(
             survivor_entries
                 .iter()
                 .cloned()
                 .enumerate()
                 .map(|(place, entry)| async move {
-                    let mut reservation = 0;
-                    if let Some(share) = planning_share
-                        && let Some(estimate) = open_estimate
-                        && place > 0
-                        && self.left_to_scan(&entry, now)?
-                    {
-                        let pending = reserved_bytes.fetch_add(estimate, atomic::Ordering::AcqRel);
-                        if planned_bytes.load(atomic::Ordering::Acquire) + pending >= share {
-                            reserved_bytes.fetch_sub(estimate, atomic::Ordering::AcqRel);
-                            return Ok(None);
-                        }
-                        reservation = estimate;
+                    let Some(share) = planning_share.filter(|_| place > 0) else {
+                        return Ok(Some(self.prepared_scan_file(entry).await?));
+                    };
+                    if !self.left_to_scan(&entry, now)? {
+                        return Ok(Some(self.prepared_scan_file(entry).await?));
                     }
-                    let prepared = self.prepared_scan_file(entry).await;
-                    reserved_bytes.fetch_sub(reservation, atomic::Ordering::AcqRel);
-                    Ok::<_, DataFusionError>(Some(prepared?))
+                    if held_before(reserved_bytes.load(atomic::Ordering::Acquire)) >= share {
+                        return Ok(None);
+                    }
+                    let opened = self.opened_scan_file(Arc::clone(&entry)).await?;
+                    let bytes =
+                        PreparedFiles::planned_bytes_of(self.disk_cache.as_ref(), &entry, &opened);
+                    let pending = reserved_bytes.fetch_add(bytes, atomic::Ordering::AcqRel);
+                    let prepared = match held_before(pending) < share {
+                        true => Some(self.planned_scan_file(&entry, opened).await),
+                        false => None,
+                    };
+                    reserved_bytes.fetch_sub(bytes, atomic::Ordering::AcqRel);
+                    Ok::<_, DataFusionError>(prepared)
                 }),
             in_flight,
         )
@@ -8567,6 +8695,91 @@ pub(crate) mod tests {
                 provider.prepared_scan_files.files.len(),
                 planned,
                 "budget {budget}"
+            );
+        }
+    }
+
+    /// Rows in each larger file of the unequal-footers test, one row group each.
+    const LARGE_FOOTER_ROW_GROUPS: usize = 100;
+
+    /// Planning's opens running at once hold what files of unequal metadata weigh, not what the
+    /// first one does: it stops at its share as it does opening one file at a time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn planning_opening_files_of_unequal_metadata_at_once_stops_at_its_share() {
+        // Three cold files, the first of one row group and the other two of a hundred, all opened
+        // at once.
+        //  - with a share one byte past the first file's metadata twice over, planning prepares
+        //    the first and one large file: the second large one finds the first two past it;
+        //  - with a share one byte past the first and one large file, it prepares all three;
+        //  - with a share the first file fills, it prepares that one alone.
+        // Every case returns every row. This test pins that an open is held by what its own file
+        // weighs: each sized as the first file, both large files fit the first share.
+        let storage_dir = TempDir::new().expect("storage tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let options = || {
+            let mut options = default_supertable_options()
+                .with_storage(Arc::clone(&storage))
+                .with_superfiles_in_flight(BUDGET_TEST_FILES);
+            options.row_group_size = Some(1);
+            options
+        };
+        let mut titles = Vec::new();
+        {
+            let table = Supertable::create(options()).expect("create");
+            for file in 0..BUDGET_TEST_FILES {
+                let rows = match file {
+                    0 => 1,
+                    _ => LARGE_FOOTER_ROW_GROUPS,
+                };
+                let file_titles: Vec<String> = (0..rows)
+                    .map(|row| format!("file {file} row {row}"))
+                    .collect();
+                let refs: Vec<&str> = file_titles.iter().map(String::as_str).collect();
+                let mut writer = table.writer().expect("writer");
+                writer.append(&build_title_batch(&refs)).expect("append");
+                writer.commit().expect("commit");
+                titles.extend(file_titles);
+            }
+        }
+        titles.sort();
+        let (_measure_dir, _measure_cache, measured) =
+            opened_charged_to(options(), HeapBudget::with_budget(None));
+        let provider = provider_of(&measured);
+        let mut bytes = Vec::new();
+        for entry in &provider.manifest().superfiles {
+            let prepared = provider
+                .prepared_scan_file(Arc::clone(entry))
+                .await
+                .expect("prepare");
+            bytes.push(prepared.metadata_bytes());
+        }
+        let (first_bytes, large_bytes) = (bytes[0], bytes[1]);
+        assert_eq!(
+            provider.manifest().superfiles[0].n_docs,
+            1,
+            "the small file is first"
+        );
+        assert_eq!(bytes[1], bytes[2], "the large files weigh the same");
+        assert!(
+            large_bytes > 2 * first_bytes,
+            "a large file weighs more than the first twice over"
+        );
+        for (share, planned) in [
+            (2 * first_bytes + 1, 2),
+            (first_bytes + large_bytes + 1, BUDGET_TEST_FILES),
+            (first_bytes, 1),
+        ] {
+            let budget = share * BUDGET_PER_PLANNING_SHARE;
+            let (_cache_dir, _cache, table) =
+                opened_charged_to(options(), HeapBudget::with_budget(Some(budget)));
+            let plain = format!("SELECT title FROM {TABLE_NAME}");
+            let (provider, _ctx, got) = titles_of(&table, &plain).await;
+            assert_eq!(got, titles, "share {share}");
+            assert_eq!(
+                provider.prepared_scan_files.files.len(),
+                planned,
+                "share {share}"
             );
         }
     }
