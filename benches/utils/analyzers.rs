@@ -38,8 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arrow_array::Int64Array;
-use arrow_array::{LargeStringArray, RecordBatch};
+use arrow_array::{Int64Array, LargeStringArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use infino::{
     Bm25SearchOptions, Connection, FtsField, IndexSpec, OptimizeOptions, connect,
