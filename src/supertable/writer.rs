@@ -15219,9 +15219,9 @@ async fn persist_commit_with_layer_async(
         // collide again and spend the CPU the next winner needs.
         let max_attempts = MAX_COMMIT_ATTEMPTS.max(max_retries);
         let mut stalled: u32 = 0;
+        let mut seen_at_last_loss = inner.manifest.load().get_manifest_id();
         for lost in 0..max_attempts {
             let old = inner.manifest.load_full();
-            let base_id = old.get_manifest_id();
             // A prior attempt found its id occupied by a crash-orphaned
             // manifest list — derive this attempt's successor past it.
             let old = if next_id_floor > 0 {
@@ -15300,7 +15300,13 @@ async fn persist_commit_with_layer_async(
                     next_id_floor = next_id_floor.max(
                         refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id).await?,
                     );
-                    let progressed = inner.manifest.load().get_manifest_id() > base_id;
+                    // Progress since the last lost race, not since this
+                    // attempt's base: a writer that published while this one
+                    // waited moved the base, and losing the next attempt to
+                    // a writer still publishing is no sign the table is stuck.
+                    let seen_now = inner.manifest.load().get_manifest_id();
+                    let progressed = seen_now > seen_at_last_loss;
+                    seen_at_last_loss = seen_now;
                     stalled = if progressed { 0 } else { stalled + 1 };
                     // A refreshed list that records the token settles it: an
                     // earlier attempt, or an earlier call, published these rows.
