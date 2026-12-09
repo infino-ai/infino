@@ -723,8 +723,8 @@ parallel, beside at most one update or delete at a time per table handle,
 and publish one at a time; across processes, the compare-and-swap on the
 manifest pointer orders commits, and one that loses re-stacks its
 superfiles on the winner's manifest and swaps again without rebuilding
-them. A race lost to a writer that published is retried at once and costs
-no retry budget.
+them. Every lost race backs off before the next attempt; one lost to a
+writer that published since costs no retry budget.
 - **Schema and grid.** An append that adds a column runs beside other
 appends: one that adds no column lands on a schema that only gained
 nullable columns since it was built, reading those columns as null; one

@@ -414,11 +414,11 @@ const BUILD_SCRATCH_DENOM: usize = 2;
 /// Most attempts one commit makes while other writers keep publishing
 /// ahead of it. A lost race only counts against `max_commit_retries` when
 /// nobody published (see `persist_commit_with_layer_async`), so this is
-/// what bounds how long a writer that keeps losing to a busy table waits:
-/// each attempt costs a manifest list write and a pointer swap, so at the
-/// tens of milliseconds an object store takes for those, this is seconds
-/// of losing, against one winner per round however many writers there
-/// are. Not a multiple of `max_commit_retries`, which counts stalls, not
+/// what bounds how long a writer that keeps losing to a busy table waits.
+/// Every lost race backs off (`backoff_delay`: 10 ms doubling to about
+/// 640 ms from the seventh), so the bound is about 2.7 minutes of backoff
+/// plus the attempts themselves, each a manifest list write and a pointer
+/// swap. Not a multiple of `max_commit_retries`, which counts stalls, not
 /// writers.
 const MAX_COMMIT_ATTEMPTS: u32 = 256;
 
@@ -13515,10 +13515,10 @@ pub(super) fn backoff_delay(attempt: u32) -> time::Duration {
 ///     from storage (inheriting unchanged parts via
 ///     content-addressed Arc::clone). If it already lists this
 ///     commit's superfiles, the attempt published behind a lost
-///     response: return it. If another writer published, loop at
-///     once; if nobody did, sleep with jittered backoff, loop.
+///     response: return it. Otherwise sleep with jittered backoff that
+///     grows with the races this commit has lost, and loop.
 ///  5. After `opts.max_commit_retries` lost races in a row with nobody
-///     publishing, or `MAX_COMMIT_ATTEMPTS` attempts in all: surface
+///     publishing between them, or `MAX_COMMIT_ATTEMPTS` attempts in all: surface
 ///     `CommitError::WriteContentionExhausted`.
 ///
 /// **Idempotency across retries.** Superfile URIs are UUID v4 —
