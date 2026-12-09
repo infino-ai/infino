@@ -82,6 +82,11 @@ const RETIRED_CONFIG_KEYS: &[(&str, &str)] = &[
         "vector.hnsw_sq8_walk",
         "vector.hnsw_plane — `sq8` is the old `true`, `sq16` the old `false`",
     ),
+    (
+        "vector.global_fine_rerank_pool_floor",
+        "vector.global_fine_rerank_mult (a non-zero value keeps `k` times it \
+         rows per scanned cluster) or a per-query `rerank_mult`",
+    ),
 ];
 
 /// Keys that still load under their old name, as `(old, new)`. The loader
