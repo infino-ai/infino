@@ -100,8 +100,9 @@ pub enum InfinoError {
     /// A concurrent writer won the race: an optimistic-concurrency
     /// (compare-and-set) precondition failed and the operation's own retry
     /// budget was exhausted, or another writer in this process holds the
-    /// table's writer slot exclusively (an update, delete, schema change or
-    /// hydrate), or has claimed it and is waiting for appends to drain.
+    /// table's writer slot exclusively (a schema change or hydrate), or has
+    /// claimed it and is waiting for the appends, updates and deletes in
+    /// flight to drain.
     ///
     /// **Retryable.** Nothing partial is left visible — the losing writer's
     /// manifest swap never published, and a mutation whose WAL did become
@@ -659,7 +660,8 @@ impl From<SupertableBuildError> for InfinoError {
             // has had the retries spent on its behalf.
             SupertableBuildError::SupertableInUse
             | SupertableBuildError::WriteContention
-            | SupertableBuildError::SchemaMoved { .. } => InfinoError::Conflict(message),
+            | SupertableBuildError::SchemaMoved { .. }
+            | SupertableBuildError::GridMoved => InfinoError::Conflict(message),
             // Ours: a store, scratch file, thread pool or cache directory
             // failing while the write ran, none of it the caller's to fix.
             SupertableBuildError::Store(_)

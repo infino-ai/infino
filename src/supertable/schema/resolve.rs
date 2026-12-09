@@ -176,7 +176,8 @@ pub fn resolve_batch(
 /// column's analyzer takes: a `keyword` value longer than
 /// [`KEYWORD_TERM_MAX_BYTES`], or a `pattern` value holding a run of word
 /// characters longer than [`PATTERN_TERM_MAX_BYTES`]. Other columns and
-/// nulls pass.
+/// nulls pass: `standard` and `split_by_non_alpha` cut a long run into
+/// pieces of 255 characters instead.
 fn check_term_lengths(
     column: &str,
     index: Option<&ColumnIndex>,
@@ -188,7 +189,8 @@ fn check_term_lengths(
     let (term_len, max): (fn(&str) -> usize, usize) = match analyzer {
         Analyzer::Keyword => (str::len, KEYWORD_TERM_MAX_BYTES),
         Analyzer::Pattern => (longest_pattern_run, PATTERN_TERM_MAX_BYTES),
-        Analyzer::Standard => return Ok(()),
+        // Both cut a long run into pieces instead of refusing it.
+        Analyzer::Standard | Analyzer::SplitByNonAlpha => return Ok(()),
     };
     let longest = match array.data_type() {
         DataType::Utf8 => array

@@ -25,6 +25,8 @@ mod staleness;
 #[cfg(test)]
 pub(crate) mod test_util;
 mod work;
+#[cfg(any(test, feature = "work-counts"))]
+pub(crate) mod work_counts;
 
 pub use core::*;
 
@@ -44,3 +46,21 @@ pub(in crate::superfile::fts) use sink::{TopKEntry, finish_head, select_head};
 pub use size::{DfBucket, FtsSizeBreakdown};
 pub(crate) use staleness::{FtsStaleness, StaleColumn};
 pub use work::MatchWork;
+#[cfg(any(test, feature = "work-counts"))]
+pub use work_counts::{Work, WorkCounts, take_work_counts};
+
+/// Count `n` units of work on counter `Work::$w` (see `work_counts`).
+/// Expands to nothing without the `work-counts` feature: `n` is not
+/// evaluated, so the kernels carry no counter code.
+macro_rules! count_work {
+    ($w:ident, $n:expr) => {{
+        #[cfg(any(test, feature = "work-counts"))]
+        {
+            $crate::superfile::fts::reader::work_counts::add(
+                $crate::superfile::fts::reader::work_counts::Work::$w,
+                ($n) as u64,
+            );
+        }
+    }};
+}
+pub(crate) use count_work;

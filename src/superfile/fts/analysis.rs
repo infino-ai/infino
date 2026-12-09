@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
 //! The per-column analysis chain: a base tokenizer (`standard`,
-//! `keyword` or `pattern`) plus, for `standard`, optional stopword
-//! removal and stemming, in that order.
+//! `keyword`, `pattern` or `split_by_non_alpha`) plus, for `standard`,
+//! optional stopword removal and stemming, in that order.
 //!
 //! ## Shape
 //!
@@ -14,7 +14,9 @@
 //! filters (or [`KeywordTokenizer`], which keeps the whole value as one
 //! term and takes no filter: a stopword or a stem of a whole value would
 //! no longer be that value; or [`PatternTokenizer`], which splits as
-//! Lucene's default pattern tokenizer does and takes no filter either):
+//! Lucene's default pattern tokenizer does and takes no filter either;
+//! or [`SplitByNonAlphaTokenizer`], ClickHouse's `splitByNonAlpha` split
+//! for log text, which takes none either):
 //! stopwords are removed from the *unstemmed* token, then what
 //! survives is stemmed. The order is not configurable and is baked
 //! into the chain's name, so there is exactly one canonical spelling
@@ -98,8 +100,9 @@ use std::{any::Any, borrow::Cow, sync::Arc};
 use rust_stemmers::{Algorithm, Stemmer as Snowball};
 
 use super::tokenize::{
-    KEYWORD_TOKENIZER, KeywordTokenizer, PATTERN_TOKENIZER, PatternTokenizer, STANDARD_TOKENIZER,
-    StandardTokenizer, Tokenizer,
+    KEYWORD_TOKENIZER, KeywordTokenizer, PATTERN_TOKENIZER, PatternTokenizer,
+    SPLIT_BY_NON_ALPHA_TOKENIZER, STANDARD_TOKENIZER, SplitByNonAlphaTokenizer, StandardTokenizer,
+    Tokenizer,
 };
 use crate::superfile::error::ReadError;
 
@@ -223,6 +226,10 @@ const KEYWORD_REVISION: u32 = 1;
 /// reason as [`KEYWORD_REVISION`].
 const PATTERN_REVISION: u32 = 1;
 
+/// The `split_by_non_alpha` tokenizer's analysis revision. Starts at 1 for
+/// the same reason as [`KEYWORD_REVISION`].
+const SPLIT_BY_NON_ALPHA_REVISION: u32 = 1;
+
 /// The base tokenizer a column's analysis starts from. A column names it
 /// with [`FtsField::analyzer`](crate::FtsField::analyzer); see there for
 /// what each one indexes.
@@ -241,17 +248,24 @@ pub enum Analyzer {
     /// `lowercase` filter does: `www.Example.com` is `www`, `example`,
     /// `com`. Takes no stopwords or stemmer.
     Pattern,
+    /// Split at every ASCII byte outside `[A-Za-z0-9]`, `_` included, and
+    /// lowercase ASCII letters, as ClickHouse's `splitByNonAlpha` with a
+    /// `lower` preprocessor: `send_email`, `email.sent` and `/v1/email`
+    /// all hold `email`. Non-ASCII characters stay inside their token. For
+    /// log text. Takes no stopwords or stemmer.
+    SplitByNonAlpha,
 }
 
 impl Analyzer {
-    /// Resolve an analyzer by name — `"standard"`, `"keyword"` or
-    /// `"pattern"` — or `None` for a name this engine does not ship. Exact
-    /// match, like [`Stopwords::from_name`].
+    /// Resolve an analyzer by name — `"standard"`, `"keyword"`,
+    /// `"pattern"` or `"split_by_non_alpha"` — or `None` for a name this
+    /// engine does not ship. Exact match, like [`Stopwords::from_name`].
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name {
             STANDARD_TOKENIZER => Some(Self::Standard),
             KEYWORD_TOKENIZER => Some(Self::Keyword),
             PATTERN_TOKENIZER => Some(Self::Pattern),
+            SPLIT_BY_NON_ALPHA_TOKENIZER => Some(Self::SplitByNonAlpha),
             _ => None,
         }
     }
@@ -262,6 +276,7 @@ impl Analyzer {
             Self::Standard => STANDARD_TOKENIZER,
             Self::Keyword => KEYWORD_TOKENIZER,
             Self::Pattern => PATTERN_TOKENIZER,
+            Self::SplitByNonAlpha => SPLIT_BY_NON_ALPHA_TOKENIZER,
         }
     }
 
@@ -270,6 +285,7 @@ impl Analyzer {
             Self::Standard => STANDARD_REVISION,
             Self::Keyword => KEYWORD_REVISION,
             Self::Pattern => PATTERN_REVISION,
+            Self::SplitByNonAlpha => SPLIT_BY_NON_ALPHA_REVISION,
         }
     }
 }
@@ -297,8 +313,9 @@ pub(crate) fn check_recorded_tokenizer(
 pub(crate) const REMOVED_ANALYZER: &str = "ascii_lower";
 
 /// Refuse a chain that cannot be built: only `standard` takes stopwords
-/// or a stemmer. `keyword` keeps the whole value, and `pattern` is
-/// Lucene's default pattern analyzer only, which has no filter. The
+/// or a stemmer. `keyword` keeps the whole value, `pattern` is Lucene's
+/// default pattern analyzer only, which has no filter, and
+/// `split_by_non_alpha` is ClickHouse's split, which has none either. The
 /// message names the setting refused.
 pub(crate) fn check_chain(
     analyzer: Analyzer,
@@ -543,7 +560,8 @@ fn combine_revisions(base: u32, stopwords: u32, stemmer: u32) -> u32 {
 }
 
 /// Build the tokenizer for a chain: [`KeywordTokenizer`] for `keyword`,
-/// [`PatternTokenizer`] for `pattern`, the bare [`StandardTokenizer`] when
+/// [`PatternTokenizer`] for `pattern`, [`SplitByNonAlphaTokenizer`] for
+/// `split_by_non_alpha`, the bare [`StandardTokenizer`] when
 /// no filter is active, otherwise a [`ChainTokenizer`].
 ///
 /// A filterless chain must *not* be wrapped — the wrapper would report a
@@ -558,6 +576,7 @@ pub(crate) fn chain_tokenizer(
     match analyzer {
         Analyzer::Keyword => return Arc::new(KeywordTokenizer),
         Analyzer::Pattern => return Arc::new(PatternTokenizer),
+        Analyzer::SplitByNonAlpha => return Arc::new(SplitByNonAlphaTokenizer),
         Analyzer::Standard => {}
     }
     if stopwords == Stopwords::None && stemmer == Stemmer::None {
@@ -813,7 +832,11 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 4, "two stopword sets x two stemmers");
-        for analyzer in [Analyzer::Keyword, Analyzer::Pattern] {
+        for analyzer in [
+            Analyzer::Keyword,
+            Analyzer::Pattern,
+            Analyzer::SplitByNonAlpha,
+        ] {
             let name = chain_name(analyzer, Stopwords::None, Stemmer::None);
             assert_eq!(name, analyzer.as_str());
             assert!(!seen.contains(&name));
@@ -1018,7 +1041,16 @@ mod tests {
         assert_eq!(open(Some(STANDARD_TOKENIZER)), Analyzer::Standard);
         assert_eq!(open(Some(KEYWORD_TOKENIZER)), Analyzer::Keyword);
         assert_eq!(open(Some(PATTERN_TOKENIZER)), Analyzer::Pattern);
-        for name in [Analyzer::Standard, Analyzer::Keyword, Analyzer::Pattern] {
+        assert_eq!(
+            open(Some(SPLIT_BY_NON_ALPHA_TOKENIZER)),
+            Analyzer::SplitByNonAlpha
+        );
+        for name in [
+            Analyzer::Standard,
+            Analyzer::Keyword,
+            Analyzer::Pattern,
+            Analyzer::SplitByNonAlpha,
+        ] {
             assert_eq!(Analyzer::from_name(name.as_str()), Some(name));
         }
         assert_eq!(Analyzer::from_name("Keyword"), None, "exact match");
@@ -1064,9 +1096,13 @@ mod tests {
     }
 
     #[test]
-    fn keyword_and_pattern_take_no_filter() {
+    fn only_standard_takes_a_filter() {
         check_chain(Analyzer::Standard, Stopwords::English, Stemmer::English).expect("standard");
-        for analyzer in [Analyzer::Keyword, Analyzer::Pattern] {
+        for analyzer in [
+            Analyzer::Keyword,
+            Analyzer::Pattern,
+            Analyzer::SplitByNonAlpha,
+        ] {
             check_chain(analyzer, Stopwords::None, Stemmer::None).expect("bare");
             for (stop, stem) in [
                 (Stopwords::English, Stemmer::None),

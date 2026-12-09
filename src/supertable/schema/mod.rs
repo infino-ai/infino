@@ -646,6 +646,27 @@ impl TableSchema {
         self.last_field_id
     }
 
+    /// Whether this document is `older` with nullable columns added after
+    /// its own and nothing else changed: no column dropped, renamed,
+    /// retyped, tightened or re-indexed, and no conversion started. Adding a
+    /// column appends it to `fields` under a freshly minted id, so an
+    /// add-only history leaves `older`'s columns as an exact prefix. A
+    /// superfile written under `older` reads correctly under this document:
+    /// the columns it lacks read as null.
+    pub(crate) fn extends(&self, older: &TableSchema) -> bool {
+        let kept = older.fields.len();
+        self.fields.len() >= kept
+            && self.fields[..kept] == older.fields[..]
+            && self.fields[kept..].iter().all(|field| {
+                field.nullable
+                    && field.converting_from.is_none()
+                    && field.id.0 > older.last_field_id
+            })
+            && self.tombstoned == older.tombstoned
+            && self.max_fields == older.max_fields
+            && self.max_depth == older.max_depth
+    }
+
     /// The version of this document; increments on every change.
     pub fn schema_id(&self) -> u32 {
         self.schema_id
@@ -1003,13 +1024,70 @@ pub fn field_id_of(field: &Field) -> Option<FieldId> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::slice;
+
+    use super::{change::SchemaChange, *};
 
     fn user() -> Schema {
         Schema::new(vec![
             Field::new("title", DataType::LargeUtf8, false),
             Field::new("score", DataType::Int64, true),
         ])
+    }
+
+    /// `base` with one more nullable text column, as an append adds it.
+    fn with_added(base: &TableSchema, name: &str) -> TableSchema {
+        base.apply(&[SchemaChange::AddColumn {
+            name: name.to_string(),
+            data_type: DataType::LargeUtf8,
+            nullable: true,
+            index: None,
+            metadata: BTreeMap::new(),
+        }])
+        .expect("add")
+    }
+
+    #[test]
+    fn a_schema_extends_itself_and_its_add_only_ancestors() {
+        let base = TableSchema::from_user_schema(&user());
+        let one = with_added(&base, "tag");
+        let two = with_added(&one, "note");
+        assert!(base.extends(&base));
+        assert!(one.extends(&base));
+        assert!(two.extends(&base));
+        assert!(two.extends(&one));
+        assert!(!base.extends(&one), "a schema missing a column");
+    }
+
+    #[test]
+    fn only_added_nullable_columns_extend_a_schema() {
+        let base = TableSchema::from_user_schema(&user());
+        let score = base.id_of("score").expect("score");
+        let title = base.id_of("title").expect("title");
+        for change in [
+            SchemaChange::DropColumn { id: score },
+            SchemaChange::RenameColumn {
+                id: score,
+                to: "points".to_string(),
+            },
+            SchemaChange::SetNonNullable { id: score },
+            SchemaChange::SetNullable { id: title },
+            SchemaChange::AddColumn {
+                name: "required".to_string(),
+                data_type: DataType::Int64,
+                nullable: false,
+                index: None,
+                metadata: BTreeMap::new(),
+            },
+        ] {
+            let moved = base.apply(slice::from_ref(&change)).expect("apply");
+            assert!(!moved.extends(&base), "{change:?} extends the schema");
+        }
+        // The same columns added to diverged schemas mint different ids:
+        // one does not extend the other.
+        let tag_then_note = with_added(&with_added(&base, "tag"), "note");
+        let note_then_tag = with_added(&with_added(&base, "note"), "tag");
+        assert!(!tag_then_note.extends(&note_then_tag));
     }
 
     #[test]
@@ -1205,6 +1283,27 @@ mod tests {
         filtered["fields"][0]["index"]["stemmer"] = Value::from("english");
         let err = TableSchema::from_json(&filtered).expect_err("a filtered pattern index");
         assert!(err.contains("pattern"), "{err}");
+    }
+
+    /// A `split_by_non_alpha` index round-trips by name and refuses a
+    /// filter when read, as `pattern` does.
+    #[test]
+    fn a_split_by_non_alpha_column_round_trips_by_name() {
+        let (user, _, _) = indexed();
+        let fts = vec![FtsConfig::new("title").analyzer(Analyzer::SplitByNonAlpha)];
+        let ts = TableSchema::from_options(&user, &fts, &[]);
+        let json = ts.to_json();
+        assert_eq!(json["fields"][0]["index"]["analyzer"], "split_by_non_alpha");
+        let back = TableSchema::from_json(&json).expect("decode");
+        assert_eq!(back, ts);
+        assert_eq!(
+            back.fts_tokenizer_for("title").expect("indexed").name(),
+            "split_by_non_alpha"
+        );
+        let mut filtered = json.clone();
+        filtered["fields"][0]["index"]["stopwords"] = Value::from("english");
+        let err = TableSchema::from_json(&filtered).expect_err("a filtered index");
+        assert!(err.contains("split_by_non_alpha"), "{err}");
     }
 
     #[test]
