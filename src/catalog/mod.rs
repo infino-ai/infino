@@ -2682,6 +2682,7 @@ mod tests {
         FieldClause, FieldPatch, Metric, OptimizeOptions, SchemaPatch, Stemmer, Stopwords,
         catalog::manifest::CATALOG_PATH,
         runtime_metrics::{io::UriClass, op_stats::with_op_stats},
+        superfile::fts::tokenize::MAX_TOKEN_CHARS,
         supertable::{
             manifest::{
                 commit::{MANIFEST_PARTS_DIR, POINTER_PATH},
@@ -3681,6 +3682,201 @@ mod tests {
             .n_superfiles();
         assert_eq!(files, 1, "the compaction merged both files");
         assert_pattern_answers(&reopened, "hosts");
+    }
+
+    /// Log lines for a `split_by_non_alpha` column: `email` stands joined by
+    /// `_`, `/` and `.`; the fifth line opens with the Kelvin sign, which the
+    /// analyzer folds to `k`, and the sixth holds `ſ`, which it keeps.
+    const LOG_LINES: [&str; 6] = [
+        "send_email failed: SMTP_TIMEOUT",
+        "POST /v1/email/send HTTP/1.1 500",
+        "email.sent to=x@y.com",
+        "connection refused by upstream_host",
+        "\u{212A}ey_rotation done",
+        "ſtatus=ok café_CAFÉ",
+    ];
+
+    /// `LIKE` / `ILIKE` patterns for [`assert_split_by_non_alpha_answers`],
+    /// each compared with Arrow's own kernel on the raw text.
+    const LOG_LIKE_PATTERNS: [&str; 14] = [
+        "%email%",
+        "%EMAIL%",
+        "%mail%",
+        "%key%",
+        "%status%",
+        "%host%",
+        "%café%",
+        "%timeout%",
+        "%email.sent%",
+        "%send\\_email%",
+        "POST%",
+        "%done",
+        "conn%",
+        "%v1/email%",
+    ];
+
+    /// Every search path finds a log line by any word of it, however the
+    /// word is joined, and `LIKE` agrees with the text.
+    fn assert_split_by_non_alpha_answers(conn: &Connection, name: &str) {
+        let table = conn.open_table(name).expect("open");
+        let kw = Some(&["kw"][..]);
+        let lines = |rows: &[usize]| {
+            let mut out: Vec<Option<String>> = rows
+                .iter()
+                .flat_map(|&i| vec![Some(LOG_LINES[i].to_string()); 2])
+                .collect();
+            out.sort();
+            out
+        };
+        let bm25 = |query: &str| {
+            kw_values(
+                &table
+                    .bm25_search("kw", query, TOP_K, Bm25SearchOptions::new(), kw)
+                    .expect("bm25_search"),
+            )
+        };
+        let with_email = lines(&[0, 1, 2]);
+        assert_eq!(bm25("email"), with_email, "joined by _, / and .");
+        assert_eq!(bm25("EMAIL"), with_email, "the query is lowercased");
+        assert_eq!(bm25("timeout"), lines(&[0]));
+        assert_eq!(bm25("key"), lines(&[4]), "the Kelvin sign is k");
+        assert_eq!(bm25("ſtatus"), lines(&[5]), "ſ is kept");
+        assert_eq!(
+            bm25("cafÉ"),
+            lines(&[5]),
+            "a non-ASCII letter keeps its case"
+        );
+        assert_eq!(bm25("\"email send\""), lines(&[1]), "a phrase");
+        assert_eq!(bm25("\"email failed\""), lines(&[0]), "across the `_`");
+        assert!(
+            bm25("\"failed email\"").is_empty(),
+            "words keep their order"
+        );
+
+        let sql = format!("SELECT kw FROM bm25_search_prefix('{name}', 'kw', 'CONN', 10)");
+        let rows = conn.query_sql(&sql).expect("prefix");
+        assert_eq!(kw_values(&rows), lines(&[3]));
+
+        let hits = table
+            .token_match("kw", "upstream_HOST", BoolMode::And, kw)
+            .expect("token_match");
+        assert_eq!(kw_values(&hits), lines(&[3]));
+
+        let sql = |statement: &str| {
+            let statement = statement.replace("{t}", name);
+            kw_values(&conn.query_sql(&statement).expect(&statement))
+        };
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE text_match(kw, 'email')"),
+            with_email
+        );
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE text_match(kw, 'send EMAIL', 'and')"),
+            lines(&[0, 1])
+        );
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE text_match(kw, '\"send_email\"')"),
+            lines(&[0])
+        );
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE NOT text_match(kw, 'email')"),
+            lines(&[3, 4, 5]),
+            "a NOT is checked row by row"
+        );
+        assert_eq!(
+            sql("SELECT kw FROM bm25_search('{t}', 'kw', 'email', 10) \
+                 WHERE text_match(kw, 'send')"),
+            lines(&[0, 1]),
+            "on a search function's rows"
+        );
+
+        // The dictionary's answer to each pattern is Arrow's: `concat`
+        // hides the column from the index, so the kernel reads the text.
+        for pattern in LOG_LIKE_PATTERNS {
+            for op in ["LIKE", "ILIKE"] {
+                let indexed = sql(&format!("SELECT kw FROM {{t}} WHERE kw {op} '{pattern}'"));
+                let text = sql(&format!(
+                    "SELECT kw FROM {{t}} WHERE concat(kw, '') {op} '{pattern}'"
+                ));
+                assert_eq!(indexed, text, "{op} {pattern:?}");
+            }
+        }
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE kw ILIKE '%email%'"),
+            with_email
+        );
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE kw ILIKE '%KEY%'"),
+            lines(&[4])
+        );
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE kw ILIKE '%status%'"),
+            lines(&[5])
+        );
+    }
+
+    /// Also checks that the catalog and the schema record the analyzer as
+    /// `split_by_non_alpha`.
+    #[test]
+    fn a_split_by_non_alpha_column_finds_a_log_word_through_reopen_and_compaction() {
+        let (conn, dir) = storage_conn();
+        let kw = FtsField::new("kw")
+            .analyzer("split_by_non_alpha")
+            .positions(true);
+        analyzed_table(&conn, "logs", kw, &LOG_LINES);
+        assert_split_by_non_alpha_answers(&conn, "logs");
+
+        let reopened = connect(dir.path().to_str().expect("utf8 path")).expect("reconnect");
+        assert_split_by_non_alpha_answers(&reopened, "logs");
+        let schema = reopened.schema("logs").expect("schema");
+        let kw_index = schema.fields().iter().find(|f| f.name == "kw");
+        assert!(
+            matches!(
+                kw_index.and_then(|f| f.index.as_ref()),
+                Some(ColumnIndex::Fts {
+                    analyzer: Analyzer::SplitByNonAlpha,
+                    ..
+                })
+            ),
+            "{kw_index:?}"
+        );
+        let catalog = fs::read_to_string(dir.path().join(CATALOG_PATH)).expect("read catalog");
+        assert!(
+            catalog.contains(r#""fts_analyzers":["split_by_non_alpha","standard"]"#),
+            "{catalog}"
+        );
+
+        let table = reopened.open_table("logs").expect("open");
+        table
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        let files = reopened
+            .open_table("logs")
+            .expect("open")
+            .local_handle()
+            .reader()
+            .expect("reader")
+            .n_superfiles();
+        assert_eq!(files, 1, "the compaction merged both files");
+        assert_split_by_non_alpha_answers(&reopened, "logs");
+    }
+
+    /// A run past the cap is cut into pieces, not refused as `pattern`
+    /// refuses one: a log line carrying a long blob stays searchable.
+    #[test]
+    fn a_split_by_non_alpha_column_takes_a_long_run() {
+        let (conn, _dir) = storage_conn();
+        let blob = "ab".repeat(MAX_TOKEN_CHARS);
+        let line = format!("payload={blob} done");
+        let kw = FtsField::new("kw").analyzer("split_by_non_alpha");
+        let table = analyzed_table(&conn, "blobs", kw, &[line.as_str()]);
+        let hits = table
+            .token_match("kw", "payload done", BoolMode::And, Some(&["kw"][..]))
+            .expect("token_match");
+        assert_eq!(n_rows(&hits), 2, "the line was appended, in both files");
     }
 
     /// On a `pattern` column without positions, a `text_match` phrase is

@@ -321,18 +321,19 @@ token, because stopword lists are written in surface forms (`are`,
 ### Base tokenizer
 
 Set a column's base with `FtsField::analyzer` (`analyzer=` in the
-bindings): `standard` (the default), `keyword` or `pattern`.
+bindings): `standard` (the default), `keyword`, `pattern` or
+`split_by_non_alpha`.
 `create_table` refuses any other name. See
 [`src/superfile/fts/tokenize.rs`](../src/superfile/fts/tokenize.rs).
 
-| | `standard` | `keyword` | `pattern` |
-| --- | --- | --- | --- |
-| Splitting | Unicode UAX #29 word boundaries; segments containing an alphanumeric or an emoji are kept | None: the whole value is one term | At every run of characters outside `[A-Za-z0-9_]` |
-| Case | Full Unicode lowercasing | Kept: `Foo` and `foo` are different terms | Lowercased |
-| Non-ASCII | Preserved, so accented and non-Latin scripts stay searchable | Preserved, byte for byte | A separator: `Café` is `caf` |
-| Length cap | 255 characters per token | 32,766 bytes per value; an append with a longer value is refused | None per token, as in Lucene; an append with a run over 32,766 bytes is refused |
-| Empty string | No tokens | One term, the empty string | No tokens |
-| Filters | Stopwords and a stemmer may follow | None; declaring either is refused | None; declaring either is refused |
+| | `standard` | `keyword` | `pattern` | `split_by_non_alpha` |
+| --- | --- | --- | --- | --- |
+| Splitting | Unicode UAX #29 word boundaries; segments containing an alphanumeric or an emoji are kept | None: the whole value is one term | At every run of characters outside `[A-Za-z0-9_]` | At every ASCII character outside `[A-Za-z0-9]`, `_` included |
+| Case | Full Unicode lowercasing | Kept: `Foo` and `foo` are different terms | Lowercased | ASCII letters (and the Kelvin sign) lowercased; other letters keep their case |
+| Non-ASCII | Preserved, so accented and non-Latin scripts stay searchable | Preserved, byte for byte | A separator: `Café` is `caf` | Part of the token: `Café` is `café` |
+| Length cap | 255 characters per token | 32,766 bytes per value; an append with a longer value is refused | None per token, as in Lucene; an append with a run over 32,766 bytes is refused | 255 characters per token, cut as `standard` cuts |
+| Empty string | No tokens | One term, the empty string | No tokens | No tokens |
+| Filters | Stopwords and a stemmer may follow | None; declaring either is refused | None; declaring either is refused | None; declaring either is refused |
 
 `standard` is for text people search by word. `keyword` is for values
 matched whole: host names, paths, status codes, user ids, tags. On a
@@ -401,13 +402,45 @@ finds it and the phrase `"example com"` matches it. On a `pattern` column:
   release that adds `pattern` refuses a table with a `pattern` column,
   with an error that names the column and the analyzer.
 
+`split_by_non_alpha` is for log text, and is ClickHouse's `splitByNonAlpha`
+tokenizer with a `lower` preprocessor. Log lines join words with `_`, `.`,
+`/`, `:` and `=` (`send_order_confirmation`, `email_server.rb:43`,
+`trace_id=4bf9…`), and `standard` and `pattern` keep `_` inside a word, so
+a search for `email` misses `send_email`. Under `split_by_non_alpha`,
+`send_email`, `email.sent`, `/v1/email/send` and `email=x@y.com` all hold
+the term `email`. On a `split_by_non_alpha` column:
+
+- **Every ASCII character outside `[A-Za-z0-9]` splits, and nothing else
+  does.** There are no joiners: `don't` is `don` and `t`, `3.5` is `3` and
+  `5`, `__init__.py` is `init` and `py`. A non-ASCII character is part of
+  the token it stands in, as in ClickHouse: `Café` is `café`, `東京.jp` is
+  `東京` and `jp`.
+- **Only ASCII letters are lowercased**, and the Kelvin sign, whose
+  lowercase is `k`. Other letters keep their case, as ClickHouse's `lower`
+  keeps them: `CAFÉ` is `cafÉ`. Use `standard` where non-Latin case matters.
+- **A long run is cut, not refused.** Runs longer than 255 characters are
+  cut into pieces as `standard` cuts them, so a line holding a long hex or
+  base64 blob is still appended and still found by its other words.
+- **No stopwords or stemmer**, refused at `create_table` and in a schema
+  change, as for `keyword` and `pattern`.
+- **Every search path splits the query the same way**, and `text_match`
+  splits by the column's analyzer, so `text_match(body, 'email')` holds for
+  `send_email` and the postings answer it.
+- **`LIKE` and `ILIKE` are narrowed by the term dictionary**, as on a
+  `standard` column, and `col ILIKE '%word%'` for a word of ASCII letters
+  and digits is answered from the dictionary with no check of each row.
+- **Older engines cannot open the table.** An engine older than the
+  release that adds `split_by_non_alpha` refuses a table with such a
+  column, with an error that names the column and the analyzer.
+
 ```rust
 use infino::{FtsField, IndexSpec};
 
 let spec = IndexSpec::new()
     .fts("message")
     .fts(FtsField::new("host").analyzer("keyword"))
-    .fts(FtsField::new("url").analyzer("pattern"));
+    .fts(FtsField::new("url").analyzer("pattern"))
+    .fts(FtsField::new("log").analyzer("split_by_non_alpha"));
 ```
 
 ```python
@@ -416,6 +449,7 @@ spec = (
     .fts("message")
     .fts("host", analyzer="keyword")
     .fts("url", analyzer="pattern")
+    .fts("log", analyzer="split_by_non_alpha")
 )
 ```
 
@@ -423,7 +457,8 @@ spec = (
 const spec = new IndexSpec()
   .fts("message")
   .fts("host", { analyzer: "keyword" })
-  .fts("url", { analyzer: "pattern" });
+  .fts("url", { analyzer: "pattern" })
+  .fts("log", { analyzer: "split_by_non_alpha" });
 ```
 
 Two `standard` details that surprise people:
