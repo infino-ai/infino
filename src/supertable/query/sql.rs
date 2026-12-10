@@ -289,7 +289,8 @@ pub(crate) fn term_counts_batch(
 }
 
 /// The rows of a `GROUP BY column, COUNT(*)` as one batch of `schema`
-/// ([`value_count_schema`]): each column cast to its type there, so a string
+/// ([`value_count_schema`]): each column found by its name, since a hosted
+/// table answers the count first, and cast to its type there, so a string
 /// the scan read as a view comes back as the table holds it.
 pub(crate) fn conform_value_counts(
     batches: &[RecordBatch],
@@ -298,11 +299,13 @@ pub(crate) fn conform_value_counts(
     let conformed = batches
         .iter()
         .map(|batch| {
-            let columns = batch
-                .columns()
+            let columns = schema
+                .fields()
                 .iter()
-                .zip(schema.fields())
-                .map(|(column, field)| cast(column, field.data_type()))
+                .map(|field| {
+                    let column = batch.column(batch.schema_ref().index_of(field.name())?);
+                    cast(column, field.data_type())
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             RecordBatch::try_new(Arc::clone(schema), columns)
         })
@@ -1537,10 +1540,47 @@ mod tests {
             Supertable, SupertableOptions,
             manifest::{ManifestSnapshot, list::VALUE_TABLES_BUDGET_BYTES},
             query::{
-                candidate::LIKE_MAX_TERMS, sql::build_sql_schemas, text_match::register_text_match,
+                candidate::LIKE_MAX_TERMS,
+                sql::{
+                    VALUE_COUNT_COLUMN, build_sql_schemas, conform_value_counts, value_count_schema,
+                },
+                text_match::register_text_match,
             },
         },
     };
+
+    /// A grouped count answered with the count before the value, as a hosted
+    /// table answers it, keeps each value with its own count.
+    #[test]
+    fn value_counts_conform_by_name_whatever_the_column_order() {
+        let schema =
+            value_count_schema(&Field::new("status", DataType::Int64, true)).expect("schema");
+        let answered = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(VALUE_COUNT_COLUMN, DataType::Int64, false),
+                Field::new("status", DataType::Int64, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1_343_857, 333_147])),
+                Arc::new(Int64Array::from(vec![200, 304])),
+            ],
+        )
+        .expect("batch");
+        let conformed = conform_value_counts(&[answered], &schema).expect("conformed");
+        assert_eq!(conformed.schema(), schema);
+        let values = conformed
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("values");
+        let counts = conformed
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("counts");
+        assert_eq!(values.values(), &[200, 304]);
+        assert_eq!(counts.values(), &[1_343_857, 333_147]);
+    }
 
     /// One more distinct `i64` than a superfile's value table holds within its
     /// budget (each entry stores the value and its 8-byte count), so a column
