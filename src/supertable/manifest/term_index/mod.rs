@@ -79,6 +79,7 @@ pub(crate) use tier::{BLOCK_ENTRIES, ColumnScoring, TierChunkRef, TierDirectory,
 use tokio::{
     fs as async_fs,
     io::AsyncWriteExt,
+    join,
     runtime::Handle,
     select,
     sync::{
@@ -193,6 +194,13 @@ const SMALL_SLICE_BYTES: u64 = 256 * 1024;
 /// ([`TierChunks`]), at about 100 bytes each, so about 6 MiB per set when
 /// full.
 const READ_WHOLE_SLICES: usize = 1 << 16;
+
+/// Largest span of runs a lookup reads beside the dictionary block that
+/// holds them, rather than after it. A block of terms whose runs are all a
+/// few hundred bytes spans a few tens of KiB, which one request reads in
+/// about the time of its first byte; a block holding a term of a long run is
+/// read first, and that run alone after it.
+const BLOCK_RUNS_READ_MAX_BYTES: u64 = 256 * 1024;
 
 /// Largest gap between two pieces of a slice that one read spans. Reading
 /// 256 KiB more costs less than the first byte of another request, so
@@ -3793,8 +3801,12 @@ impl TermIndex {
     }
 
     /// The runs of `keys[i]` for each of `wanted` in slice `hash`, given its
-    /// block `index`: the terms' blocks, then their runs, each read once and
-    /// nearby ones sharing a request.
+    /// block `index`: the terms' blocks, and with them, where the slice says
+    /// where each block's runs lie ([`SliceIndex::block_runs`]), the span of
+    /// runs each block holds, so the terms' runs arrive with their blocks. A
+    /// term whose block has no such span, or one over
+    /// [`BLOCK_RUNS_READ_MAX_BYTES`], has its run read after its block. Each
+    /// piece is read once and nearby ones share a request.
     async fn ranged_runs(
         &self,
         hash: &ContentHash,
@@ -3816,21 +3828,44 @@ impl TermIndex {
             .map(|(b, (range, terms))| (b, range, terms))
             .collect();
         let block_ranges: Vec<Range<u64>> = blocks.iter().map(|(_, r, _)| r.clone()).collect();
-        let found = self
-            .read_merged(hash, &block_ranges, budget, |k, bytes| {
+        let spans: Vec<Range<u64>> = blocks
+            .iter()
+            .filter_map(|(b, _, _)| index.block_runs(*b))
+            .filter(|span| span.end - span.start <= BLOCK_RUNS_READ_MAX_BYTES)
+            .collect();
+        // Both reads run to the end even when one fails, so a slice whose
+        // pieces fail their checks costs one wave of reads, whichever lands
+        // first, before the lookup reads it whole.
+        let (found, span_bytes) = join!(
+            self.read_merged(hash, &block_ranges, budget, |k, bytes| {
                 let (b, _, terms) = &blocks[k];
                 let block = index.block(*b, bytes)?;
                 terms
                     .iter()
                     .map(|&i| Ok((i, block.run_range(&keys[i])?)))
                     .collect::<Result<Vec<_>, TermIndexError>>()
-            })
-            .await?;
+            }),
+            self.read_merged(hash, &spans, budget, |_, bytes| {
+                Ok(Bytes::copy_from_slice(bytes))
+            }),
+        );
+        let (found, span_bytes) = (found?, span_bytes?);
         let mut runs = Vec::new();
         for (i, range) in found.into_iter().flatten() {
-            match range {
-                None => out.push((i, None)),
-                Some(range) => runs.push((i, range)),
+            let Some(range) = range else {
+                out.push((i, None));
+                continue;
+            };
+            let within = spans
+                .iter()
+                .zip(&span_bytes)
+                .find(|(span, _)| span.start <= range.start && range.end <= span.end);
+            match within {
+                Some((span, bytes)) => {
+                    let at = (range.start - span.start) as usize..(range.end - span.start) as usize;
+                    out.push((i, Some(index.decode_run(&bytes[at])?)));
+                }
+                None => runs.push((i, range)),
             }
         }
         let run_ranges: Vec<Range<u64>> = runs.iter().map(|(_, r)| r.clone()).collect();
@@ -6144,7 +6179,7 @@ mod tests {
         for bytes in &folded {
             assert_eq!(
                 bytes[VERSION_BYTES],
-                format::CHECKED_SLICE_FORMAT_VERSION.to_le_bytes(),
+                format::SLICE_FORMAT_VERSION.to_le_bytes(),
                 "written in the current layout"
             );
         }
@@ -9928,7 +9963,8 @@ mod tests {
     /// at once.
     const SMALL_BUDGET_BYTES: u32 = 4 * SliceHeader::MAX_LEN as u32;
 
-    /// Reads of a slice whose block index is resident: blocks, then runs.
+    /// Reads of a slice whose block index is resident: its blocks, and with
+    /// them the runs they hold.
     const WARM_RANGED_READS: usize = 2;
 
     /// A disk cache every test index fits in.
@@ -10223,13 +10259,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lookup_reads_a_terms_block_and_runs_together() {
+        // Two indexes over one root sharing one tier chunk cache. The first
+        // looks a term up in both layers, leaving the block indexes resident;
+        // the second looks it up again, its reads watched.
+        //  - the second has every slice's block and runs in flight at once;
+        //  - both answer the same.
+        // This test pins a lookup of a resident index as one wave of reads per
+        // slice, not a block read and then a run read.
+        let (local, root, terms, _store) = two_layer_checked_index().await;
+        let cache = new_tier_chunk_cache();
+        let lookup = |storage: Arc<dyn StorageProvider>| {
+            let index = ranged_index(&root, storage).with_tier_chunk_cache(Arc::clone(&cache));
+            let term = terms[0].clone();
+            async move {
+                index
+                    .runs_many(fid("body"), &[term.as_str()])
+                    .await
+                    .expect("lookup")
+            }
+        };
+        let cold = found(&lookup(Arc::clone(&local)).await);
+        let watched = WatchedReads::wrap(Arc::clone(&local), false);
+        let warm = found(&lookup(Arc::clone(&watched) as Arc<dyn StorageProvider>).await);
+        assert_eq!(warm, cold);
+        assert_eq!(root.layers.len(), 2);
+        assert_eq!(
+            watched.most_requests.load(Ordering::SeqCst),
+            WARM_RANGED_READS * root.layers.len(),
+            "each slice's block and runs in flight together"
+        );
+    }
+
+    #[tokio::test]
     async fn a_slice_failing_its_checks_is_read_whole_from_then_on() {
         // Three indexes sharing one tier chunk cache look up a term in both
         // layers. The first reads sound storage; for the other two every ranged
         // slice read comes back spoiled, and the resident slices are dropped
         // before the third.
-        //  - the second, its block indexes resident, gets one spoiled block
-        //    read per slice, then reads each slice whole;
+        //  - the second, its block indexes resident, gets one spoiled wave of
+        //    reads per slice (its block and the runs read beside it), then
+        //    reads each slice whole;
         //  - the third, with nothing resident, tries no ranged read;
         //  - all three answer the same.
         // This test pins one failed attempt per bad slice, not one per lookup.
@@ -10255,8 +10325,8 @@ mod tests {
         let attempts = corrupt.spoiled.load(Ordering::SeqCst);
         assert_eq!(
             attempts,
-            root.layers.len(),
-            "one spoiled block read per slice"
+            WARM_RANGED_READS * root.layers.len(),
+            "one spoiled wave of reads per slice"
         );
         cache.lock().expect("tier chunk cache lock").slices =
             Resident::new(RESIDENT_SLICE_BUDGET_BYTES, ResidentSlice::weight);
