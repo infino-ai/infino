@@ -83,6 +83,27 @@ pub(crate) struct SuperfileObjectStore {
     /// One byte source per surviving superfile, keyed by the same path
     /// used to build the superfile's `PartitionedFile`.
     sources: Arc<DashMap<ObjPath, Arc<dyn LazyByteSource>>>,
+    /// The byte sources of files the scan opened when its streams reached them, each with the
+    /// count of streams reading it: present only while one does (see [`StreamedSource`]).
+    streamed: Arc<DashMap<ObjPath, (Arc<dyn LazyByteSource>, usize)>>,
+}
+
+/// One stream's hold on a file's byte source in a [`SuperfileObjectStore`]. The last one to drop
+/// takes the source out.
+pub(crate) struct StreamedSource {
+    store: Arc<SuperfileObjectStore>,
+    location: ObjPath,
+}
+
+impl Drop for StreamedSource {
+    fn drop(&mut self) {
+        self.store
+            .streamed
+            .remove_if_mut(&self.location, |_, (_, streams)| {
+                *streams -= 1;
+                *streams == 0
+            });
+    }
 }
 
 impl fmt::Debug for SuperfileObjectStore {
@@ -105,6 +126,7 @@ impl SuperfileObjectStore {
         Self {
             op_stats: op_stats::current(),
             sources: Arc::new(DashMap::new()),
+            streamed: Arc::new(DashMap::new()),
         }
     }
 
@@ -130,6 +152,23 @@ impl SuperfileObjectStore {
     /// Register or refresh one immutable superfile's byte source.
     pub(crate) fn insert_source(&self, location: ObjPath, source: Arc<dyn LazyByteSource>) {
         self.sources.insert(location, source);
+    }
+
+    /// Register `source` for one more stream of `location`. It stays while the returned handle
+    /// lives, so the file's bytes are reachable exactly while a stream reads them.
+    pub(crate) fn stream_source(
+        self: &Arc<Self>,
+        location: ObjPath,
+        source: Arc<dyn LazyByteSource>,
+    ) -> StreamedSource {
+        self.streamed
+            .entry(location.clone())
+            .or_insert_with(|| (source, 0))
+            .1 += 1;
+        StreamedSource {
+            store: Arc::clone(self),
+            location,
+        }
     }
 
     /// How the cache in front of `location` sizes a miss's download (see
@@ -259,6 +298,11 @@ impl SuperfileObjectStore {
         self.sources
             .get(location)
             .map(|source| Arc::clone(source.value()))
+            .or_else(|| {
+                self.streamed
+                    .get(location)
+                    .map(|streamed| Arc::clone(&streamed.value().0))
+            })
             .ok_or_else(|| OsError::NotFound {
                 path: location.to_string(),
                 // Every superfile a scan reads is registered before it runs,
@@ -464,6 +508,26 @@ mod tests {
             Arc::new(BytesLazyByteSource::new(Bytes::from_static(body))),
         );
         (SuperfileObjectStore::from_sources(sources), p)
+    }
+
+    #[test]
+    fn a_streamed_source_is_reachable_until_its_last_stream_drops() {
+        // One file two partitions read at once, registered once per partition.
+        //  - while either holds it, the store resolves the file;
+        //  - when the last one drops, the file is gone from the store.
+        // This test pins that a file a scan opened itself stays readable exactly while a
+        // partition reads it, and is not kept for the rest of the statement.
+        let store = Arc::new(SuperfileObjectStore::new());
+        let path = ObjPath::from("t/streamed.parquet");
+        let source = || -> Arc<dyn LazyByteSource> {
+            Arc::new(BytesLazyByteSource::new(Bytes::from_static(b"streamed")))
+        };
+        let first = store.stream_source(path.clone(), source());
+        let second = store.stream_source(path.clone(), source());
+        drop(first);
+        assert!(store.source(&path).is_ok(), "the second stream still reads");
+        drop(second);
+        assert!(store.source(&path).is_err(), "no stream holds it");
     }
 
     /// Returns half of every range it's asked for, like an object replaced by
