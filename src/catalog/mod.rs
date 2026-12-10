@@ -7320,6 +7320,149 @@ mod tests {
         );
     }
 
+    /// Commits of the id table [`id_table`] builds, one superfile each.
+    const ID_COMMITS: usize = 12;
+    /// Bytes of one [`uuid_like`] id.
+    const UUID_BYTES: usize = 36;
+    /// Ids per commit of [`id_table`]: more than a superfile's exact value
+    /// tables can hold (a table stores at least each value's bytes), so the
+    /// ids' superfiles keep only min/max, as a large table's superfiles do.
+    const IDS_PER_COMMIT: usize = VALUE_TABLES_BUDGET_BYTES / UUID_BYTES + 1;
+    /// Distinct values of each middle group of [`id_table`]'s ids: few, so every
+    /// superfile holds every middle piece, as a uuid's version group spreads
+    /// over a large table.
+    const SHARED_PIECES: usize = 3;
+    /// Odd multiplier that scatters [`uuid_like`]'s heads over the whole `u32`
+    /// range (a bijection), so every superfile's min/max spans the ids, as
+    /// random uuids do.
+    const HEAD_SCATTER: u32 = 0x9E37_79B1;
+
+    /// A uuid-shaped id: a unique scattered head and a unique tail around
+    /// middle groups drawn from [`SHARED_PIECES`] values, so it indexes as five
+    /// terms and three of them are in every superfile.
+    fn uuid_like(n: usize) -> String {
+        let piece = n % SHARED_PIECES;
+        let head = (n as u32).wrapping_mul(HEAD_SCATTER);
+        format!("{head:08x}-{piece:04x}-4{piece:03x}-a{piece:03x}-{n:012x}")
+    }
+
+    /// A storage-backed table of [`ID_COMMITS`] superfiles of [`uuid_like`] ids
+    /// in an FTS-indexed `osid` column, and the ids, commit by commit.
+    fn id_table() -> (tempfile::TempDir, Connection, Vec<Vec<String>>) {
+        let (conn, dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "osid",
+            DataType::LargeUtf8,
+            false,
+        )]));
+        let table = conn
+            .create_table("ids", Arc::clone(&schema), IndexSpec::new().fts("osid"))
+            .expect("create");
+        let mut commits = Vec::with_capacity(ID_COMMITS);
+        for commit in 0..ID_COMMITS {
+            let ids: Vec<String> = (0..IDS_PER_COMMIT)
+                .map(|i| uuid_like(commit * IDS_PER_COMMIT + i))
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(LargeStringArray::from(ids.clone()))],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+            commits.push(ids);
+        }
+        (dir, conn, commits)
+    }
+
+    /// The `osid` values a statement returns, sorted.
+    fn osids_of(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut out: Vec<String> = conn
+            .query_sql(sql)
+            .expect("query")
+            .iter()
+            .flat_map(|batch| {
+                let col = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<LargeStringArray>()
+                    .expect("osid is LargeUtf8");
+                (0..col.len())
+                    .map(|i| col.value(i).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// An `IN` list of ids that each split into several terms skips every
+    /// superfile that holds no whole id, though each holds some of the ids'
+    /// pieces: ids the table lacks open no superfile, and ids it holds open
+    /// only the superfiles that hold them. The rows equal those of the same
+    /// list over an expression no index can prune by.
+    #[test]
+    fn an_in_list_of_split_ids_opens_only_the_superfiles_holding_a_whole_id() {
+        let (_dir, conn, commits) = id_table();
+        let in_list = |ids: &[String]| {
+            ids.iter()
+                .map(|id| format!("'{id}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let total = ID_COMMITS * IDS_PER_COMMIT;
+        let table = conn.open_table("ids").expect("open");
+        let reader = table.local_handle().reader().expect("reader");
+        let osid = reader.manifest().field_id("osid").expect("osid column");
+        for entry in reader.manifest().get_all_superfiles() {
+            assert!(
+                entry
+                    .scalar_stats
+                    .get(osid)
+                    .is_none_or(|stats| stats.value_counts.is_none()),
+                "the ids are past the value-table budget: only the term index can skip"
+            );
+        }
+
+        // New ids: the same shared middle pieces, a head and tail no row has.
+        let new: Vec<String> = (total..total + IDS_PER_COMMIT).map(uuid_like).collect();
+        let (rows, stats) = with_op_stats(|| {
+            osids_of(
+                &conn,
+                &format!("SELECT osid FROM ids WHERE osid IN ({})", in_list(&new)),
+            )
+        });
+        assert!(rows.is_empty(), "no new id is stored: {rows:?}");
+        assert_eq!(stats.superfiles_considered, ID_COMMITS as u64, "{stats:?}");
+        assert_eq!(
+            stats.presence_pruning_survived, 0,
+            "no superfile holds a whole new id: {stats:?}"
+        );
+
+        // Stored ids from two commits, mixed with new ones.
+        let mut asked: Vec<String> = new.clone();
+        asked.extend(commits[2].iter().take(3).cloned());
+        asked.extend(commits[9].iter().take(2).cloned());
+        let sql = format!("SELECT osid FROM ids WHERE osid IN ({})", in_list(&asked));
+        let (rows, stats) = with_op_stats(|| osids_of(&conn, &sql));
+        assert_eq!(
+            stats.presence_pruning_survived, 2,
+            "only the two superfiles holding a stored id: {stats:?}"
+        );
+        // The oracle: `concat` hides the column from every prune.
+        let unpruned = osids_of(
+            &conn,
+            &format!(
+                "SELECT osid FROM ids WHERE concat(osid, '') IN ({})",
+                in_list(&asked)
+            ),
+        );
+        let mut expected: Vec<String> = commits[2].iter().take(3).cloned().collect();
+        expected.extend(commits[9].iter().take(2).cloned());
+        expected.sort();
+        assert_eq!(rows, expected);
+        assert_eq!(rows, unpruned);
+    }
+
     /// Rows without a value count under a null key, as `GROUP BY` puts them in a null group.
     #[test]
     fn value_counts_count_missing_values_under_a_null_key() {

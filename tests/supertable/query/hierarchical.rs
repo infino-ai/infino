@@ -1334,8 +1334,8 @@ fn fts_in_all_values_absent_prunes_every_part() {
 fn fts_in_multiword_mixedcase_value_bloom_and_exact_filter() {
     // A 3-token, mixed-case value: "lives in Mumbai". Covers:
     //   - tokenizer lowercases → bloom terms [lives, in, mumbai];
-    //   - a COMMON token ("in") shared across parts → Or-mode bloom
-    //     over-keeps the part that only shares "in" (sound, looser);
+    //   - a COMMON token ("in") shared across parts → the value's terms
+    //     are ANDed, so a part sharing only "in" is still skipped;
     //   - FilterExec is CASE-SENSITIVE on the full string.
     let dir = TempDir::new().expect("tempdir");
     build_3_parts_two_superfiles_each(
@@ -1343,7 +1343,7 @@ fn fts_in_multiword_mixedcase_value_bloom_and_exact_filter() {
         &[
             ["aaa", "lives in Mumbai"], // part 0 — the target
             ["zzz", "filler0"],
-            ["aaa", "works in Delhi"], // part 1 — shares the common token "in"
+            ["aaa", "works in Delhi"], // part 1 — shares only the common token "in"
             ["zzz", "filler1"],
             ["aaa", "stays at Pune"], // part 2 — no shared token
             ["zzz", "filler2"],
@@ -1353,8 +1353,8 @@ fn fts_in_multiword_mixedcase_value_bloom_and_exact_filter() {
     let consumer = open_lazy_consumer(dir.path(), cache_dir.path());
 
     // Exact-case query (4 values → InList):
-    //  - bloom keeps part 0 (lives,in,mumbai) and part 1 (shares "in" — over-keep).
-    //  - part 2 dropped.
+    //  - bloom keeps part 0 (lives,in,mumbai) only.
+    //  - part 1 (shares just "in") and part 2 dropped.
     //  - FilterExec keeps only the exact "lives in Mumbai" row.
     let batches = consumer
         .reader()
@@ -1372,8 +1372,8 @@ fn fts_in_multiword_mixedcase_value_bloom_and_exact_filter() {
     let (loaded, total) = parts_loaded(&consumer);
     assert_eq!(total, 3);
     assert_eq!(
-        loaded, 2,
-        "bloom keeps part 0 + part 1 (shared token 'in'); part 2 skipped; got {loaded}/3"
+        loaded, 1,
+        "bloom keeps only part 0; part 1 (shares just 'in') and part 2 skipped; got {loaded}/3"
     );
 
     // Case-mismatched query ('lives in MUMBAI'):

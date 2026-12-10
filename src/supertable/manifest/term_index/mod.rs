@@ -3250,6 +3250,38 @@ fn routable(leaf: &PruneLeaf, snapshot: &ManifestSnapshot) -> bool {
     }
 }
 
+/// A routable term leaf's column, terms and mode; `None` for any other leaf.
+fn term_leaf<'a>(
+    leaf: &'a PruneLeaf,
+    snapshot: &ManifestSnapshot,
+) -> Option<(FieldId, &'a [String], BoolMode)> {
+    match leaf {
+        PruneLeaf::TermPresence {
+            column,
+            terms,
+            mode,
+        } if !terms.is_empty() => Some((snapshot.field_id(column)?, terms, *mode)),
+        _ => None,
+    }
+}
+
+/// `sets` joined under `mode`: their union for `Or`, their intersection
+/// for `And`. Empty when there are no sets.
+fn combine<'a>(sets: impl IntoIterator<Item = &'a HashSet<Uuid>>, mode: BoolMode) -> HashSet<Uuid> {
+    let mut sets = sets.into_iter();
+    let Some(first) = sets.next() else {
+        return HashSet::new();
+    };
+    let mut out = first.clone();
+    for set in sets {
+        match mode {
+            BoolMode::Or => out.extend(set),
+            BoolMode::And => out.retain(|id| set.contains(id)),
+        }
+    }
+    out
+}
+
 impl TermIndex {
     /// Wrap a loaded root.
     pub(crate) fn new(
@@ -3410,13 +3442,27 @@ impl TermIndex {
             }
             // An `OR`: the union over branches of what each branch's routable
             // leaves all allow. Checked up front so an unroutable branch
-            // costs no index reads.
+            // costs no index reads. The branches' terms are looked up first,
+            // all together, so an `OR` of many values (an `IN` list of
+            // multi-token ids) waits on one round of slice reads, not one
+            // round per value.
             PruneLeaf::AnyOf(branches) if routable(leaf, snapshot) => {
+                let sets = self.branch_term_sets(branches, snapshot).await?;
                 let mut union = HashSet::new();
                 for branch in branches {
                     let mut kept: Option<HashSet<Uuid>> = None;
                     for leaf in branch {
-                        let Some(routed) = Box::pin(self.route_leaf(leaf, snapshot)).await? else {
+                        let routed = match term_leaf(leaf, snapshot) {
+                            Some((column, terms, mode)) => Some(combine(
+                                terms.iter().map(|term| {
+                                    sets.get(&column.term_key(term))
+                                        .expect("every branch term was looked up")
+                                }),
+                                mode,
+                            )),
+                            None => Box::pin(self.route_leaf(leaf, snapshot)).await?,
+                        };
+                        let Some(routed) = routed else {
                             continue;
                         };
                         match &mut kept {
@@ -3450,18 +3496,55 @@ impl TermIndex {
         terms: &[&str],
         mode: BoolMode,
     ) -> Result<HashSet<Uuid>, TermIndexError> {
-        let mut out: Option<HashSet<Uuid>> = None;
-        for runs in self.runs_many(column, terms).await? {
-            let set: HashSet<Uuid> = postings_of(&runs)
-                .filter_map(|p| self.superfile_id(p.superfile))
-                .collect();
-            out = Some(match (out, mode) {
-                (None, _) => set,
-                (Some(acc), BoolMode::Or) => acc.union(&set).copied().collect(),
-                (Some(acc), BoolMode::And) => acc.intersection(&set).copied().collect(),
-            });
+        Ok(combine(&self.term_sets(column, terms).await?, mode))
+    }
+
+    /// For each of `terms` in `column`, in order, the superfiles that hold
+    /// it. Ordinals that no longer resolve are skipped.
+    async fn term_sets(
+        &self,
+        column: FieldId,
+        terms: &[&str],
+    ) -> Result<Vec<HashSet<Uuid>>, TermIndexError> {
+        Ok(self
+            .runs_many(column, terms)
+            .await?
+            .iter()
+            .map(|runs| {
+                postings_of(runs)
+                    .filter_map(|p| self.superfile_id(p.superfile))
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// The superfiles holding each term that the term leaves of `branches`
+    /// name, keyed by term key: one [`Self::runs_many`] per column, so the
+    /// slice reads of every branch go out together. Leaves nested inside a
+    /// branch's own `OR` are left to that `OR`.
+    async fn branch_term_sets(
+        &self,
+        branches: &[Vec<PruneLeaf>],
+        snapshot: &ManifestSnapshot,
+    ) -> Result<HashMap<Vec<u8>, HashSet<Uuid>>, TermIndexError> {
+        let mut by_column: BTreeMap<FieldId, BTreeSet<&str>> = BTreeMap::new();
+        for (column, terms, _) in branches
+            .iter()
+            .flatten()
+            .filter_map(|leaf| term_leaf(leaf, snapshot))
+        {
+            by_column
+                .entry(column)
+                .or_default()
+                .extend(terms.iter().map(String::as_str));
         }
-        Ok(out.unwrap_or_default())
+        let mut sets = HashMap::new();
+        for (column, terms) in by_column {
+            let terms: Vec<&str> = terms.into_iter().collect();
+            let found = self.term_sets(column, &terms).await?;
+            sets.extend(terms.iter().map(|term| column.term_key(term)).zip(found));
+        }
+        Ok(sets)
     }
 
     /// Per-superfile score ceilings for a query: for each entry, the sum
@@ -4695,11 +4778,18 @@ mod tests {
     };
 
     fn contribution(dir: &TempDir, id: u128, terms: &[(&str, &str, u64)]) -> Contribution {
+        let keyed: Vec<(FieldId, &str, u64)> =
+            terms.iter().map(|(c, t, df)| (fid(c), *t, *df)).collect();
+        contribution_of(dir, id, &keyed)
+    }
+
+    /// [`contribution`] with each term's column given by its id.
+    fn contribution_of(dir: &TempDir, id: u128, terms: &[(FieldId, &str, u64)]) -> Contribution {
         let mut w = ContributionWriter::create(dir.path(), Uuid::from_u128(id), id as i128 * 1000)
             .expect("create");
         let mut keyed: Vec<(Vec<u8>, u64)> = terms
             .iter()
-            .map(|(c, t, df)| (fid(c).term_key(t), *df))
+            .map(|(c, t, df)| (c.term_key(t), *df))
             .collect();
         keyed.sort();
         for (i, (key, df)) in keyed.iter().enumerate() {
@@ -9220,6 +9310,100 @@ mod tests {
             Some(&(&s1 | &s2) | &s0),
             "a nested OR routes to the union of all its branches"
         );
+    }
+
+    /// Slice reads `lookup` has started on a fresh ranged index over `root`
+    /// once it stalls with every slice read held.
+    fn slice_reads_started<F, Fut>(
+        rt: &Runtime,
+        storage: &Arc<dyn StorageProvider>,
+        root: &Root,
+        lookup: F,
+    ) -> usize
+    where
+        F: FnOnce(Arc<TermIndex>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let slow = SlowStorage::wrap(Arc::clone(storage), Duration::ZERO);
+        slow.hold_reads_of(SLICE_URI_FRAGMENT);
+        let index = Arc::new(ranged_index(
+            root,
+            Arc::clone(&slow) as Arc<dyn StorageProvider>,
+        ));
+        rt.block_on(async {
+            let mut lookup = pin!(lookup(index));
+            for _ in 0..RACE_POLLS {
+                assert!(poll!(lookup.as_mut()).is_pending(), "slice reads are held");
+                task::yield_now().await;
+            }
+            let started = slow.reads_of(SLICE_URI_FRAGMENT);
+            slow.release_reads();
+            lookup.await;
+            started
+        })
+    }
+
+    /// A routed `OR` of one-value branches, as an `IN` list of multi-token
+    /// ids becomes, looks up every branch's terms together: with slice reads
+    /// held it has started as many as one lookup of all its terms, not only
+    /// those of its first branch. Routed branch by branch, a cold `IN` list
+    /// waited on one round of slice reads per value.
+    #[test]
+    fn a_routed_or_reads_every_branch_slice_at_once() {
+        // The table only names the column; the index is one layer of small
+        // slices over its terms, so the first and last term are far apart.
+        let (_dir, _storage, st) = fresh_table();
+        commit_layer(&st, 0);
+        let reader = st.reader().expect("reader");
+        let manifest = reader.manifest();
+        let snapshot: &ManifestSnapshot = manifest.as_ref();
+        let rt = Runtime::new().expect("runtime");
+        let dir = TempDir::new().expect("tempdir");
+        let terms: Vec<String> = (0..BATCH_TERMS).map(|i| format!("k{i:04}")).collect();
+        let planted: Vec<(FieldId, &str, u64)> =
+            terms.iter().map(|t| (title_id(), t.as_str(), 2)).collect();
+        let policy = BuildPolicy {
+            slice_target_bytes: BATCH_SLICE_TARGET_BYTES,
+            ..BuildPolicy::default()
+        };
+        let store_dir = TempDir::new().expect("store dir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(store_dir.path()).expect("local fs"));
+        let built = build(&[contribution_of(&dir, 1, &planted)], &policy).expect("build");
+        let root = built.root.clone();
+        rt.block_on(write_built(&storage, built)).expect("write");
+        let ends = [terms[0].as_str(), terms[BATCH_TERMS - 1].as_str()];
+        let leaf = PruneLeaf::any_of(
+            ends.iter()
+                .map(|term| {
+                    vec![PruneLeaf::TermPresence {
+                        column: "title".to_owned(),
+                        terms: vec![(*term).to_owned()],
+                        mode: BoolMode::And,
+                    }]
+                })
+                .collect(),
+        )
+        .expect("one branch per term");
+        let first = [ends[0]];
+        let together = slice_reads_started(&rt, &storage, &root, |index| async move {
+            index.runs_many(title_id(), &ends).await.expect("lookup");
+        });
+        let first_only = slice_reads_started(&rt, &storage, &root, |index| async move {
+            index.runs_many(title_id(), &first).await.expect("lookup");
+        });
+        assert!(
+            first_only < together,
+            "the two terms sit in different slices"
+        );
+        let routed = slice_reads_started(&rt, &storage, &root, |index| async move {
+            index
+                .route_leaf(&leaf, snapshot)
+                .await
+                .expect("route")
+                .expect("routable");
+        });
+        assert_eq!(routed, together, "every branch's slice reads start at once");
     }
     /// Every posting's bound is a true ceiling: for each term, the highest
     /// score any document in that superfile actually receives under the
