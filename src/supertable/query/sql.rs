@@ -68,7 +68,7 @@ use arrow::{
 use arrow_array::{
     Array, Decimal128Array, Int64Array, builder::LargeStringBuilder, new_empty_array,
 };
-use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::{
     catalog::{CatalogProviderList, MemoryCatalogProviderList},
     common::{
@@ -303,12 +303,7 @@ pub(crate) fn conform_value_counts(
                 .fields()
                 .iter()
                 .map(|field| {
-                    let column = batch.column_by_name(field.name()).ok_or_else(|| {
-                        ArrowError::SchemaError(format!(
-                            "the value counts have no column `{}`",
-                            field.name()
-                        ))
-                    })?;
+                    let column = batch.column(batch.schema_ref().index_of(field.name())?);
                     cast(column, field.data_type())
                 })
                 .collect::<Result<Vec<_>, _>>()?;
