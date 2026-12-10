@@ -243,6 +243,20 @@ impl TierPolicy {
         ((shape * Self::K_BUCKETS + kb) * Self::TERM_BUCKETS + tb) * Self::RARITY_BUCKETS + rb
     }
 
+    /// Whether a class with as many samples each way merges first. A class
+    /// is asked only within one open window of superfiles (past it the merge
+    /// always runs), where every open issues at once and the merge's reads
+    /// come before them, so a first query, cold, pays them in full. One term
+    /// merges first: its heads are a read per layer, and the term's own best
+    /// documents they hold set a threshold that rules superfiles out. Several
+    /// terms go without first: the reads multiply, the candidates are the
+    /// documents of every term, and the few that carry every required term
+    /// seldom set a threshold, so the merge mostly delays opens it does not
+    /// save.
+    fn merges_first(class: usize) -> bool {
+        (class / Self::RARITY_BUCKETS) % Self::TERM_BUCKETS == 0
+    }
+
     /// Whether a query of `class` merges its tiers this time.
     pub(crate) fn merge(&self, class: usize) -> bool {
         let trial = self.trials[class].fetch_add(1, Ordering::Relaxed);
@@ -255,12 +269,14 @@ impl TierPolicy {
         let n_without = self.samples[class][0].load(Ordering::Relaxed);
         let n_with = self.samples[class][1].load(Ordering::Relaxed);
         if n_without < Self::MIN_SAMPLES || n_with < Self::MIN_SAMPLES {
-            // Alternate, the less-measured way first; on a tie, without. A
-            // class is asked here only within one open window of superfiles
-            // (past it the merge always runs), where every open issues at once
-            // and the merge's reads come before them: a first query, cold,
-            // pays that round trip in full for opens it rarely saves.
-            return n_with < n_without;
+            // Alternate, the less-measured way first; on a tie, the way a
+            // first query, cold, is likelier to gain from (see
+            // [`Self::merges_first`]).
+            return match n_with.cmp(&n_without) {
+                CmpOrdering::Less => true,
+                CmpOrdering::Greater => false,
+                CmpOrdering::Equal => Self::merges_first(class),
+            };
         }
         let without = self.walls[class][0].load(Ordering::Relaxed);
         let with = self.walls[class][1].load(Ordering::Relaxed);
@@ -1919,6 +1935,13 @@ mod tests {
             !policy.merge(other),
             "another class starts its own measurement, without"
         );
+        let one_term = TierPolicy::class(true, false, 10, 1, 5.0);
+        assert!(
+            policy.merge(one_term),
+            "a class of one term starts its measurement with the merge"
+        );
+        policy.note(one_term, true, Some(true), 1_000);
+        assert!(!policy.merge(one_term), "then measures without it");
     }
 
     /// Two merges in a row that prune nothing stop a class merging, whatever
