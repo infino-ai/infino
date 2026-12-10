@@ -352,13 +352,14 @@ fn a_statement_that_grows_past_the_process_memory_limit_is_refused() {
     // A delete resolves its predicate with a scan of its own, which must stop with the refusal, or
     // it reads on past the limit with nothing watching it.
     //  - the delete rereads the table's pointer first, so only term index reads are held.
-    //  - a freshly opened table has none of them cached, so the scan must read one.
+    //  - the open reads the term index's root, so the reads are held once it has; the scan's
+    //    prefix walk still reads a slice, which a freshly opened table has not cached.
     // This test pins that the held read is dropped with the refused scan.
-    held.hold_reads_of(TERM_INDEX_OBJECTS);
     let mut writer = Supertable::open(titles_options(held.clone()))
         .expect("reopen titles")
         .writer()
         .expect("titles writer");
+    held.hold_reads_of(TERM_INDEX_OBJECTS);
     let (limit, ended) = refused_while_planning(
         || held.reads_of(TERM_INDEX_OBJECTS),
         move || {

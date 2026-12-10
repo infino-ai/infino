@@ -729,7 +729,18 @@ impl Supertable {
             })?
             .clone();
         let options_arc = Arc::new(options);
-        let manifest = ManifestSnapshot::load(None, storage, Some(options_arc.clone())).await?;
+        // The pointer read here is the handle's first freshness check: the
+        // snapshot is as fresh as the moment it was asked for, so the first
+        // query need not read the pointer again (see `pointer_refresh_due`).
+        // Stamped before the request, the check can only look older than it
+        // is, which keeps the staleness bound.
+        let pointer_checked_at = Instant::now();
+        let (pointer, pointer_meta) = read_pointer(storage.as_ref())
+            .await?
+            .ok_or(ManifestLoadError::PointerNotFound)?;
+        let manifest =
+            ManifestSnapshot::load_with_pointer(None, storage, Some(options_arc.clone()), pointer)
+                .await?;
         // Resolve the hidden vector index into one of three states:
         //  * Present  — configured, materialized, opened → `Some(handle)`.
         //  * Absent   — not configured, or configured but no pointer yet
@@ -818,9 +829,36 @@ impl Supertable {
         // companion no query of this table reads must not make the table
         // unreachable. One that fails is logged and left for the caller that
         // asks for it ([`Self::companion`]) to see the error.
-        let companions = open_recorded_companions(options_arc.as_ref(), &manifest).await;
-        let handle =
-            open_table_async(options_arc, manifest, vector_index_table, companions, role).await?;
+        //
+        // The term index's root is read meanwhile: every text query routed by
+        // it reads the root first, so a query right after the open would
+        // otherwise wait a round trip for it. A root that fails to load is
+        // left to the query, which reads it again and reports the error.
+        let term_index_manifest = Arc::clone(&manifest);
+        let load_term_index = async move {
+            if let Err(error) = term_index_manifest.term_index().await {
+                debug!(%error, "term index root unread at open; the first query reads it");
+            }
+        };
+        let open_handle = async {
+            let companions = open_recorded_companions(options_arc.as_ref(), &manifest).await;
+            open_table_async(
+                Arc::clone(&options_arc),
+                Arc::clone(&manifest),
+                vector_index_table,
+                companions,
+                role,
+            )
+            .await
+        };
+        let (handle, ()) = tokio::join!(open_handle, load_term_index);
+        let handle = handle?;
+        *handle.last_pointer_check() = Some(pointer_checked_at);
+        *handle
+            .inner
+            .last_pointer_etag
+            .lock()
+            .expect("last_pointer_etag mutex poisoned") = pointer_meta.etag;
         if let Some(err) = hidden_index_broken {
             let _ = handle.inner.hidden_index_open_error.set(err);
         }
@@ -3188,7 +3226,10 @@ mod tests {
                 stamp_slow_vector_state,
             },
         },
-        test_helpers::{build_title_batch, default_supertable_options, default_tokenizer},
+        test_helpers::{
+            build_title_batch, default_supertable_options, default_tokenizer,
+            fault_storage::{FaultOp, FaultStorage},
+        },
     };
 
     // ---- moving the served manifest forward ----------------------------
@@ -10332,6 +10373,71 @@ mod tests {
             1,
             "bounded staleness serves the last good snapshot when the probe fails"
         );
+    }
+
+    /// The pointer read an open makes is the handle's first freshness check:
+    /// a query right after the open, inside the staleness window, reads the
+    /// pointer no second time. With a window of zero the first query still
+    /// reads it, so the open's read only starts the window.
+    #[test]
+    fn the_first_query_after_an_open_counts_the_opens_pointer_read() {
+        let dir = TempDir::new().expect("tempdir");
+        let inner: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let producer = Supertable::create(opts().with_storage(Arc::clone(&inner))).expect("create");
+        let mut w = producer.writer().expect("writer");
+        w.append(&title_batch(&["initial"])).expect("append");
+        w.commit().expect("commit");
+        drop(w);
+
+        for (window, pointer_reads) in [(Duration::from_secs(3600), 0), (Duration::ZERO, 1)] {
+            let faults = FaultStorage::wrap(Arc::clone(&inner));
+            let consumer = Supertable::open(
+                opts()
+                    .with_storage(Arc::clone(&faults) as Arc<dyn StorageProvider>)
+                    .with_read_consistency(Consistency::BoundedStaleness(window)),
+            )
+            .expect("open");
+            // A failed probe is tolerated under bounded staleness, so the
+            // query succeeds either way and the count says whether it probed.
+            faults.fail(FaultOp::Get, POINTER_PATH, usize::MAX);
+            assert_eq!(bm25_title_hits(&consumer, "initial"), 1);
+            assert_eq!(
+                faults.fired(),
+                pointer_reads,
+                "pointer reads by the first query after an open, window {window:?}"
+            );
+        }
+    }
+
+    /// An open reads the term index's root, so the first text query after it
+    /// routes without reading the root itself.
+    #[test]
+    fn an_open_reads_the_term_index_root_for_the_first_query() {
+        let dir = TempDir::new().expect("tempdir");
+        let inner: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let producer = Supertable::create(opts().with_storage(Arc::clone(&inner))).expect("create");
+        let mut w = producer.writer().expect("writer");
+        w.append(&title_batch(&["routed"])).expect("append");
+        w.commit().expect("commit");
+        drop(w);
+
+        let faults = FaultStorage::wrap(Arc::clone(&inner));
+        let consumer = Supertable::open(
+            opts()
+                .with_storage(Arc::clone(&faults) as Arc<dyn StorageProvider>)
+                .with_read_consistency(Consistency::Snapshot),
+        )
+        .expect("open");
+        assert!(
+            consumer.inner.manifest.load().term_index_ref().is_some(),
+            "the committed table has a term index"
+        );
+        faults.fail(FaultOp::Get, "term-index/root-", usize::MAX);
+        faults.fail(FaultOp::GetRange, "term-index/root-", usize::MAX);
+        assert_eq!(bm25_title_hits(&consumer, "routed"), 1);
+        assert_eq!(faults.fired(), 0, "the first query read the root itself");
     }
 
     /// Regression: a mutation must resolve its target set against the latest
