@@ -3226,7 +3226,10 @@ mod tests {
                 stamp_slow_vector_state,
             },
         },
-        test_helpers::{build_title_batch, default_supertable_options, default_tokenizer},
+        test_helpers::{
+            build_title_batch, default_supertable_options, default_tokenizer,
+            fault_storage::{FaultOp, FaultStorage},
+        },
     };
 
     // ---- moving the served manifest forward ----------------------------
@@ -10370,6 +10373,71 @@ mod tests {
             1,
             "bounded staleness serves the last good snapshot when the probe fails"
         );
+    }
+
+    /// The pointer read an open makes is the handle's first freshness check:
+    /// a query right after the open, inside the staleness window, reads the
+    /// pointer no second time. With a window of zero the first query still
+    /// reads it, so the open's read only starts the window.
+    #[test]
+    fn the_first_query_after_an_open_counts_the_opens_pointer_read() {
+        let dir = TempDir::new().expect("tempdir");
+        let inner: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let producer = Supertable::create(opts().with_storage(Arc::clone(&inner))).expect("create");
+        let mut w = producer.writer().expect("writer");
+        w.append(&title_batch(&["initial"])).expect("append");
+        w.commit().expect("commit");
+        drop(w);
+
+        for (window, pointer_reads) in [(Duration::from_secs(3600), 0), (Duration::ZERO, 1)] {
+            let faults = FaultStorage::wrap(Arc::clone(&inner));
+            let consumer = Supertable::open(
+                opts()
+                    .with_storage(Arc::clone(&faults) as Arc<dyn StorageProvider>)
+                    .with_read_consistency(Consistency::BoundedStaleness(window)),
+            )
+            .expect("open");
+            // A failed probe is tolerated under bounded staleness, so the
+            // query succeeds either way and the count says whether it probed.
+            faults.fail(FaultOp::Get, POINTER_PATH, usize::MAX);
+            assert_eq!(bm25_title_hits(&consumer, "initial"), 1);
+            assert_eq!(
+                faults.fired(),
+                pointer_reads,
+                "pointer reads by the first query after an open, window {window:?}"
+            );
+        }
+    }
+
+    /// An open reads the term index's root, so the first text query after it
+    /// routes without reading the root itself.
+    #[test]
+    fn an_open_reads_the_term_index_root_for_the_first_query() {
+        let dir = TempDir::new().expect("tempdir");
+        let inner: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let producer = Supertable::create(opts().with_storage(Arc::clone(&inner))).expect("create");
+        let mut w = producer.writer().expect("writer");
+        w.append(&title_batch(&["routed"])).expect("append");
+        w.commit().expect("commit");
+        drop(w);
+
+        let faults = FaultStorage::wrap(Arc::clone(&inner));
+        let consumer = Supertable::open(
+            opts()
+                .with_storage(Arc::clone(&faults) as Arc<dyn StorageProvider>)
+                .with_read_consistency(Consistency::Snapshot),
+        )
+        .expect("open");
+        assert!(
+            consumer.inner.manifest.load().term_index_ref().is_some(),
+            "the committed table has a term index"
+        );
+        faults.fail(FaultOp::Get, "term-index/root-", usize::MAX);
+        faults.fail(FaultOp::GetRange, "term-index/root-", usize::MAX);
+        assert_eq!(bm25_title_hits(&consumer, "routed"), 1);
+        assert_eq!(faults.fired(), 0, "the first query read the root itself");
     }
 
     /// Regression: a mutation must resolve its target set against the latest

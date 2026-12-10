@@ -14128,32 +14128,33 @@ mod tests {
     }
 
     /// A root GET that fails for now fails the read as retryable I/O and is
-    /// not remembered: the next read loads the root.
+    /// not remembered: the next read loads the root. The open reads the root
+    /// first, and its failure fails neither the open nor the reads after it.
     #[test]
     fn a_transient_root_failure_fails_the_read_and_the_next_one_loads_it() {
         let (_dir, faults, storage, st) = optimized_fault_table();
         drop(st);
+        faults.fail(FaultOp::Get, ROOT_URI_FRAGMENT, 2);
         let st = Supertable::open(fresh_options(&storage)).expect("open");
+        assert_eq!(faults.fired(), 1, "the open read the root");
         let reader = st.reader().expect("reader");
-        faults.fail(FaultOp::Get, ROOT_URI_FRAGMENT, 1);
         let e = InfinoError::from(
             reader
                 .count("title", "alpha", BoolMode::Or)
                 .expect_err("the read fails"),
         );
         assert!(matches!(e, InfinoError::Io(_)), "{e}");
-        assert_eq!(faults.fired(), 1, "the failure is the injected one");
+        assert_eq!(faults.fired(), 2, "the failure is the injected one");
         assert!(reader.count("title", "alpha", BoolMode::Or).expect("count") > 0);
     }
 
     /// A root that can never load is fetched once per handle, not once per
-    /// query.
+    /// query: by the open, which reads the root, and by no query after it.
     #[test]
     fn a_root_that_never_loads_is_fetched_once() {
         let (_dir, faults, storage, st) = optimized_fault_table();
         plant_root_at_version(&st, &storage, OLD_ROOT_VERSION);
         drop(st);
-        let st = Supertable::open(fresh_options(&storage)).expect("open");
         let gets = Arc::new(AtomicUsize::new(0));
         for _ in 0..ROOT_GET_PROBES {
             let gets = Arc::clone(&gets);
@@ -14161,11 +14162,12 @@ mod tests {
                 gets.fetch_add(1, Ordering::SeqCst);
             });
         }
+        let st = Supertable::open(fresh_options(&storage)).expect("open");
         let reader = st.reader().expect("reader");
         for _ in 0..ROOT_GET_PROBES {
             assert!(reader.count("title", "alpha", BoolMode::Or).is_err());
         }
-        assert_eq!(gets.load(Ordering::SeqCst), 1, "one GET for every query");
+        assert_eq!(gets.load(Ordering::SeqCst), 1, "one GET for the handle");
     }
 
     /// A root that fails to load for now fails the optimize and writes no
