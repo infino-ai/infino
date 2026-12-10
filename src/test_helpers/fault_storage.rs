@@ -24,7 +24,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -144,6 +144,8 @@ pub struct FaultStorage {
     /// have been at once.
     deletes_in_flight: AtomicUsize,
     most_deletes_in_flight: AtomicUsize,
+    /// Set to answer reads with no etag, as a backend that omits them does.
+    drop_etags: AtomicBool,
 }
 
 /// What the wrapper answers for [`StorageProvider::local_path`]. Unset,
@@ -168,7 +170,22 @@ impl FaultStorage {
             local_paths: Mutex::new(None),
             deletes_in_flight: AtomicUsize::new(0),
             most_deletes_in_flight: AtomicUsize::new(0),
+            drop_etags: AtomicBool::new(false),
         })
+    }
+
+    /// Answer [`StorageProvider::head`] and [`StorageProvider::get`] with no etag from now on, as
+    /// a backend that does not return them does.
+    pub fn drop_etags(&self) {
+        self.drop_etags.store(true, Ordering::SeqCst);
+    }
+
+    /// `meta` as this wrapper reports it: without its etag once [`Self::drop_etags`] is set.
+    fn reported(&self, mut meta: ObjectMeta) -> ObjectMeta {
+        if self.drop_etags.load(Ordering::SeqCst) {
+            meta.etag = None;
+        }
+        meta
     }
 
     /// Answer [`StorageProvider::local_path`] with `name(uri)` from now on,
@@ -294,7 +311,7 @@ impl StorageProvider for FaultStorage {
             let _ = self.inner.head(uri).await;
         }
         injected.after_landing()?;
-        self.inner.head(uri).await
+        self.inner.head(uri).await.map(|meta| self.reported(meta))
     }
     async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
         let injected = self.check(FaultOp::Get, uri)?;
@@ -302,7 +319,10 @@ impl StorageProvider for FaultStorage {
             let _ = self.inner.get(uri).await;
         }
         injected.after_landing()?;
-        self.inner.get(uri).await
+        self.inner
+            .get(uri)
+            .await
+            .map(|(bytes, meta)| (bytes, self.reported(meta)))
     }
     async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError> {
         let injected = self.check(FaultOp::GetRange, uri)?;

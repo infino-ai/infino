@@ -123,7 +123,7 @@ detailed-tracing = []
 remote = ["dep:ureq"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)", "cfg(kani)"] }
 
 [dependencies]
 # Format / parquet

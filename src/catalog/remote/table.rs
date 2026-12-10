@@ -127,7 +127,8 @@ fn predicate_to_sql(predicate: &Expr) -> Result<String, InfinoError> {
 
 /// `SELECT column, COUNT(*) FROM table GROUP BY column` over a hosted table,
 /// built as a plan over a table of `schema` and unparsed, so the table's and
-/// the column's names are quoted wherever SQL needs them.
+/// the column's names are quoted wherever SQL needs them. The unparser picks
+/// the answer's column order, so it is read by name ([`conform_value_counts`]).
 fn value_count_sql(table: &str, schema: &SchemaRef, column: &str) -> Result<String, InfinoError> {
     let (group, aggregate) = value_count_exprs(column);
     let source = provider_as_source(Arc::new(EmptyTable::new(Arc::clone(schema))));

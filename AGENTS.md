@@ -262,7 +262,7 @@ surface.
 When this file and a config file disagree, the config file wins. Authoritative sources:
 
 - `**Cargo.toml`** — dependencies, lint config (`#![deny(clippy::unwrap_used)]` lives in `lib.rs`), test/bench target declarations (`[[test]]` / `[[bench]]` stanzas), feature flags.
-- `**Makefile`** — canonical command set (`check`, `test`, `ci`, `coverage`, `miri`, `asan`, `bench`, `bench-quick`, `clean`).
+- `**Makefile`** — canonical command set (`check`, `test`, `ci`, `coverage`, `miri`, `asan`, `kani`, `bench`, `bench-quick`, `clean`).
 - `**rust-toolchain.toml`** — the exact stable Rust version pinned for this crate.
 - `**.github/workflows/**` — what CI actually runs and fails on.
 - `**docs/architecture/superfile.md**` + `**docs/architecture/supertable.md**` — design-level invariants and the rationale behind major choices.
