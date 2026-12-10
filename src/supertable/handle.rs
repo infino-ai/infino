@@ -52,6 +52,8 @@ use super::{
     options::SupertableOptions,
     schema::LegacyNames,
 };
+#[cfg(test)]
+use crate::supertable::reader_cache::DiskCacheStore;
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
 use crate::{
@@ -108,6 +110,41 @@ use crate::{
 #[derive(Clone)]
 pub struct Supertable {
     inner: Arc<SupertableInner>,
+}
+
+/// Run by a user table's open after its vector index and companions open and before it
+/// registers, for the test that registered it under the table's disk cache.
+#[cfg(test)]
+pub(crate) type OpenTestProbe = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static OPEN_TEST_PROBES: Mutex<Vec<(usize, OpenTestProbe)>> = Mutex::new(Vec::new());
+
+/// Run `probe` in the next open of a user table on `cache`, before the table registers.
+#[cfg(test)]
+pub(crate) fn probe_open_before_registering(cache: &Arc<DiskCacheStore>, probe: OpenTestProbe) {
+    OPEN_TEST_PROBES
+        .lock()
+        .expect("open test probe lock")
+        .push((Arc::as_ptr(cache) as usize, probe));
+}
+
+#[cfg(test)]
+fn run_open_probe_for_test(options: &SupertableOptions) {
+    let Some(cache) = options.disk_cache.as_ref() else {
+        return;
+    };
+    let key = Arc::as_ptr(cache) as usize;
+    let probe = {
+        let mut probes = OPEN_TEST_PROBES.lock().expect("open test probe lock");
+        probes
+            .iter()
+            .position(|(probed, _)| *probed == key)
+            .map(|at| probes.remove(at).1)
+    };
+    if let Some(probe) = probe {
+        probe();
+    }
 }
 
 #[cfg(test)]
@@ -721,6 +758,12 @@ impl Supertable {
         options: SupertableOptions,
         role: TableRole,
     ) -> Result<Self, OpenError> {
+        // Until the table registers, no table names its cached files, and its vector index and
+        // companions open first: eviction goes by last read until it is open.
+        let _opening = options
+            .disk_cache
+            .as_ref()
+            .map(|cache| cache.opening_table());
         let storage = options
             .storage
             .as_ref()
@@ -853,6 +896,10 @@ impl Supertable {
         };
         let open_handle = async {
             let companions = open_recorded_companions(options_arc.as_ref(), &manifest).await;
+            #[cfg(test)]
+            if role == TableRole::User {
+                run_open_probe_for_test(options_arc.as_ref());
+            }
             open_table_async(
                 Arc::clone(&options_arc),
                 Arc::clone(&manifest),

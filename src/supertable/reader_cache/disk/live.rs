@@ -21,11 +21,13 @@ pub(crate) trait LiveSuperfiles: Send + Sync {
 }
 
 /// The tables that registered on one store: a user table, its vector index and its companions
-/// share one.
+/// share one. A companion that failed to open never registers, so its cached files count as
+/// replaced until it opens; no query can read them meanwhile.
 #[derive(Default)]
 pub(super) struct LiveTables {
     tables: Mutex<Vec<Weak<dyn LiveSuperfiles>>>,
-    /// Commits under way whose files are cached already: no table names those files yet.
+    /// Commits under way whose files are cached already, and tables opening: no table names
+    /// those files yet.
     commits_cached_ahead: Arc<AtomicUsize>,
 }
 
@@ -42,7 +44,8 @@ impl LiveTables {
     }
 
     /// What every open table on the store names. `None` when no file is known to be replaced: no
-    /// table is open, one cannot name all its files, or a commit's files are cached ahead of it.
+    /// table is open, one cannot name all its files, a commit's files are cached ahead of it, or
+    /// a table is opening.
     /// Each table is asked outside the lock. Tables move on while an eviction scans the cache:
     /// check [`Self::unchanged_since`] after each scan.
     pub(super) fn live(&self) -> Option<LiveSets> {
@@ -67,8 +70,9 @@ impl LiveTables {
     /// manifest, and no commit is caching ahead. Check it after scanning the cache and before
     /// evicting what the scan took for replaced: a file cached since may be one no set names yet.
     pub(super) fn unchanged_since(&self, live: &LiveSets) -> bool {
-        // A table hands out the same set until its manifest changes, and a commit that cached
-        // ahead moves its table's manifest before it lets go, or fails.
+        // A table hands out the same set until its manifest changes. A commit that cached ahead
+        // moves its table's manifest before it lets go, or fails, and an opening table registers
+        // before it lets go.
         self.live().is_some_and(|now| {
             now.0.len() == live.0.len()
                 && now
@@ -81,7 +85,8 @@ impl LiveTables {
 }
 
 /// Held by a writer from before it caches a commit's files until the commit names them, or
-/// fails. An eviction that starts while one is held takes no file for replaced.
+/// fails, and by a table from the start of its open until it registers. An eviction that starts
+/// while one is held takes no file for replaced.
 pub(crate) struct CachedAheadOfCommit(Arc<AtomicUsize>);
 
 impl Drop for CachedAheadOfCommit {
@@ -534,6 +539,29 @@ mod tests {
             .filter(|uri| store.cache_path(uri).is_file())
             .count();
         assert_eq!(left, 1, "one live file covers the last byte");
+        store.assert_budget_consistent();
+    }
+
+    /// A pass over never-opened files or block files frees nothing when a table moved on since
+    /// it was handed the sets: a file they took for replaced may be one the new manifest names.
+    #[tokio::test]
+    async fn a_pass_over_unopened_files_frees_nothing_when_a_table_moved_on() {
+        let (_dir, before_restart) = test_store();
+        let never_opened = SuperfileUri::new_v4();
+        seed_cache_file(&before_restart, &never_opened, &tiny_superfile_bytes());
+        let in_blocks = SuperfileUri::new_v4();
+        seed_valid_block_file(&before_restart, &in_blocks, CACHE_BLOCK_BYTES, &[0]);
+        let store = reopen_store(&before_restart, |_| {});
+        let table = open_table(&store, Some(&[]));
+        let live = store.live_tables.live().expect("the table names its files");
+
+        // A commit moves the table to a manifest naming both.
+        table.commit(&[never_opened, in_blocks]);
+
+        assert_eq!(store.evict_unindexed(u64::MAX, None, Some(&live)), 0);
+        assert_eq!(store.evict_block_files(u64::MAX, None, Some(&live)), 0);
+        assert!(store.cache_path(&never_opened).is_file());
+        assert!(store.blocks_path(&in_blocks).exists());
         store.assert_budget_consistent();
     }
 

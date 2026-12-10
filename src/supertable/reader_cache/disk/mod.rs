@@ -770,6 +770,12 @@ impl DiskCacheStore {
         self.live_tables.cache_ahead_of_commit()
     }
 
+    /// Call before opening a table, and hold the result until it is open: until the table
+    /// registers, no table names its cached files, and its vector index and companions open first.
+    pub(crate) fn opening_table(&self) -> CachedAheadOfCommit {
+        self.live_tables.cache_ahead_of_commit()
+    }
+
     pub(crate) fn now_us(&self) -> u64 {
         self.started_at.elapsed().as_micros() as u64
     }

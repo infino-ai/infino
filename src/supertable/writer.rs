@@ -9311,6 +9311,17 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             drain_index_mode_for_test(&remote_state.checkpoint.epoch_id).unwrap_or(index_mode);
         let building_graph = index_mode == crate::config::VectorSearchMode::HnswIvf;
         let building_flat = index_mode == crate::config::VectorSearchMode::FlatIvf;
+        // A graph or flat build reads the drained cells through the disk cache before the commit
+        // names them. Held until it does, or fails. Under `ivf`/`gfc` nothing is cached ahead.
+        let cached_ahead = if building_graph || building_flat {
+            hidden_inner
+                .options
+                .disk_cache
+                .as_ref()
+                .map(|cache| cache.cache_ahead_of_commit())
+        } else {
+            None
+        };
         // Warm the DISK CACHE with the just-drained cell bytes — already
         // resident in `pending_cache_inserts` — BEFORE the build, so the graph's
         // full re-read of these same cells is served from the local cache
@@ -9325,13 +9336,6 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         // are unreferenced and evicted under budget pressure. The in-memory
         // store tier is NOT warmed here: it has no eviction, so pre-committing
         // to it would pin bytes on a failed drain.
-        // The index build reads the drained cells through the disk cache before the commit names
-        // them. Held until it does, or fails.
-        let cached_ahead = hidden_inner
-            .options
-            .disk_cache
-            .as_ref()
-            .map(|cache| cache.cache_ahead_of_commit());
         if building_graph
             && !pending_cache_inserts.is_empty()
             && let Some(cache) = hidden_inner.options.disk_cache.as_ref()
@@ -16627,7 +16631,7 @@ mod tests {
         supertable::{
             SupertableOptions,
             gc::superseded::reclaim,
-            handle::Supertable,
+            handle::{Supertable, probe_open_before_registering},
             manifest::{
                 CellVectorSummary, ClusterCentroids, SUPERFILE_DATA_DIR, SUPERFILE_KEY_SUFFIX,
                 VectorSummary,
@@ -18772,10 +18776,71 @@ mod tests {
         (table, cache)
     }
 
-    /// A drain's index build reads cells its commit does not name yet, so until that commit lands
-    /// the disk cache takes no file for one no table names.
+    /// A graph or flat build reads cells its drain's commit does not name yet, so until that
+    /// commit lands the disk cache takes no file for one no table names. An `ivf` drain caches
+    /// nothing ahead and leaves the order on.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_drain_keeps_its_uncommitted_cells_from_counting_as_replaced() {
+        for (mode, order_on_before_commit) in [
+            (config::VectorSearchMode::Ivf, true),
+            (config::VectorSearchMode::HnswIvf, false),
+            (config::VectorSearchMode::FlatIvf, false),
+        ] {
+            replaced_order_during_a_drain(mode, order_on_before_commit).await;
+        }
+    }
+
+    /// A table's vector index registers on the store before the table does, so while the table
+    /// reopens over a full cache its own cached files would look replaced and go first. Until it
+    /// is open, eviction goes by last read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reopening_table_keeps_its_cached_files_from_counting_as_replaced() {
+        let dir = TempDir::new().expect("tempdir");
+        let (table, cache) = drain_table_with_disk_cache(&dir, roomy_disk_budget());
+        commit_axis_vectors(&table, COMMIT_AS_DRAIN_TEST_ROWS);
+        drain_once(&table).await.expect("drain");
+        let user_files = user_superfile_uris(&table).await;
+        assert!(user_files.iter().all(|uri| cache.is_cached(uri)));
+        drop(table);
+
+        let during_open = Arc::new(StdMutex::new(None));
+        let seen = Arc::clone(&during_open);
+        let probed = Arc::clone(&cache);
+        probe_open_before_registering(
+            &cache,
+            Box::new(move || {
+                *seen.lock().expect("probe result") = Some(probed.takes_replaced_files_first());
+            }),
+        );
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path().join("store")).expect("provider"));
+        let reopened = Supertable::open(
+            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
+                .with_storage(storage)
+                .with_disk_cache(Arc::clone(&cache))
+                .with_drain_batch_superfiles(1),
+        )
+        .expect("reopen");
+
+        assert_eq!(
+            *during_open.lock().expect("probe result"),
+            Some(false),
+            "not while the table opens"
+        );
+        assert!(
+            cache.takes_replaced_files_first(),
+            "and again once it is open"
+        );
+        assert!(user_files.iter().all(|uri| cache.is_cached(uri)));
+        drop(reopened);
+    }
+
+    /// Drain one commit building `mode`'s index, and check the cache's order before the drain
+    /// commits and after.
+    async fn replaced_order_during_a_drain(
+        mode: config::VectorSearchMode,
+        order_on_before_commit: bool,
+    ) {
         let dir = TempDir::new().expect("tempdir");
         let (table, cache) = drain_table_with_disk_cache(&dir, roomy_disk_budget());
         commit_axis_vectors(&table, COMMIT_AS_DRAIN_TEST_ROWS);
@@ -18784,6 +18849,7 @@ mod tests {
             "every table names its files"
         );
         let (_hidden, epoch_id) = current_drain_epoch(&table).await;
+        build_index_in_drain_for_test(epoch_id.clone(), mode);
         let before_commit = Arc::new(StdMutex::new(None));
         let seen = Arc::clone(&before_commit);
         let probed = Arc::clone(&cache);
@@ -18798,8 +18864,8 @@ mod tests {
 
         assert_eq!(
             *before_commit.lock().expect("probe result"),
-            Some(false),
-            "not while the drain's cells wait for their commit"
+            Some(order_on_before_commit),
+            "{mode:?}: on only when nothing waits for the drain's commit"
         );
         assert!(
             cache.takes_replaced_files_first(),
