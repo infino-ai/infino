@@ -729,7 +729,18 @@ impl Supertable {
             })?
             .clone();
         let options_arc = Arc::new(options);
-        let manifest = ManifestSnapshot::load(None, storage, Some(options_arc.clone())).await?;
+        // The pointer read here is the handle's first freshness check: the
+        // snapshot is as fresh as the moment it was asked for, so the first
+        // query need not read the pointer again (see `pointer_refresh_due`).
+        // Stamped before the request, the check can only look older than it
+        // is, which keeps the staleness bound.
+        let pointer_checked_at = Instant::now();
+        let (pointer, pointer_meta) = read_pointer(storage.as_ref())
+            .await?
+            .ok_or(ManifestLoadError::PointerNotFound)?;
+        let manifest =
+            ManifestSnapshot::load_with_pointer(None, storage, Some(options_arc.clone()), pointer)
+                .await?;
         // Resolve the hidden vector index into one of three states:
         //  * Present  — configured, materialized, opened → `Some(handle)`.
         //  * Absent   — not configured, or configured but no pointer yet
@@ -818,9 +829,36 @@ impl Supertable {
         // companion no query of this table reads must not make the table
         // unreachable. One that fails is logged and left for the caller that
         // asks for it ([`Self::companion`]) to see the error.
-        let companions = open_recorded_companions(options_arc.as_ref(), &manifest).await;
-        let handle =
-            open_table_async(options_arc, manifest, vector_index_table, companions, role).await?;
+        //
+        // The term index's root is read meanwhile: every text query routed by
+        // it reads the root first, so a query right after the open would
+        // otherwise wait a round trip for it. A root that fails to load is
+        // left to the query, which reads it again and reports the error.
+        let term_index_manifest = Arc::clone(&manifest);
+        let load_term_index = async move {
+            if let Err(error) = term_index_manifest.term_index().await {
+                debug!(%error, "term index root unread at open; the first query reads it");
+            }
+        };
+        let open_handle = async {
+            let companions = open_recorded_companions(options_arc.as_ref(), &manifest).await;
+            open_table_async(
+                Arc::clone(&options_arc),
+                Arc::clone(&manifest),
+                vector_index_table,
+                companions,
+                role,
+            )
+            .await
+        };
+        let (handle, ()) = tokio::join!(open_handle, load_term_index);
+        let handle = handle?;
+        *handle.last_pointer_check() = Some(pointer_checked_at);
+        *handle
+            .inner
+            .last_pointer_etag
+            .lock()
+            .expect("last_pointer_etag mutex poisoned") = pointer_meta.etag;
         if let Some(err) = hidden_index_broken {
             let _ = handle.inner.hidden_index_open_error.set(err);
         }
