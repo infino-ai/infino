@@ -778,29 +778,15 @@ impl MetadataDiskCache {
         });
     }
 
-    /// Evict the objects no list names any more. One a pin holds stays
-    /// until a put after its pin goes. The unlinks run without the lock, so
-    /// a loader noting its list never waits on them. Blocking: it unlinks
+    /// Evict the objects no list names any more. One a pin holds stays, for eviction by size:
+    /// handles pin only summaries sections, which no list offers to retire. The unlinks run
+    /// without the lock, so a loader noting its list never waits on them. Blocking: it unlinks
     /// their files.
     fn remove_unlisted(&self) {
         let retired = mem::take(&mut *self.unlisted.lock().expect("unlisted objects poisoned"));
-        let pinned: Vec<ContentHash> = retired
-            .into_iter()
-            .filter(|hash| self.evict_unpinned(hash).is_none() && self.entries.contains_key(hash))
-            .collect();
-        if pinned.is_empty() {
-            return;
+        for hash in &retired {
+            self.evict_unpinned(hash);
         }
-        let listed = self.listed.lock().expect("listed objects poisoned");
-        let named = listed.as_ref().map(|listed| &listed.hashes);
-        self.unlisted
-            .lock()
-            .expect("unlisted objects poisoned")
-            .extend(
-                pinned
-                    .into_iter()
-                    .filter(|hash| named.is_none_or(|named| !named.contains(hash))),
-            );
     }
 
     /// Remove the entry for `hash` and its file. Blocking: it unlinks the file.
@@ -1318,11 +1304,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A pinned object no list names stays while the pin lives, and goes at
-    /// the first put after. Lists never name the objects handles pin today
-    /// (summaries sections), so this guards the sweep should one be pinned.
+    /// A pinned object no list names stays while the pin lives. No list offers the objects
+    /// handles pin today (summaries sections) to retire, so this guards the sweep should one be.
     #[tokio::test]
-    async fn a_pinned_object_no_list_names_waits_for_its_pin() {
+    async fn a_pinned_object_no_list_names_stays_while_pinned() {
         let root = tmp_root("unlisted-pinned");
         let _ = fs::remove_dir_all(&root);
         let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
@@ -1333,10 +1318,7 @@ mod tests {
 
         put_object(&cache, b"first part after").await;
         assert!(cache.contains(&part), "pinned");
-
         drop(pin);
-        put_object(&cache, b"second part after").await;
-        assert!(!cache.contains(&part));
         let _ = fs::remove_dir_all(&root);
     }
 

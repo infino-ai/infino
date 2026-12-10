@@ -10295,6 +10295,53 @@ mod tests {
         }
     }
 
+    /// A list names each part's routing sibling and rollups object besides the part, so once a
+    /// newer list stops naming them they leave the metadata cache at the next put.
+    #[tokio::test]
+    async fn a_parts_routing_sibling_and_rollups_retire_with_it() {
+        let (committed, _) = sectioned_snapshot(&make_opts()).await;
+        let mut list = committed.list.clone().expect("a list");
+        let routing: &'static [u8] = b"routing sibling";
+        let rollups: &'static [u8] = b"rollups";
+        list.parts[0].routing = Some(RoutingRef {
+            uri: "routing".into(),
+            content_hash: ContentHash::of(routing),
+        });
+        list.parts[0].rollups = RollupsAt::Stored(RollupsRef {
+            uri: "rollups".into(),
+            content_hash: ContentHash::of(rollups),
+            size_bytes: rollups.len() as u64,
+        });
+        let dir = TempDir::new().expect("tempdir");
+        let cache = MetadataDiskCache::new(dir.path().to_path_buf(), 1 << 20, None).expect("cache");
+        for bytes in [routing, rollups] {
+            assert!(
+                cache
+                    .put(ContentHash::of(bytes), Bytes::from_static(bytes))
+                    .await
+            );
+        }
+        cache.note_listed(1, listed_objects(&list));
+
+        let mut newer = list.clone();
+        newer.parts[0].routing = None;
+        newer.parts[0].rollups = RollupsAt::Inline;
+        cache.note_listed(2, listed_objects(&newer));
+        let next: &'static [u8] = b"a later part";
+        assert!(
+            cache
+                .put(ContentHash::of(next), Bytes::from_static(next))
+                .await
+        );
+
+        for (bytes, what) in [(routing, "routing sibling"), (rollups, "rollups")] {
+            assert!(
+                !cache.contains(&ContentHash::of(bytes)),
+                "the replaced {what} went"
+            );
+        }
+    }
+
     /// Room for every part and section of the test tables in a metadata
     /// cache.
     const SECTION_TEST_CACHE_BUDGET_BYTES: u64 = 1 << 20;
