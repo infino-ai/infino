@@ -830,14 +830,21 @@ impl Supertable {
         // unreachable. One that fails is logged and left for the caller that
         // asks for it ([`Self::companion`]) to see the error.
         //
-        // The term index's root is read meanwhile: every text query routed by
-        // it reads the root first, so a query right after the open would
-        // otherwise wait a round trip for it. A root that fails to load is
-        // left to the query, which reads it again and reports the error.
+        // The term index's root is read meanwhile, and then its slices' block
+        // indexes, within a budget: every text query routed by it reads the
+        // root first, and a lookup the block index of each slice it reads, so
+        // a query right after the open would otherwise wait for each in turn.
+        // The open waits for them, so none is still reading once it returns.
+        // A root or index that fails to load is left to the query, which reads
+        // it again and reports the error.
         let term_index_manifest = Arc::clone(&manifest);
         let load_term_index = async move {
-            if let Err(error) = term_index_manifest.term_index().await {
-                debug!(%error, "term index root unread at open; the first query reads it");
+            match term_index_manifest.term_index().await {
+                Ok(Some(index)) => index.preload_block_indexes().await,
+                Ok(None) => {}
+                Err(error) => {
+                    debug!(%error, "term index root unread at open; the first query reads it");
+                }
             }
         };
         let open_handle = async {
@@ -10408,6 +10415,35 @@ mod tests {
                 "pointer reads by the first query after an open, window {window:?}"
             );
         }
+    }
+
+    /// An open keeps the etag of the pointer it read, so the handle's first
+    /// probe is a conditional read the store can answer without a body.
+    #[test]
+    fn an_open_keeps_the_etag_of_the_pointer_it_read() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let producer =
+            Supertable::create(opts().with_storage(Arc::clone(&storage))).expect("create");
+        let mut w = producer.writer().expect("writer");
+        w.append(&title_batch(&["initial"])).expect("append");
+        w.commit().expect("commit");
+        drop(w);
+
+        let consumer = Supertable::open(opts().with_storage(Arc::clone(&storage))).expect("open");
+        let pointer = shared_io_runtime()
+            .block_on(storage.head(POINTER_PATH))
+            .expect("head pointer");
+        assert!(pointer.etag.is_some(), "the store gives etags");
+        assert_eq!(
+            *consumer
+                .inner
+                .last_pointer_etag
+                .lock()
+                .expect("last_pointer_etag mutex poisoned"),
+            pointer.etag
+        );
     }
 
     /// An open reads the term index's root, so the first text query after it
