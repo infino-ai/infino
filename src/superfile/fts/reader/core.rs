@@ -550,15 +550,12 @@ impl<'a> WordTally<'a> {
 pub(super) fn or_merge_at_least(mut cursors: Vec<TermCursor>, count: &WordCount) -> Vec<u32> {
     let mut held = vec![0u32; OR_WINDOW as usize];
     let mut out = Vec::new();
-    loop {
-        let Some(min_doc) = cursors
-            .iter()
-            .filter(|c| !c.is_exhausted())
-            .map(TermCursor::current_doc_id)
-            .min()
-        else {
-            break;
-        };
+    while let Some(min_doc) = cursors
+        .iter()
+        .filter(|c| !c.is_exhausted())
+        .map(TermCursor::current_doc_id)
+        .min()
+    {
         let base = min_doc & !(OR_WINDOW - 1);
         let window_end = base.saturating_add(OR_WINDOW);
         for (c, &words) in cursors.iter_mut().zip(&count.per_cursor) {
