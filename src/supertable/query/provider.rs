@@ -1236,9 +1236,19 @@ impl SupertableProvider {
     }
 
     /// Each of `filters` (the conjuncts of one `WHERE`) as [`Self::exact_conjunct`]
-    /// reads it, and a `NOT` of an exact tree as an exact conjunct when a positive
-    /// exact conjunct covers its column ([`negation_covered`]): the scan then
-    /// subtracts its rows. The one classification
+    /// reads it, and beside it:
+    ///  - a `NOT` of an exact tree, as an exact conjunct when a positive exact
+    ///    conjunct covers its column ([`negation_covered`]): the scan then
+    ///    subtracts its rows;
+    ///  - a `keyword` equality or `IN` list [`Self::exact_filter`] leaves to the
+    ///    row filter (a common value, or one the statistics count), as an exact
+    ///    conjunct when a positive exact conjunct on a column that is not
+    ///    `keyword` bounds the selection. Alone, a common value's postings cost
+    ///    more than one pass over its column; under another conjunct the scan
+    ///    needs only the rows that conjunct keeps, and a selection made exactly
+    ///    keeps the scan's count, top-k and limit answers from the index.
+    ///
+    /// The one classification
     /// [`supports_filters_pushdown`](TableProvider::supports_filters_pushdown)
     /// and [`scan`](TableProvider::scan) share.
     fn exact_conjuncts<'e>(
@@ -1270,9 +1280,37 @@ impl SupertableProvider {
             .map(|(tree, _)| tree.clone())
             .collect();
         let positives: Vec<&ExactFilter> = positives.iter().collect();
+        let bounded_by_text = positives.iter().any(|tree| {
+            let columns = tree.columns();
+            !columns.is_empty()
+                && columns
+                    .iter()
+                    .all(|column| !is_keyword_column(&self.manifest, column))
+        });
         for (at, tree) in negated {
             if negation_covered(&tree, &positives) {
                 out[at] = Some((ExactFilter::Not(Box::new(tree)), true));
+            }
+        }
+        if bounded_by_text {
+            let manifest = &self.manifest;
+            for (at, filter) in filters.iter().enumerate() {
+                if out[at].is_some() {
+                    continue;
+                }
+                let keyword =
+                    exact_filter(filter, fts_cols, &|col| manifest.try_fts_tokenizer_for(col))
+                        .filter(|tree| {
+                            let leaves = tree.leaves();
+                            !leaves.is_empty()
+                                && tree.texts().is_empty()
+                                && leaves.iter().all(|leaf| {
+                                    leaf.whole && is_keyword_column(manifest, &leaf.column)
+                                })
+                        });
+                if let Some(tree) = keyword {
+                    out[at] = Some((tree, true));
+                }
             }
         }
         out

@@ -6115,6 +6115,98 @@ mod tests {
         );
     }
 
+    /// Rows in the common-keyword test's table; [`COMMON_KEYWORD_RARE_EVERY`] decides
+    /// which hold the rare value.
+    const COMMON_KEYWORD_ROWS: usize = 64;
+    /// Every this many rows holds `rare`; the rest hold `common`, far past the share
+    /// a keyword value is read from its postings at alone.
+    const COMMON_KEYWORD_RARE_EVERY: usize = 8;
+
+    /// The count `sql` answers on `conn`, and whether its plan keeps a `FilterExec`.
+    fn count_and_filtered(conn: &Connection, sql: &str) -> (i64, bool) {
+        let count = conn.query_sql(sql).expect("count")[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count")
+            .value(0);
+        let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+        let filtered = plan.iter().any(|batch| {
+            let lines = batch.column(1).as_string::<i32>();
+            (0..lines.len()).any(|i| lines.value(i).contains("FilterExec"))
+        });
+        (count, filtered)
+    }
+
+    /// A common `keyword` value beside a `text_match` is answered from its postings:
+    /// the scan makes the whole selection.
+    #[test]
+    fn a_common_keyword_value_beside_a_text_match_is_answered_from_the_postings() {
+        // A `svc` keyword column where `common` holds seven rows in eight and
+        // `rare` the rest, and a `body` where every third row says `error`.
+        //  - `svc = 'common' AND text_match(body, 'error')` counts the rows
+        //    holding both, with no `FilterExec`;
+        //  - so does `svc = 'rare'` beside it;
+        //  - `svc = 'common'` alone still counts right.
+        // This test pins the common value exact under a text conjunct.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("svc", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let svc = |row: usize| match row % COMMON_KEYWORD_RARE_EVERY {
+            0 => "rare",
+            _ => "common",
+        };
+        let body = |row: usize| match row % 3 {
+            0 => format!("error number {row}"),
+            _ => format!("fine number {row}"),
+        };
+        let rows: Vec<usize> = (0..COMMON_KEYWORD_ROWS).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(LargeStringArray::from(
+                    rows.iter().map(|&r| svc(r)).collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    rows.iter().map(|&r| body(r)).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        conn.create_table(
+            "logs",
+            schema,
+            IndexSpec::new()
+                .fts("body")
+                .fts(FtsField::new("svc").analyzer("keyword")),
+        )
+        .expect("create")
+        .append(&batch, None)
+        .expect("append");
+        let both = |value: &str| {
+            rows.iter()
+                .filter(|&&r| svc(r) == value && r % 3 == 0)
+                .count() as i64
+        };
+        for value in ["common", "rare"] {
+            let sql = format!(
+                "SELECT count(*) FROM logs WHERE svc = '{value}' AND text_match(body, 'error')"
+            );
+            assert_eq!(
+                count_and_filtered(&conn, &sql),
+                (both(value), false),
+                "{sql}"
+            );
+        }
+        let alone = rows.iter().filter(|&&r| svc(r) == "common").count() as i64;
+        assert_eq!(
+            count_and_filtered(&conn, "SELECT count(*) FROM logs WHERE svc = 'common'").0,
+            alone
+        );
+    }
+
     /// A statement that calls a search function reads no catalog to resolve the
     /// call, and a table named like a search function still resolves when read
     /// by name.
