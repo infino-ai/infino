@@ -210,6 +210,10 @@ pub(crate) struct ClauseLists<'a> {
     /// to the top-k. Set by the exact-count entry points, which pair it
     /// with `run_prepared_with_count`.
     pub exact_count: bool,
+    /// How many of `shoulds` a match must hold, a repeat counted each time;
+    /// `0` or `1` is a plain union. The table refuses one beside a must, a
+    /// negation or a phrase.
+    pub min_should_match: u32,
 }
 
 impl ClauseLists<'_> {
@@ -298,6 +302,9 @@ pub(crate) enum PreparedClauses {
         dict_ranges: u64,
         /// See [`PreparedClauses::Done::exact_count`].
         exact_count: bool,
+        /// The words a match must hold; `None` admits any document a
+        /// cursor holds.
+        at_least: Option<WordCount>,
     },
 }
 
@@ -446,6 +453,140 @@ pub enum OrAlgo {
 /// smallest-doc scan, a cursor's step into and out of the window, the
 /// drain's pass over the presence words) seldom.
 pub(super) const OR_WINDOW: u32 = 8192;
+/// How many query words each cursor of a union stands for (a repeated word
+/// once per repeat) and how many a document must hold to match.
+#[derive(Clone, Debug)]
+pub(crate) struct WordCount {
+    pub(super) per_cursor: Vec<u32>,
+    pub(super) at_least: u32,
+}
+
+impl WordCount {
+    /// `per_word` words for each query word in order, `at_least` of them to
+    /// match.
+    pub(crate) fn new(per_word: Vec<u32>, at_least: u32) -> Self {
+        Self {
+            per_cursor: per_word,
+            at_least,
+        }
+    }
+
+    /// This count over the words a superfile holds, `held` marking each of
+    /// [`Self::per_cursor`]'s words in order.
+    pub(super) fn over_held(&self, held: impl IntoIterator<Item = bool>) -> WordGate {
+        let per_cursor: Vec<u32> = self
+            .per_cursor
+            .iter()
+            .zip(held)
+            .filter_map(|(&words, held)| held.then_some(words))
+            .collect();
+        if per_cursor.iter().sum::<u32>() < self.at_least {
+            return WordGate::Nothing;
+        }
+        if per_cursor.iter().all(|&words| words >= self.at_least) {
+            return WordGate::AnyWord;
+        }
+        WordGate::Count(Self {
+            per_cursor,
+            at_least: self.at_least,
+        })
+    }
+}
+
+/// What a word count asks of one superfile's union.
+pub(super) enum WordGate {
+    /// Its words together are too few: no document matches.
+    Nothing,
+    /// Each of its words alone is enough: the plain union.
+    AnyWord,
+    /// Its documents are counted.
+    Count(WordCount),
+}
+
+/// The words each document of one union window holds, so the drain admits
+/// only those holding [`WordCount::at_least`].
+pub(super) struct WordTally<'a> {
+    count: &'a WordCount,
+    held: Vec<u32>,
+}
+
+impl<'a> WordTally<'a> {
+    pub(super) fn new(count: &'a WordCount) -> Self {
+        Self {
+            count,
+            held: vec![0; OR_WINDOW as usize],
+        }
+    }
+
+    /// Credits cursor `i`'s words to the documents the next scoring step on
+    /// `c` adds below `window_end`: the rest of a whole decoded block, or the
+    /// one document a lazily held block shows.
+    #[inline]
+    pub(super) fn add_segment(&mut self, i: usize, c: &TermCursor, base: u32, window_end: u32) {
+        let words = self.count.per_cursor[i];
+        if !c.holds_whole_block() {
+            self.held[(c.current_doc_id() - base) as usize] += words;
+            return;
+        }
+        let docs = &c.block_doc_ids[c.pos..c.block_n];
+        let take = docs.partition_point(|&d| d < window_end);
+        for &d in &docs[..take] {
+            self.held[(d - base) as usize] += words;
+        }
+    }
+
+    /// Whether the document at window slot `local` holds enough words; the
+    /// slot is cleared for the next window either way.
+    #[inline]
+    pub(super) fn admits(&mut self, local: usize) -> bool {
+        mem::take(&mut self.held[local]) >= self.count.at_least
+    }
+}
+
+/// The documents holding at least [`WordCount::at_least`] of the words the
+/// cursors stand for, ascending. One window of [`OR_WINDOW`] documents at a
+/// time: every cursor adds its words to each of its documents there, then
+/// the window is read off in order and cleared.
+pub(super) fn or_merge_at_least(mut cursors: Vec<TermCursor>, count: &WordCount) -> Vec<u32> {
+    let mut held = vec![0u32; OR_WINDOW as usize];
+    let mut out = Vec::new();
+    loop {
+        let Some(min_doc) = cursors
+            .iter()
+            .filter(|c| !c.is_exhausted())
+            .map(TermCursor::current_doc_id)
+            .min()
+        else {
+            break;
+        };
+        let base = min_doc & !(OR_WINDOW - 1);
+        let window_end = base.saturating_add(OR_WINDOW);
+        for (c, &words) in cursors.iter_mut().zip(&count.per_cursor) {
+            while !c.is_exhausted() {
+                let docs = &c.block_doc_ids[c.pos..c.block_n];
+                let take = docs.partition_point(|&d| d < window_end);
+                for &d in &docs[..take] {
+                    held[(d - base) as usize] += words;
+                }
+                if take == 0 {
+                    break;
+                }
+                let rest = docs.len() - take;
+                c.advance_by(take);
+                if rest > 0 {
+                    break;
+                }
+            }
+        }
+        for (local, words) in held.iter_mut().enumerate() {
+            if mem::take(words) >= count.at_least {
+                out.push(base + local as u32);
+            }
+        }
+    }
+    out
+}
+
 /// Number of 64-bit words in the window presence bitset.
 pub(super) const OR_WINDOW_WORDS: usize = (OR_WINDOW as usize).div_ceil(64);
 

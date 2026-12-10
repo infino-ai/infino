@@ -3,7 +3,7 @@
 
 //! BM25 full-text search as DataFusion table-valued functions.
 //!
-//! `bm25_search(column, query, k [, mode])` and
+//! `bm25_search(column, query, k [, mode [, min_should_match]])` and
 //! `bm25_search_prefix(column, prefix, k)` register via `register_udtf`
 //! and lower to [`Bm25Exec`], a custom `ExecutionPlan` that calls the
 //! existing async BM25 kernels
@@ -18,13 +18,16 @@
 //! ```sql
 //! SELECT _id, score FROM bm25_search('body', 'error timeout', 10) ORDER BY score DESC;
 //! SELECT _id, score FROM bm25_search('body', 'error rust', 10, 'and') ORDER BY score DESC;
+//! SELECT _id, score FROM bm25_search('body', 'error rust disk', 10, 'or', 2) ORDER BY score DESC;
 //! SELECT _id, score FROM bm25_search_prefix('body', 'err', 10) ORDER BY score DESC;
 //! ```
 //!
 //! `score` is BM25 relevance — **higher is better**, so `ORDER BY score
 //! DESC` lists the best matches first (the kernels already emit
 //! descending). The optional `mode` is `'or'` (default) or `'and'`;
-//! prefix search always runs OR over the expanded term set.
+//! prefix search always runs OR over the expanded term set. The optional
+//! `min_should_match` keeps only rows holding that many of the query's bare
+//! words under `'or'`, a repeated word counted each time.
 //!
 //! ## `WHERE` on the function
 //!
@@ -97,8 +100,8 @@ pub(crate) const BM25_PREFIX_UDTF: &str = "bm25_search_prefix";
 /// it `bm25_search(column, query, k, mode)`.
 pub(crate) const BM25_SEARCH_ARITY: Arity = Arity {
     min: 3,
-    max: 4,
-    arguments: "column, query, k[, mode]",
+    max: 5,
+    arguments: "column, query, k[, mode[, min_should_match]]",
 };
 /// Arguments of `bm25_search_prefix(column, prefix, k)`.
 pub(crate) const BM25_PREFIX_SEARCH_ARITY: Arity = Arity {
@@ -131,8 +134,13 @@ pub(crate) fn register_bm25(
 /// Which BM25 kernel a `Bm25Exec` invocation runs.
 #[derive(Debug, Clone)]
 enum Bm25Query {
-    /// `bm25_search(col, query, k, mode)` — tokenized term query.
-    Terms { query: String, mode: BoolMode },
+    /// `bm25_search(col, query, k, mode, min_should_match)`: tokenized
+    /// term query.
+    Terms {
+        query: String,
+        mode: BoolMode,
+        min_should_match: u32,
+    },
     /// `bm25_search_prefix(col, prefix, k)` — last token expanded to
     /// its lex range, OR-scored.
     Prefix { prefix: String },
@@ -168,13 +176,21 @@ impl TableFunctionImpl for Bm25SearchFunc {
             Some(expr) => arg_to_bool_mode(expr)?,
             None => BoolMode::Or,
         };
+        let min_should_match = match args.get(4) {
+            Some(expr) => arg_to_min_should_match(expr, "bm25_search min_should_match")?,
+            None => 0,
+        };
         let reader = live_reader(&self.reader, "bm25_search")?;
         scope_to_call(
             BM25_SEARCH_UDTF,
             Arc::new(Bm25Table {
                 reader,
                 column,
-                query: Bm25Query::Terms { query, mode },
+                query: Bm25Query::Terms {
+                    query,
+                    mode,
+                    min_should_match,
+                },
                 k,
                 scalar_schema: Arc::clone(&self.scalar_schema),
                 output_schema: Arc::clone(&self.output_schema),
@@ -357,9 +373,13 @@ impl Bm25Exec {
     /// Concise one-line description shared by `Debug` + `DisplayAs`.
     fn describe(&self) -> String {
         match &self.query {
-            Bm25Query::Terms { mode, .. } => format!(
-                "Bm25Exec: kind=search, column={}, k={}, mode={:?}",
-                self.column, self.k, mode
+            Bm25Query::Terms {
+                mode,
+                min_should_match,
+                ..
+            } => format!(
+                "Bm25Exec: kind=search, column={}, k={}, mode={:?}, min_should_match={}",
+                self.column, self.k, mode, min_should_match
             ),
             Bm25Query::Prefix { .. } => {
                 format!(
@@ -465,8 +485,15 @@ impl ExecutionPlan for Bm25Exec {
             // predicate, which for a predicate most top-ranked rows satisfy
             // is a round or two of the search alone.
             let widened = call.rows(scope.as_ref(), checked_when_short).await?;
-            let (Some(scope), Some(check), Bm25Query::Terms { query: text, mode }) =
-                (scope.as_ref(), check, &query)
+            let (
+                Some(scope),
+                Some(check),
+                Bm25Query::Terms {
+                    query: text,
+                    mode,
+                    min_should_match,
+                },
+            ) = (scope.as_ref(), check, &query)
             else {
                 return Ok(widened);
             };
@@ -478,7 +505,8 @@ impl ExecutionPlan for Bm25Exec {
             // query's terms match, checking the predicate on each superfile's
             // best rows as the search reaches them.
             let matched = RankScope::from(reader.match_scope(&column, text, *mode, scope).await?);
-            call.checked_rows(&matched, check, text, *mode).await
+            call.checked_rows(&matched, check, text, *mode, *min_should_match)
+                .await
         };
 
         let span = match &self.query {
@@ -528,13 +556,19 @@ impl RankedCall<'_> {
         scope: Option<&RankScope>,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
         match self.query {
-            Bm25Query::Terms { query, mode } => {
+            Bm25Query::Terms {
+                query,
+                mode,
+                min_should_match,
+            } => {
                 self.reader
                     .bm25_search_scoped_async(
                         self.column,
                         query,
                         want,
-                        Bm25SearchOptions::new().with_mode(*mode),
+                        Bm25SearchOptions::new()
+                            .with_mode(*mode)
+                            .with_min_should_match(*min_should_match),
                         scope,
                     )
                     .await
@@ -555,6 +589,7 @@ impl RankedCall<'_> {
         check: Arc<RowCheck>,
         text: &str,
         mode: BoolMode,
+        min_should_match: u32,
     ) -> DfResult<RecordBatch> {
         fill_top_k_within(
             self.reader,
@@ -570,7 +605,9 @@ impl RankedCall<'_> {
                     self.column,
                     text,
                     want,
-                    Bm25SearchOptions::new().with_mode(mode),
+                    Bm25SearchOptions::new()
+                        .with_mode(mode)
+                        .with_min_should_match(min_should_match),
                     scope,
                     Arc::clone(&check),
                 )
@@ -601,6 +638,13 @@ impl RankedCall<'_> {
         )
         .await
     }
+}
+
+/// Parse an optional `min_should_match` argument: how many of the query's
+/// words a match must hold, an integer literal.
+pub(crate) fn arg_to_min_should_match(expr: &Expr, what: &str) -> DfResult<u32> {
+    let n = arg_to_usize(expr, what)?;
+    u32::try_from(n).map_err(|_| DataFusionError::Plan(format!("{what} is too large: {n}")))
 }
 
 /// Parse the optional `mode` argument: `'or'` (default) or `'and'`.
