@@ -2072,10 +2072,6 @@ fn describes_table(statement: &DFStatement) -> bool {
 /// Schema name DataFusion exposes its introspection views under.
 const INFORMATION_SCHEMA: &str = "information_schema";
 
-/// Whether any resolved relation lives in `information_schema`. A `SHOW`
-/// statement resolves to these views, and a direct
-/// `SELECT ... FROM information_schema.columns` names one, so either way the
-/// query is introspecting the catalog and wants every table registered.
 /// The relations `statement` only ever calls as table functions: named with
 /// arguments (`FROM bm25_search('t', ...)`) and nowhere without them. A name
 /// it also reads bare is left out, so a catalog table that shares a function's
@@ -2120,6 +2116,10 @@ fn table_function_calls(statement: &DFStatement, normalize: bool) -> HashSet<Tab
     called.difference(&bare).cloned().collect()
 }
 
+/// Whether any resolved relation lives in `information_schema`. A `SHOW`
+/// statement resolves to these views, and a direct
+/// `SELECT ... FROM information_schema.columns` names one, so either way the
+/// query is introspecting the catalog and wants every table registered.
 fn references_information_schema(refs: &[TableReference]) -> bool {
     refs.iter().any(|r| r.schema() == Some(INFORMATION_SCHEMA))
 }

@@ -1224,6 +1224,34 @@ pub(crate) fn encode_slice(dict: &[u8], postings: &[u8]) -> (Vec<u8>, u64) {
     (out, index_end)
 }
 
+/// `slice`, a slice this build wrote, as the layout before run starts wrote it
+/// ([`CHECKED_SLICE_FORMAT_VERSION`]): the same regions with the run starts and
+/// their length left out. With its [`SliceRef::index_end`]. For tests that read
+/// a slice an older build wrote.
+#[cfg(test)]
+pub(crate) fn slice_without_run_starts(slice: &[u8]) -> (Vec<u8>, u64) {
+    let header = SliceHeader::decode(slice).expect("header");
+    let Dictionary::Checked {
+        index,
+        checks,
+        run_starts: Some(run_starts),
+        blocks,
+    } = &header.dictionary
+    else {
+        panic!("a slice with run starts");
+    };
+    let mut out = Vec::with_capacity(slice.len());
+    out.extend_from_slice(SLICE_MAGIC);
+    out.extend_from_slice(&CHECKED_SLICE_FORMAT_VERSION.to_le_bytes());
+    for region in [index, checks, blocks, &header.postings] {
+        out.extend_from_slice(&(region.end - region.start).to_le_bytes());
+    }
+    out.extend_from_slice(&slice[index.start as usize..checks.end as usize]);
+    let index_end = out.len() as u64;
+    out.extend_from_slice(&slice[run_starts.end as usize..]);
+    (out, index_end)
+}
+
 /// Where each dictionary block's first run starts in the postings region,
 /// one `u64` LE per block, then their crc32c: [`SliceIndex::block_runs`]
 /// reads a block's runs from them. Runs are written in key order, so a
@@ -2513,31 +2541,6 @@ mod tests {
         assert!(Slice::open(&bad).expect("whole").run(key).is_err());
     }
 
-    /// `slice`, a slice this build wrote, as the layout before run starts
-    /// wrote it: the same regions with the run starts and their length left
-    /// out.
-    fn without_run_starts(slice: &[u8]) -> Vec<u8> {
-        let header = SliceHeader::decode(slice).expect("header");
-        let Dictionary::Checked {
-            index,
-            checks,
-            run_starts: Some(run_starts),
-            blocks,
-        } = &header.dictionary
-        else {
-            panic!("a slice with run starts");
-        };
-        let mut out = Vec::with_capacity(slice.len());
-        out.extend_from_slice(SLICE_MAGIC);
-        out.extend_from_slice(&CHECKED_SLICE_FORMAT_VERSION.to_le_bytes());
-        for region in [index, checks, blocks, &header.postings] {
-            out.extend_from_slice(&(region.end - region.start).to_le_bytes());
-        }
-        out.extend_from_slice(at(slice, index.start..checks.end));
-        out.extend_from_slice(&slice[run_starts.end as usize..]);
-        out
-    }
-
     #[test]
     fn each_blocks_runs_hold_the_runs_of_its_terms() {
         // Every term of a slice of several blocks, located through its block.
@@ -2578,7 +2581,7 @@ mod tests {
         //  - every term's run reads as the whole-slice read's.
         // This test pins that slices written before run starts still read.
         let (current, keys) = ranged_slice();
-        let slice = without_run_starts(&current);
+        let (slice, _) = slice_without_run_starts(&current);
         let whole = Slice::open(&slice).expect("whole");
         let index = ranged_index(&slice);
         assert!((0..index.n_blocks).all(|b| index.block_runs(b).is_none()));

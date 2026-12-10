@@ -387,6 +387,27 @@ fn scan_footer_of(
     })
 }
 
+/// `entry`'s reader, opened through the cache tiers, and the tier that served it.
+async fn open_tiered(
+    store: &Arc<dyn SuperfileReaderCache>,
+    disk_cache: Option<&Arc<DiskCacheStore>>,
+    storage: Option<&Arc<dyn StorageProvider>>,
+    entry: &SuperfileEntry,
+    intent: ReadIntent,
+) -> DfResult<(Arc<SuperfileReader>, OpenTier)> {
+    superfile_reader_tiered(
+        store,
+        disk_cache,
+        storage,
+        &entry.uri,
+        &entry.storage_path(),
+        entry.subsection_offsets.as_ref(),
+        intent,
+    )
+    .await
+    .map_err(|e| QueryError::store(e).into())
+}
+
 /// `entry`'s reader and its page-indexed footer: `resident` when the caller found the reader in
 /// memory (it only lacks its page indexes, so the tiers are not walked again), else opened through
 /// the cache tiers.
@@ -405,17 +426,7 @@ async fn open_indexed(
 ) -> DfResult<(Arc<SuperfileReader>, OpenTier, Arc<ParquetMetaData>)> {
     let (reader, tier) = match resident {
         Some(resident) => resident,
-        None => superfile_reader_tiered(
-            store,
-            disk_cache,
-            storage,
-            &entry.uri,
-            &entry.storage_path(),
-            entry.subsection_offsets.as_ref(),
-            intent,
-        )
-        .await
-        .map_err(QueryError::store)?,
+        None => open_tiered(store, disk_cache, storage, entry, intent).await?,
     };
     let indexed = reader
         .parquet_metadata_with_page_index()
@@ -2506,31 +2517,32 @@ impl SupertableProvider {
     }
 
     /// `entry`'s reader, without its page index: the reader `prepared_scan_file` opens and then
-    /// indexes, kept by the same cache, so the two share one open. A file whose manifest entry
-    /// carries its open batch opens with no read.
+    /// indexes, kept by the same cache, so a later `prepared_scan_file` of the file finds it rather
+    /// than opening the file again. A file whose manifest entry carries its open batch opens with
+    /// no read.
     async fn scan_reader(&self, entry: &SuperfileEntry) -> DfResult<Arc<SuperfileReader>> {
         let storage = self.manifest.options.storage.as_ref();
-        if let Some((reader, _)) = superfile_reader_in_memory(
+        let resident = superfile_reader_in_memory(
             &self.store,
             self.disk_cache.as_ref(),
             storage,
             &entry.uri,
             &entry.storage_path(),
             self.open_intent,
-        ) {
-            return Ok(reader);
-        }
-        let (reader, _) = superfile_reader_tiered(
-            &self.store,
-            self.disk_cache.as_ref(),
-            storage,
-            &entry.uri,
-            &entry.storage_path(),
-            entry.subsection_offsets.as_ref(),
-            self.open_intent,
-        )
-        .await
-        .map_err(QueryError::store)?;
+        );
+        let (reader, _) = match resident {
+            Some(resident) => resident,
+            None => {
+                open_tiered(
+                    &self.store,
+                    self.disk_cache.as_ref(),
+                    storage,
+                    entry,
+                    self.open_intent,
+                )
+                .await?
+            }
+        };
         Ok(reader)
     }
 
@@ -3558,11 +3570,10 @@ impl TableProvider for SupertableProvider {
                 && self.read_rows.is_none()
                 && matches!(*candidate_plan, CandidatePlan::Unbounded)
         });
-        let early_exact_rows = |entry: Arc<SuperfileEntry>| async move {
+        let early_exact_rows = |entry: Arc<SuperfileEntry>, reader: Arc<SuperfileReader>| async move {
             let Some(check) = early_exact else {
                 return Ok(None);
             };
-            let reader = self.scan_reader(&entry).await?;
             let _slot = exact_slots
                 .acquire()
                 .await
@@ -3594,9 +3605,16 @@ impl TableProvider for SupertableProvider {
                 .enumerate()
                 .map(|(place, entry)| async move {
                     let Some(share) = planning_share.filter(|_| place > 0) else {
+                        if early_exact.is_none() {
+                            return Ok(Some((self.prepared_scan_file(entry).await?, None)));
+                        }
+                        // Opened once, before the two reads that share it: two
+                        // opens at once would each fetch what the manifest does not
+                        // carry of the file's open batch.
+                        let reader = self.scan_reader(&entry).await?;
                         let (prepared, rows) = try_join!(
                             self.prepared_scan_file(Arc::clone(&entry)),
-                            early_exact_rows(entry),
+                            early_exact_rows(entry, reader),
                         )?;
                         return Ok(Some((prepared, rows)));
                     };
@@ -8966,10 +8984,46 @@ pub(crate) mod tests {
             .expect("count")
             .value(0);
         assert_eq!(count as usize, OVERLAP_TEST_ROWS / 2);
-        assert!(
-            slow.max_reads_in_flight_of(SUPERFILE_PATH_FRAGMENT) > 1,
+        // Two reads of the file, its page index and the term's postings (the
+        // manifest carries its open batch), and the two in flight together.
+        assert_eq!(slow.reads_of(SUPERFILE_PATH_FRAGMENT), 2);
+        assert_eq!(
+            slow.max_reads_in_flight_of(SUPERFILE_PATH_FRAGMENT),
+            2,
             "the page index and the postings are read at once"
         );
+    }
+
+    /// The reader an exact selection reads its rows through is the one its scan prepares: the file
+    /// is opened once, even when the manifest does not carry its open batch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_exact_selection_and_its_scan_share_one_open() {
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let table =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
+        let mut writer = table.writer().expect("writer");
+        writer
+            .append(&build_title_batch(&["alpha one", "beta two"]))
+            .expect("append");
+        writer.commit().expect("commit");
+        drop(writer);
+        let provider = provider_of(&table);
+        let entry = provider.manifest().superfiles[0].as_ref().clone();
+        let mut offsets = entry.subsection_offsets.clone().expect("sized");
+        offsets.open_blob.clear();
+        let entry = Arc::new(SuperfileEntry {
+            subsection_offsets: Some(offsets),
+            ..entry
+        });
+        let reader = provider.scan_reader(&entry).await.expect("open");
+        let prepared = provider
+            .prepared_scan_file(Arc::clone(&entry))
+            .await
+            .expect("prepare");
+        assert!(Arc::ptr_eq(&reader, &prepared.reader), "one open");
     }
 
     /// A statement whose planning reads each file's index opens every file in planning, whatever
