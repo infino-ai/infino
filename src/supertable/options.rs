@@ -1730,6 +1730,36 @@ fn check_user_column_name(name: &str) -> Result<(), BuildError> {
     Ok(())
 }
 
+/// A committed superfile's reader, for tests that inspect a file a table
+/// wrote: from the in-memory store when the file lives there (a table with
+/// no storage), else opened over the whole object read from storage.
+#[cfg(test)]
+impl SupertableOptions {
+    pub(crate) fn committed_superfile_reader(
+        &self,
+        entry: &crate::supertable::manifest::SuperfileEntry,
+    ) -> Arc<crate::superfile::SuperfileReader> {
+        if let Ok(reader) = self.store.reader(&entry.uri) {
+            return reader;
+        }
+        let storage = Arc::clone(
+            self.storage
+                .as_ref()
+                .expect("a file not in memory is in storage"),
+        );
+        let key = entry.storage_path();
+        let (bytes, _) =
+            crate::runtime_bridge::bridge_sync_to_async_send(
+                async move { storage.get(&key).await },
+            )
+            .expect("read the superfile from storage");
+        Arc::new(
+            crate::superfile::SuperfileReader::open_with(bytes, self.superfile_open_options())
+                .expect("open the superfile"),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{env, fs, sync::Arc};

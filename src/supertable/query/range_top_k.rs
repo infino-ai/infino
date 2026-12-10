@@ -474,7 +474,7 @@ mod tests {
             .build()
             .expect("runtime");
         for entry in &manifest.superfiles {
-            let file = st.options().store.reader(&entry.uri).expect("superfile");
+            let file = st.options().committed_superfile_reader(entry);
             let ends = runtime
                 .block_on(file.range_ends(
                     field,

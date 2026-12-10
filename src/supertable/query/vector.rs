@@ -16394,11 +16394,7 @@ mod tests {
         let manifest = r.manifest();
         let mut checked_files = 0usize;
         for entry in manifest.superfiles.iter() {
-            let reader = manifest
-                .options
-                .store
-                .reader(&entry.uri)
-                .expect("writer-published reader");
+            let reader = manifest.options.committed_superfile_reader(entry);
             let vec_reader = reader.vec().expect("vector reader");
             let locals: Vec<u32> = (0..entry.n_docs as u32).collect();
             // Ground truth: the parquet `_id` column at those rows.

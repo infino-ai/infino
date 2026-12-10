@@ -7386,58 +7386,34 @@ mod tests {
         }
     }
 
-    /// The merged superfile from compaction must be warmed into the
-    /// reader cache, and the merged-away inputs must be evicted from it.
+    /// A table with storage keeps none of its superfiles in the in-memory
+    /// reader cache, which never evicts: not the files its commits wrote,
+    /// and not the file a compaction merges them into. The merged file is
+    /// read from storage.
     #[tokio::test(flavor = "multi_thread")]
-    async fn compact_warms_merged_superfile_and_evicts_merged_away_ones_from_cache() {
+    async fn compact_on_a_storage_table_keeps_nothing_in_the_memory_cache() {
         let dir = TempDir::new().expect("tempdir");
         let st = make_st(&dir);
 
         // Combined size must clear small_compact_cfg()'s ~10KB floor,
         // or select() emits no job at all.
-        commit_titles(&st, &["alpha first", "alpha second"]);
-        commit_titles(&st, &["bravo first", "bravo second"]);
-        commit_titles(&st, &["charlie first", "charlie second"]);
-        commit_titles(&st, &["delta first", "delta second"]);
-        commit_titles(&st, &["echo first", "echo second"]);
-        commit_titles(&st, &["foxtrot first", "foxtrot second"]);
-        commit_titles(&st, &["golf first", "golf second"]);
-        commit_titles(&st, &["hotel first", "hotel second"]);
-        commit_titles(&st, &["india first", "india second"]);
-        commit_titles(&st, &["juliet first", "juliet second"]);
-
-        let old_uris: Vec<_> = st
-            .reader()
-            .expect("reader")
-            .manifest()
-            .superfiles
-            .iter()
-            .map(|s| s.uri)
-            .collect();
-        assert_eq!(old_uris.len(), 10);
-        // Each commit already warmed the cache on its own.
-        for uri in &old_uris {
-            assert!(
-                st.inner().options.store.reader(uri).is_ok(),
-                "pre-merge superfile {uri:?} should already be warm from its own commit"
-            );
-        }
+        commit_ten_small_files(&st);
+        assert_eq!(superfile_count(&st), 10);
+        assert_eq!(st.inner().options.store.resident_bytes(), 0);
 
         st.compact_async(&small_compact_cfg())
             .await
             .expect("compact");
 
-        let merged_uri = st.reader().expect("reader").manifest().superfiles[0].uri;
-        assert!(
-            st.inner().options.store.reader(&merged_uri).is_ok(),
-            "merged superfile must be warmed into the in-memory cache right after compact"
-        );
-        for uri in &old_uris {
-            assert!(
-                st.inner().options.store.reader(uri).is_err(),
-                "merged-away superfile {uri:?} must be evicted from the in-memory cache"
-            );
-        }
+        assert!(superfile_count(&st) < 10, "the compaction merged");
+        assert_eq!(st.inner().options.store.resident_bytes(), 0);
+        let n: usize = st
+            .token_match("title", "first", BoolMode::And, None)
+            .expect("token_match")
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(n, 10, "one 'first' title per small commit");
     }
 
     /// Same as the in-memory case, but for a disk-cache-attached table:

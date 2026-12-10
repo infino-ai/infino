@@ -19840,11 +19840,7 @@ mod tests {
 
     fn committed_reader(st: &Supertable) -> (Arc<SuperfileEntry>, Arc<SuperfileReader>) {
         let entry = Arc::clone(&st.reader().expect("reader").manifest().superfiles[0]);
-        let reader = st
-            .options()
-            .store
-            .reader(&entry.uri)
-            .expect("committed superfile reader");
+        let reader = st.options().committed_superfile_reader(&entry);
         (entry, reader)
     }
 
