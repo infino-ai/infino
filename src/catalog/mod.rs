@@ -8705,7 +8705,7 @@ mod tests {
             ),
             (
                 "SELECT * FROM bm25_search('vecs', 'title')".to_string(),
-                "bm25_search expects 4 or 5 arguments (table, column, query, k[, mode]), got 2",
+                "bm25_search expects 4 to 6 arguments (table, column, query, k[, mode[, min_should_match]]), got 2",
                 "table \"vecs\" has full-text columns: title",
             ),
             (
@@ -8720,7 +8720,7 @@ mod tests {
             ),
             (
                 "SELECT * FROM token_match('vecs', 'title')".to_string(),
-                "token_match expects 3 or 4 arguments (table, column, query[, mode]), got 2",
+                "token_match expects 3 to 5 arguments (table, column, query[, mode[, min_should_match]]), got 2",
                 "table \"vecs\" has full-text columns: title",
             ),
             (
@@ -8795,7 +8795,7 @@ mod tests {
             ),
             (
                 "SELECT * FROM bm25_search('title')".to_string(),
-                "bm25_search expects 3 or 4 arguments (column, query, k[, mode]), got 1",
+                "bm25_search expects 3 to 5 arguments (column, query, k[, mode[, min_should_match]]), got 1",
             ),
             (
                 "SELECT * FROM exact_match('title')".to_string(),
