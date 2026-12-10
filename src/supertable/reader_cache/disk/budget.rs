@@ -380,7 +380,7 @@ impl DiskCacheStore {
             .filter(|e| only_replaced.is_none_or(|live| live.replaced(e.key())))
             .map(|e| (*e.key(), e.value().size_bytes, e.value().mtime_us))
             .collect();
-        if only_replaced.is_some_and(|live| !live.still_current()) {
+        if only_replaced.is_some_and(|live| !self.live_tables.unchanged_since(live)) {
             return 0;
         }
 
@@ -432,7 +432,7 @@ impl DiskCacheStore {
             .filter(|e| only_replaced.is_none_or(|live| live.replaced(e.key())))
             .map(|e| (*e.key(), e.value().size_bytes, e.value().mtime_us))
             .collect();
-        if only_replaced.is_some_and(|live| !live.still_current()) {
+        if only_replaced.is_some_and(|live| !self.live_tables.unchanged_since(live)) {
             return 0;
         }
 
@@ -821,7 +821,7 @@ impl DiskCacheStore {
 
     /// One scan of the opened entries: the ones `live` no longer names and no query holds, least
     /// recently used first, and the rest, for the eviction policy. A held entry is left to the
-    /// policy, and so is every entry when a commit started caching ahead since `live` was taken.
+    /// policy, and so is every entry when the tables moved on since `live` was taken.
     fn split_entries(
         &self,
         live: &LiveSets,
@@ -837,8 +837,8 @@ impl DiskCacheStore {
                 others.push(candidate);
             }
         }
-        // A commit that started caching ahead since `live` was taken may own some of these.
-        if !live.still_current() {
+        // A file cached since `live` was taken may be one no set names yet.
+        if !self.live_tables.unchanged_since(live) {
             others.append(&mut replaced);
         }
         replaced.sort_unstable_by_key(|candidate| candidate.last_access_us);
