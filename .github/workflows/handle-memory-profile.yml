@@ -4,7 +4,7 @@ name: Handle memory profile
 # branch: what a table handle keeps of its commits, by allocation site.
 on:
   push:
-    branches: [probe/handle-memory-profile]
+    branches: [probe/handle-memory-profile, probe/handle-memory-profile-fix]
 
 jobs:
   profile:
