@@ -254,7 +254,7 @@ impl TierPolicy {
     /// seldom set a threshold, so the merge mostly delays opens it does not
     /// save.
     fn merges_first(class: usize) -> bool {
-        (class / Self::RARITY_BUCKETS) % Self::TERM_BUCKETS == 0
+        (class / Self::RARITY_BUCKETS).is_multiple_of(Self::TERM_BUCKETS)
     }
 
     /// Whether a query of `class` merges its tiers this time.
