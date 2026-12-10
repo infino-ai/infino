@@ -60,8 +60,9 @@ use std::{
     time::Instant,
 };
 
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
-use arrow_schema::{DataType, Schema, SchemaRef};
+use arrow::compute::cast;
+use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray, cast::AsArray};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -159,6 +160,7 @@ use crate::{
             fts::{
                 PlanLocations, index_locations_for, memos_from_plan_locations, plan_locations_for,
             },
+            group_counts::GroupCounts,
             nan_bounds::without_nan_blind_bounds,
             prune::{PruneLeaf, select_superfiles},
             range_counts::{RangeBucket, RangeCounts},
@@ -1316,6 +1318,58 @@ impl SupertableProvider {
         out
     }
 
+    /// `filters` (the conjuncts of one `WHERE`) split as the scan reads them: the
+    /// ones it answers exactly, compiled into one [`ExactCheck`], and the ones
+    /// the index only bounds, which DataFusion checks again above the scan.
+    fn exact_selection(&self, filters: &[Expr]) -> DfResult<ExactSelection> {
+        let fts_cols = self.fts_cols_set();
+        let mut exact_filters: Vec<Expr> = Vec::new();
+        let mut exact_conjuncts: Vec<ExactFilter> = Vec::new();
+        let mut bounded: Vec<Expr> = Vec::new();
+        let mut every_exact = true;
+        let text: Vec<Option<(ExactFilter, bool)>> = self.exact_conjuncts(filters, &fts_cols);
+        let ranges = self.exact_ranges(filters.iter(), text.iter().any(Option::is_some));
+        let mut exact_ranges = Vec::new();
+        for ((filter, text), range) in filters.iter().zip(text).zip(ranges) {
+            match (text, range) {
+                (Some((exact, is_exact)), _) => {
+                    every_exact &= is_exact;
+                    exact_filters.push(filter.clone());
+                    exact_conjuncts.push(exact);
+                }
+                (None, Some(range)) => {
+                    exact_filters.push(filter.clone());
+                    exact_ranges.push(range);
+                }
+                (None, None) => bounded.push(filter.clone()),
+            }
+        }
+        let check =
+            ExactCheck::compile(&exact_filters, exact_conjuncts, exact_ranges, &self.schema)?;
+        Ok(ExactSelection {
+            check,
+            bounded,
+            every_exact,
+        })
+    }
+
+    /// Where the term index says each of `terms`' postings sit in `survivors`,
+    /// by column, so a superfile reads them from its postings rather than
+    /// through its dictionary.
+    async fn located_terms(
+        &self,
+        terms: Vec<(String, Vec<String>)>,
+        survivors: &[Arc<SuperfileEntry>],
+    ) -> DfResult<PlanLocations> {
+        let mut located = PlanLocations::new();
+        for (column, terms) in terms {
+            let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
+            let at = index_locations_for(&self.manifest, &column, &refs, survivors).await?;
+            located.insert(column, at);
+        }
+        Ok(located)
+    }
+
     fn positional_columns(&self) -> HashSet<String> {
         self.manifest
             .fts_configs()
@@ -1886,10 +1940,173 @@ impl SupertableProvider {
         Ok((live, HashSet::new()))
     }
 
+    /// The groups of `keys`' values over the rows `filters` hold, counted from the
+    /// postings, over this provider's snapshot (see [`GroupCounts`]).
+    pub(crate) fn group_counts_table(
+        &self,
+        keys: Vec<(String, Vec<String>)>,
+        key_fields: Vec<Field>,
+        filters: Vec<Expr>,
+    ) -> GroupCounts {
+        GroupCounts::new(self.sibling(), keys, key_fields, filters)
+    }
+
     /// A row of range counts, one per bucket, over this provider's snapshot
     /// (see [`RangeCounts`]).
     pub(crate) fn range_counts(&self, buckets: Vec<RangeBucket>) -> RangeCounts {
         RangeCounts::new(self.sibling(), buckets)
+    }
+
+    /// Whether the scan answers every one of `filters` exactly, and there is one:
+    /// it then keeps no filter above it, and its rows are the selection's.
+    pub(crate) fn answers_exactly(&self, filters: &[Expr]) -> bool {
+        self.exact_selection(filters).is_ok_and(|selection| {
+            selection.check.is_some() && selection.bounded.is_empty() && selection.every_exact
+        })
+    }
+
+    /// Per group of `keys`' values, the live rows `filters` hold, every conjunct of
+    /// which the scan answers exactly ([`Self::answers_exactly`]): `GROUP BY keys,
+    /// COUNT(*)` over them. Each key is a `keyword` column, with `values` its
+    /// values as the statistics list them (see the covered-aggregate rewrite).
+    ///
+    /// In each superfile, the selection's rows less its deleted ones, and each
+    /// value's rows from its postings: a group's count is the rows the selection
+    /// and its values share, with no column read. A row in no group (a NULL, or a
+    /// value the statistics do not list) has its keys read and is counted by
+    /// them, as is every row of a superfile with no `keyword` postings for a key.
+    /// Groups no row holds are left out.
+    pub(crate) async fn group_counts(
+        &self,
+        keys: &[(String, Vec<String>)],
+        filters: &[Expr],
+        batch_size: usize,
+    ) -> DfResult<Vec<(Vec<Option<String>>, u64)>> {
+        let selection = self.exact_selection(filters)?;
+        let (Some(check), true, true) = (
+            selection.check.as_ref(),
+            selection.bounded.is_empty(),
+            selection.every_exact,
+        ) else {
+            return Err(DataFusionError::Internal(
+                "a grouped count from the postings over a filter the scan does not answer".into(),
+            ));
+        };
+        let survivors = self.select_survivors(filters).await?;
+        let now = Instant::now();
+        self.prefetch_tombstones(&survivors, now).await;
+        let mut terms = check.whole_terms();
+        terms.extend(keys.iter().cloned());
+        let locations = self.located_terms(terms, &survivors).await?;
+        let key_names: Vec<&str> = keys.iter().map(|(key, _)| key.as_str()).collect();
+        let key_schema = Arc::new(
+            self.schema.project(
+                &key_names
+                    .iter()
+                    .map(|key| self.schema.index_of(key))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )?,
+        );
+        let in_flight = self.manifest.options.superfiles_in_flight;
+        let per_file = try_join_bounded(
+            survivors.into_iter().map(|entry| {
+                let (locations, key_names, key_schema) = (&locations, &key_names, &key_schema);
+                async move {
+                    let reader = self.scan_reader(&entry).await?;
+                    let tombstones = self.deleted_rows(entry.superfile_id, now)?;
+                    let memos =
+                        memos_from_plan_locations(reader.as_ref(), locations, entry.superfile_id)
+                            .await;
+                    let (mut rows, _) = self
+                        .exact_rows(
+                            &reader,
+                            check,
+                            &memos,
+                            None,
+                            pushdown_rows(reader.n_docs()),
+                            &tombstones,
+                            batch_size,
+                            None,
+                        )
+                        .await?;
+                    rows -= tombstones.as_ref();
+                    let mut counts: HashMap<Vec<Option<String>>, u64> = HashMap::new();
+                    if rows.is_empty() {
+                        return Ok::<_, DataFusionError>(counts);
+                    }
+                    let mut grouped = RoaringBitmap::new();
+                    if let Some(value_rows) = self.key_value_rows(&reader, keys, &memos).await? {
+                        group_by_postings(keys, &rows, &value_rows, &mut counts, &mut grouped);
+                    }
+                    let rest = &rows - &grouped;
+                    if !rest.is_empty() {
+                        let batch = take_file_columns(
+                            &self.manifest,
+                            &reader,
+                            rest.iter().collect(),
+                            key_names,
+                            key_schema,
+                            &None,
+                        )
+                        .await?;
+                        count_by_values(&batch, &mut counts)?;
+                    }
+                    Ok(counts)
+                }
+            }),
+            in_flight,
+        )
+        .await?;
+        let mut total: HashMap<Vec<Option<String>>, u64> = HashMap::new();
+        for counts in per_file {
+            for (group, count) in counts {
+                *total.entry(group).or_default() += count;
+            }
+        }
+        Ok(total.into_iter().filter(|(_, count)| *count > 0).collect())
+    }
+
+    /// Each key's values' rows in `reader`'s superfile, from its `keyword`
+    /// postings, in the order of `keys` and of each key's values. `None` when a
+    /// key's column has no `keyword` postings there: its rows are read instead.
+    /// A key whose column the superfile does not hold has no rows for any value.
+    async fn key_value_rows(
+        &self,
+        reader: &Arc<SuperfileReader>,
+        keys: &[(String, Vec<String>)],
+        memos: &TermMemos,
+    ) -> DfResult<Option<Vec<Vec<RoaringBitmap>>>> {
+        let dict = QueryDict::with_budget(&self.manifest.options.connection_memory_budget);
+        let mut out = Vec::with_capacity(keys.len());
+        for (key, values) in keys {
+            let Some(file_column) = reader.fts_label(self.manifest.field_id(key), key) else {
+                out.push(vec![RoaringBitmap::new(); values.len()]);
+                continue;
+            };
+            let needles: Vec<&str> = values.iter().map(String::as_str).collect();
+            let read = reader
+                .term_rows(
+                    file_column,
+                    self.whole_term_analyzer(key),
+                    &needles,
+                    memos.get(key).map(Arc::as_ref),
+                    &dict,
+                )
+                .await;
+            match read {
+                Ok((rows, _)) if rows.len() == values.len() => {
+                    out.push(rows.into_iter().map(|rows| rows.proven).collect());
+                }
+                Ok(_) => {
+                    return Err(DataFusionError::Internal(
+                        "grouped count: one result per value".into(),
+                    ));
+                }
+                Err(e) if holds_no_postings(&e) => return Ok(None),
+                Err(e) => return Err(QueryError::from(e).into()),
+            }
+        }
+        Ok(Some(out))
     }
 
     /// Load every part of a manifest whose resident view is incomplete, and
@@ -3010,6 +3227,69 @@ fn spans_full_domain(min: &ScalarValue, max: &ScalarValue) -> bool {
         && max.distance(min).map(|d| d as u64) == Some(FULL_DOMAIN_ENDPOINT_DISTANCE)
 }
 
+/// Add to `counts` each group of `keys`' values the selection's `rows` hold, from
+/// `value_rows` (each value's rows, as `keys` lists them), and mark the rows
+/// counted in `grouped`. A `keyword` row holds one value per key, so a row falls
+/// in one group at most.
+fn group_by_postings(
+    keys: &[(String, Vec<String>)],
+    rows: &RoaringBitmap,
+    value_rows: &[Vec<RoaringBitmap>],
+    counts: &mut HashMap<Vec<Option<String>>, u64>,
+    grouped: &mut RoaringBitmap,
+) {
+    let mut groups: Vec<(Vec<usize>, RoaringBitmap)> = vec![(Vec::new(), rows.clone())];
+    for values in value_rows {
+        groups = groups
+            .into_iter()
+            .flat_map(|(path, within)| {
+                values.iter().enumerate().filter_map(move |(v, rows)| {
+                    let shared = &within & rows;
+                    (!shared.is_empty()).then(|| {
+                        let mut path = path.clone();
+                        path.push(v);
+                        (path, shared)
+                    })
+                })
+            })
+            .collect();
+    }
+    for (path, shared) in groups {
+        *grouped |= &shared;
+        let group = path
+            .into_iter()
+            .zip(keys)
+            .map(|(v, (_, values))| Some(values[v].clone()))
+            .collect();
+        *counts.entry(group).or_default() += shared.len();
+    }
+}
+
+/// Add to `counts` each row of `batch`, its key columns read, under the group
+/// its keys' values make.
+fn count_by_values(
+    batch: &RecordBatch,
+    counts: &mut HashMap<Vec<Option<String>>, u64>,
+) -> DfResult<()> {
+    let columns: Vec<ArrayRef> = batch
+        .columns()
+        .iter()
+        .map(|column| cast(column, &DataType::Utf8))
+        .collect::<Result<_, _>>()?;
+    let columns: Vec<&StringArray> = columns
+        .iter()
+        .map(|column| column.as_string::<i32>())
+        .collect();
+    for row in 0..batch.num_rows() {
+        let group = columns
+            .iter()
+            .map(|column| column.is_valid(row).then(|| column.value(row).to_string()))
+            .collect();
+        *counts.entry(group).or_default() += 1;
+    }
+    Ok(())
+}
+
 /// One superfile's exact rows and the work that read them, read while its page index loaded.
 type EarlyRows = (RoaringBitmap, MatchWork);
 
@@ -3058,6 +3338,18 @@ pub(crate) fn holds_no_postings(e: &ReadError) -> bool {
 
 /// A scan's conjuncts the index answers or narrows ([`SupertableProvider::exact_filter`]),
 /// compiled once per scan together with the check their doubtful rows get.
+/// A `WHERE`'s conjuncts as the scan reads them (see
+/// [`SupertableProvider::exact_selection`]).
+struct ExactSelection {
+    /// The conjuncts answered exactly; `None` when there are none.
+    check: Option<ExactCheck>,
+    /// The conjuncts the index only bounds.
+    bounded: Vec<Expr>,
+    /// Whether every exact conjunct is answered whole (none is a phrase read as
+    /// its words on a column without positions).
+    every_exact: bool,
+}
+
 struct ExactCheck {
     /// The conjunction as the dictionary answers it: an `AND` of the
     /// conjuncts.
@@ -3507,31 +3799,11 @@ impl TableProvider for SupertableProvider {
         // (reported `Exact`: DataFusion applies them nowhere else) and the
         // ones the index only bounds.
         let fts_cols = self.fts_cols_set();
-        let mut exact_filters: Vec<Expr> = Vec::new();
-        let mut exact_conjuncts: Vec<ExactFilter> = Vec::new();
-        let mut bounded_filters: Vec<Expr> = Vec::new();
-        // A conjunct the scan only narrows is checked again above it, so the scan
-        // must not stop at the LIMIT.
-        let mut every_exact = true;
-        let text: Vec<Option<(ExactFilter, bool)>> = self.exact_conjuncts(filters, &fts_cols);
-        let ranges = self.exact_ranges(filters.iter(), text.iter().any(Option::is_some));
-        let mut exact_ranges = Vec::new();
-        for ((filter, text), range) in filters.iter().zip(text).zip(ranges) {
-            match (text, range) {
-                (Some((exact, is_exact)), _) => {
-                    every_exact &= is_exact;
-                    exact_filters.push(filter.clone());
-                    exact_conjuncts.push(exact);
-                }
-                (None, Some(range)) => {
-                    exact_filters.push(filter.clone());
-                    exact_ranges.push(range);
-                }
-                (None, None) => bounded_filters.push(filter.clone()),
-            }
-        }
-        let exact_check =
-            ExactCheck::compile(&exact_filters, exact_conjuncts, exact_ranges, &self.schema)?;
+        let ExactSelection {
+            check: exact_check,
+            bounded: bounded_filters,
+            every_exact,
+        } = self.exact_selection(filters)?;
         let exact_check = exact_check.as_ref();
         // With every conjunct answered exactly, DataFusion keeps no filter
         // above the scan, so its LIMIT is the scan's: any `limit` live rows
@@ -3571,15 +3843,13 @@ impl TableProvider for SupertableProvider {
         // The same for the exact conjuncts' whole terms (`text_match`): each
         // superfile then reads a term's postings from where the index says
         // they are, rather than through its dictionary.
-        let mut exact_locations = PlanLocations::new();
-        if let Some(check) = exact_check {
-            for (column, terms) in check.whole_terms() {
-                let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
-                let located =
-                    index_locations_for(&self.manifest, &column, &refs, &survivor_entries).await?;
-                exact_locations.insert(column, located);
+        let exact_locations = match exact_check {
+            Some(check) => {
+                self.located_terms(check.whole_terms(), &survivor_entries)
+                    .await?
             }
-        }
+            None => PlanLocations::new(),
+        };
         let exact_locations = &exact_locations;
 
         // Open every survivor, at most `superfiles_in_flight` at once, so a

@@ -2703,6 +2703,7 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::BTreeMap,
         fs,
         path::{Path, PathBuf},
         sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc},
@@ -2710,7 +2711,10 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use arrow::util::{display::array_value_to_string, pretty::pretty_format_batches};
+    use arrow::{
+        compute::cast,
+        util::{display::array_value_to_string, pretty::pretty_format_batches},
+    };
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
         Float64Array, Int64Array, LargeStringArray, StringViewArray, cast::AsArray,
@@ -6204,6 +6208,170 @@ mod tests {
         assert_eq!(
             count_and_filtered(&conn, "SELECT count(*) FROM logs WHERE svc = 'common'").0,
             alone
+        );
+    }
+
+    /// Rows in the grouped-count test's table, in two files.
+    const GROUPED_ROWS: usize = 96;
+
+    /// The grouped-count test's row `row`: `(sev, scope, body)`, with NULL and
+    /// empty `sev` values, and `error` in every third body.
+    fn grouped_row(row: usize) -> (Option<&'static str>, Option<&'static str>, String) {
+        let sev = match row % 6 {
+            0 => Some("ERROR"),
+            1 | 2 => Some("INFO"),
+            3 => Some("WARN"),
+            4 => None,
+            _ => Some(""),
+        };
+        let scope = match row % 4 {
+            0 => Some("db"),
+            1 => Some("http"),
+            2 => None,
+            _ => Some("cache"),
+        };
+        let body = match row % 3 {
+            0 => format!("error in step {row}"),
+            _ => format!("ok in step {row}"),
+        };
+        (sev, scope, body)
+    }
+
+    /// `(group, count)` rows of a grouping's batches, the groups' keys first, sorted.
+    fn group_rows(batches: &[RecordBatch]) -> Vec<(Vec<Option<String>>, i64)> {
+        let mut out = Vec::new();
+        for batch in batches {
+            let n = batch.num_columns();
+            let keys: Vec<_> = (0..n - 1)
+                .map(|c| cast(batch.column(c), &DataType::Utf8).expect("cast key"))
+                .collect();
+            let counts = batch
+                .column(n - 1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count");
+            for row in 0..batch.num_rows() {
+                let group = keys
+                    .iter()
+                    .map(|k| {
+                        let k = k.as_string::<i32>();
+                        k.is_valid(row).then(|| k.value(row).to_string())
+                    })
+                    .collect();
+                out.push((group, counts.value(row)));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The groups of the grouped-count test's `rows` under `keep`, keyed by `key`.
+    fn expected_groups(
+        rows: &[usize],
+        keep: impl Fn(usize) -> bool,
+        key: impl Fn(usize) -> Vec<Option<String>>,
+    ) -> Vec<(Vec<Option<String>>, i64)> {
+        let mut counts: BTreeMap<Vec<Option<String>>, i64> = BTreeMap::new();
+        for &row in rows.iter().filter(|&&row| keep(row)) {
+            *counts.entry(key(row)).or_default() += 1;
+        }
+        counts.into_iter().collect()
+    }
+
+    /// Whether `sql`'s plan counts its groups from the postings.
+    fn grouped_from_postings(conn: &Connection, sql: &str) -> bool {
+        conn.query_sql(&format!("EXPLAIN {sql}"))
+            .expect("explain")
+            .iter()
+            .any(|batch| {
+                let lines = batch.column(1).as_string::<i32>();
+                (0..lines.len()).any(|i| lines.value(i).contains("__group_counts"))
+            })
+    }
+
+    /// A grouping of `keyword` columns under a `text_match` is counted from the
+    /// postings, and answers as the rows do.
+    #[test]
+    fn a_grouping_of_keyword_columns_under_a_text_match_is_counted_from_the_postings() {
+        // Two keyword keys with NULL and empty values, a text body, two files.
+        //  - one key, then two, under `text_match(body, 'error')`: the groups the
+        //    rows make, NULL and empty groups included, from the postings;
+        //  - the same after a delete;
+        //  - under a regex the scan does not answer, the scan groups them, still
+        //    right.
+        // This test pins the grouped count from the postings against the rows.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sev", DataType::LargeUtf8, true),
+            Field::new("scope", DataType::LargeUtf8, true),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .fts("body")
+                    .fts(FtsField::new("sev").analyzer("keyword"))
+                    .fts(FtsField::new("scope").analyzer("keyword")),
+            )
+            .expect("create");
+        let all: Vec<usize> = (0..GROUPED_ROWS).collect();
+        for half in all.chunks(GROUPED_ROWS / 2) {
+            let rows: Vec<_> = half.iter().map(|&r| grouped_row(r)).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(
+                        rows.iter().map(|(sev, _, _)| *sev).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(LargeStringArray::from(
+                        rows.iter().map(|(_, scope, _)| *scope).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(LargeStringArray::from(
+                        rows.iter()
+                            .map(|(_, _, body)| body.as_str())
+                            .collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let error = |row: usize| row % 3 == 0;
+        let sev = |row: usize| grouped_row(row).0.map(str::to_string);
+        let scope = |row: usize| grouped_row(row).1.map(str::to_string);
+        let one = "SELECT sev, count(*) FROM logs WHERE text_match(body, 'error') GROUP BY sev";
+        let two = "SELECT sev, scope, count(*) FROM logs WHERE text_match(body, 'error') \
+                   GROUP BY sev, scope";
+        let check = |rows: &[usize]| {
+            for (sql, key) in [
+                (
+                    one,
+                    &(|r| vec![sev(r)]) as &dyn Fn(usize) -> Vec<Option<String>>,
+                ),
+                (two, &|r| vec![sev(r), scope(r)]),
+            ] {
+                assert!(grouped_from_postings(&conn, sql), "{sql}");
+                assert_eq!(
+                    group_rows(&conn.query_sql(sql).expect("grouping")),
+                    expected_groups(rows, error, key),
+                    "{sql}"
+                );
+            }
+        };
+        check(&all);
+        table
+            .delete(col("body").eq(lit("error in step 0")))
+            .expect("delete");
+        let kept: Vec<usize> = all.iter().copied().filter(|&r| r != 0).collect();
+        check(&kept);
+
+        let regex = "SELECT sev, count(*) FROM logs WHERE regexp_like(body, 'error') GROUP BY sev";
+        assert!(!grouped_from_postings(&conn, regex));
+        assert_eq!(
+            group_rows(&conn.query_sql(regex).expect("regex grouping")),
+            expected_groups(&kept, error, |r| vec![sev(r)])
         );
     }
 
