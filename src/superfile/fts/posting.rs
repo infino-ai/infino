@@ -1144,7 +1144,7 @@ pub fn decode_block_doc_ids(bytes: &[u8], hdr: &BlockHeader, dest_doc_ids: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::superfile::fts::positions::GroupIndex;
+    use crate::superfile::fts::positions::{GROUP_LEB128, GroupIndex};
 
     /// Encode with fresh scratch.
     fn encode_one(b: &Block, prev_last_doc_id: Option<u32>, patchable: bool) -> EncodedBlock {
@@ -1382,8 +1382,17 @@ mod tests {
         for rank in 0..n {
             assert_eq!(dense_tf_at(&enc.bytes, &hdr, rank), 0, "rank {rank}");
         }
+        // A valid LEB128 group, one byte per value, so only the zero tfs
+        // can refuse it.
+        let mut group = vec![GROUP_LEB128];
+        group.resize(1 + n, 1);
         let mut index = GroupIndex::default();
-        assert_eq!(index.locate(&[], &mut 0, &t[..n]), None);
+        assert_eq!(
+            index.locate(&group, &mut 0, &vec![1; n]),
+            Some(()),
+            "premise"
+        );
+        assert_eq!(index.locate(&group, &mut 0, &t[..n]), None);
     }
 
     #[test]
