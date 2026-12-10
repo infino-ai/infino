@@ -830,14 +830,20 @@ impl Supertable {
         // unreachable. One that fails is logged and left for the caller that
         // asks for it ([`Self::companion`]) to see the error.
         //
-        // The term index's root is read meanwhile: every text query routed by
-        // it reads the root first, so a query right after the open would
-        // otherwise wait a round trip for it. A root that fails to load is
-        // left to the query, which reads it again and reports the error.
+        // The term index's root is read meanwhile, and then its slices' block
+        // indexes, within a budget: every text query routed by it reads the
+        // root first, and a lookup the block index of each slice it reads, so
+        // a query right after the open would otherwise wait for each in turn.
+        // A root or index that fails to load is left to the query, which
+        // reads it again and reports the error.
         let term_index_manifest = Arc::clone(&manifest);
         let load_term_index = async move {
-            if let Err(error) = term_index_manifest.term_index().await {
-                debug!(%error, "term index root unread at open; the first query reads it");
+            match term_index_manifest.term_index().await {
+                Ok(Some(index)) => index.preload_block_indexes().await,
+                Ok(None) => {}
+                Err(error) => {
+                    debug!(%error, "term index root unread at open; the first query reads it");
+                }
             }
         };
         let open_handle = async {

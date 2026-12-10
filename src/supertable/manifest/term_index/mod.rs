@@ -195,6 +195,11 @@ const SMALL_SLICE_BYTES: u64 = 256 * 1024;
 /// full.
 const READ_WHOLE_SLICES: usize = 1 << 16;
 
+/// Most bytes of slice block indexes [`TermIndex::preload_block_indexes`] reads at open: an
+/// eighth of the resident budget they are kept under, so a table whose indexes are larger than
+/// that leaves them to the lookups that need them rather than crowd out what the lookups keep.
+const PRELOADED_INDEX_MAX_BYTES: u64 = (RESIDENT_SLICE_BUDGET_BYTES / 8) as u64;
+
 /// Largest span of runs a lookup reads beside the dictionary block that
 /// holds them, rather than after it. A block of terms whose runs are all a
 /// few hundred bytes spans a few tens of KiB, which one request reads in
@@ -493,6 +498,13 @@ pub(crate) struct TierChunks {
     /// Block indexes being read for the first time, one read per slice shared
     /// the same way.
     index_reads: SharedReads<IndexRead>,
+    /// Slices whose block index an open read before any lookup did
+    /// ([`TermIndex::preload_block_indexes`]), until a lookup reads through
+    /// it. Such an index is resident without the slice having been asked for,
+    /// so the first lookup through it counts as a first read, not a reuse:
+    /// promotion reads a slice whole only once lookups come back to it.
+    /// As many as [`READ_WHOLE_SLICES`], like the sets above.
+    preloaded: Resident<ContentHash, ()>,
 }
 
 impl TierChunks {
@@ -822,6 +834,7 @@ fn tier_chunk_cache(budget: usize) -> TierChunkCache {
         unpromotable: Resident::new(READ_WHOLE_SLICES, |_| 1),
         disk_reads: HashMap::new(),
         index_reads: HashMap::new(),
+        preloaded: Resident::new(READ_WHOLE_SLICES, |_| 1),
     }))
 }
 
@@ -3107,6 +3120,8 @@ pub(crate) struct TermIndex {
     runs: std::sync::Mutex<Resident<Vec<u8>, Arc<Vec<SliceRun>>>>,
     /// Checked slices up to this size are read whole; see [`SMALL_SLICE_BYTES`].
     small_slice_bytes: u64,
+    /// Most block-index bytes an open reads ahead; see [`PRELOADED_INDEX_MAX_BYTES`].
+    preload_max_bytes: u64,
     /// Which slices read by range are read whole in the background.
     promote: Promote,
     /// Bytes of each batched lookup's [`FetchBudget`].
@@ -3248,6 +3263,7 @@ impl TermIndex {
             tier_chunks: new_tier_chunk_cache(),
             runs: std::sync::Mutex::new(Resident::new(RESIDENT_RUNS, |_| 1)),
             small_slice_bytes: SMALL_SLICE_BYTES,
+            preload_max_bytes: PRELOADED_INDEX_MAX_BYTES,
             promote,
             fetch_budget_bytes: SLICE_FETCH_BUDGET_BYTES,
             requests_at_once: SLICE_REQUESTS_AT_ONCE,
@@ -3258,6 +3274,14 @@ impl TermIndex {
     /// request; see [`SMALL_SLICE_BYTES`].
     fn is_small(&self, len: Option<u64>) -> bool {
         len.is_some_and(|len| len <= self.small_slice_bytes)
+    }
+
+    /// This index reading at most `bytes` of block indexes at open, so a test
+    /// can put a table's indexes over the limit.
+    #[cfg(test)]
+    fn with_preload_max_bytes(mut self, bytes: u64) -> Self {
+        self.preload_max_bytes = bytes;
+        self
     }
 
     /// This index reading checked slices up to `bytes` whole, so a test's
@@ -3680,10 +3704,18 @@ impl TermIndex {
             && !read_whole
             && !small
         {
+            // An index an open read is a first read until a lookup has used it.
+            let preloaded = self
+                .tier_chunks
+                .lock()
+                .expect("tier chunk cache lock")
+                .preloaded
+                .remove(hash)
+                .is_some();
             let (ranged, reused) = match &resident {
                 Some(ResidentSlice::Index(index)) => (
                     self.ranged_runs(hash, index, keys, wanted, budget).await,
-                    true,
+                    !preloaded,
                 ),
                 _ => (
                     self.first_read_runs(hash, span.len, index_end, keys, wanted, budget)
@@ -3729,6 +3761,19 @@ impl TermIndex {
         wanted: &[usize],
         budget: &FetchBudget,
     ) -> Result<Vec<(usize, Option<Run>)>, TermIndexError> {
+        let index = self.shared_index(hash, len, index_end, budget).await?;
+        self.ranged_runs(hash, &index, keys, wanted, budget).await
+    }
+
+    /// Checked slice `hash`'s block index, read once however many lookups race for it (see
+    /// `index_reads` in [`TierChunks`]) and kept resident.
+    async fn shared_index(
+        &self,
+        hash: &ContentHash,
+        len: Option<u64>,
+        index_end: u64,
+        budget: &FetchBudget,
+    ) -> Result<Arc<SliceIndex>, TermIndexError> {
         if len.is_some_and(|len| index_end >= len) {
             return Err(TermIndexError::Malformed(
                 "slice block index ends past the slice".into(),
@@ -3752,17 +3797,64 @@ impl TermIndex {
             .await
             .clone();
         drop(reading);
-        let index = match (outcome, own) {
-            (_, Some(error)) => return Err(error),
-            (Ok(index), None) => index,
-            (Err(Some(failure)), None) => return Err(failure.into()),
-            (Err(None), None) => {
-                return Err(TermIndexError::Io(io::Error::other(
-                    "another lookup's read of the slice's block index failed",
-                )));
-            }
+        match (outcome, own) {
+            (_, Some(error)) => Err(error),
+            (Ok(index), None) => Ok(index),
+            (Err(Some(failure)), None) => Err(failure.into()),
+            (Err(None), None) => Err(TermIndexError::Io(io::Error::other(
+                "another lookup's read of the slice's block index failed",
+            ))),
+        }
+    }
+
+    /// Reads the block index of every slice a lookup would read by range, and keeps them resident,
+    /// so each lookup after reads only its terms' blocks and the runs beside them: one round trip
+    /// per slice instead of two. Reads nothing when the indexes would take more than
+    /// [`PRELOADED_INDEX_MAX_BYTES`], which leaves each to the first lookup that needs it, as
+    /// before. A read that fails is left to that lookup too, which reads it again.
+    pub(crate) async fn preload_block_indexes(&self) {
+        let ranged: Vec<(ContentHash, Option<u64>, u64)> = {
+            let mut chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
+            self.root
+                .layers
+                .iter()
+                .flat_map(|layer| &layer.slices)
+                .filter_map(|slice| {
+                    let span = SliceSpan::of(slice);
+                    let index_end = span.index_end?;
+                    let ranged = !self.is_small(span.len)
+                        && chunks.read_whole.get(&slice.content_hash).is_none()
+                        && chunks.slices.get(&slice.content_hash).is_none();
+                    ranged.then_some((slice.content_hash, span.len, index_end))
+                })
+                .collect()
         };
-        self.ranged_runs(hash, &index, keys, wanted, budget).await
+        let bytes: u64 = ranged.iter().map(|(_, _, index_end)| index_end).sum();
+        if bytes > self.preload_max_bytes {
+            debug!(bytes, "term index: block indexes too large to read at open");
+            return;
+        }
+        let budget = &FetchBudget::new(self.fetch_budget_bytes, self.requests_at_once);
+        stream::iter(ranged)
+            .for_each_concurrent(self.requests_at_once, |(hash, len, index_end)| async move {
+                // Marked before the read, so a lookup that joins it is told apart.
+                let evicted = self
+                    .tier_chunks
+                    .lock()
+                    .expect("tier chunk cache lock")
+                    .preloaded
+                    .insert(hash, ());
+                drop(evicted);
+                if let Err(error) = self.shared_index(&hash, len, index_end, budget).await {
+                    self.tier_chunks
+                        .lock()
+                        .expect("tier chunk cache lock")
+                        .preloaded
+                        .remove(&hash);
+                    debug!(%error, slice = %hash, "term index: block index unread at open");
+                }
+            })
+            .await;
     }
 
     /// Reads checked slice `hash`'s header and block index, its first
@@ -10041,6 +10133,8 @@ mod tests {
         most_held_past_head: AtomicU64,
         /// Block and run reads made.
         reads_past_head: AtomicUsize,
+        /// Slice reads made, of any part.
+        total_reads: AtomicUsize,
         /// Set to return the next block or run read one byte short, as a cloud
         /// store returns a range of a truncated object.
         cut_next: AtomicBool,
@@ -10081,6 +10175,7 @@ mod tests {
                 most_len_past_head: AtomicU64::new(0),
                 most_held_past_head: AtomicU64::new(0),
                 reads_past_head: AtomicUsize::new(0),
+                total_reads: AtomicUsize::new(0),
                 cut_next: AtomicBool::new(false),
             })
         }
@@ -10088,6 +10183,7 @@ mod tests {
         /// `read` of `len` bytes from `start`, counted as one request in
         /// flight while it runs.
         async fn watch<T>(&self, start: u64, len: u64, read: impl Future<Output = T>) -> T {
+            self.total_reads.fetch_add(1, Ordering::SeqCst);
             let requests = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
             self.most_requests.fetch_max(requests, Ordering::SeqCst);
             let bytes = self.bytes.fetch_add(len, Ordering::SeqCst) + len;
@@ -10105,6 +10201,11 @@ mod tests {
             self.bytes.fetch_sub(len, Ordering::SeqCst);
             out
         }
+    }
+
+    /// Slice reads `watched` has made, of any part.
+    fn slice_reads(watched: &WatchedReads) -> usize {
+        watched.total_reads.load(Ordering::SeqCst)
     }
 
     #[async_trait]
@@ -10256,6 +10357,79 @@ mod tests {
         assert_eq!(root.layers.len(), 2);
         assert_eq!(first_reads, COLD_RANGED_READS * root.layers.len());
         assert_eq!(second_reads, WARM_RANGED_READS * root.layers.len());
+    }
+
+    #[tokio::test]
+    async fn a_preloaded_index_leaves_a_lookup_one_read_per_slice() {
+        // Block indexes read ahead, as an open reads them, then a lookup of a term in both
+        // layers, every read watched.
+        //  - the preload reads every slice's header and block index, and nothing else;
+        //  - the lookup reads no index, only each slice's block and the runs beside it;
+        //  - it answers as a lookup with nothing read ahead.
+        // This test pins the lookup an open leaves a text query: one wave per slice.
+        let (local, root, terms, _store) = two_layer_checked_index().await;
+        let expected = found(
+            &ranged_index(&root, Arc::clone(&local))
+                .runs_many(fid("body"), &[terms[0].as_str()])
+                .await
+                .expect("lookup"),
+        );
+        let watched = WatchedReads::wrap(Arc::clone(&local), false);
+        let index = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>);
+        index.preload_block_indexes().await;
+        assert_eq!(
+            watched.reads_past_head.load(Ordering::SeqCst),
+            0,
+            "only indexes read"
+        );
+        let preloaded = slice_reads(&watched);
+        let slices = root
+            .layers
+            .iter()
+            .map(|layer| layer.slices.len())
+            .sum::<usize>();
+        assert_eq!(preloaded, slices, "one index read per slice");
+        let runs = index
+            .runs_many(fid("body"), &[terms[0].as_str()])
+            .await
+            .expect("lookup");
+        assert_eq!(found(&runs), expected);
+        assert_eq!(
+            watched.reads_past_head.load(Ordering::SeqCst),
+            WARM_RANGED_READS * root.layers.len(),
+            "each slice's block and runs"
+        );
+        assert_eq!(
+            slice_reads(&watched) - preloaded,
+            WARM_RANGED_READS * root.layers.len(),
+            "no index read by the lookup"
+        );
+    }
+
+    #[tokio::test]
+    async fn block_indexes_over_the_preload_limit_are_left_to_the_lookups() {
+        // The same index with its preload limit one byte under its block indexes.
+        //  - the preload reads nothing;
+        //  - a lookup then reads each slice's index, block and runs, and answers.
+        // This test pins that a table too large to read ahead costs no more than before.
+        let (local, root, terms, _store) = two_layer_checked_index().await;
+        let indexes: u64 = root
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.slices)
+            .map(|slice| slice.index_end)
+            .sum();
+        let watched = WatchedReads::wrap(Arc::clone(&local), false);
+        let index = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>)
+            .with_preload_max_bytes(indexes - 1);
+        index.preload_block_indexes().await;
+        assert_eq!(slice_reads(&watched), 0, "nothing read ahead");
+        let runs = index
+            .runs_many(fid("body"), &[terms[0].as_str()])
+            .await
+            .expect("lookup");
+        assert!(!found(&runs).concat().is_empty());
+        assert_eq!(slice_reads(&watched), COLD_RANGED_READS * root.layers.len());
     }
 
     #[tokio::test]
