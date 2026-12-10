@@ -53,6 +53,15 @@ const UNHELD_FLOOR_DIVISOR: u64 = 4;
 /// scans of their file metadata and SQL metadata can't starve ranked search of its maps.
 const MAP_SHARE_PERCENT: u64 = 50;
 
+/// Of the budget's part that file metadata always keeps (what the maps' share leaves), the fraction
+/// one statement's planning may fill with the files it opens and holds. Half, so the files its scan
+/// then opens as it reaches them, and the unheld ones a pass keeps, have the other half.
+const PLANNING_SHARE_DIVISOR: u64 = 2;
+
+/// During a statement, a pass walks again only once this share of the budget more is counted, so a
+/// scan opening thousands of files walks the caches once per share, not once per file.
+const MID_STATEMENT_STEP_DIVISOR: u64 = 16;
+
 /// How long after a walk for idle maps that found too little to free a refused keep of at least the
 /// same size skips the walk: a query over many large files asks once per file, and the maps queries
 /// hold don't free up that fast. A smaller keep walks, since idle maps may cover it.
@@ -271,6 +280,9 @@ pub(crate) struct HeapBudget {
     /// Held by the running pass: one at a time, so two statements ending together do not both drop
     /// files for the same excess.
     pass: Mutex<()>,
+    /// The file-metadata count at which the next pass during a statement may walk; reset at each
+    /// statement end.
+    next_walk: AtomicU64,
     /// When a walk for idle maps last found too little to free, and how much it needed; see
     /// [`FUTILE_MAP_WALK_BACKOFF`].
     futile_map_walk: Mutex<Option<(Instant, u64)>>,
@@ -290,6 +302,7 @@ impl HeapBudget {
             caches: Mutex::new(Vec::new()),
             sessions: Mutex::new(Vec::new()),
             pass: Mutex::new(()),
+            next_walk: AtomicU64::new(0),
             futile_map_walk: Mutex::new(None),
             #[cfg(test)]
             fixed: None,
@@ -437,15 +450,49 @@ impl HeapBudget {
     /// leave too. Does nothing under the share, with no budget, while the process has room to
     /// spare, or while another pass runs: then the cache keeps what it holds, as before.
     pub(crate) fn release_over_budget(&self) {
+        self.next_walk.store(0, Ordering::Release);
+        self.walk(true);
+    }
+
+    /// [`Self::release_over_budget`] for a scan that just opened a file while its earlier files
+    /// leave use as their streams end. It walks only once [`MID_STATEMENT_STEP_DIVISOR`] of the
+    /// budget more is counted since the last walk.
+    pub(crate) fn release_over_budget_if_due(&self) {
         let Some(budget) = self.budget() else { return };
+        if self.sql_bytes() < self.next_walk.load(Ordering::Acquire) {
+            return;
+        }
+        if self.walk(false) {
+            let next = self.sql_bytes() + budget / MID_STATEMENT_STEP_DIVISOR;
+            self.next_walk.store(next, Ordering::Release);
+        }
+    }
+
+    /// The bytes of file metadata one statement's planning may hold before its scan opens the rest
+    /// of its files as it reaches them: 1/[`PLANNING_SHARE_DIVISOR`] of what the maps' share
+    /// leaves. `None` with no budget.
+    pub(crate) fn planning_share(&self) -> Option<u64> {
+        self.budget()
+            .map(|budget| (budget - map_share(budget)) / PLANNING_SHARE_DIVISOR)
+    }
+
+    /// One pass of [`Self::release_over_budget`]. Returns whether it walked the caches. With
+    /// `drop_sessions` off, held files filling the share leave the tables' cached sessions alone: a
+    /// pass during a statement repeats, and would drop them again each time.
+    fn walk(&self, drop_sessions: bool) -> bool {
+        let Some(budget) = self.budget() else {
+            return false;
+        };
         let charged = self.charged.load(Ordering::Acquire);
         if self.sql_bytes() <= self.sql_share(budget) || !self.short_of_memory() {
-            return;
+            return false;
         }
         // One pass at a time. A statement that ends while one runs leaves its files to the next
         // statement end, so with no later statement they stay until the idle sweep.
-        let Some(_pass) = self.try_pass() else { return };
-        let released = self.drop_unheld_over_target(budget);
+        let Some(_pass) = self.try_pass() else {
+            return false;
+        };
+        let released = self.drop_unheld_over_target(budget, drop_sessions);
         free_elsewhere(released);
         debug!(
             target: "infino::cache",
@@ -454,6 +501,7 @@ impl HeapBudget {
             after = self.charged.load(Ordering::Acquire),
             "decoded metadata over budget: dropped the oldest unheld files"
         );
+        true
     }
 
     /// Let go of the files keeping the least recently used doc-id maps that no query holds, until
@@ -527,14 +575,18 @@ impl HeapBudget {
     }
 
     /// One pass of [`Self::release_over_budget`]: the readers it let go, for the caller to free.
-    fn drop_unheld_over_target(&self, budget: u64) -> Vec<Arc<SuperfileReader>> {
+    fn drop_unheld_over_target(
+        &self,
+        budget: u64,
+        drop_sessions: bool,
+    ) -> Vec<Arc<SuperfileReader>> {
         let caches = self.live_caches();
         // File metadata's share: kept doc-id maps can't be dropped here, so they are not aimed at.
         let share = self.sql_share(budget);
         let mut scan = self.scan(&caches);
         // Held files fill the share: drop the tables' cached sessions, rebuilt on their next
         // statement, and look again.
-        if scan.held > share {
+        if drop_sessions && scan.held > share {
             drop(scan);
             self.drop_cached_sessions();
             scan = self.scan(&caches);
@@ -659,6 +711,14 @@ impl DiskCacheStore {
             .heap
             .get_or_init(|| self.heap_budget().reserve(0))
             .add(bytes);
+    }
+
+    /// Whether `reader` is `uri`'s cached reader over a file mapped whole from local disk, which
+    /// stays cached, footer and all, whether a statement holds it or not.
+    pub(crate) fn holds_mapped(&self, uri: &SuperfileUri, reader: &Arc<SuperfileReader>) -> bool {
+        self.cached
+            .get(uri)
+            .is_some_and(|entry| entry.mmap().is_some() && Arc::ptr_eq(&entry.reader, reader))
     }
 }
 
@@ -1352,6 +1412,12 @@ mod tests {
     /// Budget, in entries, for the cases below: a small stand-in for a large table's budget.
     const CASE_BUDGET_ENTRIES: u64 = 8;
 
+    /// The budget, in entries, of the test that walks during a statement: its step is two entries.
+    const STEP_CASE_BUDGET_ENTRIES: u64 = 32;
+
+    /// The budget, in bytes, of the planning-share test.
+    const PLANNING_CASE_BUDGET: u64 = 100;
+
     /// A cache of its own counting against `budget_entries` entries' bytes, short of memory.
     fn store_of(budget_entries: u64) -> (TempDir, Arc<DiskCacheStore>) {
         store_with_budget(Some(budget_entries * ENTRY_BYTES))
@@ -1460,6 +1526,27 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_during_a_statement_leaves_cached_sessions_alone() {
+        // The same 16 files held only by a registered session, over a budget of 8, but the pass is
+        // one a running scan asks for as it opens a file.
+        //  - the session stays, and so do its files;
+        //  - the next statement end drops the session, and the files go down to the budget.
+        // This test pins that a scan opening files does not drop every table's cached session each
+        // time it is due a pass.
+        let (_dir, store) = store_of(CASE_BUDGET_ENTRIES);
+        let uris = entries(&store, 16, 1);
+        let session: Arc<dyn CachedSessions> =
+            Arc::new(HeldSession(Mutex::new(hold(&store, &uris))));
+        store
+            .heap_budget()
+            .register_sessions(Arc::downgrade(&session));
+        store.heap_budget().release_over_budget_if_due();
+        assert_eq!(cached(&store, &uris), 16, "held by the session still");
+        store.heap_budget().release_over_budget();
+        assert_eq!(cached(&store, &uris), 8, "the statement end drops it");
+    }
+
+    #[test]
     fn files_of_many_small_caches_go_oldest_first_down_to_the_budget() {
         // Many small tables each under budget: 4 caches of 3 files over a budget of 8, none held.
         //  - what stays counted is the budget, 8 of the 12 files.
@@ -1477,6 +1564,57 @@ mod tests {
         assert_eq!(budget.charged(), CASE_BUDGET_ENTRIES * ENTRY_BYTES);
         let left: usize = stores.iter().map(|(_, store)| cached(store, &uris)).sum();
         assert_eq!(left, 8);
+    }
+
+    #[test]
+    fn a_pass_during_a_statement_walks_again_only_once_a_step_more_is_counted() {
+        // A budget of 32 entries, so a step of two; 36 unheld entries, then one more at a time, as
+        // a scan opens files while its earlier ones leave use.
+        //  - the first pass during the statement walks and drops four;
+        //  - one more counted is under a step: nothing is dropped;
+        //  - a second one makes a step: the pass walks and drops down to the budget;
+        //  - the statement end walks at once, and the next pass during a statement walks again.
+        // This test pins that a scan opening thousands of files walks once per step, not per file.
+        let (_dir, store) = store_of(STEP_CASE_BUDGET_ENTRIES);
+        let budget = store.heap_budget();
+        let budget_entries = STEP_CASE_BUDGET_ENTRIES as usize;
+        let mut uris = entries(&store, STEP_CASE_BUDGET_ENTRIES + 4, 1);
+        budget.release_over_budget_if_due();
+        assert_eq!(cached(&store, &uris), budget_entries, "the first walk");
+        uris.extend(entries(&store, 1, 100));
+        budget.release_over_budget_if_due();
+        assert_eq!(
+            cached(&store, &uris),
+            budget_entries + 1,
+            "under a step: no walk"
+        );
+        uris.extend(entries(&store, 1, 101));
+        budget.release_over_budget_if_due();
+        assert_eq!(cached(&store, &uris), budget_entries, "a step more: walks");
+        uris.extend(entries(&store, 1, 102));
+        budget.release_over_budget();
+        assert_eq!(
+            cached(&store, &uris),
+            budget_entries,
+            "the statement end walks at once"
+        );
+        uris.extend(entries(&store, 1, 103));
+        budget.release_over_budget_if_due();
+        assert_eq!(
+            cached(&store, &uris),
+            budget_entries,
+            "and the step starts over"
+        );
+    }
+
+    #[test]
+    fn the_planning_share_is_half_of_what_the_maps_share_leaves() {
+        // A budget of 100 bytes: maps may take 50, so file metadata always keeps 50, and one
+        // statement's planning may hold half of that. No budget, no share.
+        // This test pins the share planning stops opening files at.
+        let budget = HeapBudget::with_budget(Some(PLANNING_CASE_BUDGET));
+        assert_eq!(budget.planning_share(), Some(PLANNING_CASE_BUDGET / 4));
+        assert_eq!(HeapBudget::with_budget(None).planning_share(), None);
     }
 
     #[test]
@@ -1530,7 +1668,7 @@ mod tests {
         store.set_lazy_entry_cap(1);
         let released = store
             .heap_budget()
-            .drop_unheld_over_target(100 * ENTRY_BYTES);
+            .drop_unheld_over_target(100 * ENTRY_BYTES, true);
         assert_eq!(
             released.len(),
             2,
