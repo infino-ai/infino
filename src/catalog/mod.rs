@@ -6125,7 +6125,7 @@ mod tests {
         //  - a statement calling `bm25_search('docs', ...)` answers, and no
         //    catalog read was tried;
         //  - with catalog reads allowed, `SELECT ... FROM bm25_search` reads the
-        //    table of that name.
+        //    table of that name, also in a statement that calls the function.
         // This test pins that a table function's name is not looked up as a table.
         let dir = tempfile::tempdir().expect("tempdir");
         let uri = dir.path().to_str().expect("utf8 path").to_string();
@@ -6181,6 +6181,25 @@ mod tests {
             .query_sql("SELECT title FROM bm25_search")
             .expect("the table named bm25_search");
         assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        // One statement that reads the table named `bm25_search` and calls the
+        // function of that name: the table is still opened.
+        let both = peer
+            .query_sql(
+                "SELECT (SELECT count(*) FROM bm25_search) AS rows, \
+                 (SELECT count(*) FROM bm25_search('docs', 'title', 'charge', 10)) AS hits",
+            )
+            .expect("the table and the function in one statement");
+        let counts: Vec<i64> = (0..both[0].num_columns())
+            .map(|c| {
+                both[0]
+                    .column(c)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("a count")
+                    .value(0)
+            })
+            .collect();
+        assert_eq!(counts, vec![3, 1]);
     }
 
     /// A purge keeps at most `RECLAIM_CONCURRENCY` deletes in flight, as GC

@@ -508,10 +508,10 @@ pub(crate) struct TierChunks {
     /// the same way.
     index_reads: SharedReads<IndexRead>,
     /// Slices whose block index an open read before any lookup did
-    /// ([`TermIndex::preload_block_indexes`]), until a lookup reads through
-    /// it. Such an index is resident without the slice having been asked for,
-    /// so the first lookup through it counts as a first read, not a reuse:
-    /// promotion reads a slice whole only once lookups come back to it.
+    /// ([`TermIndex::preload_block_indexes`]), until a lookup through it has
+    /// finished. Such an index is resident without the slice having been asked
+    /// for, so the lookups through it until then count as first reads, not
+    /// reuses: promotion reads a slice whole only once lookups come back to it.
     /// As many as [`READ_WHOLE_SLICES`], like the sets above.
     preloaded: Resident<ContentHash, ()>,
 }
@@ -3807,13 +3807,16 @@ impl TermIndex {
             && !read_whole
             && !small
         {
-            // An index an open read is a first read until a lookup has used it.
+            // An index an open read is a first read until a lookup has used it:
+            // the mark stays until a lookup through it has finished, so lookups
+            // in flight together all count as first reads, and one dropped
+            // midway uses nothing up.
             let preloaded = self
                 .tier_chunks
                 .lock()
                 .expect("tier chunk cache lock")
                 .preloaded
-                .remove(hash)
+                .get(hash)
                 .is_some();
             let (ranged, reused) = match &resident {
                 Some(ResidentSlice::Index(index)) => (
@@ -3828,6 +3831,13 @@ impl TermIndex {
             };
             match ranged {
                 Ok(runs) => {
+                    if preloaded {
+                        self.tier_chunks
+                            .lock()
+                            .expect("tier chunk cache lock")
+                            .preloaded
+                            .remove(hash);
+                    }
                     self.promote_slice(hash, span.len, reused);
                     return Ok(runs);
                 }
@@ -4615,6 +4625,7 @@ impl TermIndex {
             }
             ahead
         };
+        let mut ahead = ahead;
         let end = ahead
             .last()
             .map_or(level.offset, |last| last.offset + last.len);
@@ -4622,9 +4633,14 @@ impl TermIndex {
             .storage
             .get_range(&tier_uri(object), level.offset..end)
             .await?;
-        if bytes.len() as u64 != end - level.offset {
+        // A read shorter than the level asked for fails it. One that ends in a
+        // level read ahead keeps the levels that arrived whole: the rest are
+        // read, and fail, only when a query reaches them.
+        if (bytes.len() as u64) < level.len {
             return Err(TermIndexError::Malformed("short head level read".into()));
         }
+        let arrived = level.offset + bytes.len() as u64;
+        ahead.retain(|l| l.offset + l.len <= arrived);
         let fetched = bytes.len() as u64;
         debug!(
             bytes = fetched,
@@ -10734,6 +10750,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_head_object_cut_short_in_a_level_read_ahead_answers_the_level_asked_for() {
+        // A head of three levels whose object ends halfway through the second.
+        //  - reading the first level answers it;
+        //  - the second, read when a query reaches it, fails as cut short.
+        // This test pins that a short read fails only the levels it cut.
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let object = ContentHash([6; 32]);
+        let (levels, segments) = head_object(&local, &object, &HEAD_TEST_LEVELS).await;
+        let (bytes, _) = local.get(&tier_uri(&object)).await.expect("object");
+        let cut = (levels[1].offset + levels[1].len / 2) as usize;
+        local
+            .put_overwrite(&tier_uri(&object), bytes.slice(..cut))
+            .await
+            .expect("cut the object short");
+        let index = ranged_index(&Root::default(), Arc::clone(&local));
+        let (first, _) = index.head_level(&object, &levels).await.expect("level 0");
+        assert_eq!(*first, decoded(&segments[0]));
+        assert!(index.head_level(&object, &levels[1..]).await.is_err());
+    }
+
+    #[tokio::test]
     async fn a_head_level_past_the_read_size_is_read_when_reached() {
         // A head whose second level alone is over the read size.
         //  - reading the first level reads it alone;
@@ -10933,6 +10972,49 @@ mod tests {
             kept(&cache).await.0,
             root.layers.len(),
             "the second promotes each slice it read"
+        );
+    }
+
+    #[tokio::test]
+    async fn lookups_in_flight_together_through_a_preloaded_index_are_first_reads() {
+        // Block indexes read ahead, then two lookups of a term run together over
+        // slowed storage, promoting reused slices, then a third.
+        //  - the two together promote nothing: neither came back to a slice a
+        //    finished lookup had used;
+        //  - the third promotes each slice it read.
+        // This test pins that the read-ahead mark lasts until a lookup through
+        // it has finished, not until one has started.
+        let (local, root, terms, _store) = two_layer_checked_index().await;
+        let cache = new_tier_chunk_cache();
+        ranged_index(&root, Arc::clone(&local))
+            .with_tier_chunk_cache(Arc::clone(&cache))
+            .preload_block_indexes()
+            .await;
+        let slow = SlowStorage::wrap(Arc::clone(&local), SLOW_GET_DELAY);
+        let lookup = || {
+            let index = ranged_index(&root, Arc::clone(&slow) as Arc<dyn StorageProvider>)
+                .with_promote(Promote::Resident)
+                .with_tier_chunk_cache(Arc::clone(&cache));
+            let term = terms[0].clone();
+            async move {
+                found(
+                    &index
+                        .runs_many(fid("body"), &[term.as_str()])
+                        .await
+                        .expect("lookup"),
+                )
+            }
+        };
+        let (first, second) = join!(lookup(), lookup());
+        assert_eq!(first, second);
+        promotions_settle(&cache).await;
+        assert_eq!(kept(&cache).await.0, 0, "two first lookups promote nothing");
+        assert_eq!(lookup().await, first);
+        promotions_settle(&cache).await;
+        assert_eq!(
+            kept(&cache).await.0,
+            root.layers.len(),
+            "a lookup after a finished one promotes each slice it read"
         );
     }
 
