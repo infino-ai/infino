@@ -1,0 +1,39 @@
+name: Handle memory profile
+
+# Runs the heap profile in tools/handle-memory-profile on pushes to its own
+# branch: what a table handle keeps of its commits, by allocation site.
+on:
+  push:
+    branches: [probe/handle-memory-profile]
+
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/handle-memory-profile
+      - name: Build
+        working-directory: tools/handle-memory-profile
+        run: cargo build --release
+      - name: Profile
+        working-directory: tools/handle-memory-profile
+        run: |
+          for index in plain fts; do
+            for mode in write open; do
+              ./target/release/handle-memory-profile "$index" "$mode" 1000 24
+              python3 summarize.py "dhat-$index-$mode.json" 25
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dhat-profiles
+          path: tools/handle-memory-profile/dhat-*.json
