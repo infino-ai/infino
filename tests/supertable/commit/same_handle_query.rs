@@ -238,11 +238,12 @@ fn parts_cache_stays_bounded_across_repeated_commits() {
 // BoundedStaleness freshness check — one pointer GET at most
 // once per window, which short-circuits (`AlreadyLoaded`)
 // before any list/part fetch when the pointer hasn't advanced.
-// Lists and parts are never re-fetched by reads.
+// The open's own pointer read starts the first window. Lists
+// and parts are never re-fetched by reads.
 // ============================================================
 
-/// Staleness window wide enough that only the FIRST query's freshness
-/// check can fire during the test — every later read must be GET-free.
+/// Staleness window wide enough that no read during the test is due a
+/// freshness check: the open's pointer read starts the window.
 const WIDE_STALENESS_SECS: u64 = 3600;
 
 #[test]
@@ -288,10 +289,8 @@ fn open_metadata_cost_is_fixed_and_reads_check_pointer_once_per_window() {
         "single-bucket table: open eager-loads exactly one part"
     );
 
-    // Reads: the FIRST query pays the one freshness check for the
-    // staleness window — a single pointer GET whose unchanged pointer
-    // short-circuits (`AlreadyLoaded`) before any list/part fetch.
-    // Every further read inside the window issues zero metadata GETs;
+    // Reads: the open's pointer read is the staleness window's freshness
+    // check, so every read inside the window issues zero metadata GETs;
     // the resident flat view serves them all.
     for _ in 0..3 {
         let hits = st
@@ -308,8 +307,8 @@ fn open_metadata_cost_is_fixed_and_reads_check_pointer_once_per_window() {
     }
     assert_eq!(
         counter.pointer_gets(),
-        2,
-        "reads perform exactly one freshness pointer check per staleness window"
+        1,
+        "reads inside the window the open started check the pointer no more"
     );
     assert_eq!(counter.list_gets(), 1, "reads must never fetch a list");
     assert_eq!(counter.part_gets(), 1, "reads must never fetch a part");
