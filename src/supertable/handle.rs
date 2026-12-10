@@ -2741,8 +2741,9 @@ impl LiveSuperfiles for SupertableInner {
         {
             return Some(Arc::clone(live));
         }
-        // Only a complete list: with a part unloaded, a file it names would look replaced.
-        let Some(superfiles) = manifest.complete_flat_superfiles() else {
+        // Only a complete list: with a part unloaded, a file it names would look replaced. A lazily
+        // opened table names its files once every part is loaded.
+        let Some(superfiles) = manifest.resident_superfiles() else {
             *kept = None;
             return None;
         };
@@ -3763,7 +3764,7 @@ mod tests {
     }
 
     /// A table opened without its parts cannot name its files, so it names none as live rather
-    /// than the few it has loaded.
+    /// than the few it has loaded, until it has loaded them all.
     #[test]
     fn a_table_with_unloaded_parts_names_no_live_superfiles() {
         let storage_dir = TempDir::new().expect("storage tempdir");
@@ -3780,6 +3781,21 @@ mod tests {
         ))
         .expect("open");
         assert!(lazy.inner.live_superfiles().is_none());
+        lazy.block_on_query(async {
+            lazy.inner
+                .manifest
+                .load_full()
+                .get_all_superfiles_loaded()
+                .await
+                .expect("load every part")
+        });
+        assert_eq!(
+            lazy.inner
+                .live_superfiles()
+                .expect("every part loaded")
+                .len(),
+            HELD_FILES
+        );
 
         let eager = Supertable::open(spill_every_commit(
             default_supertable_options().with_storage(storage),
