@@ -1674,20 +1674,24 @@ impl ManifestSnapshot {
         if stored.is_empty() {
             return;
         }
-        let mut seen = HashSet::new();
-        let held: Vec<(Arc<SummariesSection>, Bytes)> = self
-            .superfile_list
-            .superfiles
-            .iter()
-            .filter_map(|entry| match &entry.scalar_stats {
-                ScalarStats::Section { section, .. } if seen.insert(Arc::as_ptr(section)) => {
-                    section
-                        .held_bytes()
-                        .map(|bytes| (Arc::clone(section), bytes))
-                }
-                _ => None,
-            })
-            .collect();
+        // Entries share their part's section; each is visited once. The
+        // pointers are dropped before the first await, which they would
+        // otherwise keep the future from being sent across.
+        let held: Vec<(Arc<SummariesSection>, Bytes)> = {
+            let mut seen = HashSet::new();
+            self.superfile_list
+                .superfiles
+                .iter()
+                .filter_map(|entry| match &entry.scalar_stats {
+                    ScalarStats::Section { section, .. } if seen.insert(Arc::as_ptr(section)) => {
+                        section
+                            .held_bytes()
+                            .map(|bytes| (Arc::clone(section), bytes))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
         for (section, bytes) in held {
             let hash = match summaries_task({
                 let bytes = bytes.clone();
