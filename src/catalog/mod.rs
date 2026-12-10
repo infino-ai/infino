@@ -6478,7 +6478,7 @@ mod tests {
             .expect("batch");
             table.append(&batch, None).expect("append");
         }
-        let error = |row: usize| row % 3 == 0;
+        let error = |row: usize| row.is_multiple_of(3);
         let sev = |row: usize| grouped_row(row).0.map(str::to_string);
         let scope = |row: usize| grouped_row(row).1.map(str::to_string);
         let one = "SELECT sev, count(*) FROM logs WHERE text_match(body, 'error') GROUP BY sev";
