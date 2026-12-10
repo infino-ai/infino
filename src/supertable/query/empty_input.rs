@@ -365,8 +365,9 @@ mod tests {
         let table = conn
             .create_table("events", Arc::clone(&schema), IndexSpec::new())
             .expect("create");
-        let values =
-            TimestampMicrosecondArray::from((0..ROWS).map(|i| FIRST_TS_MICROS + i).collect::<Vec<_>>());
+        let values = TimestampMicrosecondArray::from(
+            (0..ROWS).map(|i| FIRST_TS_MICROS + i).collect::<Vec<_>>(),
+        );
         table
             .append(
                 &RecordBatch::try_new(schema, vec![Arc::new(values)]).expect("batch"),
