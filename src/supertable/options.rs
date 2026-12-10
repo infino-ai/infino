@@ -1454,6 +1454,17 @@ impl SupertableOptions {
     }
 
     test_visible! {
+        /// The bytes this table's kept lazy readers hold against the
+        /// connection's budget: a table with storage and no disk cache keeps
+        /// the readers its queries open, weighed by what the queries loaded
+        /// into them. For tests that tell a query's other charges apart.
+        #[cfg(any(test, feature = "test-helpers"))]
+        fn kept_reader_bytes(&self) -> usize {
+            self.store.kept_lazy_bytes()
+        }
+    }
+
+    test_visible! {
         /// The connection memory budget these options carry. Exposed for
         /// integration tests that assert budget accounting (peak / denials)
         /// after a query, confirming the budget was wired to the query path.

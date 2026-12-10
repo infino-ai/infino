@@ -120,6 +120,15 @@ pub trait SuperfileReaderCache: Send + Sync {
     /// when a reservation does not fit. Called when a table opens with its
     /// options. Default: nothing is kept, so nothing is charged.
     fn attach_memory_budget(&self, _budget: &Arc<crate::memory::ConnectionMemoryBudget>) {}
+
+    /// The bytes the readers [`Self::keep_lazy`] kept weigh together, which
+    /// is what they hold against the connection's budget. For tests that
+    /// tell what a query left charged apart from the readers it kept.
+    /// Default: nothing is kept.
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn kept_lazy_bytes(&self) -> usize {
+        0
+    }
 }
 
 /// Error type for [`SuperfileReaderCache`] operations.
