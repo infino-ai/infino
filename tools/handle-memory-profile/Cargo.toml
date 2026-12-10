@@ -1,0 +1,15 @@
+[package]
+name = "handle-memory-profile"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace: the engine is linked without `mimalloc`, so dhat can be
+# the global allocator and attribute every live byte to the code that
+# allocated it.
+[workspace]
+
+[dependencies]
+infino = { path = "../..", default-features = false }
+dhat = "0.3"
+tempfile = "3"
