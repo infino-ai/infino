@@ -255,8 +255,12 @@ impl TierPolicy {
         let n_without = self.samples[class][0].load(Ordering::Relaxed);
         let n_with = self.samples[class][1].load(Ordering::Relaxed);
         if n_without < Self::MIN_SAMPLES || n_with < Self::MIN_SAMPLES {
-            // Alternate, the less-measured way first on a tie.
-            return n_with <= n_without;
+            // Alternate, the less-measured way first; on a tie, without. A
+            // class is asked here only within one open window of superfiles
+            // (past it the merge always runs), where every open issues at once
+            // and the merge's reads come before them: a first query, cold,
+            // pays that round trip in full for opens it rarely saves.
+            return n_with < n_without;
         }
         let without = self.walls[class][0].load(Ordering::Relaxed);
         let with = self.walls[class][1].load(Ordering::Relaxed);
@@ -1897,9 +1901,9 @@ mod tests {
         assert_eq!(
             ways,
             (0..2 * TierPolicy::MIN_SAMPLES)
-                .map(|i| i % 2 == 0)
+                .map(|i| i % 2 == 1)
                 .collect::<Vec<_>>(),
-            "the two ways alternate, the unmeasured one first"
+            "the two ways alternate, the unmeasured one first, without on a tie"
         );
         let later: Vec<bool> = (0..2 * TierPolicy::EXPLORE_EVERY)
             .map(|_| policy.merge(class))
@@ -1912,8 +1916,8 @@ mod tests {
         );
         let other = TierPolicy::class(false, true, 10, 2, 5.0);
         assert!(
-            policy.merge(other),
-            "another class starts its own measurement"
+            !policy.merge(other),
+            "another class starts its own measurement, without"
         );
     }
 
@@ -1925,6 +1929,8 @@ mod tests {
         let policy = TierPolicy::new();
         let class = TierPolicy::class(true, false, 100, 2, 3.0);
         // Merging is cheap here, so the walls alone would keep it.
+        assert!(!policy.merge(class));
+        policy.note(class, false, None, 10_000);
         assert!(policy.merge(class));
         policy.note(class, true, Some(false), 1_000);
         assert!(!policy.merge(class));
@@ -1936,8 +1942,8 @@ mod tests {
         for _ in 0..3 {
             policy.note(class, false, None, 10_000);
         }
-        // Trials so far: 6; the sixteenth asks again.
-        let until_explore: Vec<bool> = (6..TierPolicy::EXPLORE_EVERY)
+        // Trials so far: 7; the sixteenth asks again.
+        let until_explore: Vec<bool> = (7..TierPolicy::EXPLORE_EVERY)
             .map(|_| {
                 let m = policy.merge(class);
                 policy.note(class, m, None, 10_000);
