@@ -60,7 +60,7 @@ use std::{
     time::Instant,
 };
 
-use arrow::compute::cast;
+use arrow::compute::{SortOptions, cast, concat, sort_to_indices};
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
@@ -2674,6 +2674,120 @@ impl SupertableProvider {
         Ok(Ok(rows))
     }
 
+    /// The first rows of `hint`'s order among those `filters` select, by file, when the scan
+    /// answers every filter exactly ([`Self::answers_exactly`]) and they select at most
+    /// [`SELECTED_TOP_K_MAX_ROWS`] live rows: the selection from the index, then the sort
+    /// column read for its rows alone, rather than every projected column of every selected
+    /// row. With `hint.ties`, every row tied with the last one is kept too, for the later sort
+    /// keys to choose among. `None` leaves the rows to the scan.
+    async fn selected_top_k_rows(
+        &self,
+        survivors: Vec<Arc<SuperfileEntry>>,
+        filters: &[Expr],
+        hint: &TopKHint,
+        now: Instant,
+        batch_size: usize,
+    ) -> DfResult<Option<HashMap<Uuid, RoaringBitmap>>> {
+        if !self.answers_exactly(filters) {
+            return Ok(None);
+        }
+        let selection = self.exact_selection(filters)?;
+        let Some(check) = selection.check.as_ref() else {
+            return Ok(None);
+        };
+        let locations = self.located_terms(check.whole_terms(), &survivors).await?;
+        let in_flight = self.manifest.options.superfiles_in_flight;
+        let selected = try_join_bounded(
+            survivors.into_iter().map(|entry| {
+                let locations = &locations;
+                async move {
+                    let reader = self.scan_reader(&entry).await?;
+                    let tombstones = self.deleted_rows(entry.superfile_id, now)?;
+                    let memos =
+                        memos_from_plan_locations(reader.as_ref(), locations, entry.superfile_id)
+                            .await;
+                    let (mut rows, _) = self
+                        .exact_rows(
+                            &reader,
+                            check,
+                            &memos,
+                            None,
+                            pushdown_rows(reader.n_docs()),
+                            &tombstones,
+                            batch_size,
+                            None,
+                        )
+                        .await?;
+                    rows -= tombstones.as_ref();
+                    Ok::<_, DataFusionError>((entry.superfile_id, reader, rows))
+                }
+            }),
+            in_flight,
+        )
+        .await?;
+        let total: u64 = selected.iter().map(|(_, _, rows)| rows.len()).sum();
+        if total > SELECTED_TOP_K_MAX_ROWS {
+            return Ok(None);
+        }
+        let column = [hint.column.as_str()];
+        let key_schema = Arc::new(
+            self.schema
+                .project(&[self.schema.index_of(&hint.column)?])?,
+        );
+        let keyed = try_join_bounded(
+            selected
+                .into_iter()
+                .filter(|(_, _, rows)| !rows.is_empty())
+                .map(|(id, reader, rows)| {
+                    let (column, key_schema) = (&column, &key_schema);
+                    async move {
+                        let locals: Vec<u32> = rows.iter().collect();
+                        let batch = take_file_columns(
+                            &self.manifest,
+                            &reader,
+                            locals.clone(),
+                            column,
+                            key_schema,
+                            &None,
+                        )
+                        .await?;
+                        Ok::<_, DataFusionError>((id, locals, Arc::clone(batch.column(0))))
+                    }
+                }),
+            in_flight,
+        )
+        .await?;
+        let mut rows: HashMap<Uuid, RoaringBitmap> = HashMap::new();
+        if keyed.is_empty() {
+            return Ok(Some(rows));
+        }
+        let arrays: Vec<&dyn Array> = keyed.iter().map(|(_, _, keys)| keys.as_ref()).collect();
+        let keys = concat(&arrays)?;
+        let owners: Vec<(Uuid, u32)> = keyed
+            .iter()
+            .flat_map(|(id, locals, _)| locals.iter().map(move |&local| (*id, local)))
+            .collect();
+        let options = SortOptions {
+            descending: hint.descending,
+            nulls_first: hint.nulls_first,
+        };
+        let order = sort_to_indices(&keys, Some(options), None)?;
+        let mut taken = order.len().min(hint.k);
+        if hint.ties && taken > 0 {
+            let last = ScalarValue::try_from_array(&keys, order.value(taken - 1) as usize)?;
+            while taken < order.len()
+                && ScalarValue::try_from_array(&keys, order.value(taken) as usize)? == last
+            {
+                taken += 1;
+            }
+        }
+        for &at in &order.values()[..taken] {
+            let (id, local) = owners[at as usize];
+            rows.entry(id).or_default().insert(local);
+        }
+        Ok(Some(rows))
+    }
+
     /// Each survivor's live rows whose key lies in `lo..=hi`, from its range
     /// index. The caller has already found every survivor indexed over the
     /// column (`range_ends` answered for each), so one that is not now is an
@@ -3269,6 +3383,11 @@ fn negated_inner(filter: &Expr) -> Option<Expr> {
     }
 }
 
+/// Most live rows a top-k scan's selection may hold for the scan to read their sort column
+/// alone and keep the first rows itself (see [`SupertableProvider::selected_top_k_rows`]):
+/// each is a value read, against the scan's every projected column of every selected row.
+const SELECTED_TOP_K_MAX_ROWS: u64 = 1 << 16;
+
 /// Add to `counts` each group of `keys`' values the selection's `rows` hold, from
 /// `value_rows` (each value's rows, as `keys` lists them), and mark the rows
 /// counted in `grouped`. A `keyword` row holds one value per key, so a row falls
@@ -3765,10 +3884,25 @@ impl TableProvider for SupertableProvider {
                             .await?
                         {
                             Ok(rows) => (Some(rows), Some(Arc::from("top-k walk: answered"))),
-                            Err(cause) => {
-                                let note = format!("top-k walk: fell back, {}", cause.reason());
-                                (None, Some(Arc::<str>::from(note)))
-                            }
+                            Err(cause) => match self
+                                .selected_top_k_rows(
+                                    survivor_entries.clone(),
+                                    filters,
+                                    hint,
+                                    now,
+                                    state.config().batch_size(),
+                                )
+                                .await?
+                            {
+                                Some(rows) => (
+                                    Some(rows),
+                                    Some(Arc::from("top-k walk: answered from the selection")),
+                                ),
+                                None => {
+                                    let note = format!("top-k walk: fell back, {}", cause.reason());
+                                    (None, Some(Arc::<str>::from(note)))
+                                }
+                            },
                         }
                     }
                     None => (

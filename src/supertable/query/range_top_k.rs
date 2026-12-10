@@ -1468,6 +1468,86 @@ mod tests {
         );
     }
 
+    /// A `seq` bound past `needle`'s first row: its other eight stay, and the rows the walk
+    /// would read still pass its limit.
+    const NEEDLE_SEQ_FROM: i64 = NEEDLE_FROM_FILE * NEEDLE_ROWS + NEEDLE_ROWS / 2 + 1;
+
+    /// A page shorter than any selection the selection test reads.
+    const NEEDLE_SHORT_PAGE: usize = 3;
+
+    #[test]
+    fn a_selection_the_walk_declines_is_ranked_from_its_sort_column_alone() {
+        // `needle` is past the walk's limit (see the test above), but the scan answers it
+        // exactly from the postings, alone, under a bound on `seq`, and after a delete.
+        //  - EXPLAIN says the selection answered, not that the scan read every row.
+        //  - Each page, both directions, is the sort's without the walk (`seq + 0`).
+        //  - So is a page of 3 of `common`'s 5,000 rows with the walk made to fail, before and
+        //    after deleting the first and last of them.
+        // This test pins the selection's top-k against the sort.
+        let dir = TempDir::new().expect("tempdir");
+        let st = needle_table(&dir);
+        let check = |stage: &str, rows: usize, bounded: usize| {
+            let reader = st.reader().expect("reader");
+            for (filter, want) in [
+                ("text_match(msg, 'needle')".to_string(), rows),
+                (
+                    format!("text_match(msg, 'needle') AND seq >= {NEEDLE_SEQ_FROM}"),
+                    bounded,
+                ),
+            ] {
+                for direction in ["ASC", "DESC"] {
+                    let sql = format!(
+                        "SELECT seq FROM supertable WHERE {filter} \
+                         ORDER BY seq {direction} NULLS LAST, _id ASC LIMIT 10"
+                    );
+                    let plan = explained(&reader, &sql);
+                    assert!(
+                        plan.contains("top-k walk: answered from the selection"),
+                        "{stage} {sql}: {plan}"
+                    );
+                    let [walked, sorted] = needle_pages(&reader, &filter, direction);
+                    assert_eq!(walked, sorted, "{stage} {sql}");
+                    assert_eq!(walked.len(), want, "{stage} {sql}");
+                }
+            }
+            // A page shorter than the selection, with the walk made to fail: the selection's
+            // first rows in each direction, deletes left out.
+            let superfile = reader.manifest().superfiles[0].superfile_id;
+            walk_probe::watch(superfile);
+            for direction in ["ASC", "DESC"] {
+                let sql = |sort: &str| {
+                    format!(
+                        "SELECT seq FROM supertable WHERE text_match(msg, 'common') \
+                         ORDER BY {sort} {direction} NULLS LAST, _id ASC LIMIT {NEEDLE_SHORT_PAGE}"
+                    )
+                };
+                walk_probe::fail_next_walk(superfile, QueryError::internal("injected"));
+                let plan = explained(&reader, &sql("seq"));
+                assert!(
+                    plan.contains("top-k walk: answered from the selection"),
+                    "{stage} {direction}: {plan}"
+                );
+                walk_probe::fail_next_walk(superfile, QueryError::internal("injected"));
+                let got = seqs(&reader.query_sql(&sql("seq")).expect("sql"));
+                let want = seqs(&reader.query_sql(&sql("(seq + 0)")).expect("sql"));
+                assert_eq!(got, want, "{stage} {direction}");
+                assert_eq!(got.len(), NEEDLE_SHORT_PAGE, "{stage} {direction}");
+            }
+        };
+        check("loaded", 9, 8);
+        // The last `needle` row, and the first and last `common` rows.
+        let last_needle = (NEEDLE_FILES - 1) * NEEDLE_ROWS + NEEDLE_ROWS / 2;
+        let last_common = NEEDLE_FILES * NEEDLE_ROWS - 2;
+        st.delete(
+            col("seq")
+                .eq(lit(last_needle))
+                .or(col("seq").eq(lit(0i64)))
+                .or(col("seq").eq(lit(last_common))),
+        )
+        .expect("delete");
+        check("after a delete", 8, 7);
+    }
+
     #[test]
     fn a_text_match_in_few_files_walks_only_those_files() {
         // `pair` is in 100 rows, all in the last 2 of 20 files, so first by `seq` descending and
