@@ -632,11 +632,16 @@ impl GroupIndex {
         // once the header says which encoding the group has.)
         self.starts.clear();
         self.starts.resize(tfs.len() + 1, 0);
-        let (mut acc, mut total) = (0u32, 0u64);
+        let (mut acc, mut total, mut min_tf) = (0u32, 0u64, u32::MAX);
         for (slot, &tf) in self.starts[1..].iter_mut().zip(tfs) {
             acc = acc.wrapping_add(tf);
             total += u64::from(tf);
+            min_tf = min_tf.min(tf);
             *slot = acc;
+        }
+        // Every posting occurs at least once, so a zero tf is corrupt.
+        if min_tf == 0 {
+            return None;
         }
         let n = usize::try_from(u32::try_from(total).ok()?).ok()?;
         self.served = 0;
@@ -660,7 +665,9 @@ impl GroupIndex {
             GROUP_PACKED | GROUP_PACKED_FIXED => {
                 let fixed = header == GROUP_PACKED_FIXED;
                 self.kind = GroupKind::Packed;
-                let n_gaps = n.checked_sub(tfs.len())?;
+                // Every tf is at least one, so the values are at least the
+                // pairs, one first position each.
+                let n_gaps = n - tfs.len();
                 self.first.parse_into(bytes, at, tfs.len(), fixed)?;
                 self.gap.parse_into(bytes, at, n_gaps, fixed)?;
                 // Every gap is at least one (a doc's positions strictly
@@ -676,18 +683,19 @@ impl GroupIndex {
         }
         // A packed pair's lanes are its gaps: its first position sits in the
         // other stream, so pair `p` starts `p` lanes earlier than its value
-        // sum says. A sum that falls short of `p` means a pair with no
-        // occurrences, which no block writes: the group is malformed.
+        // sum says. Every tf is at least one, so that sum is at least `p`.
         if self.kind == GroupKind::Packed {
             for (p, slot) in self.starts.iter_mut().enumerate() {
-                *slot = slot.checked_sub(p as u32)?;
+                *slot -= p as u32;
             }
         }
         Some(())
     }
 
     /// The absolute positions of pair `pair` (whose term frequency is
-    /// `tf`), appended to `out`. `None` on an overflowing gap.
+    /// `tf`), appended to `out`. `None` on a pair past the group, a `tf`
+    /// that disagrees with the tfs the group was located with, a truncated
+    /// stream, or an overflowing gap.
     pub(crate) fn run_positions(
         &mut self,
         bytes: &[u8],
@@ -695,7 +703,20 @@ impl GroupIndex {
         tf: u32,
         out: &mut Vec<u32>,
     ) -> Option<()> {
+        // The run's extent comes from the located tfs; a `tf` that disagrees
+        // with it (a zero included) is refused before any lane is read, so
+        // every lane read below lies inside its stream.
         let start = *self.starts.get(pair)? as usize;
+        let end = *self.starts.get(pair + 1)? as usize;
+        let len = end.checked_sub(start)?;
+        let located_tf = if self.kind == GroupKind::Leb128 {
+            len
+        } else {
+            len + 1
+        };
+        if tf as usize != located_tf {
+            return None;
+        }
         if self.kind == GroupKind::Packed
             && self.served >= BULK_AFTER_RUNS
             && pair < self.served as usize * BULK_MAX_STRIDE
@@ -712,9 +733,7 @@ impl GroupIndex {
         }
         self.served += 1;
         match self.kind {
-            GroupKind::Leb128 => {
-                positions_from_run_values(self.values.get(start..start + tf as usize)?, out)
-            }
+            GroupKind::Leb128 => positions_from_run_values(self.values.get(start..end)?, out),
             GroupKind::Packed => {
                 if tf as usize <= SMALL_TF {
                     // Most runs on a real corpus are one to three positions:
@@ -724,7 +743,7 @@ impl GroupIndex {
                     // lane only when the stream has any.
                     let mut p = self.first.lane(bytes, pair)?;
                     out.push(p);
-                    for k in 0..tf as usize - 1 {
+                    for k in 0..len {
                         p = p.checked_add(self.gap.lane(bytes, start + k)?)?;
                         out.push(p);
                     }
@@ -734,13 +753,13 @@ impl GroupIndex {
                 // summed there, with no staging buffer in between.
                 let base = out.len();
                 self.first.read_lanes(bytes, pair, 1, out)?;
-                self.gap.read_lanes(bytes, start, tf as usize - 1, out)?;
+                self.gap.read_lanes(bytes, start, len, out)?;
                 prefix_sum_in_place(&mut out[base..])
             }
             GroupKind::Bulk => {
                 let base = out.len();
                 out.push(*self.firsts.get(pair)?);
-                out.extend_from_slice(self.gaps.get(start..start + tf as usize - 1)?);
+                out.extend_from_slice(self.gaps.get(start..end)?);
                 prefix_sum_in_place(&mut out[base..])
             }
         }
@@ -788,6 +807,61 @@ pub(crate) fn positions_from_run_values(values: &[u32], out: &mut Vec<u32>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A posting occurs at least once, so a group whose block carries a zero
+    /// tf is corrupt, and refused wherever the zero sits, including after a
+    /// larger tf, where every running sum still reaches its pair's index.
+    #[test]
+    fn a_zero_tf_is_refused() {
+        for tfs in [[2, 0, 1], [3, 1, 0], [0, 2, 1]] {
+            let n_values: u32 = tfs.iter().sum();
+            let n_gaps = n_values as usize - tfs.len();
+            // Well-formed bytes, so only the zero tf can refuse them. Packed:
+            // a 1-bit first-position stream and a 1-bit gap stream, each
+            // with no exceptions and all lanes zero.
+            let mut packed = vec![GROUP_PACKED];
+            for lanes in [tfs.len(), n_gaps] {
+                packed.extend([1, 0]);
+                packed.resize(packed.len() + payload_bytes(lanes, 1), 0);
+            }
+            // LEB128: one byte per value.
+            let mut leb128 = vec![GROUP_LEB128];
+            leb128.resize(1 + n_values as usize, 1);
+            for bytes in [packed, leb128] {
+                assert!(
+                    GroupIndex::default().locate(&bytes, &mut 0, &tfs).is_none(),
+                    "tfs {tfs:?}, header {}",
+                    bytes[0]
+                );
+            }
+        }
+        // And in a group the writer encoded, read with a zero tf.
+        let tfs = [2u32, 2];
+        let mut out = Vec::new();
+        group(&mut out, &tfs, &[5, 3, 40, 2], false);
+        let mut index = GroupIndex::default();
+        assert_eq!(index.locate(&out, &mut 0, &tfs), Some(()), "premise");
+        assert_eq!(index.locate(&out, &mut 0, &[0, 2]), None);
+    }
+
+    /// A run read with a zero tf is refused before any lane is read: in a
+    /// zero-width gap stream every lane reads as zero, so nothing in the
+    /// bytes would end the read.
+    #[test]
+    fn a_zero_tf_run_reads_no_lanes() {
+        // tfs [1, 1]: two first positions in a 1-bit stream, and no gaps in
+        // a zero-width one.
+        let mut bytes = vec![GROUP_PACKED, 1, 0];
+        bytes.resize(bytes.len() + payload_bytes(2, 1), 0);
+        bytes.extend([0, 0]);
+        let mut index = GroupIndex::default();
+        index
+            .locate(&bytes, &mut 0, &[1, 1])
+            .expect("a well-formed group");
+        let mut out = Vec::new();
+        assert!(index.run_positions(&bytes, 1, 0, &mut out).is_none());
+        assert!(out.is_empty());
+    }
 
     /// The decoded form of a term's runs reads, and re-encodes, exactly as
     /// the LEB128 form does, whatever order the postings' runs sit in.
@@ -1092,26 +1166,6 @@ mod tests {
         }
     }
 
-    /// A pair with no occurrences cannot be written, so tfs that say one
-    /// has are malformed. A packed pair starts as many lanes before its
-    /// value sum as there are pairs ahead of it, so a zero tf ahead of
-    /// another pair would put that pair before its own lanes: refused,
-    /// not summed below zero.
-    #[test]
-    fn a_zero_tf_ahead_of_a_pair_is_refused() {
-        let tfs = [2u32, 2];
-        let vals = [5u32, 3, 40, 2];
-        let mut out = Vec::new();
-        group(&mut out, &tfs, &vals, false);
-        let mut index = GroupIndex::default();
-        assert_eq!(
-            index.locate(&out, &mut 0, &tfs),
-            Some(()),
-            "premise: the group reads"
-        );
-        assert_eq!(index.locate(&out, &mut 0, &[0, 2]), None);
-    }
-
     #[test]
     fn corrupt_counts_are_refused_before_they_size_a_buffer() {
         // A LEB128 group claiming more values than its bytes could hold:
@@ -1134,8 +1188,7 @@ mod tests {
                     .is_none(),
                 "zero-width gaps without exceptions, header {header}"
             );
-            // A zero tf leaves fewer values than docs: refused, not an
-            // underflow.
+            // Zero tfs: refused.
             assert!(
                 GroupIndex::default()
                     .locate(&bytes, &mut 0, &[0, 0])
@@ -1143,8 +1196,8 @@ mod tests {
                 "zero tfs, header {header}"
             );
         }
-        // A run asked for past its group: refused before its gap lanes
-        // are appended (its first position may already be).
+        // A run whose tf disagrees with the tfs the group was located with
+        // (here, far past its group): refused before anything is appended.
         let tfs = [6u32, 6];
         let vals: Vec<u32> = (0..12).map(|i| 3 + i % 5).collect();
         let mut out = Vec::new();
@@ -1153,7 +1206,7 @@ mod tests {
         index.locate(&out, &mut 0, &tfs).expect("parses");
         let mut got = vec![9u32];
         assert!(index.run_positions(&out, 1, 1 << 30, &mut got).is_none());
-        assert!(got.len() <= 2, "no gap lanes appended: {}", got.len());
+        assert_eq!(got, [9], "nothing appended");
     }
 
     #[test]
@@ -1364,6 +1417,12 @@ mod tests {
             let mut index = GroupIndex::default();
             index.locate(&out, &mut at, &tfs).expect("parses");
             assert_eq!(at, out.len());
+            // A run asked for with a tf other than the located one is
+            // refused: here before any run is read, and again below, once
+            // the reads have moved a packed group to its bulk form.
+            for tf in [tfs[1] - 1, tfs[1] + 1] {
+                assert!(index.run_positions(&out, 1, tf, &mut Vec::new()).is_none());
+            }
             let mut wi = 0usize;
             for (pair, &tf) in tfs.iter().enumerate() {
                 let mut got = Vec::new();
@@ -1376,6 +1435,11 @@ mod tests {
             assert!(
                 index
                     .run_positions(&out, tfs.len(), 1, &mut Vec::new())
+                    .is_none()
+            );
+            assert!(
+                index
+                    .run_positions(&out, 0, tfs[0] + 1, &mut Vec::new())
                     .is_none()
             );
             for cut in start..out.len() {

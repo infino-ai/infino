@@ -949,7 +949,8 @@ fn restore_tfs(dest_tfs: &mut [u32], hdr: &BlockHeader) {
     }
     let bias = u32::from(hdr.tf_bias);
     for t in &mut dest_tfs[..hdr.count()] {
-        *t += bias;
+        // A corrupt stored u32::MAX wraps to 0, which locating positions refuses.
+        *t = t.wrapping_add(bias);
     }
 }
 
@@ -1040,7 +1041,8 @@ pub fn dense_tf_at(bytes: &[u8], hdr: &BlockHeader, rank: usize) -> u32 {
     if shift + width > 32 {
         v |= word(bit / 32 + 1) << (32 - shift);
     }
-    (v & ((1u64 << width) - 1)) as u32 + u32::from(hdr.tf_bias)
+    // Wraps like `restore_tfs` on a corrupt stored u32::MAX.
+    ((v & ((1u64 << width) - 1)) as u32).wrapping_add(u32::from(hdr.tf_bias))
 }
 
 /// Decode only the doc ids of a block into `dest_doc_ids`, skipping the
@@ -1142,6 +1144,7 @@ pub fn decode_block_doc_ids(bytes: &[u8], hdr: &BlockHeader, dest_doc_ids: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::superfile::fts::positions::GroupIndex;
 
     /// Encode with fresh scratch.
     fn encode_one(b: &Block, prev_last_doc_id: Option<u32>, patchable: bool) -> EncodedBlock {
@@ -1355,6 +1358,32 @@ mod tests {
                 hdr.encoding
             );
         }
+    }
+
+    /// A corrupt biased block whose stored tfs are all u32::MAX decodes
+    /// without an overflow, to zero tfs that locating positions refuses.
+    #[test]
+    fn a_stored_max_tf_wraps_to_a_refused_zero() {
+        let docs: Vec<u32> = (500..628).collect();
+        let mut enc = encode_one(&block(&docs, &vec![u32::MAX; docs.len()]), None, false);
+        let hdr = BlockHeader::parse(&enc.bytes, None, true);
+        assert_eq!((hdr.tf_bias, hdr.tf_bits), (1, 32), "premise");
+        assert!(is_dense_encoding(hdr.encoding), "premise");
+        // At width 32 every tf bit is a value bit: all ones is u32::MAX.
+        let at = enc.bytes.len() - hdr.tfs_size();
+        enc.bytes[at..].fill(0xFF);
+        let mut d = vec![0u32; BLOCK_LEN];
+        let mut t = vec![1u32; BLOCK_LEN];
+        let n = decode_block(&enc.bytes, &hdr, &mut d, &mut t);
+        assert!(t[..n].iter().all(|&tf| tf == 0), "decode_block");
+        let mut t2 = vec![1u32; BLOCK_LEN];
+        decode_block_tfs(&enc.bytes, &hdr, &mut t2);
+        assert!(t2[..n].iter().all(|&tf| tf == 0), "decode_block_tfs");
+        for rank in 0..n {
+            assert_eq!(dense_tf_at(&enc.bytes, &hdr, rank), 0, "rank {rank}");
+        }
+        let mut index = GroupIndex::default();
+        assert_eq!(index.locate(&[], &mut 0, &t[..n]), None);
     }
 
     #[test]
