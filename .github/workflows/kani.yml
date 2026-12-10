@@ -1,0 +1,68 @@
+name: Kani proofs
+
+# Bounded proofs (`make kani`): for every input inside each proof's bounds,
+# the bit-stream readers and writers in `src/superfile/bits.rs` match a
+# bit-by-bit reference and never panic, overflow or index out of bounds.
+#
+# Runs on PRs that change the proven code, the proofs or how they are run,
+# and on manual dispatch. Not part of `make ci`: the full set is hours of
+# CPU.
+#
+# The proofs are split across the matrix jobs by width (of n jobs, job k
+# runs the widths w with w % n == k), so the heaviest widths land on
+# different runners.
+# Each job runs one proof at a time: the largest need about 13 GB, which
+# leaves a standard 16 GB runner no room for a second.
+
+on:
+  pull_request:
+    paths:
+      - "src/superfile/bits.rs"
+      - "src/superfile/bits/**"
+      - ".github/workflows/kani.yml"
+      - "Makefile"
+  workflow_dispatch:
+
+concurrency:
+  group: kani-${{ github.event.pull_request.number || github.ref }}
+  # A newer push supersedes the older run.
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The version the install lines in the Makefile and CONTRIBUTING.md name;
+  # bump all three together.
+  KANI_VERSION: 0.68.0
+  # Widest lane the proofs cover; one proof module per width up to it.
+  MAX_WIDTH: 64
+
+jobs:
+  kani:
+    name: Kani proofs (bit streams, shard ${{ strategy.job-index }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        # Only the count matters: each job picks its widths by its index.
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kani-${{ env.KANI_VERSION }}
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+      - name: Prove this shard's widths
+        run: |
+          args=""
+          for w in $(seq "${{ strategy.job-index }}" "${{ strategy.job-total }}" "$MAX_WIDTH"); do
+            args="$args --harness superfile::bits::proofs::w$w::"
+          done
+          make kani KANI_ARGS="$args"
