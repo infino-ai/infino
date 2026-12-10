@@ -166,7 +166,7 @@ pub async fn try_acquire(
 
 /// [`try_acquire`], taking the lease even while another owner's is live.
 ///
-/// For a WAL whose token the table holds at a later number: the commits of
+/// For a WAL whose fence epoch the table has passed: the commits of
 /// the writer holding the lease are refused, so its lease guards no work
 /// that could land, and waiting it out would only delay the later writer. The etag CAS still orders this against anything the old writer
 /// writes to the state doc.

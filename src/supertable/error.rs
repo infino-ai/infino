@@ -189,10 +189,11 @@ pub enum BuildError {
     #[error("{0}")]
     IdempotencyTokenReused(String),
 
-    /// The table holds a later number for this writer's fence scope: another
-    /// writer took the scope over (see `IdempotencyToken::Fence`). Nothing is
-    /// published, and every later commit from this writer is refused the
-    /// same way. Routes to `InfinoError::Fenced`.
+    /// The table holds a later epoch for the fence scope of this write's
+    /// token: another writer took the scope over (see
+    /// `IdempotencyToken::Fence`). Nothing is published, and every later
+    /// write under that epoch is refused the same way. Routes to
+    /// `InfinoError::Fenced`.
     #[error("fenced: {0}")]
     Fenced(String),
 
@@ -452,8 +453,8 @@ pub enum CommitError {
     #[error("the table's schema moved from {expected} to {current} under this commit")]
     SchemaMoved { expected: u32, current: u32 },
 
-    /// The table holds a later number for a fence scope this handle's
-    /// writer passed: another writer took the scope over. Not retryable.
+    /// The table holds a later epoch for the fence scope of the commit's
+    /// token: another writer took the scope over. Not retryable.
     #[error("fenced: {0}")]
     Fenced(String),
 
@@ -767,10 +768,6 @@ pub enum OptimizeError {
     /// Another optimize is already running on this handle.
     #[error("optimize already in progress on this handle")]
     AlreadyRunning,
-    /// Another writer took over the fence scope this writer passed (see
-    /// `IdempotencyToken::Fence`), so nothing was published. Not retryable.
-    #[error("fenced: {0}")]
-    Fenced(String),
     /// The post-compaction garbage-collection step failed.
     #[error("gc failed during optimize: {0}")]
     Gc(#[from] GcError),
@@ -814,7 +811,6 @@ impl From<CompactionError> for OptimizeError {
             }
             CompactionError::Refresh(s) => OptimizeError::Refresh(s),
             CompactionError::AlreadyCompacting => OptimizeError::AlreadyRunning,
-            CompactionError::Fenced(s) => OptimizeError::Fenced(s),
         }
     }
 }
@@ -833,11 +829,6 @@ pub(crate) enum CompactionError {
 
     #[error("empty merged superfile")]
     EmptyMergedSuperfile,
-
-    /// Another writer took this writer's fence scope over, so the commit was
-    /// refused. Ends the pass: every later commit is refused too.
-    #[error("fenced: {0}")]
-    Fenced(String),
 
     /// The tombstone sidecar for `superfile_id` is already sealed by
     /// a different compaction run. Caller must drive the abandoned

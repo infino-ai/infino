@@ -51,7 +51,7 @@
 //! [`utils::vector_split::split_vectors`]: super::utils::vector_split::split_vectors
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fmt,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, PoisonError},
@@ -88,7 +88,6 @@ use crate::{
     },
     supertable::{
         companion::CompanionSpec,
-        idempotency::{Fenced, Idempotency},
         manifest::{
             SuperfileUri, UserCentroidCache,
             disk_cache::MetadataDiskCache,
@@ -754,14 +753,6 @@ pub struct SupertableOptions {
     /// handle that never passes a token does not change it.
     /// Default seven days; set via [`Self::with_idempotency_token_ttl`].
     pub idempotency_token_ttl: Duration,
-    /// The fence tokens this handle's writer has passed, as the highest
-    /// number per scope (see `IdempotencyToken::Fence`). Every manifest
-    /// write the handle publishes is refused once the table holds a later
-    /// number for one of them, so a replaced writer's compactions, mutation
-    /// stamps and untokened appends are refused as its tokened writes are.
-    /// Runtime state shared by every clone of the options; not part of the
-    /// options hash.
-    pub(crate) held_fences: Arc<Mutex<BTreeMap<String, u64>>>,
     /// How many sealed-sidecar retries a mutation may spend without forward
     /// progress before it gives up with `SealedSidecarRetryExhausted`.
     /// Progress refunds the budget, so a healthy table never reaches this;
@@ -1022,7 +1013,6 @@ impl SupertableOptions {
             eager_load_threshold_parts: DEFAULT_EAGER_LOAD_THRESHOLD_PARTS,
             max_commit_retries: DEFAULT_MAX_COMMIT_RETRIES,
             idempotency_token_ttl: DEFAULT_IDEMPOTENCY_TOKEN_TTL,
-            held_fences: Arc::default(),
             max_sealed_retries: DEFAULT_MAX_SEALED_RETRIES,
             commit_threshold_size_mb: DEFAULT_COMMIT_THRESHOLD_SIZE_MB,
             superfile_buffer_split_mb: DEFAULT_SUPERFILE_BUFFER_SPLIT_MB,
@@ -1710,30 +1700,6 @@ impl SupertableOptions {
             Arc::clone(&self.table_schema),
             self.id_column.clone(),
         )
-    }
-}
-
-impl SupertableOptions {
-    /// Note that this handle's writer passed fence `seq` for `scope`; the
-    /// handle keeps the highest it passed.
-    pub(crate) fn hold_fence(&self, scope: &str, seq: u64) {
-        let mut held = self
-            .held_fences
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let entry = held.entry(scope.to_owned()).or_insert(seq);
-        *entry = (*entry).max(seq);
-    }
-
-    /// Refused when `tokens` holds a later number than this handle's writer
-    /// passed for one of its fence scopes: another writer took it over.
-    pub(crate) fn check_held_fences(&self, tokens: &Idempotency) -> Result<(), Fenced> {
-        let held = self
-            .held_fences
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        held.iter()
-            .try_for_each(|(scope, seq)| tokens.check_fence(scope, *seq))
     }
 }
 

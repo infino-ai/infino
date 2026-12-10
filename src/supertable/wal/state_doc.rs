@@ -415,8 +415,8 @@ pub struct WalStateDoc {
 
     /// The idempotency token the mutation was called with, if any. Its
     /// commits carry it, and recovery checks it before replaying: a WAL
-    /// whose scope the table holds at a later number belongs to a writer
-    /// that was replaced or a write that was superseded, and is dropped.
+    /// whose fence epoch the table has passed belongs to a writer that was
+    /// replaced, and is dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_token: Option<WalToken>,
 }
@@ -430,7 +430,7 @@ pub enum WalToken {
     /// A sequence token.
     Sequence { scope: String, seq: u64 },
     /// A fence token.
-    Fence { scope: String, seq: u64 },
+    Fence { scope: String, epoch: u32, seq: u32 },
 }
 
 impl WalToken {
@@ -443,8 +443,9 @@ impl WalToken {
                 scope: scope.to_owned(),
                 seq,
             },
-            IdempotencyToken::Fence { scope, seq } => WalToken::Fence {
+            IdempotencyToken::Fence { scope, epoch, seq } => WalToken::Fence {
                 scope: scope.to_owned(),
+                epoch,
                 seq,
             },
         }
@@ -454,22 +455,19 @@ impl WalToken {
         match self {
             WalToken::Key { key } => IdempotencyToken::Key(key),
             WalToken::Sequence { scope, seq } => IdempotencyToken::Sequence { scope, seq: *seq },
-            WalToken::Fence { scope, seq } => IdempotencyToken::Fence { scope, seq: *seq },
+            WalToken::Fence { scope, epoch, seq } => IdempotencyToken::Fence {
+                scope,
+                epoch: *epoch,
+                seq: *seq,
+            },
         }
     }
 
     /// The token the mutation's own commits carry, for a write of `rows`
-    /// rows. A sequence is checked as a fence there: a later number for its
-    /// scope means another writer went past it, and skipping one commit of
-    /// a mutation, as a sequence would, leaves it half applied.
+    /// rows: refused only once a writer of a later fence epoch took the
+    /// scope over, never skipped (see `OwnedToken::for_mutation_step`).
     pub(crate) fn for_commit(&self, rows: u64) -> OwnedToken {
-        match self {
-            WalToken::Key { key } => IdempotencyToken::Key(key),
-            WalToken::Sequence { scope, seq } | WalToken::Fence { scope, seq } => {
-                IdempotencyToken::Fence { scope, seq: *seq }
-            }
-        }
-        .to_owned_token(rows)
+        self.as_token().to_owned_token(rows).for_mutation_step()
     }
 }
 

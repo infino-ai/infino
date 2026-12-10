@@ -443,7 +443,6 @@ fn an_update_stores_only_the_columns_its_rows_fill() {
         .update(
             col(column(0)).eq(lit("x")),
             &rows_setting(&schema, &[7], "y"),
-            None,
         )
         .expect("update");
     assert_eq!(stats.matched(), ROWS);

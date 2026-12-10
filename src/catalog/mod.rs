@@ -5178,7 +5178,7 @@ mod tests {
         // Mutations refuse at predicate resolution, before writing any WAL
         // state, and report the same missing table rather than a backend fault.
         let err = peer_table
-            .delete(col("_id").eq(lit(1_i64)), None)
+            .delete(col("_id").eq(lit(1_i64)))
             .expect_err("delete on a purged table must refuse");
         assert!(
             matches!(err, InfinoError::NotFound(_)),
@@ -7712,9 +7712,7 @@ mod tests {
         let (conn, _dir) = storage_conn();
         create_cab_types(&conn, "cabs");
         let table = conn.open_table("cabs").expect("open");
-        table
-            .delete(col("title").eq(lit("green")), None)
-            .expect("delete");
+        table.delete(col("title").eq(lit("green"))).expect("delete");
         assert_value_counts(&conn, "cabs", "title", Answered::FromStats);
         assert!(table.value_counts("no_such_column").is_err());
     }
@@ -7761,7 +7759,7 @@ mod tests {
         create_cab_types(&conn, "cabs");
         conn.open_table("cabs")
             .expect("open")
-            .delete(col("title").eq(lit("green")), None)
+            .delete(col("title").eq(lit("green")))
             .expect("delete");
 
         assert_eq!(
@@ -7805,7 +7803,7 @@ mod tests {
         reopened
             .open_table("cabs")
             .expect("open")
-            .delete(col("title").eq(lit("green")), None)
+            .delete(col("title").eq(lit("green")))
             .expect("delete");
         let after_delete = connect(&uri).expect("reopen after delete");
         assert_eq!(
@@ -9891,8 +9889,7 @@ mod tests {
             .map(|i| col("title").eq(lit(format!("t{i}"))))
             .reduce(|acc, term| acc.or(term))
             .expect("nonempty chain");
-        docs.delete(predicate, None)
-            .expect("at-cap predicate resolves");
+        docs.delete(predicate).expect("at-cap predicate resolves");
     }
 
     proptest! {
@@ -9933,7 +9930,7 @@ mod tests {
             .map(|i| col("title").eq(lit(format!("t{i}"))))
             .reduce(|acc, term| acc.or(term))
             .expect("nonempty chain");
-        let err = docs.update(predicate, &build_title_batch(&["replacement"]), None);
+        let err = docs.update(predicate, &build_title_batch(&["replacement"]));
         assert!(
             matches!(&err, Err(InfinoError::Query(msg)) if msg.contains("connectives")),
             "got {err:?}"
@@ -9949,7 +9946,7 @@ mod tests {
             .map(|i| col("title").eq(lit(format!("t{i}"))))
             .reduce(|acc, term| acc.or(term))
             .expect("nonempty chain");
-        let err = docs.delete(predicate, None);
+        let err = docs.delete(predicate);
         assert!(
             matches!(&err, Err(InfinoError::Query(msg)) if msg.contains("connectives")),
             "got {err:?}"
@@ -10158,7 +10155,6 @@ mod tests {
             .update(
                 col("title").eq(lit("hello world")),
                 &build_title_batch(&["a", "b"]),
-                None,
             )
             .expect_err("cardinality mismatch");
         assert!(matches!(err, InfinoError::Cardinality(_)));
@@ -10345,7 +10341,7 @@ mod tests {
                 .expect("append");
         }
         let deleted = table
-            .delete(col("title").like(lit("gone%")), None)
+            .delete(col("title").like(lit("gone%")))
             .expect("delete");
         assert_eq!(deleted.n_tombstoned(), files);
     }

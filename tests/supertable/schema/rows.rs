@@ -310,7 +310,6 @@ fn update_rows_obey_the_same_rules() {
         .update_rows(
             col("title").eq(lit("a")),
             &[json!({"title": "a", "note": "edited"})],
-            None,
         )
         .expect("update with a new column");
     assert_eq!(stats.matched(), 1);
@@ -325,7 +324,6 @@ fn update_rows_obey_the_same_rules() {
         .update_rows(
             col("title").eq(lit("b")),
             &[json!({"title": "b", "n": 2.5})],
-            None,
         )
         .expect_err("a frozen type");
     assert!(matches!(err, InfinoError::Schema(_)), "{err}");

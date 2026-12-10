@@ -1994,7 +1994,7 @@ mod tests {
             let (_dir, db) = table();
             db.open_table("t")
                 .expect("t")
-                .delete(col("k").eq(lit(5i64)), None)
+                .delete(col("k").eq(lit(5i64)))
                 .expect("delete");
             assert_eq!(
                 run(&db, "SELECT k FROM t WHERE k = 5"),

@@ -18,7 +18,7 @@ use crate::{
     storage::{LocalFsStorageProvider, StorageProvider},
     superfile::fts::reader::{Bm25SearchOptions, BoolMode},
     supertable::{
-        Supertable,
+        Supertable, SupertableOptions,
         idempotency::IdempotencyToken,
         query::exec::common::test_support::sql_row_count,
         reader_cache::{ColdFetchMode, DiskCacheConfig, DiskCacheStore},
@@ -45,16 +45,19 @@ const SIDECAR_FAULTS: usize = 64;
 const SEEDED_TITLES: [&str; 2] = ["alpha", "beta"];
 /// Every row of the table, as a read that finds each row once counts them.
 const ALL_ROWS: &str = "SELECT title FROM supertable";
-/// The scope two writers hand over in the stale-plan test, the number the
-/// replaced writer's plan carries, the later writer's barrier, and a number
-/// past the barrier that a live plan carries.
+/// The scope two writers hand over in the fence tests, the epochs of the
+/// replaced writer and the one that took over, and the `seq`s their writes
+/// carry: a plan, a barrier, and a later write of the same writer.
 const HANDOVER_SCOPE: &str = "shard-0";
-const STALE_PLAN_SEQ: u64 = 1;
-const BARRIER_SEQ: u64 = 2;
-const LIVE_PLAN_SEQ: u64 = 3;
-/// WAL ids of the two seeded plans.
+const OLD_EPOCH: u32 = 1;
+const NEW_EPOCH: u32 = 2;
+const PLAN_SEQ: u32 = 7;
+const BARRIER_SEQ: u32 = 0;
+const LATER_SEQ: u32 = 8;
+/// WAL ids of the seeded plans.
 const STALE_WAL_ID: i128 = 0x5EED_0001;
 const LIVE_WAL_ID: i128 = 0x5EED_0002;
+const OWN_WAL_ID: i128 = 0x5EED_0003;
 /// Rows the stale-plan test appends.
 const HANDOVER_TITLES: [&str; 3] = ["alpha", "beta", "gamma"];
 
@@ -382,50 +385,19 @@ async fn an_open_without_statistics_finishes_a_crashed_update() {
     assert_eq!(doc.state, WalState::Complete);
 }
 
-/// A delete plan whose scope the table holds at a later number belongs to a
-/// writer another one went past: the sweep drops it without applying it.
-/// A plan the table has not passed is finished as before.
+/// A delete plan whose fence epoch the table has passed belongs to a writer
+/// another one took the scope over from: the sweep drops it without
+/// applying it. A plan of the writer that took over is finished as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_sweep_drops_a_plan_a_later_writer_went_past() {
+async fn the_sweep_drops_a_plan_of_a_replaced_writer() {
     let dir = TempDir::new().expect("tempdir");
     let storage: Arc<dyn StorageProvider> =
         Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
     let opts = || default_supertable_options().with_storage(Arc::clone(&storage));
-    let first_id;
-    {
-        let st = Supertable::create(opts()).expect("create");
-        let mut w = st.writer().expect("writer");
-        w.append(&build_title_batch(&HANDOVER_TITLES))
-            .expect("append");
-        w.commit().expect("commit");
-        drop(w);
-        first_id = st
-            .reader()
-            .expect("reader")
-            .manifest()
-            .get_all_superfiles()
-            .first()
-            .expect("superfile present")
-            .id_min;
-        st.commit_staged_idempotent(
-            &[],
-            Some(IdempotencyToken::Fence {
-                scope: HANDOVER_SCOPE,
-                seq: BARRIER_SEQ,
-            }),
-        )
-        .expect("the later writer's barrier");
-    }
-    let plan = |target: i128, wal_id: i128, seq: u64| WalStateDoc {
-        idempotency_token: Some(WalToken::Fence {
-            scope: HANDOVER_SCOPE.into(),
-            seq,
-        }),
-        ..seed_intent_delete_wal(target, wal_id)
-    };
+    let first_id = seed_rows_and_commit_token(opts(), NEW_EPOCH, BARRIER_SEQ);
     let ws = WalStore::new(Arc::clone(&storage));
-    let stale = plan(first_id, STALE_WAL_ID, STALE_PLAN_SEQ);
-    let live = plan(first_id + 1, LIVE_WAL_ID, LIVE_PLAN_SEQ);
+    let stale = fenced_delete_plan(first_id, STALE_WAL_ID, OLD_EPOCH, PLAN_SEQ);
+    let live = fenced_delete_plan(first_id + 1, LIVE_WAL_ID, NEW_EPOCH, PLAN_SEQ);
     ws.create(&stale).await.expect("seed stale plan");
     ws.create(&live).await.expect("seed live plan");
 
@@ -441,4 +413,70 @@ async fn the_sweep_drops_a_plan_a_later_writer_went_past() {
         HANDOVER_TITLES.len() - 1,
         "only the live plan's row is deleted"
     );
+}
+
+/// A writer never fences off its own unfinished delete. The delete carries
+/// `seq` 7 and stops before it finishes; the same writer then commits `seq`
+/// 8. The delete's plan is of the epoch the table holds, so the sweep
+/// finishes it, stamp included, rather than dropping it half applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_finishes_a_delete_its_own_writer_committed_past() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let opts = || default_supertable_options().with_storage(Arc::clone(&storage));
+    let first_id = seed_rows_and_commit_token(opts(), OLD_EPOCH, LATER_SEQ);
+    let ws = WalStore::new(Arc::clone(&storage));
+    let own = fenced_delete_plan(first_id, OWN_WAL_ID, OLD_EPOCH, PLAN_SEQ);
+    ws.create(&own).await.expect("seed the writer's own plan");
+
+    let st = Supertable::open(opts()).expect("re-open runs the sweep");
+    let (finished, _) = ws.read(own.wal_id).await.expect("own plan kept");
+    assert_eq!(finished.state, WalState::Complete);
+    assert_eq!(
+        sql_row_count(&st, ALL_ROWS),
+        HANDOVER_TITLES.len() - 1,
+        "the delete is applied"
+    );
+}
+
+/// Create a table holding [`HANDOVER_TITLES`], then commit fence
+/// `(epoch, seq)` with no rows. Returns the first row's `_id`.
+fn seed_rows_and_commit_token(opts: SupertableOptions, epoch: u32, seq: u32) -> i128 {
+    let st = Supertable::create(opts).expect("create");
+    let mut w = st.writer().expect("writer");
+    w.append(&build_title_batch(&HANDOVER_TITLES))
+        .expect("append");
+    w.commit().expect("commit");
+    drop(w);
+    let first_id = st
+        .reader()
+        .expect("reader")
+        .manifest()
+        .get_all_superfiles()
+        .first()
+        .expect("superfile present")
+        .id_min;
+    st.commit_staged_idempotent(
+        &[],
+        Some(IdempotencyToken::Fence {
+            scope: HANDOVER_SCOPE,
+            epoch,
+            seq,
+        }),
+    )
+    .expect("the token commits with no rows");
+    first_id
+}
+
+/// A delete plan of `target` under fence `(epoch, seq)`, not yet applied.
+fn fenced_delete_plan(target: i128, wal_id: i128, epoch: u32, seq: u32) -> WalStateDoc {
+    WalStateDoc {
+        idempotency_token: Some(WalToken::Fence {
+            scope: HANDOVER_SCOPE.into(),
+            epoch,
+            seq,
+        }),
+        ..seed_intent_delete_wal(target, wal_id)
+    }
 }

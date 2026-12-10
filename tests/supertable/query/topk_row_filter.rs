@@ -241,7 +241,7 @@ fn deleted_rows_stay_out_under_the_row_filter() {
     let (_dir, db, table) = fixture();
     let deleted: Vec<i64> = expected(false, &[]).into_iter().take(2).collect();
     for n in &deleted {
-        table.delete(col("n").eq(lit(*n)), None).expect("delete");
+        table.delete(col("n").eq(lit(*n))).expect("delete");
     }
     let sql = format!("SELECT n FROM t WHERE s LIKE '%{DIGIT}%' ORDER BY n LIMIT {FETCH}");
     let got = n_values(&db.query_sql(&sql).expect("sql"));
@@ -493,7 +493,7 @@ fn deleted_rows_stay_out_under_a_plain_limit() {
     // This test pins that every live match comes back and no deleted one does.
     let (_dir, db, table) = fixture();
     table
-        .delete((col("n") % lit(2_i64)).eq(lit(1_i64)), None)
+        .delete((col("n") % lit(2_i64)).eq(lit(1_i64)))
         .expect("delete");
     let want: Vec<i64> = matching(&[]).into_iter().filter(|n| n % 2 == 0).collect();
     assert!(
@@ -591,7 +591,7 @@ fn deleted_rows_stay_out_of_a_plain_limit_whose_where_every_row_meets() {
     // This test pins that no deleted row comes back.
     let (_dir, db, table) = fixture();
     table
-        .delete((col("n") % lit(2_i64)).eq(lit(1_i64)), None)
+        .delete((col("n") % lit(2_i64)).eq(lit(1_i64)))
         .expect("delete");
     let want: Vec<i64> = (0..2 * ROWS_PER_APPEND).filter(|n| n % 2 == 0).collect();
     for limit in [FETCH, want.len()] {

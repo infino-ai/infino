@@ -102,9 +102,9 @@ pub struct RecoveryReport {
     pub total_targets_tombstoned: usize,
     /// Total `NotFound` outcomes across all WALs the sweep drove.
     pub total_targets_not_found: usize,
-    /// WALs whose token the table holds at a later number, whose changes
-    /// were never published, dropped without being replayed.
-    pub n_superseded_dropped: usize,
+    /// WALs whose fence token a writer of a later epoch has passed, whose
+    /// changes were never published, dropped without being replayed.
+    pub n_fenced_off_dropped: usize,
 }
 
 /// Typed sweep failures. Per-WAL errors aren't terminal — the
@@ -186,7 +186,7 @@ enum OneWalOutcome {
         n_tombstoned: usize,
         n_not_found: usize,
     },
-    SupersededDropped,
+    FencedOffDropped,
 }
 
 impl OneWalOutcome {
@@ -211,8 +211,8 @@ impl OneWalOutcome {
                 report.total_targets_tombstoned += n_tombstoned;
                 report.total_targets_not_found += n_not_found;
             }
-            OneWalOutcome::SupersededDropped => {
-                report.n_superseded_dropped += 1;
+            OneWalOutcome::FencedOffDropped => {
+                report.n_fenced_off_dropped += 1;
             }
         }
     }
@@ -277,16 +277,18 @@ async fn recover_one(
         return Ok(OneWalOutcome::AlreadyComplete);
     }
 
-    // A WAL whose scope the table holds at a later number belongs to a
-    // writer another one went past, or to a write a later one superseded.
+    // A WAL whose fence epoch the table has passed belongs to a writer
+    // another one took the scope over from. A later commit of the same
+    // writer does not count: its own unfinished mutation is finished as any
+    // other.
     if let Some(token) = &doc.idempotency_token
         && supertable
             .inner()
             .manifest
             .load()
-            .idempotency_superseded(token.as_token())
+            .idempotency_fenced_off(token.as_token())
     {
-        return settle_superseded(supertable, wal_store, doc, owner, lease_duration).await;
+        return settle_fenced_off(supertable, wal_store, doc, owner, lease_duration).await;
     }
 
     // Acquire (or preempt-expired) the lease. The acquired etag
@@ -319,7 +321,7 @@ async fn recover_one(
     driven
 }
 
-/// Settle a WAL whose token the table holds at a later number.
+/// Settle a WAL whose fence token a writer of a later epoch has passed.
 ///
 /// Its changes are never replayed: a later writer has committed since, and
 /// replaying an update would bring back rows the later writer replaced or
@@ -329,9 +331,14 @@ async fn recover_one(
 /// would leave the old ones beside them.
 ///
 /// Tombstones a dropped delete wrote before it was cut off stay in the
-/// sidecars. They name only rows committed before the later writer's first
-/// commit.
-async fn settle_superseded(
+/// sidecars: tombstone bits are written to each superfile's sidecar outside
+/// the manifest's compare-and-swap, so nothing can take them back. The
+/// delete checks its fence against a fresh manifest just before it writes
+/// them (see `pipeline::run_tombstone_phase`), so this is only a delete
+/// that passed that check before the later writer's first commit and was
+/// paused between the check and its sidecar writes. They name only rows
+/// committed before that first commit.
+async fn settle_fenced_off(
     supertable: &Supertable,
     wal_store: &WalStore,
     doc: WalStateDoc,
@@ -372,7 +379,7 @@ async fn settle_superseded(
     {
         return Err(SweepStep::CasLost);
     }
-    Ok(OneWalOutcome::SupersededDropped)
+    Ok(OneWalOutcome::FencedOffDropped)
 }
 
 /// Run the remaining pipeline steps based on the WAL's current

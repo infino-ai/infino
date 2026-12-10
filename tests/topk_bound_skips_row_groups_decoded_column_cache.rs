@@ -428,7 +428,7 @@ fn a_top_k_over_kept_columns_answers_as_a_full_sort() {
         )
         .expect("append");
     }
-    t.delete(col("seq").lt(lit(30_i64)), None).expect("delete");
+    t.delete(col("seq").lt(lit(30_i64))).expect("delete");
 
     let every = {
         let mut all = ids(&conn

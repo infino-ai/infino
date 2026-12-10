@@ -234,7 +234,7 @@ fn update(
             .and(col("k").lt(lit(start + ROWS_PER_UPDATE as i64)))
     });
     let runs = disjunction(runs.collect::<Vec<_>>()).expect("at least one run");
-    table.delete(runs, None).expect("delete");
+    table.delete(runs).expect("delete");
     let keys: Vec<i64> = (0..commits.len() * ROWS_PER_UPDATE)
         .map(|i| *next_key + i as i64)
         .collect();

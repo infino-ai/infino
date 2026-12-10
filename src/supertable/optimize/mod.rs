@@ -61,15 +61,6 @@ impl Supertable {
 
         self.ensure_fresh_strong()
             .map_err(|e| OptimizeError::Refresh(e.to_string()))?;
-        // A handle replaced on a fence scope stops here, before merging
-        // anything. Every commit it makes is refused anyway (the manifest
-        // commit checks the held fences); this only skips the wasted work
-        // and refuses an optimize that would have nothing to publish.
-        self.inner()
-            .manifest
-            .load()
-            .check_held_fences(&self.inner().options)
-            .map_err(|fenced| OptimizeError::Fenced(fenced.to_string()))?;
 
         if opts.steps.drain_hidden_cells {
             match self.drain_hidden_vector_cells_sync() {

@@ -788,7 +788,7 @@ mod tests {
         // tombstones.
         db.open_table(THINGS)
             .expect("things")
-            .delete(col("name").eq(lit("two")), None)
+            .delete(col("name").eq(lit("two")))
             .expect("delete two");
         let rows = db
             .query_sql(&format!(

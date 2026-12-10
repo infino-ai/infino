@@ -1594,15 +1594,6 @@ impl ManifestSnapshot {
         let Some(list_to_write) = self.list.as_ref() else {
             return Ok(());
         };
-        // A writer replaced on a fence scope publishes nothing. The list
-        // carries the tokens of the manifest it succeeds, and the pointer
-        // swap below goes through only while that manifest is still current,
-        // so the check holds at the moment of publishing: a fence passed in
-        // between makes the swap lose, and the retry is refused here.
-        self.superfile_list
-            .options
-            .check_held_fences(&list_to_write.idempotency)
-            .map_err(|fenced| CommitError::Fenced(fenced.to_string()))?;
         // Step 1+2: parallel write of (list, parts). `parts_to_write` is
         // every object the touched parts publish, by key: the parts, their
         // routing siblings, their summaries sections and rollups
@@ -2010,24 +2001,21 @@ impl ManifestSnapshot {
         }
     }
 
-    /// Whether this snapshot's list holds a later number than `token`'s for
-    /// its scope (see [`idempotency::Idempotency::superseded`]).
-    pub(crate) fn idempotency_superseded(&self, token: IdempotencyToken<'_>) -> bool {
+    /// Whether `token` is a fence whose writer this snapshot's list records
+    /// as replaced (see [`idempotency::Idempotency::fenced_off`]).
+    pub(crate) fn idempotency_fenced_off(&self, token: IdempotencyToken<'_>) -> bool {
         self.list
             .as_ref()
-            .is_some_and(|list| list.idempotency.superseded(token))
+            .is_some_and(|list| list.idempotency.fenced_off(token))
     }
 
-    /// Refused when this snapshot's list holds a later number than the
-    /// writer of `options`' handle passed for one of its fence scopes:
-    /// another writer took the scope over. A snapshot with no list holds no
-    /// tokens.
-    pub(crate) fn check_held_fences(
-        &self,
-        options: &SupertableOptions,
-    ) -> Result<(), idempotency::Fenced> {
+    /// Refused when this snapshot's list holds a later epoch than `epoch`
+    /// for fence scope `scope` (see
+    /// [`idempotency::Idempotency::check_fence`]). A snapshot with no list
+    /// holds no tokens.
+    pub(crate) fn check_fence(&self, scope: &str, epoch: u32) -> Result<(), idempotency::Fenced> {
         match &self.list {
-            Some(list) => options.check_held_fences(&list.idempotency),
+            Some(list) => list.idempotency.check_fence(scope, epoch),
             None => Ok(()),
         }
     }

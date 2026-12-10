@@ -24,7 +24,7 @@ use std::{
 use datafusion::prelude::{col, lit};
 use infino::{
     BoolMode, Connection, FieldPatch, IdempotencyToken, IndexSpec, InfinoError, Metric,
-    OptimizeError, OptimizeOptions, SchemaPatch, Supertable, TokenStatus,
+    OptimizeOptions, SchemaPatch, Supertable, TokenStatus,
     arrow_array::{
         Array, FixedSizeListArray, Float32Array, LargeStringArray, RecordBatch, StringArray,
         StringViewArray, TimestampMillisecondArray, UInt64Array,
@@ -548,7 +548,7 @@ fn a_companion_is_hidden_reopened_and_purged_with_its_table() {
     let ledger = ledger_of(&db.open_table("docs").expect("open_table"));
     assert_eq!(rows_for(&ledger, LEDGER_KEYS[1]), vec![LEDGER_ROWS[1]]);
     let stats = ledger
-        .delete(col("rows").eq(lit(LEDGER_ROWS[1])), None)
+        .delete(col("rows").eq(lit(LEDGER_ROWS[1])))
         .expect("delete a row");
     assert_eq!(stats.n_tombstoned(), 1);
     assert!(rows_for(&ledger, LEDGER_KEYS[1]).is_empty());
@@ -952,21 +952,25 @@ fn a_memory_connection_refuses_companions() {
 
 /// The scope two writers of one table hand over between them.
 const SHARD_SCOPE: &str = "shard-0";
-/// The old writer's numbers, and the first one the new writer commits with
-/// (its barrier). A writer taking over starts above every number before it.
-const OLD_SEQ: u64 = 1;
-const OLD_NEXT_SEQ: u64 = 2;
-const NEW_BARRIER_SEQ: u64 = 10;
-const NEW_NEXT_SEQ: u64 = 11;
+/// The old writer's epoch and the epoch of the writer that takes over.
+const OLD_EPOCH: u32 = 1;
+const NEW_EPOCH: u32 = 2;
+/// The `seq`s the writers commit at. The new writer's barrier commits at
+/// the old writer's next `seq`: the epoch alone decides who is replaced.
+const FIRST_SEQ: u32 = 0;
+const NEXT_SEQ: u32 = 1;
+const BARRIER_SEQ: u32 = NEXT_SEQ;
+const AFTER_BARRIER_SEQ: u32 = BARRIER_SEQ + 1;
 /// Where under a table a delete or update writes before its commit: the
 /// WAL documents, and each superfile's tombstone sidecar.
 const WAL_DIR: &str = "wal";
 const SIDECAR_DIR: &str = "superfiles";
 const SIDECAR_EXTENSION: &str = "tombstones";
 
-fn fence(seq: u64) -> Option<IdempotencyToken<'static>> {
+fn fence(epoch: u32, seq: u32) -> Option<IdempotencyToken<'static>> {
     Some(IdempotencyToken::Fence {
         scope: SHARD_SCOPE,
+        epoch,
         seq,
     })
 }
@@ -1027,11 +1031,12 @@ fn assert_fenced<T: Debug>(result: Result<T, InfinoError>, what: &str) {
 }
 
 /// Two connections to one table stand for two processes. Once the new
-/// writer commits its barrier (an empty commit under a higher fence
-/// number), every write of the old writer is refused with `Fenced`: a
-/// tokened append, an untokened one, an update and a delete, which leave
-/// no WAL document or tombstone behind. The new writer's own retry of a
-/// number the table holds is skipped, not applied twice.
+/// writer commits its barrier (an empty commit under a later epoch), every
+/// write the old writer makes under its epoch is refused with `Fenced`: an
+/// append, an update and a delete, which leave no WAL document or tombstone
+/// behind. The barrier's `seq` equals the old writer's next one, and that
+/// write is still refused rather than skipped as a retry. The new writer's
+/// own retry of a number the table holds is skipped, not applied twice.
 #[test]
 fn a_fence_barrier_cuts_the_old_writer_off() {
     let dir = TempDir::new().expect("tempdir");
@@ -1040,47 +1045,44 @@ fn a_fence_barrier_cuts_the_old_writer_off() {
     let old = old_db
         .create_table("docs", title_schema(), IndexSpec::new().fts("title"))
         .expect("create_table");
-    old.append(&title_batch(&["alpha", "bravo"]), fence(OLD_SEQ))
-        .expect("the old writer writes");
+    old.append(
+        &title_batch(&["alpha", "bravo"]),
+        fence(OLD_EPOCH, FIRST_SEQ),
+    )
+    .expect("the old writer writes");
 
     let new_db = connect(&uri).expect("second connection");
     let new = new_db.open_table("docs").expect("open_table");
-    new.commit_staged(&[], fence(NEW_BARRIER_SEQ))
+    new.commit_staged(&[], fence(NEW_EPOCH, BARRIER_SEQ))
         .expect("the barrier commits with no rows");
     assert!(matches!(
         new.idempotency_token_status(
             IdempotencyToken::Fence {
                 scope: SHARD_SCOPE,
-                seq: NEW_BARRIER_SEQ
+                epoch: NEW_EPOCH,
+                seq: BARRIER_SEQ
             },
             0
         )
         .expect("status"),
-        TokenStatus::Committed {
-            seq: Some(NEW_BARRIER_SEQ),
-            ..
-        }
+        TokenStatus::Committed { seq: Some(_), .. }
     ));
     assert_eq!(row_count(&new_db, "docs"), 2, "the barrier adds no rows");
 
     assert_fenced(
-        old.append(&title_batch(&["charlie"]), fence(OLD_NEXT_SEQ)),
-        "tokened append",
-    );
-    assert_fenced(
-        old.append(&title_batch(&["charlie"]), None),
-        "untokened append from a handle that passed a fence",
+        old.append(&title_batch(&["charlie"]), fence(OLD_EPOCH, NEXT_SEQ)),
+        "an append at the barrier's own seq",
     );
     let before = mutation_files(dir.path());
     assert_fenced(
-        old.delete(col("title").eq(lit("alpha")), fence(OLD_NEXT_SEQ)),
+        old.delete_with_token(col("title").eq(lit("alpha")), fence(OLD_EPOCH, NEXT_SEQ)),
         "delete",
     );
     assert_fenced(
-        old.update(
+        old.update_with_token(
             col("title").eq(lit("bravo")),
             &title_batch(&["bravo again"]),
-            fence(OLD_NEXT_SEQ),
+            fence(OLD_EPOCH, NEXT_SEQ),
         ),
         "update",
     );
@@ -1089,27 +1091,77 @@ fn a_fence_barrier_cuts_the_old_writer_off() {
         before,
         "a refused delete or update writes no WAL and no tombstone"
     );
-    // Optimize takes no token: the replaced handle is refused because its
-    // writer passed a fence the table has gone past.
-    assert!(matches!(
-        old.optimize(&OptimizeOptions::default()),
-        Err(OptimizeError::Fenced(_))
-    ));
 
-    new.append(&title_batch(&["delta"]), fence(NEW_NEXT_SEQ))
-        .expect("the new writer writes");
-    new.append(&title_batch(&["delta"]), fence(NEW_NEXT_SEQ))
-        .expect("a retry of a held number is skipped");
-    new.optimize(&OptimizeOptions::default())
-        .expect("the live writer optimizes");
+    new.append(
+        &title_batch(&["delta"]),
+        fence(NEW_EPOCH, AFTER_BARRIER_SEQ),
+    )
+    .expect("the new writer writes");
+    new.append(
+        &title_batch(&["delta"]),
+        fence(NEW_EPOCH, AFTER_BARRIER_SEQ),
+    )
+    .expect("a retry of a held number is skipped");
     let titles = sorted_titles(&new_db.query_sql("SELECT title FROM docs").expect("sql"));
     assert_eq!(titles, ["alpha", "bravo", "delta"]);
+}
+
+/// The fence is the token's, not the handle's: only a write that carries
+/// a replaced epoch is refused. The handle the old writer used still takes
+/// writes without a token, and optimizes, as any handle does; and two
+/// writers sharing one connection's handle are told apart by the epoch
+/// each write carries.
+#[test]
+fn a_fence_binds_only_the_writes_that_carry_it() {
+    let dir = TempDir::new().expect("tempdir");
+    let uri = dir.path().to_str().expect("utf-8 path").to_string();
+    let db = connect(&uri).expect("connect");
+    let docs = db
+        .create_table("docs", title_schema(), IndexSpec::new().fts("title"))
+        .expect("create_table");
+    docs.append(&title_batch(&["alpha"]), fence(OLD_EPOCH, FIRST_SEQ))
+        .expect("the old writer writes");
+
+    // The new writer goes through the same connection, so the same handle.
+    let same_handle = db.open_table("docs").expect("open_table");
+    same_handle
+        .commit_staged(&[], fence(NEW_EPOCH, BARRIER_SEQ))
+        .expect("barrier");
+    assert_fenced(
+        docs.append(&title_batch(&["late"]), fence(OLD_EPOCH, NEXT_SEQ)),
+        "the old writer, through the handle the new one uses",
+    );
+    same_handle
+        .append(
+            &title_batch(&["bravo"]),
+            fence(NEW_EPOCH, AFTER_BARRIER_SEQ),
+        )
+        .expect("the new writer writes through the same handle");
+
+    // From another connection the scope moves on again; the first
+    // connection's handle, whose writers passed fences, is not itself cut
+    // off.
+    connect(&uri)
+        .expect("second connection")
+        .open_table("docs")
+        .expect("open_table")
+        .commit_staged(&[], fence(NEW_EPOCH + 1, FIRST_SEQ))
+        .expect("a third writer takes over");
+    docs.append(&title_batch(&["charlie"]), None)
+        .expect("a write without a token is not fenced");
+    docs.optimize(&OptimizeOptions::default())
+        .expect("optimize is not fenced");
+    let titles = sorted_titles(&db.query_sql("SELECT title FROM docs").expect("sql"));
+    assert_eq!(titles, ["alpha", "bravo", "charlie"]);
 }
 
 /// A writer whose view of the table is behind builds its commit against a
 /// manifest from before the barrier. Its token check passes there, the
 /// pointer swap loses to the barrier, and the retry, built on the fenced
-/// manifest, is refused: nothing lands.
+/// manifest, is refused: nothing lands. The barrier commits at the same
+/// `seq` the late commit carries; the later epoch still refuses it, where
+/// one number for both jobs would have skipped it as a retry and reported
+/// it committed.
 #[test]
 fn a_fence_raised_while_a_commit_is_in_flight_refuses_the_retry() {
     let dir = TempDir::new().expect("tempdir");
@@ -1118,7 +1170,7 @@ fn a_fence_raised_while_a_commit_is_in_flight_refuses_the_retry() {
     let old = old_db
         .create_table("docs", title_schema(), IndexSpec::new().fts("title"))
         .expect("create_table");
-    old.append(&title_batch(&["alpha"]), fence(OLD_SEQ))
+    old.append(&title_batch(&["alpha"]), fence(OLD_EPOCH, FIRST_SEQ))
         .expect("the old writer writes");
     // Staged under the old view: built and written, not yet published.
     let staged = old.stage(&title_batch(&["late"])).expect("stage");
@@ -1127,11 +1179,11 @@ fn a_fence_raised_while_a_commit_is_in_flight_refuses_the_retry() {
         .expect("second connection")
         .open_table("docs")
         .expect("open_table");
-    new.commit_staged(&[], fence(NEW_BARRIER_SEQ))
+    new.commit_staged(&[], fence(NEW_EPOCH, BARRIER_SEQ))
         .expect("barrier");
 
     assert_fenced(
-        old.commit_staged(&[staged], fence(OLD_NEXT_SEQ)),
+        old.commit_staged(&[staged], fence(OLD_EPOCH, NEXT_SEQ)),
         "a commit built before the barrier",
     );
     assert_eq!(row_count(&old_db, "docs"), 1, "the late rows did not land");
@@ -1147,15 +1199,15 @@ fn a_sequence_token_still_skips_an_earlier_number() {
     let docs = db
         .create_table("docs", title_schema(), IndexSpec::new().fts("title"))
         .expect("create_table");
-    let seq = |seq| {
+    let seq = |seq: u32| {
         Some(IdempotencyToken::Sequence {
             scope: SHARD_SCOPE,
-            seq,
+            seq: u64::from(seq),
         })
     };
-    docs.append(&title_batch(&["alpha"]), seq(NEW_BARRIER_SEQ))
+    docs.append(&title_batch(&["alpha"]), seq(AFTER_BARRIER_SEQ))
         .expect("append");
-    docs.append(&title_batch(&["bravo"]), seq(OLD_SEQ))
+    docs.append(&title_batch(&["bravo"]), seq(FIRST_SEQ))
         .expect("an earlier number is skipped");
     assert_eq!(row_count(&db, "docs"), 1);
 }
@@ -1169,13 +1221,13 @@ fn an_update_retried_under_its_token_lands_once() {
     let docs = db
         .create_table("docs", title_schema(), IndexSpec::new().fts("title"))
         .expect("create_table");
-    docs.append(&title_batch(&["alpha"]), fence(OLD_SEQ))
+    docs.append(&title_batch(&["alpha"]), fence(OLD_EPOCH, FIRST_SEQ))
         .expect("append");
     let replace = || {
-        docs.update(
+        docs.update_with_token(
             col("title").eq(lit("alpha")),
             &title_batch(&["alpha v2"]),
-            fence(OLD_NEXT_SEQ),
+            fence(OLD_EPOCH, NEXT_SEQ),
         )
     };
     assert_eq!(replace().expect("update").matched(), 1);

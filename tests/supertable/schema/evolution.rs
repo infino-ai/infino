@@ -980,7 +980,6 @@ fn updates_obey_the_append_rules() {
         .update(
             col("title").eq(lit("a")),
             &batch(vec![("title", titles(&["a"]))]),
-            None,
         )
         .expect("update without score");
     assert_eq!(stats.matched(), 1);
@@ -997,7 +996,6 @@ fn updates_obey_the_append_rules() {
             ("score", ints(vec![Some(3)])),
             ("note", titles(&["n"])),
         ]),
-        None,
     )
     .expect("update with a new column");
     assert_eq!(
@@ -1016,7 +1014,6 @@ fn updates_obey_the_append_rules() {
                 ("title", titles(&["b"])),
                 ("score", Arc::new(StringArray::from(vec!["x"])) as ArrayRef),
             ]),
-            None,
         )
         .expect_err("a frozen type");
     assert!(matches!(err, InfinoError::Schema(_)), "{err}");

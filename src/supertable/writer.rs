@@ -1493,8 +1493,8 @@ impl Supertable {
 
     /// [`Self::update`] under the caller's idempotency token. A token the
     /// table already records is a retry of an update that committed: it
-    /// changes nothing and returns empty counts. A fence token another
-    /// writer went past is refused with [`InfinoError::Fenced`] before
+    /// changes nothing and returns empty counts. A fence token of an epoch a
+    /// later writer passed is refused with [`InfinoError::Fenced`] before
     /// anything is written.
     pub(crate) fn update_idempotent(
         &self,
@@ -2312,7 +2312,7 @@ impl SupertableWriter {
         // A retry of an update that committed matches the rows it left, not
         // the ones it replaced, so its count is no longer the caller's. The
         // token decides first, against the manifest just read: a held token
-        // changes nothing, and one another writer went past is refused.
+        // changes nothing, and one of an epoch a later writer passed is refused.
         if let Some(token) = &self.idempotency_token
             && self.mutation_token_held(token)?
         {
@@ -2585,7 +2585,7 @@ impl SupertableWriter {
     }
 
     /// Whether the table records `token` for a mutation that already
-    /// committed, refused when another writer went past it or when it is
+    /// committed, refused when a later writer passed its epoch or when it is
     /// held for a write of another row count. Read from the manifest the
     /// mutation's targets were resolved against, the newest one.
     fn mutation_token_held(&self, token: &OwnedToken) -> Result<bool, MutationError> {
@@ -2610,7 +2610,7 @@ impl SupertableWriter {
             .ok_or(MutationError::NoStorageAttached)?
             .clone();
         // A token the table already records is a retry of a mutation that
-        // committed; one another writer went past is refused. Both are
+        // committed; one of an epoch a later writer passed is refused. Both are
         // decided before the WAL is written, so neither leaves anything
         // for recovery to replay.
         if let Some(token) = &entry.token
@@ -2775,14 +2775,12 @@ impl SupertableWriter {
             .as_ref()
             .ok_or(MutationError::NoStorageAttached)?
             .clone();
-        // A token the table already records is a retry of a mutation that
-        // committed; one another writer went past is refused. Both are
-        // decided before the WAL is written, so neither leaves anything
-        // for recovery to replay.
-        if let Some(token) = &entry.token
-            && self.mutation_token_held(token)?
-        {
-            return Ok(MutationStats::empty());
+        // A fence another writer took over is refused before the WAL is
+        // written, so it leaves nothing for recovery to replay. A delete
+        // records no token, so nothing else about it is held: a retry runs
+        // again on the rows left.
+        if let Some(token) = &entry.token {
+            self.mutation_token_held(&token.clone().for_mutation_step())?;
         }
 
         let wal_doc = self.delete_wal_doc(entry, Utc::now());
@@ -3966,9 +3964,6 @@ impl SupertableWriter {
     ) -> Result<(), BuildError> {
         if token.is_some() && self.inner.options.storage.is_none() {
             return Err(BuildError::Unsupported(NO_STORAGE_FOR_TOKENS.into()));
-        }
-        if let Some((scope, seq)) = token.and_then(IdempotencyToken::fence) {
-            self.inner.options.hold_fence(scope, seq);
         }
         self.idempotency_token = token.map(|token| token.to_owned_token(rows));
         Ok(())
@@ -16285,8 +16280,8 @@ pub(in crate::supertable) async fn orphaned_id_floor(
 /// `max_commit_retries`.
 ///
 /// `token` is the mutation's own (see `WalToken::for_commit`): an attempt
-/// whose base holds a later number for its scope is refused, since another
-/// writer went past the mutation.
+/// whose base holds a later fence epoch for its scope is refused, since another
+/// writer took the scope over from the mutation's.
 pub(in crate::supertable) async fn stamp_tombstone_seqs(
     inner: &SupertableInner,
     touched: &[Uuid],

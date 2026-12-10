@@ -113,10 +113,10 @@ pub enum InfinoError {
     #[error("conflict: {0}")]
     Conflict(String),
 
-    /// Another writer took over the scope of this writer's fence token (see
-    /// [`IdempotencyToken::Fence`]), so this write was refused. **Not
-    /// retryable**: the writer has been replaced, and every later write
-    /// from it is refused the same way.
+    /// A writer of a later epoch took over the scope of this write's fence
+    /// token (see [`IdempotencyToken::Fence`]), so this write was refused.
+    /// **Not retryable**: the writer has been replaced, and every later
+    /// write under its epoch is refused the same way.
     ///
     /// [`IdempotencyToken::Fence`]: crate::IdempotencyToken::Fence
     #[error("fenced: {0}")]
