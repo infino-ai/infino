@@ -10379,7 +10379,8 @@ mod tests {
     /// first load fetches the section and hands it to the cache, the next
     /// opens it from the cache's file. Neither holds the section's bytes,
     /// and the second needs the section in storage no more. A handle
-    /// without a cache keeps the bytes.
+    /// without a cache holds no bytes either: it reads the groups back by
+    /// range from storage.
     #[tokio::test]
     async fn a_section_is_read_through_the_metadata_cache_and_not_held() {
         let (dir, storage, opts, reference) = published_sectioned_table().await;
@@ -10393,13 +10394,12 @@ mod tests {
         let without_cache = ManifestSnapshot::load(None, Arc::clone(&storage), Some(opts))
             .await
             .expect("load");
-        for entry in without_cache.get_all_superfiles() {
-            assert!(
-                entry
-                    .scalar_stats
-                    .section()
-                    .expect("a section")
-                    .holds_bytes()
+        for (row, entry) in without_cache.get_all_superfiles().iter().enumerate() {
+            let section = entry.scalar_stats.section().expect("a section");
+            assert!(!section.holds_bytes(), "the groups read back from storage");
+            assert_eq!(
+                entry.scalar_stats.get(amount).as_ref(),
+                Some(&expected[row])
             );
         }
 
