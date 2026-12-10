@@ -55,11 +55,12 @@ use datafusion::{
     prelude::{Expr, SessionContext},
     sql::{
         parser::{DFParserBuilder, Statement as DFStatement},
+        planner::object_name_to_table_reference,
         sqlparser::{
             ast::{
                 CastKind, DataType as SqlDataType, ExactNumberInfo, Expr as SqlExpr, GroupByExpr,
                 SelectItem, SetExpr, Statement as SqlStatement, TableFactor, Value as SqlValue,
-                visit_expressions, visit_expressions_mut, visit_statements,
+                Visit, Visitor, visit_expressions, visit_expressions_mut, visit_statements,
             },
             dialect::GenericDialect,
             keywords::Keyword,
@@ -1421,9 +1422,19 @@ impl Connection {
                 // name would open (and count) a user table that shares it, such
                 // as one named `columns`; the block below registers what the
                 // views describe.
+                // A table function the statement calls (`FROM bm25_search(...)`) is
+                // resolved by the planner, never the catalog: looking its name up
+                // would read the catalog on every such statement only to miss.
+                let normalize = state
+                    .config()
+                    .options()
+                    .sql_parser
+                    .enable_ident_normalization;
+                let calls = table_function_calls(&statement, normalize);
                 let names = refs
                     .iter()
                     .filter(|r| r.schema() != Some(INFORMATION_SCHEMA))
+                    .filter(|r| !calls.contains(*r))
                     .map(|r| r.table().to_string())
                     .collect();
                 let tables = KeptTables {
@@ -2065,6 +2076,50 @@ const INFORMATION_SCHEMA: &str = "information_schema";
 /// statement resolves to these views, and a direct
 /// `SELECT ... FROM information_schema.columns` names one, so either way the
 /// query is introspecting the catalog and wants every table registered.
+/// The relations `statement` only ever calls as table functions: named with
+/// arguments (`FROM bm25_search('t', ...)`) and nowhere without them. A name
+/// it also reads bare is left out, so a catalog table that shares a function's
+/// name still resolves. Names compare as the planner resolves them, normalized
+/// when `normalize` is.
+fn table_function_calls(statement: &DFStatement, normalize: bool) -> HashSet<TableReference> {
+    /// Each relation a statement names, split by whether it is called.
+    #[derive(Default)]
+    struct Relations {
+        called: HashSet<TableReference>,
+        bare: HashSet<TableReference>,
+        normalize: bool,
+    }
+    impl Visitor for Relations {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, args, .. } = factor
+                && let Ok(reference) = object_name_to_table_reference(name.clone(), self.normalize)
+            {
+                match args {
+                    Some(_) => self.called.insert(reference),
+                    None => self.bare.insert(reference),
+                };
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut relations = Relations {
+        normalize,
+        ..Relations::default()
+    };
+    match statement {
+        DFStatement::Statement(statement) => {
+            let _ = statement.visit(&mut relations);
+        }
+        DFStatement::Explain(explain) => {
+            return table_function_calls(&explain.statement, normalize);
+        }
+        _ => {}
+    }
+    let Relations { called, bare, .. } = relations;
+    called.difference(&bare).cloned().collect()
+}
+
 fn references_information_schema(refs: &[TableReference]) -> bool {
     refs.iter().any(|r| r.schema() == Some(INFORMATION_SCHEMA))
 }
@@ -6058,6 +6113,74 @@ mod tests {
             0,
             "purge must delete every object under the dropped table's location"
         );
+    }
+
+    /// A statement that calls a search function reads no catalog to resolve the
+    /// call, and a table named like a search function still resolves when read
+    /// by name.
+    #[test]
+    fn a_search_function_call_reads_no_catalog() {
+        // A table, and one named `bm25_search`; a peer connection whose
+        // catalog reads fail once the tables are open.
+        //  - a statement calling `bm25_search('docs', ...)` answers, and no
+        //    catalog read was tried;
+        //  - with catalog reads allowed, `SELECT ... FROM bm25_search` reads the
+        //    table of that name.
+        // This test pins that a table function's name is not looked up as a table.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let writer = connect(&uri).expect("connect writer");
+        for (name, titles) in [
+            ("docs", &["old one", "charge two"][..]),
+            ("bm25_search", &["a", "b", "c"][..]),
+        ] {
+            writer
+                .create_table(name, schema_id_title(), IndexSpec::new().fts("title"))
+                .expect("create_table")
+                .append(&build_title_batch(titles), None)
+                .expect("append");
+        }
+        let wrappers = Arc::new(Mutex::new(Vec::<Arc<FaultStorage>>::new()));
+        let wrapping = Arc::clone(&wrappers);
+        let peer = connect_with(
+            &uri,
+            ConnectOptions::new().with_storage_wrapper(move |inner| {
+                let wrapped = FaultStorage::wrap(inner);
+                wrapping
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(Arc::clone(&wrapped));
+                wrapped
+            }),
+        )
+        .expect("connect peer");
+        peer.open_table("docs").expect("open docs");
+        let catalogs = wrappers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for storage in &catalogs {
+            storage.fail(FaultOp::Get, CATALOG_PATH, usize::MAX);
+        }
+        let hits = peer
+            .query_sql("SELECT title FROM bm25_search('docs', 'title', 'charge', 10)")
+            .expect("search");
+        assert_eq!(hits.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(
+            catalogs
+                .iter()
+                .map(|storage| storage.fired())
+                .sum::<usize>(),
+            0,
+            "no catalog read"
+        );
+        for storage in &catalogs {
+            storage.clear();
+        }
+        let rows = peer
+            .query_sql("SELECT title FROM bm25_search")
+            .expect("the table named bm25_search");
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     }
 
     /// A purge keeps at most `RECLAIM_CONCURRENCY` deletes in flight, as GC
