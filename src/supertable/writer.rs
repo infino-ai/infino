@@ -13,9 +13,9 @@
 //!
 //! Acquired via [`Supertable::writer`](crate::supertable::Supertable::writer);
 //! at most one exclusive writer is outstanding per supertable at a time,
-//! while same-schema appends share the slot and build in parallel
-//! (enforced by the inner state's `writer_slot`, with release on
-//! `Drop`). Holds an in-memory buffer of
+//! while appends share the slot and build in parallel beside at most one
+//! update or delete (enforced by the inner state's `writer_slot`, with
+//! release on `Drop`). Holds an in-memory buffer of
 //! `(scalar_batch, vectors_per_column)` payloads that
 //! [`SupertableWriter::commit`] partitions across the writer
 //! pool's rayon workers — each worker constructs its own
@@ -116,6 +116,8 @@ use uuid::Uuid;
 
 #[cfg(not(test))]
 use crate::supertable::gc::{DEFAULT_SUPERFILE_RECLAIM_GRACE, superseded::reclaim_after};
+#[cfg(test)]
+use crate::supertable::handle::PausePoint;
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
 use crate::{
@@ -409,6 +411,17 @@ fn maybe_fail_drain_for_test(
 // Stored as numerator over DENOM so the estimate stays integer-only (halves).
 const BUILD_SCRATCH_DENOM: usize = 2;
 
+/// Most attempts one commit makes while other writers keep publishing
+/// ahead of it. A lost race only counts against `max_commit_retries` when
+/// nobody published (see `persist_commit_with_layer_async`), so this is
+/// what bounds how long a writer that keeps losing to a busy table waits.
+/// Every lost race backs off (`backoff_delay`: 10 ms doubling to about
+/// 640 ms from the seventh), so the bound is about 2.7 minutes of backoff
+/// plus the attempts themselves, each a manifest list write and a pointer
+/// swap. Not a multiple of `max_commit_retries`, which counts stalls, not
+/// writers.
+const MAX_COMMIT_ATTEMPTS: u32 = 256;
+
 // Scalar columns, held then serialized into the Parquet body: ~2.5x.
 const BUILD_SCALAR_NUM: usize = 5;
 
@@ -422,14 +435,16 @@ const BUILD_FTS_NUM: usize = 3;
 /// Append + commit handle.
 ///
 /// At most one exclusive writer per supertable, acquired via
-/// [`Supertable::writer`]; same-schema appends share the slot instead.
+/// [`Supertable::writer`]; appends share the slot instead, beside at most
+/// one update or delete (see [`SlotKind`]).
 /// Uncommitted buffer data is **lost on drop** (no implicit flush) —
 /// callers must invoke `commit()` to publish.
 pub struct SupertableWriter {
     inner: Arc<SupertableInner>,
-    /// Holds a shared append slot rather than the exclusive one, and
-    /// publishes through [`SupertableInner::append_queue`].
-    shared: bool,
+    /// How this writer holds the table's writer slot. A
+    /// [`SlotKind::Shared`] writer publishes through
+    /// [`SupertableInner::append_queue`].
+    kind: SlotKind,
     /// Accumulated input from append() calls. The writer (not the
     /// SuperfileBuilder) owns the buffer so commit() can rayon-
     /// shard it across workers, each running its own builder.
@@ -648,18 +663,14 @@ pub(in crate::supertable) async fn persist_list_metadata_async(
             )
             .await
             .map_err(build_error_from_commit)?;
-            inner.manifest.store(new_manifest);
+            inner.advance_manifest(new_manifest);
             inner.reconcile_tombstone_seqs();
             Ok(())
         }
-        None => {
-            let old = inner.manifest.load();
-            metadata
-                .check_schema(&old)
-                .map_err(build_error_from_commit)?;
-            inner.manifest.store(Arc::new(metadata.apply(&old)));
-            Ok(())
-        }
+        None => inner.update_manifest(|old| {
+            metadata.check_base(old).map_err(build_error_from_commit)?;
+            Ok(metadata.apply(old))
+        }),
     }
 }
 
@@ -1205,7 +1216,7 @@ impl Supertable {
             return Ok(());
         }
         let mut w = self
-            .append_writer(batch)
+            .append_writer()
             .map_err(|e| InfinoError::from(e).with_context(op, None))?;
         w.set_idempotency_token(token, rows)
             .map_err(|e| InfinoError::from(e).with_context(op, None))?;
@@ -1241,7 +1252,7 @@ impl Supertable {
         // vector grid: staging refuses both, and an exclusive slot taken
         // only to refuse would turn concurrent appends away meanwhile.
         let mut w = self
-            .acquire_writer(true)
+            .acquire_writer(SlotKind::Shared)
             .map_err(|e| InfinoError::from(e).with_context("stage", None))?;
         w.stage_batch(batch)
             .map_err(|e| InfinoError::from(e).with_context("stage", None))
@@ -1271,7 +1282,7 @@ impl Supertable {
     ) -> Result<(), InfinoError> {
         let rows = staged.iter().map(StagedAppend::rows).sum();
         let mut w = self
-            .acquire_writer(true)
+            .acquire_writer(SlotKind::Shared)
             .map_err(|e| InfinoError::from(e).with_context("commit_staged", None))?;
         w.set_idempotency_token(token, rows)
             .map_err(|e| InfinoError::from(e).with_context("commit_staged", None))?;
@@ -1425,11 +1436,13 @@ impl Supertable {
     /// commit. `new_rows.num_rows()` must equal the match count.
     /// Durable when this returns.
     ///
-    /// Takes the writer exclusively, so it first waits for appends in
-    /// flight to commit (their conflict retries included) and blocks the
+    /// Runs beside appends in flight: the rows it replaces are the ones
+    /// committed when `predicate` is resolved, and a row an append commits
+    /// after that is left alone. Updates and deletes on one handle run one
+    /// at a time, so it can wait for another to finish and blocks the
     /// calling thread meanwhile; from async code, call it off the runtime's
-    /// workers. Fails with [`InfinoError::Conflict`] only when another
-    /// update, delete, schema change or hydrate holds the writer.
+    /// workers. Fails with [`InfinoError::Conflict`] only when a schema
+    /// change holds the table, or claims it while this waits.
     ///
     /// A predicate matching no rows is a no-op rather than an error — the 1:1
     /// rule holds at zero, and every returned count is zero.
@@ -1461,7 +1474,7 @@ impl Supertable {
         new_rows: &RecordBatch,
     ) -> Result<MutationStats, InfinoError> {
         let mut w = self
-            .writer()
+            .mutation_writer()
             .map_err(|e| InfinoError::from(e).with_context("update", None))?;
         let pending = w
             .update(predicate, new_rows.clone())
@@ -1479,8 +1492,9 @@ impl Supertable {
     }
 
     /// Tombstone every row matching `predicate`, then commit. Durable
-    /// when this returns. Waits for appends in flight first, as
-    /// [`Self::update`] does.
+    /// when this returns. Runs beside appends in flight, and one at a time
+    /// with other updates and deletes on this handle, as [`Self::update`]
+    /// does.
     ///
     /// ```
     /// # use std::sync::Arc;
@@ -1504,7 +1518,7 @@ impl Supertable {
     )]
     pub fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError> {
         let mut w = self
-            .writer()
+            .mutation_writer()
             .map_err(|e| InfinoError::from(e).with_context("delete", None))?;
         w.delete(predicate)
             .map_err(|e| InfinoError::from(e).with_context("delete", None))?;
@@ -1536,27 +1550,30 @@ impl Supertable {
     /// stripped summaries into the durable full wire form. Refused
     /// here — at acquisition, not deep inside a commit.
     fn writer(&self) -> Result<SupertableWriter, BuildError> {
-        self.acquire_writer(false)
+        self.acquire_writer(SlotKind::Exclusive)
     }
     }
 
-    /// The writer for appending `batch`: shared with other appends when the
-    /// batch adds no column and the table already has its vector grid, so
-    /// neither the schema nor the grid changes under them; exclusive otherwise.
-    fn append_writer(&self, batch: &RecordBatch) -> Result<SupertableWriter, BuildError> {
-        let manifest = self.inner().manifest.load();
-        let schema = manifest.table_schema();
-        let adds_no_column = batch
-            .schema()
-            .fields()
-            .iter()
-            .all(|field| schema.id_of(field.name()).is_some());
-        let has_grid =
-            manifest.vector_configs().is_empty() || manifest.get_global_vector_index().is_some();
-        self.acquire_writer(adds_no_column && has_grid)
+    /// The writer for one update or delete: beside appends, one at a time
+    /// with other mutations. A mutation needs no more than that: its
+    /// targets resolve against the committed manifest, its tombstones land
+    /// by a compare-and-swap per sidecar, and its replacement rows commit
+    /// through the same pointer swap as an append's. Running mutations of
+    /// one handle one at a time keeps a later one's predicate resolving
+    /// after an earlier one's rows are retired.
+    fn mutation_writer(&self) -> Result<SupertableWriter, BuildError> {
+        self.acquire_writer(SlotKind::Mutation)
     }
 
-    fn acquire_writer(&self, shared: bool) -> Result<SupertableWriter, BuildError> {
+    /// The writer for an append: shared with other appends. One that adds
+    /// columns lands beside the others, or rebuilds when another added
+    /// columns first; one that trains the table's vector grid rebuilds when
+    /// another published a grid first (see [`CommitListMetadata::check_base`]).
+    pub(super) fn append_writer(&self) -> Result<SupertableWriter, BuildError> {
+        self.acquire_writer(SlotKind::Shared)
+    }
+
+    fn acquire_writer(&self, kind: SlotKind) -> Result<SupertableWriter, BuildError> {
         if self.inner().options.summary_centroids_from_superfiles {
             return Err(BuildError::Store(
                 "this handle opened in consumer memory mode \
@@ -1565,14 +1582,14 @@ impl Supertable {
                     .into(),
             ));
         }
-        if !self.inner().writer_slot.acquire(shared) {
+        if !self.inner().writer_slot.acquire(kind) {
             return Err(BuildError::SupertableInUse);
         }
         Ok(SupertableWriter {
             pending_stem: None,
             idempotency_token: None,
             inner: Arc::clone(self.inner()),
-            shared,
+            kind,
             buffer: Vec::new(),
             buffer_scalar_bytes: 0,
             buffer_visible_scalar_bytes: 0,
@@ -1588,20 +1605,33 @@ impl Supertable {
     }
 }
 
-/// The writer slot: held by one exclusive writer, or shared by any number of
-/// same-schema appends. An exclusive writer that finds appends in flight
-/// refuses new ones and waits for those to finish, so a steady stream of
-/// appends cannot starve it.
+/// How a writer holds the table's writer slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SlotKind {
+    /// An append: any number share the slot.
+    Shared,
+    /// An update or delete: beside appends, one at a time per handle.
+    Mutation,
+    /// The table alone: a schema change, or a writer from `writer()`.
+    Exclusive,
+}
+
+/// The writer slot: held by one exclusive writer, or by any number of
+/// appends beside at most one mutation. An exclusive writer that finds
+/// appends or a mutation in flight refuses new ones and waits for those to
+/// finish, so a steady stream of either cannot starve it.
 #[derive(Default)]
 pub(super) struct WriterSlot {
     state: Mutex<WriterSlotState>,
-    drained: Condvar,
+    released: Condvar,
 }
 
 #[derive(Default)]
 struct WriterSlotState {
     shared: usize,
-    /// Held, or claimed by a writer waiting for `shared` to drain.
+    /// An update or delete holds the slot.
+    mutating: bool,
+    /// Held, or claimed by a writer waiting for the others to drain.
     exclusive: bool,
 }
 
@@ -1610,36 +1640,50 @@ impl WriterSlot {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `false` when an exclusive writer holds or has claimed the slot.
-    fn acquire(&self, shared: bool) -> bool {
+    /// Wait for the next release.
+    fn wait<'a>(&self, state: MutexGuard<'a, WriterSlotState>) -> MutexGuard<'a, WriterSlotState> {
+        self.released
+            .wait(state)
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `false` when an exclusive writer holds or has claimed the slot,
+    /// including one that claims it while a mutation waits its turn.
+    fn acquire(&self, kind: SlotKind) -> bool {
         let mut state = self.lock();
         if state.exclusive {
             return false;
         }
-        if shared {
-            state.shared += 1;
-            return true;
-        }
-        state.exclusive = true;
-        while state.shared > 0 {
-            state = self
-                .drained
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+        match kind {
+            SlotKind::Shared => state.shared += 1,
+            SlotKind::Mutation => {
+                while state.mutating {
+                    state = self.wait(state);
+                    if state.exclusive {
+                        return false;
+                    }
+                }
+                state.mutating = true;
+            }
+            SlotKind::Exclusive => {
+                state.exclusive = true;
+                while state.shared > 0 || state.mutating {
+                    state = self.wait(state);
+                }
+            }
         }
         true
     }
 
-    fn release(&self, shared: bool) {
+    fn release(&self, kind: SlotKind) {
         let mut state = self.lock();
-        if !shared {
-            state.exclusive = false;
-            return;
+        match kind {
+            SlotKind::Shared => state.shared -= 1,
+            SlotKind::Mutation => state.mutating = false,
+            SlotKind::Exclusive => state.exclusive = false,
         }
-        state.shared -= 1;
-        if state.shared == 0 {
-            self.drained.notify_all();
-        }
+        drop(state);
+        self.released.notify_all();
     }
 }
 
@@ -2929,8 +2973,9 @@ impl SupertableWriter {
         mut lanes: Vec<LiveLane>,
         buffer: &[BufferedBatch],
         stem: Option<&str>,
-        built_against: u32,
+        built_under: Arc<TableSchema>,
     ) -> Result<bool, BuildError> {
+        let built_against = built_under.schema_id();
         let manifest = Arc::clone(&live.manifest);
         let sealing = Instant::now();
         let total_rows: usize = buffer.iter().map(|b| b.scalar.num_rows()).sum();
@@ -2961,6 +3006,8 @@ impl SupertableWriter {
             graph_ref: None,
             schema: None,
             expected_schema_id: Some(built_against),
+            built_schema: Some(built_under),
+            bootstrap_grid: false,
             idempotency_token: self.idempotency_token.clone(),
         };
         let scalar_schema = manifest.scalar_schema();
@@ -3138,7 +3185,8 @@ impl SupertableWriter {
     }
 
     /// [`Self::commit_appends_with_taken_buffer`], rebuilt when the table's
-    /// schema moved under the build. The commit that found it moved had
+    /// schema moved under the build, or another writer gave the table the
+    /// vector grid this build trained for itself. The commit that found it moved had
     /// refreshed the manifest first, so the next build resolves the buffer
     /// against the winner's schema; a buffer that cannot be resolved against
     /// it is refused whole.
@@ -3155,10 +3203,19 @@ impl SupertableWriter {
         for attempt in 0..attempts {
             match self.commit_appends_with_taken_buffer(buffer, stem, live.take(), scratch) {
                 Err(BuildError::SchemaMoved { expected, current }) if attempt + 1 < attempts => {
+                    #[cfg(test)]
+                    self.inner.schema_rebuilds.fetch_add(1, Ordering::Relaxed);
                     warn!(
                         expected,
                         current,
                         "schema moved under the commit; rebuilding against the current one"
+                    );
+                }
+                Err(BuildError::GridMoved) if attempt + 1 < attempts => {
+                    #[cfg(test)]
+                    self.inner.grid_rebuilds.fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        "the table gained its vector grid under the commit; rebuilding against it"
                     );
                 }
                 other => return other,
@@ -3198,7 +3255,7 @@ impl SupertableWriter {
         // so `expected` cannot notice it and a stale handle would tighten
         // a column over a million committed nulls. The commit re-checks
         // the membership on every attempt — see
-        // [`CommitListMetadata::check_schema`] — so the refresh here is
+        // [`CommitListMetadata::check_base`] — so the refresh here is
         // what makes the common case a clean refusal rather than a lost
         // race.
         if let Some(storage) = self.inner.options.storage.clone() {
@@ -3263,7 +3320,8 @@ impl SupertableWriter {
         // to it, and the superfiles and the schema land in one list, which
         // is refused if the table's schema has moved since.
         let base = self.inner.manifest.load_full();
-        let built_against = base.table_schema().schema_id();
+        let built_under = base.table_schema();
+        let built_against = built_under.schema_id();
         let schema_change = union_schema(
             &base.table_schema(),
             buffer.iter().map(|b| &b.scalar),
@@ -3297,7 +3355,7 @@ impl SupertableWriter {
                 // the failure.
                 match live.join() {
                     Ok(lanes) => {
-                        return self.commit_live(live, lanes, buffer, stem, built_against);
+                        return self.commit_live(live, lanes, buffer, stem, built_under);
                     }
                     Err(error) => {
                         debug!(%error, "live lane feed failed; the commit builds from the buffer");
@@ -3370,6 +3428,8 @@ impl SupertableWriter {
             graph_ref: None,
             schema: schema_change,
             expected_schema_id: Some(built_against),
+            built_schema: Some(built_under),
+            bootstrap_grid: pending_gvi.is_some(),
             idempotency_token: self.idempotency_token.clone(),
         };
 
@@ -3974,13 +4034,18 @@ impl SupertableWriter {
     ) -> Result<bool, BuildError> {
         let runtime = self.inner.query_runtime();
         let uploads = mem::take(&mut batch.uploads);
-        if !self.shared || batch.new_entries.is_empty() {
+        if self.kind != SlotKind::Shared || batch.new_entries.is_empty() {
             bridge_on_runtime(await_uploads(uploads), &runtime)?;
             return bridge_on_runtime(
                 persist_superfile_publish_batch_async(&self.inner, batch, list_metadata, None),
                 &runtime,
             );
         }
+        #[cfg(test)]
+        bridge_on_runtime(
+            self.inner.pause_at(PausePoint::AppendBeforePublish),
+            &runtime,
+        );
         // A schema that already moved fails this publish, unless the table
         // records its token: those rows are committed. A live commit's
         // uploads started as its pieces were built, so they are waited out
@@ -3993,7 +4058,7 @@ impl SupertableWriter {
                 return held.map(|_| false);
             }
         }
-        if let Err(error) = list_metadata.check_schema(&current) {
+        if let Err(error) = list_metadata.check_base(&current) {
             settle_abandoned_uploads(&runtime, uploads);
             return Err(error.into());
         }
@@ -4106,7 +4171,7 @@ impl Drop for SupertableWriter {
         // Release the writer slot. Uncommitted buffer is
         // intentionally lost — callers must invoke commit()
         // explicitly to publish.
-        self.inner.writer_slot.release(self.shared);
+        self.inner.writer_slot.release(self.kind);
     }
 }
 
@@ -6456,7 +6521,7 @@ pub(super) async fn persist_superfile_publish_batch_async(
             CommitLanding::Published(manifest) => manifest,
             CommitLanding::TokenHeld => return Ok(false),
         };
-        inner.manifest.store(new_manifest);
+        inner.advance_manifest(new_manifest);
         apply_pending_store_inserts(inner, batch.pending_store_inserts);
         // Already async — await the warm-cache fill directly. Do NOT call
         // `warm_cache_after_commit` here: its sync `block_in_place` + nested
@@ -6473,15 +6538,9 @@ pub(super) async fn persist_superfile_publish_batch_async(
         }
         return Ok(true);
     }
-    let old = inner.manifest.load();
-    list_metadata.check_schema(&old)?;
-    // Local (no-storage) path: stamp list metadata onto the OCC base, then
-    // append — `with_appended` preserves the stamped fields.
-    let new = if list_metadata.is_empty() {
-        old.with_appended(batch.new_entries)
-    } else {
-        list_metadata.apply(&old).with_appended(batch.new_entries)
-    };
+    // Checked before the bytes go in, so a refused commit inserts nothing;
+    // checked again below against the manifest it actually replaces.
+    list_metadata.check_base(&inner.manifest.load())?;
     // Insert the bytes BEFORE publishing the manifest, and fail on error:
     // with no storage attached the in-memory store is the ONLY copy, so
     // publishing first would expose entries whose bytes a reader can't
@@ -6495,7 +6554,17 @@ pub(super) async fn persist_superfile_publish_batch_async(
             .insert(uri, bytes)
             .map_err(|e| BuildError::Store(format!("store insert for {uri:?}: {e}")))?;
     }
-    inner.manifest.store(Arc::new(new));
+    // Local (no-storage) path: stamp list metadata onto the manifest this
+    // replaces, then append — `with_appended` preserves the stamped fields.
+    inner.update_manifest(|old| {
+        list_metadata.check_base(old)?;
+        let entries = batch.new_entries.clone();
+        Ok::<_, BuildError>(if list_metadata.is_empty() {
+            old.with_appended(entries)
+        } else {
+            list_metadata.apply(old).with_appended(entries)
+        })
+    })?;
     Ok(true)
 }
 
@@ -9152,6 +9221,8 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
+            built_schema: None,
+            bootstrap_grid: false,
             idempotency_token: None,
         };
         let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
@@ -9233,7 +9304,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         .instrument(detail_span!("drain.commit"))
         .await
         .map_err(BuildError::from)?;
-        hidden_inner.manifest.store(new_manifest);
+        hidden_inner.advance_manifest(new_manifest);
         // Simulate a crash AFTER the membership commit landed but BEFORE settle.
         // With the atomic fix the commit already carries the graph, so the
         // just-drained rows stay visible without the settle; a test asserts
@@ -11767,6 +11838,8 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
         graph_ref: None,
         schema: None,
         expected_schema_id: None,
+        built_schema: None,
+        bootstrap_grid: false,
         idempotency_token: None,
     };
     let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
@@ -11787,7 +11860,7 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
             return Err(unpin_after_failed_publish(inner, BuildError::from(error)).await);
         }
     };
-    inner.manifest.store(new_manifest);
+    inner.advance_manifest(new_manifest);
     apply_pending_store_inserts(inner, pending_store_inserts);
 
     schedule_background_storage_reclaim(Arc::clone(inner));
@@ -12329,6 +12402,8 @@ pub(in crate::supertable) async fn split_repack_bulk(
         graph_ref: None,
         schema: None,
         expected_schema_id: None,
+        built_schema: None,
+        bootstrap_grid: false,
         idempotency_token: None,
     };
     let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
@@ -12350,7 +12425,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
             return Err(unpin_after_failed_publish(inner, BuildError::from(error)).await);
         }
     };
-    inner.manifest.store(new_manifest);
+    inner.advance_manifest(new_manifest);
     apply_pending_store_inserts(inner, pending_store_inserts);
     schedule_background_storage_reclaim(Arc::clone(inner));
 
@@ -12696,7 +12771,7 @@ pub(in crate::supertable) async fn split_overflow_cells(
         )
         .await
         .map_err(BuildError::from)?;
-        inner.manifest.store(committed);
+        inner.advance_manifest(committed);
     }
     Ok(())
 }
@@ -13342,6 +13417,8 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             graph_ref: None,
             schema: None,
             expected_schema_id: None,
+            built_schema: None,
+            bootstrap_grid: false,
             idempotency_token: None,
         };
         let base = Arc::new(list_metadata.apply(&manifest));
@@ -13365,7 +13442,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
         {
             Ok(new_manifest) => {
                 inner.note_superseded(&manifest, &new_manifest, &no_removals);
-                inner.manifest.store(Arc::new(new_manifest));
+                inner.advance_manifest(Arc::new(new_manifest));
                 info!(
                     "supertable optimize: probe laws recalibrated over {} cells at k={WIDTH_LAW_KS:?}: width {:?}, fine depth {:?}, rerank {:?}",
                     clusters.n_cent, routing.width_for_k, routing.fine_for_k, routing.rerank_for_k
@@ -13390,11 +13467,9 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
 }
 
 // OCC retry budget — read from
-// `SupertableOptions::max_commit_retries` (default 10) so
-// callers with high contention can raise it. The
-// `attempt + 1 < retries` check + the final
-// `WriteContentionExhausted` return keep the loop bounded
-// regardless of the configured value.
+// `SupertableOptions::max_commit_retries` (default 10): lost races in a
+// row with no other writer publishing. `MAX_COMMIT_ATTEMPTS` bounds the
+// attempts in all, so the loop ends whatever the configured value.
 
 /// Jittered exponential backoff between OCC retries.
 ///
@@ -13440,10 +13515,11 @@ pub(super) fn backoff_delay(attempt: u32) -> time::Duration {
 ///     from storage (inheriting unchanged parts via
 ///     content-addressed Arc::clone). If it already lists this
 ///     commit's superfiles, the attempt published behind a lost
-///     response: return it. Otherwise sleep with jittered
-///     backoff, loop.
-///  5. After `opts.max_commit_retries` exhausted: surface
-///     `CommitError::WriteContentionExhausted` to the caller.
+///     response: return it. Otherwise sleep with jittered backoff that
+///     grows with the races this commit has lost, and loop.
+///  5. After `opts.max_commit_retries` lost races in a row with nobody
+///     publishing between them, or `MAX_COMMIT_ATTEMPTS` attempts in all: surface
+///     `CommitError::WriteContentionExhausted`.
 ///
 /// **Idempotency across retries.** Superfile URIs are UUID v4 —
 /// statically random, so a retry uses the same URIs as the
@@ -13980,7 +14056,7 @@ where
             {
                 Ok(()) => {
                     inner.note_superseded(&old, &new_manifest, &[]);
-                    inner.manifest.store(Arc::new(new_manifest));
+                    inner.advance_manifest(Arc::new(new_manifest));
                     return Ok(());
                 }
                 Err(SupertableCommitError::WriteContentionExhausted) => {
@@ -14910,6 +14986,21 @@ pub(crate) struct CommitListMetadata {
     /// schema it was not built for and ids are minted by one list at a
     /// time; the caller re-resolves against the winner and retries.
     pub(crate) expected_schema_id: Option<u32>,
+    /// The document at `expected_schema_id`, when the commit carries
+    /// superfiles built under it. A commit that adds no column lands on a
+    /// schema that has only gained nullable columns since (see
+    /// [`TableSchema::extends`]): its superfiles lack those columns, which
+    /// read as null, exactly as a rebuild would have written them. Without
+    /// it, any move is refused.
+    pub(crate) built_schema: Option<Arc<TableSchema>>,
+    /// The commit trained `global_vector_index` itself, from its own rows,
+    /// because the table had no grid, and placed its rows in that grid's
+    /// cells. Refused with [`SupertableCommitError::GridMoved`] on a base
+    /// that has a grid: another writer's first batch published first, and
+    /// stamping this grid over it would strand that writer's rows in cells
+    /// the table no longer routes by. The caller rebuilds against the
+    /// table's grid.
+    pub(crate) bootstrap_grid: bool,
     /// The caller's idempotency token. The commit records it in the list it
     /// publishes, and an attempt whose base already records it publishes
     /// nothing: the rows it names are committed. Never grouped with another
@@ -14975,8 +15066,9 @@ impl CommitListMetadata {
     }
 
     /// Refuse `base` when the state this commit was decided against has
-    /// moved under it: its schema, and — for a document that makes a
-    /// column start requiring a value — its membership.
+    /// moved under it: its schema, its vector cell grid when the commit
+    /// trained one, and — for a document that makes a column start
+    /// requiring a value — its membership.
     ///
     /// The second check is not redundant. A column may only stop admitting
     /// nulls while the table holds no rows, and an append moves the
@@ -14986,14 +15078,17 @@ impl CommitListMetadata {
     /// committed with nulls in it. Re-reading it from `base` on every
     /// attempt ties the decision to the state the commit actually lands
     /// on.
-    pub(crate) fn check_schema(
-        &self,
-        base: &ManifestSnapshot,
-    ) -> Result<(), SupertableCommitError> {
+    pub(crate) fn check_base(&self, base: &ManifestSnapshot) -> Result<(), SupertableCommitError> {
+        if self.bootstrap_grid && base.get_global_vector_index().is_some() {
+            return Err(SupertableCommitError::GridMoved);
+        }
         if let Some(expected) = self.expected_schema_id {
-            let current = base.table_schema().schema_id();
-            if current != expected {
-                return Err(SupertableCommitError::SchemaMoved { expected, current });
+            let current = base.table_schema();
+            if current.schema_id() != expected && !self.lands_on_added_columns(&current) {
+                return Err(SupertableCommitError::SchemaMoved {
+                    expected,
+                    current: current.schema_id(),
+                });
             }
         }
         if let Some(next) = &self.schema
@@ -15005,6 +15100,20 @@ impl CommitListMetadata {
             )));
         }
         Ok(())
+    }
+
+    /// Whether this commit's superfiles may land on `current`, a schema its
+    /// expected one has moved to: they may when the commit adds no column
+    /// itself and `current` only added nullable columns since. A commit
+    /// that adds columns minted their ids from the schema it was built
+    /// under, and a peer that added columns meanwhile minted the same ids,
+    /// so it rebuilds instead.
+    fn lands_on_added_columns(&self, current: &TableSchema) -> bool {
+        self.schema.is_none()
+            && self
+                .built_schema
+                .as_ref()
+                .is_some_and(|built| current.extends(built))
     }
 
     /// Overlay stamped fields onto `base`. `ManifestSnapshot` is not
@@ -15100,7 +15209,18 @@ async fn persist_commit_with_layer_async(
         // Ids this call's attempts tried to publish: a refreshed list that
         // records the token under one of them is this call's own publish.
         let mut attempted_ids = Vec::new();
-        for attempt in 0..max_retries {
+        // A lost race spends the retry budget only when no other writer
+        // published: then the table is stuck (a crash-orphaned list, a
+        // store that refuses the swap). When another writer did publish,
+        // the table made progress and the attempt is not counted; a busy
+        // table would otherwise exhaust the budget while committing fine.
+        // Every lost race still backs off, by how many this commit has lost:
+        // writers that all lost to one publish and retried at once would
+        // collide again and spend the CPU the next winner needs.
+        let max_attempts = MAX_COMMIT_ATTEMPTS.max(max_retries);
+        let mut stalled: u32 = 0;
+        let mut seen_at_last_loss = inner.manifest.load().get_manifest_id();
+        for lost in 0..max_attempts {
             let old = inner.manifest.load_full();
             // A prior attempt found its id occupied by a crash-orphaned
             // manifest list — derive this attempt's successor past it.
@@ -15122,7 +15242,7 @@ async fn persist_commit_with_layer_async(
             {
                 return Ok(list_metadata.token_landing(old, &attempted_ids));
             }
-            list_metadata.check_schema(&old)?;
+            list_metadata.check_base(&old)?;
             // Re-apply call-site stamps on every attempt. A pre-store of these
             // fields is not OCC-safe: contention refresh reloads from storage
             // and would drop them before a successful CAS.
@@ -15177,19 +15297,17 @@ async fn persist_commit_with_layer_async(
                     return Ok(CommitLanding::Published(Arc::new(new_manifest)));
                 }
                 Err(SupertableCommitError::WriteContentionExhausted) => {
-                    let last_attempt = attempt + 1 == max_retries;
-                    // After the last attempt, refresh only to learn whether it
-                    // published: a plain refresh, since no retry needs the
-                    // orphan-skipping id floor, and none for a commit that adds
-                    // no superfiles, which can't show that it published.
-                    if !last_attempt {
-                        next_id_floor = next_id_floor.max(
-                            refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id)
-                                .await?,
-                        );
-                    } else if !new_entries.is_empty() || list_metadata.idempotency_token.is_some() {
-                        refresh_inner_state_async(inner, &storage_async).await?;
-                    }
+                    next_id_floor = next_id_floor.max(
+                        refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id).await?,
+                    );
+                    // Progress since the last lost race, not since this
+                    // attempt's base: a writer that published while this one
+                    // waited moved the base, and losing the next attempt to
+                    // a writer still publishing is no sign the table is stuck.
+                    let seen_now = inner.manifest.load().get_manifest_id();
+                    let progressed = seen_now > seen_at_last_loss;
+                    seen_at_last_loss = seen_now;
+                    stalled = if progressed { 0 } else { stalled + 1 };
                     // A refreshed list that records the token settles it: an
                     // earlier attempt, or an earlier call, published these rows.
                     let refreshed = inner.manifest.load_full();
@@ -15214,9 +15332,10 @@ async fn persist_commit_with_layer_async(
                             return Err(e);
                         }
                     }
-                    if !last_attempt {
-                        sleep(backoff_delay(attempt)).await;
+                    if stalled >= max_retries {
+                        break;
                     }
+                    sleep(backoff_delay(lost)).await;
                 }
                 Err(e) => {
                     inner.note_commit_error(&e);
@@ -15308,7 +15427,7 @@ pub(in crate::supertable) fn persist_commit(
         term_contributions,
     );
     let new_manifest = bridge_on_runtime(drive, &inner.query_runtime())?;
-    inner.manifest.store(new_manifest);
+    inner.advance_manifest(new_manifest);
     inner.reconcile_tombstone_seqs();
     Ok(())
 }
@@ -15918,7 +16037,7 @@ pub(in crate::supertable) async fn refresh_inner_state_async(
             ));
         }
     };
-    inner.manifest.store(manifest);
+    inner.advance_manifest(manifest);
     inner.reconcile_tombstone_seqs();
     Ok(())
 }
@@ -16082,7 +16201,7 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
         {
             Ok(()) => {
                 inner.note_superseded(&old, &new_manifest, &[]);
-                inner.manifest.store(Arc::new(new_manifest));
+                inner.advance_manifest(Arc::new(new_manifest));
                 inner.reconcile_tombstone_seqs();
                 return Ok(());
             }
@@ -16404,6 +16523,7 @@ mod tests {
         sync::{
             Arc, Barrier,
             atomic::{AtomicUsize, Ordering},
+            mpsc,
         },
         thread,
         time::{Duration, Instant, UNIX_EPOCH},
@@ -16494,7 +16614,7 @@ mod tests {
         );
         let metadata = CommitListMetadata::schema_change(next, base.schema_id());
         metadata
-            .check_schema(&empty)
+            .check_base(&empty)
             .expect("an empty table admits it");
 
         writer
@@ -16509,7 +16629,7 @@ mod tests {
             "an append over known columns does not move the schema"
         );
         let err = metadata
-            .check_schema(&filled)
+            .check_base(&filled)
             .expect_err("the committed rows forbid it");
         assert!(
             matches!(
@@ -16763,7 +16883,7 @@ mod tests {
             .expect("the first append trains the grid");
 
         let early_rows = build_axis_vector_batch_range(rows, dim, 16, 24);
-        let mut early = table.append_writer(&early_rows).expect("shared");
+        let mut early = table.append_writer().expect("shared");
         early.append(&early_rows).expect("mints its ids first");
         table
             .append(&build_axis_vector_batch_range(rows, dim, 8, 16))
@@ -20057,6 +20177,45 @@ mod tests {
         }
     }
 
+    /// Retry budget for [`a_pointer_that_never_moves_still_exhausts_the_retries`].
+    const STUCK_POINTER_RETRIES: u32 = 3;
+
+    /// A pointer swap that keeps failing with nobody publishing still ends
+    /// the commit after `max_commit_retries` attempts: only a race lost to
+    /// a writer that published goes uncounted.
+    #[test]
+    fn a_pointer_that_never_moves_still_exhausts_the_retries() {
+        let options = || options_id_title_serial().with_max_commit_retries(STUCK_POINTER_RETRIES);
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let st = Supertable::create(options().with_storage(storage)).expect("create");
+
+        let mut w = st.writer().expect("writer");
+        w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("append buffers");
+        faults.fail_with(
+            FaultKind::Precondition,
+            FaultOp::PutIfMatch,
+            POINTER_PATH,
+            usize::MAX,
+        );
+        let err = w
+            .commit()
+            .expect_err("a pointer that never moves fails the commit");
+        assert!(
+            format!("{err:?}").contains("WriteContention"),
+            "a lost race: {err:?}"
+        );
+        assert_eq!(
+            faults.fired(),
+            STUCK_POINTER_RETRIES as usize,
+            "one pointer swap per counted attempt"
+        );
+    }
+
     /// Assert `handle` lists each superfile once, holding `LOST_RESPONSE_ROWS`
     /// rows in all.
     fn assert_lists_each_superfile_once(handle: &Supertable, name: &str) {
@@ -21132,6 +21291,384 @@ mod tests {
             err.to_string().contains("consumer memory mode"),
             "unexpected refusal: {err}"
         );
+    }
+
+    // ---- updates and deletes beside appends ----------------------------
+
+    /// How long a delete may take beside an append in flight before the
+    /// test reads it as waiting for that append.
+    const MUTATION_BESIDE_APPEND_WAIT: Duration = Duration::from_secs(5);
+    /// Rows seeded for the mutator of the mixed-workload test to retire.
+    const SEEDED_ROWS: usize = 40;
+    /// Appending threads in the mixed-workload test.
+    const APPEND_THREADS: usize = 4;
+    /// Appends each of those threads commits.
+    const APPENDS_PER_THREAD: usize = 10;
+    /// Updates each of two threads makes to the one row they share.
+    const SAME_ROW_UPDATES: usize = 25;
+
+    /// Every live title, sorted.
+    fn all_titles(st: &Supertable) -> Vec<String> {
+        titles_with(st, &[])
+            .into_iter()
+            .map(|row| row[0].clone().expect("every row has a title"))
+            .collect()
+    }
+
+    /// A delete runs beside an append in flight instead of waiting for it to
+    /// commit.
+    #[test]
+    fn a_delete_runs_beside_an_append_in_flight() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = storage_backed_st(&dir);
+        st.append(&build_title_batch(&["doomed", "kept"]))
+            .expect("append");
+        let mut in_flight = st.acquire_writer(SlotKind::Shared).expect("append writer");
+        in_flight
+            .append(&build_title_batch(&["in flight"]))
+            .expect("buffer");
+
+        let (finished, heard) = mpsc::channel();
+        let deleting = {
+            let st = st.clone();
+            thread::spawn(move || {
+                let outcome = st.delete(col("title").eq(lit("doomed")));
+                let _ = finished.send(());
+                outcome
+            })
+        };
+        let beside = heard.recv_timeout(MUTATION_BESIDE_APPEND_WAIT).is_ok();
+        // Committed either way, so a delete that waited still finishes.
+        in_flight.commit().expect("commit the append in flight");
+        drop(in_flight);
+        let stats = deleting.join().expect("join").expect("delete");
+
+        assert!(beside, "the delete waited for the append in flight");
+        assert_eq!(stats.n_tombstoned(), 1);
+        assert_eq!(all_titles(&st), ["in flight", "kept"]);
+    }
+
+    /// Appending threads and a thread updating and deleting rows already
+    /// committed leave the table as the operations would one after another:
+    /// every appended row once, no retired row, one replacement per update.
+    #[test]
+    fn mixed_appends_and_mutations_match_a_serial_replay() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = storage_backed_st(&dir);
+        let seeded: Vec<String> = (0..SEEDED_ROWS).map(|i| format!("seed {i}")).collect();
+        let seeded_refs: Vec<&str> = seeded.iter().map(String::as_str).collect();
+        st.append(&build_title_batch(&seeded_refs)).expect("seed");
+
+        let appenders: Vec<_> = (0..APPEND_THREADS)
+            .map(|thread_no| {
+                let st = st.clone();
+                thread::spawn(move || {
+                    for k in 0..APPENDS_PER_THREAD {
+                        st.append(&build_title_batch(&[&format!("app {thread_no} {k}")]))
+                            .expect("append");
+                    }
+                })
+            })
+            .collect();
+        let mutator = {
+            let st = st.clone();
+            thread::spawn(move || {
+                for i in 0..SEEDED_ROWS {
+                    let target = col("title").eq(lit(format!("seed {i}")));
+                    let stats = if i % 2 == 0 {
+                        st.delete(target).expect("delete")
+                    } else {
+                        st.update(target, &build_title_batch(&[&format!("updated {i}")]))
+                            .expect("update")
+                    };
+                    assert_eq!(stats.matched(), 1, "seed {i} matched once");
+                }
+            })
+        };
+        for appender in appenders {
+            appender.join().expect("join appender");
+        }
+        mutator.join().expect("join mutator");
+
+        let mut expected: Vec<String> = (0..APPEND_THREADS)
+            .flat_map(|thread_no| {
+                (0..APPENDS_PER_THREAD).map(move |k| format!("app {thread_no} {k}"))
+            })
+            .chain(
+                (0..SEEDED_ROWS)
+                    .filter(|i| i % 2 == 1)
+                    .map(|i| format!("updated {i}")),
+            )
+            .collect();
+        expected.sort();
+        assert_eq!(all_titles(&st), expected);
+    }
+
+    /// Two threads updating the same row take turns: each update finds the
+    /// one live version, so none is refused and one row is left.
+    #[test]
+    fn updates_of_one_row_from_two_threads_take_turns() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = storage_backed_st(&dir);
+        st.append(&build_title_batch(&["row start"]))
+            .expect("append");
+        let updaters: Vec<_> = (0..2)
+            .map(|thread_no| {
+                let st = st.clone();
+                thread::spawn(move || {
+                    for k in 0..SAME_ROW_UPDATES {
+                        let stats = st
+                            .update(
+                                col("title").like(lit("row%")),
+                                &build_title_batch(&[&format!("row {thread_no} {k}")]),
+                            )
+                            .expect("update");
+                        assert_eq!(stats.matched(), 1, "one live version");
+                    }
+                })
+            })
+            .collect();
+        for updater in updaters {
+            updater.join().expect("join");
+        }
+        assert_eq!(all_titles(&st).len(), 1);
+    }
+
+    // ---- appends that add columns beside appends ----------------------
+
+    /// A batch of one row: `title`, plus `column` holding `value`.
+    fn titled_with(title: &str, column: &str, value: ArrayRef) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("title", DataType::LargeUtf8, false),
+                Field::new(column, value.data_type().clone(), true),
+            ])),
+            vec![Arc::new(LargeStringArray::from(vec![title])), value],
+        )
+        .expect("batch")
+    }
+
+    /// One string value, as a column.
+    fn text(value: &str) -> ArrayRef {
+        Arc::new(LargeStringArray::from(vec![value]))
+    }
+
+    /// `(title, column...)` for every live row, sorted by title, each value
+    /// read as text and `None` for null.
+    fn titles_with(st: &Supertable, columns: &[&str]) -> Vec<Vec<Option<String>>> {
+        let mut selected = vec!["title"];
+        selected.extend_from_slice(columns);
+        let sql = format!(
+            "SELECT {} FROM supertable ORDER BY title",
+            selected.join(", ")
+        );
+        let batches = st.reader().expect("reader").query_sql(&sql).expect("query");
+        batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows())
+                    .map(|row| {
+                        (0..batch.num_columns())
+                            .map(|c| {
+                                let column = batch.column(c);
+                                (!column.is_null(row)).then(|| {
+                                    column
+                                        .as_any()
+                                        .downcast_ref::<LargeStringArray>()
+                                        .expect("text column")
+                                        .value(row)
+                                        .to_string()
+                                })
+                            })
+                            .collect()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Runs `held` on its own thread up to the publish of the next append on
+    /// `paused` (so `held` must append through `paused`), runs `meanwhile`
+    /// to completion, then lets the held append publish. Returns what `held`
+    /// returned: the race every commit-precondition test sets up.
+    fn publish_after<T: Send + 'static>(
+        paused: &Supertable,
+        held: impl FnOnce() -> T + Send + 'static,
+        meanwhile: impl FnOnce(),
+    ) -> T {
+        let (built, publish) = paused.inner().arm_pause(PausePoint::AppendBeforePublish);
+        let held = thread::spawn(held);
+        built.recv().expect("the held append built its superfiles");
+        meanwhile();
+        publish.notify_one();
+        held.join().expect("join the held append")
+    }
+
+    /// An append that adds a column commits while another append, built
+    /// before it, waits to publish: the column add does not wait for it, and
+    /// the waiting append lands on the wider schema without a rebuild, its
+    /// rows reading the new column as null.
+    #[test]
+    fn a_column_add_does_not_rebuild_appends_in_flight() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = storage_backed_st(&dir);
+        st.append(&build_title_batch(&["before"])).expect("append");
+        let (built, publish) = st.inner().arm_pause(PausePoint::AppendBeforePublish);
+        let in_flight = {
+            let st = st.clone();
+            thread::spawn(move || st.append(&build_title_batch(&["in flight"])))
+        };
+        built.recv().expect("the append built its superfiles");
+
+        let (added, heard) = mpsc::channel();
+        let adding = {
+            let st = st.clone();
+            thread::spawn(move || {
+                let outcome = st.append(&titled_with("wide", "extra", text("x")));
+                let _ = added.send(());
+                outcome
+            })
+        };
+        let beside = heard.recv_timeout(MUTATION_BESIDE_APPEND_WAIT).is_ok();
+        publish.notify_one();
+        in_flight.join().expect("join").expect("append in flight");
+        adding.join().expect("join").expect("column add");
+
+        assert!(beside, "the column add waited for the append in flight");
+        assert_eq!(
+            st.inner().schema_rebuilds.load(Ordering::Relaxed),
+            0,
+            "the append in flight was rebuilt"
+        );
+        assert_eq!(
+            titles_with(&st, &["extra"]),
+            [
+                vec![Some("before".to_string()), None],
+                vec![Some("in flight".to_string()), None],
+                vec![Some("wide".to_string()), Some("x".to_string())],
+            ]
+        );
+    }
+
+    /// Two appends adding different columns race: the one that publishes
+    /// second rebuilds, because both minted their column's id from the same
+    /// schema, and each value reads back under its own column's name.
+    #[test]
+    fn racing_column_adds_rebuild_once_and_keep_their_columns_apart() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = storage_backed_st(&dir);
+        st.append(&build_title_batch(&["before"])).expect("append");
+        let first = {
+            let st = st.clone();
+            move || st.append(&titled_with("a row", "first", text("one")))
+        };
+        publish_after(&st, first, || {
+            st.append(&titled_with("b row", "second", text("two")))
+                .expect("the second add commits");
+        })
+        .expect("the first add commits");
+
+        assert_eq!(st.inner().schema_rebuilds.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            titles_with(&st, &["first", "second"]),
+            [
+                vec![Some("a row".to_string()), Some("one".to_string()), None],
+                vec![Some("b row".to_string()), None, Some("two".to_string())],
+                vec![Some("before".to_string()), None, None],
+            ]
+        );
+    }
+
+    /// Two appends add the same column in different types: whichever
+    /// publishes second is refused when it rebuilds against the first's.
+    #[test]
+    fn racing_adds_of_one_column_in_two_types_refuse_the_second() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = storage_backed_st(&dir);
+        st.append(&build_title_batch(&["before"])).expect("append");
+        let first = {
+            let st = st.clone();
+            move || st.append(&titled_with("a row", "score", text("high")))
+        };
+        let refused = publish_after(&st, first, || {
+            st.append(&titled_with(
+                "b row",
+                "score",
+                Arc::new(Int64Array::from(vec![7])),
+            ))
+            .expect("the integer add commits");
+        })
+        .expect_err("the text add is refused");
+        assert!(
+            refused.to_string().contains("score"),
+            "unexpected refusal: {refused}"
+        );
+    }
+
+    // ---- what a commit checks against the manifest it lands on --------
+
+    /// `CommitListMetadata` for superfiles built under `built`, adding the
+    /// columns `adds` names when given.
+    fn built_under(built: &Arc<TableSchema>, adds: Option<Arc<TableSchema>>) -> CommitListMetadata {
+        CommitListMetadata {
+            schema: adds,
+            expected_schema_id: Some(built.schema_id()),
+            built_schema: Some(Arc::clone(built)),
+            ..CommitListMetadata::default()
+        }
+    }
+
+    /// A commit that adds no column lands on a schema that only gained a
+    /// nullable column since its build. One that adds columns, or that does
+    /// not carry the schema it was built under, is refused as moved.
+    #[test]
+    fn a_commit_lands_on_added_columns_only_when_it_adds_none() {
+        let st = Supertable::create(options_id_title()).expect("create");
+        st.append(&build_title_batch(&["before"])).expect("append");
+        let built = st.inner().manifest.load().table_schema();
+        st.append(&titled_with("wide", "extra", text("x")))
+            .expect("add a column");
+        let moved = st.inner().manifest.load_full();
+        assert_ne!(moved.table_schema().schema_id(), built.schema_id());
+
+        built_under(&built, None)
+            .check_base(&moved)
+            .expect("no column of its own: lands on the added one");
+        assert!(matches!(
+            built_under(&built, Some(moved.table_schema())).check_base(&moved),
+            Err(SupertableCommitError::SchemaMoved { .. })
+        ));
+        let without_schema = CommitListMetadata {
+            built_schema: None,
+            ..built_under(&built, None)
+        };
+        assert!(matches!(
+            without_schema.check_base(&moved),
+            Err(SupertableCommitError::SchemaMoved { .. })
+        ));
+    }
+
+    /// A commit that trained the table's grid is refused on a base that has
+    /// one, and lands on one that has none.
+    #[test]
+    fn a_commit_that_trained_the_grid_is_refused_once_the_table_has_one() {
+        let st = Supertable::create(options_title_emb_sq16(32)).expect("create");
+        let trained = CommitListMetadata {
+            bootstrap_grid: true,
+            ..CommitListMetadata::default()
+        };
+        trained
+            .check_base(&st.inner().manifest.load())
+            .expect("no grid yet");
+        st.append(&build_axis_vector_batch(64, 32))
+            .expect("the first batch trains the grid");
+        assert!(matches!(
+            trained.check_base(&st.inner().manifest.load()),
+            Err(SupertableCommitError::GridMoved)
+        ));
+        CommitListMetadata::default()
+            .check_base(&st.inner().manifest.load())
+            .expect("a commit that trained nothing lands on the grid");
     }
 
     // ---- single-writer end-to-end (serial pool) ----------------------
@@ -22798,8 +23335,12 @@ mod tests {
         let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
         let st = Supertable::create(live_options(2, 1, 4096, false).with_storage(storage))
             .expect("create");
-        let mut w = st.acquire_writer(true).expect("shared writer");
-        assert!(w.shared, "the writer shares the slot with other appends");
+        let mut w = st.acquire_writer(SlotKind::Shared).expect("shared writer");
+        assert_eq!(
+            w.kind,
+            SlotKind::Shared,
+            "the writer shares the slot with other appends"
+        );
         for b in 0..SHARED_LIVE_BATCHES {
             let batch = live_batch(b, SHARED_LIVE_ROWS);
             match stem {
@@ -23843,29 +24384,93 @@ supertable:
         );
     }
 
-    /// Runs `exclusive` while a shared append is open, and checks that it
-    /// claims the slot (new appends are refused) and gets it once the append
-    /// is dropped.
-    fn assert_waits_for_appends_in_flight<F>(st: &Supertable, exclusive: F)
+    /// Runs `exclusive` while `held` (an append or a mutation) is open, and
+    /// checks that it claims the slot (new appends are refused) and gets it
+    /// once `held` is dropped.
+    fn assert_waits_for_writer_in_flight<F>(st: &Supertable, held: SupertableWriter, exclusive: F)
     where
         F: FnOnce() -> Result<SupertableWriter, BuildError> + Send,
     {
-        let shared = st.append_writer(&row("held")).expect("shared");
         thread::scope(|scope| {
             let waiting = scope.spawn(move || exclusive().map(drop));
             let deadline = Instant::now() + Duration::from_secs(10);
-            while st.append_writer(&row("probe")).is_ok() {
+            while st.append_writer().is_ok() {
                 assert!(
                     Instant::now() < deadline,
                     "the exclusive writer never claimed the slot"
                 );
                 thread::yield_now();
             }
-            drop(shared);
+            drop(held);
             assert!(
                 waiting.join().expect("join").is_ok(),
-                "the exclusive writer gets the slot once the append drains"
+                "the exclusive writer gets the slot once the writer in flight drains"
             );
+        });
+    }
+
+    /// An exclusive writer claims the slot from a mutation in flight and
+    /// gets it once the mutation is done, as it does from appends.
+    #[test]
+    fn an_exclusive_writer_waits_for_a_mutation_in_flight() {
+        let st = Supertable::create(options_id_title()).expect("create");
+        assert_waits_for_writer_in_flight(&st, st.mutation_writer().expect("mutation"), || {
+            st.writer()
+        });
+    }
+
+    /// A mutation runs beside appends but not beside an exclusive writer.
+    #[test]
+    fn a_mutation_shares_the_slot_with_appends_and_not_an_exclusive_writer() {
+        let st = Supertable::create(options_id_title()).expect("create");
+        let append = st.append_writer().expect("append");
+        let mutation = st.mutation_writer().expect("a mutation beside an append");
+        assert_eq!(mutation.kind, SlotKind::Mutation);
+        drop((append, mutation));
+
+        let _exclusive = st.writer().expect("exclusive");
+        assert!(matches!(
+            st.mutation_writer(),
+            Err(BuildError::SupertableInUse)
+        ));
+    }
+
+    /// A mutation waiting for another to finish gives up when an exclusive
+    /// writer claims the slot meanwhile, rather than running under it.
+    #[test]
+    fn a_mutation_waiting_its_turn_gives_up_to_an_exclusive_writer() {
+        let st = Supertable::create(options_id_title()).expect("create");
+        let first = st.mutation_writer().expect("first mutation");
+        let st = &st;
+        thread::scope(|scope| {
+            let second = scope.spawn(move || st.mutation_writer().map(drop));
+            let (got, holding) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let exclusive = scope.spawn(move || {
+                let writer = st.writer().expect("exclusive");
+                got.send(()).expect("report the slot");
+                released.recv().expect("wait for the release");
+                drop(writer);
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while st.append_writer().is_ok() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the exclusive writer never claimed the slot"
+                );
+                thread::yield_now();
+            }
+            drop(first);
+            holding.recv().expect("the exclusive writer holds the slot");
+            // The exclusive writer holds the slot from its claim until it is
+            // released below, so the second mutation, waiting or just
+            // arriving, can only have given up.
+            assert!(matches!(
+                second.join().expect("join"),
+                Err(BuildError::SupertableInUse)
+            ));
+            release.send(()).expect("release");
+            exclusive.join().expect("join");
         });
     }
 
@@ -23873,35 +24478,30 @@ supertable:
     fn an_exclusive_writer_waits_for_appends_in_flight_and_turns_new_ones_away() {
         let st = Supertable::create(options_id_title()).expect("create");
 
-        let first = st.append_writer(&row("a")).expect("shared");
-        let second = st.append_writer(&row("b")).expect("appends share the slot");
+        let first = st.append_writer().expect("shared");
+        let second = st.append_writer().expect("appends share the slot");
         drop((first, second));
 
-        assert_waits_for_appends_in_flight(&st, || st.writer());
+        assert_waits_for_writer_in_flight(&st, st.append_writer().expect("shared"), || st.writer());
 
         let _exclusive = st.writer().expect("exclusive");
         assert!(matches!(
-            st.append_writer(&row("c")),
+            st.append_writer(),
             Err(BuildError::SupertableInUse)
         ));
         assert!(matches!(st.writer(), Err(BuildError::SupertableInUse)));
     }
 
+    /// An append that adds a column shares the slot with the appends in
+    /// flight: they land on its column without a rebuild.
     #[test]
-    fn an_append_that_adds_a_column_takes_the_exclusive_slot() {
+    fn an_append_that_adds_a_column_shares_the_slot() {
         let st = Supertable::create(options_id_title()).expect("create");
-        let wider = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("title", DataType::LargeUtf8, false),
-                Field::new("extra", DataType::LargeUtf8, true),
-            ])),
-            vec![
-                Arc::new(LargeStringArray::from(vec!["e"])),
-                Arc::new(LargeStringArray::from(vec!["x"])),
-            ],
-        )
-        .expect("wider batch");
-        assert_waits_for_appends_in_flight(&st, || st.append_writer(&wider));
+        let _in_flight = st.append_writer().expect("shared");
+        let wider = st
+            .append_writer()
+            .expect("a column-adding append shares the slot");
+        assert_eq!(wider.kind, SlotKind::Shared);
     }
 
     #[test]
@@ -24315,14 +24915,99 @@ supertable:
         }
     }
 
+    /// A vector table's first appends share the slot: each trains a grid,
+    /// and all but the first to publish rebuild against that one.
     #[test]
-    fn the_first_append_to_a_vector_table_is_exclusive() {
+    fn the_first_appends_to_a_vector_table_share_the_slot() {
         let st = Supertable::create(options_title_emb_sq16(32)).expect("create");
-        let batch = build_axis_vector_batch(8, 32);
-        let _first = st.append_writer(&batch).expect("writer");
-        assert!(
-            matches!(st.append_writer(&batch), Err(BuildError::SupertableInUse)),
-            "no grid yet, so the append trains it alone"
+        let _first = st.append_writer().expect("writer");
+        let second = st.append_writer().expect("no grid yet, still shared");
+        assert_eq!(second.kind, SlotKind::Shared);
+    }
+
+    /// Dimension of the vectors the first-batch race tests write.
+    const RACE_DIM: usize = 32;
+    /// Rows in each racing first batch.
+    const RACE_ROWS: usize = 256;
+
+    /// The centroids of the grid `st` routes by.
+    fn grid_of(st: &Supertable) -> Vec<f32> {
+        st.inner()
+            .manifest
+            .load()
+            .get_global_vector_index()
+            .expect("the table has its grid")
+            .grid
+            .centroids
+    }
+
+    /// Races two first vector batches from different directions: `late`
+    /// trains its grid and is held at its publish while `early` publishes
+    /// its own. Returns the grid `early` published, after checking `late`
+    /// rebuilt once against it rather than stamping its own over it, which
+    /// would leave `early`'s rows in cells the table no longer routes by.
+    fn race_first_vector_batches(late: &Supertable, early: &Supertable) -> Vec<f32> {
+        let held = {
+            let late = late.clone();
+            move || {
+                late.append(&build_axis_vector_batch_range(
+                    RACE_ROWS,
+                    RACE_DIM,
+                    0,
+                    RACE_DIM / 2,
+                ))
+            }
+        };
+        let mut first_grid = Vec::new();
+        publish_after(late, held, || {
+            early
+                .append(&build_axis_vector_batch_range(
+                    RACE_ROWS,
+                    RACE_DIM,
+                    RACE_DIM / 2,
+                    RACE_DIM,
+                ))
+                .expect("the early batch publishes first");
+            first_grid = grid_of(early);
+        })
+        .expect("the late batch commits");
+        assert_eq!(late.inner().grid_rebuilds.load(Ordering::Relaxed), 1);
+        first_grid
+    }
+
+    /// Two handles on one table, standing in for two processes, race the
+    /// table's first vector batch: the table keeps the grid published first.
+    #[test]
+    fn racing_first_vector_batches_across_handles_keep_the_first_grid() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let options = || options_title_emb_sq16(RACE_DIM).with_storage(Arc::clone(&storage));
+        let late = Supertable::create(options()).expect("create");
+        let early = Supertable::open(options()).expect("open");
+
+        let first_grid = race_first_vector_batches(&late, &early);
+        let reopened = Supertable::open(options()).expect("open");
+        assert_eq!(
+            grid_of(&reopened),
+            first_grid,
+            "the table routes by the grid published first"
+        );
+        assert_eq!(
+            reopened.reader().expect("reader").n_docs_total(),
+            (2 * RACE_ROWS) as u64
+        );
+    }
+
+    /// The same race between two threads of one handle.
+    #[test]
+    fn racing_first_vector_batches_in_one_handle_keep_the_first_grid() {
+        let st = Supertable::create(options_title_emb_sq16(RACE_DIM)).expect("create");
+        let first_grid = race_first_vector_batches(&st, &st);
+        assert_eq!(grid_of(&st), first_grid);
+        assert_eq!(
+            st.reader().expect("reader").n_docs_total(),
+            (2 * RACE_ROWS) as u64
         );
     }
 

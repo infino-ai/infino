@@ -2773,3 +2773,63 @@ async fn remote_client_matches_the_published_api_spec() {
         errors.join("\n  ")
     );
 }
+
+/// The service answers a grouped count with the count first, as DataFusion's
+/// unparser writes it; each value must keep its own count.
+#[tokio::test]
+async fn value_counts_keep_each_value_with_its_count_when_the_count_comes_first() {
+    use arrow_array::{Int64Array, StringArray};
+
+    let schema = Schema::new(vec![
+        Field::new("n", DataType::Int64, true),
+        Field::new("s", DataType::Utf8, true),
+    ]);
+    let cases: Vec<(&str, Arc<dyn arrow_array::Array>)> = vec![
+        ("n", Arc::new(Int64Array::from(vec![10, 20]))),
+        ("s", Arc::new(StringArray::from(vec!["a", "b"]))),
+    ];
+    for (column, values) in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/schema/mydb"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(schema_ipc_bytes(&schema), ARROW_CT),
+            )
+            .mount(&server)
+            .await;
+        let answer = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("count(*)", DataType::Int64, false),
+                Field::new(column, values.data_type().clone(), true),
+            ])),
+            vec![Arc::new(Int64Array::from(vec![3, 1])), Arc::clone(&values)],
+        )
+        .expect("answer");
+        Mock::given(method("POST"))
+            .and(path("/v1/query_sql/mydb"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(ipc_bytes(&answer), ARROW_CT))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let name = column.to_string();
+        let counts = with_connection(server.uri(), move |db| {
+            db.open_table("posts")
+                .expect("open_table")
+                .value_counts(&name)
+                .expect("value_counts")
+        })
+        .await;
+        assert_eq!(counts.schema().field(0).name(), column);
+        assert_eq!(
+            counts.column(0).as_ref(),
+            values.as_ref(),
+            "{column}: values"
+        );
+        assert_eq!(
+            counts.column(1).as_ref(),
+            &Int64Array::from(vec![3, 1]) as &dyn arrow_array::Array,
+            "{column}: each value keeps its count"
+        );
+    }
+}

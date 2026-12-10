@@ -30,7 +30,7 @@ use crate::{
         error::FtsError,
         fts::{
             posting::BLOCK_LEN,
-            tokenize::{MAX_TOKEN_CHARS, Phrase, STANDARD_TOKENIZER},
+            tokenize::{MAX_TOKEN_CHARS, Phrase, SPLIT_BY_NON_ALPHA_TOKENIZER, STANDARD_TOKENIZER},
         },
         id_space::{FtsDocId, row_bitmap},
     },
@@ -181,6 +181,23 @@ impl TermPattern<'_> {
     fn doubtful_cover(&self, term: &str) -> bool {
         self.text().ends_with(DOTTED_I_BASE)
             && (term.contains(COMBINING_DOT_ABOVE) || is_cut_length(term))
+    }
+}
+
+/// Whether this superfile's terms answer `ILIKE '%needle%'` exactly for
+/// every one of `needles` under `analyzer`, the analyzer it indexed the
+/// column with. Under `standard`, the plan checked each needle is one
+/// `standard` token. Under `split_by_non_alpha`, a needle must be ASCII
+/// letters and digits: those are token characters there, so an occurrence
+/// lies inside one term. A needle that is one `standard` token but holds a
+/// joiner (`don't`, `3.5`) is two terms here, and no term contains it.
+fn contains_answered_under(analyzer: &str, needles: &[&str]) -> bool {
+    match analyzer {
+        STANDARD_TOKENIZER => true,
+        SPLIT_BY_NON_ALPHA_TOKENIZER => needles
+            .iter()
+            .all(|needle| needle.bytes().all(|b| b.is_ascii_alphanumeric())),
+        _ => false,
     }
 }
 
@@ -551,9 +568,9 @@ impl FtsReader {
     ///
     /// Errors with `FtsError::UnknownColumn` when `column` is not
     /// FTS-indexed here, and with `FtsError::ExactNeedsAnalyzer` when this
-    /// superfile indexed it with another analyzer — the rule the answer
-    /// rests on is the standard analyzer's, and a plan that promised an
-    /// exact answer has no fallback.
+    /// superfile indexed it with an analyzer the answer cannot rest on (see
+    /// [`contains_answered_under`]) — a plan that promised an exact answer
+    /// has no fallback.
     pub(crate) async fn contains_rows(
         &self,
         column: &str,
@@ -564,7 +581,7 @@ impl FtsReader {
         let column_id = self.resolve_column_id(column)?;
         let col = &self.columns[column_id as usize];
         let analyzer = col.tokenizer.name();
-        if analyzer != STANDARD_TOKENIZER {
+        if !contains_answered_under(analyzer, needles) {
             return Err(FtsError::ExactNeedsAnalyzer {
                 column: column.to_owned(),
                 analyzer: analyzer.to_owned(),
@@ -986,6 +1003,29 @@ mod tests {
         *,
     };
     use crate::utils::terms::TermDictBuilder;
+
+    /// `split_by_non_alpha` answers a substring exactly only for a needle of
+    /// ASCII letters and digits; a `standard` token with a joiner is two
+    /// terms there. Other analyzers answer none.
+    #[test]
+    fn a_split_by_non_alpha_superfile_answers_only_letter_and_digit_needles() {
+        assert!(contains_answered_under(
+            STANDARD_TOKENIZER,
+            &["don't", "3.5"]
+        ));
+        assert!(contains_answered_under(
+            SPLIT_BY_NON_ALPHA_TOKENIZER,
+            &["email", "k8s"]
+        ));
+        for needle in ["don't", "3.5", "send_email", "café"] {
+            assert!(
+                !contains_answered_under(SPLIT_BY_NON_ALPHA_TOKENIZER, &["email", needle]),
+                "{needle}"
+            );
+        }
+        assert!(!contains_answered_under("pattern", &["email"]));
+        assert!(!contains_answered_under("keyword", &["email"]));
+    }
 
     /// Generous cap so a test never trips the too-many fallback by accident.
     const MAX_TERMS: usize = 64;

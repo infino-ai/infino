@@ -1,6 +1,6 @@
 [package]
 name = "infino"
-version = "0.13.5"
+version = "0.13.6"
 edition = "2024"
 # Pinned to the toolchain in rust-toolchain.toml. The vector SIMD path
 # uses AVX-512 intrinsics stabilized in 1.89 and std APIs from 1.87, so
@@ -123,7 +123,7 @@ detailed-tracing = []
 remote = ["dep:ureq"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)", "cfg(kani)"] }
 
 [dependencies]
 # Format / parquet

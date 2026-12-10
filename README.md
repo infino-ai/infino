@@ -466,6 +466,8 @@ One Parquet copy serves every kind of search, from write to query.
   requests, cached locally for the next query.
 - A commit writes new immutable files and swaps a manifest atomically. Readers keep the
   version they opened, so they never wait on a writer or see half a commit.
+- Any number of threads and processes write a table at once: appends, updates, deletes and
+  new columns run side by side, and each commit lands through the same manifest swap.
 - `optimize()` compacts the table and sizes the vector index to one setting,
   `target_recall: 0.99`.
 
@@ -527,6 +529,9 @@ each query:
   files, then replaces the manifest in one atomic step: all of its rows appear, or none.
 - A reader keeps the manifest it opened and finishes on that version. It never waits on a
   writer and never sees half a commit.
+- Writers don't take turns. Appends, updates and deletes from any number of threads and
+  processes build their files side by side; a commit that loses the swap to another writer
+  stacks its files on the newer manifest and swaps again, without rebuilding them.
 - No lock service, no leader election.
 
 ### `optimize()` fits the index to the data
@@ -562,9 +567,6 @@ workaround for each.
 - **Updates are insert plus delete**, as in Elasticsearch: an update writes the new row and
   marks the old one deleted. There are no cross-table transactions, so keep high-rate row
   mutations in your OLTP database.
-- **One writer per table per process**, or per replica in Infino Cloud. Several processes can
-  write the same table: an atomic swap of the table's manifest orders their commits, and a
-  commit that loses the race retries. Readers are unlimited and never wait on writers.
 - **Write through Infino.** Any Parquet reader can read the files, but a tool that rewrites
   them drops the indexes.
 - **Linux and macOS.** No Windows builds yet; use WSL2 or Infino Cloud.

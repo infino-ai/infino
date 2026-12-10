@@ -14,11 +14,11 @@
 
 #![deny(clippy::unwrap_used)]
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, thread};
 
 use infino::{
     supertable::{
-        Supertable,
+        Supertable, SupertableOptions,
         storage::{LocalFsStorageProvider, StorageProvider},
     },
     test_helpers::{build_title_batch, default_supertable_options},
@@ -30,6 +30,13 @@ use tokio::task::spawn_blocking;
 const MAX_RETRIES_SENTINEL: u32 = 42;
 /// Generous retry budget so contending commits eventually all land.
 const CONTENTION_MAX_RETRIES: u32 = 20;
+/// Handles, each standing in for a process, appending to one table at once.
+const BUSY_TABLE_HANDLES: usize = 12;
+/// Appends each of those handles commits.
+const BUSY_TABLE_APPENDS: usize = 20;
+/// A retry budget far below what that many writers would spend if every
+/// lost race counted against it.
+const BUSY_TABLE_MAX_RETRIES: u32 = 2;
 
 /// Commits one row from each handle concurrently and waits for all of them.
 ///
@@ -236,4 +243,51 @@ async fn max_commit_retries_is_plumbed_through_options() {
         consumer.manifest_id()
     );
     assert_eq!(consumer.reader().expect("reader").n_superfiles(), 2);
+}
+
+/// Many handles appending to one table never fail with write contention
+/// while the table is committing: a race lost to a writer that published is
+/// retried without counting against the retry budget, which a busy table
+/// would otherwise spend while making progress.
+#[test]
+fn a_busy_table_never_exhausts_its_writers_retries() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let options = || {
+        default_supertable_options()
+            .with_storage(Arc::clone(&storage))
+            .with_max_commit_retries(BUSY_TABLE_MAX_RETRIES)
+    };
+    let first = Supertable::create(options()).expect("create");
+    let mut handles = vec![first];
+    handles.extend((1..BUSY_TABLE_HANDLES).map(|_| reopen_with(options())));
+
+    let failures: usize = thread::scope(|scope| {
+        let writers: Vec<_> = handles
+            .iter()
+            .enumerate()
+            .map(|(writer, st)| {
+                scope.spawn(move || {
+                    (0..BUSY_TABLE_APPENDS)
+                        .filter(|n| {
+                            st.append(&build_title_batch(&[&format!("writer {writer} row {n}")]))
+                                .is_err()
+                        })
+                        .count()
+                })
+            })
+            .collect();
+        writers.into_iter().map(|w| w.join().expect("join")).sum()
+    });
+
+    assert_eq!(failures, 0, "appends failed while the table was committing");
+    assert_eq!(
+        reopen(&storage).reader().expect("reader").n_docs_total(),
+        (BUSY_TABLE_HANDLES * BUSY_TABLE_APPENDS) as u64
+    );
+}
+
+fn reopen_with(options: SupertableOptions) -> Supertable {
+    Supertable::open(options).expect("open")
 }

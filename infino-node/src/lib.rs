@@ -903,9 +903,12 @@ struct FtsDecl {
 #[derive(Clone, Default)]
 pub struct FtsOptions {
     /// Base tokenizer: `"standard"` (the default); `"keyword"`, which
-    /// keeps each value as one whole term; or `"pattern"`, which splits at
+    /// keeps each value as one whole term; `"pattern"`, which splits at
     /// every run of characters outside `[A-Za-z0-9_]` and lowercases, as
-    /// Lucene's pattern tokenizer with its default `\W+` does.
+    /// Lucene's pattern tokenizer with its default `\W+` does; or
+    /// `"split_by_non_alpha"`, for log text, which splits at every ASCII
+    /// character outside `[A-Za-z0-9]`, underscore included, and lowercases
+    /// ASCII letters, as ClickHouse's `splitByNonAlpha` does.
     pub analyzer: Option<String>,
     /// Remove this column's stopwords — the very common words whose
     /// presence says almost nothing about what a document is about.
@@ -1796,8 +1799,8 @@ impl Table {
     /// returning the mutation counts. Requires durable storage — a `memory://`
     /// table surfaces a clear error.
     ///
-    /// Waits for appends already in flight on the table to commit, which
-    /// blocks the JS thread for that long.
+    /// Runs beside appends in flight; waits for another update or delete on
+    /// the table to finish, which blocks the JS thread for that long.
     #[napi]
     pub fn delete(&self, predicate: String) -> Result<MutationStats> {
         let expr = self.parse_predicate(&predicate)?;
@@ -1808,8 +1811,8 @@ impl Table {
     /// `Buffer`, like `append`), 1:1 — the matched count must equal the
     /// replacement-row count or the engine errors. Requires durable storage.
     ///
-    /// Waits for appends already in flight on the table to commit, which
-    /// blocks the JS thread for that long.
+    /// Runs beside appends in flight; waits for another update or delete on
+    /// the table to finish, which blocks the JS thread for that long.
     #[napi]
     pub fn update(&self, predicate: String, rows: Buffer) -> Result<MutationStats> {
         let expr = self.parse_predicate(&predicate)?;

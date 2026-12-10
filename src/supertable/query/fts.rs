@@ -1671,13 +1671,18 @@ impl SupertableReader {
         // rows, so its k best are live. A sidecar that cannot be read
         // leaves the query to its ceilings and the kernel's own filter.
         // Whether any kept superfile has deleted rows, from the sidecar
-        // cache's view of the manifest and without reading a sidecar: a
-        // unit whose superfile has them builds its live-row set from the
-        // kept set's row counts.
+        // cache's view of the manifest and without reading a sidecar. It
+        // only shapes the fan-out: a delete committed after this point can
+        // still reach a unit, which then builds its live-row set from its
+        // open superfile's row count.
         let tombstoned = self
             .tombstone_cache
             .as_ref()
             .is_some_and(|c| kept.iter().any(|e| c.may_have_tombstones(e.superfile_id)));
+        #[cfg(test)]
+        self.inner_arc()
+            .pause_at(crate::supertable::handle::PausePoint::FtsAfterPlan)
+            .await;
         // A scope that admits only some rows of a superfile is one the
         // index cannot see, and the merge's threshold is the k-th score
         // over every row: seeding the floor with it, or ruling a superfile
@@ -1989,14 +1994,6 @@ impl SupertableReader {
         });
         let column_field_id = self.manifest().field_id(column);
         let column_arc = Arc::new(column_owned);
-        // Exact count only: each superfile's row count, to turn its
-        // tombstones into an allow-set, and the running total.
-        // What a live-row set is built against: every kept superfile's
-        // row count, when an exact count or a deleted row needs one.
-        let row_counts: Arc<HashMap<Uuid, u64>> = Arc::new(match exact_count || tombstoned {
-            true => kept.iter().map(|e| (e.superfile_id, e.n_docs)).collect(),
-            false => HashMap::new(),
-        });
         let total = Arc::new(AtomicU64::new(0));
         let count_handle = Arc::clone(&total);
 
@@ -2080,7 +2077,6 @@ impl SupertableReader {
             let prefetch_memos = prefetch_memos.clone();
             let index_locations = Arc::clone(&index_locations);
             let op_stats = op_stats.clone();
-            let row_counts = Arc::clone(&row_counts);
             let total = Arc::clone(&total);
             let check = check.clone();
             // This superfile's admitted documents under a bounded scope. `kept`
@@ -2314,12 +2310,11 @@ impl SupertableReader {
                     // does).
                     let allow = match &tomb {
                         Some(Ok(deleted)) if !deleted.is_empty() => {
-                            let rows = row_counts.get(&suid).copied().ok_or_else(|| {
-                                QueryError::Internal(format!(
-                                    "superfile {suid} missing from the kept set"
-                                ))
-                            })?;
-                            let rows = u32::try_from(rows).map_err(|_| {
+                            // The open file's own count: a delete committed
+                            // after the query started can reach this lookup
+                            // for a superfile the query did not expect to
+                            // have deleted rows.
+                            let rows = u32::try_from(r.n_docs()).map_err(|_| {
                                 QueryError::Internal(format!(
                                     "superfile {suid} row count exceeds a local id"
                                 ))
@@ -7144,6 +7139,42 @@ mod tests {
                 "the deleted row is not a hit"
             );
         }
+    }
+
+    /// A delete committed while a ranked query is between its plan and its
+    /// reads, the plan having seen no deleted rows, leaves the query
+    /// answering rather than failing on the row count it did not gather.
+    #[test]
+    fn a_delete_committed_mid_query_does_not_fail_it() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st = Supertable::create(options_one_superfile_per_commit().with_storage(storage))
+            .expect("create");
+        st.append(&build_batch(0, &["alpha one", "alpha two", "alpha three"]))
+            .expect("append");
+        let (planned, read) = st
+            .inner()
+            .arm_pause(crate::supertable::handle::PausePoint::FtsAfterPlan);
+        let query = {
+            let reader = st.reader().expect("reader");
+            std::thread::spawn(move || {
+                reader.bm25_hits("title", "alpha", K_EVERY_MATCH, Bm25SearchOptions::new())
+            })
+        };
+        planned.recv().expect("the query planned");
+        st.delete(col("title").eq(lit("alpha two")))
+            .expect("delete");
+        read.notify_one();
+        let hits = query
+            .join()
+            .expect("join the query")
+            .expect("the query answers");
+        assert_eq!(hits.len(), 2, "the live rows are the hits");
+        assert!(
+            hits.iter().all(|h| h.local_doc_id != 1),
+            "the deleted row is not a hit"
+        );
     }
 
     /// Like [`options_one_superfile_per_commit`] but with the `title`

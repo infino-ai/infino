@@ -55,11 +55,12 @@ use datafusion::{
     prelude::{Expr, SessionContext},
     sql::{
         parser::{DFParserBuilder, Statement as DFStatement},
+        planner::object_name_to_table_reference,
         sqlparser::{
             ast::{
                 CastKind, DataType as SqlDataType, ExactNumberInfo, Expr as SqlExpr, GroupByExpr,
                 SelectItem, SetExpr, Statement as SqlStatement, TableFactor, Value as SqlValue,
-                visit_expressions, visit_expressions_mut, visit_statements,
+                Visit, Visitor, visit_expressions, visit_expressions_mut, visit_statements,
             },
             dialect::GenericDialect,
             keywords::Keyword,
@@ -1421,9 +1422,19 @@ impl Connection {
                 // name would open (and count) a user table that shares it, such
                 // as one named `columns`; the block below registers what the
                 // views describe.
+                // A table function the statement calls (`FROM bm25_search(...)`) is
+                // resolved by the planner, never the catalog: looking its name up
+                // would read the catalog on every such statement only to miss.
+                let normalize = state
+                    .config()
+                    .options()
+                    .sql_parser
+                    .enable_ident_normalization;
+                let calls = table_function_calls(&statement, normalize);
                 let names = refs
                     .iter()
                     .filter(|r| r.schema() != Some(INFORMATION_SCHEMA))
+                    .filter(|r| !calls.contains(*r))
                     .map(|r| r.table().to_string())
                     .collect();
                 let tables = KeptTables {
@@ -2061,6 +2072,50 @@ fn describes_table(statement: &DFStatement) -> bool {
 /// Schema name DataFusion exposes its introspection views under.
 const INFORMATION_SCHEMA: &str = "information_schema";
 
+/// The relations `statement` only ever calls as table functions: named with
+/// arguments (`FROM bm25_search('t', ...)`) and nowhere without them. A name
+/// it also reads bare is left out, so a catalog table that shares a function's
+/// name still resolves. Names compare as the planner resolves them, normalized
+/// when `normalize` is.
+fn table_function_calls(statement: &DFStatement, normalize: bool) -> HashSet<TableReference> {
+    /// Each relation a statement names, split by whether it is called.
+    #[derive(Default)]
+    struct Relations {
+        called: HashSet<TableReference>,
+        bare: HashSet<TableReference>,
+        normalize: bool,
+    }
+    impl Visitor for Relations {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, args, .. } = factor
+                && let Ok(reference) = object_name_to_table_reference(name.clone(), self.normalize)
+            {
+                match args {
+                    Some(_) => self.called.insert(reference),
+                    None => self.bare.insert(reference),
+                };
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut relations = Relations {
+        normalize,
+        ..Relations::default()
+    };
+    match statement {
+        DFStatement::Statement(statement) => {
+            let _ = statement.visit(&mut relations);
+        }
+        DFStatement::Explain(explain) => {
+            return table_function_calls(&explain.statement, normalize);
+        }
+        _ => {}
+    }
+    let Relations { called, bare, .. } = relations;
+    called.difference(&bare).cloned().collect()
+}
+
 /// Whether any resolved relation lives in `information_schema`. A `SHOW`
 /// statement resolves to these views, and a direct
 /// `SELECT ... FROM information_schema.columns` names one, so either way the
@@ -2682,6 +2737,7 @@ mod tests {
         FieldClause, FieldPatch, Metric, OptimizeOptions, SchemaPatch, Stemmer, Stopwords,
         catalog::manifest::CATALOG_PATH,
         runtime_metrics::{io::UriClass, op_stats::with_op_stats},
+        superfile::fts::tokenize::MAX_TOKEN_CHARS,
         supertable::{
             manifest::{
                 commit::{MANIFEST_PARTS_DIR, POINTER_PATH},
@@ -3681,6 +3737,201 @@ mod tests {
             .n_superfiles();
         assert_eq!(files, 1, "the compaction merged both files");
         assert_pattern_answers(&reopened, "hosts");
+    }
+
+    /// Log lines for a `split_by_non_alpha` column: `email` stands joined by
+    /// `_`, `/` and `.`; the fifth line opens with the Kelvin sign, which the
+    /// analyzer folds to `k`, and the sixth holds `ſ`, which it keeps.
+    const LOG_LINES: [&str; 6] = [
+        "send_email failed: SMTP_TIMEOUT",
+        "POST /v1/email/send HTTP/1.1 500",
+        "email.sent to=x@y.com",
+        "connection refused by upstream_host",
+        "\u{212A}ey_rotation done",
+        "ſtatus=ok café_CAFÉ",
+    ];
+
+    /// `LIKE` / `ILIKE` patterns for [`assert_split_by_non_alpha_answers`],
+    /// each compared with Arrow's own kernel on the raw text.
+    const LOG_LIKE_PATTERNS: [&str; 14] = [
+        "%email%",
+        "%EMAIL%",
+        "%mail%",
+        "%key%",
+        "%status%",
+        "%host%",
+        "%café%",
+        "%timeout%",
+        "%email.sent%",
+        "%send\\_email%",
+        "POST%",
+        "%done",
+        "conn%",
+        "%v1/email%",
+    ];
+
+    /// Every search path finds a log line by any word of it, however the
+    /// word is joined, and `LIKE` agrees with the text.
+    fn assert_split_by_non_alpha_answers(conn: &Connection, name: &str) {
+        let table = conn.open_table(name).expect("open");
+        let kw = Some(&["kw"][..]);
+        let lines = |rows: &[usize]| {
+            let mut out: Vec<Option<String>> = rows
+                .iter()
+                .flat_map(|&i| vec![Some(LOG_LINES[i].to_string()); 2])
+                .collect();
+            out.sort();
+            out
+        };
+        let bm25 = |query: &str| {
+            kw_values(
+                &table
+                    .bm25_search("kw", query, TOP_K, Bm25SearchOptions::new(), kw)
+                    .expect("bm25_search"),
+            )
+        };
+        let with_email = lines(&[0, 1, 2]);
+        assert_eq!(bm25("email"), with_email, "joined by _, / and .");
+        assert_eq!(bm25("EMAIL"), with_email, "the query is lowercased");
+        assert_eq!(bm25("timeout"), lines(&[0]));
+        assert_eq!(bm25("key"), lines(&[4]), "the Kelvin sign is k");
+        assert_eq!(bm25("ſtatus"), lines(&[5]), "ſ is kept");
+        assert_eq!(
+            bm25("cafÉ"),
+            lines(&[5]),
+            "a non-ASCII letter keeps its case"
+        );
+        assert_eq!(bm25("\"email send\""), lines(&[1]), "a phrase");
+        assert_eq!(bm25("\"email failed\""), lines(&[0]), "across the `_`");
+        assert!(
+            bm25("\"failed email\"").is_empty(),
+            "words keep their order"
+        );
+
+        let sql = format!("SELECT kw FROM bm25_search_prefix('{name}', 'kw', 'CONN', 10)");
+        let rows = conn.query_sql(&sql).expect("prefix");
+        assert_eq!(kw_values(&rows), lines(&[3]));
+
+        let hits = table
+            .token_match("kw", "upstream_HOST", BoolMode::And, kw)
+            .expect("token_match");
+        assert_eq!(kw_values(&hits), lines(&[3]));
+
+        let sql = |statement: &str| {
+            let statement = statement.replace("{t}", name);
+            kw_values(&conn.query_sql(&statement).expect(&statement))
+        };
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE text_match(kw, 'email')"),
+            with_email
+        );
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE text_match(kw, 'send EMAIL', 'and')"),
+            lines(&[0, 1])
+        );
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE text_match(kw, '\"send_email\"')"),
+            lines(&[0])
+        );
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE NOT text_match(kw, 'email')"),
+            lines(&[3, 4, 5]),
+            "a NOT is checked row by row"
+        );
+        assert_eq!(
+            sql("SELECT kw FROM bm25_search('{t}', 'kw', 'email', 10) \
+                 WHERE text_match(kw, 'send')"),
+            lines(&[0, 1]),
+            "on a search function's rows"
+        );
+
+        // The dictionary's answer to each pattern is Arrow's: `concat`
+        // hides the column from the index, so the kernel reads the text.
+        for pattern in LOG_LIKE_PATTERNS {
+            for op in ["LIKE", "ILIKE"] {
+                let indexed = sql(&format!("SELECT kw FROM {{t}} WHERE kw {op} '{pattern}'"));
+                let text = sql(&format!(
+                    "SELECT kw FROM {{t}} WHERE concat(kw, '') {op} '{pattern}'"
+                ));
+                assert_eq!(indexed, text, "{op} {pattern:?}");
+            }
+        }
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE kw ILIKE '%email%'"),
+            with_email
+        );
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE kw ILIKE '%KEY%'"),
+            lines(&[4])
+        );
+        assert_eq!(
+            sql("SELECT kw FROM {t} WHERE kw ILIKE '%status%'"),
+            lines(&[5])
+        );
+    }
+
+    /// Also checks that the catalog and the schema record the analyzer as
+    /// `split_by_non_alpha`.
+    #[test]
+    fn a_split_by_non_alpha_column_finds_a_log_word_through_reopen_and_compaction() {
+        let (conn, dir) = storage_conn();
+        let kw = FtsField::new("kw")
+            .analyzer("split_by_non_alpha")
+            .positions(true);
+        analyzed_table(&conn, "logs", kw, &LOG_LINES);
+        assert_split_by_non_alpha_answers(&conn, "logs");
+
+        let reopened = connect(dir.path().to_str().expect("utf8 path")).expect("reconnect");
+        assert_split_by_non_alpha_answers(&reopened, "logs");
+        let schema = reopened.schema("logs").expect("schema");
+        let kw_index = schema.fields().iter().find(|f| f.name == "kw");
+        assert!(
+            matches!(
+                kw_index.and_then(|f| f.index.as_ref()),
+                Some(ColumnIndex::Fts {
+                    analyzer: Analyzer::SplitByNonAlpha,
+                    ..
+                })
+            ),
+            "{kw_index:?}"
+        );
+        let catalog = fs::read_to_string(dir.path().join(CATALOG_PATH)).expect("read catalog");
+        assert!(
+            catalog.contains(r#""fts_analyzers":["split_by_non_alpha","standard"]"#),
+            "{catalog}"
+        );
+
+        let table = reopened.open_table("logs").expect("open");
+        table
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        let files = reopened
+            .open_table("logs")
+            .expect("open")
+            .local_handle()
+            .reader()
+            .expect("reader")
+            .n_superfiles();
+        assert_eq!(files, 1, "the compaction merged both files");
+        assert_split_by_non_alpha_answers(&reopened, "logs");
+    }
+
+    /// A run past the cap is cut into pieces, not refused as `pattern`
+    /// refuses one: a log line carrying a long blob stays searchable.
+    #[test]
+    fn a_split_by_non_alpha_column_takes_a_long_run() {
+        let (conn, _dir) = storage_conn();
+        let blob = "ab".repeat(MAX_TOKEN_CHARS);
+        let line = format!("payload={blob} done");
+        let kw = FtsField::new("kw").analyzer("split_by_non_alpha");
+        let table = analyzed_table(&conn, "blobs", kw, &[line.as_str()]);
+        let hits = table
+            .token_match("kw", "payload done", BoolMode::And, Some(&["kw"][..]))
+            .expect("token_match");
+        assert_eq!(n_rows(&hits), 2, "the line was appended, in both files");
     }
 
     /// On a `pattern` column without positions, a `text_match` phrase is
@@ -5160,24 +5411,39 @@ mod tests {
         assert!(reopened.schema().field_with_name("body").is_ok());
     }
 
-    /// The same purge, against a peer handle that has never served a read.
+    /// The same purge, against a peer handle that has never served a read, on a
+    /// backend that returns no etags.
     ///
     /// Freshness is discovered by re-probing the pointer, and the probe carries
-    /// the etag of the last one read — which only a previous probe sets. So a
-    /// handle built but not yet queried has no etag, and neither does one on a
-    /// backend that omits them. Keying "did we have a pointer?" on that etag
-    /// therefore reads this deletion as "nothing newer to load", and since the
-    /// miss also leaves the etag unset, every later probe repeats it: the
-    /// handle serves the purged table off its in-memory manifest for as long
-    /// as the process lives, and a re-create never reaches it either. The
-    /// pointer's absence is what makes it fatal — not our record of it.
+    /// the etag of the last pointer read. On a backend that omits etags the
+    /// handle holds none, whether it was read by the open or by a probe.
+    /// Keying "did we have a pointer?" on that etag therefore reads this
+    /// deletion as "nothing newer to load", and since the miss also leaves the
+    /// etag unset, every later probe repeats it: the handle serves the purged
+    /// table off its in-memory manifest for as long as the process lives, and
+    /// a re-create never reaches it either. The pointer's absence is what makes
+    /// it fatal — not our record of it.
     #[test]
     fn storage_purged_table_is_not_served_from_a_handle_that_never_read() {
         let dir = tempfile::tempdir().expect("tempdir");
         let uri = dir.path().to_str().expect("utf8 path").to_string();
 
         let writer = connect(&uri).expect("connect writer");
-        let peer = connect(&uri).expect("connect peer");
+        // A window of zero, so the peer's first query probes the pointer: the
+        // open's own read starts a staleness window, inside which a handle
+        // serves its snapshot without probing. Its storage returns no etags,
+        // so it holds none when it probes.
+        let peer = connect_with(
+            &uri,
+            ConnectOptions::new()
+                .with_read_consistency(Consistency::BoundedStaleness(Duration::ZERO))
+                .with_storage_wrapper(|inner| {
+                    let without_etags = FaultStorage::wrap(inner);
+                    without_etags.drop_etags();
+                    without_etags
+                }),
+        )
+        .expect("connect peer");
 
         writer
             .create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
@@ -5189,7 +5455,7 @@ mod tests {
             .expect("append");
 
         // Warm the peer's handle cache *without* querying through it, so no
-        // freshness probe has run and no pointer etag has been recorded.
+        // query has probed the pointer yet.
         peer.open_table("docs").expect("peer opens the table");
 
         writer.drop_table("docs", true).expect("drop_table");
@@ -5847,6 +6113,93 @@ mod tests {
             0,
             "purge must delete every object under the dropped table's location"
         );
+    }
+
+    /// A statement that calls a search function reads no catalog to resolve the
+    /// call, and a table named like a search function still resolves when read
+    /// by name.
+    #[test]
+    fn a_search_function_call_reads_no_catalog() {
+        // A table, and one named `bm25_search`; a peer connection whose
+        // catalog reads fail once the tables are open.
+        //  - a statement calling `bm25_search('docs', ...)` answers, and no
+        //    catalog read was tried;
+        //  - with catalog reads allowed, `SELECT ... FROM bm25_search` reads the
+        //    table of that name, also in a statement that calls the function.
+        // This test pins that a table function's name is not looked up as a table.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let writer = connect(&uri).expect("connect writer");
+        for (name, titles) in [
+            ("docs", &["old one", "charge two"][..]),
+            ("bm25_search", &["a", "b", "c"][..]),
+        ] {
+            writer
+                .create_table(name, schema_id_title(), IndexSpec::new().fts("title"))
+                .expect("create_table")
+                .append(&build_title_batch(titles), None)
+                .expect("append");
+        }
+        let wrappers = Arc::new(Mutex::new(Vec::<Arc<FaultStorage>>::new()));
+        let wrapping = Arc::clone(&wrappers);
+        let peer = connect_with(
+            &uri,
+            ConnectOptions::new().with_storage_wrapper(move |inner| {
+                let wrapped = FaultStorage::wrap(inner);
+                wrapping
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(Arc::clone(&wrapped));
+                wrapped
+            }),
+        )
+        .expect("connect peer");
+        peer.open_table("docs").expect("open docs");
+        let catalogs = wrappers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for storage in &catalogs {
+            storage.fail(FaultOp::Get, CATALOG_PATH, usize::MAX);
+        }
+        let hits = peer
+            .query_sql("SELECT title FROM bm25_search('docs', 'title', 'charge', 10)")
+            .expect("search");
+        assert_eq!(hits.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(
+            catalogs
+                .iter()
+                .map(|storage| storage.fired())
+                .sum::<usize>(),
+            0,
+            "no catalog read"
+        );
+        for storage in &catalogs {
+            storage.clear();
+        }
+        let rows = peer
+            .query_sql("SELECT title FROM bm25_search")
+            .expect("the table named bm25_search");
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        // One statement that reads the table named `bm25_search` and calls the
+        // function of that name: the table is still opened.
+        let both = peer
+            .query_sql(
+                "SELECT (SELECT count(*) FROM bm25_search) AS rows, \
+                 (SELECT count(*) FROM bm25_search('docs', 'title', 'charge', 10)) AS hits",
+            )
+            .expect("the table and the function in one statement");
+        let counts: Vec<i64> = (0..both[0].num_columns())
+            .map(|c| {
+                both[0]
+                    .column(c)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("a count")
+                    .value(0)
+            })
+            .collect();
+        assert_eq!(counts, vec![3, 1]);
     }
 
     /// A purge keeps at most `RECLAIM_CONCURRENCY` deletes in flight, as GC
@@ -6984,6 +7337,149 @@ mod tests {
             stats.rows_materialized, SENSORS as u64,
             "the lookup reads the one superfile whose ids hold the value: {stats:?}"
         );
+    }
+
+    /// Commits of the id table [`id_table`] builds, one superfile each.
+    const ID_COMMITS: usize = 12;
+    /// Bytes of one [`uuid_like`] id.
+    const UUID_BYTES: usize = 36;
+    /// Ids per commit of [`id_table`]: more than a superfile's exact value
+    /// tables can hold (a table stores at least each value's bytes), so the
+    /// ids' superfiles keep only min/max, as a large table's superfiles do.
+    const IDS_PER_COMMIT: usize = VALUE_TABLES_BUDGET_BYTES / UUID_BYTES + 1;
+    /// Distinct values of each middle group of [`id_table`]'s ids: few, so every
+    /// superfile holds every middle piece, as a uuid's version group spreads
+    /// over a large table.
+    const SHARED_PIECES: usize = 3;
+    /// Odd multiplier that scatters [`uuid_like`]'s heads over the whole `u32`
+    /// range (a bijection), so every superfile's min/max spans the ids, as
+    /// random uuids do.
+    const HEAD_SCATTER: u32 = 0x9E37_79B1;
+
+    /// A uuid-shaped id: a unique scattered head and a unique tail around
+    /// middle groups drawn from [`SHARED_PIECES`] values, so it indexes as five
+    /// terms and three of them are in every superfile.
+    fn uuid_like(n: usize) -> String {
+        let piece = n % SHARED_PIECES;
+        let head = (n as u32).wrapping_mul(HEAD_SCATTER);
+        format!("{head:08x}-{piece:04x}-4{piece:03x}-a{piece:03x}-{n:012x}")
+    }
+
+    /// A storage-backed table of [`ID_COMMITS`] superfiles of [`uuid_like`] ids
+    /// in an FTS-indexed `osid` column, and the ids, commit by commit.
+    fn id_table() -> (tempfile::TempDir, Connection, Vec<Vec<String>>) {
+        let (conn, dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "osid",
+            DataType::LargeUtf8,
+            false,
+        )]));
+        let table = conn
+            .create_table("ids", Arc::clone(&schema), IndexSpec::new().fts("osid"))
+            .expect("create");
+        let mut commits = Vec::with_capacity(ID_COMMITS);
+        for commit in 0..ID_COMMITS {
+            let ids: Vec<String> = (0..IDS_PER_COMMIT)
+                .map(|i| uuid_like(commit * IDS_PER_COMMIT + i))
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(LargeStringArray::from(ids.clone()))],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+            commits.push(ids);
+        }
+        (dir, conn, commits)
+    }
+
+    /// The `osid` values a statement returns, sorted.
+    fn osids_of(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut out: Vec<String> = conn
+            .query_sql(sql)
+            .expect("query")
+            .iter()
+            .flat_map(|batch| {
+                let col = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<LargeStringArray>()
+                    .expect("osid is LargeUtf8");
+                (0..col.len())
+                    .map(|i| col.value(i).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// An `IN` list of ids that each split into several terms skips every
+    /// superfile that holds no whole id, though each holds some of the ids'
+    /// pieces: ids the table lacks open no superfile, and ids it holds open
+    /// only the superfiles that hold them. The rows equal those of the same
+    /// list over an expression no index can prune by.
+    #[test]
+    fn an_in_list_of_split_ids_opens_only_the_superfiles_holding_a_whole_id() {
+        let (_dir, conn, commits) = id_table();
+        let in_list = |ids: &[String]| {
+            ids.iter()
+                .map(|id| format!("'{id}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let total = ID_COMMITS * IDS_PER_COMMIT;
+        let table = conn.open_table("ids").expect("open");
+        let reader = table.local_handle().reader().expect("reader");
+        let osid = reader.manifest().field_id("osid").expect("osid column");
+        for entry in reader.manifest().get_all_superfiles() {
+            assert!(
+                entry
+                    .scalar_stats
+                    .get(osid)
+                    .is_none_or(|stats| stats.value_counts.is_none()),
+                "the ids are past the value-table budget: only the term index can skip"
+            );
+        }
+
+        // New ids: the same shared middle pieces, a head and tail no row has.
+        let new: Vec<String> = (total..total + IDS_PER_COMMIT).map(uuid_like).collect();
+        let (rows, stats) = with_op_stats(|| {
+            osids_of(
+                &conn,
+                &format!("SELECT osid FROM ids WHERE osid IN ({})", in_list(&new)),
+            )
+        });
+        assert!(rows.is_empty(), "no new id is stored: {rows:?}");
+        assert_eq!(stats.superfiles_considered, ID_COMMITS as u64, "{stats:?}");
+        assert_eq!(
+            stats.presence_pruning_survived, 0,
+            "no superfile holds a whole new id: {stats:?}"
+        );
+
+        // Stored ids from two commits, mixed with new ones.
+        let mut asked: Vec<String> = new.clone();
+        asked.extend(commits[2].iter().take(3).cloned());
+        asked.extend(commits[9].iter().take(2).cloned());
+        let sql = format!("SELECT osid FROM ids WHERE osid IN ({})", in_list(&asked));
+        let (rows, stats) = with_op_stats(|| osids_of(&conn, &sql));
+        assert_eq!(
+            stats.presence_pruning_survived, 2,
+            "only the two superfiles holding a stored id: {stats:?}"
+        );
+        // The oracle: `concat` hides the column from every prune.
+        let unpruned = osids_of(
+            &conn,
+            &format!(
+                "SELECT osid FROM ids WHERE concat(osid, '') IN ({})",
+                in_list(&asked)
+            ),
+        );
+        let mut expected: Vec<String> = commits[2].iter().take(3).cloned().collect();
+        expected.extend(commits[9].iter().take(2).cloned());
+        expected.sort();
+        assert_eq!(rows, expected);
+        assert_eq!(rows, unpruned);
     }
 
     /// Rows without a value count under a null key, as `GROUP BY` puts them in a null group.

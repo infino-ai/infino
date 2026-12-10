@@ -79,12 +79,18 @@ fn hydrate_with_budget(
     if target_rows == 0 {
         return Err(BuildError::HydrateZeroTargetRows);
     }
-    // Take the writer slot for the whole load, as `append` does. Without a storage
-    // backend a commit has no CAS, so only this slot stops a concurrent commit
-    // from overwriting ours. Released on drop.
-    let _writer = handle.writer()?;
-    // Read the schema once, under the slot, so it can't change mid-load.
+    // Share the writer slot for the whole load, as an append does: each wave
+    // commits beside other appends, through the pointer swap on storage and
+    // a replace of the manifest it read without. Only an exclusive writer
+    // (a schema change) can rename, drop or retype a column, and it waits
+    // for the load. Released on drop.
+    let _writer = handle.append_writer()?;
+    // Read the schema once, under the slot. Every wave commits against it,
+    // as an append does: a column another writer adds meanwhile reads as
+    // null in the hydrated superfiles, and a rename, drop or retype from
+    // another process fails the load with the schema moved.
     let manifest = inner.manifest.load();
+    let built_under = manifest.table_schema();
 
     // Reject an indexed table: hydrate writes empty FTS/vector blobs, so its
     // rows would be invisible to search. Fail loudly, don't drop the index.
@@ -197,7 +203,16 @@ fn hydrate_with_budget(
         }
         let output_stats = op_stats.as_ref().map(|_| commit_output_stats(&batch));
         bridge_on_runtime(
-            persist_superfile_publish_batch_async(inner, batch, CommitListMetadata::empty(), None),
+            persist_superfile_publish_batch_async(
+                inner,
+                batch,
+                CommitListMetadata {
+                    expected_schema_id: Some(built_under.schema_id()),
+                    built_schema: Some(Arc::clone(&built_under)),
+                    ..CommitListMetadata::empty()
+                },
+                None,
+            ),
             &inner.query_runtime(),
         )?;
         // Counted only once the commit lands, as in `append`.
@@ -441,6 +456,7 @@ mod tests {
         StringArray,
     };
     use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
+    use datafusion::prelude::{col, lit};
     use tempfile::TempDir;
 
     use crate::{
@@ -921,12 +937,21 @@ mod tests {
         }
     }
 
-    /// Hydrate holds the writer slot like `append`, so it can't race another writer.
-    ///  - while another writer is held, hydrate fails with `SupertableInUse`.
+    /// Hydrate shares the writer slot like `append`.
+    ///  - beside an append in flight, it runs.
+    ///  - while an exclusive writer is held, it fails with `SupertableInUse`.
     ///  - once that writer drops, hydrate runs, then releases the slot.
     #[test]
-    fn hydrate_takes_the_writer_slot() {
+    fn hydrate_runs_beside_appends_and_not_beside_an_exclusive_writer() {
         let (_dir, _db, table) = table_with(user_schema());
+
+        let in_flight = table.append_writer().expect("append writer");
+        assert_eq!(
+            hydrate(&table, user_schema(), vec![rows_batch(1, 10)], 1_000)
+                .expect("hydrate beside an append"),
+            10
+        );
+        drop(in_flight);
 
         let held = table.writer().expect("writer");
         let err = hydrate(&table, user_schema(), vec![rows_batch(1, 10)], 1_000)
@@ -935,7 +960,7 @@ mod tests {
         drop(held);
 
         let committed =
-            hydrate(&table, user_schema(), vec![rows_batch(1, 10)], 1_000).expect("hydrate");
+            hydrate(&table, user_schema(), vec![rows_batch(11, 20)], 1_000).expect("hydrate");
         assert_eq!(committed, 10);
         table.writer().expect("hydrate released the slot");
     }
@@ -1257,5 +1282,96 @@ mod tests {
             .expect("rename n to num");
 
         assert_eq!(query(&db, "SELECT SUM(num) FROM t"), vec!["5050"]);
+    }
+
+    /// Hydrates three one-chunk waves of [`ints_schema`] into `t`, applying
+    /// `patch` through a second connection, another process's handle, after
+    /// the load has read the table's schema and before its second batch.
+    fn hydrate_while_another_process_applies(
+        patch: SchemaPatch,
+    ) -> (TempDir, Connection, Result<usize, BuildError>) {
+        let (dir, db, table) = table_with(ints_schema());
+        let uri = dir
+            .path()
+            .join("db")
+            .to_str()
+            .expect("utf-8 path")
+            .to_owned();
+        let batches = (0..3).map(move |i| {
+            if i == 1 {
+                connect(&uri)
+                    .expect("connect another process")
+                    .apply_schema("t", &patch, None)
+                    .expect("apply the schema change");
+            }
+            Ok(ints_batch(i * 1_000 + 1, (i + 1) * 1_000))
+        });
+        let slot = as_chunk(&ints_batch(1, 1_000)).slot();
+        let loaded = hydrate_with_budget(
+            &table,
+            &mut RecordBatchIterator::new(batches, ints_schema()),
+            1_000,
+            MANY_CORES,
+            &mut || Some(slot),
+        );
+        (dir, db, loaded)
+    }
+
+    /// Hydrate shares the writer slot with deletes and with other loads on
+    /// the same handle: while it is mid-load, a second load and a delete of
+    /// one of that load's rows both run, and every wave still commits.
+    #[test]
+    fn hydrate_runs_beside_another_load_and_a_delete() {
+        let (_dir, db, table) = table_with(ints_schema());
+        let beside = table.clone();
+        let batches = (0..3).map(move |i| {
+            if i == 1 {
+                hydrate(
+                    &beside,
+                    ints_schema(),
+                    vec![ints_batch(10_001, 10_010)],
+                    1_000,
+                )
+                .expect("a second load beside the first");
+                beside
+                    .delete(col("n").eq(lit(10_001_i64)))
+                    .expect("a delete beside the load");
+            }
+            Ok(ints_batch(i * 1_000 + 1, (i + 1) * 1_000))
+        });
+        let slot = as_chunk(&ints_batch(1, 1_000)).slot();
+        let loaded = hydrate_with_budget(
+            &table,
+            &mut RecordBatchIterator::new(batches, ints_schema()),
+            1_000,
+            MANY_CORES,
+            &mut || Some(slot),
+        )
+        .expect("hydrate");
+        assert_eq!(loaded, 3_000);
+        assert_eq!(query(&db, "SELECT COUNT(*) FROM t"), vec!["3009"]);
+    }
+
+    /// Another process retyping a column mid-load fails the load: its waves
+    /// were built for the column's old type.
+    #[test]
+    fn hydrate_fails_when_another_process_retypes_a_column() {
+        let retype = SchemaPatch::new(vec![FieldPatch::named("n").with_type(DataType::Utf8)]);
+        let (_dir, _db, loaded) = hydrate_while_another_process_applies(retype);
+        let err = loaded.expect_err("a retype mid-load fails it");
+        assert!(matches!(err, BuildError::SchemaMoved { .. }), "got {err:?}");
+    }
+
+    /// Another process adding a nullable column mid-load leaves the load
+    /// running: the loaded rows read the new column as null.
+    #[test]
+    fn hydrate_lands_beside_a_column_another_process_adds() {
+        let add = SchemaPatch::new(vec![FieldPatch::named("extra").with_type(DataType::Utf8)]);
+        let (_dir, db, loaded) = hydrate_while_another_process_applies(add);
+        assert_eq!(loaded.expect("a column added mid-load"), 3_000);
+        assert_eq!(
+            query(&db, "SELECT COUNT(*), COUNT(extra) FROM t"),
+            vec!["3000|0"]
+        );
     }
 }
