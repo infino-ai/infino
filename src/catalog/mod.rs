@@ -5356,17 +5356,18 @@ mod tests {
         assert!(reopened.schema().field_with_name("body").is_ok());
     }
 
-    /// The same purge, against a peer handle that has never served a read.
+    /// The same purge, against a peer handle that has never served a read, on a
+    /// backend that returns no etags.
     ///
     /// Freshness is discovered by re-probing the pointer, and the probe carries
-    /// the etag of the last one read — which only a previous probe sets. So a
-    /// handle built but not yet queried has no etag, and neither does one on a
-    /// backend that omits them. Keying "did we have a pointer?" on that etag
-    /// therefore reads this deletion as "nothing newer to load", and since the
-    /// miss also leaves the etag unset, every later probe repeats it: the
-    /// handle serves the purged table off its in-memory manifest for as long
-    /// as the process lives, and a re-create never reaches it either. The
-    /// pointer's absence is what makes it fatal — not our record of it.
+    /// the etag of the last pointer read. On a backend that omits etags the
+    /// handle holds none, whether it was read by the open or by a probe.
+    /// Keying "did we have a pointer?" on that etag therefore reads this
+    /// deletion as "nothing newer to load", and since the miss also leaves the
+    /// etag unset, every later probe repeats it: the handle serves the purged
+    /// table off its in-memory manifest for as long as the process lives, and
+    /// a re-create never reaches it either. The pointer's absence is what makes
+    /// it fatal — not our record of it.
     #[test]
     fn storage_purged_table_is_not_served_from_a_handle_that_never_read() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5375,11 +5376,17 @@ mod tests {
         let writer = connect(&uri).expect("connect writer");
         // A window of zero, so the peer's first query probes the pointer: the
         // open's own read starts a staleness window, inside which a handle
-        // serves its snapshot without probing.
+        // serves its snapshot without probing. Its storage returns no etags,
+        // so it holds none when it probes.
         let peer = connect_with(
             &uri,
             ConnectOptions::new()
-                .with_read_consistency(Consistency::BoundedStaleness(Duration::ZERO)),
+                .with_read_consistency(Consistency::BoundedStaleness(Duration::ZERO))
+                .with_storage_wrapper(|inner| {
+                    let without_etags = FaultStorage::wrap(inner);
+                    without_etags.drop_etags();
+                    without_etags
+                }),
         )
         .expect("connect peer");
 
