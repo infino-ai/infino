@@ -13,11 +13,13 @@
 //! superfile) pairs, with a directory from column to its rows. A handle
 //! keeps the section's header and decodes a type group the first time a
 //! query asks for a column in it, reading the group's bytes back from the
-//! table's metadata disk cache, where the loader wrote the section; only
-//! a section with no cache to read from keeps its bytes. So an open table
-//! costs each section's header, not its bytes, which at thousands of
-//! columns over thousands of superfiles are most of the manifest's
-//! weight. A bound read out of a group is a slice of the group's arrays,
+//! table's metadata disk cache, where the loader or the commit wrote the
+//! section, or, with no cache, by range from the section's object in
+//! storage. Only a section not yet stored (one a commit has encoded and not
+//! yet published, or one of a table with no storage) keeps its bytes. So an
+//! open table, and one a long ingest keeps committing to, costs each
+//! section's header, not its bytes, which at thousands of columns over
+//! thousands of superfiles are most of the manifest's weight. A bound read out of a group is a slice of the group's arrays,
 //! never a buffer of its own.
 //!
 //! Layout, little-endian:
@@ -59,6 +61,7 @@ use std::{
     },
 };
 
+use arc_swap::ArcSwap;
 use arrow::{
     array::make_comparator,
     buffer::{NullBuffer, OffsetBuffer},
@@ -76,16 +79,20 @@ use thiserror::Error;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::supertable::{
-    manifest::{
-        SuperfileEntry, column_hll,
-        disk_cache::{CachePin, MetadataDiskCache},
-        encoding::stats_ipc_options,
-        hll::{HLL_REGISTERS, HllSketch},
-        list::{ScalarStatsAgg, ScalarValueCounts, held_rows, value_order},
-        part::{ContentHash, PartId},
+use crate::{
+    runtime_bridge::bridge_sync_to_async_send,
+    storage::StorageProvider,
+    supertable::{
+        manifest::{
+            SuperfileEntry, column_hll,
+            disk_cache::{CachePin, MetadataDiskCache},
+            encoding::stats_ipc_options,
+            hll::{HLL_REGISTERS, HllSketch},
+            list::{ScalarStatsAgg, ScalarValueCounts, held_rows, value_order},
+            part::{ContentHash, PartId},
+        },
+        schema::FieldId,
     },
-    schema::FieldId,
 };
 
 /// Storage directory of the sections, beside the parts.
@@ -166,6 +173,11 @@ pub enum SummariesError {
     /// the section was verified.
     #[error("summaries section bytes could not be read back from the metadata cache: {0}")]
     CacheRead(String),
+    /// A group's bytes could not be read back from the section's object in
+    /// storage, or the range read does not hash to what it held when the
+    /// section was stored or verified.
+    #[error("summaries section bytes could not be read back from storage: {0}")]
+    StoredRead(String),
 }
 
 impl SummariesError {
@@ -672,9 +684,9 @@ fn value_counts_of(item: &ArrayRef) -> Option<ScalarValueCounts> {
 
 /// Where a section's group bytes are read from.
 enum GroupSource {
-    /// The whole section, resident: a section parsed from bytes with no
-    /// cache to read them back from (an in-memory table, storage attached
-    /// without a cache directory, a section just encoded by a commit).
+    /// The whole section, resident: a section a commit has just encoded,
+    /// until its object is stored, and a section of a table with no
+    /// storage to read it back from.
     Resident(Bytes),
     /// The section's file in the table's metadata disk cache, under its
     /// content hash: each group is read from it on first use, and the
@@ -685,6 +697,17 @@ enum GroupSource {
     /// statistics.
     Cached {
         pin: CachePin,
+        /// Each group's hash, in group order.
+        group_hashes: Vec<ContentHash>,
+    },
+    /// The section's object in the table's storage, at `uri`: each group is
+    /// fetched by range on first use and checked against its hash, taken
+    /// from the bytes the section was stored or verified with, so the handle
+    /// holds no section bytes. What a handle with no metadata disk cache
+    /// reads a stored section through.
+    Stored {
+        storage: Arc<dyn StorageProvider>,
+        uri: String,
         /// Each group's hash, in group order.
         group_hashes: Vec<ContentHash>,
     },
@@ -704,6 +727,26 @@ impl GroupSource {
                     .map(Bytes::from)
                     .map_err(|error| SummariesError::CacheRead(error.to_string()))
             }
+            Self::Stored {
+                storage,
+                uri,
+                group_hashes,
+            } => {
+                let expected = group_hashes.get(index).ok_or_else(|| {
+                    SummariesError::Malformed(format!("no hash for group {index}"))
+                })?;
+                let (storage, uri) = (Arc::clone(storage), uri.clone());
+                let range = offset as u64..(offset + length) as u64;
+                let bytes =
+                    bridge_sync_to_async_send(async move { storage.get_range(&uri, range).await })
+                        .map_err(|error| SummariesError::StoredRead(error.to_string()))?;
+                if bytes.len() != length || ContentHash::of(&bytes) != *expected {
+                    return Err(SummariesError::StoredRead(format!(
+                        "group {index} does not hold what it held when the section was stored"
+                    )));
+                }
+                Ok(bytes)
+            }
         }
     }
 
@@ -711,7 +754,7 @@ impl GroupSource {
     fn resident_bytes(&self) -> usize {
         match self {
             Self::Resident(bytes) => bytes.len(),
-            Self::Cached { .. } => 0,
+            Self::Cached { .. } | Self::Stored { .. } => 0,
         }
     }
 }
@@ -765,9 +808,11 @@ struct GroupCell {
 }
 
 /// A section, parsed to its directory; groups decode on first use, from
-/// resident bytes or from the metadata disk cache (see [`GroupSource`]).
+/// resident bytes, the metadata disk cache or storage (see
+/// [`GroupSource`]). The source moves from resident bytes to the cache or
+/// storage once the section is stored, while entries share the section.
 pub struct SummariesSection {
-    source: GroupSource,
+    source: ArcSwap<GroupSource>,
     /// The section's length on the wire, which a group range is checked
     /// against.
     len: usize,
@@ -786,7 +831,7 @@ impl fmt::Debug for SummariesSection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SummariesSection")
             .field("len", &self.len)
-            .field("resident_bytes", &self.source.resident_bytes())
+            .field("resident_bytes", &self.source.load().resident_bytes())
             .field("part_id", &self.part_id)
             .field("superfiles", &self.superfile_ids.len())
             .field("directory_entries", &self.directory.len())
@@ -970,17 +1015,43 @@ impl SummariesSection {
         )))
     }
 
-    /// Let go of the resident bytes of a section the loader has just
-    /// written to the cache that `pin` holds it in: the groups read from
-    /// the cache file from here on, as [`Self::open_cached`]'s do, each
-    /// checked against its hash, taken here from the bytes, which were
-    /// verified before they were parsed. The section's groups are not yet
-    /// decoded when the loader calls this, so nothing read from the bytes
-    /// is lost.
+    /// Let go of the resident bytes of a section just written to the cache
+    /// that `pin` holds it in: the groups read from the cache file from here
+    /// on, as [`Self::open_cached`]'s do, each checked against its hash, taken
+    /// here from the bytes, which were verified or encoded here. A group
+    /// decoded before this is kept as decoded.
     ///
     /// Blocking: it hashes the section on the calling thread.
-    pub(crate) fn read_groups_from(&mut self, pin: CachePin) {
-        let GroupSource::Resident(bytes) = &self.source else {
+    pub(crate) fn read_groups_from(&self, pin: CachePin) {
+        self.release(|group_hashes| GroupSource::Cached { pin, group_hashes });
+    }
+
+    /// Let go of the resident bytes of a section whose object is stored at
+    /// `uri` in `storage`: each group is fetched by range from there on
+    /// first use, checked against its hash, taken here from the bytes. For a
+    /// handle with no metadata disk cache to hand the section to.
+    ///
+    /// Blocking: it hashes the section on the calling thread.
+    pub(crate) fn read_groups_from_storage(&self, storage: Arc<dyn StorageProvider>, uri: String) {
+        self.release(|group_hashes| GroupSource::Stored {
+            storage,
+            uri,
+            group_hashes,
+        });
+    }
+
+    /// The section's bytes while it holds them, else `None`.
+    pub(crate) fn held_bytes(&self) -> Option<Bytes> {
+        match self.source.load().as_ref() {
+            GroupSource::Resident(bytes) => Some(bytes.clone()),
+            GroupSource::Cached { .. } | GroupSource::Stored { .. } => None,
+        }
+    }
+
+    /// Replace resident bytes with the source `to` makes from each group's
+    /// hash. A section that holds no bytes is left as it is.
+    fn release(&self, to: impl FnOnce(Vec<ContentHash>) -> GroupSource) {
+        let Some(bytes) = self.held_bytes() else {
             return;
         };
         let group_hashes = self
@@ -988,7 +1059,7 @@ impl SummariesSection {
             .iter()
             .map(|(offset, length)| ContentHash::of(&bytes[*offset..*offset + *length]))
             .collect();
-        self.source = GroupSource::Cached { pin, group_hashes };
+        self.source.store(Arc::new(to(group_hashes)));
     }
 
     fn new(source: GroupSource, len: usize, head: Head) -> Self {
@@ -1000,7 +1071,7 @@ impl SummariesSection {
         } = head;
         let cells = (0..groups.len()).map(|_| GroupCell::default()).collect();
         Self {
-            source,
+            source: ArcSwap::from_pointee(source),
             len,
             part_id,
             superfile_ids,
@@ -1169,7 +1240,7 @@ impl SummariesSection {
     /// from the cache.
     #[cfg(test)]
     pub(crate) fn holds_bytes(&self) -> bool {
-        matches!(self.source, GroupSource::Resident(_))
+        matches!(self.source.load().as_ref(), GroupSource::Resident(_))
     }
 
     /// Bytes resident for this section: its bytes when it holds them, and
@@ -1179,7 +1250,7 @@ impl SummariesSection {
     /// read through the cache costs its header and the groups decoded so
     /// far.
     pub fn resident_bytes(&self) -> usize {
-        self.source.resident_bytes()
+        self.source.load().resident_bytes()
             + self
                 .cells
                 .iter()
@@ -1194,10 +1265,10 @@ impl SummariesSection {
     /// group read as no statistics, since the directory and the group
     /// disagree and neither can be trusted. That is kept, and logged once.
     ///
-    /// A group whose bytes cannot be read back from the cache (the file is
-    /// gone, or does not hold what it held when verified) reads as no
-    /// statistics too, but is not kept: the next read tries again, so a
-    /// handle recovers once the file is back. Logged once per run of
+    /// A group whose bytes cannot be read back from the cache or storage
+    /// (the file or object is gone or unreachable, or does not hold what it
+    /// held when verified) reads as no statistics too, but is not kept: the
+    /// next read tries again, so a handle recovers once it is back. Logged once per run of
     /// failures.
     fn group(&self, index: usize) -> Option<&Group> {
         let cell = self.cells.get(index)?;
@@ -1209,7 +1280,7 @@ impl SummariesSection {
             return decoded.as_ref().ok();
         }
         let (offset, length) = self.groups[index];
-        let bytes = match self.source.read(index, offset, length) {
+        let bytes = match self.source.load_full().read(index, offset, length) {
             Ok(bytes) => bytes,
             Err(error) => {
                 if !cell.read_failed.swap(true, Ordering::AcqRel) {
@@ -2167,7 +2238,7 @@ mod tests {
         let (ids, owned) = two_superfiles();
         let bytes = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
         let (dir, cache, hash) = cache_holding(&bytes).await;
-        let mut section = SummariesSection::parse(Bytes::from(bytes.clone())).expect("parse");
+        let section = SummariesSection::parse(Bytes::from(bytes.clone())).expect("parse");
         section.read_groups_from(cache.pin(hash).expect("cached"));
         assert!(!section.holds_bytes());
         let amount = section
@@ -2242,6 +2313,49 @@ mod tests {
         (real, impostor)
     }
 
+    /// A section whose object is stored, its bytes let go of, reads each
+    /// group back by range and answers as the section parsed whole does. An
+    /// object that changed under it reads as unreadable, never as the other
+    /// object's values.
+    #[tokio::test]
+    async fn a_section_read_back_from_storage_reads_as_one_parsed_whole() {
+        let (real, impostor) = section_and_impostor();
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(crate::storage::LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let uri = summaries_uri(&ContentHash::of(&real));
+        storage
+            .put_overwrite(&uri, Bytes::from(real.clone()))
+            .await
+            .expect("store");
+        let whole = SummariesSection::parse(Bytes::from(real.clone())).expect("parse");
+        let stored = SummariesSection::parse(Bytes::from(real.clone())).expect("parse");
+        stored.read_groups_from_storage(Arc::clone(&storage), uri.clone());
+        assert!(!stored.holds_bytes());
+        assert_eq!(stored.resident_bytes(), 0, "nothing decoded yet");
+        assert_eq!(stored.stat(0, AMOUNT), whole.stat(0, AMOUNT));
+        assert_eq!(stored.stat(1, AMOUNT), whole.stat(1, AMOUNT));
+        assert!(stored.all_groups_readable());
+
+        let changed = SummariesSection::parse(Bytes::from(real.clone())).expect("parse");
+        changed.read_groups_from_storage(Arc::clone(&storage), uri.clone());
+        storage
+            .put_overwrite(&uri, Bytes::from(impostor))
+            .await
+            .expect("overwrite");
+        assert_eq!(
+            changed.stat(0, AMOUNT),
+            None,
+            "not the impostor's statistics"
+        );
+        assert!(changed.has_unreadable_group());
+        assert_eq!(
+            stored.stat(0, AMOUNT),
+            whole.stat(0, AMOUNT),
+            "a decoded group stays"
+        );
+    }
+
     /// The one file of the cache under `dir`.
     fn the_cache_file(dir: &TempDir) -> std::path::PathBuf {
         let mut files: Vec<_> = fs::read_dir(dir.path().join("cache"))
@@ -2263,7 +2377,7 @@ mod tests {
         let opened = SummariesSection::open_cached(&cache, hash)
             .expect("open")
             .expect("cached");
-        let mut parsed = SummariesSection::parse(Bytes::from(real.clone())).expect("parse");
+        let parsed = SummariesSection::parse(Bytes::from(real.clone())).expect("parse");
         parsed.read_groups_from(cache.pin(hash).expect("cached"));
         let impostor_section =
             SummariesSection::parse(Bytes::from(impostor.clone())).expect("parse");

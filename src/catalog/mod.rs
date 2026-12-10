@@ -984,11 +984,11 @@ impl Connection {
                 }
                 // Otherwise the pointer and the list, and nothing of the
                 // parts: an open loads every part and keeps its entries and
-                // summaries sections resident, which at thousands of columns
-                // over thousands of superfiles is gigabytes per table. A
-                // describe is not a reason to pay that — or to hold a
-                // handle — and a describe of every table in a database must
-                // fit in memory whatever the tables' width.
+                // each summaries section's header resident, which grows with
+                // the table's superfiles and columns. A describe is not a
+                // reason to pay that — or to hold a handle — and a describe
+                // of every table in a database must fit in memory whatever
+                // the tables' width.
                 let resolved = self.resolve_table(root, name, "schema")?;
                 let document = bridge_on_runtime(
                     ManifestSnapshot::read_schema_document(resolved.storage.as_ref()),

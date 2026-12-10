@@ -1090,10 +1090,10 @@ impl ManifestSnapshot {
     /// The committed manifest's schema document, from the pointer and the
     /// list alone: no part, summaries section or rollup is read, so a
     /// describe costs the list whatever the table's width and superfile
-    /// count. A load keeps every part's entries and sections resident,
-    /// which at thousands of columns over thousands of superfiles is
-    /// gigabytes per table — far more than a describe of every table in a
-    /// database can hold at once.
+    /// count. A load keeps every part's entries and each summaries
+    /// section's header resident, which grows with the table's superfiles
+    /// and columns — more than a describe of every table in a database can
+    /// hold at once.
     ///
     /// `None` when the list carries no document (written before one was),
     /// for the caller to derive from the creation record as
@@ -1634,7 +1634,7 @@ impl ManifestSnapshot {
         // Step 4: conditional pointer write — the visibility
         // barrier. Until this succeeds, no reader sees the new
         // manifest version.
-        match write_pointer(storage, &pointer, expected_prev_etag)
+        let published = match write_pointer(storage, &pointer, expected_prev_etag)
             .instrument(detail_span!("manifest.write_pointer"))
             .await
         {
@@ -1646,6 +1646,76 @@ impl ManifestSnapshot {
             Err(error) => {
                 let tokened = list_to_write.idempotency.recorded_in(pointer.manifest_id);
                 settle_pointer_write(storage, &pointer, expected_prev_etag, tokened, error).await
+            }
+        };
+        published?;
+        self.release_stored_sections(parts_to_write).await;
+        Ok(())
+    }
+
+    /// Let this snapshot's summaries sections that `stored` just stored go
+    /// of their bytes, now the commit naming them is published: a commit
+    /// encodes each section it writes and holds it whole until here. From
+    /// here on its groups are read back from the metadata disk cache, or by
+    /// range from storage, as a loaded section's are, so a handle that keeps
+    /// committing holds each section's header, not its bytes.
+    ///
+    /// The commit is published whatever this does: a section it could not
+    /// let go of keeps its bytes, which reads the same, after a warning.
+    async fn release_stored_sections(&self, stored: &[(String, Bytes)]) {
+        let Some(loader) = &self.loader else {
+            return;
+        };
+        let stored: HashSet<&str> = stored
+            .iter()
+            .map(|(uri, _)| uri.as_str())
+            .filter(|uri| uri.starts_with(summaries::MANIFEST_SUMMARIES_DIR))
+            .collect();
+        if stored.is_empty() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let held: Vec<(Arc<SummariesSection>, Bytes)> = self
+            .superfile_list
+            .superfiles
+            .iter()
+            .filter_map(|entry| match &entry.scalar_stats {
+                ScalarStats::Section { section, .. } if seen.insert(Arc::as_ptr(section)) => {
+                    section
+                        .held_bytes()
+                        .map(|bytes| (Arc::clone(section), bytes))
+                }
+                _ => None,
+            })
+            .collect();
+        for (section, bytes) in held {
+            let hash = match summaries_task({
+                let bytes = bytes.clone();
+                move || Ok(ContentHash::of(&bytes))
+            })
+            .await
+            {
+                Ok(hash) => hash,
+                Err(error) => {
+                    warn!(%error, "a stored summaries section keeps its bytes");
+                    continue;
+                }
+            };
+            let uri = summaries_uri(&hash);
+            if !stored.contains(uri.as_str()) {
+                continue;
+            }
+            if let Err(error) = release_section(
+                section,
+                hash,
+                bytes,
+                &uri,
+                &loader.storage,
+                loader.metadata_disk_cache.as_ref(),
+            )
+            .await
+            {
+                warn!(%error, %uri, "a stored summaries section keeps its bytes");
             }
         }
     }
@@ -4007,9 +4077,11 @@ impl ManifestPartLoader {
     /// that is not the section (a crash left it torn) is removed and the
     /// section fetched from storage. A section from storage is verified and
     /// parsed whole, off the runtime as a part is, then handed to the cache
-    /// and read from there too; only when the cache cannot take it does the
-    /// section keep its bytes. Either way the section pins its cache file,
-    /// so no other occupant of the cache evicts it while the section lives.
+    /// and read from there too; with no cache, or one that cannot take it,
+    /// its groups are read back by range from the object in storage, so the
+    /// handle holds none of its bytes either way. A section in the cache
+    /// pins its cache file, so no other occupant of the cache evicts it
+    /// while the section lives.
     async fn load_summaries(
         &self,
         reference: &SummariesRef,
@@ -4025,19 +4097,19 @@ impl ManifestPartLoader {
             .get(&reference.uri)
             .await
             .map_err(ManifestLoadError::Storage)?;
-        let mut section =
+        let section =
             parse_summaries_off_thread(bytes.clone(), Some(reference.content_hash)).await?;
-        if let Some(cache) = &self.metadata_disk_cache
-            && cache.put(reference.content_hash, bytes).await
-            && let Some(pin) = cache.pin(reference.content_hash)
-        {
-            section = summaries_task(move || {
-                section.read_groups_from(pin);
-                Ok(section)
-            })
-            .await?;
-        }
-        Ok(Arc::new(section))
+        let section = Arc::new(section);
+        release_section(
+            Arc::clone(&section),
+            reference.content_hash,
+            bytes,
+            &reference.uri,
+            &self.storage,
+            self.metadata_disk_cache.as_ref(),
+        )
+        .await?;
+        Ok(section)
     }
 }
 
@@ -4201,6 +4273,36 @@ where
             format!("section task failed: {join_error}"),
         ))),
     }
+}
+
+/// Let `section`, whose `bytes` hash to `hash` and are stored at `uri` in
+/// `storage`, go of them: handed to the metadata disk cache and read back
+/// from there when one is attached and takes it, else read back by range
+/// from `uri`. The group hashes are taken off the runtime.
+async fn release_section(
+    section: Arc<SummariesSection>,
+    hash: ContentHash,
+    bytes: Bytes,
+    uri: &str,
+    storage: &Arc<dyn StorageProvider>,
+    cache: Option<&Arc<MetadataDiskCache>>,
+) -> Result<(), ManifestLoadError> {
+    if let Some(cache) = cache
+        && cache.put(hash, bytes).await
+        && let Some(pin) = cache.pin(hash)
+    {
+        return summaries_task(move || {
+            section.read_groups_from(pin);
+            Ok(())
+        })
+        .await;
+    }
+    let (storage, uri) = (Arc::clone(storage), uri.to_owned());
+    summaries_task(move || {
+        section.read_groups_from_storage(storage, uri);
+        Ok(())
+    })
+    .await
 }
 
 /// Read into `list`'s entries the rollups that live in objects of their own
