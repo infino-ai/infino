@@ -1866,6 +1866,10 @@ impl ExactFilter {
                 let (children, exact) = read_children(children, has_positions);
                 (ExactFilter::Or(children), exact)
             }
+            // Built only over a tree already read without positions and
+            // still exact (the provider's `exact_conjuncts`): a superset
+            // under a `NOT` would take out rows that hold.
+            ExactFilter::Not(child) => (ExactFilter::Not(child), true),
             leaf => (leaf, true),
         }
     }
@@ -2001,14 +2005,23 @@ fn exact_keyword_equality(
 ///
 /// Leaves combine row by row ([`Self::rows`]). A NULL holds no term, so
 /// every leaf reads it as false, which matches SQL only while there is no
-/// `NOT` above it, so `NOT` is never exact. For the same reason a leaf gives
-/// no rows for a file that holds none of its column.
+/// `NOT` above it. For the same reason a leaf gives no rows for a file that
+/// holds none of its column.
+///
+/// A `NOT` is exact in one place only: as a conjunct of an `AND` beside a
+/// positive conjunct whose leaves are all on the one column the negated
+/// tree's leaves are on ([`negation_covered`]). A row the positive conjunct
+/// holds for has a value in that column, so the negated tree is true or
+/// false there, never NULL, and the `AND` is the positive rows less the
+/// negated ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExactFilter {
     Contains(ExactContains),
     Text(ExactText),
     And(Vec<ExactFilter>),
     Or(Vec<ExactFilter>),
+    /// A negated tree, only ever a conjunct of an `AND` (see above).
+    Not(Box<ExactFilter>),
 }
 
 impl ExactFilter {
@@ -2041,8 +2054,24 @@ impl ExactFilter {
                     child.for_each_leaf(f);
                 }
             }
+            ExactFilter::Not(child) => child.for_each_leaf(f),
             leaf => f(leaf),
         }
+    }
+
+    /// The columns the tree's leaves read, each once.
+    pub(crate) fn columns(&self) -> HashSet<&str> {
+        let mut out = HashSet::new();
+        self.for_each_leaf(&mut |leaf| match leaf {
+            ExactFilter::Contains(contains) => {
+                out.insert(contains.column.as_str());
+            }
+            ExactFilter::Text(text) => {
+                out.insert(text.column.as_str());
+            }
+            _ => {}
+        });
+        out
     }
 
     /// The tree's rows in one superfile, from each leaf's (`leaf_rows`,
@@ -2062,8 +2091,26 @@ impl ExactFilter {
             ExactFilter::Text(text) => text_rows(text),
             ExactFilter::And(children) => combine_rows(children, leaf_rows, text_rows, true),
             ExactFilter::Or(children) => combine_rows(children, leaf_rows, text_rows, false),
+            // Only ever a conjunct, which `combine_rows` subtracts: alone it
+            // would need every row of the superfile.
+            ExactFilter::Not(_) => unreachable!("a negation is only ever a conjunct of an AND"),
         }
     }
+}
+
+/// Whether `negated`, the tree under a `NOT` conjunct, may stand beside
+/// `positives`, the other conjuncts of its `AND`: its leaves are all on one
+/// column, and some positive conjunct's leaves are all on that column too,
+/// so every row the `AND` can hold for has a value there (see
+/// [`ExactFilter`]).
+pub(crate) fn negation_covered(negated: &ExactFilter, positives: &[&ExactFilter]) -> bool {
+    let columns = negated.columns();
+    let [column] = columns.iter().collect::<Vec<_>>()[..] else {
+        return false;
+    };
+    positives.iter().any(|positive| {
+        !matches!(positive, ExactFilter::Not(_)) && positive.columns() == HashSet::from([*column])
+    })
 }
 
 /// [`ExactFilter::rows`] of an `AND` (`and`) or an `OR` of `children`.
@@ -2075,7 +2122,18 @@ fn combine_rows(
 ) -> ContainsRows {
     let mut proven: Option<RoaringBitmap> = None;
     let mut admitted: Option<RoaringBitmap> = None;
+    // A negated conjunct's rows, subtracted once the positive ones are in:
+    // a row is proven only if no doubtful negated row could take it out,
+    // and admitted unless a proven negated row does.
+    let mut negated_proven = RoaringBitmap::new();
+    let mut negated_admitted = RoaringBitmap::new();
     for child in children {
+        if let ExactFilter::Not(negated) = child {
+            let rows = negated.rows(leaf_rows, text_rows);
+            negated_admitted |= &rows.proven | &rows.doubtful;
+            negated_proven |= rows.proven;
+            continue;
+        }
         let rows = child.rows(leaf_rows, text_rows);
         let child_admitted = &rows.proven | &rows.doubtful;
         let merge = |acc: Option<RoaringBitmap>, next: RoaringBitmap| match acc {
@@ -2086,8 +2144,11 @@ fn combine_rows(
         proven = Some(merge(proven, rows.proven));
         admitted = Some(merge(admitted, child_admitted));
     }
-    let proven = proven.unwrap_or_default();
-    let mut doubtful = admitted.unwrap_or_default();
+    let mut proven = proven.unwrap_or_default();
+    let mut admitted = admitted.unwrap_or_default();
+    proven -= &negated_admitted;
+    admitted -= &negated_proven;
+    let mut doubtful = admitted;
     doubtful -= &proven;
     ContainsRows { proven, doubtful }
 }
@@ -3667,6 +3728,50 @@ mod tests {
                 .rows(&leaf_rows, &|_| ContainsRows::default()),
             rows(&[1, 2], &[3])
         );
+    }
+
+    #[test]
+    fn a_negated_conjunct_takes_out_what_it_proves_and_doubts_what_it_doubts() {
+        let rows = |proven: &[u32], doubtful: &[u32]| ContainsRows {
+            proven: proven.iter().copied().collect(),
+            doubtful: doubtful.iter().copied().collect(),
+        };
+        // a: proves 1 2 3, doubts 4 5; b: proves 2, doubts 3 4.
+        let leaf_rows = |leaf: &ExactContains| match leaf.needle.as_str() {
+            "a" => rows(&[1, 2, 3], &[4, 5]),
+            "b" => rows(&[2], &[3, 4]),
+            other => panic!("no leaf {other}"),
+        };
+        let (a, b) = (leaf("title", "a"), leaf("title", "b"));
+        // a AND NOT b: proven where a is and b cannot be (1); admitted where a
+        // may be and b is not proven (1 3 4 5), so 3 4 5 are doubtful.
+        assert_eq!(
+            ExactFilter::And(vec![a, ExactFilter::Not(Box::new(b))])
+                .rows(&leaf_rows, &|_| ContainsRows::default()),
+            rows(&[1], &[3, 4, 5])
+        );
+    }
+
+    #[test]
+    fn a_negation_is_covered_only_by_a_positive_conjunct_on_its_one_column() {
+        let (a, b, c) = (leaf("title", "a"), leaf("title", "b"), leaf("body", "c"));
+        let not = |tree: &ExactFilter| ExactFilter::Not(Box::new(tree.clone()));
+        let either = ExactFilter::Or(vec![a.clone(), c.clone()]);
+        assert!(negation_covered(&b, &[&a]), "same column");
+        assert!(!negation_covered(&b, &[&c]), "another column");
+        assert!(
+            !negation_covered(&b, &[&either]),
+            "a partner reaching two columns"
+        );
+        assert!(
+            !negation_covered(&ExactFilter::Or(vec![b.clone(), c.clone()]), &[&a]),
+            "a negated tree on two columns"
+        );
+        assert!(
+            !negation_covered(&b, &[&not(&a)]),
+            "another negation is no partner"
+        );
+        assert!(!negation_covered(&b, &[]), "no partner");
     }
 
     /// The range-indexed column in [`titled_superfile`].

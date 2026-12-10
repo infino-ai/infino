@@ -143,7 +143,7 @@ use crate::{
             candidate::{
                 CandidatePlan, ExactContains, ExactFilter, ExactText, PoolFile, RangeColumns,
                 Resolved, SelectionGate, TermMemos, exact_filter, exact_range, like_prune_leaves,
-                single_range,
+                negation_covered, single_range,
             },
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
@@ -1233,6 +1233,49 @@ impl SupertableProvider {
         }
         let positional = self.positional_columns();
         Some(exact.read_without_positions(&|column| positional.contains(column)))
+    }
+
+    /// Each of `filters` (the conjuncts of one `WHERE`) as [`Self::exact_conjunct`]
+    /// reads it, and a `NOT` of an exact tree as an exact conjunct when a positive
+    /// exact conjunct covers its column ([`negation_covered`]): the scan then
+    /// subtracts its rows. The one classification
+    /// [`supports_filters_pushdown`](TableProvider::supports_filters_pushdown)
+    /// and [`scan`](TableProvider::scan) share.
+    fn exact_conjuncts<'e>(
+        &self,
+        filters: impl IntoIterator<Item = &'e Expr>,
+        fts_cols: &HashSet<&str>,
+    ) -> Vec<Option<(ExactFilter, bool)>> {
+        let filters: Vec<&Expr> = filters.into_iter().collect();
+        let mut out: Vec<Option<(ExactFilter, bool)>> = filters
+            .iter()
+            .map(|filter| self.exact_conjunct(filter, fts_cols))
+            .collect();
+        let negated: Vec<(usize, ExactFilter)> = filters
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| out[*at].is_none())
+            .filter_map(|(at, filter)| match filter {
+                Expr::Not(inner) => match self.exact_conjunct(inner, fts_cols)? {
+                    (tree, true) => Some((at, tree)),
+                    (_, false) => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let positives: Vec<ExactFilter> = out
+            .iter()
+            .flatten()
+            .filter(|(_, exact)| *exact)
+            .map(|(tree, _)| tree.clone())
+            .collect();
+        let positives: Vec<&ExactFilter> = positives.iter().collect();
+        for (at, tree) in negated {
+            if negation_covered(&tree, &positives) {
+                out[at] = Some((ExactFilter::Not(Box::new(tree)), true));
+            }
+        }
+        out
     }
 
     fn positional_columns(&self) -> HashSet<String> {
@@ -3061,7 +3104,7 @@ impl ExactCheck {
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>()?,
-            ExactFilter::And(_) | ExactFilter::Text(_) => return None,
+            ExactFilter::And(_) | ExactFilter::Text(_) | ExactFilter::Not(_) => return None,
         };
         leaves.iter().all(|leaf| leaf.whole).then_some(leaves)
     }
@@ -3229,12 +3272,10 @@ impl TableProvider for SupertableProvider {
             return Ok(vec![TableProviderFilterPushDown::Exact; filters.len()]);
         }
         let fts_cols = self.fts_cols_set();
-        let text: Vec<Option<bool>> = filters
-            .iter()
-            .map(|filter| {
-                self.exact_conjunct(filter, &fts_cols)
-                    .map(|(_, exact)| exact)
-            })
+        let text: Vec<Option<bool>> = self
+            .exact_conjuncts(filters.iter().copied(), &fts_cols)
+            .into_iter()
+            .map(|conjunct| conjunct.map(|(_, exact)| exact))
             .collect();
         let ranges = self.exact_ranges(filters.iter().copied(), text.iter().any(Option::is_some));
         Ok(text
@@ -3434,10 +3475,7 @@ impl TableProvider for SupertableProvider {
         // A conjunct the scan only narrows is checked again above it, so the scan
         // must not stop at the LIMIT.
         let mut every_exact = true;
-        let text: Vec<Option<(ExactFilter, bool)>> = filters
-            .iter()
-            .map(|filter| self.exact_conjunct(filter, &fts_cols))
-            .collect();
+        let text: Vec<Option<(ExactFilter, bool)>> = self.exact_conjuncts(filters, &fts_cols);
         let ranges = self.exact_ranges(filters.iter(), text.iter().any(Option::is_some));
         let mut exact_ranges = Vec::new();
         for ((filter, text), range) in filters.iter().zip(text).zip(ranges) {
@@ -5329,6 +5367,7 @@ pub(crate) mod tests {
     use arrow_array::{
         Array, Date32Array, Float32Array, Float64Array, Int64Array, LargeStringArray, RecordBatch,
         RecordBatchIterator, StringArray, TimestampNanosecondArray, TimestampSecondArray,
+        cast::AsArray,
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use datafusion::{
@@ -8997,6 +9036,136 @@ pub(crate) mod tests {
                 "{in_flight} in flight"
             );
         }
+    }
+
+    /// The negation tests' rows, `(title, tag)`: titles holding `error`,
+    /// `cache`, both or neither, and NULLs in both columns, so a negated tag
+    /// meets NULL tags.
+    const NEGATION_ROWS: [(Option<&str>, Option<&str>); 8] = [
+        (Some("error cache miss"), Some("x")),
+        (Some("error timeout"), Some("x")),
+        (Some("error timeout again"), None),
+        (Some("cache warm"), Some("y")),
+        (None, Some("x")),
+        (Some("error late"), Some("y")),
+        (Some("ok"), None),
+        (Some("error cache cold"), None),
+    ];
+
+    /// A table of [`NEGATION_ROWS`], `title` and `tag` full-text indexed, written
+    /// as two files.
+    fn negation_table(dir: &TempDir) -> Supertable {
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, true),
+            Field::new("tag", DataType::LargeUtf8, true),
+        ]));
+        let options = SupertableOptions::new(
+            Arc::clone(&schema),
+            vec![FtsConfig::new("title"), FtsConfig::new("tag")],
+            vec![],
+        )
+        .expect("options")
+        .with_storage(storage);
+        let st = Supertable::create(options).expect("create");
+        for half in NEGATION_ROWS.chunks(NEGATION_ROWS.len() / 2) {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(
+                        half.iter().map(|(title, _)| *title).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(LargeStringArray::from(
+                        half.iter().map(|(_, tag)| *tag).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            let mut w = st.writer().expect("writer");
+            w.append(&batch).expect("append");
+            w.commit().expect("commit");
+        }
+        st
+    }
+
+    /// The one count `sql` answers, and whether its plan keeps a `FilterExec`.
+    fn count_and_filtered(reader: &SupertableReader, sql: &str) -> (i64, bool) {
+        let count = reader.query_sql(sql).expect("count")[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count")
+            .value(0);
+        let plan = reader
+            .query_sql(&format!("EXPLAIN {sql}"))
+            .expect("explain");
+        let filtered = plan.iter().any(|batch| {
+            let lines = batch.column(1).as_string::<i32>();
+            (0..lines.len()).any(|i| lines.value(i).contains("FilterExec"))
+        });
+        (count, filtered)
+    }
+
+    #[test]
+    fn a_negated_text_match_on_the_matched_column_is_answered_from_the_postings() {
+        // `error` and not `cache` on one column, over two files, before and
+        // after a delete.
+        //  - the count is the rows holding one and not the other;
+        //  - the scan answers it whole: no `FilterExec` above it.
+        // This test pins the negation as a postings difference.
+        let dir = TempDir::new().expect("tempdir");
+        let st = negation_table(&dir);
+        let sql = "SELECT count(*) FROM supertable \
+                   WHERE text_match(title, 'error') AND NOT text_match(title, 'cache')";
+        let expected = |rows: &[(Option<&str>, Option<&str>)]| {
+            rows.iter()
+                .filter(|(title, _)| {
+                    title.is_some_and(|t| t.contains("error") && !t.contains("cache"))
+                })
+                .count() as i64
+        };
+        assert_eq!(
+            count_and_filtered(&st.reader().expect("reader"), sql),
+            (expected(&NEGATION_ROWS), false)
+        );
+        st.delete(col("title").eq(lit("error late")))
+            .expect("delete");
+        let kept: Vec<_> = NEGATION_ROWS
+            .into_iter()
+            .filter(|(title, _)| *title != Some("error late"))
+            .collect();
+        assert_eq!(
+            count_and_filtered(&st.reader().expect("reader"), sql),
+            (expected(&kept), false)
+        );
+    }
+
+    #[test]
+    fn a_negated_text_match_on_another_column_is_checked_row_by_row() {
+        // `error` in the title and not `x` in the tag, where some tags are
+        // NULL.
+        //  - a NULL tag makes the negation NULL, so its row is not counted;
+        //  - the negation stays a `FilterExec`: no conjunct proves the tag
+        //    non-NULL.
+        // This test pins that a negation is exact only on a column its partner
+        // proves holds a value.
+        let dir = TempDir::new().expect("tempdir");
+        let st = negation_table(&dir);
+        let expected = NEGATION_ROWS
+            .iter()
+            .filter(|(title, tag)| {
+                title.is_some_and(|t| t.contains("error")) && tag.is_some_and(|t| t != "x")
+            })
+            .count() as i64;
+        assert_eq!(
+            count_and_filtered(
+                &st.reader().expect("reader"),
+                "SELECT count(*) FROM supertable \
+                 WHERE text_match(title, 'error') AND NOT text_match(tag, 'x')"
+            ),
+            (expected, true)
+        );
     }
 
     /// Rows in the overlap test's file: enough distinct words that its index, and the page index
