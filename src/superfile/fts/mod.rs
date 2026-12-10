@@ -15,3 +15,4 @@ pub(crate) mod short;
 pub(crate) mod sorted_merge;
 pub(crate) mod term_table;
 pub mod tokenize;
+pub(crate) mod word_pattern;

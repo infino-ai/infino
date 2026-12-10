@@ -31,6 +31,7 @@ use crate::{
         fts::{
             posting::BLOCK_LEN,
             tokenize::{MAX_TOKEN_CHARS, Phrase, SPLIT_BY_NON_ALPHA_TOKENIZER, STANDARD_TOKENIZER},
+            word_pattern::WordPattern,
         },
         id_space::{FtsDocId, row_bitmap},
     },
@@ -104,6 +105,9 @@ pub(crate) enum TermPattern<'a> {
     Suffix(&'a str),
     /// Terms containing the text: both ends may sit mid-term (`'%abc%'`).
     Contains(&'a str),
+    /// Terms a word pattern matches inside, read as their lowercase (see
+    /// [`WordPattern`]).
+    Words(&'a WordPattern),
 }
 
 /// How much of the dictionary a pattern has to see.
@@ -124,6 +128,8 @@ impl TermPattern<'_> {
             | TermPattern::Prefix(text)
             | TermPattern::Suffix(text)
             | TermPattern::Contains(text) => text,
+            // A word pattern has no literal text: it is matched in the full walk.
+            TermPattern::Words(_) => "",
         }
     }
 
@@ -138,7 +144,7 @@ impl TermPattern<'_> {
             TermPattern::Exact(_) => Walk::None,
             TermPattern::Prefix(_) if long_s => Walk::Full,
             TermPattern::Prefix(_) => Walk::Subtree,
-            TermPattern::Suffix(_) | TermPattern::Contains(_) => Walk::Full,
+            TermPattern::Suffix(_) | TermPattern::Contains(_) | TermPattern::Words(_) => Walk::Full,
         }
     }
 
@@ -150,6 +156,7 @@ impl TermPattern<'_> {
             TermPattern::Prefix(text) => term.starts_with(text),
             TermPattern::Suffix(text) => term.ends_with(text),
             TermPattern::Contains(text) => term.contains(text),
+            TermPattern::Words(pattern) => pattern.matches_term(term),
         }
     }
 
@@ -159,11 +166,17 @@ impl TermPattern<'_> {
     /// mid-term can: a token closed on the left starts a word, a word's
     /// first piece is the full cut length, and a pattern token is shorter
     /// than that, so it ends before the first cut.
+    ///
+    /// A word pattern admits every piece of the cut length: a match may run
+    /// across the cut, and the piece after it starts mid-word, where a word
+    /// pattern bounded on the left must not match. Its rows are all checked
+    /// (see [`FtsReader::word_rows`]).
     fn crosses_cut(&self, term: &str, view: &str) -> bool {
         match self {
             TermPattern::Suffix(text) | TermPattern::Contains(text) => {
                 straddles_cut(term, view, text)
             }
+            TermPattern::Words(_) => is_cut_length(term),
             TermPattern::Exact(_) | TermPattern::Prefix(_) => false,
         }
     }
@@ -178,9 +191,18 @@ impl TermPattern<'_> {
     /// that first. It flags a term holding the mark anywhere, and every
     /// piece of the cut length: a caller checks those rows' text, which
     /// costs work, never a row.
-    fn doubtful_cover(&self, term: &str) -> bool {
-        self.text().ends_with(DOTTED_I_BASE)
-            && (term.contains(COMBINING_DOT_ABOVE) || is_cut_length(term))
+    ///
+    /// A word pattern reads each term as its lowercase, so the dotted capital
+    /// I is no exception there; a piece of the cut length is (see
+    /// [`Self::crosses_cut`]).
+    fn doubtful_cover(&self, term: &str, fold: bool) -> bool {
+        match self {
+            TermPattern::Words(_) => is_cut_length(term),
+            _ => {
+                fold && self.text().ends_with(DOTTED_I_BASE)
+                    && (term.contains(COMBINING_DOT_ABOVE) || is_cut_length(term))
+            }
+        }
     }
 }
 
@@ -237,6 +259,7 @@ enum OwnedPattern {
     Prefix(String),
     Suffix(String),
     Contains(String),
+    Words(WordPattern),
 }
 
 impl OwnedPattern {
@@ -246,6 +269,7 @@ impl OwnedPattern {
             OwnedPattern::Prefix(text) => TermPattern::Prefix(text),
             OwnedPattern::Suffix(text) => TermPattern::Suffix(text),
             OwnedPattern::Contains(text) => TermPattern::Contains(text),
+            OwnedPattern::Words(pattern) => TermPattern::Words(pattern),
         }
     }
 }
@@ -257,6 +281,7 @@ impl TermPattern<'_> {
             TermPattern::Prefix(text) => OwnedPattern::Prefix(text.to_owned()),
             TermPattern::Suffix(text) => OwnedPattern::Suffix(text.to_owned()),
             TermPattern::Contains(text) => OwnedPattern::Contains(text.to_owned()),
+            TermPattern::Words(pattern) => OwnedPattern::Words(pattern.clone()),
         }
     }
 }
@@ -588,17 +613,60 @@ impl FtsReader {
                 expected: STANDARD_TOKENIZER,
             });
         }
-        let mut work = MatchWork::default();
-        if needles.is_empty() {
-            return Ok((Vec::new(), work));
-        }
-        let dict_bytes = self.dict_bytes_async().await?;
-        work.planned_ranges += 1;
-        let owned_column = column.to_owned();
-        let patterns: Vec<OwnedPattern> = needles
+        let patterns = needles
             .iter()
             .map(|needle| OwnedPattern::Contains((*needle).to_owned()))
             .collect();
+        self.walked_rows(column_id, patterns, pool, budget).await
+    }
+
+    /// For each of `patterns`, the Parquet rows of `column` holding a term the
+    /// pattern matches (see [`WordPattern`]): `regexp_like(lower(column),
+    /// pattern)`, answered from the dictionary. Every row holding a piece of the
+    /// tokenizer's cut length comes back doubtful, as a match may cross the
+    /// cut there; any other row is proven. Charged to `budget` and run on
+    /// `pool` as [`Self::contains_rows`] is.
+    ///
+    /// Errors with `FtsError::UnknownColumn` when `column` is not FTS-indexed
+    /// here, and with `FtsError::ExactNeedsAnalyzer` when this superfile
+    /// indexed it with another analyzer than `split_by_non_alpha`.
+    pub(crate) async fn word_rows(
+        &self,
+        column: &str,
+        patterns: &[&WordPattern],
+        pool: Option<&ThreadPool>,
+        budget: Option<&Arc<ConnectionMemoryBudget>>,
+    ) -> Result<(Vec<ContainsRows>, MatchWork), FtsError> {
+        self.ensure_analyzer(column, SPLIT_BY_NON_ALPHA_TOKENIZER)?;
+        let column_id = self.resolve_column_id(column)?;
+        let patterns = patterns
+            .iter()
+            .map(|pattern| OwnedPattern::Words((*pattern).clone()))
+            .collect();
+        self.walked_rows(column_id, patterns, pool, budget).await
+    }
+
+    /// The rows of each of `patterns` (all [`OwnedPattern::Contains`] or all
+    /// [`OwnedPattern::Words`]) over column `column_id`, from one full walk of
+    /// the dictionary and the unions of the terms it keeps. A `Contains` row a
+    /// covered term proves is proven; a `Words` row holding a doubtful term (a
+    /// piece of the cut length) is doubtful even where another term proves it.
+    async fn walked_rows(
+        &self,
+        column_id: u32,
+        patterns: Vec<OwnedPattern>,
+        pool: Option<&ThreadPool>,
+        budget: Option<&Arc<ConnectionMemoryBudget>>,
+    ) -> Result<(Vec<ContainsRows>, MatchWork), FtsError> {
+        let col = &self.columns[column_id as usize];
+        let mut work = MatchWork::default();
+        if patterns.is_empty() {
+            return Ok((Vec::new(), work));
+        }
+        let words = matches!(patterns.first(), Some(OwnedPattern::Words(_)));
+        let dict_bytes = self.dict_bytes_async().await?;
+        work.planned_ranges += 1;
+        let owned_column = col.name.clone();
         let walks = vec![Walk::Full; patterns.len()];
         // The values the walk keeps are charged as it admits them.
         let charge = budget.map(ValueCharge::new).transpose()?;
@@ -623,15 +691,19 @@ impl FtsReader {
         work.kernel_cpu_ns += walk_ns;
         // The charge is held until every needle's rows are unioned.
         let (walked, _values) = walked?;
-        let mut out = Vec::with_capacity(needles.len());
+        let mut out = Vec::with_capacity(walked.len());
         for walked in walked {
-            let proven = self
+            let mut proven = self
                 .union_rows(col, walked.proven, pool, budget, &mut work)
                 .await?;
             let mut doubtful = self
                 .union_rows(col, walked.doubtful, pool, budget, &mut work)
                 .await?;
-            doubtful -= &proven;
+            if words {
+                proven -= &doubtful;
+            } else {
+                doubtful -= &proven;
+            }
             out.push(ContainsRows { proven, doubtful });
         }
         Ok((out, work))
@@ -964,7 +1036,7 @@ fn walk_dictionary(
             full.retain(|&i| {
                 let pattern = patterns[i].borrow();
                 let doubtful = if pattern.covers(&view) {
-                    fold && pattern.doubtful_cover(term)
+                    pattern.doubtful_cover(term, fold)
                 } else if pattern.crosses_cut(term, &view) {
                     true
                 } else {

@@ -81,7 +81,7 @@ use datafusion::{
     error::{DataFusionError, Result as DfResult},
     execution::{context::ExecutionProps, object_store::ObjectStoreUrl},
     logical_expr::{
-        Expr, Operator, TableProviderFilterPushDown, TableType,
+        BinaryExpr, Expr, Like, Operator, TableProviderFilterPushDown, TableType,
         utils::{conjunction, split_binary, split_conjunction},
     },
     object_store::path::Path as ObjPath,
@@ -128,6 +128,7 @@ use crate::{
         fts::{
             reader::{BoolMode, ContainsRows, MatchWork, QueryDict},
             tokenize::{STANDARD_TOKENIZER, Tokenizer, unique_tokens},
+            word_pattern::WordPattern,
         },
         reader::ScanShape,
     },
@@ -142,9 +143,9 @@ use crate::{
         query::{
             SuperfileHit,
             candidate::{
-                CandidatePlan, ExactContains, ExactFilter, ExactText, PoolFile, RangeColumns,
-                Resolved, SelectionGate, TermMemos, exact_filter, exact_range, like_prune_leaves,
-                negation_covered, single_range,
+                CandidatePlan, ExactContains, ExactFilter, ExactText, LeafKind, PoolFile,
+                RangeColumns, Resolved, SelectionGate, TermMemos, exact_filter, exact_range,
+                like_prune_leaves, negation_covered, single_range,
             },
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
@@ -1194,7 +1195,7 @@ impl SupertableProvider {
         let keyword: Vec<_> = exact
             .leaves()
             .into_iter()
-            .filter(|leaf| leaf.whole && is_keyword_column(manifest, &leaf.column))
+            .filter(|leaf| leaf.whole() && is_keyword_column(manifest, &leaf.column))
             .collect();
         if keyword.is_empty() {
             return Some(exact);
@@ -1267,12 +1268,12 @@ impl SupertableProvider {
             .iter()
             .enumerate()
             .filter(|(at, _)| out[*at].is_none())
-            .filter_map(|(at, filter)| match filter {
-                Expr::Not(inner) => match self.exact_conjunct(inner, fts_cols)? {
+            .filter_map(|(at, filter)| {
+                let inner = negated_inner(filter)?;
+                match self.exact_conjunct(&inner, fts_cols)? {
                     (tree, true) => Some((at, tree)),
                     (_, false) => None,
-                },
-                _ => None,
+                }
             })
             .collect();
         let positives: Vec<ExactFilter> = out
@@ -1307,7 +1308,7 @@ impl SupertableProvider {
                             !leaves.is_empty()
                                 && tree.texts().is_empty()
                                 && leaves.iter().all(|leaf| {
-                                    leaf.whole && is_keyword_column(manifest, &leaf.column)
+                                    leaf.whole() && is_keyword_column(manifest, &leaf.column)
                                 })
                         });
                 if let Some(tree) = keyword {
@@ -1401,7 +1402,7 @@ impl SupertableProvider {
             .collect();
         for leaf in exact.iter().flat_map(ExactFilter::leaves) {
             let key = (leaf.column.clone(), leaf.needle.clone());
-            if !leaf.whole
+            if !leaf.whole()
                 || !is_keyword_column(manifest, &leaf.column)
                 || self.value_frequencies.contains_key(&key)
             {
@@ -1602,22 +1603,22 @@ impl SupertableProvider {
                 return Ok((rows, work));
             }
         }
-        // Each column's distinct needles, in first-seen order: those that must be an indexed term
-        // (`text_match`, keyed `false` so they come first) and those an indexed term must contain
-        // (`ILIKE`).
-        let mut by_column: BTreeMap<(bool, &str), Vec<&str>> = BTreeMap::new();
+        // Each column's distinct needles of each kind, in first-seen order: those that must be an
+        // indexed term (`text_match`, first), those an indexed term must contain (`ILIKE`), and the
+        // word patterns an indexed term must match (`regexp_like`).
+        let mut by_column: BTreeMap<(LeafKind, &str), Vec<&str>> = BTreeMap::new();
         for leaf in check.filter.leaves() {
             let needles = by_column
-                .entry((!leaf.whole, leaf.column.as_str()))
+                .entry((leaf.kind, leaf.column.as_str()))
                 .or_default();
             if !needles.contains(&leaf.needle.as_str()) {
                 needles.push(&leaf.needle);
             }
         }
         let budget = &self.manifest.options.connection_memory_budget;
-        let mut leaf_rows: HashMap<(&str, &str, bool), ContainsRows> = HashMap::new();
-        for ((ilike, column), needles) in by_column {
-            let whole = !ilike;
+        let mut leaf_rows: HashMap<(&str, &str, LeafKind), ContainsRows> = HashMap::new();
+        for ((kind, column), needles) in by_column {
+            let whole = kind == LeafKind::Term;
             // The file's label for the column, its old name after a rename.
             let file_column = reader.fts_label(self.manifest.field_id(column), column);
             let read = match file_column {
@@ -1637,11 +1638,33 @@ impl SupertableProvider {
                         )
                         .await
                 }
-                Some(file_column) => {
+                Some(file_column) if kind == LeafKind::Contains => {
                     // The `ILIKE` walk reads its own copy; the shared one is not held through it.
                     dict.give_back();
                     reader
                         .contains_rows(file_column, &needles, Some(pool), Some(budget))
+                        .await
+                }
+                Some(file_column) => {
+                    // Each needle is a word pattern's canonical spelling, which parses.
+                    let patterns = needles
+                        .iter()
+                        .map(|needle| {
+                            WordPattern::parse(needle).ok_or_else(|| {
+                                DataFusionError::Internal(format!(
+                                    "exact rows: {needle:?} is not a word pattern"
+                                ))
+                            })
+                        })
+                        .collect::<DfResult<Vec<_>>>()?;
+                    dict.give_back();
+                    reader
+                        .word_rows(
+                            file_column,
+                            &patterns.iter().collect::<Vec<_>>(),
+                            Some(pool),
+                            Some(budget),
+                        )
                         .await
                 }
             };
@@ -1671,7 +1694,7 @@ impl SupertableProvider {
             leaf_rows.extend(
                 needles
                     .into_iter()
-                    .map(|needle| (column, needle, whole))
+                    .map(|needle| (column, needle, kind))
                     .zip(rows),
             );
         }
@@ -1763,7 +1786,7 @@ impl SupertableProvider {
         // Every leaf the tree reads has its rows; checked up front so the
         // lookups below cannot miss.
         if let Some(leaf) = check.filter.leaves().into_iter().find(|leaf| {
-            !leaf_rows.contains_key(&(leaf.column.as_str(), leaf.needle.as_str(), leaf.whole))
+            !leaf_rows.contains_key(&(leaf.column.as_str(), leaf.needle.as_str(), leaf.kind))
         }) {
             return Err(DataFusionError::Internal(format!(
                 "exact rows of column {:?}: no result for needle {:?}",
@@ -1784,7 +1807,7 @@ impl SupertableProvider {
         let mut rows = check.filter.rows(
             &|leaf| {
                 leaf_rows
-                    .get(&(leaf.column.as_str(), leaf.needle.as_str(), leaf.whole))
+                    .get(&(leaf.column.as_str(), leaf.needle.as_str(), leaf.kind))
                     .cloned()
                     .unwrap_or_default()
             },
@@ -3227,6 +3250,25 @@ fn spans_full_domain(min: &ScalarValue, max: &ScalarValue) -> bool {
         && max.distance(min).map(|d| d as u64) == Some(FULL_DOMAIN_ENDPOINT_DISTANCE)
 }
 
+/// The expression `filter` negates, if it is a negation: `NOT e`, or a `NOT LIKE`
+/// or `!~`, which the planner writes for a negated `LIKE` or regex match.
+fn negated_inner(filter: &Expr) -> Option<Expr> {
+    match filter {
+        Expr::Not(inner) => Some(inner.as_ref().clone()),
+        Expr::Like(like) if like.negated => Some(Expr::Like(Like {
+            negated: false,
+            ..like.clone()
+        })),
+        Expr::BinaryExpr(be) if be.op == Operator::RegexNotMatch => {
+            Some(Expr::BinaryExpr(BinaryExpr {
+                op: Operator::RegexMatch,
+                ..be.clone()
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// Add to `counts` each group of `keys`' values the selection's `rows` hold, from
 /// `value_rows` (each value's rows, as `keys` lists them), and mark the rows
 /// counted in `grouped`. A `keyword` row holds one value per key, so a row falls
@@ -3436,14 +3478,14 @@ impl ExactCheck {
                 .collect::<Option<Vec<_>>>()?,
             ExactFilter::And(_) | ExactFilter::Text(_) | ExactFilter::Not(_) => return None,
         };
-        leaves.iter().all(|leaf| leaf.whole).then_some(leaves)
+        leaves.iter().all(|leaf| leaf.whole()).then_some(leaves)
     }
 
     /// Each column's distinct whole-term needles (a `text_match`'s tokens),
     /// for the term index to locate before the scan.
     fn whole_terms(&self) -> Vec<(String, Vec<String>)> {
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
-        for leaf in self.filter.leaves().into_iter().filter(|leaf| leaf.whole) {
+        for leaf in self.filter.leaves().into_iter().filter(|leaf| leaf.whole()) {
             match out.iter_mut().find(|(column, _)| *column == leaf.column) {
                 Some((_, terms)) if !terms.contains(&leaf.needle) => {
                     terms.push(leaf.needle.clone())

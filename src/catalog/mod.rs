@@ -6211,6 +6211,146 @@ mod tests {
         );
     }
 
+    /// Log lines for the word-pattern test, in two files: words joined by `_`,
+    /// capitals, a non-ASCII letter before a word, the Kelvin sign, a dotted
+    /// capital I, and two words longer than the tokenizer's cut length, one
+    /// with `charg` right after the cut and one with `charge` across it.
+    fn word_pattern_lines() -> Vec<String> {
+        let cut = MAX_TOKEN_CHARS;
+        let mut lines: Vec<String> = [
+            "Charge failed for order 7",
+            "recharge ok",
+            "send_charge timeout",
+            "ÉCHARGE ici",
+            "CHARGING card",
+            "cache hit c4che",
+            "caches warm",
+            "connection refused",
+            "\u{212A}HARGE done",
+            "İnfo İ x",
+            "xcharge nope",
+            "error: charge declined",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        lines.push(format!("{}charge after the cut", "x".repeat(cut)));
+        lines.push(format!("{}charge across the cut", "x".repeat(cut - 3)));
+        lines
+    }
+
+    /// Word patterns for the word-pattern test, each counted from the postings
+    /// and compared with the row filter's count.
+    const WORD_PATTERNS: [&str; 7] = [
+        "(^|[^a-z0-9])charg",
+        "(^|[^a-z0-9])c[a-z0-9]che([^a-z0-9]|$)",
+        "tion([^a-z0-9]|$)",
+        // A literal, which the planner turns into `LIKE '%charge%'`.
+        "char[g]e",
+        "(^|[^a-z0-9])i([^a-z0-9]|$)",
+        "(^|[^a-z0-9])kharg",
+        "(?:^|[^a-z0-9])charg([^a-z0-9]|$)",
+    ];
+
+    /// A `regexp_like` of a word pattern over a lowercased `split_by_non_alpha`
+    /// column is answered from the dictionary, and counts what the text holds.
+    #[test]
+    fn a_word_pattern_over_the_lowercased_text_is_answered_from_the_dictionary() {
+        // A `split_by_non_alpha` body over two files, with the edge cases of
+        // [`word_pattern_lines`].
+        //  - each of WORD_PATTERNS, as `regexp_like` and as `~`, counts what the
+        //    row filter counts over the same text (`concat(body, ' ')` keeps the
+        //    planner off the index), with no `FilterExec`;
+        //  - under `text_match(body, 'charge')` and negated beside it;
+        //  - the same after a delete.
+        // This test pins the word-pattern rows against the regex over the rows.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "body",
+            DataType::LargeUtf8,
+            false,
+        )]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(FtsField::new("body").analyzer("split_by_non_alpha")),
+            )
+            .expect("create");
+        let lines = word_pattern_lines();
+        for half in lines.chunks(lines.len().div_ceil(2)) {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(LargeStringArray::from(
+                    half.iter().map(String::as_str).collect::<Vec<_>>(),
+                ))],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let check = |stage: &str| {
+            for pattern in WORD_PATTERNS {
+                let scanned = count_and_filtered(
+                    &conn,
+                    &format!(
+                        "SELECT count(*) FROM logs WHERE regexp_like(lower(concat(body, ' ')), '{pattern}')"
+                    ),
+                );
+                assert!(scanned.1, "{stage} {pattern}: the oracle filters rows");
+                for sql in [
+                    format!(
+                        "SELECT count(*) FROM logs WHERE regexp_like(lower(body), '{pattern}')"
+                    ),
+                    format!("SELECT count(*) FROM logs WHERE lower(body) ~ '{pattern}'"),
+                ] {
+                    assert_eq!(
+                        count_and_filtered(&conn, &sql),
+                        (scanned.0, false),
+                        "{stage} {sql}"
+                    );
+                }
+                for (sql, oracle) in [
+                    (
+                        format!(
+                            "SELECT count(*) FROM logs WHERE text_match(body, 'charge') \
+                             AND regexp_like(lower(body), '{pattern}')"
+                        ),
+                        format!(
+                            "SELECT count(*) FROM logs WHERE text_match(body, 'charge') \
+                             AND regexp_like(lower(concat(body, ' ')), '{pattern}')"
+                        ),
+                    ),
+                    (
+                        format!(
+                            "SELECT count(*) FROM logs WHERE text_match(body, 'charge') \
+                             AND NOT regexp_like(lower(body), '{pattern}')"
+                        ),
+                        format!(
+                            "SELECT count(*) FROM logs WHERE text_match(body, 'charge') \
+                             AND NOT regexp_like(lower(concat(body, ' ')), '{pattern}')"
+                        ),
+                    ),
+                ] {
+                    assert_eq!(
+                        count_and_filtered(&conn, &sql),
+                        (count_and_filtered(&conn, &oracle).0, false),
+                        "{stage} {sql}"
+                    );
+                }
+            }
+        };
+        check("loaded");
+        // The expected counts of the first pattern, so a wrong oracle cannot pass.
+        let starts =
+            "SELECT count(*) FROM logs WHERE regexp_like(lower(body), '(^|[^a-z0-9])charg')";
+        assert_eq!(count_and_filtered(&conn, starts).0, 5);
+        table
+            .delete(col("body").eq(lit("send_charge timeout")))
+            .expect("delete");
+        check("after a delete");
+        assert_eq!(count_and_filtered(&conn, starts).0, 4);
+    }
+
     /// Rows in the grouped-count test's table, in two files.
     const GROUPED_ROWS: usize = 96;
 

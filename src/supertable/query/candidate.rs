@@ -140,6 +140,7 @@ use crate::{
                 KEYWORD_TOKENIZER, MAX_TOKEN_CHARS, SPLIT_BY_NON_ALPHA_TOKENIZER,
                 STANDARD_TOKENIZER, Tokenizer,
             },
+            word_pattern::WordPattern,
         },
         id_space::{Admitted, blob_id_bitmap, row_bitmap},
         range::{KeyKind, float_key, signed_key, unsigned_key},
@@ -1760,9 +1761,29 @@ pub(crate) struct ExactContains {
     /// `standard` token. On a `keyword` column, the value compared to, byte
     /// for byte.
     pub(crate) needle: String,
-    /// Whether the rows are the term `needle`'s own (`text_match`) rather
-    /// than those of every term containing it (`ILIKE`).
-    pub(crate) whole: bool,
+    /// Which terms' rows the leaf's are.
+    pub(crate) kind: LeafKind,
+}
+
+/// Which terms an [`ExactContains`] leaf reads the rows of. Ordered as a scan
+/// reads them: whole terms first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum LeafKind {
+    /// The term `needle` itself (`text_match`, a `keyword` equality).
+    Term,
+    /// Every term containing `needle` (`ILIKE '%needle%'`).
+    Contains,
+    /// Every term the word pattern `needle` matches, in its canonical spelling
+    /// (`regexp_like(lower(column), pattern)`, see [`WordPattern`]).
+    Words,
+}
+
+impl ExactContains {
+    /// Whether the rows are the term `needle`'s own (`text_match`, a `keyword`
+    /// equality) rather than those of every term a pattern covers.
+    pub(crate) fn whole(&self) -> bool {
+        self.kind == LeafKind::Term
+    }
 }
 
 /// A `text_match` whose query holds a quoted phrase. Its rows come from the
@@ -1813,7 +1834,75 @@ pub(crate) fn exact_contains(
     one_token.then(|| ExactContains {
         column: parts.column.to_owned(),
         needle,
-        whole: false,
+        kind: LeafKind::Contains,
+    })
+}
+
+/// `filter` as an [`ExactContains`] of word-pattern rows: `regexp_like(lower(col),
+/// 'pattern')` or `lower(col) ~ 'pattern'` (the form the planner simplifies the
+/// call to), on a bare column indexed by `split_by_non_alpha`, with `pattern` a
+/// [`WordPattern`]; or `lower(col) LIKE '%literal%'`, the form the planner
+/// simplifies a regex of one literal to, with the literal lowercase ASCII
+/// letters and digits. `None` for any other shape, a case-insensitive or negated
+/// match, a flags argument, or another analyzer.
+///
+/// Rows holding a piece of the tokenizer's cut length come back doubtful and are
+/// checked against their text; why every other row is decided by the
+/// dictionary is in [`WordPattern`]'s docs.
+fn exact_word_pattern(
+    filter: &Expr,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> Option<ExactContains> {
+    let (text, pattern) = match filter {
+        Expr::Like(like)
+            if !like.negated && !like.case_insensitive && like.escape_char.is_none() =>
+        {
+            (like.expr.as_ref(), like.pattern.as_ref())
+        }
+        Expr::BinaryExpr(be) if be.op == Operator::RegexMatch => {
+            (be.left.as_ref(), be.right.as_ref())
+        }
+        Expr::ScalarFunction(call) if call.func.name() == "regexp_like" => {
+            match call.args.as_slice() {
+                [text, pattern] => (text, pattern),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let Expr::ScalarFunction(lower) = text else {
+        return None;
+    };
+    let [Expr::Column(column)] = lower.args.as_slice() else {
+        return None;
+    };
+    let Expr::Literal(pattern, _) = pattern else {
+        return None;
+    };
+    if lower.func.name() != "lower" || resolve(&column.name)?.name() != SPLIT_BY_NON_ALPHA_TOKENIZER
+    {
+        return None;
+    }
+    let pattern = scalar_str(pattern)?;
+    let pattern = match filter {
+        // `%literal%`: the literal as an unbounded word pattern, refused unless it
+        // is all `[a-z0-9]` (a `_` wildcard or a bracket is not).
+        Expr::Like(_) => {
+            let literal = pattern.strip_prefix('%')?.strip_suffix('%')?;
+            if !literal
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                return None;
+            }
+            WordPattern::parse(literal)?
+        }
+        _ => WordPattern::parse(pattern)?,
+    };
+    Some(ExactContains {
+        column: column.name.clone(),
+        needle: pattern.source(),
+        kind: LeafKind::Words,
     })
 }
 
@@ -1821,7 +1910,7 @@ fn whole_token_leaf(column: &str, needle: String) -> ExactFilter {
     ExactFilter::Contains(ExactContains {
         column: column.to_owned(),
         needle,
-        whole: true,
+        kind: LeafKind::Term,
     })
 }
 
@@ -1989,7 +2078,7 @@ fn exact_keyword_equality(
             ExactFilter::Contains(ExactContains {
                 column: column.clone(),
                 needle: value.to_owned(),
-                whole: true,
+                kind: LeafKind::Term,
             })
         })
         .collect();
@@ -2184,7 +2273,8 @@ pub(crate) fn exact_filter(
         }
         _ => exact_text_match(filter, resolve)
             .or_else(|| exact_keyword_equality(filter, resolve))
-            .or_else(|| exact_contains(filter, fts_cols, resolve).map(ExactFilter::Contains)),
+            .or_else(|| exact_contains(filter, fts_cols, resolve).map(ExactFilter::Contains))
+            .or_else(|| exact_word_pattern(filter, resolve).map(ExactFilter::Contains)),
     }
 }
 
@@ -3568,7 +3658,7 @@ mod tests {
         Some(ExactContains {
             column: "title".into(),
             needle: text.into(),
-            whole: false,
+            kind: LeafKind::Contains,
         })
     }
 
@@ -3658,7 +3748,7 @@ mod tests {
         ExactFilter::Contains(ExactContains {
             column: column.into(),
             needle: needle.into(),
-            whole: false,
+            kind: LeafKind::Contains,
         })
     }
 
