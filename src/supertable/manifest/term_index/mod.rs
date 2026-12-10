@@ -200,6 +200,13 @@ const READ_WHOLE_SLICES: usize = 1 << 16;
 /// that leaves them to the lookups that need them rather than crowd out what the lookups keep.
 const PRELOADED_INDEX_MAX_BYTES: u64 = (RESIDENT_SLICE_BUDGET_BYTES / 8) as u64;
 
+/// Most bytes of a term's head one read takes: the level a query asks for
+/// and the levels stored after it, while they all fit. Levels grow eightfold,
+/// so this holds the first four of a common term's head (about 110 KiB) and
+/// spares a query reading down to them three round trips; a deeper level is
+/// read on its own when a query reaches it.
+const HEAD_LEVELS_READ_BYTES: u64 = 128 * 1024;
+
 /// Largest span of runs a lookup reads beside the dictionary block that
 /// holds them, rather than after it. A block of terms whose runs are all a
 /// few hundred bytes spans a few tens of KiB, which one request reads in
@@ -4466,57 +4473,92 @@ impl TermIndex {
         Ok((out.into_iter().flatten().collect(), fetched))
     }
 
-    /// One level of a term's head, decoded: its blocks in head order, each
-    /// block's entries in `(ordinal, row)` order with ordinals as the layer
-    /// stores them. Read with one ranged read of the slice's object and its
-    /// CRC verified; resident afterwards. With the bytes the call fetched.
+    /// The first of `levels`, a term's head from the level a query reads next,
+    /// decoded: its blocks in head order, each block's entries in
+    /// `(ordinal, row)` order with ordinals as the layer stores them. Read with
+    /// one ranged read of the slice's object, each level's CRC verified;
+    /// resident afterwards. With the bytes the call fetched.
+    ///
+    /// The levels after it that the object stores right after it come in the
+    /// same read while they all fit [`HEAD_LEVELS_READ_BYTES`], and are kept
+    /// resident too: a query that reads deeper finds its next levels in
+    /// memory rather than waiting a round trip for each.
     pub(crate) async fn head_level(
         &self,
         object: &ContentHash,
-        level: &LevelRef,
+        levels: &[LevelRef],
     ) -> Result<(Arc<Vec<LevelBlock>>, u64), TermIndexError> {
+        let Some(level) = levels.first() else {
+            return Err(TermIndexError::Malformed(
+                "a head read with no level".into(),
+            ));
+        };
         let key = (*object, level.offset);
-        if let Some(blocks) = self
-            .tier_chunks
-            .lock()
-            .expect("tier chunk cache lock")
-            .head_levels
-            .get(&key)
-        {
-            return Ok((blocks, 0));
-        }
-        let end = level
-            .offset
-            .checked_add(level.len)
-            .ok_or_else(|| TermIndexError::Malformed("head level past its object".into()))?;
+        let ahead = {
+            let mut chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
+            if let Some(blocks) = chunks.head_levels.get(&key) {
+                return Ok((blocks, 0));
+            }
+            let mut ahead = vec![*level];
+            let mut end = level
+                .offset
+                .checked_add(level.len)
+                .ok_or_else(|| TermIndexError::Malformed("head level past its object".into()))?;
+            for next in &levels[1..] {
+                let Some(next_end) = next.offset.checked_add(next.len) else {
+                    break;
+                };
+                if next.offset != end
+                    || next_end - level.offset > HEAD_LEVELS_READ_BYTES
+                    || chunks.head_levels.get(&(*object, next.offset)).is_some()
+                {
+                    break;
+                }
+                ahead.push(*next);
+                end = next_end;
+            }
+            ahead
+        };
+        let end = ahead
+            .last()
+            .map_or(level.offset, |last| last.offset + last.len);
         let bytes = self
             .storage
             .get_range(&tier_uri(object), level.offset..end)
             .await?;
-        if bytes.len() as u64 != level.len {
+        if bytes.len() as u64 != end - level.offset {
             return Err(TermIndexError::Malformed("short head level read".into()));
         }
         let fetched = bytes.len() as u64;
         debug!(
             bytes = fetched,
+            levels = ahead.len(),
             entries = level.n_entries,
             "head level read"
         );
-        let blocks = run_on_pool(None, "head level decode", move || {
-            let mut blocks = Vec::new();
-            decode_segment(&bytes, &mut blocks).map(|()| blocks)
+        let start = level.offset;
+        let decoded = run_on_pool(None, "head level decode", move || {
+            ahead
+                .iter()
+                .map(|l| {
+                    let at = (l.offset - start) as usize..(l.offset - start + l.len) as usize;
+                    let mut blocks = Vec::new();
+                    decode_segment(&bytes[at], &mut blocks).map(|()| (l.offset, Arc::new(blocks)))
+                })
+                .collect::<Result<Vec<_>, TermIndexError>>()
         })
         .await
         .map_err(|e| TermIndexError::Open(QueryError::Internal(e.to_string())))??;
-        let blocks = Arc::new(blocks);
-        let evicted = self
-            .tier_chunks
-            .lock()
-            .expect("tier chunk cache lock")
-            .head_levels
-            .insert(key, Arc::clone(&blocks));
+        let first = Arc::clone(&decoded[0].1);
+        let evicted: Vec<_> = {
+            let mut chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
+            decoded
+                .into_iter()
+                .flat_map(|(offset, blocks)| chunks.head_levels.insert((*object, offset), blocks))
+                .collect()
+        };
         drop(evicted);
-        Ok((blocks, fetched))
+        Ok((first, fetched))
     }
 
     /// Visit every term in `column` with `prefix`, with its postings, until
@@ -4585,6 +4627,8 @@ mod tests {
     use super::{
         build::{TIER_INLINE_MAX, key_ranges},
         format::{Layer, ROOT_MAGIC, SliceRef},
+        level_head::{KeyedEntry, encode_segment},
+        tier::TierEntry,
         *,
     };
     use crate::{
@@ -10047,6 +10091,11 @@ mod tests {
     /// No checked slice counts as small, so tests read small slices by range.
     const NO_SMALL_SLICES: u64 = 0;
 
+    /// Entries per level of the head-read test's head: levels growing eightfold, as a build cuts them.
+    const HEAD_TEST_LEVELS: [u32; 3] = [64, 512, 4096];
+    /// Entries in a head level over [`HEAD_LEVELS_READ_BYTES`] encoded.
+    const HEAD_TEST_LARGE_LEVEL: u32 = 200_000;
+
     /// Reads a ranged lookup makes of a slice with nothing of it resident:
     /// header and block index, blocks, runs.
     const COLD_RANGED_READS: usize = 3;
@@ -10357,6 +10406,116 @@ mod tests {
         assert_eq!(root.layers.len(), 2);
         assert_eq!(first_reads, COLD_RANGED_READS * root.layers.len());
         assert_eq!(second_reads, WARM_RANGED_READS * root.layers.len());
+    }
+
+    /// A head object of levels holding `sizes` entries each, back to back, put
+    /// in `storage`, and the levels' places in it.
+    async fn head_object(
+        storage: &Arc<dyn StorageProvider>,
+        object: &ContentHash,
+        sizes: &[u32],
+    ) -> (Vec<LevelRef>, Vec<Vec<u8>>) {
+        let mut bytes = Vec::new();
+        let mut levels = Vec::new();
+        let mut segments = Vec::new();
+        let mut doc = 0u32;
+        for &n in sizes {
+            let entries: Vec<KeyedEntry> = (0..n)
+                .map(|i| {
+                    doc += 1;
+                    KeyedEntry {
+                        entry: TierEntry {
+                            superfile: 0,
+                            doc_id: doc,
+                            tf: 1,
+                            len: 1,
+                        },
+                        key: 1.0 / (doc + i) as f32,
+                    }
+                })
+                .collect();
+            let segment = encode_segment(&entries);
+            levels.push(LevelRef {
+                offset: bytes.len() as u64,
+                len: segment.len() as u64,
+                n_entries: n,
+            });
+            bytes.extend_from_slice(&segment);
+            segments.push(segment);
+        }
+        storage
+            .put_atomic(&tier_uri(object), Bytes::from(bytes))
+            .await
+            .expect("put head object");
+        (levels, segments)
+    }
+
+    fn decoded(segment: &[u8]) -> Vec<LevelBlock> {
+        let mut blocks = Vec::new();
+        decode_segment(segment, &mut blocks).expect("decode");
+        blocks
+    }
+
+    #[tokio::test]
+    async fn a_head_level_read_brings_the_levels_after_it() {
+        // A head of three levels growing eightfold, all within the read size.
+        //  - reading the first level reads the object once, all three levels;
+        //  - the next two are then answered from memory, with nothing fetched;
+        //  - each level decodes as its own segment does.
+        // This test pins one round trip for the levels a deepening query reads.
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let object = ContentHash([7; 32]);
+        let (levels, segments) = head_object(&local, &object, &HEAD_TEST_LEVELS).await;
+        let slow = SlowStorage::wrap(Arc::clone(&local), Duration::ZERO);
+        let index = ranged_index(
+            &Root::default(),
+            Arc::clone(&slow) as Arc<dyn StorageProvider>,
+        );
+        let (first, fetched) = index.head_level(&object, &levels).await.expect("level 0");
+        assert_eq!(*first, decoded(&segments[0]));
+        assert_eq!(fetched, levels.iter().map(|l| l.len).sum::<u64>());
+        assert_eq!(slow.reads_of("tier-"), 1);
+        for at in 1..levels.len() {
+            let (blocks, fetched) = index
+                .head_level(&object, &levels[at..])
+                .await
+                .expect("deeper level");
+            assert_eq!(*blocks, decoded(&segments[at]), "level {at}");
+            assert_eq!(fetched, 0, "level {at} from memory");
+        }
+        assert_eq!(slow.reads_of("tier-"), 1, "no read after the first");
+    }
+
+    #[tokio::test]
+    async fn a_head_level_past_the_read_size_is_read_when_reached() {
+        // A head whose second level alone is over the read size.
+        //  - reading the first level reads it alone;
+        //  - the second is read when a query reaches it.
+        // This test pins the cap on what a head read takes ahead.
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let object = ContentHash([9; 32]);
+        let (levels, _) = head_object(&local, &object, &[64, HEAD_TEST_LARGE_LEVEL]).await;
+        assert!(
+            levels[1].len > HEAD_LEVELS_READ_BYTES,
+            "the second level is over the cap"
+        );
+        let slow = SlowStorage::wrap(Arc::clone(&local), Duration::ZERO);
+        let index = ranged_index(
+            &Root::default(),
+            Arc::clone(&slow) as Arc<dyn StorageProvider>,
+        );
+        let (_, fetched) = index.head_level(&object, &levels).await.expect("level 0");
+        assert_eq!(fetched, levels[0].len);
+        let (_, fetched) = index
+            .head_level(&object, &levels[1..])
+            .await
+            .expect("level 1");
+        assert_eq!(fetched, levels[1].len);
+        assert_eq!(slow.reads_of("tier-"), 2);
     }
 
     #[tokio::test]
