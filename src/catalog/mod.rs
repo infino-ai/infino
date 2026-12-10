@@ -2703,7 +2703,7 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, HashSet},
         fs,
         path::{Path, PathBuf},
         sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc},
@@ -6349,6 +6349,116 @@ mod tests {
             .expect("delete");
         check("after a delete");
         assert_eq!(count_and_filtered(&conn, starts).0, 4);
+    }
+
+    /// Files in the limited word-pattern test's table, and rows in each.
+    const LIMITED_FILES: usize = 4;
+    const LIMITED_ROWS: usize = 6;
+
+    /// Whether every row of `batches`' one column matches `charg` starting a word,
+    /// and how many rows there are.
+    fn charg_rows(batches: &[RecordBatch]) -> (usize, bool) {
+        let mut n = 0;
+        let mut all = true;
+        for batch in batches {
+            let bodies = cast(batch.column(0), &DataType::Utf8).expect("cast");
+            let bodies = bodies.as_string::<i32>();
+            for i in 0..bodies.len() {
+                n += 1;
+                all &= bodies
+                    .value(i)
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|w| w.to_lowercase().starts_with("charg"));
+            }
+        }
+        (n, all)
+    }
+
+    /// How many files `sql`'s scan reads, from its plan's file groups.
+    fn scanned_files(conn: &Connection, sql: &str) -> usize {
+        let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+        let mut files = HashSet::new();
+        for batch in &plan {
+            let lines = batch.column(1).as_string::<i32>();
+            for i in 0..lines.len() {
+                for part in lines
+                    .value(i)
+                    .split(['[', ']', ',', ' '])
+                {
+                    if let Some(at) = part.find(".sf.parquet") {
+                        files.insert(part[..at].to_string());
+                    }
+                }
+            }
+        }
+        files.len()
+    }
+
+    /// A word pattern under a plain `LIMIT` scans only the first files whose
+    /// matches reach it.
+    #[test]
+    fn a_limited_word_pattern_scans_only_the_files_its_rows_need() {
+        // Four files of six rows, every other row holding `Charge`.
+        //  - `LIMIT 2` reads the first file alone, and `LIMIT 5` two, every row
+        //    returned matching;
+        //  - after deleting the first file's matches, `LIMIT 2` reads the second.
+        // This test pins the limited exact scan's file count and rows.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "body",
+            DataType::LargeUtf8,
+            false,
+        )]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(FtsField::new("body").analyzer("split_by_non_alpha")),
+            )
+            .expect("create");
+        for file in 0..LIMITED_FILES {
+            let bodies: Vec<String> = (0..LIMITED_ROWS)
+                .map(|row| match row % 2 {
+                    0 => format!("Charge {file}-{row} ok"),
+                    _ => format!("refund {file}-{row}"),
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(LargeStringArray::from(
+                    bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                ))],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let limited = |n: usize| {
+            format!(
+                "SELECT body FROM logs WHERE regexp_like(lower(body), '(^|[^a-z0-9])charg') LIMIT {n}"
+            )
+        };
+        for (n, files) in [(2, 1), (5, 2)] {
+            assert_eq!(
+                charg_rows(&conn.query_sql(&limited(n)).expect("query")),
+                (n, true),
+                "LIMIT {n}"
+            );
+            assert_eq!(scanned_files(&conn, &limited(n)), files, "LIMIT {n}");
+        }
+        for row in (0..LIMITED_ROWS).step_by(2) {
+            table
+                .delete(col("body").eq(lit(format!("Charge 0-{row} ok"))))
+                .expect("delete");
+        }
+        assert_eq!(
+            charg_rows(&conn.query_sql(&limited(2)).expect("query")),
+            (2, true)
+        );
+        assert_eq!(
+            scanned_files(&conn, &limited(2)),
+            2,
+            "the first file holds no match"
+        );
     }
 
     /// Rows in the grouped-count test's table, in two files.

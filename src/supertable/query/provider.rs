@@ -2674,6 +2674,72 @@ impl SupertableProvider {
         Ok(Ok(rows))
     }
 
+    /// The first of `survivors`, in order, whose exact rows (`check`'s, less deletes) reach
+    /// `limit`, with those rows: worked out a group of files at a time, each group twice the last,
+    /// so a selection the first file fills reads one file, and a sparse one few rounds.
+    async fn first_exact_holding(
+        &self,
+        mut survivors: Vec<Arc<SuperfileEntry>>,
+        check: &ExactCheck,
+        locations: &PlanLocations,
+        limit: u64,
+        now: Instant,
+        batch_size: usize,
+    ) -> DfResult<(Vec<Arc<SuperfileEntry>>, HashMap<Uuid, RoaringBitmap>)> {
+        let in_flight = self.manifest.options.superfiles_in_flight;
+        let mut rows: HashMap<Uuid, RoaringBitmap> = HashMap::new();
+        let mut live = 0u64;
+        let mut kept = 0;
+        let mut group_files = 1;
+        while live < limit && kept < survivors.len() {
+            let end = (kept + group_files).min(survivors.len());
+            group_files = group_files.saturating_mul(2);
+            let group = try_join_bounded(
+                survivors[kept..end]
+                    .iter()
+                    .cloned()
+                    .map(|entry| async move {
+                        let reader = self.scan_reader(&entry).await?;
+                        let tombstones = self.deleted_rows(entry.superfile_id, now)?;
+                        let memos = memos_from_plan_locations(
+                            reader.as_ref(),
+                            locations,
+                            entry.superfile_id,
+                        )
+                        .await;
+                        let (found, _) = self
+                            .exact_rows(
+                                &reader,
+                                check,
+                                &memos,
+                                None,
+                                pushdown_rows(reader.n_docs()),
+                                &tombstones,
+                                batch_size,
+                                Some(limit),
+                            )
+                            .await?;
+                        let held = found
+                            .len()
+                            .saturating_sub(found.intersection_len(&tombstones));
+                        Ok::<_, DataFusionError>((entry.superfile_id, found, held))
+                    }),
+                in_flight,
+            )
+            .await?;
+            for (id, found, held) in group {
+                kept += 1;
+                live = live.saturating_add(held);
+                rows.insert(id, found);
+                if live >= limit {
+                    break;
+                }
+            }
+        }
+        survivors.truncate(kept);
+        Ok((survivors, rows))
+    }
+
     /// The first rows of `hint`'s order among those `filters` select, by file, when the scan
     /// answers every filter exactly ([`Self::answers_exactly`]) and they select at most
     /// [`SELECTED_TOP_K_MAX_ROWS`] live rows: the selection from the index, then the sort
@@ -4027,6 +4093,30 @@ impl TableProvider for SupertableProvider {
             None => PlanLocations::new(),
         };
         let exact_locations = &exact_locations;
+        // Under a plain `LIMIT` the exact conjuncts carry, any `limit` live rows
+        // of the selection answer it: only the first files whose exact rows
+        // reach it are scanned, and their rows are worked out once, here. A
+        // walk of every file's dictionary (a word pattern's) or a read of every
+        // file's postings otherwise runs ahead of a scan the first file ends.
+        let (survivor_entries, limit_rows) = match (exact_check, exact_limit) {
+            (Some(check), Some(limit))
+                if top_k_rows.is_none()
+                    && self.read_rows.is_none()
+                    && matches!(*candidate_plan, CandidatePlan::Unbounded) =>
+            {
+                self.first_exact_holding(
+                    survivor_entries,
+                    check,
+                    exact_locations,
+                    limit,
+                    now,
+                    batch_size,
+                )
+                .await?
+            }
+            _ => (survivor_entries, HashMap::new()),
+        };
+        let limit_rows = &limit_rows;
 
         // Open every survivor, at most `superfiles_in_flight` at once, so a
         // scan over thousands of files does not hold thousands of opens'
@@ -4096,6 +4186,9 @@ impl TableProvider for SupertableProvider {
             let Some(check) = early_exact else {
                 return Ok(None);
             };
+            if let Some(rows) = limit_rows.get(&entry.superfile_id) {
+                return Ok(Some((rows.clone(), MatchWork::default())));
+            }
             let _slot = exact_slots
                 .acquire()
                 .await
@@ -10613,20 +10706,29 @@ pub(crate) mod tests {
     fn a_limit_under_a_filter_sort_or_group_plans_every_file() {
         // 4 files of 100 rows and a `LIMIT` under `WHERE`, `ORDER BY` and `GROUP BY`.
         //  - A `text_match` is pushed down exactly, so the scan gets the limit with it: the first
-        //    file holds 100 rows but only 50 pass `text_match(title, 'even')`.
-        // This test pins that none of them takes the plain-limit path: each plans all 4 files.
+        //    file holds 100 rows but only 50 pass `text_match(title, 'even')`, so the plain-limit
+        //    path, which counts rows, would stop short; the exact selection's own count plans the
+        //    two files its 100 matches need, and every row returned is even.
+        //  - The sort and the grouping plan all 4 files.
+        // This test pins that none of them takes the plain-limit path.
         let dir = TempDir::new().expect("tempdir");
         let reader = seq_table(&dir, 4, 100).reader().expect("reader");
-        for (sql, rows) in [
+        for (sql, rows, files) in [
             (
                 "SELECT seq FROM supertable WHERE text_match(title, 'even') LIMIT 100",
                 100,
+                2,
             ),
-            ("SELECT seq FROM supertable ORDER BY seq LIMIT 10", 10),
-            ("SELECT seq FROM supertable GROUP BY seq LIMIT 10", 10),
+            ("SELECT seq FROM supertable ORDER BY seq LIMIT 10", 10, 4),
+            ("SELECT seq FROM supertable GROUP BY seq LIMIT 10", 10, 4),
         ] {
             assert_eq!(seqs(&reader, sql).len(), rows, "{sql}");
-            assert_eq!(planned_files(&reader, sql), 4, "{sql}");
+            assert_eq!(planned_files(&reader, sql), files, "{sql}");
         }
+        let even = seqs(
+            &reader,
+            "SELECT seq FROM supertable WHERE text_match(title, 'even') LIMIT 100",
+        );
+        assert!(even.iter().all(|s| s % 2 == 0), "{even:?}");
     }
 }
