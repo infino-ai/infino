@@ -114,6 +114,21 @@ impl SlowStorage {
         most
     }
 
+    /// The most reads of objects whose path contains `fragment` that were ever in flight at
+    /// once, of one object or several.
+    pub fn max_reads_in_flight_of(&self, fragment: &str) -> usize {
+        let mut reading = 0usize;
+        let mut most = 0;
+        for event in self.log().iter().filter(|e| e.uri.contains(fragment)) {
+            match event.started {
+                true => reading += 1,
+                false => reading = reading.saturating_sub(1),
+            }
+            most = most.max(reading);
+        }
+        most
+    }
+
     fn log(&self) -> MutexGuard<'_, Vec<ReadEvent>> {
         self.read_log.lock().unwrap_or_else(PoisonError::into_inner)
     }

@@ -112,7 +112,10 @@ use parquet::{
 };
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::{
+    sync::{OnceCell, Semaphore},
+    try_join,
+};
 use tracing::{Instrument, debug, warn};
 use uuid::Uuid;
 
@@ -1377,7 +1380,7 @@ impl SupertableProvider {
     /// keep the few rows the bound allows.
     async fn exact_rows(
         &self,
-        prepared: &PreparedScanFile,
+        reader: &Arc<SuperfileReader>,
         check: &ExactCheck,
         memos: &TermMemos,
         bound: Option<&RoaringBitmap>,
@@ -1391,7 +1394,7 @@ impl SupertableProvider {
         if let Some(bound) = bound.filter(|bound| bound.len() <= gate) {
             let checked = bound - tombstones;
             let verified = check
-                .rows_holding(&self.manifest, &prepared.reader, &checked, batch_size)
+                .rows_holding(&self.manifest, reader, &checked, batch_size)
                 .await?;
             self.count_rows_checked(checked.len(), verified.len());
             return Ok((verified, work));
@@ -1414,14 +1417,12 @@ impl SupertableProvider {
             let mut every_leaf_read = true;
             for leaf in leaves {
                 // A file that holds none of the column has no row.
-                let Some(file_column) = prepared
-                    .reader
-                    .fts_label(self.manifest.field_id(&leaf.column), &leaf.column)
+                let Some(file_column) =
+                    reader.fts_label(self.manifest.field_id(&leaf.column), &leaf.column)
                 else {
                     continue;
                 };
-                let read = prepared
-                    .reader
+                let read = reader
                     .term_rows(
                         file_column,
                         self.whole_term_analyzer(&leaf.column),
@@ -1472,9 +1473,7 @@ impl SupertableProvider {
         for ((ilike, column), needles) in by_column {
             let whole = !ilike;
             // The file's label for the column, its old name after a rename.
-            let file_column = prepared
-                .reader
-                .fts_label(self.manifest.field_id(column), column);
+            let file_column = reader.fts_label(self.manifest.field_id(column), column);
             let read = match file_column {
                 // A file that holds none of the column has no row.
                 None => Ok((
@@ -1482,8 +1481,7 @@ impl SupertableProvider {
                     MatchWork::default(),
                 )),
                 Some(file_column) if whole => {
-                    prepared
-                        .reader
+                    reader
                         .term_rows(
                             file_column,
                             self.whole_term_analyzer(column),
@@ -1496,8 +1494,7 @@ impl SupertableProvider {
                 Some(file_column) => {
                     // The `ILIKE` walk reads its own copy; the shared one is not held through it.
                     dict.give_back();
-                    prepared
-                        .reader
+                    reader
                         .contains_rows(file_column, &needles, Some(pool), Some(budget))
                         .await
                 }
@@ -1510,7 +1507,7 @@ impl SupertableProvider {
                 // row is doubtful, so each is checked against its text
                 // below.
                 Err(e) if whole && holds_no_postings(&e) => (
-                    vec![every_live_row_doubtful(prepared, tombstones); needles.len()],
+                    vec![every_live_row_doubtful(reader, tombstones); needles.len()],
                     MatchWork::default(),
                 ),
                 Err(e) => return Err(QueryError::from(e).into()),
@@ -1541,16 +1538,14 @@ impl SupertableProvider {
                 continue;
             }
             // A file that holds none of the column has no row.
-            let Some(file_column) = prepared
-                .reader
-                .fts_label(self.manifest.field_id(&text.column), &text.column)
+            let Some(file_column) =
+                reader.fts_label(self.manifest.field_id(&text.column), &text.column)
             else {
                 text_rows.push((text, ContainsRows::default()));
                 continue;
             };
             let words: Vec<&str> = text.query.words.iter().map(String::as_str).collect();
-            let read = prepared
-                .reader
+            let read = reader
                 .text_rows(
                     file_column,
                     self.whole_term_analyzer(&text.column),
@@ -1575,8 +1570,7 @@ impl SupertableProvider {
                     // One dictionary read for all the terms; the shared one was given back.
                     let dict =
                         QueryDict::with_budget(&self.manifest.options.connection_memory_budget);
-                    let (rows, term_work) = prepared
-                        .reader
+                    let (rows, term_work) = reader
                         .term_rows(
                             file_column,
                             self.whole_term_analyzer(&text.column),
@@ -1614,7 +1608,7 @@ impl SupertableProvider {
                     }
                 }
                 // No postings here: check every live row against its text, as for a word.
-                Err(e) if holds_no_postings(&e) => every_live_row_doubtful(prepared, tombstones),
+                Err(e) if holds_no_postings(&e) => every_live_row_doubtful(reader, tombstones),
                 Err(e) => return Err(QueryError::from(e).into()),
             };
             text_rows.push((text, rows));
@@ -1666,8 +1660,7 @@ impl SupertableProvider {
                 rows.doubtful = RoaringBitmap::new();
                 continue;
             }
-            match prepared
-                .reader
+            match reader
                 .range_rows(*field, data_type, *lo, *hi, Some(pool))
                 .await
                 .map_err(QueryError::from)?
@@ -1688,7 +1681,7 @@ impl SupertableProvider {
         }
         rows.doubtful -= tombstones;
         let verified = check
-            .rows_holding(&self.manifest, &prepared.reader, &rows.doubtful, batch_size)
+            .rows_holding(&self.manifest, reader, &rows.doubtful, batch_size)
             .await?;
         self.count_rows_checked(rows.doubtful.len(), verified.len());
         Ok((rows.proven | verified, work))
@@ -2512,6 +2505,35 @@ impl SupertableProvider {
         }
     }
 
+    /// `entry`'s reader, without its page index: the reader `prepared_scan_file` opens and then
+    /// indexes, kept by the same cache, so the two share one open. A file whose manifest entry
+    /// carries its open batch opens with no read.
+    async fn scan_reader(&self, entry: &SuperfileEntry) -> DfResult<Arc<SuperfileReader>> {
+        let storage = self.manifest.options.storage.as_ref();
+        if let Some((reader, _)) = superfile_reader_in_memory(
+            &self.store,
+            self.disk_cache.as_ref(),
+            storage,
+            &entry.uri,
+            &entry.storage_path(),
+            self.open_intent,
+        ) {
+            return Ok(reader);
+        }
+        let (reader, _) = superfile_reader_tiered(
+            &self.store,
+            self.disk_cache.as_ref(),
+            storage,
+            &entry.uri,
+            &entry.storage_path(),
+            entry.subsection_offsets.as_ref(),
+            self.open_intent,
+        )
+        .await
+        .map_err(QueryError::store)?;
+        Ok(reader)
+    }
+
     /// `entry` opened for planning as `prepared_scan_file` opens it, but neither registered with
     /// the scan nor counted toward the statement's planning: a plain scan sees what the file's
     /// metadata weighs before it decides to hold it (see `scan`). Dropped, the statement holds
@@ -2895,16 +2917,25 @@ fn spans_full_domain(min: &ScalarValue, max: &ScalarValue) -> bool {
         && max.distance(min).map(|d| d as u64) == Some(FULL_DOMAIN_ENDPOINT_DISTANCE)
 }
 
-fn every_live_row_doubtful(
-    prepared: &PreparedScanFile,
+/// One superfile's exact rows and the work that read them, read while its page index loaded.
+type EarlyRows = (RoaringBitmap, MatchWork);
+
+/// The rows a scan selects from `rows`, a superfile's exact rows: under a `LIMIT` the exact
+/// conjuncts carry, any `limit` live ones answer it; otherwise all of them, tombstoned ones left
+/// for the access plan to skip.
+fn exact_limit_rows(
+    rows: RoaringBitmap,
     tombstones: &RoaringBitmap,
-) -> ContainsRows {
-    let total: u64 = prepared
-        .shape
-        .row_counts
-        .iter()
-        .map(|&n| u64::from(n))
-        .sum();
+    limit: Option<u64>,
+) -> RoaringBitmap {
+    match limit {
+        Some(limit) => (rows - tombstones).iter().take(limit as usize).collect(),
+        None => rows,
+    }
+}
+
+fn every_live_row_doubtful(reader: &SuperfileReader, tombstones: &RoaringBitmap) -> ContainsRows {
+    let total = reader.n_docs();
     let mut every = RoaringBitmap::new();
     every.insert_range(0..u32::try_from(total).unwrap_or(u32::MAX));
     every -= tombstones;
@@ -3506,19 +3537,71 @@ impl TableProvider for SupertableProvider {
                 .instrument(open_span.clone())
                 .await?;
         }
+        // Superfiles answering exact conjuncts at once. Their walks and
+        // unions run on the reader pool, so more in flight than it has
+        // threads only queue there, each holding its fetched postings and
+        // bitsets; what they do hold is charged to the connection budget.
+        // Kept apart from `match_slots`: an exact check holds its slot across
+        // its reads, so sharing would park resident matches behind cold
+        // fetches.
+        let reader_pool: &ThreadPool = &self.manifest.options.reader_pool;
+        let exact_slots = Semaphore::new(reader_pool.current_num_threads());
+        let exact_slots = &exact_slots;
+        // A selection the exact conjuncts make alone (no other conjunct the
+        // index bounds, no top-k, no rows named) needs only each file's
+        // reader, which opens without a read when the manifest carries its
+        // open batch. Its rows are read while the file's page index loads,
+        // rather than after every file's has: a cold scan then waits once
+        // for the two, not for one and then the other.
+        let early_exact = exact_check.filter(|_| {
+            top_k_rows.is_none()
+                && self.read_rows.is_none()
+                && matches!(*candidate_plan, CandidatePlan::Unbounded)
+        });
+        let early_exact_rows = |entry: Arc<SuperfileEntry>| async move {
+            let Some(check) = early_exact else {
+                return Ok(None);
+            };
+            let reader = self.scan_reader(&entry).await?;
+            let _slot = exact_slots
+                .acquire()
+                .await
+                .map_err(|e| DataFusionError::Internal(format!("exact rows slot: {e}")))?;
+            let memos =
+                memos_from_plan_locations(reader.as_ref(), exact_locations, entry.superfile_id)
+                    .await;
+            let tombstones = self.deleted_rows(entry.superfile_id, now)?;
+            self.exact_rows(
+                &reader,
+                check,
+                &memos,
+                None,
+                pushdown_rows(reader.n_docs()),
+                &tombstones,
+                batch_size,
+                exact_limit,
+            )
+            .await
+            .map(Some)
+        };
+        let early_exact_rows = &early_exact_rows;
         let reserved_bytes = &atomic::AtomicU64::new(0);
         let held_before = |pending: u64| planned_bytes.load(atomic::Ordering::Acquire) + pending;
-        let opened: Vec<Option<Arc<PreparedScanFile>>> = try_join_bounded(
+        let opened: Vec<Option<(Arc<PreparedScanFile>, Option<EarlyRows>)>> = try_join_bounded(
             survivor_entries
                 .iter()
                 .cloned()
                 .enumerate()
                 .map(|(place, entry)| async move {
                     let Some(share) = planning_share.filter(|_| place > 0) else {
-                        return Ok(Some(self.prepared_scan_file(entry).await?));
+                        let (prepared, rows) = try_join!(
+                            self.prepared_scan_file(Arc::clone(&entry)),
+                            early_exact_rows(entry),
+                        )?;
+                        return Ok(Some((prepared, rows)));
                     };
                     if !self.left_to_scan(&entry, now)? {
-                        return Ok(Some(self.prepared_scan_file(entry).await?));
+                        return Ok(Some((self.prepared_scan_file(entry).await?, None)));
                     }
                     if held_before(reserved_bytes.load(atomic::Ordering::Acquire)) >= share {
                         return Ok(None);
@@ -3528,7 +3611,7 @@ impl TableProvider for SupertableProvider {
                         PreparedFiles::planned_bytes_of(self.disk_cache.as_ref(), &entry, &opened);
                     let pending = reserved_bytes.fetch_add(bytes, atomic::Ordering::AcqRel);
                     let prepared = match held_before(pending) < share {
-                        true => Some(self.planned_scan_file(&entry, opened).await),
+                        true => Some((self.planned_scan_file(&entry, opened).await, None)),
                         false => None,
                     };
                     reserved_bytes.fetch_sub(bytes, atomic::Ordering::AcqRel);
@@ -3542,7 +3625,7 @@ impl TableProvider for SupertableProvider {
         // is `none` and would drop the counts, so skip the pass too.
         if cfg!(feature = "detailed-tracing") {
             let tiers = OpenTierCounts::default();
-            for file in opened.iter().flatten() {
+            for (file, _) in opened.iter().flatten() {
                 tiers.add(file.tier);
             }
             tiers.record_on(&open_span);
@@ -3550,7 +3633,8 @@ impl TableProvider for SupertableProvider {
         // In survivor order, whether the scan opens the file. The passes below work on the files
         // planning opened; the file list and the statistics cover every survivor.
         let scan_opens: Vec<bool> = opened.iter().map(Option::is_none).collect();
-        let prepared_files: Vec<Arc<PreparedScanFile>> = opened.into_iter().flatten().collect();
+        let (prepared_files, early_rows): (Vec<Arc<PreparedScanFile>>, Vec<Option<EarlyRows>>) =
+            opened.into_iter().flatten().unzip();
         let deferred = scan_opens.len() - prepared_files.len();
         open_span.record("deferred", deferred);
         trace::end(open_span);
@@ -3582,7 +3666,6 @@ impl TableProvider for SupertableProvider {
         // `LIKE` leaf's expansion, and a resident superfile's whole match. A
         // lazy superfile's match stays on this task, where its reads wait on
         // the store and overlap.
-        let reader_pool: &ThreadPool = &self.manifest.options.reader_pool;
         // Superfiles matching on the reader pool at once. More than its
         // threads would only queue there, ahead of other queries' work, and
         // each holds its postings and bitmaps, which the connection budget
@@ -3590,15 +3673,6 @@ impl TableProvider for SupertableProvider {
         // across a read that waits.
         let match_slots = Semaphore::new(reader_pool.current_num_threads());
         let match_slots = &match_slots;
-        // Superfiles answering exact conjuncts at once. Their walks and
-        // unions run on the reader pool, so more in flight than it has
-        // threads only queue there, each holding its fetched postings and
-        // bitsets; what they do hold is charged to the connection budget.
-        // Kept apart from `match_slots`: an exact check holds its slot across
-        // its reads, so sharing would park resident matches behind cold
-        // fetches.
-        let exact_slots = Semaphore::new(reader_pool.current_num_threads());
-        let exact_slots = &exact_slots;
 
         // The columns the scan decodes, whose pages a selection may skip.
         let read_columns: Vec<&str> = match projection {
@@ -3670,9 +3744,22 @@ impl TableProvider for SupertableProvider {
                 .cloned()
                 .zip(prepared_files)
                 .zip(resident)
-                .map(|((entry, prepared), resolved)| {
+                .zip(early_rows)
+                .map(|(((entry, prepared), resolved), early)| {
                     let candidate_plan = &candidate_plan;
                     async move {
+                        // The exact rows the open pass read beside the page
+                        // index: the selection whole, as below.
+                        if let Some((rows, predicate_work)) = early {
+                            let tombstones = self.deleted_rows(entry.superfile_id, now)?;
+                            let candidates = exact_limit_rows(rows, &tombstones, exact_limit);
+                            return Ok(SuperfileScan {
+                                prepared,
+                                candidates: Some(candidates),
+                                tombstones,
+                                predicate_work,
+                            });
+                        }
                         // Only the rows asked for, deleted or not: no index
                         // narrows them and no delete overlay drops any.
                         if let Some((_, rows)) = &self.read_rows {
@@ -3778,7 +3865,7 @@ impl TableProvider for SupertableProvider {
                                 .await;
                                 let (rows, exact_work) = self
                                     .exact_rows(
-                                        &prepared,
+                                        &prepared.reader,
                                         check,
                                         &memos,
                                         candidates.as_ref(),
@@ -3789,13 +3876,7 @@ impl TableProvider for SupertableProvider {
                                     )
                                     .await?;
                                 predicate_work.merge(exact_work);
-                                Some(match exact_limit {
-                                    Some(limit) => {
-                                        let live = rows - tombstones.as_ref();
-                                        live.iter().take(limit as usize).collect()
-                                    }
-                                    None => rows,
-                                })
+                                Some(exact_limit_rows(rows, &tombstones, exact_limit))
                             }
                             None => candidates,
                         };
@@ -8832,6 +8913,63 @@ pub(crate) mod tests {
                 "{in_flight} in flight"
             );
         }
+    }
+
+    /// Rows in the overlap test's file: enough distinct words that its index, and the page index
+    /// before it, lie past the tail of the file a manifest entry carries.
+    const OVERLAP_TEST_ROWS: usize = 20_000;
+
+    /// A cold scan that the exact conjuncts select alone reads each file's postings while its
+    /// page index loads.
+    #[test]
+    fn an_exact_selection_reads_postings_beside_the_page_index() {
+        // One file whose manifest entry carries its open batch, so opening it reads nothing, and
+        // whose page index and postings lie before the file's tail the batch holds; a cold handle
+        // over storage whose every read is slowed; a count of a `text_match` the dictionary
+        // answers exactly.
+        //  - the file's page index and its postings are read at once;
+        //  - the count is the matching rows'.
+        // This test pins the overlap: without it the postings wait for the page index.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        {
+            let table =
+                Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                    .expect("create");
+            let mut writer = table.writer().expect("writer");
+            let titles: Vec<String> = (0..OVERLAP_TEST_ROWS)
+                .map(|row| match row % 2 {
+                    0 => format!("beta w{row}"),
+                    _ => format!("alpha w{row}"),
+                })
+                .collect();
+            let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+            writer.append(&build_title_batch(&titles)).expect("append");
+            writer.commit().expect("commit");
+        }
+        let slow = SlowStorage::wrap(Arc::clone(&storage), SCAN_OPEN_READ_DELAY);
+        let table = Supertable::open(
+            default_supertable_options()
+                .with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>),
+        )
+        .expect("open");
+        let batches = table
+            .reader()
+            .expect("reader")
+            .query_sql("SELECT count(*) FROM supertable WHERE text_match(title, 'beta')")
+            .expect("sql");
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count")
+            .value(0);
+        assert_eq!(count as usize, OVERLAP_TEST_ROWS / 2);
+        assert!(
+            slow.max_reads_in_flight_of(SUPERFILE_PATH_FRAGMENT) > 1,
+            "the page index and the postings are read at once"
+        );
     }
 
     /// A statement whose planning reads each file's index opens every file in planning, whatever
