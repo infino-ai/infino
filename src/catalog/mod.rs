@@ -5373,7 +5373,15 @@ mod tests {
         let uri = dir.path().to_str().expect("utf8 path").to_string();
 
         let writer = connect(&uri).expect("connect writer");
-        let peer = connect(&uri).expect("connect peer");
+        // A window of zero, so the peer's first query probes the pointer: the
+        // open's own read starts a staleness window, inside which a handle
+        // serves its snapshot without probing.
+        let peer = connect_with(
+            &uri,
+            ConnectOptions::new()
+                .with_read_consistency(Consistency::BoundedStaleness(Duration::ZERO)),
+        )
+        .expect("connect peer");
 
         writer
             .create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
@@ -5385,7 +5393,7 @@ mod tests {
             .expect("append");
 
         // Warm the peer's handle cache *without* querying through it, so no
-        // freshness probe has run and no pointer etag has been recorded.
+        // query has probed the pointer yet.
         peer.open_table("docs").expect("peer opens the table");
 
         writer.drop_table("docs", true).expect("drop_table");
