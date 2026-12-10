@@ -35,19 +35,22 @@
 //! refused rather than skipped, since skipping it would drop the rows the
 //! first write did not carry.
 //!
-//! Key entries expire after the table's token retention, which the list
+//! Entries expire after the table's token retention, which the list
 //! records: the `idempotency_token_ttl` of the latest commit that recorded a
 //! token, so every handle, whatever its own setting, expires by the same
-//! retention. They are also capped at [`MAX_KEY_ENTRIES`], so under heavy
-//! keyed traffic the cap, not the retention, bounds how long a key is kept.
-//! The list remembers the newest expiry it applied, so
-//! [`TokenStatus::Expired`] tells "may have committed, no longer known"
-//! apart from [`TokenStatus::Absent`].
+//! retention. Key entries are also capped at [`MAX_KEY_ENTRIES`], so under
+//! heavy keyed traffic the cap, not the retention, bounds how long a key is
+//! kept; a writer that commits often holds one sequence entry instead. The
+//! list remembers the newest expiry it applied, so [`TokenStatus::Expired`]
+//! tells "may have committed, no longer known" apart from
+//! [`TokenStatus::Absent`].
 //!
-//! Scope entries (sequences and fences) never expire. There is one per
-//! writer, not one per write, and an expired one would read as absent: a
-//! replaced writer would commit again, and a resumed loader would replay
-//! what it already wrote.
+//! One exception: a scope entry holding a fence epoch above zero never
+//! expires. It is what refuses the writers of every earlier epoch, and once
+//! expired it would read as absent, so a replaced writer would commit
+//! again. An entry at epoch zero refuses no writer, so it expires as a
+//! sequence's does. (A sequence number of `1 << 32` or more reads as such
+//! an epoch and is kept too; that only keeps one entry per scope.)
 
 use std::{
     collections::BTreeMap,
@@ -508,13 +511,13 @@ impl Idempotency {
         self.ttl_ms = Some(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX));
     }
 
-    /// Drop the key entries older than [`Self::ttl_ms`] at `now_ms` (none
-    /// when it is zero), then the oldest keys past `key_cap`, raising
+    /// Drop the entries older than [`Self::ttl_ms`] at `now_ms` (none when
+    /// it is zero), then the oldest keys past `key_cap`, raising
     /// [`Self::expired_through_ms`] to the newest one dropped. Entries
     /// recorded in manifest `writing_id`, the list being written, always
     /// stay: the commit carrying a token must publish it, however short the
-    /// ttl or however far another writer's clock runs ahead. Scope entries
-    /// never expire (see the module docs).
+    /// ttl or however far another writer's clock runs ahead. A scope entry
+    /// holding a fence epoch above zero never expires (see the module docs).
     pub(crate) fn expire(&mut self, now_ms: u64, key_cap: usize, writing_id: u64) {
         let mut newest_dropped = self.expired_through_ms;
         let mut note = |committed_ms: u64| {
@@ -527,6 +530,13 @@ impl Idempotency {
             };
             self.keys.retain(|_, e| {
                 let keep = live(e.manifest_id, e.committed_ms);
+                if !keep {
+                    note(e.committed_ms);
+                }
+                keep
+            });
+            self.sequences.retain(|_, e| {
+                let keep = epoch_of(e.seq) > 0 || live(e.manifest_id, e.committed_ms);
                 if !keep {
                     note(e.committed_ms);
                 }
@@ -712,17 +722,25 @@ mod tests {
         assert!(matches!(map.committed(&step), Err(TokenRefused::Fenced(_))));
     }
 
-    /// A fence entry outlives the token retention: an expired entry would
-    /// read as absent, and a replaced writer would commit again.
+    /// A fence entry past epoch zero outlives the token retention: an
+    /// expired entry would read as absent, and a replaced writer would
+    /// commit again. An entry at epoch zero, which refuses nobody, and a
+    /// sequence entry expire as before.
     #[test]
-    fn a_scope_entry_never_expires() {
+    fn a_fence_entry_past_epoch_zero_never_expires() {
         let mut map = Idempotency::default();
-        map.record(&fence("s", 2, 0, 0), 1, DAY_MS, WEEK);
+        map.record(&fence("taken", 2, 0, 0), 1, DAY_MS, WEEK);
+        map.record(&fence("first", 0, 3, 1), 1, DAY_MS, WEEK);
+        map.record(&seq("loader", 3, 1), 1, DAY_MS, WEEK);
         map.expire(1_000 * DAY_MS, MAX_KEY_ENTRIES, 2);
         assert!(matches!(
-            map.committed(&fence("s", 1, 5, 1)),
+            map.committed(&fence("taken", 1, 5, 1)),
             Err(TokenRefused::Fenced(_))
         ));
+        assert_eq!(
+            map.sequences.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["taken"]
+        );
     }
 
     #[test]
@@ -831,16 +849,12 @@ mod tests {
         map.record(&key("new", 1), 2, 9 * DAY_MS, WEEK);
         map.expire(10 * DAY_MS, MAX_KEY_ENTRIES, 3);
         assert_eq!(map.committed(&key("old", 1)), Ok(false));
-        assert_eq!(
-            map.committed(&seq("s", 1, 1)),
-            Ok(true),
-            "a scope entry never expires"
-        );
+        assert!(map.sequences.is_empty());
         assert_eq!(map.committed(&key("new", 1)), Ok(true));
-        assert_eq!(map.expired_through_ms, Some(DAY_MS));
+        assert_eq!(map.expired_through_ms, Some(2 * DAY_MS));
         assert_eq!(map.status("old".into(), 0), TokenStatus::Expired);
         assert_eq!(
-            map.status("old".into(), DAY_MS),
+            map.status("old".into(), 2 * DAY_MS),
             TokenStatus::Expired,
             "a write marked at the newest expired entry may be that entry"
         );
