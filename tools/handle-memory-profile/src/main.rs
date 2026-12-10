@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use infino::{
     IndexSpec,
-    arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray},
+    arrow_array::{ArrayRef, Int64Array, LargeStringArray, RecordBatch},
     arrow_schema::{DataType, Field, Schema},
     connect,
 };
@@ -35,7 +35,7 @@ fn batch(schema: &Arc<Schema>, columns: usize, commit: usize) -> RecordBatch {
         first..first + ROWS as i64,
     ))];
     arrays.extend((0..columns).map(|c| {
-        Arc::new(StringArray::from_iter_values((0..ROWS).map(|r| {
+        Arc::new(LargeStringArray::from_iter_values((0..ROWS).map(|r| {
             format!("w{c} s{commit} r{} k{}", r % 16, (r + commit) % 7)
         }))) as ArrayRef
     }));
@@ -50,7 +50,7 @@ fn load(
     commits: usize,
 ) -> (infino::Connection, infino::Supertable) {
     let mut fields = vec![Field::new("id", DataType::Int64, false)];
-    fields.extend((0..columns).map(|c| Field::new(format!("t{c:04}"), DataType::Utf8, false)));
+    fields.extend((0..columns).map(|c| Field::new(format!("t{c:04}"), DataType::LargeUtf8, false)));
     let schema = Arc::new(Schema::new(fields));
     let mut spec = IndexSpec::new();
     if indexed {
@@ -88,14 +88,20 @@ fn main() {
     let file = format!("dhat-{index}-{mode}.json");
     match mode.as_str() {
         "write" => {
-            let profiler = dhat::Profiler::builder().file_name(&file).build();
+            let profiler = dhat::Profiler::builder()
+                .file_name(&file)
+                .trim_backtraces(None)
+                .build();
             let held = load(&uri, indexed, columns, commits);
             drop(profiler);
             drop(held);
         }
         "open" => {
             drop(load(&uri, indexed, columns, commits));
-            let profiler = dhat::Profiler::builder().file_name(&file).build();
+            let profiler = dhat::Profiler::builder()
+                .file_name(&file)
+                .trim_backtraces(None)
+                .build();
             let db = connect(&uri).expect("connect");
             let table = db.open_table(TABLE).expect("open");
             drop(profiler);
