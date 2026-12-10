@@ -4,9 +4,9 @@ name: Kani proofs
 # the bit-stream readers and writers in `src/superfile/bits.rs` match a
 # bit-by-bit reference and never panic, overflow or index out of bounds.
 #
-# Runs on PRs that change the proven code, the proofs or how they are run,
-# and on manual dispatch. Not part of `make ci`: the full set is hours of
-# CPU.
+# Runs on PRs that change the proven code, the proofs or this workflow,
+# and on manual dispatch (run it by hand after changing the Makefile's
+# `kani` target). Not part of `make ci`: the full set is hours of CPU.
 #
 # The proofs are split across the matrix jobs by width (of n jobs, job k
 # runs the widths w with w % n == k), so the heaviest widths land on
@@ -20,7 +20,6 @@ on:
       - "src/superfile/bits.rs"
       - "src/superfile/bits/**"
       - ".github/workflows/kani.yml"
-      - "Makefile"
   workflow_dispatch:
 
 concurrency:
