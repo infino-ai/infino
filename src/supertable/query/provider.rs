@@ -1334,8 +1334,9 @@ impl SupertableProvider {
     }
 
     /// The conjuncts of `filters` this scan checks over its decoded rows rather than from the
-    /// index, when it reads `projection` for every row it returns: no `LIMIT`, top-k or named
-    /// rows to stop it early. `None` when there are none.
+    /// index, when it reads `projection` for every row it returns: no top-k or named rows. Under
+    /// a plain `LIMIT` those rows are the first the check keeps, read in order until there are
+    /// enough. `None` when there are none.
     ///
     /// They are the exact conjuncts whose every leaf is a word pattern (`regexp_like` over the
     /// lowercased text, see [`WordPattern`]) over a column the scan decodes anyway. The walk
@@ -1358,11 +1359,11 @@ impl SupertableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Option<Vec<usize>> {
-        if limit.is_some()
-            || self.top_k.is_some()
-            || self.read_rows.is_some()
-            || self.count_range.is_some()
-        {
+        // A plain `LIMIT` reads its column for every row it returns too, and stops at the first
+        // rows the check over them keeps, as the row filter under a `LIMIT` does; a top-k ranks
+        // rows it then reads only some of, which the index serves.
+        let _ = limit;
+        if self.top_k.is_some() || self.read_rows.is_some() || self.count_range.is_some() {
             return None;
         }
         let decoded = |column: &str| match projection {

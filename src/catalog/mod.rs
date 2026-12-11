@@ -6574,15 +6574,17 @@ mod tests {
         files.len()
     }
 
-    /// A word pattern over a column its scan decodes for every row it returns is checked over
-    /// those rows; under a `LIMIT`, or with the column not read, the dictionary answers it.
+    /// A word pattern over a column its scan decodes for every row it returns, under a plain
+    /// `LIMIT` too, is checked over those rows; as a count, or with the column not read, the
+    /// dictionary answers it.
     #[test]
     fn a_word_pattern_over_a_column_the_scan_decodes_anyway_is_checked_over_its_rows() {
         // A `split_by_non_alpha` body and a `keyword` svc, over the lines of
         // [`word_pattern_lines`], every other one `svc = 'web'`.
         //  - `SELECT body ... WHERE regexp_like(lower(body), p)` returns the rows the regex
         //    over the text keeps, through a `FilterExec`;
-        //  - with `LIMIT`, and as a `count(*)`, there is no `FilterExec`;
+        //  - so with a plain `LIMIT`, which returns the same rows; a top-k's rows are the same,
+        //    and as a `count(*)` there is no `FilterExec`;
         //  - beside `text_match(body, 'charge')`, negated, and beside `svc = 'web'` (exact only
         //    beside a text conjunct), the rows are the regex's too, the last through a
         //    `FilterExec` checking both when `svc` is read.
@@ -6674,8 +6676,18 @@ mod tests {
             assert_eq!(bodies(&keyed), (want, true), "{keyed}");
             let sql = format!("SELECT body FROM logs WHERE regexp_like(lower(body), '{pattern}')");
             assert!(bodies(&sql).1, "the decoded rows are checked: {sql}");
+            // Under a plain `LIMIT` too; a top-k ranks from the index.
             let limited = format!("{sql} LIMIT {}", lines.len());
-            assert!(!bodies(&limited).1, "the dictionary answers: {limited}");
+            assert_eq!(bodies(&limited), bodies(&sql), "{limited}");
+            let ranked = format!("{sql} ORDER BY body LIMIT {}", lines.len());
+            assert_eq!(bodies(&ranked).0, bodies(&sql).0, "{ranked}");
+            // A `LIMIT` short of the matches returns that many of them.
+            let (all, _) = bodies(&sql);
+            if all.len() > 1 {
+                let short = format!("{sql} LIMIT 1");
+                let (got, _) = bodies(&short);
+                assert!(got.len() == 1 && got.is_subset(&all), "{short}: {got:?}");
+            }
             let counted =
                 format!("SELECT count(*) FROM logs WHERE regexp_like(lower(body), '{pattern}')");
             assert!(!count_and_filtered(&conn, &counted).1, "{counted}");
@@ -6720,17 +6732,38 @@ mod tests {
             .expect("batch");
             table.append(&batch, None).expect("append");
         }
+        // The ids only: a scan returning the text would check the pattern over it instead.
         let limited = |n: usize| {
             format!(
-                "SELECT body FROM logs WHERE regexp_like(lower(body), '(^|[^a-z0-9])charg') LIMIT {n}"
+                "SELECT _id FROM logs WHERE regexp_like(lower(body), '(^|[^a-z0-9])charg') LIMIT {n}"
             )
         };
+        let ids = |sql: &str| -> Vec<String> {
+            conn.query_sql(sql)
+                .expect("query")
+                .iter()
+                .flat_map(|batch| {
+                    let ids = cast(batch.column(0), &DataType::Utf8).expect("cast");
+                    let ids = ids.as_string::<i32>();
+                    (0..ids.len())
+                        .map(|i| ids.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        // The matching rows' ids, by the regex over the text, which the index does not answer.
+        let matching = || -> HashSet<String> {
+            ids("SELECT _id FROM logs WHERE regexp_like(lower(concat(body, ' ')), '(^|[^a-z0-9])charg')")
+                .into_iter()
+                .collect()
+        };
+        let all_match = |got: &[String]| {
+            let matching = matching();
+            got.iter().all(|id| matching.contains(id))
+        };
         for (n, files) in [(2, 1), (5, 2)] {
-            assert_eq!(
-                charg_rows(&conn.query_sql(&limited(n)).expect("query")),
-                (n, true),
-                "LIMIT {n}"
-            );
+            let got = ids(&limited(n));
+            assert_eq!((got.len(), all_match(&got)), (n, true), "LIMIT {n}");
             assert_eq!(scanned_files(&conn, &limited(n)), files, "LIMIT {n}");
         }
         for row in (0..LIMITED_ROWS).step_by(2) {
@@ -6738,10 +6771,8 @@ mod tests {
                 .delete(col("body").eq(lit(format!("Charge 0-{row} ok"))))
                 .expect("delete");
         }
-        assert_eq!(
-            charg_rows(&conn.query_sql(&limited(2)).expect("query")),
-            (2, true)
-        );
+        let got = ids(&limited(2));
+        assert_eq!((got.len(), all_match(&got)), (2, true));
         assert_eq!(
             scanned_files(&conn, &limited(2)),
             1,
