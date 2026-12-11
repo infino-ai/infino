@@ -891,13 +891,15 @@ impl FtsReader {
     }
 
     /// Heap bytes reads have loaded into this reader since it opened: the doc-id map or its kept
-    /// pages, each column's norms and long terms' block tables.
+    /// pages, the word patterns' dictionary index and side dictionary, each column's norms and
+    /// long terms' block tables.
     pub(crate) fn held_bytes(&self) -> usize {
         let doc_map = match self.doc_map.get() {
             Some(DocMap::Permuted(map)) => map.len(),
             _ => self.kept_pages.held_bytes(),
         };
         doc_map
+            + self.word_index.get().map_or(0, Bytes::len)
             + self.block_tables.held_bytes()
             + self
                 .columns
@@ -1217,18 +1219,18 @@ impl FtsReader {
             }
             None => postings_offset,
         };
-        let dict_range = dict_offset..dict_end.saturating_sub(4); // strip CRC
+        let dict_range = dict_offset..dict_end.saturating_sub(format::CRC_BYTES); // strip CRC
         let side_dict_range =
             side_at.map(|(side_offset, _)| side_offset..postings_offset - format::CRC_BYTES);
         let dict_keys_at = side_at.map_or(dict_range.end, |(_, keys_at)| keys_at);
-        let postings_range = postings_offset..postings_end.saturating_sub(4); // strip CRC
-        let positions_range = positions_offset..regions_end.saturating_sub(4); // strip CRC
+        let postings_range = postings_offset..postings_end.saturating_sub(format::CRC_BYTES); // strip CRC
+        let positions_range = positions_offset..regions_end.saturating_sub(format::CRC_BYTES); // strip CRC
 
         // Verify dictionary CRC32C (4 bytes after the dictionary body).
         if opts.verify_crc {
             let dict_crc_bytes = fetch_source_range(
                 &source,
-                dict_end.saturating_sub(4)..dict_end,
+                dict_end.saturating_sub(format::CRC_BYTES)..dict_end,
                 "fts/dict crc",
             )?;
             let dict_crc_expected = read_u32_le(&dict_crc_bytes);
@@ -1259,7 +1261,7 @@ impl FtsReader {
 
         // Verify postings region CRC32C.
         if opts.verify_crc {
-            let postings_crc_pos = postings_end.saturating_sub(4);
+            let postings_crc_pos = postings_end.saturating_sub(format::CRC_BYTES);
             let postings_crc_bytes =
                 fetch_source_range(&source, postings_crc_pos..postings_end, "fts/postings crc")?;
             let postings_crc_expected = read_u32_le(&postings_crc_bytes);
@@ -1279,7 +1281,7 @@ impl FtsReader {
             // The positions region's CRC trails the region, which is the
             // doc-lengths directory only on a blob with no doc-id map;
             // with one, the map sits between them.
-            let crc_pos = regions_end.saturating_sub(4);
+            let crc_pos = regions_end.saturating_sub(format::CRC_BYTES);
             let crc_bytes = fetch_source_range(&source, crc_pos..regions_end, "fts/positions crc")?;
             let crc_expected = read_u32_le(&crc_bytes);
             let pos_bytes = fetch_source_range(&source, positions_range.clone(), "fts/positions")?;

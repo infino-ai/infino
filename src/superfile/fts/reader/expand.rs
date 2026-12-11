@@ -810,15 +810,14 @@ impl FtsReader {
                         source: e,
                     })?;
                 let body = with_crc.slice(..side.end - keys_at);
-                if self.verify_crc {
-                    let crc = &with_crc[side.end - keys_at..];
-                    let crc = u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]]);
-                    if crc != crc32c(&body[side.start - keys_at..]) {
-                        return Err(FtsError::Read(ReadError::ChecksumMismatch {
-                            section: "fts/side dict",
-                            column: String::new(),
-                        }));
-                    }
+                if self.verify_crc
+                    && read_u32_le(&with_crc[side.end - keys_at..])
+                        != crc32c(&body[side.start - keys_at..])
+                {
+                    return Err(FtsError::Read(ReadError::ChecksumMismatch {
+                        section: "fts/side dict",
+                        column: String::new(),
+                    }));
                 }
                 Ok(body)
             })
@@ -1317,6 +1316,7 @@ fn walk_dictionary(
 #[cfg(test)]
 mod tests {
     use std::{
+        path::Path,
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
     };
@@ -1341,6 +1341,7 @@ mod tests {
     };
     use crate::{
         superfile::{
+            format::fts::{VERSION_V11, hdr},
             fts::{
                 bm25::Bm25Params,
                 builder::FtsBuilder,
@@ -1850,9 +1851,9 @@ mod tests {
     /// Log lines for the word-prefix test: plenty of plain words, and the terms a prefix
     /// cannot find (a non-ASCII letter before a match, the long s, the Kelvin sign, a dotted
     /// capital I, a word cut by the tokenizer) beside plain matches.
-    fn word_prefix_docs() -> Vec<String> {
+    fn word_prefix_docs(fillers: usize) -> Vec<String> {
         let cut = MAX_TOKEN_CHARS;
-        let mut docs: Vec<String> = (0..PREFIX_TEST_WORDS)
+        let mut docs: Vec<String> = (0..fillers)
             .map(|i| format!("filler{i} item{} note", i % 97))
             .collect();
         docs.extend(
@@ -1886,8 +1887,9 @@ mod tests {
         //    match, and every matching row is proven or doubtful;
         //  - a pattern with a prefix reads a small share of the dictionary; one without reads
         //    all of it.
-        // This test pins the prefix walk's rows against the regex, and what it reads.
-        let docs = word_prefix_docs();
+        //  - the reader's held bytes count the index and side dictionary it keeps.
+        // This test pins the prefix walk's rows against the regex, and what it reads and keeps.
+        let docs = word_prefix_docs(PREFIX_TEST_WORDS);
         let mut b = FtsBuilder::new();
         b.register_column_with_tokenizer(
             "body".into(),
@@ -1911,6 +1913,7 @@ mod tests {
         );
         let lowered = StringArray::from_iter_values(docs.iter().map(|doc| doc.to_lowercase()));
         let dictionary = r.dict_range.len();
+        let held = r.held_bytes();
         for (regex, prefixed) in [
             ("(^|[^a-z0-9])charg", true),
             ("(^|[^a-z0-9])sharg", true),
@@ -1938,6 +1941,68 @@ mod tests {
                 ),
                 false => assert!(read >= dictionary, "{regex}: read {read}"),
             }
+        }
+        // The dictionary's index and the side dictionary stay with the reader, which counts them.
+        let index = r.word_index.get().map_or(0, Bytes::len);
+        assert!(index > 0, "the prefix walks read the index");
+        assert!(
+            r.held_bytes() >= held + index,
+            "held {} after {held}, with a {index}-byte index",
+            r.held_bytes()
+        );
+    }
+
+    /// The blob the version-11 writer wrote over [`word_prefix_docs`] of
+    /// [`V11_FIXTURE_FILLERS`] fillers, relative to the crate root.
+    const V11_FIXTURE: &str = "tests/fixtures/v11_fts_blob/words.fts";
+    const V11_FIXTURE_FILLERS: usize = 2_000;
+
+    /// A version-11 blob, which has no side dictionary, answers a word pattern by walking every
+    /// term, as it did before.
+    #[tokio::test]
+    async fn a_version_11_blob_answers_word_patterns_by_walking_every_term() {
+        // The fixture, written by the version-11 writer (its README says how), opened lazily.
+        //  - its header says version 11, and the reader finds no side dictionary;
+        //  - each pattern's rows bracket the regex over the lowercased text;
+        //  - a pattern with a word prefix reads the whole dictionary, as one without does.
+        // This test pins that a file without a side dictionary is read as one.
+        let docs = word_prefix_docs(V11_FIXTURE_FILLERS);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(V11_FIXTURE);
+        let blob = Bytes::from(std::fs::read(&path).expect("read the fixture"));
+        assert_eq!(
+            read_u32_le(&blob[hdr::VERSION_OFF..]),
+            VERSION_V11,
+            "the fixture must stay a version-11 blob"
+        );
+        let source = Arc::new(OverlapSource::new(blob));
+        let src: Arc<dyn LazyByteSource> = source.clone();
+        let r = FtsReader::open_lazy(src, SPLIT_BODY_JSON, OpenOptions::for_object_store())
+            .await
+            .expect("open_lazy");
+        assert!(r.side_dict_range.is_none(), "a version-11 blob has none");
+        let lowered = StringArray::from_iter_values(docs.iter().map(|doc| doc.to_lowercase()));
+        let dictionary = r.dict_range.len();
+        for regex in [
+            "(^|[^a-z0-9])charg",
+            "(^|[^a-z0-9])sharg",
+            "(^|[^a-z0-9])kharg",
+            "(^|[^a-z0-9])filler123[0-9]",
+            "(^|[^a-z0-9])[cx]harg",
+        ] {
+            let pattern = WordPattern::parse(regex).expect("a word pattern");
+            source.bytes.store(0, Ordering::SeqCst);
+            let (mut rows, _) = r
+                .word_rows("body", &[&pattern], None, None)
+                .await
+                .expect("word_rows");
+            let matched =
+                regexp_is_match_scalar(&lowered, regex, None).expect("the regex compiles");
+            let oracle: RoaringBitmap = (0..docs.len() as u32)
+                .filter(|&row| matched.value(row as usize))
+                .collect();
+            assert_bracketed(&rows.remove(0), &oracle, regex);
+            let read = source.bytes.load(Ordering::SeqCst);
+            assert!(read >= dictionary, "{regex}: read {read} of {dictionary}");
         }
     }
 

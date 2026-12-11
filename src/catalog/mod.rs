@@ -6404,6 +6404,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![
             Field::new("scope", DataType::LargeUtf8, false),
             Field::new("body", DataType::LargeUtf8, false),
+            Field::new("raw", DataType::LargeUtf8, false),
         ]));
         let table = conn
             .create_table(
@@ -6416,6 +6417,13 @@ mod tests {
             .expect("create");
         let lines = word_distance_lines();
         for half in lines.chunks(lines.len().div_ceil(2)) {
+            let bodies = || {
+                Arc::new(LargeStringArray::from(
+                    half.iter()
+                        .map(|(_, body)| body.as_str())
+                        .collect::<Vec<_>>(),
+                ))
+            };
             let batch = RecordBatch::try_new(
                 Arc::clone(&schema),
                 vec![
@@ -6424,11 +6432,8 @@ mod tests {
                             .map(|(scope, _)| scope.as_str())
                             .collect::<Vec<_>>(),
                     )),
-                    Arc::new(LargeStringArray::from(
-                        half.iter()
-                            .map(|(_, body)| body.as_str())
-                            .collect::<Vec<_>>(),
-                    )),
+                    bodies(),
+                    bodies(),
                 ],
             )
             .expect("batch");
@@ -6506,6 +6511,33 @@ mod tests {
             }
         };
         check("loaded");
+        // Spellings of the bound, and `raw`, the same text with no index, which the rewritten
+        // filter reads row by row: each rewritten, each counting what its unnest counts.
+        let distinct = |text: &str, condition: &str| {
+            format!(
+                "SELECT count(DISTINCT rid) FROM (SELECT _id AS rid, unnest(string_to_array(\
+                 regexp_replace(lower({text}), '[^a-z0-9]+', ' ', 'g'), ' ')) AS tok FROM logs) \
+                 WHERE tok <> '' AND {condition}"
+            )
+        };
+        for (text, distance, bound) in [
+            ("body", "levenshtein(tok, 'connection')", "< 2"),
+            ("body", "levenshtein(tok, 'connection')", "< 3"),
+            ("body", "levenshtein('connection', tok)", "<= 1"),
+            ("raw", "levenshtein(tok, 'connection')", "<= 1"),
+            ("raw", "levenshtein(tok, 'connection')", "<= 2"),
+        ] {
+            let sql = distinct(text, &format!("{distance} {bound}"));
+            let oracle = distinct(text, &format!("{distance} + 0 {bound}"));
+            assert_eq!(rows(&sql), rows(&oracle), "{sql}");
+            assert!(!plan_of(&sql).contains("UnnestExec"), "{sql}");
+        }
+        // A cast that changes the text is not seen through.
+        let recast = distinct(
+            "CAST(TRY_CAST(body AS BIGINT) AS VARCHAR)",
+            "levenshtein(tok, '7') <= 0",
+        );
+        assert!(plan_of(&recast).contains("UnnestExec"), "{recast}");
         // A count of the words, and a grouping by the word, depend on every word: no rewrite.
         for sql in [
             format!(
@@ -6759,6 +6791,86 @@ mod tests {
             1,
             "the first file holds no live match, so only the second is scanned"
         );
+    }
+
+    /// Files in the moved-conjuncts test's table, and rows in each.
+    const MOVED_FILES: usize = 4;
+    const MOVED_ROWS: usize = 10;
+
+    /// The conjuncts that move with a word pattern checked over the decoded rows are checked
+    /// there too, and still bound the scan.
+    #[test]
+    fn conjuncts_exact_only_beside_a_decoded_word_pattern_are_checked_and_still_prune() {
+        // Four files of ten rows, `seq` 0..9 (range-indexed) in each, every body holding
+        // `charge`, `svc = 'billing'` in the first file only.
+        //  - `SELECT body ... WHERE regexp_like(...) AND seq >= 2` returns the rows of
+        //    `seq >= 2`, as do the `BETWEEN` and `LIKE` spellings and a plain `LIMIT`;
+        //  - `SELECT svc, body ... AND svc = 'billing'` returns the first file's rows and scans
+        //    that file alone.
+        // This test pins that a range or keyword value moved with the pattern is still applied.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("svc", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .fts(FtsField::new("body").analyzer("split_by_non_alpha"))
+                    .fts(FtsField::new("svc").analyzer("keyword"))
+                    .range("seq"),
+            )
+            .expect("create");
+        for file in 0..MOVED_FILES {
+            let seq: Vec<i64> = (0..MOVED_ROWS as i64).collect();
+            let svc = if file == 0 { "billing" } else { "web" };
+            let bodies: Vec<String> = (0..MOVED_ROWS)
+                .map(|row| format!("charge {file}-{row}"))
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(seq)),
+                    Arc::new(LargeStringArray::from(vec![svc; MOVED_ROWS])),
+                    Arc::new(LargeStringArray::from(
+                        bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let count = |sql: &str| -> usize {
+            conn.query_sql(sql)
+                .expect("query")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum()
+        };
+        let regex = "regexp_like(lower(body), '(^|[^a-z0-9])charg')";
+        for (sql, oracle) in [
+            (
+                format!("SELECT body FROM logs WHERE {regex} AND seq >= 2"),
+                "SELECT body FROM logs WHERE seq + 0 >= 2".to_string(),
+            ),
+            (
+                format!("SELECT body FROM logs WHERE {regex} AND seq >= 2 LIMIT 100"),
+                "SELECT body FROM logs WHERE seq + 0 >= 2".to_string(),
+            ),
+            (
+                "SELECT body FROM logs WHERE lower(body) LIKE '%charg%' AND seq BETWEEN 2 AND 4"
+                    .to_string(),
+                "SELECT body FROM logs WHERE seq + 0 BETWEEN 2 AND 4".to_string(),
+            ),
+        ] {
+            assert_eq!(count(&sql), count(&oracle), "{sql}");
+        }
+        let keyed = format!("SELECT svc, body FROM logs WHERE {regex} AND svc = 'billing'");
+        assert_eq!(count(&keyed), MOVED_ROWS, "{keyed}");
+        assert_eq!(scanned_files(&conn, &keyed), 1, "{keyed}");
     }
 
     /// Rows in the grouped-count test's table, in two files.

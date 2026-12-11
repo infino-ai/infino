@@ -34,8 +34,10 @@
 
 /// Lowercase ASCII letters, one bit each from bit 0; digits follow.
 const LETTERS: u32 = 26;
-/// Every character a core position may match: the 26 letters and 10 digits.
-const ALL_CHARS: u64 = (1 << (LETTERS + 10)) - 1;
+/// ASCII digits, one bit each after the letters.
+const DIGITS: u32 = 10;
+/// Every character a core position may match: the letters and the digits.
+const ALL_CHARS: u64 = (1 << (LETTERS + DIGITS)) - 1;
 /// The left bound, `(^|[^a-z0-9])`, in the spellings accepted.
 const LEFT_BOUNDS: [&str; 4] = [
     "(^|[^a-z0-9])",

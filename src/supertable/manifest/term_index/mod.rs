@@ -5184,13 +5184,13 @@ mod tests {
         assert_eq!(a, b, "the same postings and entries per term");
     }
 
-    /// Threads in the pool the pooled build and merge tests run on: more
-    /// than one, so a build's ranges run side by side and a lone writer has
-    /// threads to spread its batches over.
     /// Long enough for any prefix scan over a test index; a scan that waits on
     /// its own budget never finishes.
     const PREFIX_SCAN_DEADLINE: Duration = Duration::from_secs(30);
 
+    /// Threads in the pool the pooled build and merge tests run on: more
+    /// than one, so a build's ranges run side by side and a lone writer has
+    /// threads to spread its batches over.
     const RANGE_POOL_THREADS: usize = 4;
 
     /// A pool for the pooled build and merge tests.

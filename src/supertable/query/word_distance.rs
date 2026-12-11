@@ -235,46 +235,84 @@ fn split_text_column(expr: &Expr) -> Option<Column> {
         return None;
     }
     let [text]: [Expr; 1] = call_args(lowered, "lower")?.try_into().ok()?;
-    match uncast(text) {
+    match uncast(text, is_text) {
         Expr::Column(column) => Some(column),
         _ => None,
     }
 }
 
-/// The arguments of `expr`, casts aside, when it is a call of `name`.
+/// The arguments of `expr`, casts to text (or lists of it) aside, when it is a call of `name`.
 fn call_args(expr: Expr, name: &str) -> Option<Vec<Expr>> {
-    match uncast(expr) {
+    call_args_through(expr, name, is_text)
+}
+
+/// The arguments of `expr`, casts `keeps` accepts aside, when it is a call of `name`.
+fn call_args_through(expr: Expr, name: &str, keeps: fn(&DataType) -> bool) -> Option<Vec<Expr>> {
+    match uncast(expr, keeps) {
         Expr::ScalarFunction(call) if call.func.name() == name => Some(call.args),
         _ => None,
     }
 }
 
-/// `expr` without the casts around it.
-fn uncast(expr: Expr) -> Expr {
+/// `expr` without the casts around it to a type `keeps` accepts: the casts that leave the
+/// value as it is. A cast to any other type may change the value (`TRY_CAST(body AS BIGINT)`
+/// turns `007` into `7`), so it ends the match.
+fn uncast(expr: Expr, keeps: fn(&DataType) -> bool) -> Expr {
     match expr {
-        Expr::Cast(cast) => uncast(*cast.expr),
-        Expr::TryCast(cast) => uncast(*cast.expr),
+        Expr::Cast(cast) if keeps(cast.field.data_type()) => uncast(*cast.expr, keeps),
+        Expr::TryCast(cast) if keeps(cast.field.data_type()) => uncast(*cast.expr, keeps),
         other => other,
     }
 }
 
-/// A string literal's value, casts aside.
-fn literal_str(expr: &Expr) -> Option<String> {
-    match uncast(expr.clone()) {
-        Expr::Literal(
-            ScalarValue::Utf8(Some(s))
-            | ScalarValue::LargeUtf8(Some(s))
-            | ScalarValue::Utf8View(Some(s)),
-            _,
-        ) => Some(s),
+/// Whether a cast to `data_type` leaves text, or a list of it, as it is.
+fn is_text(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => true,
+        DataType::List(item) | DataType::LargeList(item) | DataType::ListView(item) => {
+            is_text(item.data_type())
+        }
+        _ => false,
+    }
+}
+
+/// Whether a cast to `data_type` leaves an edit distance as it is: an integer at least as
+/// wide as the `Int32` `levenshtein` returns.
+fn is_wide_integer(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int32 | DataType::Int64 | DataType::UInt32 | DataType::UInt64
+    )
+}
+
+/// The value of a literal, with the casts around it applied.
+fn literal_value(expr: &Expr) -> Option<ScalarValue> {
+    match expr {
+        Expr::Literal(value, _) => Some(value.clone()),
+        Expr::Cast(cast) => literal_value(&cast.expr)?
+            .cast_to(cast.field.data_type())
+            .ok(),
+        Expr::TryCast(cast) => literal_value(&cast.expr)?
+            .cast_to(cast.field.data_type())
+            .ok(),
         _ => None,
     }
 }
 
-/// An integer literal's value, casts aside.
+/// A string literal's value, its casts applied.
+fn literal_str(expr: &Expr) -> Option<String> {
+    match literal_value(expr)? {
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// An integer literal's value, its casts applied.
 fn literal_int(expr: &Expr) -> Option<i64> {
-    match uncast(expr.clone()) {
-        Expr::Literal(value, _) => match value {
+    match literal_value(expr) {
+        Some(value) => match value {
             ScalarValue::Int8(Some(v)) => Some(i64::from(v)),
             ScalarValue::Int16(Some(v)) => Some(i64::from(v)),
             ScalarValue::Int32(Some(v)) => Some(i64::from(v)),
@@ -294,7 +332,7 @@ fn is_non_empty(condition: &Expr, word: &Column) -> bool {
     let Expr::BinaryExpr(BinaryExpr { left, op, right }) = condition else {
         return false;
     };
-    let is_word = |e: &Expr| matches!(uncast(e.clone()), Expr::Column(c) if &c == word);
+    let is_word = |e: &Expr| matches!(uncast(e.clone(), is_text), Expr::Column(c) if &c == word);
     let is_empty = |e: &Expr| literal_str(e).is_some_and(|s| s.is_empty());
     *op == Operator::NotEq
         && ((is_word(left) && is_empty(right)) || (is_empty(left) && is_word(right)))
@@ -314,11 +352,11 @@ fn edit_bound(condition: &Expr, word: &Column) -> Option<(String, usize)> {
         Operator::Gt => (right.as_ref(), Operator::Lt, left.as_ref()),
         _ => return None,
     };
-    let args = call_args(distance.clone(), "levenshtein")?;
+    let args = call_args_through(distance.clone(), "levenshtein", is_wide_integer)?;
     let [a, b] = args.as_slice() else {
         return None;
     };
-    let is_word = |e: &Expr| matches!(uncast(e.clone()), Expr::Column(c) if &c == word);
+    let is_word = |e: &Expr| matches!(uncast(e.clone(), is_text), Expr::Column(c) if &c == word);
     let target = match (is_word(a), is_word(b)) {
         (true, false) => literal_str(b)?,
         (false, true) => literal_str(a)?,

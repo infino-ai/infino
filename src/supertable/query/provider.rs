@@ -1349,20 +1349,20 @@ impl SupertableProvider {
     /// the dictionary: its walk is the one a rare word's scan is spared most by.
     ///
     /// A conjunct is exact only beside others (a `NOT` beside the positive conjunct it
-    /// subtracts from, a `keyword` equality beside a text one), so one whose reading changes
-    /// once these leave is checked over the rows too: DataFusion was told the scan answers it,
-    /// and checking a conjunct the index also applied is only redundant. When one of those
-    /// reads a column the scan does not decode, the index keeps them all.
+    /// subtracts from, a `keyword` equality beside a text one, a range beside any text
+    /// conjunct), so one whose reading changes once these leave is checked over the rows too:
+    /// DataFusion was told the scan answers it, and checking a conjunct the index also applied
+    /// is only redundant. When one of those reads a column the scan does not decode, the index
+    /// keeps them all.
+    ///
+    /// A plain `LIMIT` reads its column for every row it returns too, and stops at the first
+    /// rows the check over them keeps, as the row filter under a `LIMIT` does; a top-k ranks
+    /// rows it then reads only some of, which the index serves.
     fn decoded_conjuncts(
         &self,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
-        limit: Option<usize>,
-    ) -> Option<Vec<usize>> {
-        // A plain `LIMIT` reads its column for every row it returns too, and stops at the first
-        // rows the check over them keeps, as the row filter under a `LIMIT` does; a top-k ranks
-        // rows it then reads only some of, which the index serves.
-        let _ = limit;
+    ) -> Option<DecodedConjuncts> {
         if self.top_k.is_some() || self.read_rows.is_some() || self.count_range.is_some() {
             return None;
         }
@@ -1400,11 +1400,21 @@ impl SupertableProvider {
             .filter(|(at, _)| !walked.contains(at))
             .collect();
         let after = self.exact_conjuncts(rest.iter().map(|(_, filter)| *filter), &fts_cols);
-        let mut moved = walked;
-        for ((at, _), now) in rest.iter().zip(after) {
+        // A range is exact only beside a text conjunct (`exact_ranges`), which may be the
+        // walked one alone.
+        let ranges_before = self.exact_ranges(filters, before.iter().any(Option::is_some));
+        let ranges_after = self.exact_ranges(
+            rest.iter().map(|(_, filter)| *filter),
+            after.iter().any(Option::is_some),
+        );
+        let mut moved = walked.clone();
+        for (((at, _), now), range_now) in rest.iter().zip(after).zip(ranges_after) {
             let was = before[*at].as_ref().map(|(_, exact)| *exact);
             let is = now.as_ref().map(|(_, exact)| *exact);
-            if was == Some(true) && is != Some(true) {
+            let text_changed = was == Some(true) && is != Some(true);
+            let range_changed =
+                was.is_none() && ranges_before[*at].is_some() && range_now.is_none();
+            if text_changed || range_changed {
                 moved.push(*at);
             }
         }
@@ -1420,7 +1430,7 @@ impl SupertableProvider {
             return None;
         }
         moved.sort_unstable();
-        Some(moved)
+        Some(DecodedConjuncts { walked, moved })
     }
 
     /// `filters` (the conjuncts of one `WHERE`) split as the scan reads them: the
@@ -1908,17 +1918,20 @@ impl SupertableProvider {
                         )));
                     }
                     work.merge(term_work);
-                    let superset = text.superset().rows(
-                        &|leaf| {
-                            terms
-                                .iter()
-                                .zip(&rows)
-                                .find(|(term, _)| **term == leaf.needle)
-                                .map(|(_, rows)| rows.clone())
-                                .unwrap_or_default()
-                        },
-                        &|_| ContainsRows::default(),
-                    );
+                    let superset = text
+                        .superset()
+                        .rows(
+                            &|leaf| {
+                                terms
+                                    .iter()
+                                    .zip(&rows)
+                                    .find(|(term, _)| **term == leaf.needle)
+                                    .map(|(_, rows)| rows.clone())
+                                    .unwrap_or_default()
+                            },
+                            &|_| ContainsRows::default(),
+                        )
+                        .ok_or_else(lone_negation)?;
                     ContainsRows {
                         proven: RoaringBitmap::new(),
                         doubtful: superset.proven | superset.doubtful,
@@ -1952,21 +1965,24 @@ impl SupertableProvider {
                 text.column
             )));
         }
-        let mut rows = check.filter.rows(
-            &|leaf| {
-                leaf_rows
-                    .get(&(leaf.column.as_str(), leaf.needle.as_str(), leaf.kind))
-                    .cloned()
-                    .unwrap_or_default()
-            },
-            &|text| {
-                text_rows
-                    .iter()
-                    .find(|(seen, _)| *seen == text)
-                    .map(|(_, rows)| rows.clone())
-                    .unwrap_or_default()
-            },
-        );
+        let mut rows = check
+            .filter
+            .rows(
+                &|leaf| {
+                    leaf_rows
+                        .get(&(leaf.column.as_str(), leaf.needle.as_str(), leaf.kind))
+                        .cloned()
+                        .unwrap_or_default()
+                },
+                &|text| {
+                    text_rows
+                        .iter()
+                        .find(|(seen, _)| *seen == text)
+                        .map(|(_, rows)| rows.clone())
+                        .unwrap_or_default()
+                },
+            )
+            .ok_or_else(lone_negation)?;
         // The range conjuncts, from the range index: its rows are exactly
         // the interval's. A superfile without the index has its rows
         // checked against their values instead, with the rest below.
@@ -3790,6 +3806,12 @@ fn lacks_positions(e: &ReadError) -> bool {
     matches!(e, ReadError::Fts(f) if matches!(f.as_ref(), FtsError::PositionsUnavailable { .. }))
 }
 
+/// The error for an exact filter holding a `NOT` outside an `AND`, which
+/// [`ExactFilter::rows`] cannot answer: the classification never builds one.
+fn lone_negation() -> DataFusionError {
+    DataFusionError::Internal("an exact filter holds a negation outside an AND".to_owned())
+}
+
 /// Whether `e` says a superfile has no `standard` postings for a column:
 /// no FTS section at all, no index on the column, or one under another
 /// analyzer.
@@ -3804,11 +3826,18 @@ pub(crate) fn holds_no_postings(e: &ReadError) -> bool {
     }
 }
 
-/// A scan's conjuncts the index answers or narrows ([`SupertableProvider::exact_filter`]),
-/// compiled once per scan together with the check their doubtful rows get.
-/// A `WHERE`'s conjuncts as the scan reads them (see
-/// [`SupertableProvider::exact_selection`]).
-/// See [`SupertableProvider::exact_plan`].
+/// The conjuncts a scan checks over its decoded rows ([`SupertableProvider::decoded_conjuncts`]),
+/// by position in its filters.
+struct DecodedConjuncts {
+    /// The word patterns a walk would answer: they leave the scan.
+    walked: Vec<usize>,
+    /// Those and the conjuncts exact only beside them, checked above the scan. Each of the
+    /// latter stays in the scan too, as a bound.
+    moved: Vec<usize>,
+}
+
+/// The survivors of an exact scan and where its terms sit in them. See
+/// [`SupertableProvider::exact_plan`].
 struct ExactPlan {
     check: ExactCheck,
     survivors: Vec<Arc<SuperfileEntry>>,
@@ -3817,6 +3846,8 @@ struct ExactPlan {
     now: Instant,
 }
 
+/// A `WHERE`'s conjuncts as the scan reads them (see
+/// [`SupertableProvider::exact_selection`]).
 struct ExactSelection {
     /// The conjuncts answered exactly; `None` when there are none.
     check: Option<ExactCheck>,
@@ -3827,6 +3858,8 @@ struct ExactSelection {
     every_exact: bool,
 }
 
+/// A scan's conjuncts the index answers or narrows ([`SupertableProvider::exact_filter`]),
+/// compiled once per scan together with the check their doubtful rows get.
 struct ExactCheck {
     /// The conjunction as the dictionary answers it: an `AND` of the
     /// conjuncts.
@@ -4217,16 +4250,21 @@ impl TableProvider for SupertableProvider {
         }
         // The conjuncts a walk would answer over a column the scan decodes for every row anyway
         // are checked over the decoded rows, above a scan of the rest (see `decoded_conjuncts`).
-        if let Some(moved) = self.decoded_conjuncts(projection, filters, limit) {
-            let (checked, rest): (Vec<(usize, &Expr)>, Vec<(usize, &Expr)>) = filters
+        if let Some(DecodedConjuncts { walked, moved }) =
+            self.decoded_conjuncts(projection, filters)
+        {
+            // The scan keeps every conjunct but the walked ones: those that moved with them are
+            // bounds there (a range or keyword value still prunes files) and exact above it.
+            let rest: Vec<Expr> = filters
                 .iter()
                 .enumerate()
-                .partition(|(at, _)| moved.contains(at));
-            let rest: Vec<Expr> = rest.into_iter().map(|(_, filter)| filter.clone()).collect();
-            let scanned = self.scan(state, projection, &rest, None).await?;
-            let predicate = checked
-                .into_iter()
+                .filter(|(at, _)| !walked.contains(at))
                 .map(|(_, filter)| filter.clone())
+                .collect();
+            let scanned = self.scan(state, projection, &rest, None).await?;
+            let predicate = moved
+                .iter()
+                .map(|&at| filters[at].clone())
                 .reduce(Expr::and)
                 .map(unqualified)
                 .transpose()?

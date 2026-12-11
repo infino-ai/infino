@@ -2174,19 +2174,20 @@ impl ExactFilter {
     /// are the doubtful ones. Under `AND` that is the intersection of the
     /// children's proven rows, and of their admitted rows; under `OR` the
     /// union of each.
+    ///
+    /// `None` for a `NOT` outside an `AND`: it is only ever built as a conjunct, which the `AND`
+    /// subtracts, since alone it would need every row of the superfile.
     pub(crate) fn rows(
         &self,
         leaf_rows: &dyn Fn(&ExactContains) -> ContainsRows,
         text_rows: &dyn Fn(&ExactText) -> ContainsRows,
-    ) -> ContainsRows {
+    ) -> Option<ContainsRows> {
         match self {
-            ExactFilter::Contains(leaf) => leaf_rows(leaf),
-            ExactFilter::Text(text) => text_rows(text),
+            ExactFilter::Contains(leaf) => Some(leaf_rows(leaf)),
+            ExactFilter::Text(text) => Some(text_rows(text)),
             ExactFilter::And(children) => combine_rows(children, leaf_rows, text_rows, true),
             ExactFilter::Or(children) => combine_rows(children, leaf_rows, text_rows, false),
-            // Only ever a conjunct, which `combine_rows` subtracts: alone it
-            // would need every row of the superfile.
-            ExactFilter::Not(_) => unreachable!("a negation is only ever a conjunct of an AND"),
+            ExactFilter::Not(_) => None,
         }
     }
 }
@@ -2212,7 +2213,7 @@ fn combine_rows(
     leaf_rows: &dyn Fn(&ExactContains) -> ContainsRows,
     text_rows: &dyn Fn(&ExactText) -> ContainsRows,
     and: bool,
-) -> ContainsRows {
+) -> Option<ContainsRows> {
     let mut proven: Option<RoaringBitmap> = None;
     let mut admitted: Option<RoaringBitmap> = None;
     // A negated conjunct's rows, subtracted once the positive ones are in:
@@ -2221,13 +2222,15 @@ fn combine_rows(
     let mut negated_proven = RoaringBitmap::new();
     let mut negated_admitted = RoaringBitmap::new();
     for child in children {
-        if let ExactFilter::Not(negated) = child {
-            let rows = negated.rows(leaf_rows, text_rows);
+        if let ExactFilter::Not(negated) = child
+            && and
+        {
+            let rows = negated.rows(leaf_rows, text_rows)?;
             negated_admitted |= &rows.proven | &rows.doubtful;
             negated_proven |= rows.proven;
             continue;
         }
-        let rows = child.rows(leaf_rows, text_rows);
+        let rows = child.rows(leaf_rows, text_rows)?;
         let child_admitted = &rows.proven | &rows.doubtful;
         let merge = |acc: Option<RoaringBitmap>, next: RoaringBitmap| match acc {
             Some(acc) if and => acc & next,
@@ -2243,7 +2246,7 @@ fn combine_rows(
     admitted -= &negated_proven;
     let mut doubtful = admitted;
     doubtful -= &proven;
-    ContainsRows { proven, doubtful }
+    Some(ContainsRows { proven, doubtful })
 }
 
 /// `filter` as an [`ExactFilter`], or `None` when some part of it is not
@@ -3826,19 +3829,19 @@ mod tests {
         assert_eq!(
             ExactFilter::And(vec![a.clone(), b.clone()])
                 .rows(&leaf_rows, &|_| ContainsRows::default()),
-            rows(&[2], &[1])
+            Some(rows(&[2], &[1]))
         );
         // OR: proven in either; admitted in either, less the proven.
         assert_eq!(
             ExactFilter::Or(vec![a.clone(), b.clone()])
                 .rows(&leaf_rows, &|_| ContainsRows::default()),
-            rows(&[1, 2, 4], &[3, 5])
+            Some(rows(&[1, 2, 4], &[3, 5]))
         );
         // Nested: (a AND b) OR a.
         assert_eq!(
             ExactFilter::Or(vec![ExactFilter::And(vec![a.clone(), b]), a])
                 .rows(&leaf_rows, &|_| ContainsRows::default()),
-            rows(&[1, 2], &[3])
+            Some(rows(&[1, 2], &[3]))
         );
     }
 
@@ -3860,7 +3863,15 @@ mod tests {
         assert_eq!(
             ExactFilter::And(vec![a, ExactFilter::Not(Box::new(b))])
                 .rows(&leaf_rows, &|_| ContainsRows::default()),
-            rows(&[1], &[3, 4, 5])
+            Some(rows(&[1], &[3, 4, 5]))
+        );
+        // A negation outside an `AND` has no rows of its own.
+        let lone = ExactFilter::Not(Box::new(leaf("title", "a")));
+        assert_eq!(lone.rows(&leaf_rows, &|_| ContainsRows::default()), None);
+        assert_eq!(
+            ExactFilter::Or(vec![leaf("title", "b"), lone])
+                .rows(&leaf_rows, &|_| ContainsRows::default()),
+            None
         );
     }
 
