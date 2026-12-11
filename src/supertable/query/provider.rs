@@ -10401,6 +10401,106 @@ pub(crate) mod tests {
         );
     }
 
+    /// The most reads a file in the covered-file test takes: the selection's postings, then its
+    /// keys' postings and their values.
+    const COVERED_FILE_MAX_READS: usize = 3;
+
+    /// A grouped count over a file the term index covers but lists none of the keys' values in
+    /// reads none of its dictionary to learn they are absent.
+    #[test]
+    fn a_file_the_index_covers_without_the_keys_values_reads_no_dictionary_for_them() {
+        // Two files whose bodies all say `error`; the first's `sev` holds `info`, `warn` and
+        // `error`, the second's is NULL in every row; the term index covers both. A cold handle
+        // over storage that records its reads.
+        //  - `sev, count(*) ... WHERE text_match(body, 'error') GROUP BY sev` counts both files'
+        //    rows, the second's under NULL;
+        //  - the second file is read for `error`'s postings and its NULL keys, never for its
+        //    dictionary: the index says it holds no listed value.
+        // This test pins a covered file's absent terms taken from the index.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sev", DataType::LargeUtf8, true),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let options = || {
+            SupertableOptions::new(
+                Arc::clone(&schema),
+                vec![
+                    FtsConfig::new("body"),
+                    FtsConfig::new("sev").analyzer(Analyzer::Keyword),
+                ],
+                vec![],
+            )
+            .expect("options")
+        };
+        let sev = |row: usize| ["info", "warn", "error"][row % 3];
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        {
+            let table =
+                Supertable::create(options().with_storage(Arc::clone(&storage))).expect("create");
+            let mut writer = table.writer().expect("writer");
+            for file in 0..2 {
+                let bodies: Vec<String> = (0..OVERLAP_TEST_ROWS)
+                    .map(|row| format!("error number {file} {row}"))
+                    .collect();
+                let sevs: Vec<Option<&str>> = (0..OVERLAP_TEST_ROWS)
+                    .map(|row| (file == 0).then(|| sev(row)))
+                    .collect();
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(LargeStringArray::from(sevs)),
+                        Arc::new(LargeStringArray::from(
+                            bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                        )),
+                    ],
+                )
+                .expect("batch");
+                writer.append(&batch).expect("append");
+                writer.commit().expect("commit");
+            }
+        }
+        let slow = SlowStorage::wrap(Arc::clone(&storage), Duration::ZERO);
+        let table =
+            Supertable::open(options().with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>))
+                .expect("open");
+        let reader = table.reader().expect("reader");
+        assert!(
+            reader.manifest().term_index_ref().is_some(),
+            "the table has a term index"
+        );
+        let sql =
+            "SELECT sev, count(*) FROM supertable WHERE text_match(body, 'error') GROUP BY sev";
+        let mut counts: BTreeMap<Option<String>, i64> = BTreeMap::new();
+        for batch in reader.query_sql(sql).expect("sql") {
+            let keys = batch.column(0).as_string::<i64>();
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count");
+            for i in 0..batch.num_rows() {
+                let key = (!keys.is_null(i)).then(|| keys.value(i).to_owned());
+                counts.insert(key, values.value(i));
+            }
+        }
+        let mut want: BTreeMap<Option<String>, i64> = BTreeMap::new();
+        for row in 0..OVERLAP_TEST_ROWS {
+            *want.entry(Some(sev(row).to_owned())).or_default() += 1;
+        }
+        want.insert(None, OVERLAP_TEST_ROWS as i64);
+        assert_eq!(counts, want);
+        // Each file: the selection's postings and its keys' postings or values. A file reading
+        // its dictionary for each of the three listed values would take three more.
+        let reads = slow.reads_per_object_of(SUPERFILE_PATH_FRAGMENT);
+        assert_eq!(reads.len(), 2, "{reads:?}");
+        assert!(
+            reads.iter().all(|&n| n <= COVERED_FILE_MAX_READS),
+            "no dictionary read for an absent value: {reads:?}"
+        );
+    }
+
     /// Files in the sparse `LIMIT` test; only the last holds rows of the filter.
     const SPARSE_LIMIT_FILES: usize = 8;
     /// The sparse `LIMIT` test's page.
@@ -10411,7 +10511,9 @@ pub(crate) mod tests {
     #[test]
     fn a_sparse_limited_selection_reads_the_rest_in_one_round() {
         // SPARSE_LIMIT_FILES files whose manifest entries carry their open batches; only the
-        // last says `beta`. A cold handle over storage whose every read is slowed.
+        // last says `beta` in live rows, each other one in two rows, deleted (two, so its
+        // postings sit in the file rather than inline in the index), so every file must be read
+        // for `beta`. A cold handle over storage whose every read is slowed.
         //  - `... WHERE text_match(title, 'beta') LIMIT 5` returns five `beta` rows;
         //  - after the first file, the other files are read together.
         // This test pins the second round's size: by doubling it would be two files.
@@ -10425,14 +10527,21 @@ pub(crate) mod tests {
             let mut writer = table.writer().expect("writer");
             for file in 0..SPARSE_LIMIT_FILES {
                 let titles: Vec<String> = (0..OVERLAP_TEST_ROWS)
-                    .map(|row| match file + 1 == SPARSE_LIMIT_FILES {
-                        true => format!("beta w{row}"),
-                        false => format!("alpha f{file} w{row}"),
+                    .map(|row| match (file + 1 == SPARSE_LIMIT_FILES, row) {
+                        (true, _) => format!("beta w{row}"),
+                        (false, 0 | 1) => format!("beta gone f{file}"),
+                        (false, _) => format!("alpha f{file} w{row}"),
                     })
                     .collect();
                 let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
                 writer.append(&build_title_batch(&titles)).expect("append");
                 writer.commit().expect("commit");
+            }
+            drop(writer);
+            for file in 0..SPARSE_LIMIT_FILES - 1 {
+                table
+                    .delete(col("title").eq(lit(format!("beta gone f{file}"))))
+                    .expect("delete");
             }
         }
         let slow = SlowStorage::wrap(Arc::clone(&storage), SCAN_OPEN_READ_DELAY);
@@ -10478,8 +10587,8 @@ pub(crate) mod tests {
         // storage that records its reads.
         //  - `sev, count(*) ... WHERE text_match(body, 'error') GROUP BY sev` counts the first
         //    file's groups, from the postings;
-        //  - a file holding no row of the selection is read once, for the term, and never for
-        //    its keys' postings.
+        //  - a file holding no row of the selection is not read, for the term or its keys'
+        //    postings.
         // This test pins the keys' postings read after the selection, per file.
         let schema = Arc::new(Schema::new(vec![
             Field::new("sev", DataType::LargeUtf8, false),
@@ -10545,13 +10654,13 @@ pub(crate) mod tests {
             plan.contains("__group_counts"),
             "counted from the postings: {plan}"
         );
-        // Planning counted the groups already (the count runs as the plan is built); the files
-        // the index lists no `error` in had their dictionary read for it, and nothing else.
+        // Planning counted the groups already (the count runs as the plan is built). The files
+        // the index lists no `error` in are known to hold no row of the selection, so neither
+        // their postings nor their keys' are read.
         let planned = slow.reads_per_object_of(SUPERFILE_PATH_FRAGMENT);
-        assert_eq!(planned.len(), GROUPED_READ_FILES);
         assert_eq!(
-            planned[..GROUPED_READ_FILES - 1],
-            vec![1; GROUPED_READ_FILES - 1],
+            planned.len(),
+            1,
             "a file the selection holds no row of reads no key postings: {planned:?}"
         );
         let mut counts: BTreeMap<String, i64> = BTreeMap::new();
