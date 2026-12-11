@@ -1475,7 +1475,7 @@ impl Supertable {
     /// # let row = |s: &str| RecordBatch::try_new(
     /// #     schema.clone(), vec![Arc::new(LargeStringArray::from(vec![s]))]).expect("batch");
     /// # posts.append(&row("draft"), None)?;
-    /// let stats = posts.update(col("body").eq(lit("draft")), &row("published"), None)?;
+    /// let stats = posts.update(col("body").eq(lit("draft")), &row("published"))?;
     /// assert_eq!(stats.matched(), 1);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
@@ -1539,7 +1539,7 @@ impl Supertable {
     /// # let posts = db.create_table("posts", schema.clone(), IndexSpec::new().fts("body"))?;
     /// # posts.append(&RecordBatch::try_new(
     /// #     schema, vec![Arc::new(LargeStringArray::from(vec!["spam"]))])?, None)?;
-    /// let stats = posts.delete(col("body").eq(lit("spam")), None)?;
+    /// let stats = posts.delete(col("body").eq(lit("spam")))?;
     /// assert_eq!(stats.n_tombstoned(), 1);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
