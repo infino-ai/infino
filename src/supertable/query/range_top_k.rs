@@ -318,8 +318,8 @@ mod tests {
                 SuperfileHit,
                 column_cache::DecodedColumnCache,
                 provider::{
-                    SELECTED_TOP_K_MAX_ROWS, TopKHint, WalkFallback, tests::planned_files,
-                    walk_probe,
+                    HANDED_TAKE_MAX_ROWS, SELECTED_TOP_K_MAX_ROWS, TopKHint, WalkFallback,
+                    tests::planned_files, walk_probe,
                 },
                 range_top_k::provider_of,
                 sorted::WINDOW_MARGIN,
@@ -843,6 +843,15 @@ mod tests {
                 (0..plans.len()).map(move |i| plans.value(i).to_owned())
             })
             .collect();
+        // Rows a top-k handed the scan are read at once, which its line says.
+        if let Some(handed) = text
+            .split("reads ")
+            .nth(1)
+            .filter(|rest| rest.contains(" handed rows"))
+        {
+            let number: String = handed.chars().take_while(char::is_ascii_digit).collect();
+            return number.parse().expect("handed row count");
+        }
         let line = text
             .lines()
             .find(|l| l.contains("DataSourceExec") || l.contains("CachedScanExec"))
@@ -1820,6 +1829,109 @@ mod tests {
         let orders = walk_probe::orders_by_index(superfile);
         assert_eq!(rows(&sql), rows(&oracle), "{sql}");
         assert_eq!(walk_probe::orders_by_index(superfile), orders, "{sql}");
+    }
+
+    /// Rows of the handed-rows test's one file, and of each of its row groups.
+    const HANDED_ROWS: i64 = 6_000;
+    const HANDED_ROW_GROUP_ROWS: usize = 1_000;
+    /// Every this-many rows holds `beta`: a page of them spans row groups.
+    const HANDED_EVERY: i64 = 700;
+
+    /// The few rows a top-k hands its scan are read at once, through the search's take, rather
+    /// than by the Parquet scan a row group at a time, and come out as the scan's would.
+    #[test]
+    fn the_rows_a_top_k_hands_its_scan_are_read_at_once() {
+        // One file of HANDED_ROWS rows in row groups of HANDED_ROW_GROUP_ROWS, `seq` (range
+        // indexed) the row number, `msg` full-text with `beta` every HANDED_EVERY rows, `tag` a
+        // plain string; the last `beta` row deleted.
+        //  - `SELECT seq, msg, tag ... WHERE text_match(msg, 'beta') ORDER BY seq DESC NULLS LAST LIMIT
+        //    k`, for pages within and past a row group, returns the sort's rows over `seq + 0`,
+        //    a full-text and a plain string column included;
+        //  - the scan's line says it read the page's rows at once;
+        //  - a page past the most rows read that way goes to the Parquet scan.
+        // This test pins the handed rows' take and its answer.
+        let dir = TempDir::new().expect("tempdir");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("msg", DataType::LargeUtf8, false),
+            Field::new("tag", DataType::LargeUtf8, false),
+        ]));
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let mut options =
+            SupertableOptions::new(Arc::clone(&schema), vec![FtsConfig::new("msg")], vec![])
+                .expect("options")
+                .with_storage(storage)
+                .with_range_indexes(&["seq".to_string()]);
+        options.row_group_size = Some(HANDED_ROW_GROUP_ROWS);
+        let st = Supertable::create(options).expect("create");
+        let msgs: Vec<String> = (0..HANDED_ROWS)
+            .map(|row| match row % HANDED_EVERY {
+                0 => format!("beta w{row}"),
+                _ => format!("alpha w{row}"),
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..HANDED_ROWS)),
+                Arc::new(LargeStringArray::from(
+                    msgs.iter().map(String::as_str).collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from_iter_values(
+                    (0..HANDED_ROWS).map(|row| format!("t{}", row % 7)),
+                )),
+            ],
+        )
+        .expect("batch");
+        let mut writer = st.writer().expect("writer");
+        writer.append(&batch).expect("append");
+        writer.commit().expect("commit");
+        drop(writer);
+        let last_beta = (HANDED_ROWS - 1) / HANDED_EVERY * HANDED_EVERY;
+        st.delete(col("seq").eq(lit(last_beta))).expect("delete");
+        let reader = st.reader().expect("reader");
+        let rows = |sql: &str| -> Vec<String> {
+            reader
+                .query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows())
+                        .map(|i| {
+                            (0..batch.num_columns())
+                                .map(|c| array_value_to_string(batch.column(c), i).expect("value"))
+                                .collect::<Vec<_>>()
+                                .join("|")
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        for limit in [1, 4] {
+            let sql = format!(
+                "SELECT seq, msg, tag FROM supertable WHERE text_match(msg, 'beta') \
+                 ORDER BY seq DESC NULLS LAST LIMIT {limit}"
+            );
+            let oracle = format!(
+                "SELECT seq, msg, tag FROM supertable WHERE text_match(msg, 'beta') \
+                 ORDER BY seq + 0 DESC NULLS LAST LIMIT {limit}"
+            );
+            assert_eq!(rows(&sql), rows(&oracle), "{sql}");
+            let plan = explained(&reader, &sql);
+            assert!(
+                plan.contains(&format!("reads {limit} handed rows at once")),
+                "{sql}: {plan}"
+            );
+        }
+        // Past the most rows taken at once: every `alpha` row, from the Parquet scan.
+        let many = HANDED_TAKE_MAX_ROWS + 1;
+        let sql = format!(
+            "SELECT seq FROM supertable WHERE text_match(msg, 'alpha') \
+             ORDER BY seq DESC NULLS LAST LIMIT {many}"
+        );
+        let plan = explained(&reader, &sql);
+        assert!(!plan.contains("handed rows at once"), "{sql}: {plan}");
     }
 
     #[test]

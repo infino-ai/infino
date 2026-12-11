@@ -155,9 +155,13 @@ use crate::{
             dispatch::tag_hits,
             exec::{
                 cached_scan_exec::{
-                    CachedFile, CachedScanExec, RowGroupFilter, has_columns, projected_schema,
+                    CachedFile, CachedScanExec, RowGroupFilter, as_scan_type, has_columns,
+                    projected_schema,
                 },
-                common::{BoundPredicate, PushedPredicate, take_file_columns, unqualified},
+                common::{
+                    BoundPredicate, PushedPredicate, hit_output_schema, take_file_columns,
+                    unqualified,
+                },
                 metered_exec::MeteredExec,
             },
             fts::{
@@ -1320,6 +1324,89 @@ impl SupertableProvider {
             }
         }
         out
+    }
+
+    /// A scan of `rows`, the rows a top-k handed it in each of `files` (the files holding any),
+    /// read at once: every file's pages for its rows in one round, as a search reads its hits,
+    /// where the Parquet scan reads a file's row groups one after another. The rows come out in
+    /// `projection`'s schema, each file's in file order, under the scan's meter with `note`.
+    /// `None`, leaving them to the Parquet scan, when they are more than
+    /// [`HANDED_TAKE_MAX_ROWS`], the scan reads no column, or decoded columns are kept across
+    /// statements (whose scan serves them).
+    async fn handed_rows_exec(
+        &self,
+        projection: Option<&Vec<usize>>,
+        files: &[Arc<SuperfileEntry>],
+        rows: &HashMap<Uuid, RoaringBitmap>,
+        note: Option<Arc<str>>,
+    ) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
+        let handed: u64 = rows.values().map(RoaringBitmap::len).sum();
+        if handed > HANDED_TAKE_MAX_ROWS || self.manifest.options.decoded_columns.is_some() {
+            return Ok(None);
+        }
+        let schema = match projection {
+            Some(indices) => Arc::new(self.schema.project(indices)?),
+            None => Arc::clone(&self.schema),
+        };
+        if schema.fields().is_empty() {
+            return Ok(None);
+        }
+        let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        let stored = hit_output_schema(&self.manifest.stored_schema(), &names)?;
+        let op_stats = self.scan_store.op_stats();
+        let in_flight = self.manifest.options.superfiles_in_flight;
+        let batches = try_join_bounded(
+            files.iter().cloned().map(|entry| {
+                let (names, stored, schema, op_stats) = (&names, &stored, &schema, &op_stats);
+                async move {
+                    // The top-k left deleted rows out of what it handed.
+                    let locals: Vec<u32> = rows
+                        .get(&entry.superfile_id)
+                        .map(|found| found.iter().collect())
+                        .unwrap_or_default();
+                    if locals.is_empty() {
+                        return Ok::<_, DataFusionError>(None);
+                    }
+                    let prepared = self.prepared_scan_file(Arc::clone(&entry)).await?;
+                    let taken = take_file_columns(
+                        &self.manifest,
+                        &prepared.reader,
+                        locals,
+                        names,
+                        stored,
+                        op_stats,
+                    )
+                    .await?;
+                    let columns = taken
+                        .columns()
+                        .iter()
+                        .zip(schema.fields())
+                        .map(|(column, field)| as_scan_type(column, field.data_type()))
+                        .collect::<DfResult<Vec<_>>>()?;
+                    let batch = RecordBatch::try_new(Arc::clone(schema), columns)?;
+                    Ok(Some((prepared.path.to_string(), batch)))
+                }
+            }),
+            in_flight,
+        )
+        .await?;
+        let (paths, batches): (Vec<String>, Vec<RecordBatch>) =
+            batches.into_iter().flatten().unzip();
+        // `EXPLAIN` names the rows read and their files, as the Parquet scan's line would.
+        let read = format!(
+            "reads {} handed rows at once from {}",
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            paths.join(", ")
+        );
+        let note = match note.or_else(|| self.scan_note.clone()) {
+            Some(note) => format!("{note}; {read}"),
+            None => read,
+        };
+        let taken: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        Ok(Some(Arc::new(
+            MeteredExec::new(taken, op_stats).with_note(Some(Arc::from(note))),
+        )))
     }
 
     /// A scan of no file: one partition of no rows, in `projection`'s schema, so `COUNT(*)` is 0
@@ -3879,6 +3966,11 @@ fn negated_inner(filter: &Expr) -> Option<Expr> {
 /// each is a value read, against the scan's every projected column of every selected row.
 pub(crate) const SELECTED_TOP_K_MAX_ROWS: u64 = 1 << 16;
 
+/// Most rows a top-k may hand its scan for them to be read at once, every file's pages in one
+/// round, rather than through the Parquet scan, which reads a file's row groups one after
+/// another: a page or a few, well under a batch.
+pub(crate) const HANDED_TAKE_MAX_ROWS: u64 = 4_096;
+
 /// How many times the files a plain `LIMIT`'s selection seems to need, by the rows the files read
 /// so far held, its next group reads: a margin for files that hold fewer.
 const LIMIT_GROUP_MARGIN: usize = 2;
@@ -4561,6 +4653,14 @@ impl TableProvider for SupertableProvider {
         // one.
         if survivor_entries.is_empty() {
             return self.empty_scan(projection);
+        }
+        // A top-k that handed the scan a page's rows has them read at once.
+        if let Some(rows) = &top_k_rows
+            && let Some(taken) = self
+                .handed_rows_exec(projection, &survivor_entries, rows, walk_note.clone())
+                .await?
+        {
+            return Ok(taken);
         }
 
         // Every surviving superfile's tombstones, before the per-superfile
