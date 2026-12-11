@@ -1676,26 +1676,32 @@ mod tests {
         );
     }
 
-    /// Files in the sparse-selection order test, and rows in each.
+    /// Files in the index-ordered selection test, and rows in each: together past the cap on
+    /// the rows a selection decodes its sort column for.
     const SPARSE_FILES: i64 = 3;
-    const SPARSE_ROWS: i64 = 6_000;
+    const SPARSE_ROWS: i64 = 55_000;
     /// Every this-many rows holds `beta`, the selection.
-    const SPARSE_EVERY: i64 = 37;
+    const SPARSE_EVERY: i64 = 2;
     /// Rows sharing each `seq` value, so pages cut ties.
     const SPARSE_TIES: i64 = 3;
+    /// A `seq` bound leaving a selection well within the cap.
+    const SPARSE_SMALL: i64 = 300;
 
-    /// A sparse selection ordered from the range index answers as the sort over every row does:
-    /// ties, NULLs, deletes, both directions, a range on the column or none, and a limit past
-    /// the selection.
+    /// A selection past the cap ordered from the range index answers as the sort over every row
+    /// does: ties, NULLs, deletes, both directions, a range on the column or none, and a limit
+    /// past the selection.
     #[test]
-    fn a_sparse_selection_ordered_from_the_range_index_answers_as_the_sort_does() {
+    fn a_selection_ordered_from_the_range_index_answers_as_the_sort_does() {
         // SPARSE_FILES files of SPARSE_ROWS rows, `seq` (range indexed, nullable) the row's
         // position over SPARSE_TIES, so each value is held by SPARSE_TIES rows; `beta` every
-        // SPARSE_EVERY rows, one in seven of those with a NULL `seq`; two `beta` rows deleted.
+        // SPARSE_EVERY rows, past the cap in all, one in seven of those with a NULL `seq`; two
+        // `beta` rows deleted.
         //  - each sort over the `beta` rows, the walk made to fail so the selection orders it,
-        //    returns what the same sort over `seq + 0` returns: the keys, and with `_id` or `msg`
-        //    after them, the rows.
-        // This test pins the selection's order from the range index against the sort.
+        //    returns what the same sort over `seq + 0` returns: the keys, and with `_id` after
+        //    them, the rows; a sort the hint takes is handed its rows by the index;
+        //  - a selection within the cap is ordered by decoding its sort column, not the index.
+        // This test pins the selection's order from the range index against the sort, and
+        // where it is used.
         let dir = TempDir::new().expect("tempdir");
         let schema = Arc::new(Schema::new(vec![
             Field::new("seq", DataType::Int64, true),
@@ -1762,19 +1768,15 @@ mod tests {
                 })
                 .collect()
         };
-        let hi = SPARSE_FILES * SPARSE_ROWS / SPARSE_TIES / 2;
+        // Bounds leaving out a few values at each end: the selection stays past the cap.
+        let hi = SPARSE_FILES * SPARSE_ROWS / SPARSE_TIES - 10;
         let beta = "text_match(msg, 'beta')";
         for (select, filter, order) in [
             ("seq", beta.to_string(), "DESC NULLS LAST"),
             ("seq", beta.to_string(), "ASC NULLS LAST"),
-            (
-                "seq",
-                format!("{beta} AND seq BETWEEN 100 AND {hi}"),
-                "DESC",
-            ),
+            ("seq", format!("{beta} AND seq BETWEEN 10 AND {hi}"), "DESC"),
             ("seq", format!("{beta} AND seq <= {hi}"), "ASC NULLS FIRST"),
             ("seq, _id", beta.to_string(), "DESC NULLS LAST, _id ASC"),
-            ("seq, msg", beta.to_string(), "DESC NULLS LAST, msg ASC"),
         ] {
             for limit in [1, 5, 200, 1_000] {
                 let sql = format!(
@@ -1785,9 +1787,28 @@ mod tests {
                      ORDER BY seq + 0 {order} LIMIT {limit}"
                 );
                 walk_probe::fail_next_walk(superfile, QueryError::internal("injected"));
-                assert_eq!(rows(&sql), rows(&oracle), "{sql}");
+                let orders = walk_probe::orders_by_index(superfile);
+                let got = rows(&sql);
+                let handed = walk_probe::rows_handed(superfile);
+                assert_eq!(got, rows(&oracle), "{sql}");
+                assert!(handed.is_some(), "the index hands the rows: {sql}");
+                assert_eq!(walk_probe::orders_by_index(superfile), orders + 1, "{sql}");
             }
         }
+        // A selection within the cap decodes the sort column for its rows instead: a sparse
+        // one's keys would cover most of the index.
+        let sql = format!(
+            "SELECT seq FROM supertable WHERE {beta} AND seq < {SPARSE_SMALL} \
+             ORDER BY seq DESC NULLS LAST LIMIT 5"
+        );
+        let oracle = format!(
+            "SELECT seq FROM supertable WHERE {beta} AND seq < {SPARSE_SMALL} \
+             ORDER BY seq + 0 DESC NULLS LAST LIMIT 5"
+        );
+        walk_probe::fail_next_walk(superfile, QueryError::internal("injected"));
+        let orders = walk_probe::orders_by_index(superfile);
+        assert_eq!(rows(&sql), rows(&oracle), "{sql}");
+        assert_eq!(walk_probe::orders_by_index(superfile), orders, "{sql}");
     }
 
     #[test]

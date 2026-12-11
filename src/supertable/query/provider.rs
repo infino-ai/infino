@@ -2999,11 +2999,11 @@ impl SupertableProvider {
 
     /// The first rows of `hint`'s order among those `filters` select, by file, when the scan
     /// answers every filter exactly ([`Self::answers_exactly`]): the selection from the index,
-    /// then its order from the sort column's range index where it has one
-    /// ([`Self::selection_order_range`]), the keys read from each file's near end until the
-    /// selection's rows among them reach `k`. Otherwise, when the selection holds at most
-    /// [`SELECTED_TOP_K_MAX_ROWS`] live rows, the sort column is read for its rows alone, rather
-    /// than every projected column of every selected row. With `hint.ties`, every row tied with
+    /// then, when it holds at most [`SELECTED_TOP_K_MAX_ROWS`] live rows, the sort column read
+    /// for its rows alone, rather than every projected column of every selected row. A larger
+    /// selection is ordered from the sort column's range index where it has one
+    /// ([`Self::selection_order_range`]): the keys read from each file's near end until the
+    /// selection's rows among them reach `k`. With `hint.ties`, every row tied with
     /// the last one is kept too, for the later sort keys to choose among. `None` leaves the rows
     /// to the scan.
     ///
@@ -3028,9 +3028,11 @@ impl SupertableProvider {
         let Some(check) = selection.check.as_ref() else {
             return Ok((None, HashMap::new()));
         };
-        // A sort column with a range index orders any selection from it: the rows the selection
-        // keeps among the keys read from each file's near end. Its cost does not grow with the
-        // selection, so no cap stops the selection's reads.
+        // A sort column with a range index orders a selection of any size from it: the rows the
+        // selection keeps among the keys read from each file's near end. A sparse selection
+        // reads most of those keys, more than the sort column's pages holding its rows, so the
+        // index orders only a selection past the cap, which the sort column cannot; no cap stops
+        // the selection's reads then.
         let ordered_by_index = self.selection_order_range(check, hint);
         let capped = ordered_by_index.is_none();
         let entries = survivors.clone();
@@ -3083,7 +3085,9 @@ impl SupertableProvider {
             .flatten()
             .map(|(id, _, rows)| (*id, rows.clone()))
             .collect();
-        if let Some((range, bounded)) = ordered_by_index {
+        if let Some((range, bounded)) = ordered_by_index
+            && selected_rows.load(atomic::Ordering::Acquire) > SELECTED_TOP_K_MAX_ROWS
+        {
             let holding: Vec<Arc<SuperfileEntry>> = entries
                 .into_iter()
                 .filter(|entry| read.get(&entry.superfile_id).is_some_and(|r| !r.is_empty()))
@@ -3095,6 +3099,8 @@ impl SupertableProvider {
                 .range_top_k_rows(&holding, hint, range, bounded, Some(&read), now)
                 .await?
             {
+                #[cfg(test)]
+                walk_probe::order_by_index(&self.manifest.superfiles);
                 return Ok((Some(rows), read));
             }
         }
@@ -6346,6 +6352,7 @@ pub(crate) mod walk_probe {
         windows: usize,
         walked: usize,
         exact_reads: usize,
+        ordered_by_index: usize,
         negations_skipped: usize,
     }
 
@@ -6373,6 +6380,16 @@ pub(crate) mod walk_probe {
     /// Count one read of `superfile`'s exact rows, when it is watched.
     pub(crate) fn exact_read(superfile: Uuid) {
         watched(superfile, |a| a.exact_reads += 1);
+    }
+
+    /// Count one selection over the watched table ordered from the range index.
+    pub(crate) fn order_by_index(files: &[Arc<SuperfileEntry>]) {
+        with(files, |a| a.ordered_by_index += 1);
+    }
+
+    /// How many selections over the watched table were ordered from the range index.
+    pub(crate) fn orders_by_index(superfile: Uuid) -> usize {
+        watched(superfile, |a| a.ordered_by_index).unwrap_or(0)
     }
 
     /// Count one memo of the watched `superfile` built without its negated terms.
