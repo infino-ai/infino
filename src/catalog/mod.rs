@@ -6227,6 +6227,8 @@ mod tests {
             "caches warm",
             "connection refused",
             "\u{212A}HARGE done",
+            "ſcharge long s",
+            "ſharge long s",
             "İnfo İ x",
             "xcharge nope",
             "error: charge declined",
@@ -6241,7 +6243,7 @@ mod tests {
 
     /// Word patterns for the word-pattern test, each counted from the postings
     /// and compared with the row filter's count.
-    const WORD_PATTERNS: [&str; 7] = [
+    const WORD_PATTERNS: [&str; 8] = [
         "(^|[^a-z0-9])charg",
         "(^|[^a-z0-9])c[a-z0-9]che([^a-z0-9]|$)",
         "tion([^a-z0-9]|$)",
@@ -6250,6 +6252,8 @@ mod tests {
         "(^|[^a-z0-9])i([^a-z0-9]|$)",
         "(^|[^a-z0-9])kharg",
         "(?:^|[^a-z0-9])charg([^a-z0-9]|$)",
+        // The long s lowercases to itself: `ſharge` holds no `sharg`, `ſcharge` holds `charg`.
+        "(^|[^a-z0-9])sharg",
     ];
 
     /// A `regexp_like` of a word pattern over a lowercased `split_by_non_alpha`
@@ -6343,12 +6347,12 @@ mod tests {
         // The expected counts of the first pattern, so a wrong oracle cannot pass.
         let starts =
             "SELECT count(*) FROM logs WHERE regexp_like(lower(body), '(^|[^a-z0-9])charg')";
-        assert_eq!(count_and_filtered(&conn, starts).0, 5);
+        assert_eq!(count_and_filtered(&conn, starts).0, 6);
         table
             .delete(col("body").eq(lit("send_charge timeout")))
             .expect("delete");
         check("after a delete");
-        assert_eq!(count_and_filtered(&conn, starts).0, 4);
+        assert_eq!(count_and_filtered(&conn, starts).0, 5);
     }
 
     /// Files in the limited word-pattern test's table, and rows in each.

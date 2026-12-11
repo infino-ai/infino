@@ -175,6 +175,31 @@ impl WordPattern {
         })
     }
 
+    /// The letters and digits every match starts with, on a pattern bounded to
+    /// start a word whose core starts with single characters: `charg` for
+    /// `(^|[^a-z0-9])charg`. `None` for any other pattern.
+    ///
+    /// A term of lowercase ASCII letters and digits holds no word bound inside
+    /// it, so the pattern matches such a term only at its start: the term
+    /// starts with this prefix. Other terms (a non-ASCII character, a piece of
+    /// the cut length) may hold a match anywhere.
+    pub(crate) fn word_prefix(&self) -> Option<String> {
+        if !self.left {
+            return None;
+        }
+        let prefix: String = self
+            .core
+            .iter()
+            .map_while(|&bits| {
+                (b'a'..=b'z')
+                    .chain(b'0'..=b'9')
+                    .find(|&byte| char_bit(byte) == Some(bits))
+                    .map(char::from)
+            })
+            .collect();
+        (!prefix.is_empty()).then_some(prefix)
+    }
+
     /// Whether the pattern matches inside one indexed term, read as the token's
     /// lowercase (see the module docs).
     pub(crate) fn matches_term(&self, term: &str) -> bool {

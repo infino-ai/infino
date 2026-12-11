@@ -166,6 +166,43 @@ pub mod fts {
     /// moves: the bit's meaning is per file, not per block.
     pub const VERSION_V11: u32 = 11;
 
+    /// The version written once a blob carries a **side dictionary**: a second
+    /// term-block dictionary, right after the term dictionary, holding the
+    /// terms of each `split_by_non_alpha` column that a word-start prefix
+    /// cannot find in the main one, each with its main entry's value.
+    ///
+    /// Under `split_by_non_alpha` every other term is lowercase ASCII letters
+    /// and digits, so a regular expression bounded to start a word, such as
+    /// `(^|[^a-z0-9])charg`, can match it only at its first character: its
+    /// terms sit in the main dictionary's `charg` subtree. The terms it may
+    /// match elsewhere are those holding a non-ASCII character (whose
+    /// lowercase bounds a word inside the term) and the pieces of the
+    /// tokenizer's cut length (a match may run across a cut). Those are the
+    /// side dictionary's. A reader answers such a pattern from the subtree's
+    /// blocks and the side dictionary rather than from every term.
+    ///
+    /// For that it needs the main dictionary's block index without the
+    /// blocks, so the trailer before the doc-lengths directory grows by two
+    /// `u64`s ([`SIDE_DICT_TRAILER_BYTES`]), ahead of the doc-id map's
+    /// length: where the side dictionary starts and where the main
+    /// dictionary's key area starts, both blob offsets. The key area, the
+    /// main dictionary's index table, footer and CRC, and the side dictionary
+    /// with its CRC are then one contiguous range. The term dictionary ends
+    /// where the side dictionary starts; the postings follow the side
+    /// dictionary. A reader of `V11` refuses the file, as it would misread
+    /// where the postings start.
+    pub const VERSION_V12: u32 = 12;
+
+    /// Bytes [`VERSION_V12`] adds to the trailer before the doc-lengths
+    /// directory: the side dictionary's offset and the main dictionary's key
+    /// area offset, a `u64` each, written ahead of the doc-id map's length.
+    pub const SIDE_DICT_TRAILER_BYTES: usize = 16;
+
+    /// Whether `version` carries a side dictionary ([`VERSION_V12`] on).
+    pub const fn has_side_dictionary(version: u32) -> bool {
+        version >= VERSION_V12
+    }
+
     /// Whether `version` writes blocks of up to two sub-blocks, with the
     /// header's top bit as the count's eighth ([`VERSION_V11`] on).
     pub const fn wide_blocks(version: u32) -> bool {
@@ -202,7 +239,7 @@ pub mod fts {
     /// from the highest known version would mark every plain file stale and
     /// have a reindex re-emit the same version forever. It is the version a
     /// plain build writes, which is what the builder's own test asserts.
-    pub const VERSION_CURRENT: u32 = VERSION_V11;
+    pub const VERSION_CURRENT: u32 = VERSION_V12;
 
     /// Bytes per stored document length: a `u16`, saturating at
     /// [`DOC_LENGTH_STORED_MAX`]. The scorer reads a one-byte bucket of
@@ -251,11 +288,13 @@ pub mod fts {
     /// document count, which is why they needed a version per case.
     pub const DOC_MAP_LEN_TRAILER_BYTES: usize = 8;
 
-    /// The trailer `version` writes before its doc-lengths directory.
+    /// The trailer `version` writes before its doc-lengths directory. The
+    /// doc-id map's length is always its last eight bytes.
     pub const fn doc_map_len_trailer(version: u32) -> usize {
-        match has_stored_buckets(version) {
-            true => DOC_MAP_LEN_TRAILER_BYTES,
-            false => 0,
+        match (has_side_dictionary(version), has_stored_buckets(version)) {
+            (true, _) => SIDE_DICT_TRAILER_BYTES + DOC_MAP_LEN_TRAILER_BYTES,
+            (false, true) => DOC_MAP_LEN_TRAILER_BYTES,
+            (false, false) => 0,
         }
     }
 
@@ -807,7 +846,7 @@ mod tests {
     fn the_current_version_is_readable_and_below_the_newest() {
         const {
             assert!(fts::VERSION_MIN <= fts::VERSION_CURRENT);
-            assert!(fts::VERSION_CURRENT <= fts::VERSION_V11);
+            assert!(fts::VERSION_CURRENT <= fts::VERSION_V12);
         }
     }
 

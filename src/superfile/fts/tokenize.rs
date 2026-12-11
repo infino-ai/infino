@@ -78,6 +78,22 @@ const LANE_BITMASK: u32 = 0xFFFF;
 /// on the language it is written in.
 pub const MAX_TOKEN_CHARS: usize = 255;
 
+/// Whether `term` is exactly the tokenizer's cut length, as every piece of
+/// a cut word but the last is. The byte length is tested first: a term
+/// under the cut length in bytes is under it in characters, so the common
+/// term costs one compare.
+pub(crate) fn is_cut_length(term: &str) -> bool {
+    term.len() >= MAX_TOKEN_CHARS && term.chars().count() == MAX_TOKEN_CHARS
+}
+
+/// Whether a `split_by_non_alpha` term belongs in a blob's side dictionary:
+/// one a word-start prefix cannot find, because it holds a non-ASCII
+/// character or is a piece of the cut length. Every other such term is
+/// lowercase ASCII letters and digits.
+pub(crate) fn outside_word_prefixes(term: &str) -> bool {
+    !term.is_ascii() || is_cut_length(term)
+}
+
 /// Whether `c` is an emoji this tokenizer emits as a token of its own.
 ///
 /// The test is `Emoji_Presentation`, not the broader `Emoji`. `Emoji`

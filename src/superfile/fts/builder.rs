@@ -130,13 +130,19 @@ use crate::{
             reader::{ColumnLengthStats, TopKEntry, finish_head, select_head},
             short::{SHORT_MAX_DF, encode_short},
             sorted_merge::{SortedInput, merge_column},
-            tokenize::{PatternTokenizer, SplitByNonAlphaTokenizer, StandardTokenizer, Tokenizer},
+            tokenize::{
+                PatternTokenizer, SPLIT_BY_NON_ALPHA_TOKENIZER, SplitByNonAlphaTokenizer,
+                StandardTokenizer, Tokenizer, outside_word_prefixes,
+            },
         },
         id_space::FtsDocId,
     },
     utils::{
         join::run_spawned,
-        terms::{DictEntry, INLINE_TF_MAX, TermBlockWriter, TermDictBuilder, validate_column_name},
+        terms::{
+            BlockIndex, DictEntry, INLINE_TF_MAX, TERM_BLOCKS_FOOTER_BYTES, TermBlockWriter,
+            TermDictBuilder, validate_column_name,
+        },
         trace::{detail_span, record},
         varint::{push_head, push_varint},
     },
@@ -3180,7 +3186,7 @@ impl FtsBuilder {
     /// 1M-doc Zipfian bench measures.
     fn finish_to_inram<W: Write>(self, mut w: W) -> Result<(), BuildError> {
         let FtsBuilder {
-            column_tokenizers: _,
+            column_tokenizers,
             columns,
             postings,
             scratch_dir,
@@ -3243,6 +3249,10 @@ impl FtsBuilder {
         // `TermDictBuilder` and serialise once at assembly time. No
         // scratch file, no streaming.
         let mut dict_inram = TermDictBuilder::new();
+        // The side dictionary's terms (see `format::fts::VERSION_V12`), from the columns
+        // `side_columns` names.
+        let mut side_dict = TermDictBuilder::new();
+        let side_columns = side_dictionary_columns(&column_tokenizers);
 
         let mut doc_lengths_by_orig_col: Vec<Option<Vec<u32>>> =
             (0..n_columns as usize).map(|_| None).collect();
@@ -3292,6 +3302,7 @@ impl FtsBuilder {
                 postings_len: &mut postings_len,
                 positions_sink: &mut positions_sink,
                 dict: DictSink::InRam(&mut dict_inram),
+                side_dict: side_columns[orig_col_idx].then_some(&mut side_dict),
                 head_sink: &mut head_sink,
             };
             n_terms_total_usize += emit_ram_column(
@@ -3317,6 +3328,7 @@ impl FtsBuilder {
                 postings_len,
                 positions_sink,
                 dict_sink: DictSinkFinish::InRam(dict_inram),
+                side_dict,
                 n_columns,
                 n_docs,
                 n_terms_total_usize,
@@ -3341,7 +3353,7 @@ impl FtsBuilder {
     #[cfg_attr(feature = "detailed-tracing", tracing::instrument(skip_all))]
     fn finish_to_spilled<W: Write>(self, mut w: W) -> Result<(), BuildError> {
         let FtsBuilder {
-            column_tokenizers: _,
+            column_tokenizers,
             columns,
             postings,
             scratch_dir,
@@ -3399,6 +3411,10 @@ impl FtsBuilder {
         // Assembly reopens the file, CRCs it, and copies it into the
         // output writer.
         let dict_streaming_path = scratch_path.join("infino_fts_dict.bin");
+        // The side dictionary's terms (see `format::fts::VERSION_V12`), from the columns
+        // `side_columns` names. Few terms, so built in RAM.
+        let mut side_dict = TermDictBuilder::new();
+        let side_columns = side_dictionary_columns(&column_tokenizers);
         let mut dict_streaming = {
             let dict_file = File::create(&dict_streaming_path)?;
             let bw = BufWriter::new(dict_file);
@@ -3482,6 +3498,7 @@ impl FtsBuilder {
                 postings_len: &mut postings_len,
                 positions_sink: &mut positions_sink,
                 dict: DictSink::Streaming(&mut dict_streaming),
+                side_dict: side_columns[orig_col_idx].then_some(&mut side_dict),
                 head_sink: &mut head_sink,
             };
             // A build fed by lanes: the accumulator is empty (checked in
@@ -3877,6 +3894,7 @@ impl FtsBuilder {
                     builder: dict_streaming,
                     path: dict_streaming_path,
                 },
+                side_dict,
                 n_columns,
                 n_docs,
                 n_terms_total_usize,
@@ -3945,6 +3963,8 @@ struct BlobAssemblyInputs {
     /// Whichever dictionary sink was used during the per-column emit loop
     /// (exactly one of the two variants).
     dict_sink: DictSinkFinish,
+    /// The side dictionary's terms, written after the term dictionary.
+    side_dict: TermDictBuilder,
     n_columns: u32,
     n_docs: u32,
     /// Pre-cast checked downstream against `u32::MAX`.
@@ -3979,6 +3999,20 @@ enum DictSinkFinish {
     },
 }
 
+/// Which of the columns `tokenizers` registers (in registration order) the side dictionary
+/// covers: the `split_by_non_alpha` ones, the analyzer whose terms a word pattern reads.
+fn side_dictionary_columns(tokenizers: &[Arc<dyn Tokenizer>]) -> Vec<bool> {
+    tokenizers
+        .iter()
+        .map(|tokenizer| tokenizer.name() == SPLIT_BY_NON_ALPHA_TOKENIZER)
+        .collect()
+}
+
+/// A term dictionary this build wrote whose footer does not parse.
+fn dict_footer_error(message: String) -> BuildError {
+    BuildError::Io(Error::other(format!("term dictionary footer: {message}")))
+}
+
 /// Common tail of every finish path: close the posting body, finalise
 /// the term dictionary, build the doc-lengths directory + arrays, and
 /// write `[header | dict | postings | positions | doc map | dir |
@@ -3996,6 +4030,7 @@ fn assemble_and_write_blob<W: Write>(
         mut postings_len,
         positions_sink,
         dict_sink,
+        side_dict,
         n_columns,
         n_docs,
         n_terms_total_usize,
@@ -4096,6 +4131,25 @@ fn assemble_and_write_blob<W: Write>(
         finish_profile.dict_close += t.elapsed();
     }
 
+    // Where the term dictionary's key area starts within it, which the trailer records so a
+    // reader can fetch the dictionary's index without its blocks.
+    let dict_keys_at: u64 = match &dict_source {
+        DictSource::InRam(bytes) => BlockIndex::start(&bytes[..bytes.len() - format::CRC_BYTES])
+            .map_err(dict_footer_error)? as u64,
+        DictSource::Streamed { path, len, .. } => {
+            let mut file = File::open(path)?;
+            let body_len = len - format::CRC_BYTES as u64;
+            file.seek(SeekFrom::Start(body_len - TERM_BLOCKS_FOOTER_BYTES as u64))?;
+            let mut footer = [0u8; TERM_BLOCKS_FOOTER_BYTES];
+            file.read_exact(&mut footer)?;
+            BlockIndex::start(&footer).map_err(dict_footer_error)? as u64
+        }
+    };
+    // The side dictionary, with its CRC.
+    let mut side_bytes = side_dict.finish();
+    let side_crc = crc32c(&side_bytes);
+    side_bytes.extend_from_slice(&side_crc.to_le_bytes());
+
     // Compute final-blob offsets now that both region lengths are known.
     let dl_emit_start = finish_profile.enabled.then(Instant::now);
     let dict_total_len: u64 = match &dict_source {
@@ -4105,7 +4159,10 @@ fn assemble_and_write_blob<W: Write>(
     let fts_version = blob_version();
     let header_size = format::fts::HEADER_SIZE as u64;
     let dict_offset: u64 = header_size;
-    let postings_offset: u64 = dict_offset + dict_total_len;
+    // The side dictionary follows the term dictionary, so the term dictionary's index, footer
+    // and CRC and the side dictionary are one contiguous range.
+    let side_offset: u64 = dict_offset + dict_total_len;
+    let postings_offset: u64 = side_offset + side_bytes.len() as u64;
     // The positions region sits between the postings and the
     // doc-lengths directory (keeping the lazy-open doc-lengths tail
     // fetch small); absent, the directory follows postings directly.
@@ -4217,6 +4274,7 @@ fn assemble_and_write_blob<W: Write>(
             w.write_all(&crc.to_le_bytes())?;
         }
     }
+    w.write_all(&side_bytes)?;
     let mut postings_reader =
         BufReader::with_capacity(PARTITION_BUF_SIZE, File::open(&postings_path)?);
     io::copy(&mut postings_reader, w)?;
@@ -4250,7 +4308,12 @@ fn assemble_and_write_blob<W: Write>(
         w.write_all(&map_crc.to_le_bytes())?;
     }
     // The trailer the reader steps back to, written whether or not there is a
-    // map: zero says there is none.
+    // map: zero says there is none. Ahead of it, where the side dictionary and
+    // the term dictionary's key area start.
+    if format::fts::has_side_dictionary(fts_version) {
+        w.write_all(&side_offset.to_le_bytes())?;
+        w.write_all(&(dict_offset + dict_keys_at).to_le_bytes())?;
+    }
     if doc_map_len_trailer > 0 {
         w.write_all(&doc_map_len.to_le_bytes())?;
     }
@@ -4772,6 +4835,9 @@ struct TermSink<'a, W> {
     postings_len: &'a mut u64,
     positions_sink: &'a mut PositionsSink,
     dict: DictSink<'a>,
+    /// The side dictionary, for a column it covers: each term a word-start
+    /// prefix cannot find goes there too, with the same value.
+    side_dict: Option<&'a mut TermDictBuilder>,
     head_sink: &'a mut Option<Box<dyn TermHeadSink>>,
 }
 
@@ -5251,6 +5317,11 @@ fn write_term<W: Write>(
     match &mut sink.dict {
         DictSink::InRam(dict) => dict.insert(sink.key_buf, dict_entry),
         DictSink::Streaming(dict) => dict.insert_sorted(sink.key_buf, dict_entry)?,
+    }
+    if let Some(side) = sink.side_dict.as_mut()
+        && outside_word_prefixes(term)
+    {
+        side.insert(sink.key_buf, dict_entry);
     }
     if let Some(start) = dict_insert_start {
         profile.dict_insert += start.elapsed();

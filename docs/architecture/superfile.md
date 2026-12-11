@@ -119,7 +119,12 @@ more text columns. It is built in the following stages:
   share with the one before), behind an index of one full key per
   block. The dictionary maps each term to its postings and supports
   exact and prefix lookups by locating one block and decoding it
-  sequentially.
+  sequentially. For a `split_by_non_alpha` column a small **side
+  dictionary** follows it, holding the terms a word-start prefix cannot
+  find: those with a non-ASCII character, and the pieces of a word
+  longer than the tokenizer's cut. A regular expression bounded to
+  start a word (`(^|[^a-z0-9])charg`) is then answered from the
+  prefix's blocks and the side dictionary instead of every term.
 - **Posting lists.** For each term, the documents that contain it are
   stored as a delta- and bit-packed posting list together with the
   per-document term frequencies, kept in document order.
