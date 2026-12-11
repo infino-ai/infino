@@ -6355,6 +6355,185 @@ mod tests {
         assert_eq!(count_and_filtered(&conn, starts).0, 5);
     }
 
+    /// Log lines for the word-distance test, in two files, each with a scope: the target's
+    /// spellings and near misses, capitals, words joined by `_`, a non-ASCII letter before and
+    /// after the word, a dotted capital I, the Kelvin sign, and words cut by the tokenizer.
+    fn word_distance_lines() -> Vec<(String, String)> {
+        let cut = MAX_TOKEN_CHARS;
+        let mut lines: Vec<String> = [
+            "Connection refused",
+            "conection reset",
+            "CONNECTIONS dropped",
+            "send_conection failed",
+            "éconnection x",
+            "connectioné y",
+            "İconnection z",
+            "\u{212A}onnection ok",
+            "conn ection split",
+            "disconnected",
+            "nothing here",
+            "connectoin typo",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        lines.push(format!("{}connection after the cut", "x".repeat(cut)));
+        lines.push(format!("{}connection across the cut", "x".repeat(cut - 4)));
+        lines.push(format!("connection{} before the cut", "x".repeat(cut)));
+        lines
+            .into_iter()
+            .enumerate()
+            .map(|(row, line)| (["api", "db", "web"][row % 3].to_string(), line))
+            .collect()
+    }
+
+    /// A distinct over the words of a lowercased text near a target is answered from the
+    /// dictionary, with no unnest, and counts what the unnest counts.
+    #[test]
+    fn a_distinct_over_words_near_a_target_is_answered_from_the_dictionary() {
+        // A `split_by_non_alpha` body and a `keyword` scope over two files of
+        // [`word_distance_lines`].
+        //  - the distinct rows, and the distinct rows by scope, with a word within 1 and 2 edits
+        //    of `connection`, beside a word-start regex too, equal the unnest's (the oracle
+        //    adds `+ 0` to the distance, which the rewrite leaves alone);
+        //  - the rewritten plans unnest nothing and filter nothing above the scan, while a count
+        //    of the words and a grouping by the word keep their unnest;
+        //  - the same after a delete.
+        // This test pins the rewrite and the dictionary's answer against the words of the rows.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("scope", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .fts(FtsField::new("body").analyzer("split_by_non_alpha"))
+                    .fts(FtsField::new("scope").analyzer("keyword")),
+            )
+            .expect("create");
+        let lines = word_distance_lines();
+        for half in lines.chunks(lines.len().div_ceil(2)) {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(
+                        half.iter()
+                            .map(|(scope, _)| scope.as_str())
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(LargeStringArray::from(
+                        half.iter()
+                            .map(|(_, body)| body.as_str())
+                            .collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let words =
+            "unnest(string_to_array(regexp_replace(lower(body), '[^a-z0-9]+', ' ', 'g'), ' '))";
+        let rows = |sql: &str| -> Vec<String> {
+            let mut out: Vec<String> = conn
+                .query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows())
+                        .map(|i| {
+                            (0..batch.num_columns())
+                                .map(|c| {
+                                    let column =
+                                        cast(batch.column(c), &DataType::Utf8).expect("cast");
+                                    column.as_string::<i32>().value(i).to_owned()
+                                })
+                                .collect::<Vec<_>>()
+                                .join("|")
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let plan_of = |sql: &str| -> String {
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            plan.iter()
+                .flat_map(|batch| {
+                    let lines = batch.column(1).as_string::<i32>();
+                    (0..lines.len())
+                        .map(|i| lines.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let check = |stage: &str| {
+            for max_edits in [1, 2] {
+                for (shape, regex) in [
+                    ("", ""),
+                    (
+                        "body, ",
+                        "regexp_like(lower(body), '(^|[^a-z0-9])conn') AND ",
+                    ),
+                ] {
+                    let query = |distance: &str| {
+                        format!(
+                            "SELECT count(DISTINCT rid) FROM (SELECT _id AS rid, {shape}{words} AS tok \
+                             FROM logs) WHERE {regex}tok <> '' AND {distance} <= {max_edits}"
+                        )
+                    };
+                    let grouped = |distance: &str| {
+                        format!(
+                            "SELECT scope, count(DISTINCT rid) AS cnt FROM (SELECT _id AS rid, scope, \
+                             {shape}{words} AS tok FROM logs) WHERE {regex}tok <> '' AND {distance} <= \
+                             {max_edits} GROUP BY scope"
+                        )
+                    };
+                    for build in [&query as &dyn Fn(&str) -> String, &grouped] {
+                        let sql = build("levenshtein(tok, 'connection')");
+                        let oracle = build("levenshtein(tok, 'connection') + 0");
+                        assert_eq!(rows(&sql), rows(&oracle), "{stage} {sql}");
+                        let plan = plan_of(&sql);
+                        assert!(!plan.contains("UnnestExec"), "{stage} {sql}: {plan}");
+                        assert!(!plan.contains("FilterExec"), "{stage} {sql}: {plan}");
+                        assert!(plan_of(&oracle).contains("UnnestExec"), "{stage} {oracle}");
+                    }
+                }
+            }
+        };
+        check("loaded");
+        // A count of the words, and a grouping by the word, depend on every word: no rewrite.
+        for sql in [
+            format!(
+                "SELECT count(*) FROM (SELECT _id AS rid, {words} AS tok FROM logs) \
+                 WHERE tok <> '' AND levenshtein(tok, 'connection') <= 1"
+            ),
+            format!(
+                "SELECT tok, count(DISTINCT rid) FROM (SELECT _id AS rid, {words} AS tok FROM logs) \
+                 WHERE tok <> '' AND levenshtein(tok, 'connection') <= 1 GROUP BY tok"
+            ),
+        ] {
+            assert!(plan_of(&sql).contains("UnnestExec"), "{sql}");
+        }
+        // The expected count for one edit, so a wrong oracle cannot pass: the target and its
+        // one-edit spellings in a word of their own (`connectoin` is a transposition, two
+        // edits), not across or beyond a cut.
+        let one = format!(
+            "SELECT count(DISTINCT rid) FROM (SELECT _id AS rid, {words} AS tok FROM logs) \
+             WHERE tok <> '' AND levenshtein(tok, 'connection') <= 1"
+        );
+        assert_eq!(rows(&one), vec!["8".to_string()]);
+        table
+            .delete(col("body").eq(lit("Connection refused")))
+            .expect("delete");
+        check("after a delete");
+        assert_eq!(rows(&one), vec!["7".to_string()]);
+    }
+
     /// Files in the limited word-pattern test's table, and rows in each.
     const LIMITED_FILES: usize = 4;
     const LIMITED_ROWS: usize = 6;

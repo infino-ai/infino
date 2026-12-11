@@ -7,6 +7,7 @@
 pub mod analysis;
 pub mod bm25;
 pub mod builder;
+pub(crate) mod fuzzy_word;
 pub(crate) mod positions;
 pub mod posting;
 pub mod reader;

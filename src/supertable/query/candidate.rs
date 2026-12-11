@@ -151,6 +151,7 @@ use crate::{
             fts::{IndexedSuperfile, PlanLocations, memos_from_plan_locations},
             prune::PruneLeaf,
             text_match::{TextMatchCall, TextMatchMode, TextQuery, text_match_call},
+            word_distance::word_within_call,
         },
         schema::FieldId,
     },
@@ -1776,6 +1777,9 @@ pub(crate) enum LeafKind {
     /// Every term the word pattern `needle` matches, in its canonical spelling
     /// (`regexp_like(lower(column), pattern)`, see [`WordPattern`]).
     Words,
+    /// Every term holding a word within an edit distance of a target, `needle` spelling both
+    /// (`__word_within(column, target, max_edits)`, see `FuzzyWord`).
+    Fuzzy,
 }
 
 impl ExactContains {
@@ -2274,8 +2278,26 @@ pub(crate) fn exact_filter(
         _ => exact_text_match(filter, resolve)
             .or_else(|| exact_keyword_equality(filter, resolve))
             .or_else(|| exact_contains(filter, fts_cols, resolve).map(ExactFilter::Contains))
-            .or_else(|| exact_word_pattern(filter, resolve).map(ExactFilter::Contains)),
+            .or_else(|| exact_word_pattern(filter, resolve).map(ExactFilter::Contains))
+            .or_else(|| exact_word_within(filter, resolve).map(ExactFilter::Contains)),
     }
+}
+
+/// `__word_within(column, target, max_edits)` over a `split_by_non_alpha` column, which the
+/// dictionary answers (see `FuzzyWord`).
+fn exact_word_within(
+    filter: &Expr,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> Option<ExactContains> {
+    let (column, fuzzy) = word_within_call(filter)?;
+    if resolve(&column.name)?.name() != SPLIT_BY_NON_ALPHA_TOKENIZER {
+        return None;
+    }
+    Some(ExactContains {
+        column: column.name.clone(),
+        needle: fuzzy.source(),
+        kind: LeafKind::Fuzzy,
+    })
 }
 
 /// One maximal run of literal (non-wildcard) pattern characters, and

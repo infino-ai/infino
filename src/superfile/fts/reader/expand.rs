@@ -32,6 +32,7 @@ use crate::{
         error::FtsError,
         format::{self, checksum::crc32c},
         fts::{
+            fuzzy_word::FuzzyWord,
             posting::BLOCK_LEN,
             tokenize::{Phrase, SPLIT_BY_NON_ALPHA_TOKENIZER, STANDARD_TOKENIZER, is_cut_length},
             word_pattern::WordPattern,
@@ -111,6 +112,9 @@ pub(crate) enum TermPattern<'a> {
     /// Terms a word pattern matches inside, read as their lowercase (see
     /// [`WordPattern`]).
     Words(&'a WordPattern),
+    /// Terms holding a word within an edit distance of a target, read as their
+    /// lowercase (see [`FuzzyWord`]).
+    Fuzzy(&'a FuzzyWord),
 }
 
 /// How much of the dictionary a pattern has to see.
@@ -132,7 +136,7 @@ impl TermPattern<'_> {
             | TermPattern::Suffix(text)
             | TermPattern::Contains(text) => text,
             // A word pattern has no literal text: it is matched in the full walk.
-            TermPattern::Words(_) => "",
+            TermPattern::Words(_) | TermPattern::Fuzzy(_) => "",
         }
     }
 
@@ -147,7 +151,10 @@ impl TermPattern<'_> {
             TermPattern::Exact(_) => Walk::None,
             TermPattern::Prefix(_) if long_s => Walk::Full,
             TermPattern::Prefix(_) => Walk::Subtree,
-            TermPattern::Suffix(_) | TermPattern::Contains(_) | TermPattern::Words(_) => Walk::Full,
+            TermPattern::Suffix(_)
+            | TermPattern::Contains(_)
+            | TermPattern::Words(_)
+            | TermPattern::Fuzzy(_) => Walk::Full,
         }
     }
 
@@ -160,6 +167,7 @@ impl TermPattern<'_> {
             TermPattern::Suffix(text) => term.ends_with(text),
             TermPattern::Contains(text) => term.contains(text),
             TermPattern::Words(pattern) => pattern.matches_term(term),
+            TermPattern::Fuzzy(fuzzy) => fuzzy.matches_term(term),
         }
     }
 
@@ -179,7 +187,7 @@ impl TermPattern<'_> {
             TermPattern::Suffix(text) | TermPattern::Contains(text) => {
                 straddles_cut(term, view, text)
             }
-            TermPattern::Words(_) => is_cut_length(term),
+            TermPattern::Words(_) | TermPattern::Fuzzy(_) => is_cut_length(term),
             TermPattern::Exact(_) | TermPattern::Prefix(_) => false,
         }
     }
@@ -200,7 +208,7 @@ impl TermPattern<'_> {
     /// [`Self::crosses_cut`]).
     fn doubtful_cover(&self, term: &str, fold: bool) -> bool {
         match self {
-            TermPattern::Words(_) => is_cut_length(term),
+            TermPattern::Words(_) | TermPattern::Fuzzy(_) => is_cut_length(term),
             _ => {
                 fold && self.text().ends_with(DOTTED_I_BASE)
                     && (term.contains(COMBINING_DOT_ABOVE) || is_cut_length(term))
@@ -255,6 +263,7 @@ enum OwnedPattern {
     Suffix(String),
     Contains(String),
     Words(WordPattern),
+    Fuzzy(FuzzyWord),
 }
 
 impl OwnedPattern {
@@ -265,6 +274,7 @@ impl OwnedPattern {
             OwnedPattern::Suffix(text) => TermPattern::Suffix(text),
             OwnedPattern::Contains(text) => TermPattern::Contains(text),
             OwnedPattern::Words(pattern) => TermPattern::Words(pattern),
+            OwnedPattern::Fuzzy(fuzzy) => TermPattern::Fuzzy(fuzzy),
         }
     }
 }
@@ -277,6 +287,7 @@ impl TermPattern<'_> {
             TermPattern::Suffix(text) => OwnedPattern::Suffix(text.to_owned()),
             TermPattern::Contains(text) => OwnedPattern::Contains(text.to_owned()),
             TermPattern::Words(pattern) => OwnedPattern::Words(pattern.clone()),
+            TermPattern::Fuzzy(fuzzy) => OwnedPattern::Fuzzy(fuzzy.clone()),
         }
     }
 }
@@ -641,6 +652,28 @@ impl FtsReader {
         self.walked_rows(column_id, patterns, pool, budget).await
     }
 
+    /// For each of `fuzzy`, the Parquet rows of `column` holding a term with a word within its
+    /// edits of its target (see [`FuzzyWord`]), from a walk of every term. Every row holding a
+    /// piece of the tokenizer's cut length comes back doubtful, as a word may run across the cut
+    /// there; any other row is proven. Charged and run as [`Self::word_rows`] is.
+    ///
+    /// Errors as [`Self::word_rows`] does.
+    pub(crate) async fn fuzzy_rows(
+        &self,
+        column: &str,
+        fuzzy: &[&FuzzyWord],
+        pool: Option<&ThreadPool>,
+        budget: Option<&Arc<ConnectionMemoryBudget>>,
+    ) -> Result<(Vec<ContainsRows>, MatchWork), FtsError> {
+        self.ensure_analyzer(column, SPLIT_BY_NON_ALPHA_TOKENIZER)?;
+        let column_id = self.resolve_column_id(column)?;
+        let patterns = fuzzy
+            .iter()
+            .map(|fuzzy| OwnedPattern::Fuzzy((*fuzzy).clone()))
+            .collect();
+        self.walked_rows(column_id, patterns, pool, budget).await
+    }
+
     /// The rows of each of `patterns` (all [`OwnedPattern::Contains`] or all
     /// [`OwnedPattern::Words`]) over column `column_id`, from one full walk of
     /// the dictionary and the unions of the terms it keeps. A `Contains` row a
@@ -658,7 +691,12 @@ impl FtsReader {
         if patterns.is_empty() {
             return Ok((Vec::new(), work));
         }
-        let words = matches!(patterns.first(), Some(OwnedPattern::Words(_)));
+        // Word patterns and fuzzy words read each term as its lowercase, and a row holding a piece
+        // of the cut length is doubtful under either.
+        let words = matches!(
+            patterns.first(),
+            Some(OwnedPattern::Words(_) | OwnedPattern::Fuzzy(_))
+        );
         let owned_column = col.name.clone();
         // The values the walk keeps are charged as it admits them.
         let charge = budget.map(ValueCharge::new).transpose()?;

@@ -125,6 +125,7 @@ use crate::{
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
             text_match::{BindTextMatch, register_text_match},
+            word_distance::WordDistanceRewrite,
         },
         reader_cache::disk::ForegroundQueryGuard,
         schema::sql_schema,
@@ -582,6 +583,9 @@ pub(crate) fn sql_session_context(
     let ctx = budgeted_session_context(budget, spill)?;
     // Appended after the built-in rules, so they see pushed-down, normalized
     // plans: a `LIMIT` already folded into its sort as the fetch.
+    // A distinct over the words of a text near a target, read as a filter on its rows, ahead
+    // of the rules below and of the next pass's filter pushdown.
+    ctx.add_optimizer_rule(Arc::new(WordDistanceRewrite));
     ctx.add_optimizer_rule(Arc::new(CoveredAggregateRewrite::default()));
     ctx.add_optimizer_rule(Arc::new(RangeTopK));
     ctx.add_optimizer_rule(Arc::new(MatchTopK));

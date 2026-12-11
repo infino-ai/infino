@@ -126,6 +126,7 @@ use crate::{
         ReadError, SuperfileReader,
         error::FtsError,
         fts::{
+            fuzzy_word::FuzzyWord,
             reader::{BoolMode, ContainsRows, MatchWork, QueryDict},
             tokenize::{STANDARD_TOKENIZER, Tokenizer, unique_tokens},
             word_pattern::WordPattern,
@@ -1767,6 +1768,28 @@ impl SupertableProvider {
                     dict.give_back();
                     reader
                         .contains_rows(file_column, &needles, Some(pool), Some(budget))
+                        .await
+                }
+                Some(file_column) if kind == LeafKind::Fuzzy => {
+                    // Each needle is a fuzzy word's canonical spelling, which parses.
+                    let fuzzy = needles
+                        .iter()
+                        .map(|needle| {
+                            FuzzyWord::parse(needle).ok_or_else(|| {
+                                DataFusionError::Internal(format!(
+                                    "exact rows: {needle:?} is not a fuzzy word"
+                                ))
+                            })
+                        })
+                        .collect::<DfResult<Vec<_>>>()?;
+                    dict.give_back();
+                    reader
+                        .fuzzy_rows(
+                            file_column,
+                            &fuzzy.iter().collect::<Vec<_>>(),
+                            Some(pool),
+                            Some(budget),
+                        )
                         .await
                 }
                 Some(file_column) => {

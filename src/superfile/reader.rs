@@ -76,6 +76,7 @@ use crate::{
         format::{self, footer, kv},
         fts::{
             bm25::Bm25Params,
+            fuzzy_word::FuzzyWord,
             reader::{
                 self as fts_reader, BoolMode, ClauseLists, ContainsRows, FetchedTermMemo,
                 FtsReader, MatchWork, OrCursorSet, PreparedClauses, QueryDict, ScoringView,
@@ -3134,6 +3135,22 @@ impl SuperfileReader {
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts.word_rows(column, patterns, pool, budget).await?)
+    }
+
+    /// For each of `fuzzy`, the rows of `column` holding a term with a word within its edits of
+    /// its target, decided from the dictionary and postings in one walk but for the rows it marks
+    /// doubtful. Delegates to [`FtsReader::fuzzy_rows`].
+    pub(crate) async fn fuzzy_rows(
+        &self,
+        column: &str,
+        fuzzy: &[&FuzzyWord],
+        pool: Option<&ThreadPool>,
+        budget: Option<&Arc<ConnectionMemoryBudget>>,
+    ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
+        let fts = self
+            .fts()
+            .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
+        Ok(fts.fuzzy_rows(column, fuzzy, pool, budget).await?)
     }
 
     /// For each of `terms`, the rows of `column` that hold the term as one

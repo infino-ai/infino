@@ -65,6 +65,7 @@ pub(crate) mod value_count_carry;
 pub(crate) mod values_subquery;
 pub mod vector;
 pub(crate) mod widening;
+pub(crate) mod word_distance;
 
 pub use vector::VectorSearchOptions;
 
