@@ -1614,14 +1614,20 @@ mod tests {
         // big_table over an Int64 `seq`; the walk made to fail, so the selection is tried, and it
         // selects past the cap.
         //  - the page is the sort's: the last three `seq` values;
-        //  - the watched file's exact rows are read once, by the selection;
+        //  - the watched files' exact rows are read once, by the selection, the one holding the
+        //    page included: the scan does not check the rows it was handed again;
         //  - the scan is handed three rows, the page's.
         // This test pins the order from the range index for a selection of any size.
         let dir = TempDir::new().expect("tempdir");
         let st = big_table(&dir, DataType::Int64);
         let reader = st.reader().expect("reader");
-        let superfile = reader.manifest().superfiles[0].superfile_id;
+        let superfiles = &reader.manifest().superfiles;
+        let (superfile, holding) = (
+            superfiles[0].superfile_id,
+            superfiles[superfiles.len() - 1].superfile_id,
+        );
         walk_probe::watch(superfile);
+        walk_probe::watch(holding);
         walk_probe::fail_next_walk(superfile, QueryError::internal("injected"));
         let batches = reader
             .query_sql(
@@ -1641,6 +1647,11 @@ mod tests {
             walk_probe::rows_handed(superfile),
             Some(3),
             "the page's rows"
+        );
+        assert_eq!(
+            walk_probe::exact_reads(holding),
+            1,
+            "the file holding the page is read once, by the selection"
         );
     }
 

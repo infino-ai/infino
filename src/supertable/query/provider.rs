@@ -5002,9 +5002,12 @@ impl TableProvider for SupertableProvider {
                         // conjuncts, so the selection must be exactly their
                         // rows however many there are. A bounded selection
                         // within the gate is checked against its text instead
-                        // of the dictionary (see `exact_rows`).
+                        // of the dictionary (see `exact_rows`). Rows a top-k
+                        // handed the scan hold every conjunct already: the walk
+                        // checked them all, and the selection and the range
+                        // index chose them among the rows the conjuncts hold.
                         let candidates = match exact_check {
-                            Some(check) => {
+                            Some(check) if top_k_rows.is_none() => {
                                 #[cfg(test)]
                                 walk_probe::exact_read(entry.superfile_id);
                                 let memos = memos_from_plan_locations(
@@ -5028,7 +5031,7 @@ impl TableProvider for SupertableProvider {
                                 predicate_work.merge(exact_work);
                                 Some(exact_limit_rows(rows, &tombstones, exact_limit))
                             }
-                            None => candidates,
+                            _ => candidates,
                         };
 
                         Ok::<SuperfileScan, DataFusionError>(SuperfileScan {
