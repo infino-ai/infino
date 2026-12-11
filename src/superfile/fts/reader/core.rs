@@ -550,11 +550,13 @@ impl<'a> WordTally<'a> {
 pub(super) fn or_merge_at_least(mut cursors: Vec<TermCursor>, count: &WordCount) -> Vec<u32> {
     let mut held = vec![0u32; OR_WINDOW as usize];
     let mut out = Vec::new();
+    // `u32::MAX` ends a list, as in `or_walk_unranked`; a window there would never move a cursor.
     while let Some(min_doc) = cursors
         .iter()
         .filter(|c| !c.is_exhausted())
         .map(TermCursor::current_doc_id)
         .min()
+        .filter(|&doc| doc < u32::MAX)
     {
         let base = min_doc & !(OR_WINDOW - 1);
         let window_end = base.saturating_add(OR_WINDOW);
@@ -7273,6 +7275,31 @@ mod tests {
             zero[0].df = 0;
             zero[1].df = 0;
             assert_eq!(or_count_unranked(zero), 0);
+        }
+
+        /// A corrupt list whose next document is `u32::MAX` ends the
+        /// counted union, as it ends the plain one, instead of spinning
+        /// on a window that never moves a cursor.
+        #[tokio::test]
+        async fn a_counted_union_stops_at_the_end_of_list_id() {
+            let at = |doc: u32| async move {
+                let mut cursors = count_cursors(&["a b", "x"], &["a", "b"]).await;
+                for c in &mut cursors {
+                    assert!(c.predecoded, "premise: a short-form term");
+                    c.block_doc_ids[c.pos] = doc;
+                }
+                cursors
+            };
+            let merged = |cursors: Vec<TermCursor>| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(or_merge_at_least(cursors, &WordCount::new(vec![1, 1], 2)));
+                });
+                rx.recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("the counted union did not finish")
+            };
+            assert!(merged(at(u32::MAX).await).is_empty());
+            assert_eq!(merged(at(u32::MAX - 1).await), vec![u32::MAX - 1]);
         }
 
         /// An empty or inverted range sets nothing; a range across words
