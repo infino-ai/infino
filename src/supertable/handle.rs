@@ -324,6 +324,9 @@ pub(super) enum PausePoint {
     /// A ranked full-text query has planned which superfiles it reads and
     /// whether any has deleted rows; no superfile is read yet.
     FtsAfterPlan,
+    /// A `WHERE` a search ranks within has resolved its scope, which is not
+    /// yet returned.
+    ScopeResolved,
 }
 
 /// A one-shot pause at one [`PausePoint`].

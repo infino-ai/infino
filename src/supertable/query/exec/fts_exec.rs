@@ -433,9 +433,15 @@ impl ExecutionPlan for Bm25Exec {
             // Prefix search has no scoped kernel (its term set is only known per
             // superfile), so it fills its `k` under the exact predicate alone.
             let scope = match &query {
-                Bm25Query::Terms { .. } if !filters.is_empty() => {
+                Bm25Query::Terms { query: text, mode } if !filters.is_empty() => {
                     let plan = candidate_plan_for_filters(reader.manifest(), &filters);
-                    Some(reader.rank_scope(&filters, &plan).await?)
+                    // The search's terms are looked up in the term index while the `WHERE`
+                    // resolves, which reads other terms: the two rounds of lookups overlap.
+                    let (scope, ()) = tokio::join!(
+                        reader.rank_scope(&filters, &plan),
+                        reader.prefetch_term_runs(&column, text, *mode),
+                    );
+                    Some(scope?)
                 }
                 Bm25Query::Terms { .. } | Bm25Query::Prefix { .. } => None,
             };
@@ -617,7 +623,10 @@ pub(crate) fn arg_to_bool_mode(expr: &Expr) -> DfResult<BoolMode> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::{
+        collections::HashSet,
+        time::{Duration, Instant},
+    };
 
     use arrow_array::{Array, Float32Array, Int64Array, LargeStringArray, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
@@ -634,6 +643,7 @@ mod tests {
         superfile::{SuperfileReader, builder::FtsConfig, id_space::Admitted},
         supertable::{
             Supertable, SupertableOptions,
+            handle::PausePoint,
             query::{
                 candidate::CandidatePlan, dispatch::open_reader,
                 exec::common::OVER_FETCH_MIN_CEILING,
@@ -1977,6 +1987,125 @@ mod tests {
     /// Row `n`'s `tag`.
     fn mapped_tag(n: usize) -> &'static str {
         MAPPED_TAGS[n % MAPPED_TAGS.len()]
+    }
+
+    /// Commits of the overlapped-lookups test's table, each a superfile and a term index layer,
+    /// and rows in each.
+    const OVERLAP_COMMITS: usize = 3;
+    const OVERLAP_ROWS: usize = 60;
+    /// Every this-many rows holds the searched word.
+    const OVERLAP_NEEDLE_EVERY: usize = 7;
+    /// Every this-many rows holds the `WHERE`'s tag.
+    const OVERLAP_TAG_EVERY: usize = 3;
+    /// How long the test waits, at most, for the search's runs to be read while the `WHERE`
+    /// is held.
+    const OVERLAP_WAIT: Duration = Duration::from_secs(10);
+    /// How often it looks.
+    const OVERLAP_POLL: Duration = Duration::from_millis(5);
+
+    /// A `bm25_search` under a `WHERE` looks its own terms up in the term index while the
+    /// `WHERE` resolves, not after.
+    #[test]
+    fn a_search_under_a_where_looks_its_terms_up_beside_the_where() {
+        // OVERLAP_COMMITS commits of OVERLAP_ROWS rows, `body` holding `needle` every
+        // OVERLAP_NEEDLE_EVERY rows and `tag` holding `tagx` every OVERLAP_TAG_EVERY rows, both
+        // text-indexed; the `WHERE`'s resolution held before it returns.
+        //  - while it is held, the search's term runs come to be resident: their lookup does
+        //    not wait for the `WHERE`;
+        //  - the search's hits are the rows a search with the `WHERE` checked row by row ranks.
+        // This test pins the search's lookups started beside the `WHERE`'s resolution.
+        let storage_dir = TempDir::new().expect("storage tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("body", DataType::LargeUtf8, false),
+            Field::new("tag", DataType::LargeUtf8, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let table = Supertable::create(
+            SupertableOptions::new(
+                Arc::clone(&schema),
+                vec![FtsConfig::new("body"), FtsConfig::new("tag")],
+                vec![],
+            )
+            .expect("valid options")
+            .with_storage(storage),
+        )
+        .expect("create");
+        for commit in 0..OVERLAP_COMMITS {
+            let rows = commit * OVERLAP_ROWS..(commit + 1) * OVERLAP_ROWS;
+            let bodies: Vec<String> = rows
+                .clone()
+                .map(|i| match i % OVERLAP_NEEDLE_EVERY {
+                    0 => format!("row{i} needle"),
+                    _ => format!("row{i}"),
+                })
+                .collect();
+            let tags: Vec<&str> = rows
+                .clone()
+                .map(|i| match i % OVERLAP_TAG_EVERY {
+                    0 => "tagx",
+                    _ => "tagy",
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(bodies)),
+                    Arc::new(LargeStringArray::from(tags)),
+                    Arc::new(Int64Array::from_iter_values(rows.map(|i| i as i64))),
+                ],
+            )
+            .expect("batch");
+            let mut writer = table.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        }
+        let hits = |reader: &SupertableReader, filter: &str| -> Vec<i64> {
+            let mut n: Vec<i64> = reader
+                .query_sql(&format!(
+                    "SELECT n FROM bm25_search('body', 'needle', {OVERLAP_ROWS}) WHERE {filter}"
+                ))
+                .expect("sql")
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("n")
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            n.sort_unstable();
+            n
+        };
+        let reader = table.reader().expect("reader");
+        let index = table
+            .block_on_query(reader.manifest().term_index())
+            .expect("term index")
+            .expect("the table has a term index");
+        let body = reader.manifest().field_id("body").expect("body's id");
+        assert!(!index.run_resident(body, "needle"), "nothing read yet");
+        let (resolved, resume) = table.inner().arm_pause(PausePoint::ScopeResolved);
+        let query = {
+            let reader = table.reader().expect("reader");
+            std::thread::spawn(move || hits(&reader, "text_match(tag, 'tagx')"))
+        };
+        resolved.recv().expect("the `WHERE` resolved");
+        let deadline = Instant::now() + OVERLAP_WAIT;
+        while !index.run_resident(body, "needle") && Instant::now() < deadline {
+            std::thread::sleep(OVERLAP_POLL);
+        }
+        let looked_up = index.run_resident(body, "needle");
+        resume.notify_one();
+        let got = query.join().expect("join the query");
+        assert!(
+            looked_up,
+            "the search's term was looked up while its `WHERE` resolved"
+        );
+        assert!(!got.is_empty(), "the search finds rows");
+        assert_eq!(got, hits(&reader, "lower(tag) = 'tagx'"));
     }
 
     fn body_tag_schema() -> Arc<Schema> {

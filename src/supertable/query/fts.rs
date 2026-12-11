@@ -1371,6 +1371,52 @@ impl SupertableReader {
             .await
     }
 
+    /// Look up the term index's runs of `query`'s scored terms on `column` (parsed under `mode`
+    /// as a search parses it), so a search for it that starts later finds them resident rather
+    /// than reading them then: a caller with other work before its search (a `WHERE` to resolve)
+    /// runs this beside it. Nothing when the table has no term index; a lookup that fails is left
+    /// to the search, which reads the same runs itself.
+    pub(crate) async fn prefetch_term_runs(&self, column: &str, query: &str, mode: BoolMode) {
+        let manifest = self.manifest();
+        let (Some(tokenizer), Some(column_id)) = (
+            manifest.try_fts_tokenizer_for(column),
+            manifest.field_id(column),
+        ) else {
+            return;
+        };
+        let clauses = tokenizer.parse(query).into_clauses(mode);
+        let mut terms: Vec<String> = clauses
+            .musts
+            .iter()
+            .chain(clauses.shoulds.iter())
+            .map(|term| term.to_string())
+            .chain(
+                clauses
+                    .must_phrases
+                    .iter()
+                    .chain(clauses.should_phrases.iter())
+                    .flat_map(|phrase| phrase.iter().map(|term| term.to_string())),
+            )
+            .collect();
+        terms.sort_unstable();
+        terms.dedup();
+        if terms.is_empty() {
+            return;
+        }
+        let index = match manifest.term_index().await {
+            Ok(Some(index)) => index,
+            Ok(None) => return,
+            Err(error) => {
+                debug!(%error, "the term index did not load ahead of a search");
+                return;
+            }
+        };
+        let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
+        if let Err(error) = index.runs_many(column_id, &refs).await {
+            debug!(%error, "a search's term runs were not read ahead of it");
+        }
+    }
+
     /// [`Self::bm25_search_async`] confined to a [`RankScope`]: what a
     /// SQL `WHERE` pushed into the `bm25_search` / `hybrid_search` table
     /// functions admits. Only the scope's superfiles are searched, and

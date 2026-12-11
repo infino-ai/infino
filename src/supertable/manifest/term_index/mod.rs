@@ -4356,6 +4356,16 @@ impl TermIndex {
             .collect())
     }
 
+    /// Whether `term`'s runs in `column` are resident, so a lookup of it reads nothing.
+    #[cfg(test)]
+    pub(crate) fn run_resident(&self, column: FieldId, term: &str) -> bool {
+        self.runs
+            .lock()
+            .expect("resident runs lock")
+            .get(&column.term_key(term))
+            .is_some()
+    }
+
     /// [`Self::postings`] for each of `terms`, in the same order.
     ///
     /// Terms the resident runs miss are grouped by slice and each slice read once
