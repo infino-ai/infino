@@ -55,6 +55,10 @@
 //!     Bytes are uncompressed, as that's what decoding costs. A cold read pays
 //!     compressed bytes, so if the skipped columns compress well, the ratio
 //!     overstates what we save.
+//!   - under `ORDER BY`, doesn't fire when every file reads selected rows of
+//!     its row groups, at most [`MAX_FETCH`] in all: the rows a top-k handed
+//!     the scan. There is next to nothing to skip, and the first pass would
+//!     cost a read before the rest in every row group.
 //!   - under a plain `LIMIT`, only fires on a Parquet scan (a scan of kept
 //!     decoded columns hands over its first batch with nothing to decode)
 //!     with a `WHERE` (one without takes the limit already) whose files read
@@ -266,6 +270,9 @@ fn with_row_filter(
     // row, or under a plain `LIMIT` the `WHERE`'s.
     let where_columns;
     let first_columns = match bound {
+        // A scan of the few rows a top-k handed it (or any it selected) decodes little past the
+        // sort column, and the row filter's first pass would only be a read before the rest.
+        Bound::TopK(_) if selects_few_rows(config) => return None,
         Bound::TopK(sort_columns) => sort_columns,
         Bound::Limit => {
             if filters.is_empty() || selects_rows(config) {
@@ -292,6 +299,29 @@ fn with_row_filter(
         .with_source(Arc::new(source))
         .build();
     Some(DataSourceExec::from_data_source(config))
+}
+
+/// Whether every file of `config` reads selected rows of the row groups it
+/// reads, and at most [`MAX_FETCH`] of them in all: a scan of the rows a
+/// top-k handed it, which a row filter has nothing to skip in. `false` when a
+/// file reads a whole row group, or carries no access plan to say.
+fn selects_few_rows(config: &FileScanConfig) -> bool {
+    let mut rows = 0usize;
+    for file in config.file_groups.iter().flat_map(|group| group.iter()) {
+        let Some(plan) = file.extension::<ParquetAccessPlan>() else {
+            return false;
+        };
+        for access in plan.inner() {
+            match access {
+                RowGroupAccess::Skip => {}
+                RowGroupAccess::Scan => return false,
+                RowGroupAccess::Selection(selection) => {
+                    rows = rows.saturating_add(selection.row_count());
+                }
+            }
+        }
+    }
+    rows <= MAX_FETCH
 }
 
 /// Whether a file of `config` reads only some rows of a row group it reads:

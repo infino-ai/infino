@@ -360,6 +360,33 @@ fn an_index_answered_where_under_order_by_limit_returns_the_right_rows() {
 }
 
 #[test]
+fn a_scan_of_the_few_rows_a_top_k_hands_it_gets_no_row_filter() {
+    // `s ILIKE '%7%'` on a full-text column under `ORDER BY n LIMIT 5`, `n` range indexed, both
+    // directions.
+    //  - the top-k hands the scan the page's rows, so it reads a few rows of each file it opens;
+    //  - the rows are the sort's, and no row filter runs: its first pass, the sort column's pages,
+    //    would only be a read before the rest, to skip decoding rows already chosen;
+    //  - `DESC` with rows without `n` first hands no rows; the scan reads thousands of selected
+    //    rows, and the row filter runs.
+    // This test pins the row filter left off for a scan of handed rows, and only for few rows.
+    let (_dir, db, _table) = fixture_with(IndexSpec::new().fts("s").range("n"));
+    for (order, descending) in [("ASC", false), ("DESC NULLS LAST", true)] {
+        let sql = format!(
+            "SELECT n, s FROM t WHERE s ILIKE '%{DIGIT}%' ORDER BY n {order} LIMIT {FETCH}"
+        );
+        let got = n_values(&db.query_sql(&sql).expect("sql"));
+        assert_eq!(got, expected(descending, &[]), "{sql}");
+        assert!(!row_filter_ran(&db, &sql), "row filter ran for: {sql}");
+    }
+    // `DESC` puts rows without `n` first, which nothing keeps out, so no top-k hands rows: the
+    // scan reads every selected row, thousands, and the row filter runs.
+    let sql = format!("SELECT n, s FROM t WHERE s ILIKE '%{DIGIT}%' ORDER BY n DESC LIMIT {FETCH}");
+    let got = n_values(&db.query_sql(&sql).expect("sql"));
+    assert_eq!(got, expected(true, &[]), "{sql}");
+    assert!(row_filter_ran(&db, &sql), "no row filter for: {sql}");
+}
+
+#[test]
 fn an_offset_under_the_row_filter_returns_the_right_rows() {
     // `ORDER BY n LIMIT 5 OFFSET 3`: the sort keeps 8 rows and drops the first 3.
     //  - the cutoff is the 8th best `n`, so the row filter must not drop rows 4-8.
