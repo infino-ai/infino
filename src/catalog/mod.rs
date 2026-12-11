@@ -6381,10 +6381,7 @@ mod tests {
         for batch in &plan {
             let lines = batch.column(1).as_string::<i32>();
             for i in 0..lines.len() {
-                for part in lines
-                    .value(i)
-                    .split(['[', ']', ',', ' '])
-                {
+                for part in lines.value(i).split(['[', ']', ',', ' ']) {
                     if let Some(at) = part.find(".sf.parquet") {
                         files.insert(part[..at].to_string());
                     }

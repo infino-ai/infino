@@ -4161,16 +4161,14 @@ impl TableProvider for SupertableProvider {
                 .instrument(open_span.clone())
                 .await?;
         }
-        // Superfiles answering exact conjuncts at once. Their walks and
-        // unions run on the reader pool, so more in flight than it has
-        // threads only queue there, each holding its fetched postings and
-        // bitsets; what they do hold is charged to the connection budget.
-        // Kept apart from `match_slots`: an exact check holds its slot across
-        // its reads, so sharing would park resident matches behind cold
-        // fetches.
+        // Superfiles answering exact conjuncts are bounded only by the files
+        // in flight, as a count's are: their walks and unions run on the reader
+        // pool, which bounds their CPU, and what they hold is charged to the
+        // connection budget. Most of an exact check is waiting on the store
+        // (the dictionary, then the postings), and a slot held across those
+        // waits would leave the files past the pool's threads to wait a whole
+        // round behind them.
         let reader_pool: &ThreadPool = &self.manifest.options.reader_pool;
-        let exact_slots = Semaphore::new(reader_pool.current_num_threads());
-        let exact_slots = &exact_slots;
         // A selection the exact conjuncts make alone (no other conjunct the
         // index bounds, no top-k, no rows named) needs only each file's
         // reader, which opens without a read when the manifest carries its
@@ -4189,10 +4187,6 @@ impl TableProvider for SupertableProvider {
             if let Some(rows) = limit_rows.get(&entry.superfile_id) {
                 return Ok(Some((rows.clone(), MatchWork::default())));
             }
-            let _slot = exact_slots
-                .acquire()
-                .await
-                .map_err(|e| DataFusionError::Internal(format!("exact rows slot: {e}")))?;
             let memos =
                 memos_from_plan_locations(reader.as_ref(), exact_locations, entry.superfile_id)
                     .await;
@@ -4487,9 +4481,6 @@ impl TableProvider for SupertableProvider {
                         // of the dictionary (see `exact_rows`).
                         let candidates = match exact_check {
                             Some(check) => {
-                                let _slot = exact_slots.acquire().await.map_err(|e| {
-                                    DataFusionError::Internal(format!("exact rows slot: {e}"))
-                                })?;
                                 let memos = memos_from_plan_locations(
                                     prepared.reader.as_ref(),
                                     exact_locations,
@@ -9803,6 +9794,82 @@ pub(crate) mod tests {
             slow.max_reads_in_flight_of(SUPERFILE_PATH_FRAGMENT),
             2,
             "the page index and the postings are read at once"
+        );
+    }
+
+    /// Files in the test that more files than the reader pool's threads read their exact rows at
+    /// once.
+    const EXACT_IN_FLIGHT_FILES: usize = 3;
+
+    /// A cold scan that the exact conjuncts select alone, over more files than the reader pool
+    /// has threads, reads every file's postings at once.
+    #[test]
+    fn exact_selections_past_the_pool_threads_read_at_once() {
+        // EXACT_IN_FLIGHT_FILES files whose manifest entries carry their open batches; a cold
+        // handle with a one-thread reader pool over storage whose every read is slowed; a count of
+        // a `text_match` the dictionary answers exactly.
+        //  - every file's page index and postings are in flight together;
+        //  - the count is the matching rows'.
+        // This test pins exact checks waiting on the store without holding a pool slot: holding
+        // one, the files past the first read their postings one after another.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        {
+            let table =
+                Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                    .expect("create");
+            let mut writer = table.writer().expect("writer");
+            for _ in 0..EXACT_IN_FLIGHT_FILES {
+                let titles: Vec<String> = (0..OVERLAP_TEST_ROWS)
+                    .map(|row| match row % 2 {
+                        0 => format!("beta w{row}"),
+                        _ => format!("alpha w{row}"),
+                    })
+                    .collect();
+                let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+                writer.append(&build_title_batch(&titles)).expect("append");
+                writer.commit().expect("commit");
+            }
+        }
+        let one_thread = Arc::new(
+            ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("pool"),
+        );
+        let slow = SlowStorage::wrap(Arc::clone(&storage), SCAN_OPEN_READ_DELAY);
+        let table = Supertable::open(
+            default_supertable_options()
+                .with_reader_pool(one_thread)
+                .with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>),
+        )
+        .expect("open");
+        let batches = table
+            .reader()
+            .expect("reader")
+            .query_sql("SELECT count(*) FROM supertable WHERE text_match(title, 'beta')")
+            .expect("sql");
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count")
+            .value(0);
+        assert_eq!(
+            count as usize,
+            EXACT_IN_FLIGHT_FILES * OVERLAP_TEST_ROWS / 2
+        );
+        // Two reads of each file, its page index and the term's postings, all in flight
+        // together.
+        assert_eq!(
+            slow.reads_of(SUPERFILE_PATH_FRAGMENT),
+            2 * EXACT_IN_FLIGHT_FILES
+        );
+        assert_eq!(
+            slow.max_reads_in_flight_of(SUPERFILE_PATH_FRAGMENT),
+            2 * EXACT_IN_FLIGHT_FILES,
+            "every file's page index and postings are read at once"
         );
     }
 

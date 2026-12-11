@@ -10,6 +10,7 @@
 
 use std::{borrow::Cow, mem::size_of, str, sync::Arc};
 
+use futures::try_join;
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
 
@@ -794,8 +795,9 @@ impl FtsReader {
     /// before the next is fetched. The documents become rows last: a merged superfile numbers
     /// them in an order of its own. Through the doc map on `pool` when the file holds it or keeps
     /// it within the heap budget, else in one pass over the map's pages
-    /// ([`Self::bitmap_rows_in_pages`]). A blob in row order needs neither. The bitset and each
-    /// postings wave are charged to `budget` while held.
+    /// ([`Self::bitmap_rows_in_pages`]). A blob in row order needs neither. The map is read while
+    /// the postings are, not after them: a cold file then waits on the store once. The bitset and
+    /// each postings wave are charged to `budget` while held.
     async fn union_rows(
         &self,
         col: &ColumnMeta,
@@ -827,65 +829,72 @@ impl FtsReader {
         let words = n_docs as usize / u64::BITS as usize + 1;
         let _bits = reserve_exact(budget, words * size_of::<u64>(), "row bitset")?;
         let mut bits = vec![0u64; words];
-        let mut rest = bodies.as_slice();
-        while !rest.is_empty() {
-            let (wave, tail) = rest.split_at(wave_len(rest));
-            rest = tail;
-            // Released once this wave is unioned, before the next is fetched.
-            let _held = reserve_exact(
-                budget,
-                wave.iter().map(|body| body.length).sum(),
-                "postings",
-            )?;
-            let refs: Vec<(usize, usize)> = wave
-                .iter()
-                .map(|body| (body.metadata_offset, body.length))
-                .collect();
-            let fetched = self.fetch_term_postings(&refs).await?;
-            let fetched_bytes: usize = fetched.iter().map(|b| b.len()).sum();
-            work.postings_bytes += fetched_bytes as u64;
-            // One range per body, as a match's build counts.
-            work.planned_ranges += wave.len() as u64;
-            let forms: Vec<bool> = wave.iter().map(|body| body.short).collect();
-            let col = col.clone();
-            let (ored, ns) = run_on_pool(pool, "contains union", move || {
-                timed_section(|| {
-                    let mut scratch = [0u32; BLOCK_LEN];
-                    for (bytes, short) in fetched.into_iter().zip(forms) {
-                        let cursor = TermCursor::for_body(
-                            bytes,
-                            short,
-                            &col,
-                            TermIdf::Absent,
-                            UNWEIGHTED,
-                            CursorUse::Count,
-                            None,
-                        )?;
-                        // The bitset spans this blob's documents; a list
-                        // reaching past them is a damaged blob, refused
-                        // before it can index out of the bitset.
-                        if cursor
-                            .blocks
-                            .last()
-                            .is_some_and(|b| b.last_doc_id >= n_docs)
-                        {
-                            return Err(posting_past_documents());
+        let postings = async {
+            let mut rest = bodies.as_slice();
+            while !rest.is_empty() {
+                let (wave, tail) = rest.split_at(wave_len(rest));
+                rest = tail;
+                // Released once this wave is unioned, before the next is fetched.
+                let _held = reserve_exact(
+                    budget,
+                    wave.iter().map(|body| body.length).sum(),
+                    "postings",
+                )?;
+                let refs: Vec<(usize, usize)> = wave
+                    .iter()
+                    .map(|body| (body.metadata_offset, body.length))
+                    .collect();
+                let fetched = self.fetch_term_postings(&refs).await?;
+                let fetched_bytes: usize = fetched.iter().map(|b| b.len()).sum();
+                work.postings_bytes += fetched_bytes as u64;
+                // One range per body, as a match's build counts.
+                work.planned_ranges += wave.len() as u64;
+                let forms: Vec<bool> = wave.iter().map(|body| body.short).collect();
+                let col = col.clone();
+                let (ored, ns) = run_on_pool(pool, "contains union", move || {
+                    timed_section(|| {
+                        let mut scratch = [0u32; BLOCK_LEN];
+                        for (bytes, short) in fetched.into_iter().zip(forms) {
+                            let cursor = TermCursor::for_body(
+                                bytes,
+                                short,
+                                &col,
+                                TermIdf::Absent,
+                                UNWEIGHTED,
+                                CursorUse::Count,
+                                None,
+                            )?;
+                            // The bitset spans this blob's documents; a list
+                            // reaching past them is a damaged blob, refused
+                            // before it can index out of the bitset.
+                            if cursor
+                                .blocks
+                                .last()
+                                .is_some_and(|b| b.last_doc_id >= n_docs)
+                            {
+                                return Err(posting_past_documents());
+                            }
+                            or_cursor_into_bitset(&mut bits, &cursor, &mut scratch);
                         }
-                        or_cursor_into_bitset(&mut bits, &cursor, &mut scratch);
-                    }
-                    Ok(bits)
+                        Ok(bits)
+                    })
                 })
-            })
-            .await
-            .map_err(|_| FtsError::TaskDropped("contains union"))?;
-            work.kernel_cpu_ns += ns;
-            bits = ored?;
-        }
-        // Decided after the postings, so a superfile no value matched never reads the map.
-        let map = match self.has_doc_map() {
-            true => self.kept_doc_map_within_budget().await?.cloned(),
-            false => None,
+                .await
+                .map_err(|_| FtsError::TaskDropped("contains union"))?;
+                work.kernel_cpu_ns += ns;
+                bits = ored?;
+            }
+            Ok::<_, FtsError>(bits)
         };
+        // Some value matched (an empty set returned above), so the documents
+        // are not empty and need the map, if the file has one.
+        let map = async {
+            match self.has_doc_map() {
+                true => Ok(self.kept_doc_map_within_budget().await?.cloned()),
+                false => Ok::<_, FtsError>(None),
+            }
+        };
+        let (bits, map) = try_join!(postings, map)?;
         let through_map = map.is_some() || !self.has_doc_map();
         let (docs, ns) = run_on_pool(pool, "contains rows", move || {
             timed_section(|| {
@@ -1062,19 +1071,64 @@ fn walk_dictionary(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
     use arrow::{
         array::{BooleanArray, Scalar, StringArray},
         compute::kernels::comparison::ilike,
     };
-    use tokio::runtime::Runtime;
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use tokio::{runtime::Runtime, time::sleep};
 
     use super::{
-        super::test_util::{
-            build_blob, build_standard_blob, build_standard_blob_with, build_standard_fold_blob,
+        super::{
+            metadata::OpenOptions,
+            test_util::{
+                AsyncOnlySource, build_blob, build_standard_blob, build_standard_blob_with,
+                build_standard_fold_blob,
+            },
         },
         *,
     };
-    use crate::utils::terms::TermDictBuilder;
+    use crate::{
+        superfile::lazy_source::{LazyByteSource, LazyByteSourceError},
+        utils::terms::TermDictBuilder,
+    };
+
+    /// How long each read of an [`OverlapSource`] takes, long enough that
+    /// reads started together are in flight together.
+    const OVERLAP_READ_DELAY: Duration = Duration::from_millis(20);
+
+    /// [`AsyncOnlySource`] whose every read takes [`OVERLAP_READ_DELAY`],
+    /// counting the most reads ever in flight at once.
+    struct OverlapSource {
+        inner: AsyncOnlySource,
+        in_flight: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LazyByteSource for OverlapSource {
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+
+        async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            sleep(OVERLAP_READ_DELAY).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            self.inner.range(start, len).await
+        }
+
+        fn try_get_range_sync(&self, _start: u64, _len: u64) -> Option<Bytes> {
+            None
+        }
+    }
 
     /// `split_by_non_alpha` answers a substring exactly only for a needle of
     /// ASCII letters and digits; a `standard` token with a joiner is two
@@ -1514,6 +1568,40 @@ mod tests {
             assert!(clean.doubtful.is_empty(), "{needle}");
             assert_eq!(clean.proven, arrow_ilike(&docs, needle), "{needle}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_walk_on_a_reordered_blob_reads_the_doc_map_beside_the_postings() {
+        // A reordered blob (it carries a doc-id map) read from a source whose
+        // every read is slowed, and an `ILIKE` walk over it.
+        //  - after the dictionary, the postings and the map are read at once;
+        //  - the rows are Arrow's.
+        // This test pins the overlap: without it the map waits for the postings.
+        let docs = contains_docs();
+        let refs: Vec<&str> = docs.iter().map(String::as_str).collect();
+        let order: Vec<u32> = (0..docs.len() as u32).rev().collect();
+        let (blob, json) = build_standard_blob_with(&refs, Some(&order));
+        let source = Arc::new(OverlapSource {
+            inner: AsyncOnlySource(blob),
+            in_flight: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+        });
+        let src: Arc<dyn LazyByteSource> = source.clone();
+        let r = FtsReader::open_lazy(src, &json, OpenOptions::for_object_store())
+            .await
+            .expect("open_lazy");
+        assert!(r.has_doc_map(), "the fixture must reorder to mean anything");
+        source.most.store(0, Ordering::SeqCst);
+        let (mut rows, _) = r
+            .contains_rows("body", &["common"], None, None)
+            .await
+            .expect("contains_rows");
+        assert_eq!(rows.remove(0).proven, arrow_ilike(&docs, "common"));
+        assert_eq!(
+            source.most.load(Ordering::SeqCst),
+            2,
+            "the postings and the doc-id map are read at once"
+        );
     }
 
     #[test]
