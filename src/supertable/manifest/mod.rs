@@ -1674,6 +1674,27 @@ impl ManifestSnapshot {
         if stored.is_empty() {
             return;
         }
+        // The list this commit publishes already names each section by the
+        // hash the encoder computed for it, keyed by the part the section
+        // was written for. Reading the hash from there keeps a section from
+        // being hashed again just to find the object it was written to.
+        let Some(list) = self.list.as_ref() else {
+            return;
+        };
+        let written: HashMap<PartId, (&str, ContentHash)> = list
+            .parts
+            .iter()
+            .filter_map(|entry| {
+                let reference = entry.summaries.as_ref()?;
+                stored.contains(reference.uri.as_str()).then_some((
+                    entry.part_id,
+                    (reference.uri.as_str(), reference.content_hash),
+                ))
+            })
+            .collect();
+        if written.is_empty() {
+            return;
+        }
         // Entries share their part's section; each is visited once. The
         // pointers are dropped before the first await, which they would
         // otherwise keep the future from being sent across.
@@ -1693,27 +1714,15 @@ impl ManifestSnapshot {
                 .collect()
         };
         for (section, bytes) in held {
-            let hash = match summaries_task({
-                let bytes = bytes.clone();
-                move || Ok(ContentHash::of(&bytes))
-            })
-            .await
-            {
-                Ok(hash) => hash,
-                Err(error) => {
-                    warn!(%error, "a stored summaries section keeps its bytes");
-                    continue;
-                }
-            };
-            let uri = summaries_uri(&hash);
-            if !stored.contains(uri.as_str()) {
+            let Some((uri, hash)) = section.part_id().and_then(|id| written.get(&id)).copied()
+            else {
                 continue;
-            }
+            };
             if let Err(error) = release_section(
                 section,
                 hash,
                 bytes,
-                &uri,
+                uri,
                 &loader.storage,
                 loader.metadata_disk_cache.as_ref(),
             )
