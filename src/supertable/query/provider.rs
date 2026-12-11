@@ -1477,8 +1477,25 @@ impl SupertableProvider {
         terms: Vec<(String, Vec<String>)>,
         survivors: &[Arc<SuperfileEntry>],
     ) -> DfResult<PlanLocations> {
+        #[cfg(test)]
+        walk_probe::terms_located(survivors);
+        // One lookup per column, its terms from every entry naming it: the locations are kept by
+        // column, so a second lookup of one would replace the first's.
+        let mut by_column: Vec<(String, Vec<String>)> = Vec::new();
+        for (column, column_terms) in terms {
+            match by_column.iter_mut().find(|(seen, _)| *seen == column) {
+                Some((_, seen_terms)) => {
+                    for term in column_terms {
+                        if !seen_terms.contains(&term) {
+                            seen_terms.push(term);
+                        }
+                    }
+                }
+                None => by_column.push((column, column_terms)),
+            }
+        }
         // Each column's lookups at once: they read different slices of the index.
-        let located = try_join_all(terms.into_iter().map(|(column, terms)| async move {
+        let located = try_join_all(by_column.into_iter().map(|(column, terms)| async move {
             let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
             let at = index_locations_for(&self.manifest, &column, &refs, survivors).await?;
             Ok::<_, DataFusionError>((column, at))
@@ -2177,10 +2194,12 @@ impl SupertableProvider {
         filters: &[Expr],
         batch_size: usize,
     ) -> DfResult<Vec<(Vec<Option<String>>, u64)>> {
-        let plan = self.exact_plan(filters, "a grouped count").await?;
-        // The keys' values are located beside the selection's terms, but their postings are read
-        // only in a file the selection holds rows of.
-        let key_locations = self.located_terms(keys.to_vec(), &plan.survivors).await?;
+        // The keys' values are located beside the selection's terms, in the same lookups, but
+        // their postings are read only in a file the selection holds rows of.
+        let (plan, key_locations) = self
+            .exact_plan_locating(filters, "a grouped count", keys.to_vec())
+            .await?;
+        let key_locations = &key_locations;
         let key_names: Vec<&str> = keys.iter().map(|(key, _)| key.as_str()).collect();
         let key_schema = Arc::new(
             self.schema.project(
@@ -2244,6 +2263,20 @@ impl SupertableProvider {
     /// files that may hold its rows, and where the term index puts its whole terms in them.
     /// Errors, naming `what`, when the scan does not answer every filter exactly.
     async fn exact_plan(&self, filters: &[Expr], what: &str) -> DfResult<ExactPlan> {
+        let (plan, _) = self.exact_plan_locating(filters, what, Vec::new()).await?;
+        Ok(plan)
+    }
+
+    /// [`Self::exact_plan`], with the locations of `also` (more terms, by column) beside it. Those
+    /// on a column the selection's terms are not on are found in the same lookups as the
+    /// selection's; the plan's own locations hold the selection's alone, so its files' memos
+    /// read nothing of the others. Terms on a column the selection's are on are looked up after.
+    async fn exact_plan_locating(
+        &self,
+        filters: &[Expr],
+        what: &str,
+        also: Vec<(String, Vec<String>)>,
+    ) -> DfResult<(ExactPlan, PlanLocations)> {
         let selection = self.exact_selection(filters)?;
         let (Some(check), true, true) = (
             selection.check,
@@ -2257,13 +2290,30 @@ impl SupertableProvider {
         let survivors = self.select_survivors(filters).await?;
         let now = Instant::now();
         self.prefetch_tombstones(&survivors, now).await;
-        let locations = self.located_terms(check.whole_terms(), &survivors).await?;
-        Ok(ExactPlan {
-            check,
-            survivors,
-            locations,
-            now,
-        })
+        let terms = check.whole_terms();
+        let (beside, after): (Vec<_>, Vec<_>) = also
+            .into_iter()
+            .partition(|(column, _)| !terms.iter().any(|(own, _)| own == column));
+        let beside_columns: Vec<String> = beside.iter().map(|(column, _)| column.clone()).collect();
+        let mut locations = self
+            .located_terms(terms.into_iter().chain(beside).collect(), &survivors)
+            .await?;
+        let mut also_locations: PlanLocations = beside_columns
+            .iter()
+            .filter_map(|column| locations.remove_entry(column))
+            .collect();
+        if !after.is_empty() {
+            also_locations.extend(self.located_terms(after, &survivors).await?);
+        }
+        Ok((
+            ExactPlan {
+                check,
+                survivors,
+                locations,
+                now,
+            },
+            also_locations,
+        ))
     }
 
     /// `entry`'s reader and the live rows of `plan`'s selection in it, from the index.
@@ -6393,6 +6443,7 @@ pub(crate) mod walk_probe {
         windows: usize,
         walked: usize,
         exact_reads: usize,
+        lookups: usize,
         ordered_by_index: usize,
         negations_skipped: usize,
     }
@@ -6421,6 +6472,16 @@ pub(crate) mod walk_probe {
     /// Count one read of `superfile`'s exact rows, when it is watched.
     pub(crate) fn exact_read(superfile: Uuid) {
         watched(superfile, |a| a.exact_reads += 1);
+    }
+
+    /// Count one round of term index lookups over the watched table.
+    pub(crate) fn terms_located(files: &[Arc<SuperfileEntry>]) {
+        with(files, |a| a.lookups += 1);
+    }
+
+    /// How many rounds of term index lookups ran over the watched table.
+    pub(crate) fn term_lookups(superfile: Uuid) -> usize {
+        watched(superfile, |a| a.lookups).unwrap_or(0)
     }
 
     /// Count one selection over the watched table ordered from the range index.
@@ -10857,8 +10918,10 @@ pub(crate) mod tests {
         //  - `sev, count(*) ... WHERE text_match(body, 'error') GROUP BY sev` counts the first
         //    file's groups, from the postings;
         //  - a file holding no row of the selection is not read, for the term or its keys'
-        //    postings.
-        // This test pins the keys' postings read after the selection, per file.
+        //    postings;
+        //  - the term and the keys' values are located in one round of the term index.
+        // This test pins the keys' postings read after the selection, per file, and their
+        // locations found with the selection's.
         let schema = Arc::new(Schema::new(vec![
             Field::new("sev", DataType::LargeUtf8, false),
             Field::new("body", DataType::LargeUtf8, false),
@@ -10910,6 +10973,8 @@ pub(crate) mod tests {
             Supertable::open(options().with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>))
                 .expect("open");
         let reader = table.reader().expect("reader");
+        let first = reader.manifest().superfiles[0].superfile_id;
+        walk_probe::watch(first);
         let sql =
             "SELECT sev, count(*) FROM supertable WHERE text_match(body, 'error') GROUP BY sev";
         let plan = pretty_format_batches(
@@ -10922,6 +10987,11 @@ pub(crate) mod tests {
         assert!(
             plan.contains("__group_counts"),
             "counted from the postings: {plan}"
+        );
+        assert_eq!(
+            walk_probe::term_lookups(first),
+            1,
+            "the selection's term and the keys' values are located in one round"
         );
         // Planning counted the groups already (the count runs as the plan is built). The files
         // the index lists no `error` in are known to hold no row of the selection, so neither
