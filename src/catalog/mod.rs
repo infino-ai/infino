@@ -6538,25 +6538,6 @@ mod tests {
     const LIMITED_FILES: usize = 4;
     const LIMITED_ROWS: usize = 6;
 
-    /// Whether every row of `batches`' one column matches `charg` starting a word,
-    /// and how many rows there are.
-    fn charg_rows(batches: &[RecordBatch]) -> (usize, bool) {
-        let mut n = 0;
-        let mut all = true;
-        for batch in batches {
-            let bodies = cast(batch.column(0), &DataType::Utf8).expect("cast");
-            let bodies = bodies.as_string::<i32>();
-            for i in 0..bodies.len() {
-                n += 1;
-                all &= bodies
-                    .value(i)
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|w| w.to_lowercase().starts_with("charg"));
-            }
-        }
-        (n, all)
-    }
-
     /// How many files `sql`'s scan reads, from its plan's file groups.
     fn scanned_files(conn: &Connection, sql: &str) -> usize {
         let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
