@@ -147,7 +147,7 @@ use crate::{
             candidate::{
                 CandidatePlan, ExactContains, ExactFilter, ExactText, LeafKind, PoolFile,
                 RangeColumns, Resolved, SelectionGate, TermMemos, exact_filter, exact_range,
-                like_prune_leaves, negation_covered, single_range,
+                like_prune_leaves, negation_covered, range_covers, single_range,
             },
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
@@ -1597,6 +1597,29 @@ impl SupertableProvider {
         filters
             .iter()
             .any(|filter| self.exact_filter(filter, &fts_cols).is_some())
+    }
+
+    /// Whether every row of the table holds `filter`, a comparison or a `BETWEEN` of a
+    /// range-indexed column against literals ([`exact_range`]), by every superfile's statistics
+    /// ([`range_covers`]): the column holds no NULL in any of them, and each one's values lie in
+    /// the interval. A time window over every file of a table is one. `false` when the
+    /// statistics are not loaded, the table's superfiles are not all in memory, or one cannot
+    /// say.
+    pub(crate) fn holds_for_every_row(&self, filter: &Expr) -> bool {
+        if !self.manifest.statistics_loaded() {
+            return false;
+        }
+        let range_cols = self.manifest.table_schema().range_column_types();
+        let Some((field, data_type, lo, hi)) = exact_range(filter, &range_cols) else {
+            return false;
+        };
+        self.manifest
+            .complete_flat_superfiles()
+            .is_some_and(|files| {
+                files
+                    .iter()
+                    .all(|entry| range_covers(entry, field, &data_type, lo, hi))
+            })
     }
 
     /// Each of `filters` as an exact interval on a range-indexed column
@@ -4269,12 +4292,18 @@ impl TableProvider for SupertableProvider {
         Ok(text
             .iter()
             .zip(ranges)
-            .map(
-                |(&text, range)| match text == Some(true) || (text.is_none() && range.is_some()) {
+            .zip(filters)
+            .map(|((&text, range), filter)| {
+                // A conjunct every row of the table holds needs no check above the scan: what
+                // the scan does with it, a bound its statistics answer, keeps every row.
+                match text == Some(true)
+                    || (text.is_none() && range.is_some())
+                    || self.holds_for_every_row(filter)
+                {
                     true => TableProviderFilterPushDown::Exact,
                     false => TableProviderFilterPushDown::Inexact,
-                },
-            )
+                }
+            })
             .collect())
     }
 

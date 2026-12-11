@@ -6126,6 +6126,106 @@ mod tests {
     /// a keyword value is read from its postings at alone.
     const COMMON_KEYWORD_RARE_EVERY: usize = 8;
 
+    /// Files in the every-row range test's tables, and rows in each.
+    const EVERY_ROW_FILES: i64 = 3;
+    const EVERY_ROW_ROWS: i64 = 50;
+
+    /// A range on a range-indexed column that every file's statistics show holds every row is
+    /// checked nowhere in the plan; one they cannot show is.
+    #[test]
+    fn a_range_every_row_of_the_table_holds_is_not_checked() {
+        // Two tables of EVERY_ROW_FILES files of EVERY_ROW_ROWS rows, `seq` (range indexed,
+        // nullable) running on across files, `svc` unindexed, `x` in every third row; `holes`
+        // has one NULL `seq`.
+        //  - over `full`, `seq` over its every value, alone, beside `svc = 'x'` and under a
+        //    LIMIT: the rows the same filter on `seq + 0` keeps, and no plan line checks `seq`;
+        //  - over `full` leaving out the lowest value, or over `holes`: the same rows, with the
+        //    range checked.
+        // This test pins the conjunct left unchecked only where every row holds it.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, true),
+            Field::new("svc", DataType::LargeUtf8, false),
+        ]));
+        for (name, null_at) in [("full", None), ("holes", Some(EVERY_ROW_ROWS + 1))] {
+            let table = conn
+                .create_table(name, Arc::clone(&schema), IndexSpec::new().range("seq"))
+                .expect("create");
+            for file in 0..EVERY_ROW_FILES {
+                let rows = file * EVERY_ROW_ROWS..(file + 1) * EVERY_ROW_ROWS;
+                let seq: Vec<Option<i64>> = rows
+                    .clone()
+                    .map(|r| (Some(r) != null_at).then_some(r))
+                    .collect();
+                let svc: Vec<&str> = rows.map(|r| if r % 3 == 0 { "x" } else { "y" }).collect();
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(seq)),
+                        Arc::new(LargeStringArray::from(svc)),
+                    ],
+                )
+                .expect("batch");
+                table.append(&batch, None).expect("append");
+            }
+        }
+        let last = EVERY_ROW_FILES * EVERY_ROW_ROWS - 1;
+        let checks_seq = |sql: &str| -> bool {
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            plan.iter().any(|batch| {
+                let lines = batch.column(1).as_string::<i32>();
+                (0..lines.len()).any(|i| {
+                    let line = lines.value(i);
+                    // The expressions a line checks: a `FilterExec`'s, or a scan's predicates,
+                    // not its projection.
+                    let checked = match (line.find("FilterExec:"), line.find("predicate=")) {
+                        (Some(at), _) => &line[at..],
+                        (None, Some(at)) => &line[at..],
+                        (None, None) => "",
+                    };
+                    let checked = checked.split(", projection=").next().unwrap_or_default();
+                    checked.contains("seq")
+                })
+            })
+        };
+        let count = |sql: &str| -> i64 {
+            conn.query_sql(sql).expect("sql")[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count")
+                .value(0)
+        };
+        let rows = |sql: &str| -> usize {
+            conn.query_sql(sql)
+                .expect("sql")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum()
+        };
+        for (table, lo, dropped) in [("full", 0, true), ("full", 1, false), ("holes", 0, false)] {
+            for (filter, oracle) in [
+                (
+                    format!("seq BETWEEN {lo} AND {last}"),
+                    format!("seq + 0 BETWEEN {lo} AND {last}"),
+                ),
+                (
+                    format!("svc = 'x' AND seq >= {lo}"),
+                    format!("svc = 'x' AND seq + 0 >= {lo}"),
+                ),
+            ] {
+                let sql = format!("SELECT count(*) FROM {table} WHERE {filter}");
+                let want = count(&format!("SELECT count(*) FROM {table} WHERE {oracle}"));
+                assert_eq!(count(&sql), want, "{sql}");
+                let select = format!("SELECT seq, svc FROM {table} WHERE {filter}");
+                assert_eq!(checks_seq(&select), !dropped, "{select}");
+                let limited = format!("{select} LIMIT 7");
+                assert_eq!(rows(&limited), 7usize.min(want as usize), "{limited}");
+                assert_eq!(checks_seq(&limited), !dropped, "{limited}");
+            }
+        }
+    }
+
     /// The count `sql` answers on `conn`, and whether its plan keeps a `FilterExec`.
     fn count_and_filtered(conn: &Connection, sql: &str) -> (i64, bool) {
         let count = conn.query_sql(sql).expect("count")[0]
