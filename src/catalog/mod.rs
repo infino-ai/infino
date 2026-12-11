@@ -2717,10 +2717,10 @@ mod tests {
     };
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
-        Float64Array, Int64Array, LargeStringArray, StringViewArray, cast::AsArray,
-        types::Int64Type,
+        Float64Array, Int64Array, LargeStringArray, StringViewArray, TimestampNanosecondArray,
+        cast::AsArray, types::Int64Type,
     };
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use chrono::{Duration as ChronoDuration, Utc};
     use datafusion::{
         error::DataFusionError,
@@ -6125,6 +6125,126 @@ mod tests {
     /// Every this many rows holds `rare`; the rest hold `common`, far past the share
     /// a keyword value is read from its postings at alone.
     const COMMON_KEYWORD_RARE_EVERY: usize = 8;
+
+    /// Rows in each file of the time-bucket test's table.
+    const BUCKET_ROWS: i64 = 30;
+    /// Nanoseconds in a second and a minute, for the time-bucket test's timestamps.
+    const SECOND_NANOS: i64 = 1_000_000_000;
+    const MINUTE_NANOS: i64 = 60 * SECOND_NANOS;
+
+    /// A per-minute (or per-hour, per-second) count of a text match is counted from the index
+    /// for the files whose every row falls in one bucket, and scanned for the rest, and equals
+    /// the scan's grouping either way.
+    #[test]
+    fn a_count_by_time_bucket_counts_one_bucket_files_from_the_index() {
+        // Four files of BUCKET_ROWS rows, `ts` a timestamp without a zone, `body` full-text,
+        // `error` in every third row: the first file's rows within minute 0, the second's within
+        // minute 5, the third's across minutes 9 and 10, and the fourth's within minute 12 but
+        // one `error` row with no `ts`. One `error` row of the first file is deleted.
+        //  - each unit's grouping of the `error` rows equals the grouping the scan makes over
+        //    `ts + 0 seconds`, which the rewrite does not take;
+        //  - by minute, the plan counts from the index and scans the two files it cannot place;
+        //  - by second, every file spans buckets, and the plan does not count from the index.
+        // This test pins the counts from the index against the scan's, and which files they take.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table("logs", Arc::clone(&schema), IndexSpec::new().fts("body"))
+            .expect("create");
+        let starts = [
+            0,
+            5 * MINUTE_NANOS + 10 * SECOND_NANOS,
+            9 * MINUTE_NANOS + 45 * SECOND_NANOS,
+            12 * MINUTE_NANOS,
+        ];
+        for (file, start) in starts.into_iter().enumerate() {
+            let ts: Vec<Option<i64>> = (0..BUCKET_ROWS)
+                .map(|row| (file != 3 || row != 3).then_some(start + row * SECOND_NANOS))
+                .collect();
+            let bodies: Vec<String> = (0..BUCKET_ROWS)
+                .map(|row| match row % 3 {
+                    0 => format!("error f{file} r{row}"),
+                    _ => format!("ok f{file} r{row}"),
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(TimestampNanosecondArray::from(ts)),
+                    Arc::new(LargeStringArray::from(
+                        bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        table
+            .delete(col("body").eq(lit("error f0 r3")))
+            .expect("delete");
+        let rows = |sql: &str| -> Vec<String> {
+            conn.query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows())
+                        .map(|i| {
+                            (0..batch.num_columns())
+                                .map(|c| {
+                                    let column =
+                                        cast(batch.column(c), &DataType::Utf8).expect("cast");
+                                    let column = column.as_string::<i32>();
+                                    match column.is_null(i) {
+                                        true => "NULL".to_owned(),
+                                        false => column.value(i).to_owned(),
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join("|")
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let plan_of = |sql: &str| -> String {
+            conn.query_sql(&format!("EXPLAIN {sql}"))
+                .expect("explain")
+                .iter()
+                .flat_map(|batch| {
+                    let lines = batch.column(1).as_string::<i32>();
+                    (0..lines.len())
+                        .map(|i| lines.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for (unit, counted) in [("minute", true), ("hour", true), ("second", false)] {
+            let query = |ts: &str| {
+                format!(
+                    "SELECT date_trunc('{unit}', {ts}) AS bucket, count(*) AS cnt FROM logs \
+                     WHERE text_match(body, 'error') GROUP BY bucket ORDER BY bucket"
+                )
+            };
+            let sql = query("ts");
+            assert_eq!(
+                rows(&sql),
+                rows(&query("ts + INTERVAL '0' SECOND")),
+                "{sql}"
+            );
+            let plan = plan_of(&sql);
+            assert_eq!(plan.contains("__time_buckets"), counted, "{sql}: {plan}");
+            if unit == "minute" {
+                assert!(
+                    plan.contains("scans 2 superfiles whose rows span buckets"),
+                    "{sql}: {plan}"
+                );
+            }
+        }
+    }
 
     /// Files in the every-row range test's tables, and rows in each.
     const EVERY_ROW_FILES: i64 = 3;

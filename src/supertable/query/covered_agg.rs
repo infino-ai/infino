@@ -76,7 +76,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt, mem, ptr,
     sync::{Arc, Mutex},
     time::Instant,
@@ -127,6 +127,7 @@ use crate::{
             range_counts::RangeBucket,
             skip::{ColumnTypeGuard, file_lacks_column},
             sql::term_counts_batch,
+            time_buckets::{TIME_BUCKET, TIME_BUCKET_COUNT, TimeBuckets, Truncation},
             value_count_carry::{counts_of, counts_without, take_off},
         },
         schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
@@ -679,6 +680,9 @@ fn try_rewrite_wanting(
         return Ok(Some(rewritten));
     }
     if let Some(rewritten) = rewrite_grouped_count_from_postings(agg)? {
+        return Ok(Some(rewritten));
+    }
+    if let Some(rewritten) = rewrite_time_bucket_count(agg)? {
         return Ok(Some(rewritten));
     }
     if !agg.group_expr.is_empty() {
@@ -1957,6 +1961,151 @@ fn rewrite_grouped_count_from_postings(aggregate: &Aggregate) -> DfResult<Option
     )?
     .project(as_output(&aggregate.schema, columns))?
     .build()?;
+    Ok(Some(plan))
+}
+
+/// The name the time-bucket counts scan their counted superfiles under.
+const TIME_BUCKETS_TABLE: &str = "__time_buckets";
+/// The sum of each bucket's counts, between the rewrite's own nodes.
+const TIME_BUCKET_TOTAL: &str = "__time_bucket_total";
+
+/// `GROUP BY date_trunc(unit, column)` with `COUNT(*)` over a scan whose every filter the scan
+/// answers exactly, `column` a timestamp without a time zone and `unit` one a bucket of a fixed
+/// length truncates to (see [`Truncation`]): each superfile whose statistics put every row in one
+/// bucket is counted from the index, with no column read ([`TimeBuckets`]); the others are
+/// scanned and their rows truncated, and the two are summed by bucket.
+///
+/// ```text
+/// Projection(the aggregate's names)
+///   └─ Aggregate(bucket; SUM(count))
+///        └─ Union
+///             ├─ TableScan(TimeBuckets: one row per bucket of the counted superfiles)
+///             └─ Projection(date_trunc(unit, column), 1)      only with superfiles left
+///                  └─ TableScan(the other superfiles, the same filters)
+/// ```
+///
+/// `None` for any other shape, when no superfile's statistics put its rows in one bucket, or
+/// when the table's superfiles are not all in memory.
+fn rewrite_time_bucket_count(aggregate: &Aggregate) -> DfResult<Option<LogicalPlan>> {
+    let [group] = aggregate.group_expr.as_slice() else {
+        return Ok(None);
+    };
+    let truncated = unaliased(group);
+    let Expr::ScalarFunction(call) = truncated else {
+        return Ok(None);
+    };
+    if call.func.name() != "date_trunc" {
+        return Ok(None);
+    }
+    let [
+        Expr::Literal(
+            ScalarValue::Utf8(Some(unit))
+            | ScalarValue::LargeUtf8(Some(unit))
+            | ScalarValue::Utf8View(Some(unit)),
+            _,
+        ),
+        Expr::Column(column),
+    ] = call.args.as_slice()
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        parse_aggregates(&aggregate.aggr_expr).as_deref(),
+        Some([AggKind::CountStar])
+    ) {
+        return Ok(None);
+    }
+    let Some(scan) = peel_unfiltered_scan(aggregate.input.as_ref()) else {
+        return Ok(None);
+    };
+    let Some(provider) = scan
+        .source
+        .downcast_ref::<DefaultTableSource>()
+        .and_then(|source| source.table_provider.downcast_ref::<SupertableProvider>())
+    else {
+        return Ok(None);
+    };
+    if provider.is_segment_restricted()
+        || provider.is_counting()
+        || scan.filters.is_empty()
+        || !provider.answers_exactly(&scan.filters)
+    {
+        return Ok(None);
+    }
+    let manifest = provider.manifest();
+    let schema = provider.schema();
+    let Ok(field) = schema.field_with_name(&column.name) else {
+        return Ok(None);
+    };
+    let (Some(truncation), Some(field_id)) = (
+        Truncation::new(unit, field.data_type()),
+        manifest.field_id(&column.name),
+    ) else {
+        return Ok(None);
+    };
+    let Some(files) = manifest.complete_flat_superfiles() else {
+        return Ok(None);
+    };
+    let mut counted: HashMap<Uuid, i64> = HashMap::new();
+    let mut scanned: HashSet<Uuid> = HashSet::new();
+    for entry in files {
+        match truncation.single_bucket(entry, field_id) {
+            Some(bucket) => {
+                counted.insert(entry.superfile_id, bucket);
+            }
+            None => {
+                scanned.insert(entry.superfile_id);
+            }
+        }
+    }
+    if counted.is_empty() {
+        return Ok(None);
+    }
+    debug!(
+        counted = counted.len(),
+        scanned = scanned.len(),
+        "time buckets counted from the index"
+    );
+    let bucket_type = aggregate.schema.field(0).data_type().clone();
+    let counted_ids: HashSet<Uuid> = counted.keys().copied().collect();
+    let table = TimeBuckets::new(
+        provider.restricted_to(counted_ids),
+        counted,
+        truncation,
+        scan.filters.clone(),
+        bucket_type,
+    );
+    let mut builder = LogicalPlanBuilder::scan(
+        TIME_BUCKETS_TABLE,
+        provider_as_source(Arc::new(table) as Arc<dyn TableProvider>),
+        None,
+    )?;
+    if !scanned.is_empty() {
+        let note = format!("scans {} superfiles whose rows span buckets", scanned.len());
+        let rest = provider.restricted_to(scanned).with_scan_note(note);
+        let rest = LogicalPlanBuilder::scan_with_filters(
+            scan.table_name.clone(),
+            provider_as_source(Arc::new(rest) as Arc<dyn TableProvider>),
+            scan.projection.clone(),
+            scan.filters.clone(),
+        )?
+        .project(vec![
+            truncated.clone().alias(TIME_BUCKET),
+            lit(1i64).alias(TIME_BUCKET_COUNT),
+        ])?
+        .build()?;
+        builder = builder.union(rest)?;
+    }
+    let plan = builder
+        .aggregate(
+            vec![col(TIME_BUCKET)],
+            vec![sum(col(TIME_BUCKET_COUNT)).alias(TIME_BUCKET_TOTAL)],
+        )?
+        .project(as_output(
+            &aggregate.schema,
+            vec![col(TIME_BUCKET), col(TIME_BUCKET_TOTAL)],
+        ))?
+        .build()?;
     Ok(Some(plan))
 }
 

@@ -2303,20 +2303,29 @@ impl SupertableProvider {
     /// exactly ([`Self::answers_exactly`]): each file's selection from the index, with no
     /// Parquet read, so no footer page index either.
     async fn exact_count(&self, filters: &[Expr], batch_size: usize) -> DfResult<u64> {
+        let per_file = self.exact_counts_by_file(filters, batch_size).await?;
+        Ok(per_file.into_iter().map(|(_, rows)| rows).sum())
+    }
+
+    /// [`Self::exact_count`] of each superfile that may hold rows of the selection, by id.
+    pub(crate) async fn exact_counts_by_file(
+        &self,
+        filters: &[Expr],
+        batch_size: usize,
+    ) -> DfResult<Vec<(Uuid, u64)>> {
         let plan = self.exact_plan(filters, "a count").await?;
         let in_flight = self.manifest.options.superfiles_in_flight;
-        let per_file = try_join_bounded(
+        try_join_bounded(
             plan.survivors.iter().cloned().map(|entry| {
                 let plan = &plan;
                 async move {
                     let (_, rows) = self.exact_file_rows(plan, &entry, batch_size).await?;
-                    Ok::<_, DataFusionError>(rows.len())
+                    Ok::<_, DataFusionError>((entry.superfile_id, rows.len()))
                 }
             }),
             in_flight,
         )
-        .await?;
-        Ok(per_file.into_iter().sum())
+        .await
     }
 
     /// Each key's values' rows in `reader`'s superfile, from its `keyword`
