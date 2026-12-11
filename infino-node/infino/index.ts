@@ -503,7 +503,8 @@ function schemaToIpc(schema: any): Buffer {
   let fields: arrow.Field[];
   if (schema && Array.isArray(schema.fields)) {
     fields = schema.fields.map(
-      (f: any) => new arrow.Field(f.name, nativeTypeFromForeign(f.type), f.nullable),
+      (f: any) =>
+        new arrow.Field(f.name, nativeTypeFromForeign(f.type), f.nullable, new Map(f.metadata)),
     );
   } else if (schema && typeof schema === "object") {
     fields = Object.entries(schema as SchemaDescriptor).map(
@@ -604,11 +605,21 @@ function writeInput(data: AppendData): WriteInput {
   if (d && (Array.isArray(d.batches) || (d.schema && typeof d.numRows === "number"))) {
     const rows = Array.from(d).map((r: any) => r.toJSON() as RowRecord);
     const fields: arrow.Field[] = d.schema.fields.map(
-      (f: any) => new arrow.Field(f.name, nativeTypeFromForeign(f.type), f.nullable),
+      (f: any) =>
+        new arrow.Field(f.name, nativeTypeFromForeign(f.type), f.nullable, new Map(f.metadata)),
     );
     const cols: Record<string, arrow.Vector> = {};
     for (const field of fields) cols[field.name] = buildColumn(field, rows);
-    return { ipc: Buffer.from(arrow.tableToIPC(new arrow.Table(cols), STREAM)) };
+    const built = new arrow.Table(cols);
+    // Field metadata (such as `infino:dictionary`) rides on the schema the
+    // table is written with, so a column the batch adds keeps it.
+    const schema = new arrow.Schema(
+      built.schema.fields.map(
+        (f, i) => new arrow.Field(f.name, f.type, f.nullable, fields[i].metadata),
+      ),
+    );
+    const table = new arrow.Table(built.batches.map((b) => new arrow.RecordBatch(schema, b.data)));
+    return { ipc: Buffer.from(arrow.tableToIPC(table, STREAM)) };
   }
   throw new TypeError(
     "append: expected an array of objects, an apache-arrow Table / RecordBatch, or an Arrow IPC Buffer",

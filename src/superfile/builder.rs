@@ -145,7 +145,10 @@ use crate::{
             rerank_codec::RerankCodec,
         },
     },
-    supertable::schema::{FieldId, PhysicalKind, field_id_of, map::FileSchemaMap, with_field_id},
+    supertable::schema::{
+        Dictionary, FieldId, PhysicalKind, dictionary_choice, field_id_of, map::FileSchemaMap,
+        with_field_id,
+    },
     utils::{
         nulls::{null_row_bytes, share_null_columns},
         terms::validate_column_name,
@@ -1538,22 +1541,33 @@ impl BuilderOptions {
     }
 
     /// How the Parquet body of a superfile whose body has `schema` is
-    /// written: this builder's codec, row-group size and id page limit, with
-    /// every flat column a candidate to drop its dictionary. The encoder
-    /// settles which do from the first row group.
+    /// written: this builder's codec, row-group size and id page limit. A
+    /// flat column whose [`DICTIONARY_META_KEY`](crate::supertable::schema::DICTIONARY_META_KEY) turns its dictionary on or
+    /// off is written that way; every other flat column is a candidate to drop its
+    /// dictionary, which the encoder settles from the first row group.
     pub(crate) fn body_plan(&self, schema: &Schema) -> BodyPlan {
+        let mut dictionary_candidates = Vec::new();
+        let mut plain_columns = Vec::new();
         // A nested column's leaves sit under longer paths, which a
         // per-column dictionary switch on the top-level name would miss.
-        let dictionary_candidates = schema
+        for field in schema
             .fields()
             .iter()
             .filter(|f| !f.data_type().is_nested())
-            .map(|f| f.name().clone())
-            .collect();
+        {
+            // The table refuses any value but `on`, `off` or `auto` when the
+            // column is declared, so another one here is measured like `auto`.
+            match dictionary_choice(field).ok().flatten() {
+                Some(Dictionary::Off) => plain_columns.push(field.name().clone()),
+                Some(Dictionary::On) => {}
+                None => dictionary_candidates.push(field.name().clone()),
+            }
+        }
         BodyPlan {
             compression: self.compression,
             row_group_size: self.row_group_size,
             dictionary_candidates,
+            plain_columns,
             column_page_size_limits: vec![(self.id_column.clone(), self.id_page_size_limit)],
             encode_groups_together: !self.finish_serial,
             held_group_bytes: HELD_GROUP_BYTES,
@@ -6268,7 +6282,7 @@ mod tests {
                 rerank_codec::{RerankCodec, SQ8_FIXED_OFFSET, SQ8_FIXED_SCALE},
             },
         },
-        supertable::manifest::ScalarStatsAgg,
+        supertable::{manifest::ScalarStatsAgg, schema::DICTIONARY_META_KEY},
         test_helpers::{decimal128_ids, default_vector_config},
         utils::terms::DictEntry,
     };
@@ -13079,6 +13093,22 @@ mod tests {
         let opts = BuilderOptions::new(schema.clone(), "_id", vec![], vec![]);
         let plan = opts.body_plan(&schema);
         assert_eq!(plan.dictionary_candidates, vec!["_id", "note", "qty"]);
+        assert!(plan.plain_columns.is_empty());
         assert_eq!(plan.row_group_size, opts.row_group_size);
+    }
+
+    #[test]
+    fn a_column_whose_schema_sets_its_dictionary_is_not_measured() {
+        let set =
+            |choice: &str| HashMap::from([(DICTIONARY_META_KEY.to_string(), choice.to_string())]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_id", DataType::Decimal128(38, 0), false),
+            Field::new("source", DataType::LargeUtf8, false).with_metadata(set("off")),
+            Field::new("status", DataType::Utf8, false).with_metadata(set("on")),
+            Field::new("qty", DataType::Int64, false),
+        ]));
+        let plan = BuilderOptions::new(schema.clone(), "_id", vec![], vec![]).body_plan(&schema);
+        assert_eq!(plan.dictionary_candidates, vec!["_id", "qty"]);
+        assert_eq!(plan.plain_columns, vec!["source"]);
     }
 }
