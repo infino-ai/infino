@@ -99,6 +99,11 @@ use crate::{
         wal::pipeline::DEFAULT_MAX_SEALED_RETRIES,
     },
 };
+#[cfg(test)]
+use crate::{
+    runtime_bridge::bridge_sync_to_async_send, superfile::SuperfileReader,
+    supertable::manifest::SuperfileEntry,
+};
 
 /// Sorted reverse index for one gapped user superfile (#556): `ids` ascending
 /// and deduped (ties broken by local so a repeated id keeps its SMALLEST local
@@ -1748,8 +1753,8 @@ fn check_user_column_name(name: &str) -> Result<(), BuildError> {
 impl SupertableOptions {
     pub(crate) fn committed_superfile_reader(
         &self,
-        entry: &crate::supertable::manifest::SuperfileEntry,
-    ) -> Arc<crate::superfile::SuperfileReader> {
+        entry: &SuperfileEntry,
+    ) -> Arc<SuperfileReader> {
         if let Ok(reader) = self.store.reader(&entry.uri) {
             return reader;
         }
@@ -1759,13 +1764,10 @@ impl SupertableOptions {
                 .expect("a file not in memory is in storage"),
         );
         let key = entry.storage_path();
-        let (bytes, _) =
-            crate::runtime_bridge::bridge_sync_to_async_send(
-                async move { storage.get(&key).await },
-            )
+        let (bytes, _) = bridge_sync_to_async_send(async move { storage.get(&key).await })
             .expect("read the superfile from storage");
         Arc::new(
-            crate::superfile::SuperfileReader::open_with(bytes, self.superfile_open_options())
+            SuperfileReader::open_with(bytes, self.superfile_open_options())
                 .expect("open the superfile"),
         )
     }
