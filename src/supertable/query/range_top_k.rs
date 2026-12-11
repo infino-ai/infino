@@ -293,7 +293,7 @@ mod tests {
         time::Duration,
     };
 
-    use arrow::util::display::array_value_to_string;
+    use arrow::{compute::cast, util::display::array_value_to_string};
     use arrow_array::{Array, Int64Array, LargeStringArray, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::{
@@ -1556,19 +1556,11 @@ mod tests {
     /// Rows in each, every one holding `big`: together past the most rows a selection ranks.
     const BIG_ROWS: i64 = SELECTED_TOP_K_MAX_ROWS as i64 / 2;
 
-    /// A selection past the most rows the top-k ranks leaves them to the scan, which takes the
-    /// rows the selection read rather than reading them again.
-    #[test]
-    fn a_selection_past_the_cap_hands_its_rows_to_the_scan() {
-        // BIG_FILES files of BIG_ROWS rows, `big` in every one, `seq` range indexed; the walk
-        // made to fail, so the selection is tried, and it selects past the cap.
-        //  - the page is the sort's: the last three `seq` values;
-        //  - the watched file's exact rows are read once, by the selection, and the scan takes
-        //    them.
-        // This test pins the selection's rows handed to the scan.
-        let dir = TempDir::new().expect("tempdir");
+    /// A table of BIG_FILES files of BIG_ROWS rows, `big` in every row's `msg`, and the sort column
+    /// `seq` (range indexed, the row's position across files) of `seq_type`.
+    fn big_table(dir: &TempDir, seq_type: DataType) -> Supertable {
         let schema = Arc::new(Schema::new(vec![
-            Field::new("seq", DataType::Int64, false),
+            Field::new("seq", seq_type.clone(), false),
             Field::new("msg", DataType::LargeUtf8, false),
         ]));
         let storage: Arc<dyn StorageProvider> =
@@ -1582,10 +1574,11 @@ mod tests {
         for file in 0..BIG_FILES {
             let seqs: Vec<i64> = (file * BIG_ROWS..(file + 1) * BIG_ROWS).collect();
             let msgs: Vec<String> = seqs.iter().map(|s| format!("big w{s}")).collect();
+            let seq_array = cast(&Int64Array::from(seqs), &seq_type).expect("seq");
             let batch = RecordBatch::try_new(
                 Arc::clone(&schema),
                 vec![
-                    Arc::new(Int64Array::from(seqs)),
+                    seq_array,
                     Arc::new(LargeStringArray::from(
                         msgs.iter().map(String::as_str).collect::<Vec<_>>(),
                     )),
@@ -1596,6 +1589,36 @@ mod tests {
             writer.append(&batch).expect("append");
             writer.commit().expect("commit");
         }
+        st
+    }
+
+    /// The last three `seq` values of [`big_table`], as `i64`, from `batches`.
+    fn big_seqs(batches: &[RecordBatch]) -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                let seq = cast(b.column(0), &DataType::Int64).expect("seq");
+                seq.as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("seq")
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    /// A selection past the most rows the top-k decodes the sort column for is ordered from the
+    /// sort column's range index: the scan is handed the page's rows alone.
+    #[test]
+    fn a_selection_past_the_cap_is_ordered_from_the_range_index() {
+        // big_table over an Int64 `seq`; the walk made to fail, so the selection is tried, and it
+        // selects past the cap.
+        //  - the page is the sort's: the last three `seq` values;
+        //  - the watched file's exact rows are read once, by the selection;
+        //  - the scan is handed three rows, the page's.
+        // This test pins the order from the range index for a selection of any size.
+        let dir = TempDir::new().expect("tempdir");
+        let st = big_table(&dir, DataType::Int64);
         let reader = st.reader().expect("reader");
         let superfile = reader.manifest().superfiles[0].superfile_id;
         walk_probe::watch(superfile);
@@ -1606,25 +1629,165 @@ mod tests {
                  ORDER BY seq DESC NULLS LAST, _id ASC LIMIT 3",
             )
             .expect("sql");
-        let got: Vec<i64> = batches
-            .iter()
-            .flat_map(|b| {
-                b.column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("seq")
-                    .values()
-                    .to_vec()
-            })
-            .collect();
         let last = BIG_FILES * BIG_ROWS;
-        assert_eq!(got, vec![last - 1, last - 2, last - 3]);
+        assert_eq!(big_seqs(&batches), vec![last - 1, last - 2, last - 3]);
         assert_eq!(walk_probe::walks(superfile), 1, "the walk was tried");
         assert_eq!(
             walk_probe::exact_reads(superfile),
             1,
             "read once, by the selection"
         );
+        assert_eq!(
+            walk_probe::rows_handed(superfile),
+            Some(3),
+            "the page's rows"
+        );
+    }
+
+    /// A selection past the cap whose sort column the range index does not order, a float, is
+    /// left to the scan, which takes the rows the selection read rather than reading them again.
+    #[test]
+    fn a_selection_past_the_cap_over_a_float_hands_its_rows_to_the_scan() {
+        // big_table over a Float64 `seq`; the walk made to fail, so the selection is tried, and
+        // it selects past the cap.
+        //  - the page is the sort's: the last three `seq` values;
+        //  - the watched file's exact rows are read once, by the selection, and the scan takes
+        //    them.
+        // This test pins the selection's rows handed to the scan.
+        let dir = TempDir::new().expect("tempdir");
+        let st = big_table(&dir, DataType::Float64);
+        let reader = st.reader().expect("reader");
+        let superfile = reader.manifest().superfiles[0].superfile_id;
+        walk_probe::watch(superfile);
+        walk_probe::fail_next_walk(superfile, QueryError::internal("injected"));
+        let batches = reader
+            .query_sql(
+                "SELECT seq FROM supertable WHERE text_match(msg, 'big') \
+                 ORDER BY seq DESC NULLS LAST, _id ASC LIMIT 3",
+            )
+            .expect("sql");
+        let last = BIG_FILES * BIG_ROWS;
+        assert_eq!(big_seqs(&batches), vec![last - 1, last - 2, last - 3]);
+        assert_eq!(walk_probe::walks(superfile), 1, "the walk was tried");
+        assert_eq!(
+            walk_probe::exact_reads(superfile),
+            1,
+            "read once, by the selection"
+        );
+    }
+
+    /// Files in the sparse-selection order test, and rows in each.
+    const SPARSE_FILES: i64 = 3;
+    const SPARSE_ROWS: i64 = 6_000;
+    /// Every this-many rows holds `beta`, the selection.
+    const SPARSE_EVERY: i64 = 37;
+    /// Rows sharing each `seq` value, so pages cut ties.
+    const SPARSE_TIES: i64 = 3;
+
+    /// A sparse selection ordered from the range index answers as the sort over every row does:
+    /// ties, NULLs, deletes, both directions, a range on the column or none, and a limit past
+    /// the selection.
+    #[test]
+    fn a_sparse_selection_ordered_from_the_range_index_answers_as_the_sort_does() {
+        // SPARSE_FILES files of SPARSE_ROWS rows, `seq` (range indexed, nullable) the row's
+        // position over SPARSE_TIES, so each value is held by SPARSE_TIES rows; `beta` every
+        // SPARSE_EVERY rows, one in seven of those with a NULL `seq`; two `beta` rows deleted.
+        //  - each sort over the `beta` rows, the walk made to fail so the selection orders it,
+        //    returns what the same sort over `seq + 0` returns: the keys, and with `_id` or `msg`
+        //    after them, the rows.
+        // This test pins the selection's order from the range index against the sort.
+        let dir = TempDir::new().expect("tempdir");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, true),
+            Field::new("msg", DataType::LargeUtf8, false),
+        ]));
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let options =
+            SupertableOptions::new(Arc::clone(&schema), vec![FtsConfig::new("msg")], vec![])
+                .expect("options")
+                .with_storage(storage)
+                .with_range_indexes(&["seq".to_string()]);
+        let st = Supertable::create(options).expect("create");
+        for file in 0..SPARSE_FILES {
+            let rows = file * SPARSE_ROWS..(file + 1) * SPARSE_ROWS;
+            let seq: Vec<Option<i64>> = rows
+                .clone()
+                .map(|row| (row % (SPARSE_EVERY * 7) != 0).then_some(row / SPARSE_TIES))
+                .collect();
+            let msgs: Vec<String> = rows
+                .map(|row| match row % SPARSE_EVERY {
+                    0 => format!("beta w{row}"),
+                    _ => format!("alpha w{row}"),
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(seq)),
+                    Arc::new(LargeStringArray::from(
+                        msgs.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            let mut writer = st.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        }
+        let last_beta = (SPARSE_FILES * SPARSE_ROWS - 1) / SPARSE_EVERY * SPARSE_EVERY;
+        st.delete(
+            col("msg")
+                .eq(lit(format!("beta w{last_beta}")))
+                .or(col("msg").eq(lit(format!("beta w{SPARSE_EVERY}")))),
+        )
+        .expect("delete");
+        let reader = st.reader().expect("reader");
+        let superfile = reader.manifest().superfiles[0].superfile_id;
+        walk_probe::watch(superfile);
+        let rows = |sql: &str| -> Vec<String> {
+            reader
+                .query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows())
+                        .map(|i| {
+                            (0..batch.num_columns())
+                                .map(|c| array_value_to_string(batch.column(c), i).expect("value"))
+                                .collect::<Vec<_>>()
+                                .join("|")
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let hi = SPARSE_FILES * SPARSE_ROWS / SPARSE_TIES / 2;
+        let beta = "text_match(msg, 'beta')";
+        for (select, filter, order) in [
+            ("seq", beta.to_string(), "DESC NULLS LAST"),
+            ("seq", beta.to_string(), "ASC NULLS LAST"),
+            (
+                "seq",
+                format!("{beta} AND seq BETWEEN 100 AND {hi}"),
+                "DESC",
+            ),
+            ("seq", format!("{beta} AND seq <= {hi}"), "ASC NULLS FIRST"),
+            ("seq, _id", beta.to_string(), "DESC NULLS LAST, _id ASC"),
+            ("seq, msg", beta.to_string(), "DESC NULLS LAST, msg ASC"),
+        ] {
+            for limit in [1, 5, 200, 1_000] {
+                let sql = format!(
+                    "SELECT {select} FROM supertable WHERE {filter} ORDER BY seq {order} LIMIT {limit}"
+                );
+                let oracle = format!(
+                    "SELECT {select} FROM supertable WHERE {filter} \
+                     ORDER BY seq + 0 {order} LIMIT {limit}"
+                );
+                walk_probe::fail_next_walk(superfile, QueryError::internal("injected"));
+                assert_eq!(rows(&sql), rows(&oracle), "{sql}");
+            }
+        }
     }
 
     #[test]

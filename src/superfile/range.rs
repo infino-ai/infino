@@ -1590,6 +1590,100 @@ mod tests {
         }
     }
 
+    /// Blocks of the batched-ends fixture's `seq` column.
+    const ENDS_BLOCKS: usize = 40;
+    /// Every this-many rows is kept by the sparse walk; the rest are skipped.
+    const ENDS_KEPT_EVERY: u32 = 500;
+    /// Rows the walks ask for.
+    const ENDS_K: usize = 10;
+
+    /// A sparse walk over many blocks reads them in runs, not one at a time, and keeps what a
+    /// block-by-block walk keeps.
+    #[tokio::test]
+    async fn range_ends_reads_its_blocks_in_runs() {
+        // A superfile of ENDS_BLOCKS blocks of `seq` (the row number), opened lazily over a
+        // source counting its reads; walks for ENDS_K rows.
+        //  - skipping every row but each ENDS_KEPT_EVERY-th, both directions: the oracle's rows,
+        //    in two reads (the directory and one run);
+        //  - skipping nothing: the oracle's rows, in one read of one block.
+        // This test pins the runs' sizing and their answer.
+        let rows = (ENDS_BLOCKS * BLOCK_VALUES) as i64;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_id", DataType::Decimal128(38, 0), false),
+            Field::new("seq", DataType::Int64, false),
+            Field::new("title", DataType::LargeUtf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(
+                    Decimal128Array::from_iter_values((0..rows).map(i128::from))
+                        .with_precision_and_scale(38, 0)
+                        .expect("decimal"),
+                ),
+                Arc::new(Int64Array::from_iter_values(0..rows)),
+                Arc::new(LargeStringArray::from_iter_values(
+                    (0..rows).map(|i| format!("row {i}")),
+                )),
+            ],
+        )
+        .expect("batch");
+        let opts = BuilderOptions::new(
+            Arc::clone(&schema),
+            "_id",
+            vec![FtsConfig::new("title")],
+            vec![],
+        )
+        .with_range_columns(vec!["seq".into()]);
+        let mut builder = SuperfileBuilder::new(opts.clone()).expect("builder");
+        builder.add_batch(&batch, &[]).expect("batch");
+        let bytes = Bytes::from(builder.finish().expect("finish"));
+        let seq = opts.field_id_of_column("seq").expect("field id");
+        let source = Arc::new(CountingSource {
+            inner: BytesLazyByteSource::new(bytes),
+            reads: AtomicUsize::new(0),
+        });
+        let reader = SuperfileReader::open_lazy(Arc::clone(&source) as Arc<dyn LazyByteSource>)
+            .await
+            .expect("lazy open");
+        let n = rows as u32;
+        let sparse: RoaringBitmap = (0..n).filter(|r| r % ENDS_KEPT_EVERY != 0).collect();
+        for (skip, descending, reads) in [
+            (&sparse, true, 2),
+            (&sparse, false, 1),
+            (&RoaringBitmap::new(), true, 1),
+        ] {
+            source.reads.store(0, Ordering::SeqCst);
+            let ends = reader
+                .range_ends(
+                    seq,
+                    &DataType::Int64,
+                    (0, u64::MAX),
+                    ENDS_K,
+                    descending,
+                    skip,
+                )
+                .await
+                .expect("ends")
+                .expect("seq is indexed");
+            let mut kept: Vec<u32> = (0..n).filter(|r| !skip.contains(*r)).collect();
+            if descending {
+                kept.reverse();
+            }
+            let want: Vec<(u64, u32)> = kept[..ENDS_K]
+                .iter()
+                .map(|&r| (signed_key(i64::from(r)), r))
+                .collect();
+            assert_eq!(ends.pairs, want, "descending {descending}");
+            assert_eq!(
+                source.reads.load(Ordering::SeqCst),
+                reads,
+                "descending {descending}, {} skipped",
+                skip.len()
+            );
+        }
+    }
+
     /// An interval the footer's statistics show holds every row of the file
     /// is answered with every row, and nothing read.
     #[tokio::test]

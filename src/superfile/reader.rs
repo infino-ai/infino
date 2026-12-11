@@ -92,7 +92,7 @@ use crate::{
         id_space::{Admitted, FtsDocId, RowId, row_bitmap},
         ids::{self, PackedIds},
         load_watch::{LoadListener, LoadWatch},
-        range::{KeyKind, RangeDirectory, same_keys, signed_key},
+        range::{BLOCK_VALUES, KeyKind, RangeDirectory, same_keys, signed_key},
         vector::{
             layout::VectorLayout,
             reader::{self as vector_reader, ProbeTally, ScanCandidate, ScanOutcome, VectorReader},
@@ -346,6 +346,18 @@ pub struct SuperfileReader {
     /// Told when a read loads something this reader keeps
     /// ([`Self::watch_loads`]).
     loads: LoadWatch,
+}
+
+/// Blocks the first read of [`SuperfileReader::range_ends`] takes: enough
+/// for `k` rows of `rows` (the file's rows) when `skipped` of them are left
+/// out, at least one. With none left out that is `k` over a block's values,
+/// rounded up: a block or two for any `k` a page asks for.
+fn first_run_blocks(k: usize, rows: u64, skipped: u64) -> usize {
+    let kept = rows.saturating_sub(skipped).max(1);
+    // Values a block holds that the walk keeps, at the file's share.
+    let kept_per_block = (BLOCK_VALUES as u64).saturating_mul(kept) / rows.max(1);
+    let needed = (k as u64).div_ceil(kept_per_block.max(1));
+    usize::try_from(needed).unwrap_or(usize::MAX).max(1)
 }
 
 /// What [`SuperfileReader::range_ends`] keeps of a superfile: its first rows
@@ -1994,9 +2006,8 @@ impl SuperfileReader {
             })
     }
 
-    /// Every row of this superfile, for an interval holding them all
-    /// ([`Self::range_holds_every_row`]).
-    fn every_row(&self) -> RoaringBitmap {
+    /// Every row of this superfile.
+    pub(crate) fn every_row(&self) -> RoaringBitmap {
         let n = u32::try_from(self.n_docs()).unwrap_or(u32::MAX);
         let mut rows = RoaringBitmap::new();
         rows.insert_range(0..n);
@@ -2094,15 +2105,20 @@ impl SuperfileReader {
 
     /// The `k` rows whose keys lie lowest (or, with `descending`,
     /// highest) in `lo..=hi`, as `(key, row)`, leaving out the rows of
-    /// `skip` (deleted ones): what an `ORDER BY column LIMIT k` over a range
-    /// keeps of this superfile. Of the rows holding the `k`-th key, the ones
-    /// the index stores first are kept, whichever the direction: with its
-    /// ties in `_id` order ([`RangeEnds::ties_in_id_order`]) the `k` are the
-    /// first by the key and then `_id` ascending. The interval's blocks
-    /// are read from its near end, one at a time, until `k` rows are found,
-    /// so the read is a block or two however wide the interval. Fewer than
-    /// `k` when the interval holds fewer. `None` when the superfile does
-    /// not range-index the column with keys of `data_type`.
+    /// `skip` (deleted ones, or those outside a selection): what an
+    /// `ORDER BY column LIMIT k` over a range keeps of this superfile. Of the
+    /// rows holding the `k`-th key, the ones the index stores first are kept,
+    /// whichever the direction: with its ties in `_id` order
+    /// ([`RangeEnds::ties_in_id_order`]) the `k` are the first by the key and
+    /// then `_id` ascending. Fewer than `k` when the interval holds fewer.
+    /// `None` when the superfile does not range-index the column with keys
+    /// of `data_type`.
+    ///
+    /// The interval's blocks are read from its near end, a run of them at a
+    /// time, each run one read: the first sized for `k` rows at the share of
+    /// rows `skip` leaves, each later one twice the last. So the read is a
+    /// block or two when few rows are skipped, however wide the interval, and
+    /// a sparse selection takes a few reads rather than one per block.
     pub(crate) async fn range_ends(
         &self,
         field: FieldId,
@@ -2124,34 +2140,58 @@ impl SuperfileReader {
         // Never more than the column holds: `k` sizes the buffer below, and a
         // caller's `k` can be any size.
         let k = k.min(usize::try_from(indexed.n_values()).unwrap_or(usize::MAX));
-        let blocks: Vec<usize> = match descending {
-            false => indexed.blocks_in(lo, hi).collect(),
-            true => indexed.blocks_in(lo, hi).rev().collect(),
-        };
+        let blocks = indexed.blocks_in(lo, hi);
         let mut out = Vec::with_capacity(k);
-        for b in blocks {
-            if out.len() >= k {
-                break;
-            }
+        // Each block read so far, by index, for the tie re-read below.
+        let mut read: HashMap<usize, Bytes> = HashMap::new();
+        let mut run = first_run_blocks(k, self.n_docs(), skip.len());
+        // The blocks not yet read: taken from the near end of `blocks`.
+        let mut left = blocks.clone();
+        while out.len() < k && !left.is_empty() {
+            let take = run.min(left.len());
+            let batch = match descending {
+                false => left.start..left.start + take,
+                true => left.end - take..left.end,
+            };
+            left = match descending {
+                false => batch.end..left.end,
+                true => left.start..batch.start,
+            };
+            run = run.saturating_mul(2);
+            let span = indexed.span_of(batch.clone());
             let bytes = self
-                .range_region_bytes(loc, indexed.block_span(b), "range index block")
+                .range_region_bytes(loc, span.clone(), "range index blocks")
                 .await?;
-            let mut pairs = indexed
-                .pairs_in_block(b, &bytes, lo, hi)
-                .map_err(ReadError::Malformed)?;
-            if descending {
-                pairs.reverse();
+            let ordered: Vec<usize> = match descending {
+                false => batch.collect(),
+                true => batch.rev().collect(),
+            };
+            for b in ordered {
+                let at = indexed.block_span(b);
+                let block =
+                    bytes.slice((at.start - span.start) as usize..(at.end - span.start) as usize);
+                read.insert(b, block.clone());
+                if out.len() >= k {
+                    continue;
+                }
+                let mut pairs = indexed
+                    .pairs_in_block(b, &block, lo, hi)
+                    .map_err(ReadError::Malformed)?;
+                if descending {
+                    pairs.reverse();
+                }
+                out.extend(
+                    pairs
+                        .into_iter()
+                        .filter(|(_, row)| !skip.contains(*row))
+                        .take(k - out.len()),
+                );
             }
-            out.extend(
-                pairs
-                    .into_iter()
-                    .filter(|(_, row)| !skip.contains(*row))
-                    .take(k - out.len()),
-            );
         }
         // A descending walk meets a key's rows last first, so the rows it
         // kept of the `k`-th key are the ones the index stores last. Keep the
-        // first instead: read forward from the key's first block.
+        // first instead: read forward from the key's first block, unless a
+        // run above read it already.
         if descending && k > 0 && out.len() == k {
             let cut = out[k - 1].0;
             out.retain(|(key, _)| *key != cut);
@@ -2159,9 +2199,13 @@ impl SuperfileReader {
                 if out.len() == k {
                     break;
                 }
-                let bytes = self
-                    .range_region_bytes(loc, indexed.block_span(b), "range index block")
-                    .await?;
+                let bytes = match read.get(&b) {
+                    Some(bytes) => bytes.clone(),
+                    None => {
+                        self.range_region_bytes(loc, indexed.block_span(b), "range index block")
+                            .await?
+                    }
+                };
                 let pairs = indexed
                     .pairs_in_block(b, &bytes, cut, cut)
                     .map_err(ReadError::Malformed)?;

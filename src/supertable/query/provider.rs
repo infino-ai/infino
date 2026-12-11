@@ -131,6 +131,7 @@ use crate::{
             tokenize::{STANDARD_TOKENIZER, Tokenizer, unique_tokens},
             word_pattern::WordPattern,
         },
+        range::KeyKind,
         reader::ScanShape,
     },
     supertable::{
@@ -2614,10 +2615,29 @@ impl SupertableProvider {
             return Ok(None);
         };
         let range_cols = self.manifest.table_schema().range_column_types();
-        let Some((field, data_type, lo, hi)) = single_range(filters, &hint.column, &range_cols)
-        else {
+        let Some(range) = single_range(filters, &hint.column, &range_cols) else {
             return Ok(None);
         };
+        self.range_top_k_rows(survivors, hint, range, !filters.is_empty(), None, now)
+            .await
+    }
+
+    /// The rows of each of `survivors` that can be in `hint`'s answer, from its range index over
+    /// the hint's column: the rows of `range` (the column's id, type and interval of keys), less
+    /// deletes and, with `kept`, less every row a file's entry there leaves out. See
+    /// [`Self::top_k_rows`] for how the rows are chosen. Without `bounded`, a filter keeping rows
+    /// with no value out, those rows belong to the answer too, after every value, and no range
+    /// index holds them: fewer than `k` values in all then leave the rows to the scan (`None`),
+    /// as does a survivor with no range index over the column.
+    async fn range_top_k_rows(
+        &self,
+        survivors: &[Arc<SuperfileEntry>],
+        hint: &TopKHint,
+        (field, data_type, lo, hi): (FieldId, DataType, u64, u64),
+        bounded: bool,
+        kept: Option<&HashMap<Uuid, RoaringBitmap>>,
+        now: Instant,
+    ) -> DfResult<Option<HashMap<Uuid, RoaringBitmap>>> {
         let data_type = &data_type;
         let in_flight = self.manifest.options.superfiles_in_flight;
         let ends = try_join_bounded(
@@ -2625,17 +2645,20 @@ impl SupertableProvider {
                 let prepared = self.prepared_scan_file(Arc::clone(&entry));
                 async move {
                     let prepared = prepared.await?;
-                    let tombstones = self.deleted_rows(entry.superfile_id, now)?;
+                    let skip = match kept {
+                        // Every row the selection leaves out, deleted ones among them.
+                        Some(kept) => {
+                            let mut skip = prepared.reader.every_row();
+                            if let Some(rows) = kept.get(&entry.superfile_id) {
+                                skip -= rows;
+                            }
+                            Arc::new(skip)
+                        }
+                        None => self.deleted_rows(entry.superfile_id, now)?,
+                    };
                     let ends = prepared
                         .reader
-                        .range_ends(
-                            field,
-                            data_type,
-                            (lo, hi),
-                            hint.k,
-                            hint.descending,
-                            &tombstones,
-                        )
+                        .range_ends(field, data_type, (lo, hi), hint.k, hint.descending, &skip)
                         .await
                         .map_err(QueryError::from)?;
                     Ok::<_, DataFusionError>(ends.map(|ends| (entry.superfile_id, ends)))
@@ -2655,11 +2678,11 @@ impl SupertableProvider {
             .iter()
             .flat_map(|(_, ends)| ends.pairs.iter().map(|(key, _)| *key))
             .collect();
-        // With no filter, a NULL is a row of the answer too — after every
-        // value, as the rule admits only `NULLS LAST` there — and no range
-        // index holds it. Fewer than `k` values in all leave room for nulls,
-        // so the scan reads every row.
-        if filters.is_empty() && keys.len() < hint.k {
+        // With no filter on the column, a NULL is a row of the answer too —
+        // after every value, as the callers admit only `NULLS LAST` there —
+        // and no range index holds it. Fewer than `k` values in all leave room
+        // for nulls, so the scan reads every row.
+        if !bounded && keys.len() < hint.k {
             return Ok(None);
         }
         let kth = |keys: &mut Vec<u64>| match hint.descending {
@@ -2679,6 +2702,12 @@ impl SupertableProvider {
                 false => (lo, cut),
                 true => (cut, hi),
             };
+            // A selection's rows within the interval would need intersecting with the
+            // selection; only a file written without ids in its ties' order gets here, so its
+            // selection is left to the caller's other ways.
+            if kept.is_some() {
+                return Ok(None);
+            }
             return self
                 .range_rows_live(survivors, field, data_type, through, now)
                 .await
@@ -2969,11 +2998,14 @@ impl SupertableProvider {
     }
 
     /// The first rows of `hint`'s order among those `filters` select, by file, when the scan
-    /// answers every filter exactly ([`Self::answers_exactly`]) and they select at most
-    /// [`SELECTED_TOP_K_MAX_ROWS`] live rows: the selection from the index, then the sort
-    /// column read for its rows alone, rather than every projected column of every selected
-    /// row. With `hint.ties`, every row tied with the last one is kept too, for the later sort
-    /// keys to choose among. `None` leaves the rows to the scan.
+    /// answers every filter exactly ([`Self::answers_exactly`]): the selection from the index,
+    /// then its order from the sort column's range index where it has one
+    /// ([`Self::selection_order_range`]), the keys read from each file's near end until the
+    /// selection's rows among them reach `k`. Otherwise, when the selection holds at most
+    /// [`SELECTED_TOP_K_MAX_ROWS`] live rows, the sort column is read for its rows alone, rather
+    /// than every projected column of every selected row. With `hint.ties`, every row tied with
+    /// the last one is kept too, for the later sort keys to choose among. `None` leaves the rows
+    /// to the scan.
     ///
     /// Beside the answer, the live selected rows of each file it worked them out for, which a
     /// scan it leaves the rows to takes rather than working them out again. Once the files read
@@ -2996,6 +3028,12 @@ impl SupertableProvider {
         let Some(check) = selection.check.as_ref() else {
             return Ok((None, HashMap::new()));
         };
+        // A sort column with a range index orders any selection from it: the rows the selection
+        // keeps among the keys read from each file's near end. Its cost does not grow with the
+        // selection, so no cap stops the selection's reads.
+        let ordered_by_index = self.selection_order_range(check, hint);
+        let capped = ordered_by_index.is_none();
+        let entries = survivors.clone();
         let locations = self.located_terms(check.whole_terms(), &survivors).await?;
         let in_flight = self.manifest.options.superfiles_in_flight;
         let selected_rows = &atomic::AtomicU64::new(0);
@@ -3003,7 +3041,9 @@ impl SupertableProvider {
             survivors.into_iter().map(|entry| {
                 let locations = &locations;
                 async move {
-                    if selected_rows.load(atomic::Ordering::Acquire) > SELECTED_TOP_K_MAX_ROWS {
+                    if capped
+                        && selected_rows.load(atomic::Ordering::Acquire) > SELECTED_TOP_K_MAX_ROWS
+                    {
                         return Ok::<_, DataFusionError>(None);
                     }
                     #[cfg(test)]
@@ -3043,6 +3083,21 @@ impl SupertableProvider {
             .flatten()
             .map(|(id, _, rows)| (*id, rows.clone()))
             .collect();
+        if let Some((range, bounded)) = ordered_by_index {
+            let holding: Vec<Arc<SuperfileEntry>> = entries
+                .into_iter()
+                .filter(|entry| read.get(&entry.superfile_id).is_some_and(|r| !r.is_empty()))
+                .collect();
+            if holding.is_empty() {
+                return Ok((Some(HashMap::new()), read));
+            }
+            if let Some(rows) = self
+                .range_top_k_rows(&holding, hint, range, bounded, Some(&read), now)
+                .await?
+            {
+                return Ok((Some(rows), read));
+            }
+        }
         if selected_rows.load(atomic::Ordering::Acquire) > SELECTED_TOP_K_MAX_ROWS {
             return Ok((None, read));
         }
@@ -3105,6 +3160,35 @@ impl SupertableProvider {
             rows.entry(id).or_default().insert(local);
         }
         Ok((Some(rows), read))
+    }
+
+    /// The interval of `hint`'s column a selection by `check` is ordered over from the column's
+    /// range index ([`Self::range_top_k_rows`]), with whether a range conjunct on the column
+    /// bounds it: the intersection of `check`'s ranges on the column, or every key. `None` when
+    /// the column has no range index, its keys are floats (whose NaNs and signed zeros the index
+    /// orders unlike the sort), or rows with no value sort first and nothing keeps them out.
+    fn selection_order_range(
+        &self,
+        check: &ExactCheck,
+        hint: &TopKHint,
+    ) -> Option<((FieldId, DataType, u64, u64), bool)> {
+        let range_cols = self.manifest.table_schema().range_column_types();
+        let (field, data_type) = range_cols.get(&hint.column)?;
+        if KeyKind::of(data_type).is_none() || data_type.is_floating() {
+            return None;
+        }
+        let mut interval = (0, u64::MAX);
+        let mut bounded = false;
+        for (f, _, lo, hi) in &check.ranges {
+            if f == field {
+                interval = (interval.0.max(*lo), interval.1.min(*hi));
+                bounded = true;
+            }
+        }
+        if hint.nulls_first && !bounded {
+            return None;
+        }
+        Some(((*field, data_type.clone(), interval.0, interval.1), bounded))
     }
 
     /// Each survivor's live rows whose key lies in `lo..=hi`, from its range
