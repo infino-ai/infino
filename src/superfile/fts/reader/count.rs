@@ -490,6 +490,45 @@ impl FtsReader {
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
     ) -> Result<(Vec<FtsDocId>, MatchWork), FtsError> {
+        self.token_match_counted_in_blob_ids(column, tokens, mode, None, prefetched, dict)
+            .await
+    }
+
+    /// The rows holding at least [`WordCount`]'s count of `tokens`, each
+    /// token standing for its words in the count; otherwise as
+    /// [`Self::token_match_prefetched`] in [`BoolMode::Or`].
+    pub(crate) async fn token_match_at_least_prefetched(
+        &self,
+        column: &str,
+        tokens: &[&str],
+        count: &WordCount,
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+    ) -> Result<(Vec<RowId>, MatchWork), FtsError> {
+        let (docs, work) = self
+            .token_match_counted_in_blob_ids(
+                column,
+                tokens,
+                BoolMode::Or,
+                Some(count),
+                prefetched,
+                dict,
+            )
+            .await?;
+        Ok((self.ids_to_rows_async(docs).await?, work))
+    }
+
+    /// [`Self::token_match_prefetched_in_blob_ids`], an `Or` narrowed to
+    /// the documents holding `at_least`'s count of words when it is given.
+    async fn token_match_counted_in_blob_ids(
+        &self,
+        column: &str,
+        tokens: &[&str],
+        mode: BoolMode,
+        at_least: Option<&WordCount>,
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+    ) -> Result<(Vec<FtsDocId>, MatchWork), FtsError> {
         let column_id = self.resolve_column_id(column)?;
         if tokens.is_empty() {
             return Ok((Vec::new(), MatchWork::default()));
@@ -502,7 +541,7 @@ impl FtsReader {
                 (Some(bytes), fetched)
             }
         };
-        let cursors: Vec<TermCursor> = self
+        let slots = self
             .build_term_cursors_opt(
                 column_id,
                 tokens,
@@ -512,10 +551,12 @@ impl FtsReader {
                 prefetched,
                 dict_bytes.as_ref().map(Bytes::as_ref),
             )
-            .await?
-            .into_iter()
-            .flatten()
-            .collect();
+            .await?;
+        let gate = match at_least {
+            Some(count) => count.over_held(slots.iter().map(Option::is_some)),
+            None => WordGate::AnyWord,
+        };
+        let cursors: Vec<TermCursor> = slots.into_iter().flatten().collect();
         // The cursors are built, so a dictionary `dict` did not keep is let go before the walk and
         // any doc-id map read after it.
         drop(dict_bytes);
@@ -534,10 +575,14 @@ impl FtsReader {
                 }
                 self.collect_and_intersect(cursors)
             }
-            BoolMode::Or => or_merge_unranked(cursors)
-                .into_iter()
-                .map(FtsDocId::new)
-                .collect(),
+            BoolMode::Or => match gate {
+                WordGate::Nothing => Vec::new(),
+                WordGate::AnyWord => or_merge_unranked(cursors),
+                WordGate::Count(count) => or_merge_at_least(cursors, &count),
+            }
+            .into_iter()
+            .map(FtsDocId::new)
+            .collect(),
         });
         work.kernel_cpu_ns = walk_ns;
         Ok((docs, work))

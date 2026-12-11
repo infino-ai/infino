@@ -2874,6 +2874,7 @@ impl SuperfileReader {
                 live_floor: None,
                 allow: None,
                 exact_count: false,
+                min_should_match: 0,
             },
             k,
             f32::NEG_INFINITY,
@@ -2959,6 +2960,24 @@ impl SuperfileReader {
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts
             .token_match_prefetched(column, tokens, mode, prefetched, dict)
+            .await?)
+    }
+
+    /// [`Self::token_match_prefetched`] narrowed to the rows holding `count`'s
+    /// count of `tokens`. Delegates to [`FtsReader::token_match_at_least_prefetched`].
+    pub(crate) async fn token_match_at_least_prefetched(
+        &self,
+        column: &str,
+        tokens: &[&str],
+        count: &fts_reader::WordCount,
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+    ) -> Result<(Vec<RowId>, MatchWork), ReadError> {
+        let fts = self
+            .fts()
+            .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
+        Ok(fts
+            .token_match_at_least_prefetched(column, tokens, count, prefetched, dict)
             .await?)
     }
 

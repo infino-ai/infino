@@ -8248,6 +8248,7 @@ mod tests {
                         live_floor: None,
                         allow: None,
                         exact_count: false,
+                        min_should_match: 0,
                     },
                     DOCS_PER_LAYER,
                     f32::NEG_INFINITY,

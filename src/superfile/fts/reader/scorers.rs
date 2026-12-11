@@ -3163,6 +3163,7 @@ impl FtsReader {
         floor_eff: f32,
         doc_id_start: u32,
         doc_id_end: u32,
+        mut tally: Option<WordTally<'_>>,
     ) -> Result<Vec<(FtsDocId, f32)>, FtsError> {
         // A top-0 request admits nothing. Guard here too (callers already
         // short-circuit) so the heap-admission `else if` below can never
@@ -3217,11 +3218,14 @@ impl FtsReader {
             // Accumulate each cursor's contributions in [base, window_end).
             // Sequential walk per cursor; `d - base` is in range because
             // every live cursor sits at `>= min_doc >= base`.
-            for c in &mut cursors {
+            for (i, c) in cursors.iter_mut().enumerate() {
                 while !c.is_exhausted() {
                     let d = c.current_doc_id();
                     if d >= window_end {
                         break;
+                    }
+                    if let Some(t) = tally.as_mut() {
+                        t.add_segment(i, c, base, window_end);
                     }
                     accumulate_segment(c, base, window_end, &mut scores, &mut present, dl_norm_k1);
                 }
@@ -3238,6 +3242,9 @@ impl FtsReader {
                     let local = (word_idx << 6) | b;
                     let score = scores[local];
                     scores[local] = 0.0;
+                    if tally.as_mut().is_some_and(|t| !t.admits(local)) {
+                        continue;
+                    }
                     let doc = base + local as u32;
                     if let Some(f) = filter.as_deref_mut()
                         && !f.admits(doc)
@@ -3271,6 +3278,7 @@ impl FtsReader {
         mut cursors: Vec<TermCursor>,
         k: usize,
         mut filter: Option<&mut ExcludeFilter>,
+        mut tally: Option<WordTally<'_>>,
     ) -> Result<(Vec<(FtsDocId, f32)>, u64), FtsError> {
         let dl_norm_k1 = self.columns[column_id as usize].dl_norm_k1();
         let initial_cap = top_k_initial_capacity(k, u64::from(self.n_docs), None);
@@ -3284,8 +3292,12 @@ impl FtsReader {
                 }
                 offer_top_k(heap, k, threshold, score, doc);
             };
-        cursors.retain(|c| !c.is_exhausted());
-        if let [c] = cursors.as_mut_slice() {
+        if tally.is_none() {
+            cursors.retain(|c| !c.is_exhausted());
+        }
+        if let [c] = cursors.as_mut_slice()
+            && tally.is_none()
+        {
             // Every doc of the term is asked about, so the negated terms are
             // folded once into a bitset over its span and each doc is one bit
             // test, rather than a search in a negated block per doc. The fold
@@ -3365,11 +3377,14 @@ impl FtsReader {
             }
             let base = min_doc & !(OR_WINDOW - 1);
             let window_end = base.saturating_add(OR_WINDOW);
-            for c in &mut cursors {
+            for (i, c) in cursors.iter_mut().enumerate() {
                 while !c.is_exhausted() {
                     let d = c.current_doc_id();
                     if d >= window_end {
                         break;
+                    }
+                    if let Some(t) = tally.as_mut() {
+                        t.add_segment(i, c, base, window_end);
                     }
                     accumulate_segment(c, base, window_end, &mut scores, &mut present, dl_norm_k1);
                 }
@@ -3379,7 +3394,7 @@ impl FtsReader {
                 if bits == 0 {
                     continue;
                 }
-                if filter.is_none() {
+                if filter.is_none() && tally.is_none() {
                     count += u64::from(bits.count_ones());
                     // A word whose best score cannot beat the k-th best holds
                     // no hit: count it (done above) and clear its slots
@@ -3394,11 +3409,17 @@ impl FtsReader {
                     let local = (word_idx << 6) | bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     let score = mem::take(&mut scores[local]);
+                    if tally.as_mut().is_some_and(|t| !t.admits(local)) {
+                        continue;
+                    }
                     let doc = base + local as u32;
-                    if let Some(f) = filter.as_deref_mut() {
-                        if !f.admits(doc) {
-                            continue;
-                        }
+                    if let Some(f) = filter.as_deref_mut()
+                        && !f.admits(doc)
+                    {
+                        continue;
+                    }
+                    // Without either gate the word was counted whole above.
+                    if filter.is_some() || tally.is_some() {
                         count += 1;
                     }
                     offer(&mut heap, &mut threshold, doc, score);
@@ -4474,9 +4495,16 @@ impl FtsReader {
             OrAlgo::Bmm => self.run_max_score_bmm(column_id, cursors, k, None, f32::NEG_INFINITY),
             OrAlgo::WandBmw => self.run_wand_bmw(column_id, cursors, k),
             OrAlgo::Exhaustive => self.run_exhaustive_union(column_id, cursors, k),
-            OrAlgo::Windowed => {
-                self.run_windowed_union(column_id, cursors, k, None, f32::NEG_INFINITY, 0, u32::MAX)
-            }
+            OrAlgo::Windowed => self.run_windowed_union(
+                column_id,
+                cursors,
+                k,
+                None,
+                f32::NEG_INFINITY,
+                0,
+                u32::MAX,
+                None,
+            ),
             OrAlgo::WindowedMaxscore => self.run_windowed_maxscore(
                 column_id,
                 cursors,
@@ -6255,6 +6283,7 @@ mod tests {
                         f32::NEG_INFINITY,
                         0,
                         u32::MAX,
+                        None,
                     )
                     .expect("windowed");
                 let mut bf = ExcludeFilter::new(
@@ -6317,6 +6346,7 @@ mod tests {
                 f32::NEG_INFINITY,
                 0,
                 u32::MAX,
+                None,
             )
             .expect("unfiltered");
         let mut f = ExcludeFilter::new(
@@ -6335,6 +6365,7 @@ mod tests {
                 f32::NEG_INFINITY,
                 0,
                 u32::MAX,
+                None,
             )
             .expect("filtered");
         assert!(

@@ -95,6 +95,13 @@ pub struct Bm25SearchOptions {
     /// network ignores this field, as it ignores [`Self::bm25`], because the
     /// request carries neither: the result is exact rather than wrong.
     pub score_tolerance: f32,
+    /// How many of the query's bare words a document must contain to match,
+    /// counting a repeated word once per repeat, as Lucene's
+    /// `minimum_should_match` counts clauses. `0` and `1` are a plain union.
+    /// Needs [`BoolMode::Or`] and a query of bare words only: a must, a
+    /// negation or a phrase is refused when the search runs. A count above
+    /// the query's word count matches nothing.
+    pub min_should_match: u32,
 }
 
 impl Bm25SearchOptions {
@@ -133,6 +140,13 @@ impl Bm25SearchOptions {
     /// `0.0` restores exact scoring, which is the default.
     pub fn with_score_tolerance(mut self, fraction: f32) -> Self {
         self.score_tolerance = fraction;
+        self
+    }
+
+    /// Match only documents holding at least `words` of the query's bare
+    /// words. See [`Bm25SearchOptions::min_should_match`].
+    pub fn with_min_should_match(mut self, words: u32) -> Self {
+        self.min_should_match = words;
         self
     }
 }
