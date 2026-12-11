@@ -633,7 +633,7 @@ impl FtsReader {
     /// prefix expands to in this superfile, thousands for a short prefix, and
     /// the scan is quadratic there, so past [`DEDUP_SCAN_MAX_TERMS`] a map
     /// finds each term's slot instead. Both give the same output.
-    fn dedup_terms_with_qtf<'a>(terms: &[&'a str]) -> (Vec<&'a str>, Vec<u32>) {
+    pub(crate) fn dedup_terms_with_qtf<'a>(terms: &[&'a str]) -> (Vec<&'a str>, Vec<u32>) {
         let mut distinct: Vec<&str> = Vec::with_capacity(terms.len());
         let mut qtf: Vec<u32> = Vec::with_capacity(terms.len());
         if terms.len() <= DEDUP_SCAN_MAX_TERMS {

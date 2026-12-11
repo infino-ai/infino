@@ -134,8 +134,8 @@ use crate::{
             reader::{
                 Bm25SearchOptions, CANDIDATE_MAX_CELLS, CANDIDATE_MAX_POSTINGS, CandidateNorms,
                 ClauseLists, ColumnLengthStats, ColumnNorms, FEW_NORMS_MAX_DOCS, FetchedTermMemo,
-                GlobalTermIdf, LiveFloor, OR_WINDOW_MIN_TERMS, OrCursorSet, PreparedClauses,
-                QueryDict, QueryIdf, ScoringView, WordCount,
+                FtsReader, GlobalTermIdf, LiveFloor, OR_WINDOW_MIN_TERMS, OrCursorSet,
+                PreparedClauses, QueryDict, QueryIdf, ScoringView, WordCount,
             },
             tokenize::{KEYWORD_TOKENIZER, Phrase},
         },
@@ -3553,22 +3553,11 @@ impl SupertableReader {
             out
         };
         let should_words = clauses.shoulds.len();
-        // Each kept should's repeats, which a word count counts.
-        let repeats: Vec<u32> = match min_should_match > 1 {
-            true => {
-                let mut kept: Vec<(&str, u32)> = Vec::new();
-                for t in &clauses.shoulds {
-                    match kept.iter_mut().find(|(k, _)| *k == t.as_ref()) {
-                        Some((_, n)) => *n += 1,
-                        None => kept.push((t.as_ref(), 1)),
-                    }
-                }
-                kept.into_iter().map(|(_, n)| n).collect()
-            }
-            false => Vec::new(),
-        };
         let musts: Vec<String> = dedup(clauses.musts);
-        let shoulds: Vec<String> = dedup(clauses.shoulds);
+        // Each kept should with its repeats, which a word count counts.
+        let should_refs: Vec<&str> = clauses.shoulds.iter().map(AsRef::as_ref).collect();
+        let (distinct, repeats) = FtsReader::dedup_terms_with_qtf(&should_refs);
+        let shoulds: Vec<String> = distinct.into_iter().map(str::to_owned).collect();
         let negatives: Vec<String> = dedup(clauses.negatives);
         // `Phrase::map` keeps each term's offset, which is what a
         // phrase on a stopworded column needs: its terms were not
