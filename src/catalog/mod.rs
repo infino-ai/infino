@@ -6137,54 +6137,25 @@ mod tests {
     /// the scan's grouping either way.
     #[test]
     fn a_count_by_time_bucket_counts_one_bucket_files_from_the_index() {
-        // Four files of BUCKET_ROWS rows, `ts` a timestamp without a zone, `body` full-text,
-        // `error` in every third row: the first file's rows within minute 0, the second's within
-        // minute 5, the third's across minutes 9 and 10, and the fourth's within minute 12 but
-        // one `error` row with no `ts`. One `error` row of the first file is deleted.
+        // Per zone (none, UTC and +05:30), a table of four files of BUCKET_ROWS rows, `ts` a
+        // timestamp in that zone, `body` full-text, `error` in every third row: the first file's
+        // rows within minute 0, the second's within minute 5, the third's across minutes 9 and
+        // 10, and the fourth's within minute 12 but one `error` row with no `ts`. One `error` row
+        // of the first file is deleted.
         //  - each unit's grouping of the `error` rows equals the grouping the scan makes over
         //    `ts + 0 seconds`, which the rewrite does not take;
-        //  - by minute, the plan counts from the index and scans the two files it cannot place;
-        //  - by second, every file spans buckets, and the plan does not count from the index.
+        //  - with no zone or UTC, by minute or hour the plan counts from the index, and by
+        //    minute scans the two files it cannot place; by second every file spans buckets;
+        //  - in +05:30 the plan never counts from the index: an hour or a day starts at a local
+        //    instant.
         // This test pins the counts from the index against the scan's, and which files they take.
         let (conn, _dir) = storage_conn();
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
-            Field::new("body", DataType::LargeUtf8, false),
-        ]));
-        let table = conn
-            .create_table("logs", Arc::clone(&schema), IndexSpec::new().fts("body"))
-            .expect("create");
         let starts = [
             0,
             5 * MINUTE_NANOS + 10 * SECOND_NANOS,
             9 * MINUTE_NANOS + 45 * SECOND_NANOS,
             12 * MINUTE_NANOS,
         ];
-        for (file, start) in starts.into_iter().enumerate() {
-            let ts: Vec<Option<i64>> = (0..BUCKET_ROWS)
-                .map(|row| (file != 3 || row != 3).then_some(start + row * SECOND_NANOS))
-                .collect();
-            let bodies: Vec<String> = (0..BUCKET_ROWS)
-                .map(|row| match row % 3 {
-                    0 => format!("error f{file} r{row}"),
-                    _ => format!("ok f{file} r{row}"),
-                })
-                .collect();
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(TimestampNanosecondArray::from(ts)),
-                    Arc::new(LargeStringArray::from(
-                        bodies.iter().map(String::as_str).collect::<Vec<_>>(),
-                    )),
-                ],
-            )
-            .expect("batch");
-            table.append(&batch, None).expect("append");
-        }
-        table
-            .delete(col("body").eq(lit("error f0 r3")))
-            .expect("delete");
         let rows = |sql: &str| -> Vec<String> {
             conn.query_sql(sql)
                 .expect("sql")
@@ -6222,26 +6193,68 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        for (unit, counted) in [("minute", true), ("hour", true), ("second", false)] {
-            let query = |ts: &str| {
-                format!(
-                    "SELECT date_trunc('{unit}', {ts}) AS bucket, count(*) AS cnt FROM logs \
-                     WHERE text_match(body, 'error') GROUP BY bucket ORDER BY bucket"
+        for (name, zone, floors) in [
+            ("logs_plain", None, true),
+            ("logs_utc", Some("UTC"), true),
+            ("logs_ist", Some("+05:30"), false),
+        ] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new(
+                    "ts",
+                    DataType::Timestamp(TimeUnit::Nanosecond, zone.map(Arc::from)),
+                    true,
+                ),
+                Field::new("body", DataType::LargeUtf8, false),
+            ]));
+            let table = conn
+                .create_table(name, Arc::clone(&schema), IndexSpec::new().fts("body"))
+                .expect("create");
+            for (file, start) in starts.into_iter().enumerate() {
+                let ts: Vec<Option<i64>> = (0..BUCKET_ROWS)
+                    .map(|row| (file != 3 || row != 3).then_some(start + row * SECOND_NANOS))
+                    .collect();
+                let bodies: Vec<String> = (0..BUCKET_ROWS)
+                    .map(|row| match row % 3 {
+                        0 => format!("error f{file} r{row}"),
+                        _ => format!("ok f{file} r{row}"),
+                    })
+                    .collect();
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(TimestampNanosecondArray::from(ts).with_timezone_opt(zone)),
+                        Arc::new(LargeStringArray::from(
+                            bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                        )),
+                    ],
                 )
-            };
-            let sql = query("ts");
-            assert_eq!(
-                rows(&sql),
-                rows(&query("ts + INTERVAL '0' SECOND")),
-                "{sql}"
-            );
-            let plan = plan_of(&sql);
-            assert_eq!(plan.contains("__time_buckets"), counted, "{sql}: {plan}");
-            if unit == "minute" {
-                assert!(
-                    plan.contains("scans 2 superfiles whose rows span buckets"),
-                    "{sql}: {plan}"
+                .expect("batch");
+                table.append(&batch, None).expect("append");
+            }
+            table
+                .delete(col("body").eq(lit("error f0 r3")))
+                .expect("delete");
+            for (unit, counted) in [("minute", floors), ("hour", floors), ("second", false)] {
+                let query = |ts: &str| {
+                    format!(
+                        "SELECT date_trunc('{unit}', {ts}) AS bucket, count(*) AS cnt FROM {name} \
+                         WHERE text_match(body, 'error') GROUP BY bucket ORDER BY bucket"
+                    )
+                };
+                let sql = query("ts");
+                assert_eq!(
+                    rows(&sql),
+                    rows(&query("ts + INTERVAL '0' SECOND")),
+                    "{sql}"
                 );
+                let plan = plan_of(&sql);
+                assert_eq!(plan.contains("__time_buckets"), counted, "{sql}: {plan}");
+                if counted && unit == "minute" {
+                    assert!(
+                        plan.contains("scans 2 superfiles whose rows span buckets"),
+                        "{sql}: {plan}"
+                    );
+                }
             }
         }
     }

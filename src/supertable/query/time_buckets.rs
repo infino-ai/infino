@@ -49,10 +49,15 @@ const SECONDS_PER_MINUTE: i64 = 60;
 const MINUTES_PER_HOUR: i64 = 60;
 const HOURS_PER_DAY: i64 = 24;
 
+/// The time zones whose local time is UTC's, as Arrow and DataFusion spell
+/// them: `date_trunc` over a timestamp in one truncates as over one without a
+/// zone.
+const UTC_ZONES: [&str; 4] = ["UTC", "+00:00", "Z", "Etc/UTC"];
+
 /// Nanoseconds in each unit `date_trunc` takes that truncating a timestamp
-/// without a time zone floors to a multiple of: no month or year, whose
-/// lengths vary, and no unit below a second, which some column units cannot
-/// hold whole.
+/// without a time zone (or in UTC) floors to a multiple of: no month or year,
+/// whose lengths vary, and no unit below a second, which some column units
+/// cannot hold whole.
 fn unit_nanos(unit: &str) -> Option<i64> {
     let minute = SECONDS_PER_MINUTE * NANOS_PER_SECOND;
     let hour = MINUTES_PER_HOUR * minute;
@@ -65,22 +70,31 @@ fn unit_nanos(unit: &str) -> Option<i64> {
     }
 }
 
-/// `date_trunc(unit, …)` over a column of timestamps without a time zone in
-/// `time_unit`: the start of each value's bucket, in the column's unit.
-#[derive(Debug, Clone, Copy)]
+/// `date_trunc(unit, …)` over a column of timestamps without a time zone, or
+/// in UTC: the start of each value's bucket, in the column's unit.
+#[derive(Debug, Clone)]
 pub(crate) struct Truncation {
     /// A bucket's length in the column's unit.
     length: i64,
-    time_unit: TimeUnit,
+    /// The column's type, the timestamps the buckets are made of.
+    data_type: DataType,
 }
 
 impl Truncation {
     /// The truncation to `unit` of a column of `data_type`; `None` when it is
-    /// not a timestamp without a zone or `unit` is not one [`unit_nanos`] takes.
+    /// not a timestamp without a zone or in UTC, or `unit` is not one
+    /// [`unit_nanos`] takes. In any other zone an hour or a day starts at a
+    /// local instant the floor does not find.
     pub(crate) fn new(unit: &str, data_type: &DataType) -> Option<Self> {
-        let DataType::Timestamp(time_unit, None) = data_type else {
+        let DataType::Timestamp(time_unit, zone) = data_type else {
             return None;
         };
+        if zone
+            .as_deref()
+            .is_some_and(|zone| !UTC_ZONES.contains(&zone))
+        {
+            return None;
+        }
         let per_unit = match time_unit {
             TimeUnit::Second => NANOS_PER_SECOND,
             TimeUnit::Millisecond => NANOS_PER_MILLISECOND,
@@ -89,19 +103,22 @@ impl Truncation {
         };
         Some(Self {
             length: unit_nanos(unit)? / per_unit,
-            time_unit: *time_unit,
+            data_type: data_type.clone(),
         })
     }
 
     /// The start of `value`'s bucket.
-    fn bucket(self, value: i64) -> i64 {
+    fn bucket(&self, value: i64) -> i64 {
         value.div_euclid(self.length) * self.length
     }
 
     /// The value of a timestamp statistic in the column's unit, `None` for a
     /// NULL or another unit.
-    fn value(self, scalar: &ScalarValue) -> Option<i64> {
-        match (scalar, self.time_unit) {
+    fn value(&self, scalar: &ScalarValue) -> Option<i64> {
+        let DataType::Timestamp(time_unit, _) = &self.data_type else {
+            return None;
+        };
+        match (scalar, time_unit) {
             (ScalarValue::TimestampSecond(v, _), TimeUnit::Second)
             | (ScalarValue::TimestampMillisecond(v, _), TimeUnit::Millisecond)
             | (ScalarValue::TimestampMicrosecond(v, _), TimeUnit::Microsecond)
@@ -113,7 +130,7 @@ impl Truncation {
     /// The one bucket every row of `entry` falls in, from its statistics of
     /// the column `field`: it holds no NULL, and its lowest and highest values
     /// share a bucket. `None` when they do not, or the statistics cannot say.
-    pub(crate) fn single_bucket(self, entry: &SuperfileEntry, field: FieldId) -> Option<i64> {
+    pub(crate) fn single_bucket(&self, entry: &SuperfileEntry, field: FieldId) -> Option<i64> {
         let stats = entry.scalar_stats.column(field)?;
         if stats.null_count() != Some(0) {
             return None;
@@ -124,11 +141,6 @@ impl Truncation {
             self.bucket(self.value(&max)?),
         );
         (low == high).then_some(low)
-    }
-
-    /// The column's type, the timestamps the buckets are made of.
-    fn data_type(self) -> DataType {
-        DataType::Timestamp(self.time_unit, None)
     }
 }
 
@@ -206,7 +218,7 @@ impl TableProvider for TimeBuckets {
         let (starts, counts): (Vec<i64>, Vec<u64>) = totals.into_iter().unzip();
         let starts: ArrayRef = Arc::new(Int64Array::from(starts));
         let starts = cast(
-            &cast(&starts, &self.truncation.data_type())?,
+            &cast(&starts, &self.truncation.data_type)?,
             self.schema.field(0).data_type(),
         )?;
         let counts = counts
