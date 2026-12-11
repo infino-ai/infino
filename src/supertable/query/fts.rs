@@ -4207,23 +4207,18 @@ impl SupertableReader {
         mode: BoolMode,
         min_should_match: u32,
     ) -> Result<u64, QueryError> {
-        // A word count is known per document only once its words are
-        // tallied, so it counts the rows the match walk keeps.
-        if min_should_match > 1 {
-            let hits = self
-                .token_match_hits_async(column, query, mode, min_should_match, false, &[], None)
-                .await?;
-            return Ok(hits.len() as u64);
-        }
-        let (match_set, negatives, kept) =
-            self.parse_and_prune(column, query, mode, 0, &[]).await?;
+        let (match_set, negatives, kept) = self
+            .parse_and_prune(column, query, mode, min_should_match, &[])
+            .await?;
         if kept.is_empty() {
             return Ok(0);
         }
 
-        if let Some(total) = self
-            .count_from_term_index(column, &match_set, &negatives, &kept)
-            .await?
+        // The term index holds each word's rows, not how many words a row holds.
+        if match_set.at_least.is_none()
+            && let Some(total) = self
+                .count_from_term_index(column, &match_set, &negatives, &kept)
+                .await?
         {
             return Ok(total);
         }
@@ -4240,6 +4235,7 @@ impl SupertableReader {
         let phrase_arc: Arc<Vec<Phrase<String>>> = Arc::new(match_set.phrases);
         let neg_arc: Arc<Vec<String>> = Arc::new(negatives.terms);
         let neg_ph_arc: Arc<Vec<Phrase<String>>> = Arc::new(negatives.phrases);
+        let at_least: Arc<Option<WordCount>> = Arc::new(match_set.at_least);
         let units: Vec<(Arc<SuperfileEntry>, ())> = kept.into_iter().map(|e| (e, ())).collect();
 
         // Shared fan-out (`dispatch::fanout_with`): warms tombstones,
@@ -4261,6 +4257,7 @@ impl SupertableReader {
                 let phrase_arc = Arc::clone(&phrase_arc);
                 let neg_arc = Arc::clone(&neg_arc);
                 let neg_ph_arc = Arc::clone(&neg_ph_arc);
+                let at_least = Arc::clone(&at_least);
                 let locations = Arc::clone(&locations);
                 async move {
                     // A file written before a rename labels the column as it was
@@ -4280,6 +4277,26 @@ impl SupertableReader {
                         None => None,
                     };
                     let refs: Vec<&str> = term_arc.iter().map(|s| s.as_str()).collect();
+                    // A word count is known once a file's words are tallied, so
+                    // its rows are listed per file; a count admits no negation.
+                    if let Some(count) = at_least.as_ref() {
+                        let dict = walk_dict(false, memo.as_deref(), &refs, &[], &budget);
+                        let (docs, work) = r
+                            .token_match_at_least_prefetched(
+                                &column_arc,
+                                &refs,
+                                count,
+                                memo.as_deref(),
+                                &dict,
+                            )
+                            .await?;
+                        work.add_to(op_stats.as_deref());
+                        let n = docs
+                            .iter()
+                            .filter(|d| tomb.as_ref().is_none_or(|b| !b.contains(d.get())))
+                            .count() as u64;
+                        return Ok::<u64, QueryError>(n);
+                    }
                     // Negated terms or deletes both force materialization:
                     // Deletes force materialization: a tombstone bitmap can
                     // only be subtracted from an explicit id set, so when this
@@ -7155,6 +7172,43 @@ mod tests {
                 .expect("count");
             assert_eq!(n as usize, want.len(), "{label} unranked count");
         }
+    }
+
+    /// A word count's match count leaves out deleted rows, as its hits do.
+    #[test]
+    fn a_word_count_match_count_leaves_out_deleted_rows() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st = Supertable::create(options_one_superfile_per_commit().with_storage(storage))
+            .expect("create");
+        let mut w = st.writer().expect("writer");
+        for batch in [["zz yy", "zz"], ["zz yy xx", "xx"]] {
+            w.append(&build_batch(0, &batch)).expect("append");
+            w.commit().expect("commit");
+        }
+        drop(w);
+        let counts = |st: &Supertable| {
+            let reader = st.reader().expect("reader");
+            let hits = reader
+                .block_on(reader.token_match_hits_async(
+                    "title",
+                    "zz yy xx",
+                    BoolMode::Or,
+                    2,
+                    false,
+                    &[],
+                    None,
+                ))
+                .expect("hits");
+            let n = reader
+                .block_on(reader.token_match_count_async("title", "zz yy xx", BoolMode::Or, 2))
+                .expect("count");
+            (hits.len(), n as usize)
+        };
+        assert_eq!(counts(&st), (2, 2));
+        st.delete(col("title").eq(lit("zz yy"))).expect("delete");
+        assert_eq!(counts(&st), (1, 1));
     }
 
     /// A count beside a must, a negation, a phrase or `and` is refused; one

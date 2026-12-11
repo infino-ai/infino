@@ -7419,7 +7419,10 @@ mod tests {
         };
         let counted = prepared(2).await.expect("counted");
         let plain = prepared(0).await.expect("plain");
-        assert!(matches!(counted, PreparedClauses::Done { .. }), "premise: the file is skipped");
+        assert!(
+            matches!(counted, PreparedClauses::Done { .. }),
+            "premise: the file is skipped"
+        );
         assert!(plain.postings_bytes() > 0, "premise: alpha has postings");
         assert_eq!(counted.postings_bytes(), plain.postings_bytes());
         assert_eq!(counted.planned_ranges(), plain.planned_ranges());
