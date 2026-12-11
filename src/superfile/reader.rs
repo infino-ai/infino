@@ -56,7 +56,10 @@ use parquet::{
         parquet_to_arrow_schema,
     },
     errors::{ParquetError, Result as ParquetResult},
-    file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader},
+    file::{
+        metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader},
+        statistics::Statistics,
+    },
 };
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
@@ -89,7 +92,7 @@ use crate::{
         id_space::{Admitted, FtsDocId, RowId, row_bitmap},
         ids::{self, PackedIds},
         load_watch::{LoadListener, LoadWatch},
-        range::{KeyKind, RangeDirectory, same_keys},
+        range::{KeyKind, RangeDirectory, same_keys, signed_key},
         vector::{
             layout::VectorLayout,
             reader::{self as vector_reader, ProbeTally, ScanCandidate, ScanOutcome, VectorReader},
@@ -1935,6 +1938,71 @@ impl SuperfileReader {
         Ok(indexed.then(|| (Arc::clone(directory), field.0)))
     }
 
+    /// Whether every row of this superfile holds a key of the column `field`
+    /// in `lo..=hi`, judged from the footer's row-group statistics, which the
+    /// open already parsed: no row group holds a NULL there, and each one's
+    /// lowest and highest values lie in the interval. Then the interval's
+    /// rows are all the file's rows, with nothing read. Only a column keyed
+    /// by its signed value (integers, dates, timestamps) is judged, whose
+    /// statistics compare as its keys do; `false` for any other, and whenever
+    /// a row group's statistics are missing or carry no null count.
+    fn range_holds_every_row(
+        &self,
+        field: FieldId,
+        data_type: &DataType,
+        lo: u64,
+        hi: u64,
+    ) -> bool {
+        if KeyKind::of(data_type) != Some(KeyKind::Signed) {
+            return false;
+        }
+        let Some(written) = self
+            .schema()
+            .fields()
+            .iter()
+            .find(|f| field_id_of(f) == Some(field))
+        else {
+            return false;
+        };
+        if !same_keys(written.data_type(), data_type) {
+            return false;
+        }
+        let parquet = self.parquet_metadata();
+        let Some(leaf) = parquet
+            .file_metadata()
+            .schema_descr()
+            .columns()
+            .iter()
+            .position(|c| c.path().parts() == [written.name().as_str()])
+        else {
+            return false;
+        };
+        let groups = parquet.row_groups();
+        !groups.is_empty()
+            && groups.iter().all(|group| {
+                let bounds = match group.column(leaf).statistics() {
+                    Some(Statistics::Int32(s)) if s.null_count_opt() == Some(0) => s
+                        .min_opt()
+                        .zip(s.max_opt())
+                        .map(|(min, max)| (i64::from(*min), i64::from(*max))),
+                    Some(Statistics::Int64(s)) if s.null_count_opt() == Some(0) => {
+                        s.min_opt().zip(s.max_opt()).map(|(min, max)| (*min, *max))
+                    }
+                    _ => None,
+                };
+                bounds.is_some_and(|(min, max)| lo <= signed_key(min) && signed_key(max) <= hi)
+            })
+    }
+
+    /// Every row of this superfile, for an interval holding them all
+    /// ([`Self::range_holds_every_row`]).
+    fn every_row(&self) -> RoaringBitmap {
+        let n = u32::try_from(self.n_docs()).unwrap_or(u32::MAX);
+        let mut rows = RoaringBitmap::new();
+        rows.insert_range(0..n);
+        rows
+    }
+
     /// Bytes `span` (relative to the region's start) of the range index
     /// region at `loc`, in one read.
     async fn range_region_bytes(
@@ -1972,6 +2040,9 @@ impl SuperfileReader {
         lo: u64,
         hi: u64,
     ) -> Result<Option<u64>, ReadError> {
+        if self.range_holds_every_row(field, data_type, lo, hi) {
+            return Ok(Some(self.n_docs()));
+        }
         let Some((directory, field_id)) = self.range_column(field, data_type).await? else {
             return Ok(None);
         };
@@ -1990,6 +2061,9 @@ impl SuperfileReader {
         hi: u64,
         pool: Option<&ThreadPool>,
     ) -> Result<Option<RoaringBitmap>, ReadError> {
+        if self.range_holds_every_row(field, data_type, lo, hi) {
+            return Ok(Some(self.every_row()));
+        }
         let Some((directory, field_id)) = self.range_column(field, data_type).await? else {
             return Ok(None);
         };
@@ -2116,6 +2190,9 @@ impl SuperfileReader {
         lo: u64,
         hi: u64,
     ) -> Result<Option<u64>, ReadError> {
+        if self.range_holds_every_row(field, data_type, lo, hi) {
+            return Ok(Some(self.n_docs()));
+        }
         let Some((directory, field_id)) = self.range_column(field, data_type).await? else {
             return Ok(None);
         };

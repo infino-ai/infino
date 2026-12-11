@@ -1069,7 +1069,10 @@ impl RangeColumn<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use arrow::compute::kernels::cmp::{eq, gt};
     use arrow_array::{
@@ -1077,12 +1080,13 @@ mod tests {
         LargeStringArray, UInt16Array,
     };
     use arrow_schema::{Field, Schema, TimeUnit};
+    use async_trait::async_trait;
     use bytes::Bytes;
 
     use super::*;
     use crate::{
         superfile::{
-            BytesLazyByteSource, LazyByteSource, SuperfileReader,
+            BytesLazyByteSource, LazyByteSource, LazyByteSourceError, SuperfileReader,
             builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
         },
         supertable::schema::{FieldId, with_field_id},
@@ -1561,6 +1565,97 @@ mod tests {
                 .expect("rows");
             assert!(none.is_none(), "{what}: {column} as {data_type:?}");
         }
+    }
+
+    /// [`BytesLazyByteSource`] counting the reads it serves.
+    struct CountingSource {
+        inner: BytesLazyByteSource,
+        reads: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LazyByteSource for CountingSource {
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+
+        async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.range(start, len).await
+        }
+
+        fn try_get_range_sync(&self, start: u64, len: u64) -> Option<Bytes> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.try_get_range_sync(start, len)
+        }
+    }
+
+    /// An interval the footer's statistics show holds every row of the file
+    /// is answered with every row, and nothing read.
+    #[tokio::test]
+    async fn an_interval_holding_every_row_reads_no_range_index() {
+        // The fixture, opened lazily over a source counting its reads.
+        //  - `qty` over its lowest to highest value: every row, by `range_rows`, `range_count`
+        //    and `range_estimate`, with no read;
+        //  - `qty` leaving out its lowest value: the oracle's rows, read from the index;
+        //  - `price`, a float with NULLs, over every value: the oracle's rows, read from the
+        //    index, as its statistics are not judged.
+        // This test pins the statistics' answer and where it does not apply.
+        let (opts, bytes) = fixture_superfile();
+        let id = |column: &str| opts.field_id_of_column(column).expect("field id");
+        let source = Arc::new(CountingSource {
+            inner: BytesLazyByteSource::new(bytes),
+            reads: AtomicUsize::new(0),
+        });
+        let reader = SuperfileReader::open_lazy(Arc::clone(&source) as Arc<dyn LazyByteSource>)
+            .await
+            .expect("lazy open");
+        let (price, qty) = fixture_values();
+        let (lowest, highest) = (
+            *qty.iter().min().expect("rows"),
+            *qty.iter().max().expect("rows"),
+        );
+        let every_row: RoaringBitmap = (0..SUPERFILE_ROWS as u32).collect();
+        let (lo, hi) = (
+            signed_key(i64::from(lowest)),
+            signed_key(i64::from(highest)),
+        );
+        source.reads.store(0, Ordering::SeqCst);
+        let rows = reader
+            .range_rows(id("qty"), &DataType::Int32, lo, hi, None)
+            .await
+            .expect("rows");
+        let count = reader
+            .range_count(id("qty"), &DataType::Int32, lo, hi)
+            .await
+            .expect("count");
+        let estimate = reader
+            .range_estimate(id("qty"), &DataType::Int32, lo, hi)
+            .await
+            .expect("estimate");
+        assert_eq!(rows, Some(every_row));
+        assert_eq!(count, Some(SUPERFILE_ROWS as u64));
+        assert_eq!(estimate, Some(SUPERFILE_ROWS as u64));
+        assert_eq!(source.reads.load(Ordering::SeqCst), 0, "nothing read");
+
+        let qty: Vec<Option<i32>> = qty.into_iter().map(Some).collect();
+        let narrower = signed_key(i64::from(lowest) + 1);
+        let rows = reader
+            .range_rows(id("qty"), &DataType::Int32, narrower, hi, None)
+            .await
+            .expect("rows")
+            .expect("qty is indexed");
+        assert_eq!(rows, oracle(&qty, |v: i32| v > lowest));
+        assert!(source.reads.load(Ordering::SeqCst) > 0, "the index is read");
+
+        source.reads.store(0, Ordering::SeqCst);
+        let rows = reader
+            .range_rows(id("price"), &DataType::Float64, 0, u64::MAX, None)
+            .await
+            .expect("rows")
+            .expect("price is indexed");
+        assert_eq!(rows, oracle(&price, |_: f64| true));
+        assert!(source.reads.load(Ordering::SeqCst) > 0, "the index is read");
     }
 
     #[tokio::test]

@@ -10291,6 +10291,94 @@ pub(crate) mod tests {
 
     /// A count every conjunct of which the index answers reads each file's postings and nothing
     /// else: no page index, no Parquet scan.
+    /// Files in the covered-range test's table, and rows in each.
+    const COVERED_RANGE_FILES: i64 = 3;
+    const COVERED_RANGE_ROWS: i64 = 40;
+
+    /// A count of a text match within a range is right whether the range holds every row of a
+    /// file or not, a NULL and a deleted row included.
+    #[test]
+    fn a_counted_range_beside_a_text_match_holds_its_rows_where_statistics_answer_it() {
+        // COVERED_RANGE_FILES files of COVERED_RANGE_ROWS rows, `seq` (range indexed, nullable)
+        // running on across files, `beta` in every other row; the last file's first `beta` row
+        // has a NULL `seq`, and one `beta` row is deleted.
+        //  - `count(*)` of `beta` with `seq` from 0, 1, the second file's first value and the
+        //    one after it, to the last value, equals the same count with the range checked row
+        //    by row: from 0 every file's statistics hold all its rows but the one with a NULL;
+        //    the later starts cut the first and then the second file.
+        // This test pins the answers where the statistics give them and where the index does.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, true),
+            Field::new("title", DataType::LargeUtf8, false),
+        ]));
+        let options = |storage: Arc<dyn StorageProvider>| {
+            SupertableOptions::new(Arc::clone(&schema), vec![FtsConfig::new("title")], vec![])
+                .expect("options")
+                .with_storage(storage)
+                .with_range_indexes(&["seq".to_string()])
+        };
+        {
+            let table = Supertable::create(options(Arc::clone(&storage))).expect("create");
+            for file in 0..COVERED_RANGE_FILES {
+                let rows = file * COVERED_RANGE_ROWS..(file + 1) * COVERED_RANGE_ROWS;
+                let seq: Vec<Option<i64>> = rows
+                    .clone()
+                    .map(|row| {
+                        (file != COVERED_RANGE_FILES - 1 || row % COVERED_RANGE_ROWS != 0)
+                            .then_some(row)
+                    })
+                    .collect();
+                let titles: Vec<String> = rows
+                    .map(|row| match row % 2 {
+                        0 => format!("beta w{row}"),
+                        _ => format!("alpha w{row}"),
+                    })
+                    .collect();
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(seq)),
+                        Arc::new(LargeStringArray::from(
+                            titles.iter().map(String::as_str).collect::<Vec<_>>(),
+                        )),
+                    ],
+                )
+                .expect("batch");
+                let mut writer = table.writer().expect("writer");
+                writer.append(&batch).expect("append");
+                writer.commit().expect("commit");
+            }
+            table
+                .delete(col("title").eq(lit("beta w2")))
+                .expect("delete");
+        }
+        let last = COVERED_RANGE_FILES * COVERED_RANGE_ROWS - 1;
+        let table = Supertable::open(options(Arc::clone(&storage))).expect("open");
+        let reader = table.reader().expect("reader");
+        let count = |sql: &str| -> i64 {
+            reader.query_sql(sql).expect("sql")[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count")
+                .value(0)
+        };
+        for lo in [0, 1, COVERED_RANGE_ROWS, COVERED_RANGE_ROWS + 1] {
+            let sql = format!(
+                "SELECT count(*) FROM supertable WHERE text_match(title, 'beta') \
+                 AND seq BETWEEN {lo} AND {last}"
+            );
+            let oracle = count(&format!(
+                "SELECT count(*) FROM supertable WHERE text_match(title, 'beta') \
+                 AND seq + 0 BETWEEN {lo} AND {last}"
+            ));
+            assert_eq!(count(&sql), oracle, "{sql}");
+        }
+    }
+
     #[test]
     fn an_exact_count_reads_only_the_postings() {
         // EXACT_IN_FLIGHT_FILES files whose manifest entries carry their open batches, one row
