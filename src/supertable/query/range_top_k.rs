@@ -317,7 +317,10 @@ mod tests {
             query::{
                 SuperfileHit,
                 column_cache::DecodedColumnCache,
-                provider::{TopKHint, WalkFallback, tests::planned_files, walk_probe},
+                provider::{
+                    SELECTED_TOP_K_MAX_ROWS, TopKHint, WalkFallback, tests::planned_files,
+                    walk_probe,
+                },
                 range_top_k::provider_of,
                 sorted::WINDOW_MARGIN,
                 vector::row_id_from_manifest_entry,
@@ -1546,6 +1549,82 @@ mod tests {
         )
         .expect("delete");
         check("after a delete", 8, 7);
+    }
+
+    /// Files in the over-the-cap selection test.
+    const BIG_FILES: i64 = 3;
+    /// Rows in each, every one holding `big`: together past the most rows a selection ranks.
+    const BIG_ROWS: i64 = SELECTED_TOP_K_MAX_ROWS as i64 / 2;
+
+    /// A selection past the most rows the top-k ranks leaves them to the scan, which takes the
+    /// rows the selection read rather than reading them again.
+    #[test]
+    fn a_selection_past_the_cap_hands_its_rows_to_the_scan() {
+        // BIG_FILES files of BIG_ROWS rows, `big` in every one, `seq` range indexed; the walk
+        // made to fail, so the selection is tried, and it selects past the cap.
+        //  - the page is the sort's: the last three `seq` values;
+        //  - the watched file's exact rows are read once, by the selection, and the scan takes
+        //    them.
+        // This test pins the selection's rows handed to the scan.
+        let dir = TempDir::new().expect("tempdir");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("msg", DataType::LargeUtf8, false),
+        ]));
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let options =
+            SupertableOptions::new(Arc::clone(&schema), vec![FtsConfig::new("msg")], vec![])
+                .expect("options")
+                .with_storage(storage)
+                .with_range_indexes(&["seq".to_string()]);
+        let st = Supertable::create(options).expect("create");
+        for file in 0..BIG_FILES {
+            let seqs: Vec<i64> = (file * BIG_ROWS..(file + 1) * BIG_ROWS).collect();
+            let msgs: Vec<String> = seqs.iter().map(|s| format!("big w{s}")).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(seqs)),
+                    Arc::new(LargeStringArray::from(
+                        msgs.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            let mut writer = st.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        }
+        let reader = st.reader().expect("reader");
+        let superfile = reader.manifest().superfiles[0].superfile_id;
+        walk_probe::watch(superfile);
+        walk_probe::fail_next_walk(superfile, QueryError::internal("injected"));
+        let batches = reader
+            .query_sql(
+                "SELECT seq FROM supertable WHERE text_match(msg, 'big') \
+                 ORDER BY seq DESC NULLS LAST, _id ASC LIMIT 3",
+            )
+            .expect("sql");
+        let got: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("seq")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        let last = BIG_FILES * BIG_ROWS;
+        assert_eq!(got, vec![last - 1, last - 2, last - 3]);
+        assert_eq!(walk_probe::walks(superfile), 1, "the walk was tried");
+        assert_eq!(
+            walk_probe::exact_reads(superfile),
+            1,
+            "read once, by the selection"
+        );
     }
 
     #[test]

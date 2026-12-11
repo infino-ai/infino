@@ -1046,9 +1046,22 @@ pub(crate) async fn memos_from_plan_locations(
     locations: &PlanLocations,
     superfile: Uuid,
 ) -> TermMemos {
+    memos_from_plan_locations_except(r, locations, superfile, &|_, _| false).await
+}
+
+/// [`memos_from_plan_locations`] without the terms `skip` names (by column and term): their
+/// postings are not fetched, and they stay out of the memo, unknown rather than absent, so a
+/// read that needs one after all looks it up.
+pub(crate) async fn memos_from_plan_locations_except(
+    r: &SuperfileReader,
+    locations: &PlanLocations,
+    superfile: Uuid,
+    skip: &(dyn Fn(&str, &str) -> bool + Sync),
+) -> TermMemos {
     let mut memos = TermMemos::new();
     for (column, locations) in locations {
-        if let Some(memo) = memo_from_locations(r, locations, superfile).await {
+        let skip = |term: &str| skip(column, term);
+        if let Some(memo) = memo_from_locations_except(r, locations, superfile, &skip).await {
             memos.insert(column.clone(), memo);
         }
     }
@@ -1068,15 +1081,26 @@ pub(crate) async fn memo_from_locations(
     locations: &IndexLocations,
     superfile: Uuid,
 ) -> Option<Arc<FetchedTermMemo>> {
+    memo_from_locations_except(r, locations, superfile, &|_| false).await
+}
+
+/// [`memo_from_locations`] without the terms `skip` names, which stay out of the memo.
+async fn memo_from_locations_except(
+    r: &SuperfileReader,
+    locations: &IndexLocations,
+    superfile: Uuid,
+    skip: &(dyn Fn(&str) -> bool + Sync),
+) -> Option<Arc<FetchedTermMemo>> {
     let located = locations.held(superfile)?;
     let pairs: Vec<(&str, u64, DictEntry)> = located
         .held
         .iter()
+        .filter(|(t, _, _)| !skip(t))
         .filter_map(|(t, df, loc)| loc.to_dict_value().map(|v| (t.as_str(), *df, v)))
         .collect();
     let mut memo = r.term_memo_from_dict_values(&pairs).await.ok()?;
     for term in located.asked {
-        if located.entry(term).is_none() {
+        if !skip(term) && located.entry(term).is_none() {
             memo.note_absent(term);
         }
     }

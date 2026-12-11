@@ -458,18 +458,16 @@ fn a_first_batch_that_meets_a_plain_limit_opens_no_other_file() {
 }
 
 #[test]
-fn a_first_file_that_gives_no_row_opens_the_gate_when_it_ends() {
+fn a_first_file_the_index_rules_out_is_not_opened_under_a_plain_limit() {
     // `s ILIKE '%r39999%' LIMIT 5` on a full-text column: the one match is in
     // the second superfile, so the index rules out every row of the first.
-    //  - partition 0 gives no batch and ends; the gate opens and partition 1
-    //    finds the row.
-    // This test pins the row and that both files were opened.
+    //  - the row comes back, and the scan opens only the file that holds it.
+    // This test pins the row and the files opened.
     let (_dir, db, _table) = fixture_with(IndexSpec::new().fts("s"));
     let last = 2 * ROWS_PER_APPEND - 1;
     let sql = format!("SELECT n, s FROM t WHERE s ILIKE '%r{last}%' LIMIT {FETCH}");
     assert_eq!(n_values(&db.query_sql(&sql).expect("sql")), vec![last]);
-    assert!(explain(&db, "", &sql).contains(STAGED), "{sql}");
-    assert_eq!(files_opened(&db, &sql), 2, "{sql}");
+    assert_eq!(files_opened(&db, &sql), 1, "{sql}");
 }
 
 #[test]

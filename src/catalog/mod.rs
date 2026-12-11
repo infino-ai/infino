@@ -6510,7 +6510,7 @@ mod tests {
         // Four files of six rows, every other row holding `Charge`.
         //  - `LIMIT 2` reads the first file alone, and `LIMIT 5` two, every row
         //    returned matching;
-        //  - after deleting the first file's matches, `LIMIT 2` reads the second.
+        //  - after deleting the first file's matches, `LIMIT 2` scans the second alone.
         // This test pins the limited exact scan's file count and rows.
         let (conn, _dir) = storage_conn();
         let schema = Arc::new(Schema::new(vec![Field::new(
@@ -6565,8 +6565,8 @@ mod tests {
         );
         assert_eq!(
             scanned_files(&conn, &limited(2)),
-            2,
-            "the first file holds no match"
+            1,
+            "the first file holds no live match, so only the second is scanned"
         );
     }
 

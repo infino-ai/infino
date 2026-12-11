@@ -3309,16 +3309,12 @@ mod tests {
         ] {
             assert_answered_exactly(&st, sql);
         }
-        // A count projects no column, so the text is never decoded.
+        // A count projects no column: it is counted from the index, with no Parquet scan at all.
         let count = explain_physical(
             &st,
             "SELECT COUNT(*) FROM supertable WHERE title ILIKE '%bbc%'",
         );
-        let scan = count
-            .lines()
-            .find(|l| l.contains("DataSourceExec"))
-            .expect("a DataSourceExec in the physical plan");
-        assert!(!scan.contains("title"), "{scan}");
+        assert!(!count.contains("DataSourceExec"), "{count}");
         // Beside a verified conjunct, only that conjunct is checked.
         let mixed = assert_answered_exactly(
             &st,

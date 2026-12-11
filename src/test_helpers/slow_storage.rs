@@ -94,6 +94,21 @@ impl SlowStorage {
             .count()
     }
 
+    /// How many reads each object whose path contains `fragment` had, fewest first.
+    pub fn reads_per_object_of(&self, fragment: &str) -> Vec<usize> {
+        let mut reads: HashMap<String, usize> = HashMap::new();
+        for event in self
+            .log()
+            .iter()
+            .filter(|event| event.started && event.uri.contains(fragment))
+        {
+            *reads.entry(event.uri.clone()).or_default() += 1;
+        }
+        let mut counts: Vec<usize> = reads.into_values().collect();
+        counts.sort_unstable();
+        counts
+    }
+
     /// The most objects whose path contains `fragment` that ever had a read
     /// in flight at once, however many reads each had.
     pub fn max_objects_in_flight_of(&self, fragment: &str) -> usize {
