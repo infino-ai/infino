@@ -1319,6 +1319,95 @@ impl SupertableProvider {
         out
     }
 
+    /// The conjuncts of `filters` this scan checks over its decoded rows rather than from the
+    /// index, when it reads `projection` for every row it returns: no `LIMIT`, top-k or named
+    /// rows to stop it early. `None` when there are none.
+    ///
+    /// They are the exact conjuncts whose every leaf is a word pattern (`regexp_like` over the
+    /// lowercased text, see [`WordPattern`]) over a column the scan decodes anyway. The walk
+    /// that answers one reads the whole dictionary, since a match may start inside a term after
+    /// a non-ASCII character or cross a tokenizer cut; it then spares the scan only the pages no
+    /// selected row is on, which a pattern matching in every page leaves none of. In front of
+    /// the scan that read is a round trip it waits for, and its selection, spread over every
+    /// page, decodes slower than the column whole. Checked over the decoded rows, as without the
+    /// index, the conjunct costs the scan nothing it does not already read. An `ILIKE` keeps
+    /// the dictionary: its walk is the one a rare word's scan is spared most by.
+    ///
+    /// A conjunct is exact only beside others (a `NOT` beside the positive conjunct it
+    /// subtracts from, a `keyword` equality beside a text one), so one whose reading changes
+    /// once these leave is checked over the rows too: DataFusion was told the scan answers it,
+    /// and checking a conjunct the index also applied is only redundant. When one of those
+    /// reads a column the scan does not decode, the index keeps them all.
+    fn decoded_conjuncts(
+        &self,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Option<Vec<usize>> {
+        if limit.is_some()
+            || self.top_k.is_some()
+            || self.read_rows.is_some()
+            || self.count_range.is_some()
+        {
+            return None;
+        }
+        let decoded = |column: &str| match projection {
+            Some(indices) => indices
+                .iter()
+                .filter_map(|i| self.schema.fields().get(*i))
+                .any(|field| field.name() == column),
+            None => true,
+        };
+        let fts_cols = self.fts_cols_set();
+        let before = self.exact_conjuncts(filters, &fts_cols);
+        let walked: Vec<usize> = before
+            .iter()
+            .enumerate()
+            .filter_map(|(at, conjunct)| {
+                let (tree, true) = conjunct.as_ref()? else {
+                    return None;
+                };
+                let leaves = tree.leaves();
+                (!leaves.is_empty()
+                    && tree.texts().is_empty()
+                    && leaves
+                        .iter()
+                        .all(|leaf| leaf.kind == LeafKind::Words && decoded(&leaf.column)))
+                .then_some(at)
+            })
+            .collect();
+        if walked.is_empty() {
+            return None;
+        }
+        let rest: Vec<(usize, &Expr)> = filters
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| !walked.contains(at))
+            .collect();
+        let after = self.exact_conjuncts(rest.iter().map(|(_, filter)| *filter), &fts_cols);
+        let mut moved = walked;
+        for ((at, _), now) in rest.iter().zip(after) {
+            let was = before[*at].as_ref().map(|(_, exact)| *exact);
+            let is = now.as_ref().map(|(_, exact)| *exact);
+            if was == Some(true) && is != Some(true) {
+                moved.push(*at);
+            }
+        }
+        // DataFusion reads no column for a conjunct it was told the scan answers, so one whose
+        // columns the scan does not decode stays with the index, and the walk with it.
+        let all_decoded = moved.iter().all(|&at| {
+            filters[at]
+                .column_refs()
+                .iter()
+                .all(|column| decoded(&column.name))
+        });
+        if !all_decoded {
+            return None;
+        }
+        moved.sort_unstable();
+        Some(moved)
+    }
+
     /// `filters` (the conjuncts of one `WHERE`) split as the scan reads them: the
     /// ones it answers exactly, compiled into one [`ExactCheck`], and the ones
     /// the index only bounds, which DataFusion checks again above the scan.
@@ -3906,6 +3995,26 @@ impl TableProvider for SupertableProvider {
                 .with_manifest(manifest)
                 .scan(state, projection, filters, limit)
                 .await;
+        }
+        // The conjuncts a walk would answer over a column the scan decodes for every row anyway
+        // are checked over the decoded rows, above a scan of the rest (see `decoded_conjuncts`).
+        if let Some(moved) = self.decoded_conjuncts(projection, filters, limit) {
+            let (checked, rest): (Vec<(usize, &Expr)>, Vec<(usize, &Expr)>) = filters
+                .iter()
+                .enumerate()
+                .partition(|(at, _)| moved.contains(at));
+            let rest: Vec<Expr> = rest.into_iter().map(|(_, filter)| filter.clone()).collect();
+            let scanned = self.scan(state, projection, &rest, None).await?;
+            let predicate = checked
+                .into_iter()
+                .map(|(_, filter)| filter.clone())
+                .reduce(Expr::and)
+                .map(unqualified)
+                .transpose()?
+                .unwrap_or_else(|| Expr::Literal(ScalarValue::Boolean(Some(true)), None));
+            let df_schema = DFSchema::try_from(scanned.schema())?;
+            let predicate = create_physical_expr(&predicate, &df_schema, state.execution_props())?;
+            return Ok(Arc::new(FilterExec::try_new(predicate, scanned)?));
         }
         // Superfile selection via the shared two-tier prune (the same
         // path FTS search uses); see `select_survivors`. Survivors go to

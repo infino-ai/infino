@@ -2703,7 +2703,7 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::{BTreeMap, HashSet},
+        collections::{BTreeMap, BTreeSet, HashSet},
         fs,
         path::{Path, PathBuf},
         sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc},
@@ -6389,6 +6389,114 @@ mod tests {
             }
         }
         files.len()
+    }
+
+    /// A word pattern over a column its scan decodes for every row it returns is checked over
+    /// those rows; under a `LIMIT`, or with the column not read, the dictionary answers it.
+    #[test]
+    fn a_word_pattern_over_a_column_the_scan_decodes_anyway_is_checked_over_its_rows() {
+        // A `split_by_non_alpha` body and a `keyword` svc, over the lines of
+        // [`word_pattern_lines`], every other one `svc = 'web'`.
+        //  - `SELECT body ... WHERE regexp_like(lower(body), p)` returns the rows the regex
+        //    over the text keeps, through a `FilterExec`;
+        //  - with `LIMIT`, and as a `count(*)`, there is no `FilterExec`;
+        //  - beside `text_match(body, 'charge')`, negated, and beside `svc = 'web'` (exact only
+        //    beside a text conjunct), the rows are the regex's too, the last through a
+        //    `FilterExec` checking both when `svc` is read.
+        // This test pins which plan checks the pattern, and the rows either way.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("svc", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .fts(FtsField::new("body").analyzer("split_by_non_alpha"))
+                    .fts(FtsField::new("svc").analyzer("keyword")),
+            )
+            .expect("create");
+        let lines = word_pattern_lines();
+        let svc: Vec<&str> = (0..lines.len())
+            .map(|row| match row % 2 {
+                0 => "web",
+                _ => "db",
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(LargeStringArray::from(svc)),
+                Arc::new(LargeStringArray::from(
+                    lines.iter().map(String::as_str).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        table.append(&batch, None).expect("append");
+        let bodies = |sql: &str| -> (BTreeSet<String>, bool) {
+            let rows: BTreeSet<String> = conn
+                .query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    let column = cast(batch.column(0), &DataType::Utf8).expect("cast");
+                    let column = column.as_string::<i32>().clone();
+                    (0..column.len())
+                        .map(|i| column.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            let filtered = plan.iter().any(|batch| {
+                let lines = batch.column(1).as_string::<i32>();
+                (0..lines.len()).any(|i| lines.value(i).contains("FilterExec"))
+            });
+            (rows, filtered)
+        };
+        for pattern in WORD_PATTERNS {
+            for (with, oracle) in [
+                (
+                    format!("regexp_like(lower(body), '{pattern}')"),
+                    format!("regexp_like(lower(concat(body, ' ')), '{pattern}')"),
+                ),
+                (
+                    format!(
+                        "text_match(body, 'charge') AND NOT regexp_like(lower(body), '{pattern}')"
+                    ),
+                    format!(
+                        "text_match(body, 'charge') AND NOT regexp_like(lower(concat(body, ' ')), '{pattern}')"
+                    ),
+                ),
+                (
+                    format!("svc = 'web' AND regexp_like(lower(body), '{pattern}')"),
+                    format!("svc = 'web' AND regexp_like(lower(concat(body, ' ')), '{pattern}')"),
+                ),
+            ] {
+                let sql = format!("SELECT body FROM logs WHERE {with}");
+                let (want, _) = bodies(&format!("SELECT body FROM logs WHERE {oracle}"));
+                let (got, _) = bodies(&sql);
+                assert_eq!(got, want, "{sql}");
+            }
+            // `svc` read too: the equality, exact only beside the pattern, is checked with it.
+            let keyed = format!(
+                "SELECT body, svc FROM logs WHERE svc = 'web' AND regexp_like(lower(body), '{pattern}')"
+            );
+            let (want, _) = bodies(&format!(
+                "SELECT body, svc FROM logs WHERE svc = 'web' \
+                 AND regexp_like(lower(concat(body, ' ')), '{pattern}')"
+            ));
+            assert_eq!(bodies(&keyed), (want, true), "{keyed}");
+            let sql = format!("SELECT body FROM logs WHERE regexp_like(lower(body), '{pattern}')");
+            assert!(bodies(&sql).1, "the decoded rows are checked: {sql}");
+            let limited = format!("{sql} LIMIT {}", lines.len());
+            assert!(!bodies(&limited).1, "the dictionary answers: {limited}");
+            let counted =
+                format!("SELECT count(*) FROM logs WHERE regexp_like(lower(body), '{pattern}')");
+            assert!(!count_and_filtered(&conn, &counted).1, "{counted}");
+        }
     }
 
     /// A word pattern under a plain `LIMIT` scans only the first files whose
