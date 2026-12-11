@@ -955,9 +955,12 @@ impl FtsReader {
                 WordGate::Count(count) => (false, Some(count)),
             };
             if cursors.is_empty() || nothing {
-                let postings_bytes = neg_filter.as_ref().map_or(0, ExcludeFilter::postings_bytes);
-                let planned_ranges =
-                    neg_filter.as_ref().map_or(0, ExcludeFilter::planned_ranges) + dict_ranges;
+                // A count that skips the file still fetched its words' postings.
+                let postings_bytes = term_cursor_bytes(&cursors)
+                    + neg_filter.as_ref().map_or(0, ExcludeFilter::postings_bytes);
+                let planned_ranges = term_cursor_ranges(&cursors)
+                    + neg_filter.as_ref().map_or(0, ExcludeFilter::planned_ranges)
+                    + dict_ranges;
                 return Ok(PreparedClauses::Done {
                     hits: Vec::new(),
                     count: 0,

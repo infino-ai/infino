@@ -7397,6 +7397,34 @@ mod tests {
             .expect("rows")
     }
 
+    /// A word count no document of the file can reach skips the file, and
+    /// still reports the postings it fetched to learn that, as the plain
+    /// union of the same words does.
+    #[tokio::test]
+    async fn an_unreachable_word_count_reports_the_postings_it_fetched() {
+        let (blob, json) = candidate_corpus();
+        let r = FtsReader::open(blob, json).expect("open");
+        let words: &[&str] = &["alpha", "nosuchword"];
+        let prepared = |min_should_match| {
+            r.prepare_clauses(
+                "body",
+                ClauseLists {
+                    shoulds: words,
+                    min_should_match,
+                    ..ClauseLists::default()
+                },
+                CANDIDATE_K,
+                f32::NEG_INFINITY,
+            )
+        };
+        let counted = prepared(2).await.expect("counted");
+        let plain = prepared(0).await.expect("plain");
+        assert!(matches!(counted, PreparedClauses::Done { .. }), "premise: the file is skipped");
+        assert!(plain.postings_bytes() > 0, "premise: alpha has postings");
+        assert_eq!(counted.postings_bytes(), plain.postings_bytes());
+        assert_eq!(counted.planned_ranges(), plain.planned_ranges());
+    }
+
     /// Scoring through candidate norms at the kth-best score returns
     /// exactly the hits, and scores, of scoring with the whole length
     /// array, for bare terms under either mode and for a lone phrase, and
