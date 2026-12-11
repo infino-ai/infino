@@ -1837,6 +1837,52 @@ impl core::marker::Unpin for infino::Stopwords
 impl core::marker::UnsafeUnpin for infino::Stopwords
 impl core::panic::unwind_safe::RefUnwindSafe for infino::Stopwords
 impl core::panic::unwind_safe::UnwindSafe for infino::Stopwords
+pub enum infino::StorageAccess
+pub infino::StorageAccess::Read
+pub infino::StorageAccess::Write
+impl core::clone::Clone for infino::StorageAccess
+pub fn infino::StorageAccess::clone(&self) -> Self
+impl core::cmp::Eq for infino::StorageAccess
+impl core::cmp::PartialEq for infino::StorageAccess
+pub fn infino::StorageAccess::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::StorageAccess
+pub fn infino::StorageAccess::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for infino::StorageAccess
+pub fn infino::StorageAccess::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for infino::StorageAccess
+impl core::marker::StructuralPartialEq for infino::StorageAccess
+impl core::marker::Freeze for infino::StorageAccess
+impl core::marker::Send for infino::StorageAccess
+impl core::marker::Sync for infino::StorageAccess
+impl core::marker::Unpin for infino::StorageAccess
+impl core::marker::UnsafeUnpin for infino::StorageAccess
+impl core::panic::unwind_safe::RefUnwindSafe for infino::StorageAccess
+impl core::panic::unwind_safe::UnwindSafe for infino::StorageAccess
+#[non_exhaustive] pub enum infino::StorageCheckError
+pub infino::StorageCheckError::BucketMissing
+pub infino::StorageCheckError::BucketMissing::detail: alloc::string::String
+pub infino::StorageCheckError::Other
+pub infino::StorageCheckError::Other::source: alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>
+pub infino::StorageCheckError::PermissionDenied
+pub infino::StorageCheckError::PermissionDenied::access: infino::StorageAccess
+pub infino::StorageCheckError::PermissionDenied::detail: alloc::string::String
+pub infino::StorageCheckError::Transient
+pub infino::StorageCheckError::Transient::source: alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>
+impl infino::StorageCheckError
+pub fn infino::StorageCheckError::is_transient(&self) -> bool
+impl core::error::Error for infino::StorageCheckError
+pub fn infino::StorageCheckError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for infino::StorageCheckError
+pub fn infino::StorageCheckError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for infino::StorageCheckError
+pub fn infino::StorageCheckError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for infino::StorageCheckError
+impl core::marker::Send for infino::StorageCheckError
+impl core::marker::Sync for infino::StorageCheckError
+impl core::marker::Unpin for infino::StorageCheckError
+impl core::marker::UnsafeUnpin for infino::StorageCheckError
+impl !core::panic::unwind_safe::RefUnwindSafe for infino::StorageCheckError
+impl !core::panic::unwind_safe::UnwindSafe for infino::StorageCheckError
 #[non_exhaustive] pub enum infino::SuperfileIndex
 pub infino::SuperfileIndex::Fts
 impl core::clone::Clone for infino::SuperfileIndex
@@ -2036,6 +2082,7 @@ impl core::panic::unwind_safe::UnwindSafe for infino::ConnectOptions
 pub struct infino::Connection
 impl infino::Connection
 pub fn infino::Connection::apply_schema(&self, &str, &infino::SchemaPatch, core::option::Option<u32>) -> core::result::Result<infino::TableSchema, infino::InfinoError>
+pub fn infino::Connection::check_storage(&self) -> core::result::Result<(), infino::StorageCheckError>
 pub fn infino::Connection::create_database(&self) -> core::result::Result<(), infino::InfinoError>
 pub fn infino::Connection::create_table(&self, &str, arrow_schema::schema::SchemaRef, infino::IndexSpec) -> core::result::Result<infino::Supertable, infino::InfinoError>
 pub fn infino::Connection::drop_table(&self, &str, bool) -> core::result::Result<(), infino::InfinoError>
