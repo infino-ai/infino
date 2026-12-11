@@ -648,6 +648,7 @@ impl PushedPredicate {
 }
 
 /// A [`PushedPredicate`] bound to the schema of the batches it checks.
+#[derive(Clone)]
 pub(crate) struct BoundPredicate(Arc<dyn PhysicalExpr>);
 
 impl BoundPredicate {

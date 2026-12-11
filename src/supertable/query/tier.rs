@@ -243,6 +243,20 @@ impl TierPolicy {
         ((shape * Self::K_BUCKETS + kb) * Self::TERM_BUCKETS + tb) * Self::RARITY_BUCKETS + rb
     }
 
+    /// Whether a class with as many samples each way merges first. A class
+    /// is asked only within one open window of superfiles (past it the merge
+    /// always runs), where every open issues at once and the merge's reads
+    /// come before them, so a first query, cold, pays them in full. One term
+    /// merges first: its heads are a read per layer, and the term's own best
+    /// documents they hold set a threshold that rules superfiles out. Several
+    /// terms go without first: the reads multiply, the candidates are the
+    /// documents of every term, and the few that carry every required term
+    /// seldom set a threshold, so the merge mostly delays opens it does not
+    /// save.
+    fn merges_first(class: usize) -> bool {
+        (class / Self::RARITY_BUCKETS).is_multiple_of(Self::TERM_BUCKETS)
+    }
+
     /// Whether a query of `class` merges its tiers this time.
     pub(crate) fn merge(&self, class: usize) -> bool {
         let trial = self.trials[class].fetch_add(1, Ordering::Relaxed);
@@ -255,8 +269,14 @@ impl TierPolicy {
         let n_without = self.samples[class][0].load(Ordering::Relaxed);
         let n_with = self.samples[class][1].load(Ordering::Relaxed);
         if n_without < Self::MIN_SAMPLES || n_with < Self::MIN_SAMPLES {
-            // Alternate, the less-measured way first on a tie.
-            return n_with <= n_without;
+            // Alternate, the less-measured way first; on a tie, the way a
+            // first query, cold, is likelier to gain from (see
+            // [`Self::merges_first`]).
+            return match n_with.cmp(&n_without) {
+                CmpOrdering::Less => true,
+                CmpOrdering::Greater => false,
+                CmpOrdering::Equal => Self::merges_first(class),
+            };
         }
         let without = self.walls[class][0].load(Ordering::Relaxed);
         let with = self.walls[class][1].load(Ordering::Relaxed);
@@ -1897,9 +1917,9 @@ mod tests {
         assert_eq!(
             ways,
             (0..2 * TierPolicy::MIN_SAMPLES)
-                .map(|i| i % 2 == 0)
+                .map(|i| i % 2 == 1)
                 .collect::<Vec<_>>(),
-            "the two ways alternate, the unmeasured one first"
+            "the two ways alternate, the unmeasured one first, without on a tie"
         );
         let later: Vec<bool> = (0..2 * TierPolicy::EXPLORE_EVERY)
             .map(|_| policy.merge(class))
@@ -1912,9 +1932,16 @@ mod tests {
         );
         let other = TierPolicy::class(false, true, 10, 2, 5.0);
         assert!(
-            policy.merge(other),
-            "another class starts its own measurement"
+            !policy.merge(other),
+            "another class starts its own measurement, without"
         );
+        let one_term = TierPolicy::class(true, false, 10, 1, 5.0);
+        assert!(
+            policy.merge(one_term),
+            "a class of one term starts its measurement with the merge"
+        );
+        policy.note(one_term, true, Some(true), 1_000);
+        assert!(!policy.merge(one_term), "then measures without it");
     }
 
     /// Two merges in a row that prune nothing stop a class merging, whatever
@@ -1925,6 +1952,8 @@ mod tests {
         let policy = TierPolicy::new();
         let class = TierPolicy::class(true, false, 100, 2, 3.0);
         // Merging is cheap here, so the walls alone would keep it.
+        assert!(!policy.merge(class));
+        policy.note(class, false, None, 10_000);
         assert!(policy.merge(class));
         policy.note(class, true, Some(false), 1_000);
         assert!(!policy.merge(class));
@@ -1936,8 +1965,8 @@ mod tests {
         for _ in 0..3 {
             policy.note(class, false, None, 10_000);
         }
-        // Trials so far: 6; the sixteenth asks again.
-        let until_explore: Vec<bool> = (6..TierPolicy::EXPLORE_EVERY)
+        // Trials so far: 7; the sixteenth asks again.
+        let until_explore: Vec<bool> = (7..TierPolicy::EXPLORE_EVERY)
             .map(|_| {
                 let m = policy.merge(class);
                 policy.note(class, m, None, 10_000);

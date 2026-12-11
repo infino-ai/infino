@@ -915,9 +915,9 @@ pub(crate) struct LocatedTerms {
 }
 
 impl LocatedTerms {
-    /// What the index lists for `superfile`, or `None` if it lists nothing
-    /// there. `None` does not mean the terms are absent: the superfile may
-    /// not be indexed yet, so the caller reads its dictionary.
+    /// What the index lists for `superfile`, which for a superfile it covers is every asked term
+    /// the superfile holds, none perhaps; `None` for a superfile it does not cover (not indexed
+    /// yet), whose dictionary the caller reads.
     pub(crate) fn held(&self, superfile: Uuid) -> Option<HeldTerms<'_>> {
         Some(HeldTerms {
             asked: &self.terms,
@@ -1004,17 +1004,31 @@ pub(crate) async fn index_locations_for(
     owned.dedup();
     let sorted: Vec<&str> = owned.iter().map(String::as_str).collect();
     let by_superfile = match (manifest.field_id(column), manifest.term_index().await?) {
-        (Some(column), Some(index)) => index
-            .locations(column, &sorted, kept)
-            .await?
-            .into_iter()
-            .map(|(k, v)| {
-                // `locations` keeps the order of `sorted`, which
-                // `HeldTerms`' binary search needs.
-                debug_assert!(v.is_sorted_by(|a, b| a.0 <= b.0));
-                (k, Arc::new(v))
-            })
-            .collect(),
+        (Some(column), Some(index)) => {
+            let mut located: HashMap<Uuid, Arc<Vec<(String, u64, term_index::Location)>>> = index
+                .locations(column, &sorted, kept)
+                .await?
+                .into_iter()
+                .map(|(k, v)| {
+                    // `locations` keeps the order of `sorted`, which
+                    // `HeldTerms`' binary search needs.
+                    debug_assert!(v.is_sorted_by(|a, b| a.0 <= b.0));
+                    (k, Arc::new(v))
+                })
+                .collect();
+            // A file the index covers holds every term of it the index lists, as its routing
+            // assumes: one it lists none for holds none of the terms, and says so here, so its
+            // dictionary is not read to learn it.
+            let none: Arc<Vec<(String, u64, term_index::Location)>> = Arc::default();
+            for entry in kept {
+                if index.is_indexed(&entry.superfile_id) {
+                    located
+                        .entry(entry.superfile_id)
+                        .or_insert_with(|| Arc::clone(&none));
+                }
+            }
+            located
+        }
         _ => HashMap::new(),
     };
     Ok(Arc::new(LocatedTerms {
@@ -1046,9 +1060,22 @@ pub(crate) async fn memos_from_plan_locations(
     locations: &PlanLocations,
     superfile: Uuid,
 ) -> TermMemos {
+    memos_from_plan_locations_except(r, locations, superfile, &|_, _| false).await
+}
+
+/// [`memos_from_plan_locations`] without the terms `skip` names (by column and term): their
+/// postings are not fetched, and they stay out of the memo, unknown rather than absent, so a
+/// read that needs one after all looks it up.
+pub(crate) async fn memos_from_plan_locations_except(
+    r: &SuperfileReader,
+    locations: &PlanLocations,
+    superfile: Uuid,
+    skip: &(dyn Fn(&str, &str) -> bool + Sync),
+) -> TermMemos {
     let mut memos = TermMemos::new();
     for (column, locations) in locations {
-        if let Some(memo) = memo_from_locations(r, locations, superfile).await {
+        let skip = |term: &str| skip(column, term);
+        if let Some(memo) = memo_from_locations_except(r, locations, superfile, &skip).await {
             memos.insert(column.clone(), memo);
         }
     }
@@ -1068,15 +1095,26 @@ pub(crate) async fn memo_from_locations(
     locations: &IndexLocations,
     superfile: Uuid,
 ) -> Option<Arc<FetchedTermMemo>> {
+    memo_from_locations_except(r, locations, superfile, &|_| false).await
+}
+
+/// [`memo_from_locations`] without the terms `skip` names, which stay out of the memo.
+async fn memo_from_locations_except(
+    r: &SuperfileReader,
+    locations: &IndexLocations,
+    superfile: Uuid,
+    skip: &(dyn Fn(&str) -> bool + Sync),
+) -> Option<Arc<FetchedTermMemo>> {
     let located = locations.held(superfile)?;
     let pairs: Vec<(&str, u64, DictEntry)> = located
         .held
         .iter()
+        .filter(|(t, _, _)| !skip(t))
         .filter_map(|(t, df, loc)| loc.to_dict_value().map(|v| (t.as_str(), *df, v)))
         .collect();
     let mut memo = r.term_memo_from_dict_values(&pairs).await.ok()?;
     for term in located.asked {
-        if located.entry(term).is_none() {
+        if !skip(term) && located.entry(term).is_none() {
             memo.note_absent(term);
         }
     }

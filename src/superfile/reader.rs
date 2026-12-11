@@ -76,12 +76,14 @@ use crate::{
         format::{self, footer, kv},
         fts::{
             bm25::Bm25Params,
+            fuzzy_word::FuzzyWord,
             reader::{
                 self as fts_reader, BoolMode, ClauseLists, ContainsRows, FetchedTermMemo,
                 FtsReader, MatchWork, OrCursorSet, PreparedClauses, QueryDict, ScoringView,
                 TermPattern,
             },
             tokenize::{Phrase, Tokenizer},
+            word_pattern::WordPattern,
         },
         held_buffer_bytes, held_table_bytes,
         id_space::{Admitted, FtsDocId, RowId, row_bitmap},
@@ -3117,6 +3119,38 @@ impl SuperfileReader {
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts.contains_rows(column, needles, pool, budget).await?)
+    }
+
+    /// For each of `patterns`, the rows of `column` holding a term the word
+    /// pattern matches, decided from the dictionary and postings in one walk but
+    /// for the rows it marks doubtful. Delegates to [`FtsReader::word_rows`].
+    pub(crate) async fn word_rows(
+        &self,
+        column: &str,
+        patterns: &[&WordPattern],
+        pool: Option<&ThreadPool>,
+        budget: Option<&Arc<ConnectionMemoryBudget>>,
+    ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
+        let fts = self
+            .fts()
+            .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
+        Ok(fts.word_rows(column, patterns, pool, budget).await?)
+    }
+
+    /// For each of `fuzzy`, the rows of `column` holding a term with a word within its edits of
+    /// its target, decided from the dictionary and postings in one walk but for the rows it marks
+    /// doubtful. Delegates to [`FtsReader::fuzzy_rows`].
+    pub(crate) async fn fuzzy_rows(
+        &self,
+        column: &str,
+        fuzzy: &[&FuzzyWord],
+        pool: Option<&ThreadPool>,
+        budget: Option<&Arc<ConnectionMemoryBudget>>,
+    ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
+        let fts = self
+            .fts()
+            .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
+        Ok(fts.fuzzy_rows(column, fuzzy, pool, budget).await?)
     }
 
     /// For each of `terms`, the rows of `column` that hold the term as one

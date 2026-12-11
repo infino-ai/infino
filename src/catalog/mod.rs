@@ -2703,6 +2703,7 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::{BTreeMap, BTreeSet, HashSet},
         fs,
         path::{Path, PathBuf},
         sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc},
@@ -2710,7 +2711,10 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use arrow::util::{display::array_value_to_string, pretty::pretty_format_batches};
+    use arrow::{
+        compute::cast,
+        util::{display::array_value_to_string, pretty::pretty_format_batches},
+    };
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
         Float64Array, Int64Array, LargeStringArray, StringViewArray, cast::AsArray,
@@ -6112,6 +6116,924 @@ mod tests {
             files_under_location(dir.path(), "docs-"),
             0,
             "purge must delete every object under the dropped table's location"
+        );
+    }
+
+    /// Rows in the common-keyword test's table; [`COMMON_KEYWORD_RARE_EVERY`] decides
+    /// which hold the rare value.
+    const COMMON_KEYWORD_ROWS: usize = 64;
+    /// Every this many rows holds `rare`; the rest hold `common`, far past the share
+    /// a keyword value is read from its postings at alone.
+    const COMMON_KEYWORD_RARE_EVERY: usize = 8;
+
+    /// The count `sql` answers on `conn`, and whether its plan keeps a `FilterExec`.
+    fn count_and_filtered(conn: &Connection, sql: &str) -> (i64, bool) {
+        let count = conn.query_sql(sql).expect("count")[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count")
+            .value(0);
+        let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+        let filtered = plan.iter().any(|batch| {
+            let lines = batch.column(1).as_string::<i32>();
+            (0..lines.len()).any(|i| lines.value(i).contains("FilterExec"))
+        });
+        (count, filtered)
+    }
+
+    /// A common `keyword` value beside a `text_match` is answered from its postings:
+    /// the scan makes the whole selection.
+    #[test]
+    fn a_common_keyword_value_beside_a_text_match_is_answered_from_the_postings() {
+        // A `svc` keyword column where `common` holds seven rows in eight and
+        // `rare` the rest, and a `body` where every third row says `error`.
+        //  - `svc = 'common' AND text_match(body, 'error')` counts the rows
+        //    holding both, with no `FilterExec`;
+        //  - so does `svc = 'rare'` beside it;
+        //  - `svc = 'common'` alone still counts right.
+        // This test pins the common value exact under a text conjunct.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("svc", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let svc = |row: usize| match row % COMMON_KEYWORD_RARE_EVERY {
+            0 => "rare",
+            _ => "common",
+        };
+        let body = |row: usize| match row % 3 {
+            0 => format!("error number {row}"),
+            _ => format!("fine number {row}"),
+        };
+        let rows: Vec<usize> = (0..COMMON_KEYWORD_ROWS).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(LargeStringArray::from(
+                    rows.iter().map(|&r| svc(r)).collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    rows.iter().map(|&r| body(r)).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        conn.create_table(
+            "logs",
+            schema,
+            IndexSpec::new()
+                .fts("body")
+                .fts(FtsField::new("svc").analyzer("keyword")),
+        )
+        .expect("create")
+        .append(&batch, None)
+        .expect("append");
+        let both = |value: &str| {
+            rows.iter()
+                .filter(|&&r| svc(r) == value && r % 3 == 0)
+                .count() as i64
+        };
+        for value in ["common", "rare"] {
+            let sql = format!(
+                "SELECT count(*) FROM logs WHERE svc = '{value}' AND text_match(body, 'error')"
+            );
+            assert_eq!(
+                count_and_filtered(&conn, &sql),
+                (both(value), false),
+                "{sql}"
+            );
+        }
+        let alone = rows.iter().filter(|&&r| svc(r) == "common").count() as i64;
+        assert_eq!(
+            count_and_filtered(&conn, "SELECT count(*) FROM logs WHERE svc = 'common'").0,
+            alone
+        );
+    }
+
+    /// Log lines for the word-pattern test, in two files: words joined by `_`,
+    /// capitals, a non-ASCII letter before a word, the Kelvin sign, a dotted
+    /// capital I, and two words longer than the tokenizer's cut length, one
+    /// with `charg` right after the cut and one with `charge` across it.
+    fn word_pattern_lines() -> Vec<String> {
+        let cut = MAX_TOKEN_CHARS;
+        let mut lines: Vec<String> = [
+            "Charge failed for order 7",
+            "recharge ok",
+            "send_charge timeout",
+            "ÉCHARGE ici",
+            "CHARGING card",
+            "cache hit c4che",
+            "caches warm",
+            "connection refused",
+            "\u{212A}HARGE done",
+            "ſcharge long s",
+            "ſharge long s",
+            "İnfo İ x",
+            "xcharge nope",
+            "error: charge declined",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        lines.push(format!("{}charge after the cut", "x".repeat(cut)));
+        lines.push(format!("{}charge across the cut", "x".repeat(cut - 3)));
+        lines
+    }
+
+    /// Word patterns for the word-pattern test, each counted from the postings
+    /// and compared with the row filter's count.
+    const WORD_PATTERNS: [&str; 8] = [
+        "(^|[^a-z0-9])charg",
+        "(^|[^a-z0-9])c[a-z0-9]che([^a-z0-9]|$)",
+        "tion([^a-z0-9]|$)",
+        // A literal, which the planner turns into `LIKE '%charge%'`.
+        "char[g]e",
+        "(^|[^a-z0-9])i([^a-z0-9]|$)",
+        "(^|[^a-z0-9])kharg",
+        "(?:^|[^a-z0-9])charg([^a-z0-9]|$)",
+        // The long s lowercases to itself: `ſharge` holds no `sharg`, `ſcharge` holds `charg`.
+        "(^|[^a-z0-9])sharg",
+    ];
+
+    /// A `regexp_like` of a word pattern over a lowercased `split_by_non_alpha`
+    /// column is answered from the dictionary, and counts what the text holds.
+    #[test]
+    fn a_word_pattern_over_the_lowercased_text_is_answered_from_the_dictionary() {
+        // A `split_by_non_alpha` body over two files, with the edge cases of
+        // [`word_pattern_lines`].
+        //  - each of WORD_PATTERNS, as `regexp_like` and as `~`, counts what the
+        //    row filter counts over the same text (`concat(body, ' ')` keeps the
+        //    planner off the index), with no `FilterExec`;
+        //  - under `text_match(body, 'charge')` and negated beside it;
+        //  - the same after a delete.
+        // This test pins the word-pattern rows against the regex over the rows.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "body",
+            DataType::LargeUtf8,
+            false,
+        )]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(FtsField::new("body").analyzer("split_by_non_alpha")),
+            )
+            .expect("create");
+        let lines = word_pattern_lines();
+        for half in lines.chunks(lines.len().div_ceil(2)) {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(LargeStringArray::from(
+                    half.iter().map(String::as_str).collect::<Vec<_>>(),
+                ))],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let check = |stage: &str| {
+            for pattern in WORD_PATTERNS {
+                let scanned = count_and_filtered(
+                    &conn,
+                    &format!(
+                        "SELECT count(*) FROM logs WHERE regexp_like(lower(concat(body, ' ')), '{pattern}')"
+                    ),
+                );
+                assert!(scanned.1, "{stage} {pattern}: the oracle filters rows");
+                for sql in [
+                    format!(
+                        "SELECT count(*) FROM logs WHERE regexp_like(lower(body), '{pattern}')"
+                    ),
+                    format!("SELECT count(*) FROM logs WHERE lower(body) ~ '{pattern}'"),
+                ] {
+                    assert_eq!(
+                        count_and_filtered(&conn, &sql),
+                        (scanned.0, false),
+                        "{stage} {sql}"
+                    );
+                }
+                for (sql, oracle) in [
+                    (
+                        format!(
+                            "SELECT count(*) FROM logs WHERE text_match(body, 'charge') \
+                             AND regexp_like(lower(body), '{pattern}')"
+                        ),
+                        format!(
+                            "SELECT count(*) FROM logs WHERE text_match(body, 'charge') \
+                             AND regexp_like(lower(concat(body, ' ')), '{pattern}')"
+                        ),
+                    ),
+                    (
+                        format!(
+                            "SELECT count(*) FROM logs WHERE text_match(body, 'charge') \
+                             AND NOT regexp_like(lower(body), '{pattern}')"
+                        ),
+                        format!(
+                            "SELECT count(*) FROM logs WHERE text_match(body, 'charge') \
+                             AND NOT regexp_like(lower(concat(body, ' ')), '{pattern}')"
+                        ),
+                    ),
+                ] {
+                    assert_eq!(
+                        count_and_filtered(&conn, &sql),
+                        (count_and_filtered(&conn, &oracle).0, false),
+                        "{stage} {sql}"
+                    );
+                }
+            }
+        };
+        check("loaded");
+        // The expected counts of the first pattern, so a wrong oracle cannot pass.
+        let starts =
+            "SELECT count(*) FROM logs WHERE regexp_like(lower(body), '(^|[^a-z0-9])charg')";
+        assert_eq!(count_and_filtered(&conn, starts).0, 6);
+        table
+            .delete(col("body").eq(lit("send_charge timeout")))
+            .expect("delete");
+        check("after a delete");
+        assert_eq!(count_and_filtered(&conn, starts).0, 5);
+    }
+
+    /// Log lines for the word-distance test, in two files, each with a scope: the target's
+    /// spellings and near misses, capitals, words joined by `_`, a non-ASCII letter before and
+    /// after the word, a dotted capital I, the Kelvin sign, and words cut by the tokenizer.
+    fn word_distance_lines() -> Vec<(String, String)> {
+        let cut = MAX_TOKEN_CHARS;
+        let mut lines: Vec<String> = [
+            "Connection refused",
+            "conection reset",
+            "CONNECTIONS dropped",
+            "send_conection failed",
+            "éconnection x",
+            "connectioné y",
+            "İconnection z",
+            "\u{212A}onnection ok",
+            "conn ection split",
+            "disconnected",
+            "nothing here",
+            "connectoin typo",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        lines.push(format!("{}connection after the cut", "x".repeat(cut)));
+        lines.push(format!("{}connection across the cut", "x".repeat(cut - 4)));
+        lines.push(format!("connection{} before the cut", "x".repeat(cut)));
+        lines
+            .into_iter()
+            .enumerate()
+            .map(|(row, line)| (["api", "db", "web"][row % 3].to_string(), line))
+            .collect()
+    }
+
+    /// A distinct over the words of a lowercased text near a target is answered from the
+    /// dictionary, with no unnest, and counts what the unnest counts.
+    #[test]
+    fn a_distinct_over_words_near_a_target_is_answered_from_the_dictionary() {
+        // A `split_by_non_alpha` body and a `keyword` scope over two files of
+        // [`word_distance_lines`].
+        //  - the distinct rows, and the distinct rows by scope, with a word within 1 and 2 edits
+        //    of `connection`, beside a word-start regex too, equal the unnest's (the oracle
+        //    adds `+ 0` to the distance, which the rewrite leaves alone);
+        //  - the rewritten plans unnest nothing and filter nothing above the scan, while a count
+        //    of the words and a grouping by the word keep their unnest;
+        //  - the same after a delete.
+        // This test pins the rewrite and the dictionary's answer against the words of the rows.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("scope", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+            Field::new("raw", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .fts(FtsField::new("body").analyzer("split_by_non_alpha"))
+                    .fts(FtsField::new("scope").analyzer("keyword")),
+            )
+            .expect("create");
+        let lines = word_distance_lines();
+        for half in lines.chunks(lines.len().div_ceil(2)) {
+            let bodies = || {
+                Arc::new(LargeStringArray::from(
+                    half.iter()
+                        .map(|(_, body)| body.as_str())
+                        .collect::<Vec<_>>(),
+                ))
+            };
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(
+                        half.iter()
+                            .map(|(scope, _)| scope.as_str())
+                            .collect::<Vec<_>>(),
+                    )),
+                    bodies(),
+                    bodies(),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let words =
+            "unnest(string_to_array(regexp_replace(lower(body), '[^a-z0-9]+', ' ', 'g'), ' '))";
+        let rows = |sql: &str| -> Vec<String> {
+            let mut out: Vec<String> = conn
+                .query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows())
+                        .map(|i| {
+                            (0..batch.num_columns())
+                                .map(|c| {
+                                    let column =
+                                        cast(batch.column(c), &DataType::Utf8).expect("cast");
+                                    column.as_string::<i32>().value(i).to_owned()
+                                })
+                                .collect::<Vec<_>>()
+                                .join("|")
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let plan_of = |sql: &str| -> String {
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            plan.iter()
+                .flat_map(|batch| {
+                    let lines = batch.column(1).as_string::<i32>();
+                    (0..lines.len())
+                        .map(|i| lines.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let check = |stage: &str| {
+            for max_edits in [1, 2] {
+                for (shape, regex) in [
+                    ("", ""),
+                    (
+                        "body, ",
+                        "regexp_like(lower(body), '(^|[^a-z0-9])conn') AND ",
+                    ),
+                ] {
+                    let query = |distance: &str| {
+                        format!(
+                            "SELECT count(DISTINCT rid) FROM (SELECT _id AS rid, {shape}{words} AS tok \
+                             FROM logs) WHERE {regex}tok <> '' AND {distance} <= {max_edits}"
+                        )
+                    };
+                    let grouped = |distance: &str| {
+                        format!(
+                            "SELECT scope, count(DISTINCT rid) AS cnt FROM (SELECT _id AS rid, scope, \
+                             {shape}{words} AS tok FROM logs) WHERE {regex}tok <> '' AND {distance} <= \
+                             {max_edits} GROUP BY scope"
+                        )
+                    };
+                    for build in [&query as &dyn Fn(&str) -> String, &grouped] {
+                        let sql = build("levenshtein(tok, 'connection')");
+                        let oracle = build("levenshtein(tok, 'connection') + 0");
+                        assert_eq!(rows(&sql), rows(&oracle), "{stage} {sql}");
+                        let plan = plan_of(&sql);
+                        assert!(!plan.contains("UnnestExec"), "{stage} {sql}: {plan}");
+                        assert!(!plan.contains("FilterExec"), "{stage} {sql}: {plan}");
+                        assert!(plan_of(&oracle).contains("UnnestExec"), "{stage} {oracle}");
+                    }
+                }
+            }
+        };
+        check("loaded");
+        // Spellings of the bound, and `raw`, the same text with no index, which the rewritten
+        // filter reads row by row: each rewritten, each counting what its unnest counts.
+        let distinct = |text: &str, condition: &str| {
+            format!(
+                "SELECT count(DISTINCT rid) FROM (SELECT _id AS rid, unnest(string_to_array(\
+                 regexp_replace(lower({text}), '[^a-z0-9]+', ' ', 'g'), ' ')) AS tok FROM logs) \
+                 WHERE tok <> '' AND {condition}"
+            )
+        };
+        for (text, distance, bound) in [
+            ("body", "levenshtein(tok, 'connection')", "< 2"),
+            ("body", "levenshtein(tok, 'connection')", "< 3"),
+            ("body", "levenshtein('connection', tok)", "<= 1"),
+            ("raw", "levenshtein(tok, 'connection')", "<= 1"),
+            ("raw", "levenshtein(tok, 'connection')", "<= 2"),
+        ] {
+            let sql = distinct(text, &format!("{distance} {bound}"));
+            let oracle = distinct(text, &format!("{distance} + 0 {bound}"));
+            assert_eq!(rows(&sql), rows(&oracle), "{sql}");
+            assert!(!plan_of(&sql).contains("UnnestExec"), "{sql}");
+        }
+        // A cast that changes the text is not seen through.
+        let recast = distinct(
+            "CAST(TRY_CAST(body AS BIGINT) AS VARCHAR)",
+            "levenshtein(tok, '7') <= 0",
+        );
+        assert!(plan_of(&recast).contains("UnnestExec"), "{recast}");
+        // A count of the words, and a grouping by the word, depend on every word: no rewrite.
+        for sql in [
+            format!(
+                "SELECT count(*) FROM (SELECT _id AS rid, {words} AS tok FROM logs) \
+                 WHERE tok <> '' AND levenshtein(tok, 'connection') <= 1"
+            ),
+            format!(
+                "SELECT tok, count(DISTINCT rid) FROM (SELECT _id AS rid, {words} AS tok FROM logs) \
+                 WHERE tok <> '' AND levenshtein(tok, 'connection') <= 1 GROUP BY tok"
+            ),
+        ] {
+            assert!(plan_of(&sql).contains("UnnestExec"), "{sql}");
+        }
+        // The expected count for one edit, so a wrong oracle cannot pass: the target and its
+        // one-edit spellings in a word of their own (`connectoin` is a transposition, two
+        // edits), not across or beyond a cut.
+        let one = format!(
+            "SELECT count(DISTINCT rid) FROM (SELECT _id AS rid, {words} AS tok FROM logs) \
+             WHERE tok <> '' AND levenshtein(tok, 'connection') <= 1"
+        );
+        assert_eq!(rows(&one), vec!["8".to_string()]);
+        table
+            .delete(col("body").eq(lit("Connection refused")))
+            .expect("delete");
+        check("after a delete");
+        assert_eq!(rows(&one), vec!["7".to_string()]);
+    }
+
+    /// Files in the limited word-pattern test's table, and rows in each.
+    const LIMITED_FILES: usize = 4;
+    const LIMITED_ROWS: usize = 6;
+
+    /// How many files `sql`'s scan reads, from its plan's file groups.
+    fn scanned_files(conn: &Connection, sql: &str) -> usize {
+        let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+        let mut files = HashSet::new();
+        for batch in &plan {
+            let lines = batch.column(1).as_string::<i32>();
+            for i in 0..lines.len() {
+                for part in lines.value(i).split(['[', ']', ',', ' ']) {
+                    if let Some(at) = part.find(".sf.parquet") {
+                        files.insert(part[..at].to_string());
+                    }
+                }
+            }
+        }
+        files.len()
+    }
+
+    /// A word pattern over a column its scan decodes for every row it returns, under a plain
+    /// `LIMIT` too, is checked over those rows; as a count, or with the column not read, the
+    /// dictionary answers it.
+    #[test]
+    fn a_word_pattern_over_a_column_the_scan_decodes_anyway_is_checked_over_its_rows() {
+        // A `split_by_non_alpha` body and a `keyword` svc, over the lines of
+        // [`word_pattern_lines`], every other one `svc = 'web'`.
+        //  - `SELECT body ... WHERE regexp_like(lower(body), p)` returns the rows the regex
+        //    over the text keeps, through a `FilterExec`;
+        //  - so with a plain `LIMIT`, which returns the same rows; a top-k's rows are the same,
+        //    and as a `count(*)` there is no `FilterExec`;
+        //  - beside `text_match(body, 'charge')`, negated, and beside `svc = 'web'` (exact only
+        //    beside a text conjunct), the rows are the regex's too, the last through a
+        //    `FilterExec` checking both when `svc` is read.
+        // This test pins which plan checks the pattern, and the rows either way.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("svc", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .fts(FtsField::new("body").analyzer("split_by_non_alpha"))
+                    .fts(FtsField::new("svc").analyzer("keyword")),
+            )
+            .expect("create");
+        let lines = word_pattern_lines();
+        let svc: Vec<&str> = (0..lines.len())
+            .map(|row| match row % 2 {
+                0 => "web",
+                _ => "db",
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(LargeStringArray::from(svc)),
+                Arc::new(LargeStringArray::from(
+                    lines.iter().map(String::as_str).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        table.append(&batch, None).expect("append");
+        let bodies = |sql: &str| -> (BTreeSet<String>, bool) {
+            let rows: BTreeSet<String> = conn
+                .query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    let column = cast(batch.column(0), &DataType::Utf8).expect("cast");
+                    let column = column.as_string::<i32>().clone();
+                    (0..column.len())
+                        .map(|i| column.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            let filtered = plan.iter().any(|batch| {
+                let lines = batch.column(1).as_string::<i32>();
+                (0..lines.len()).any(|i| lines.value(i).contains("FilterExec"))
+            });
+            (rows, filtered)
+        };
+        for pattern in WORD_PATTERNS {
+            for (with, oracle) in [
+                (
+                    format!("regexp_like(lower(body), '{pattern}')"),
+                    format!("regexp_like(lower(concat(body, ' ')), '{pattern}')"),
+                ),
+                (
+                    format!(
+                        "text_match(body, 'charge') AND NOT regexp_like(lower(body), '{pattern}')"
+                    ),
+                    format!(
+                        "text_match(body, 'charge') AND NOT regexp_like(lower(concat(body, ' ')), '{pattern}')"
+                    ),
+                ),
+                (
+                    format!("svc = 'web' AND regexp_like(lower(body), '{pattern}')"),
+                    format!("svc = 'web' AND regexp_like(lower(concat(body, ' ')), '{pattern}')"),
+                ),
+            ] {
+                let sql = format!("SELECT body FROM logs WHERE {with}");
+                let (want, _) = bodies(&format!("SELECT body FROM logs WHERE {oracle}"));
+                let (got, _) = bodies(&sql);
+                assert_eq!(got, want, "{sql}");
+            }
+            // `svc` read too: the equality, exact only beside the pattern, is checked with it.
+            let keyed = format!(
+                "SELECT body, svc FROM logs WHERE svc = 'web' AND regexp_like(lower(body), '{pattern}')"
+            );
+            let (want, _) = bodies(&format!(
+                "SELECT body, svc FROM logs WHERE svc = 'web' \
+                 AND regexp_like(lower(concat(body, ' ')), '{pattern}')"
+            ));
+            assert_eq!(bodies(&keyed), (want, true), "{keyed}");
+            let sql = format!("SELECT body FROM logs WHERE regexp_like(lower(body), '{pattern}')");
+            assert!(bodies(&sql).1, "the decoded rows are checked: {sql}");
+            // Under a plain `LIMIT` too; a top-k ranks from the index.
+            let limited = format!("{sql} LIMIT {}", lines.len());
+            assert_eq!(bodies(&limited), bodies(&sql), "{limited}");
+            let ranked = format!("{sql} ORDER BY body LIMIT {}", lines.len());
+            assert_eq!(bodies(&ranked).0, bodies(&sql).0, "{ranked}");
+            // A `LIMIT` short of the matches returns that many of them.
+            let (all, _) = bodies(&sql);
+            if all.len() > 1 {
+                let short = format!("{sql} LIMIT 1");
+                let (got, _) = bodies(&short);
+                assert!(got.len() == 1 && got.is_subset(&all), "{short}: {got:?}");
+            }
+            let counted =
+                format!("SELECT count(*) FROM logs WHERE regexp_like(lower(body), '{pattern}')");
+            assert!(!count_and_filtered(&conn, &counted).1, "{counted}");
+        }
+    }
+
+    /// A word pattern under a plain `LIMIT` scans only the first files whose
+    /// matches reach it.
+    #[test]
+    fn a_limited_word_pattern_scans_only_the_files_its_rows_need() {
+        // Four files of six rows, every other row holding `Charge`.
+        //  - `LIMIT 2` reads the first file alone, and `LIMIT 5` two, every row
+        //    returned matching;
+        //  - after deleting the first file's matches, `LIMIT 2` scans the second alone.
+        // This test pins the limited exact scan's file count and rows.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "body",
+            DataType::LargeUtf8,
+            false,
+        )]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(FtsField::new("body").analyzer("split_by_non_alpha")),
+            )
+            .expect("create");
+        for file in 0..LIMITED_FILES {
+            let bodies: Vec<String> = (0..LIMITED_ROWS)
+                .map(|row| match row % 2 {
+                    0 => format!("Charge {file}-{row} ok"),
+                    _ => format!("refund {file}-{row}"),
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(LargeStringArray::from(
+                    bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                ))],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        // The ids only: a scan returning the text would check the pattern over it instead.
+        let limited = |n: usize| {
+            format!(
+                "SELECT _id FROM logs WHERE regexp_like(lower(body), '(^|[^a-z0-9])charg') LIMIT {n}"
+            )
+        };
+        let ids = |sql: &str| -> Vec<String> {
+            conn.query_sql(sql)
+                .expect("query")
+                .iter()
+                .flat_map(|batch| {
+                    let ids = cast(batch.column(0), &DataType::Utf8).expect("cast");
+                    let ids = ids.as_string::<i32>();
+                    (0..ids.len())
+                        .map(|i| ids.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        // The matching rows' ids, by the regex over the text, which the index does not answer.
+        let matching = || -> HashSet<String> {
+            ids("SELECT _id FROM logs WHERE regexp_like(lower(concat(body, ' ')), '(^|[^a-z0-9])charg')")
+                .into_iter()
+                .collect()
+        };
+        let all_match = |got: &[String]| {
+            let matching = matching();
+            got.iter().all(|id| matching.contains(id))
+        };
+        for (n, files) in [(2, 1), (5, 2)] {
+            let got = ids(&limited(n));
+            assert_eq!((got.len(), all_match(&got)), (n, true), "LIMIT {n}");
+            assert_eq!(scanned_files(&conn, &limited(n)), files, "LIMIT {n}");
+        }
+        for row in (0..LIMITED_ROWS).step_by(2) {
+            table
+                .delete(col("body").eq(lit(format!("Charge 0-{row} ok"))))
+                .expect("delete");
+        }
+        let got = ids(&limited(2));
+        assert_eq!((got.len(), all_match(&got)), (2, true));
+        assert_eq!(
+            scanned_files(&conn, &limited(2)),
+            1,
+            "the first file holds no live match, so only the second is scanned"
+        );
+    }
+
+    /// Files in the moved-conjuncts test's table, and rows in each.
+    const MOVED_FILES: usize = 4;
+    const MOVED_ROWS: usize = 10;
+
+    /// The conjuncts that move with a word pattern checked over the decoded rows are checked
+    /// there too, and still bound the scan.
+    #[test]
+    fn conjuncts_exact_only_beside_a_decoded_word_pattern_are_checked_and_still_prune() {
+        // Four files of ten rows, `seq` 0..9 (range-indexed) in each, every body holding
+        // `charge`, `svc = 'billing'` in the first file only.
+        //  - `SELECT body ... WHERE regexp_like(...) AND seq >= 2` returns the rows of
+        //    `seq >= 2`, as do the `BETWEEN` and `LIKE` spellings and a plain `LIMIT`;
+        //  - `SELECT svc, body ... AND svc = 'billing'` returns the first file's rows and scans
+        //    that file alone.
+        // This test pins that a range or keyword value moved with the pattern is still applied.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("svc", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .fts(FtsField::new("body").analyzer("split_by_non_alpha"))
+                    .fts(FtsField::new("svc").analyzer("keyword"))
+                    .range("seq"),
+            )
+            .expect("create");
+        for file in 0..MOVED_FILES {
+            let seq: Vec<i64> = (0..MOVED_ROWS as i64).collect();
+            let svc = if file == 0 { "billing" } else { "web" };
+            let bodies: Vec<String> = (0..MOVED_ROWS)
+                .map(|row| format!("charge {file}-{row}"))
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(seq)),
+                    Arc::new(LargeStringArray::from(vec![svc; MOVED_ROWS])),
+                    Arc::new(LargeStringArray::from(
+                        bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let count = |sql: &str| -> usize {
+            conn.query_sql(sql)
+                .expect("query")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum()
+        };
+        let regex = "regexp_like(lower(body), '(^|[^a-z0-9])charg')";
+        for (sql, oracle) in [
+            (
+                format!("SELECT body FROM logs WHERE {regex} AND seq >= 2"),
+                "SELECT body FROM logs WHERE seq + 0 >= 2".to_string(),
+            ),
+            (
+                format!("SELECT body FROM logs WHERE {regex} AND seq >= 2 LIMIT 100"),
+                "SELECT body FROM logs WHERE seq + 0 >= 2".to_string(),
+            ),
+            (
+                "SELECT body FROM logs WHERE lower(body) LIKE '%charg%' AND seq BETWEEN 2 AND 4"
+                    .to_string(),
+                "SELECT body FROM logs WHERE seq + 0 BETWEEN 2 AND 4".to_string(),
+            ),
+        ] {
+            assert_eq!(count(&sql), count(&oracle), "{sql}");
+        }
+        let keyed = format!("SELECT svc, body FROM logs WHERE {regex} AND svc = 'billing'");
+        assert_eq!(count(&keyed), MOVED_ROWS, "{keyed}");
+        assert_eq!(scanned_files(&conn, &keyed), 1, "{keyed}");
+    }
+
+    /// Rows in the grouped-count test's table, in two files.
+    const GROUPED_ROWS: usize = 96;
+
+    /// The grouped-count test's row `row`: `(sev, scope, body)`, with NULL and
+    /// empty `sev` values, and `error` in every third body.
+    fn grouped_row(row: usize) -> (Option<&'static str>, Option<&'static str>, String) {
+        let sev = match row % 6 {
+            0 => Some("ERROR"),
+            1 | 2 => Some("INFO"),
+            3 => Some("WARN"),
+            4 => None,
+            _ => Some(""),
+        };
+        let scope = match row % 4 {
+            0 => Some("db"),
+            1 => Some("http"),
+            2 => None,
+            _ => Some("cache"),
+        };
+        let body = match row % 3 {
+            0 => format!("error in step {row}"),
+            _ => format!("ok in step {row}"),
+        };
+        (sev, scope, body)
+    }
+
+    /// `(group, count)` rows of a grouping's batches, the groups' keys first, sorted.
+    fn group_rows(batches: &[RecordBatch]) -> Vec<(Vec<Option<String>>, i64)> {
+        let mut out = Vec::new();
+        for batch in batches {
+            let n = batch.num_columns();
+            let keys: Vec<_> = (0..n - 1)
+                .map(|c| cast(batch.column(c), &DataType::Utf8).expect("cast key"))
+                .collect();
+            let counts = batch
+                .column(n - 1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count");
+            for row in 0..batch.num_rows() {
+                let group = keys
+                    .iter()
+                    .map(|k| {
+                        let k = k.as_string::<i32>();
+                        k.is_valid(row).then(|| k.value(row).to_string())
+                    })
+                    .collect();
+                out.push((group, counts.value(row)));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The groups of the grouped-count test's `rows` under `keep`, keyed by `key`.
+    fn expected_groups(
+        rows: &[usize],
+        keep: impl Fn(usize) -> bool,
+        key: impl Fn(usize) -> Vec<Option<String>>,
+    ) -> Vec<(Vec<Option<String>>, i64)> {
+        let mut counts: BTreeMap<Vec<Option<String>>, i64> = BTreeMap::new();
+        for &row in rows.iter().filter(|&&row| keep(row)) {
+            *counts.entry(key(row)).or_default() += 1;
+        }
+        counts.into_iter().collect()
+    }
+
+    /// Whether `sql`'s plan counts its groups from the postings.
+    fn grouped_from_postings(conn: &Connection, sql: &str) -> bool {
+        conn.query_sql(&format!("EXPLAIN {sql}"))
+            .expect("explain")
+            .iter()
+            .any(|batch| {
+                let lines = batch.column(1).as_string::<i32>();
+                (0..lines.len()).any(|i| lines.value(i).contains("__group_counts"))
+            })
+    }
+
+    /// A grouping of `keyword` columns under a `text_match` is counted from the
+    /// postings, and answers as the rows do.
+    #[test]
+    fn a_grouping_of_keyword_columns_under_a_text_match_is_counted_from_the_postings() {
+        // Two keyword keys with NULL and empty values, a text body, two files.
+        //  - one key, then two, under `text_match(body, 'error')`: the groups the
+        //    rows make, NULL and empty groups included, from the postings;
+        //  - the same after a delete;
+        //  - under a regex the scan does not answer, the scan groups them, still
+        //    right.
+        // This test pins the grouped count from the postings against the rows.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sev", DataType::LargeUtf8, true),
+            Field::new("scope", DataType::LargeUtf8, true),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .fts("body")
+                    .fts(FtsField::new("sev").analyzer("keyword"))
+                    .fts(FtsField::new("scope").analyzer("keyword")),
+            )
+            .expect("create");
+        let all: Vec<usize> = (0..GROUPED_ROWS).collect();
+        for half in all.chunks(GROUPED_ROWS / 2) {
+            let rows: Vec<_> = half.iter().map(|&r| grouped_row(r)).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(
+                        rows.iter().map(|(sev, _, _)| *sev).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(LargeStringArray::from(
+                        rows.iter().map(|(_, scope, _)| *scope).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(LargeStringArray::from(
+                        rows.iter()
+                            .map(|(_, _, body)| body.as_str())
+                            .collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let error = |row: usize| row.is_multiple_of(3);
+        let sev = |row: usize| grouped_row(row).0.map(str::to_string);
+        let scope = |row: usize| grouped_row(row).1.map(str::to_string);
+        let one = "SELECT sev, count(*) FROM logs WHERE text_match(body, 'error') GROUP BY sev";
+        let two = "SELECT sev, scope, count(*) FROM logs WHERE text_match(body, 'error') \
+                   GROUP BY sev, scope";
+        let check = |rows: &[usize]| {
+            for (sql, key) in [
+                (
+                    one,
+                    &(|r| vec![sev(r)]) as &dyn Fn(usize) -> Vec<Option<String>>,
+                ),
+                (two, &|r| vec![sev(r), scope(r)]),
+            ] {
+                assert!(grouped_from_postings(&conn, sql), "{sql}");
+                assert_eq!(
+                    group_rows(&conn.query_sql(sql).expect("grouping")),
+                    expected_groups(rows, error, key),
+                    "{sql}"
+                );
+            }
+        };
+        check(&all);
+        table
+            .delete(col("body").eq(lit("error in step 0")))
+            .expect("delete");
+        let kept: Vec<usize> = all.iter().copied().filter(|&r| r != 0).collect();
+        check(&kept);
+
+        let regex = "SELECT sev, count(*) FROM logs WHERE regexp_like(body, 'error') GROUP BY sev";
+        assert!(!grouped_from_postings(&conn, regex));
+        assert_eq!(
+            group_rows(&conn.query_sql(regex).expect("regex grouping")),
+            expected_groups(&kept, error, |r| vec![sev(r)])
         );
     }
 

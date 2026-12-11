@@ -691,6 +691,15 @@ pub struct FtsReader {
     pub(super) n_docs: u32,
     pub(super) n_terms_total: u32,
     pub(super) dict_range: Range<usize>,
+    /// Where the side dictionary's body lies (CRC stripped), on a blob that has one (see
+    /// [`format::fts::VERSION_V12`]).
+    pub(super) side_dict_range: Option<Range<usize>>,
+    /// Where the term dictionary's key area starts, so its index reads without its blocks; the
+    /// dictionary's end on a blob without a side dictionary.
+    pub(super) dict_keys_at: usize,
+    /// The term dictionary's index, footer and CRC and the side dictionary, read once by the
+    /// first word pattern that needs them. Shared by every view cloned from this reader.
+    pub(super) word_index: Arc<OnceCell<Bytes>>,
     pub(super) postings_range: Range<usize>,
     /// Byte range of the positions region (CRC stripped). Phrase queries
     /// fetch per-term group ranges out of it via
@@ -882,13 +891,15 @@ impl FtsReader {
     }
 
     /// Heap bytes reads have loaded into this reader since it opened: the doc-id map or its kept
-    /// pages, each column's norms and long terms' block tables.
+    /// pages, the word patterns' dictionary index and side dictionary, each column's norms and
+    /// long terms' block tables.
     pub(crate) fn held_bytes(&self) -> usize {
         let doc_map = match self.doc_map.get() {
             Some(DocMap::Permuted(map)) => map.len(),
             _ => self.kept_pages.held_bytes(),
         };
         doc_map
+            + self.word_index.get().map_or(0, Bytes::len)
             + self.block_tables.held_bytes()
             + self
                 .columns
@@ -1106,6 +1117,9 @@ impl FtsReader {
         // being a different version. Reading it costs nothing: the lazy open
         // fetches the directory anyway and starts its span at the trailer.
         let trailer = format::fts::doc_map_len_trailer(version);
+        // From `V12` the trailer also says where the side dictionary and the term dictionary's key
+        // area start, ahead of the map's length.
+        let mut side_at: Option<(usize, usize)> = None;
         let doc_map_len = match trailer {
             0 => match version == format::fts::VERSION_V8 {
                 true => derived_map_len,
@@ -1120,7 +1134,13 @@ impl FtsReader {
                 }
                 let at = doc_lengths_table_offset - n;
                 let bytes = fetch_source_range(&source, at..at + n, "fts/doc-map len")?;
-                let stored = read_u64_le(&bytes);
+                let stored = read_u64_le(&bytes[n - format::fts::DOC_MAP_LEN_TRAILER_BYTES..]);
+                if format::fts::has_side_dictionary(version) {
+                    side_at = Some((
+                        read_u64_le(&bytes[..U64_BYTES]) as usize,
+                        read_u64_le(&bytes[U64_BYTES..2 * U64_BYTES]) as usize,
+                    ));
+                }
                 // The trailer sits between the map's CRC and the directory's,
                 // covered by neither, so it is held to the document count
                 // instead: a map is one id per document plus its CRC, or
@@ -1180,15 +1200,37 @@ impl FtsReader {
         // with its CRC32C). Compute from the surrounding offsets —
         // postings end where the positions region begins, positions end
         // where the doc-id map or the doc-lengths directory begins.
-        let dict_range = dict_offset..postings_offset.saturating_sub(4); // strip CRC
-        let postings_range = postings_offset..postings_end.saturating_sub(4); // strip CRC
-        let positions_range = positions_offset..regions_end.saturating_sub(4); // strip CRC
+        // On a blob with a side dictionary the term dictionary ends where it starts, and the
+        // trailer's two offsets must fall inside the regions they name: the key area inside the
+        // term dictionary, the side dictionary between it and the postings.
+        let dict_end = match side_at {
+            Some((side_offset, keys_at)) => {
+                if side_offset < dict_offset + format::CRC_BYTES
+                    || postings_offset < side_offset + format::CRC_BYTES
+                    || keys_at < dict_offset
+                    || keys_at > side_offset - format::CRC_BYTES
+                {
+                    return Err(FtsError::Read(ReadError::Malformed(format!(
+                        "fts side dictionary at {side_offset} or key area at {keys_at} lies \
+                         outside the dictionaries between {dict_offset} and {postings_offset}"
+                    ))));
+                }
+                side_offset
+            }
+            None => postings_offset,
+        };
+        let dict_range = dict_offset..dict_end.saturating_sub(format::CRC_BYTES); // strip CRC
+        let side_dict_range =
+            side_at.map(|(side_offset, _)| side_offset..postings_offset - format::CRC_BYTES);
+        let dict_keys_at = side_at.map_or(dict_range.end, |(_, keys_at)| keys_at);
+        let postings_range = postings_offset..postings_end.saturating_sub(format::CRC_BYTES); // strip CRC
+        let positions_range = positions_offset..regions_end.saturating_sub(format::CRC_BYTES); // strip CRC
 
         // Verify dictionary CRC32C (4 bytes after the dictionary body).
         if opts.verify_crc {
             let dict_crc_bytes = fetch_source_range(
                 &source,
-                postings_offset.saturating_sub(4)..postings_offset,
+                dict_end.saturating_sub(format::CRC_BYTES)..dict_end,
                 "fts/dict crc",
             )?;
             let dict_crc_expected = read_u32_le(&dict_crc_bytes);
@@ -1202,9 +1244,24 @@ impl FtsReader {
             }
         }
 
+        // Verify the side dictionary's CRC32C, which trails it.
+        if opts.verify_crc
+            && let Some(side) = &side_dict_range
+        {
+            let crc_bytes =
+                fetch_source_range(&source, side.end..postings_offset, "fts/side dict crc")?;
+            let side_bytes = fetch_source_range(&source, side.clone(), "fts/side dict")?;
+            if read_u32_le(&crc_bytes) != crc32c(&side_bytes) {
+                return Err(FtsError::Read(ReadError::ChecksumMismatch {
+                    section: "fts/side dict",
+                    column: String::new(),
+                }));
+            }
+        }
+
         // Verify postings region CRC32C.
         if opts.verify_crc {
-            let postings_crc_pos = postings_end.saturating_sub(4);
+            let postings_crc_pos = postings_end.saturating_sub(format::CRC_BYTES);
             let postings_crc_bytes =
                 fetch_source_range(&source, postings_crc_pos..postings_end, "fts/postings crc")?;
             let postings_crc_expected = read_u32_le(&postings_crc_bytes);
@@ -1224,7 +1281,7 @@ impl FtsReader {
             // The positions region's CRC trails the region, which is the
             // doc-lengths directory only on a blob with no doc-id map;
             // with one, the map sits between them.
-            let crc_pos = regions_end.saturating_sub(4);
+            let crc_pos = regions_end.saturating_sub(format::CRC_BYTES);
             let crc_bytes = fetch_source_range(&source, crc_pos..regions_end, "fts/positions crc")?;
             let crc_expected = read_u32_le(&crc_bytes);
             let pos_bytes = fetch_source_range(&source, positions_range.clone(), "fts/positions")?;
@@ -1448,6 +1505,9 @@ impl FtsReader {
             n_docs,
             n_terms_total,
             dict_range,
+            side_dict_range,
+            dict_keys_at,
+            word_index: Arc::default(),
             postings_range,
             positions_range,
             version,
@@ -3738,7 +3798,8 @@ fn check_version(version: u32) -> Result<(), FtsError> {
         | format::fts::VERSION_V8
         | format::fts::VERSION_V9
         | format::fts::VERSION_V10
-        | format::fts::VERSION_V11 => Ok(()),
+        | format::fts::VERSION_V11
+        | format::fts::VERSION_V12 => Ok(()),
         v if v < VERSION_MIN => Err(FtsError::IndexTooOld { version: v }),
         v => Err(FtsError::Read(ReadError::UnsupportedVersion(format!(
             "fts section version {v}"
@@ -4085,7 +4146,7 @@ mod tests {
         assert!(matches!(err, FtsError::IndexTooOld { .. }), "{err:?}");
 
         let err =
-            FtsReader::open(stamp(format::fts::VERSION_V11 + 1), json).expect_err("a future blob");
+            FtsReader::open(stamp(format::fts::VERSION_V12 + 1), json).expect_err("a future blob");
         assert!(
             matches!(err, FtsError::Read(ReadError::UnsupportedVersion(_))),
             "{err:?}"

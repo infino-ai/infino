@@ -122,6 +122,7 @@ use crate::{
                 Unknown, better_bound, read_requested, strictly_better,
             },
             fts::TermCounts,
+            group_counts::GROUP_COUNTS_COUNT,
             provider::{CountedRange, SupertableProvider},
             range_counts::RangeBucket,
             skip::{ColumnTypeGuard, file_lacks_column},
@@ -675,6 +676,9 @@ fn try_rewrite_wanting(
         return Ok(None);
     };
     if let Some(rewritten) = rewrite_grouped_count_from_value_counts(agg, requests)? {
+        return Ok(Some(rewritten));
+    }
+    if let Some(rewritten) = rewrite_grouped_count_from_postings(agg)? {
         return Ok(Some(rewritten));
     }
     if !agg.group_expr.is_empty() {
@@ -1835,6 +1839,125 @@ fn rewrite_grouped_count_from_value_counts(
         rows,
     )
     .map(Some)
+}
+
+/// Most values of one key a grouping is counted from the postings by: each is a
+/// read of its postings in every superfile. A key with more is grouped by the
+/// scan.
+const GROUP_POSTINGS_MAX_VALUES: usize = 256;
+/// Most groups two keys' values may make for a grouping to be counted from the
+/// postings: each pair is an intersection in every superfile.
+const GROUP_POSTINGS_MAX_PAIRS: usize = 4096;
+/// The name the grouped count from the postings scans its groups under.
+const GROUP_POSTINGS_TABLE: &str = "__group_counts";
+
+/// `GROUP BY k1 [, k2], COUNT(*)` of one or two `keyword` columns over a scan
+/// whose every filter the scan answers exactly, counted from the postings: each
+/// group is the rows the selection and its values share, with no column read
+/// (see [`GroupCounts`](crate::supertable::query::group_counts::GroupCounts)).
+///
+/// ```text
+/// Projection(the aggregate's names)
+///   └─ TableScan(GroupCounts: one row per group)
+/// ```
+///
+/// `None` for any other shape, when there is no filter (the statistics answer
+/// an unfiltered grouping), and when the statistics list no values for a key or
+/// more than [`GROUP_POSTINGS_MAX_VALUES`] (or, for two keys, more than
+/// [`GROUP_POSTINGS_MAX_PAIRS`] pairs): the scan groups those.
+fn rewrite_grouped_count_from_postings(aggregate: &Aggregate) -> DfResult<Option<LogicalPlan>> {
+    let Some(keys) = aggregate
+        .group_expr
+        .iter()
+        .map(|expr| match unaliased(expr) {
+            Expr::Column(column) => Some(column),
+            _ => None,
+        })
+        .collect::<Option<Vec<&Column>>>()
+    else {
+        return Ok(None);
+    };
+    if !(1..=2).contains(&keys.len()) {
+        return Ok(None);
+    }
+    if !matches!(
+        parse_aggregates(&aggregate.aggr_expr).as_deref(),
+        Some([AggKind::CountStar])
+    ) {
+        return Ok(None);
+    }
+    let Some(scan) = peel_unfiltered_scan(aggregate.input.as_ref()) else {
+        return Ok(None);
+    };
+    let Some(provider) = scan
+        .source
+        .downcast_ref::<DefaultTableSource>()
+        .and_then(|source| source.table_provider.downcast_ref::<SupertableProvider>())
+    else {
+        return Ok(None);
+    };
+    if provider.is_segment_restricted()
+        || provider.is_counting()
+        || scan.filters.is_empty()
+        || !provider.answers_exactly(&scan.filters)
+    {
+        return Ok(None);
+    }
+    let manifest = provider.manifest();
+    let mut with_values: Vec<(String, Vec<String>)> = Vec::with_capacity(keys.len());
+    let mut key_fields = Vec::with_capacity(keys.len());
+    for key in &keys {
+        if !is_keyword_column(manifest, &key.name) {
+            return Ok(None);
+        }
+        let Some(counts) = provider.exact_value_counts(&key.name) else {
+            return Ok(None);
+        };
+        let Some(values) = counts
+            .entries()
+            .iter()
+            .map(|(value, _)| match value {
+                ScalarValue::Utf8(Some(s))
+                | ScalarValue::LargeUtf8(Some(s))
+                | ScalarValue::Utf8View(Some(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<String>>>()
+        else {
+            return Ok(None);
+        };
+        if values.len() > GROUP_POSTINGS_MAX_VALUES {
+            return Ok(None);
+        }
+        let Ok(field) = provider.schema().field_with_name(&key.name).cloned() else {
+            return Ok(None);
+        };
+        key_fields.push(field);
+        with_values.push((key.name.clone(), values));
+    }
+    let pairs: usize = with_values
+        .iter()
+        .map(|(_, values)| values.len().max(1))
+        .product();
+    if pairs > GROUP_POSTINGS_MAX_PAIRS {
+        return Ok(None);
+    }
+    let names: Vec<String> = key_fields
+        .iter()
+        .map(|field| field.name().clone())
+        .collect();
+    let table = provider.group_counts_table(with_values, key_fields, scan.filters.clone());
+    let mut columns: Vec<Expr> = names.iter().map(col).collect();
+    columns.push(col(GROUP_COUNTS_COUNT));
+    debug!(keys = names.len(), "grouping counted from the postings");
+    let plan = LogicalPlanBuilder::scan(
+        GROUP_POSTINGS_TABLE,
+        provider_as_source(Arc::new(table) as Arc<dyn TableProvider>),
+        None,
+    )?
+    .project(as_output(&aggregate.schema, columns))?
+    .build()?;
+    Ok(Some(plan))
 }
 
 /// The single grouping column of `aggregate`, under an alias or not (as

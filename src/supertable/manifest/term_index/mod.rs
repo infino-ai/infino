@@ -4701,12 +4701,26 @@ impl TermIndex {
             .collect();
         let mut keep_going = true;
         let budget = FetchBudget::new(self.fetch_budget_bytes, self.requests_at_once);
-        for (base, r) in refs {
+        // The slices the prefix reaches are read together, in order, within the
+        // budget, rather than one after another: a prefix spanning a layer of
+        // each of several levels otherwise waits a round trip per slice. Each
+        // read holds its share of the budget until its slice is visited; the
+        // budget hands its bytes out first come, so the next slice in order
+        // always gets them, and the visit frees them for the reads behind it.
+        let bases: Vec<u32> = refs.iter().map(|(base, _)| *base).collect();
+        let mut reads = Vec::with_capacity(refs.len());
+        for (_, r) in &refs {
+            reads.push(self.whole_slice(&r.content_hash, SliceSpan::of(r).len, &budget));
+        }
+        let mut fetched = stream::iter(reads).buffered(refs.len().max(1));
+        for base in bases {
             if !keep_going {
                 break;
             }
-            let len = SliceSpan::of(&r).len;
-            let (bytes, _decoding) = self.whole_slice(&r.content_hash, len, &budget).await?;
+            let Some(read) = fetched.next().await else {
+                break;
+            };
+            let (bytes, _decoding) = read?;
             let slice = Slice::open(&bytes)?;
             slice.for_each_prefix(&key_prefix, |k, mut run| {
                 for p in &mut run {
@@ -5169,6 +5183,10 @@ mod tests {
         assert_eq!(a.len(), b.len(), "the same terms");
         assert_eq!(a, b, "the same postings and entries per term");
     }
+
+    /// Long enough for any prefix scan over a test index; a scan that waits on
+    /// its own budget never finishes.
+    const PREFIX_SCAN_DEADLINE: Duration = Duration::from_secs(30);
 
     /// Threads in the pool the pooled build and merge tests run on: more
     /// than one, so a build's ranges run side by side and a lone writer has
@@ -5955,6 +5973,30 @@ mod tests {
             .await
             .expect("scan");
         assert_eq!(seen, 5, "the visitor can stop the scan");
+
+        // A budget smaller than any slice: the slices are read together, each
+        // holding the whole budget until it is visited, and the scan still
+        // visits every term, in key order, rather than waiting on itself.
+        let tight = TermIndex::new(
+            load_root(storage.as_ref(), &reference).await.expect("load"),
+            String::new(),
+            Arc::clone(&storage),
+            None,
+        )
+        .with_fetch_budget_bytes(1);
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        timeout(
+            PREFIX_SCAN_DEADLINE,
+            tight.for_each_prefix(fid("body"), "ab", |key, _| {
+                keys.push(key.to_vec());
+                true
+            }),
+        )
+        .await
+        .expect("the scan finishes")
+        .expect("scan");
+        assert_eq!(keys.len(), 120, "every term once under a tight budget");
+        assert!(keys.is_sorted(), "slices visited in key order");
 
         // Tamper with the root object: the hash check refuses it.
         let mut bad = reference.clone();

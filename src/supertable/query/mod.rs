@@ -34,6 +34,7 @@ pub(crate) mod fine_graph_store;
 pub mod fts;
 #[cfg(feature = "graph-index")]
 pub mod graph;
+pub(crate) mod group_counts;
 pub(crate) mod heads;
 pub mod hierarchical_iter;
 pub(crate) mod id_order;
@@ -64,6 +65,7 @@ pub(crate) mod value_count_carry;
 pub(crate) mod values_subquery;
 pub mod vector;
 pub(crate) mod widening;
+pub(crate) mod word_distance;
 
 pub use vector::VectorSearchOptions;
 

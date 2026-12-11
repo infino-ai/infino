@@ -60,8 +60,9 @@ use std::{
     time::Instant,
 };
 
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
-use arrow_schema::{DataType, Schema, SchemaRef};
+use arrow::compute::{SortOptions, cast, concat, sort_to_indices};
+use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray, cast::AsArray};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -80,7 +81,7 @@ use datafusion::{
     error::{DataFusionError, Result as DfResult},
     execution::{context::ExecutionProps, object_store::ObjectStoreUrl},
     logical_expr::{
-        Expr, Operator, TableProviderFilterPushDown, TableType,
+        BinaryExpr, Expr, Like, Operator, TableProviderFilterPushDown, TableType,
         utils::{conjunction, split_binary, split_conjunction},
     },
     object_store::path::Path as ObjPath,
@@ -125,8 +126,10 @@ use crate::{
         ReadError, SuperfileReader,
         error::FtsError,
         fts::{
+            fuzzy_word::FuzzyWord,
             reader::{BoolMode, ContainsRows, MatchWork, QueryDict},
             tokenize::{STANDARD_TOKENIZER, Tokenizer, unique_tokens},
+            word_pattern::WordPattern,
         },
         reader::ScanShape,
     },
@@ -141,9 +144,9 @@ use crate::{
         query::{
             SuperfileHit,
             candidate::{
-                CandidatePlan, ExactContains, ExactFilter, ExactText, PoolFile, RangeColumns,
-                Resolved, SelectionGate, TermMemos, exact_filter, exact_range, like_prune_leaves,
-                single_range,
+                CandidatePlan, ExactContains, ExactFilter, ExactText, LeafKind, PoolFile,
+                RangeColumns, Resolved, SelectionGate, TermMemos, exact_filter, exact_range,
+                like_prune_leaves, negation_covered, single_range,
             },
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
@@ -157,8 +160,10 @@ use crate::{
                 metered_exec::MeteredExec,
             },
             fts::{
-                PlanLocations, index_locations_for, memos_from_plan_locations, plan_locations_for,
+                PlanLocations, index_locations_for, memos_from_plan_locations,
+                memos_from_plan_locations_except, plan_locations_for,
             },
+            group_counts::GroupCounts,
             nan_bounds::without_nan_blind_bounds,
             prune::{PruneLeaf, select_superfiles},
             range_counts::{RangeBucket, RangeCounts},
@@ -1192,7 +1197,7 @@ impl SupertableProvider {
         let keyword: Vec<_> = exact
             .leaves()
             .into_iter()
-            .filter(|leaf| leaf.whole && is_keyword_column(manifest, &leaf.column))
+            .filter(|leaf| leaf.whole() && is_keyword_column(manifest, &leaf.column))
             .collect();
         if keyword.is_empty() {
             return Some(exact);
@@ -1235,6 +1240,252 @@ impl SupertableProvider {
         Some(exact.read_without_positions(&|column| positional.contains(column)))
     }
 
+    /// Each of `filters` (the conjuncts of one `WHERE`) as [`Self::exact_conjunct`]
+    /// reads it, and beside it:
+    ///  - a `NOT` of an exact tree, as an exact conjunct when a positive exact
+    ///    conjunct covers its column ([`negation_covered`]): the scan then
+    ///    subtracts its rows;
+    ///  - a `keyword` equality or `IN` list [`Self::exact_filter`] leaves to the
+    ///    row filter (a common value, or one the statistics count), as an exact
+    ///    conjunct when a positive exact conjunct on a column that is not
+    ///    `keyword` bounds the selection. Alone, a common value's postings cost
+    ///    more than one pass over its column; under another conjunct the scan
+    ///    needs only the rows that conjunct keeps, and a selection made exactly
+    ///    keeps the scan's count, top-k and limit answers from the index.
+    ///
+    /// The one classification
+    /// [`supports_filters_pushdown`](TableProvider::supports_filters_pushdown)
+    /// and [`scan`](TableProvider::scan) share.
+    fn exact_conjuncts<'e>(
+        &self,
+        filters: impl IntoIterator<Item = &'e Expr>,
+        fts_cols: &HashSet<&str>,
+    ) -> Vec<Option<(ExactFilter, bool)>> {
+        let filters: Vec<&Expr> = filters.into_iter().collect();
+        let mut out: Vec<Option<(ExactFilter, bool)>> = filters
+            .iter()
+            .map(|filter| self.exact_conjunct(filter, fts_cols))
+            .collect();
+        let negated: Vec<(usize, ExactFilter)> = filters
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| out[*at].is_none())
+            .filter_map(|(at, filter)| {
+                let inner = negated_inner(filter)?;
+                match self.exact_conjunct(&inner, fts_cols)? {
+                    (tree, true) => Some((at, tree)),
+                    (_, false) => None,
+                }
+            })
+            .collect();
+        let positives: Vec<ExactFilter> = out
+            .iter()
+            .flatten()
+            .filter(|(_, exact)| *exact)
+            .map(|(tree, _)| tree.clone())
+            .collect();
+        let positives: Vec<&ExactFilter> = positives.iter().collect();
+        let bounded_by_text = positives.iter().any(|tree| {
+            let columns = tree.columns();
+            !columns.is_empty()
+                && columns
+                    .iter()
+                    .all(|column| !is_keyword_column(&self.manifest, column))
+        });
+        for (at, tree) in negated {
+            if negation_covered(&tree, &positives) {
+                out[at] = Some((ExactFilter::Not(Box::new(tree)), true));
+            }
+        }
+        if bounded_by_text {
+            let manifest = &self.manifest;
+            for (at, filter) in filters.iter().enumerate() {
+                if out[at].is_some() {
+                    continue;
+                }
+                let keyword =
+                    exact_filter(filter, fts_cols, &|col| manifest.try_fts_tokenizer_for(col))
+                        .filter(|tree| {
+                            let leaves = tree.leaves();
+                            !leaves.is_empty()
+                                && tree.texts().is_empty()
+                                && leaves.iter().all(|leaf| {
+                                    leaf.whole() && is_keyword_column(manifest, &leaf.column)
+                                })
+                        });
+                if let Some(tree) = keyword {
+                    out[at] = Some((tree, true));
+                }
+            }
+        }
+        out
+    }
+
+    /// A scan of no file: one partition of no rows, in `projection`'s schema, so `COUNT(*)` is 0
+    /// and a `SELECT` has the right empty shape. DataFusion checks the physical schema against
+    /// the logical one, so the projection is kept, a `COUNT(*)`'s of no column included.
+    fn empty_scan(&self, projection: Option<&Vec<usize>>) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let projected = match projection {
+            // DataFusion projects only columns this table has.
+            Some(indices) => Arc::new(self.schema.project(indices).map_err(QueryError::internal)?),
+            None => Arc::clone(&self.schema),
+        };
+        Ok(Arc::new(EmptyExec::new(projected)))
+    }
+
+    /// The conjuncts of `filters` this scan checks over its decoded rows rather than from the
+    /// index, when it reads `projection` for every row it returns: no top-k or named rows. Under
+    /// a plain `LIMIT` those rows are the first the check keeps, read in order until there are
+    /// enough. `None` when there are none.
+    ///
+    /// They are the exact conjuncts whose every leaf is a word pattern (`regexp_like` over the
+    /// lowercased text, see [`WordPattern`]) over a column the scan decodes anyway. The walk
+    /// that answers one reads the whole dictionary, since a match may start inside a term after
+    /// a non-ASCII character or cross a tokenizer cut; it then spares the scan only the pages no
+    /// selected row is on, which a pattern matching in every page leaves none of. In front of
+    /// the scan that read is a round trip it waits for, and its selection, spread over every
+    /// page, decodes slower than the column whole. Checked over the decoded rows, as without the
+    /// index, the conjunct costs the scan nothing it does not already read. An `ILIKE` keeps
+    /// the dictionary: its walk is the one a rare word's scan is spared most by.
+    ///
+    /// A conjunct is exact only beside others (a `NOT` beside the positive conjunct it
+    /// subtracts from, a `keyword` equality beside a text one, a range beside any text
+    /// conjunct), so one whose reading changes once these leave is checked over the rows too:
+    /// DataFusion was told the scan answers it, and checking a conjunct the index also applied
+    /// is only redundant. When one of those reads a column the scan does not decode, the index
+    /// keeps them all.
+    ///
+    /// A plain `LIMIT` reads its column for every row it returns too, and stops at the first
+    /// rows the check over them keeps, as the row filter under a `LIMIT` does; a top-k ranks
+    /// rows it then reads only some of, which the index serves.
+    fn decoded_conjuncts(
+        &self,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+    ) -> Option<DecodedConjuncts> {
+        if self.top_k.is_some() || self.read_rows.is_some() || self.count_range.is_some() {
+            return None;
+        }
+        let decoded = |column: &str| match projection {
+            Some(indices) => indices
+                .iter()
+                .filter_map(|i| self.schema.fields().get(*i))
+                .any(|field| field.name() == column),
+            None => true,
+        };
+        let fts_cols = self.fts_cols_set();
+        let before = self.exact_conjuncts(filters, &fts_cols);
+        let walked: Vec<usize> = before
+            .iter()
+            .enumerate()
+            .filter_map(|(at, conjunct)| {
+                let (tree, true) = conjunct.as_ref()? else {
+                    return None;
+                };
+                let leaves = tree.leaves();
+                (!leaves.is_empty()
+                    && tree.texts().is_empty()
+                    && leaves
+                        .iter()
+                        .all(|leaf| leaf.kind == LeafKind::Words && decoded(&leaf.column)))
+                .then_some(at)
+            })
+            .collect();
+        if walked.is_empty() {
+            return None;
+        }
+        let rest: Vec<(usize, &Expr)> = filters
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| !walked.contains(at))
+            .collect();
+        let after = self.exact_conjuncts(rest.iter().map(|(_, filter)| *filter), &fts_cols);
+        // A range is exact only beside a text conjunct (`exact_ranges`), which may be the
+        // walked one alone.
+        let ranges_before = self.exact_ranges(filters, before.iter().any(Option::is_some));
+        let ranges_after = self.exact_ranges(
+            rest.iter().map(|(_, filter)| *filter),
+            after.iter().any(Option::is_some),
+        );
+        let mut moved = walked.clone();
+        for (((at, _), now), range_now) in rest.iter().zip(after).zip(ranges_after) {
+            let was = before[*at].as_ref().map(|(_, exact)| *exact);
+            let is = now.as_ref().map(|(_, exact)| *exact);
+            let text_changed = was == Some(true) && is != Some(true);
+            let range_changed =
+                was.is_none() && ranges_before[*at].is_some() && range_now.is_none();
+            if text_changed || range_changed {
+                moved.push(*at);
+            }
+        }
+        // DataFusion reads no column for a conjunct it was told the scan answers, so one whose
+        // columns the scan does not decode stays with the index, and the walk with it.
+        let all_decoded = moved.iter().all(|&at| {
+            filters[at]
+                .column_refs()
+                .iter()
+                .all(|column| decoded(&column.name))
+        });
+        if !all_decoded {
+            return None;
+        }
+        moved.sort_unstable();
+        Some(DecodedConjuncts { walked, moved })
+    }
+
+    /// `filters` (the conjuncts of one `WHERE`) split as the scan reads them: the
+    /// ones it answers exactly, compiled into one [`ExactCheck`], and the ones
+    /// the index only bounds, which DataFusion checks again above the scan.
+    fn exact_selection(&self, filters: &[Expr]) -> DfResult<ExactSelection> {
+        let fts_cols = self.fts_cols_set();
+        let mut exact_filters: Vec<Expr> = Vec::new();
+        let mut exact_conjuncts: Vec<ExactFilter> = Vec::new();
+        let mut bounded: Vec<Expr> = Vec::new();
+        let mut every_exact = true;
+        let text: Vec<Option<(ExactFilter, bool)>> = self.exact_conjuncts(filters, &fts_cols);
+        let ranges = self.exact_ranges(filters.iter(), text.iter().any(Option::is_some));
+        let mut exact_ranges = Vec::new();
+        for ((filter, text), range) in filters.iter().zip(text).zip(ranges) {
+            match (text, range) {
+                (Some((exact, is_exact)), _) => {
+                    every_exact &= is_exact;
+                    exact_filters.push(filter.clone());
+                    exact_conjuncts.push(exact);
+                }
+                (None, Some(range)) => {
+                    exact_filters.push(filter.clone());
+                    exact_ranges.push(range);
+                }
+                (None, None) => bounded.push(filter.clone()),
+            }
+        }
+        let check =
+            ExactCheck::compile(&exact_filters, exact_conjuncts, exact_ranges, &self.schema)?;
+        Ok(ExactSelection {
+            check,
+            bounded,
+            every_exact,
+        })
+    }
+
+    /// Where the term index says each of `terms`' postings sit in `survivors`,
+    /// by column, so a superfile reads them from its postings rather than
+    /// through its dictionary.
+    async fn located_terms(
+        &self,
+        terms: Vec<(String, Vec<String>)>,
+        survivors: &[Arc<SuperfileEntry>],
+    ) -> DfResult<PlanLocations> {
+        // Each column's lookups at once: they read different slices of the index.
+        let located = try_join_all(terms.into_iter().map(|(column, terms)| async move {
+            let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
+            let at = index_locations_for(&self.manifest, &column, &refs, survivors).await?;
+            Ok::<_, DataFusionError>((column, at))
+        }))
+        .await?;
+        Ok(located.into_iter().collect())
+    }
+
     fn positional_columns(&self) -> HashSet<String> {
         self.manifest
             .fts_configs()
@@ -1266,7 +1517,7 @@ impl SupertableProvider {
             .collect();
         for leaf in exact.iter().flat_map(ExactFilter::leaves) {
             let key = (leaf.column.clone(), leaf.needle.clone());
-            if !leaf.whole
+            if !leaf.whole()
                 || !is_keyword_column(manifest, &leaf.column)
                 || self.value_frequencies.contains_key(&key)
             {
@@ -1467,22 +1718,43 @@ impl SupertableProvider {
                 return Ok((rows, work));
             }
         }
-        // Each column's distinct needles, in first-seen order: those that must be an indexed term
-        // (`text_match`, keyed `false` so they come first) and those an indexed term must contain
-        // (`ILIKE`).
-        let mut by_column: BTreeMap<(bool, &str), Vec<&str>> = BTreeMap::new();
+        // A `NOT` beside positive conjuncts the index counts at most `gate` rows of here: their rows
+        // first, then those few checked against their text, so the negated terms' postings, as
+        // long as a common term's, are never read.
+        if bound.is_none()
+            && let Some(positives) = check.without_negations()
+            && check
+                .positive_bound(&|column, term| memo_df(memos, column, term))
+                .is_some_and(|rows| rows <= gate)
+        {
+            let (rows, positive_work) = Box::pin(self.exact_rows(
+                reader, &positives, memos, None, gate, tombstones, batch_size, None,
+            ))
+            .await?;
+            work.merge(positive_work);
+            let candidates = &rows - tombstones;
+            let verified = check
+                .rows_holding(&self.manifest, reader, &candidates, batch_size)
+                .await?;
+            self.count_rows_checked(candidates.len(), verified.len());
+            return Ok((verified, work));
+        }
+        // Each column's distinct needles of each kind, in first-seen order: those that must be an
+        // indexed term (`text_match`, first), those an indexed term must contain (`ILIKE`), and the
+        // word patterns an indexed term must match (`regexp_like`).
+        let mut by_column: BTreeMap<(LeafKind, &str), Vec<&str>> = BTreeMap::new();
         for leaf in check.filter.leaves() {
             let needles = by_column
-                .entry((!leaf.whole, leaf.column.as_str()))
+                .entry((leaf.kind, leaf.column.as_str()))
                 .or_default();
             if !needles.contains(&leaf.needle.as_str()) {
                 needles.push(&leaf.needle);
             }
         }
         let budget = &self.manifest.options.connection_memory_budget;
-        let mut leaf_rows: HashMap<(&str, &str, bool), ContainsRows> = HashMap::new();
-        for ((ilike, column), needles) in by_column {
-            let whole = !ilike;
+        let mut leaf_rows: HashMap<(&str, &str, LeafKind), ContainsRows> = HashMap::new();
+        for ((kind, column), needles) in by_column {
+            let whole = kind == LeafKind::Term;
             // The file's label for the column, its old name after a rename.
             let file_column = reader.fts_label(self.manifest.field_id(column), column);
             let read = match file_column {
@@ -1502,11 +1774,55 @@ impl SupertableProvider {
                         )
                         .await
                 }
-                Some(file_column) => {
+                Some(file_column) if kind == LeafKind::Contains => {
                     // The `ILIKE` walk reads its own copy; the shared one is not held through it.
                     dict.give_back();
                     reader
                         .contains_rows(file_column, &needles, Some(pool), Some(budget))
+                        .await
+                }
+                Some(file_column) if kind == LeafKind::Fuzzy => {
+                    // Each needle is a fuzzy word's canonical spelling, which parses.
+                    let fuzzy = needles
+                        .iter()
+                        .map(|needle| {
+                            FuzzyWord::parse(needle).ok_or_else(|| {
+                                DataFusionError::Internal(format!(
+                                    "exact rows: {needle:?} is not a fuzzy word"
+                                ))
+                            })
+                        })
+                        .collect::<DfResult<Vec<_>>>()?;
+                    dict.give_back();
+                    reader
+                        .fuzzy_rows(
+                            file_column,
+                            &fuzzy.iter().collect::<Vec<_>>(),
+                            Some(pool),
+                            Some(budget),
+                        )
+                        .await
+                }
+                Some(file_column) => {
+                    // Each needle is a word pattern's canonical spelling, which parses.
+                    let patterns = needles
+                        .iter()
+                        .map(|needle| {
+                            WordPattern::parse(needle).ok_or_else(|| {
+                                DataFusionError::Internal(format!(
+                                    "exact rows: {needle:?} is not a word pattern"
+                                ))
+                            })
+                        })
+                        .collect::<DfResult<Vec<_>>>()?;
+                    dict.give_back();
+                    reader
+                        .word_rows(
+                            file_column,
+                            &patterns.iter().collect::<Vec<_>>(),
+                            Some(pool),
+                            Some(budget),
+                        )
                         .await
                 }
             };
@@ -1536,7 +1852,7 @@ impl SupertableProvider {
             leaf_rows.extend(
                 needles
                     .into_iter()
-                    .map(|needle| (column, needle, whole))
+                    .map(|needle| (column, needle, kind))
                     .zip(rows),
             );
         }
@@ -1602,17 +1918,20 @@ impl SupertableProvider {
                         )));
                     }
                     work.merge(term_work);
-                    let superset = text.superset().rows(
-                        &|leaf| {
-                            terms
-                                .iter()
-                                .zip(&rows)
-                                .find(|(term, _)| **term == leaf.needle)
-                                .map(|(_, rows)| rows.clone())
-                                .unwrap_or_default()
-                        },
-                        &|_| ContainsRows::default(),
-                    );
+                    let superset = text
+                        .superset()
+                        .rows(
+                            &|leaf| {
+                                terms
+                                    .iter()
+                                    .zip(&rows)
+                                    .find(|(term, _)| **term == leaf.needle)
+                                    .map(|(_, rows)| rows.clone())
+                                    .unwrap_or_default()
+                            },
+                            &|_| ContainsRows::default(),
+                        )
+                        .ok_or_else(lone_negation)?;
                     ContainsRows {
                         proven: RoaringBitmap::new(),
                         doubtful: superset.proven | superset.doubtful,
@@ -1628,7 +1947,7 @@ impl SupertableProvider {
         // Every leaf the tree reads has its rows; checked up front so the
         // lookups below cannot miss.
         if let Some(leaf) = check.filter.leaves().into_iter().find(|leaf| {
-            !leaf_rows.contains_key(&(leaf.column.as_str(), leaf.needle.as_str(), leaf.whole))
+            !leaf_rows.contains_key(&(leaf.column.as_str(), leaf.needle.as_str(), leaf.kind))
         }) {
             return Err(DataFusionError::Internal(format!(
                 "exact rows of column {:?}: no result for needle {:?}",
@@ -1646,21 +1965,24 @@ impl SupertableProvider {
                 text.column
             )));
         }
-        let mut rows = check.filter.rows(
-            &|leaf| {
-                leaf_rows
-                    .get(&(leaf.column.as_str(), leaf.needle.as_str(), leaf.whole))
-                    .cloned()
-                    .unwrap_or_default()
-            },
-            &|text| {
-                text_rows
-                    .iter()
-                    .find(|(seen, _)| *seen == text)
-                    .map(|(_, rows)| rows.clone())
-                    .unwrap_or_default()
-            },
-        );
+        let mut rows = check
+            .filter
+            .rows(
+                &|leaf| {
+                    leaf_rows
+                        .get(&(leaf.column.as_str(), leaf.needle.as_str(), leaf.kind))
+                        .cloned()
+                        .unwrap_or_default()
+                },
+                &|text| {
+                    text_rows
+                        .iter()
+                        .find(|(seen, _)| *seen == text)
+                        .map(|(_, rows)| rows.clone())
+                        .unwrap_or_default()
+                },
+            )
+            .ok_or_else(lone_negation)?;
         // The range conjuncts, from the range index: its rows are exactly
         // the interval's. A superfile without the index has its rows
         // checked against their values instead, with the rest below.
@@ -1716,23 +2038,7 @@ impl SupertableProvider {
         now: Instant,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let (total, unindexed) = self.range_index_count(survivors, range, now).await?;
-        // Rows with no columns, in batches of the session's size: `COUNT(*)`
-        // counts each batch's rows, and a constant it evaluates per row is
-        // never wider than a batch.
-        let schema = Arc::new(Schema::empty());
-        let batch_size = state.config().batch_size().max(1) as u64;
-        let batches = (0..total.div_ceil(batch_size))
-            .map(|b| {
-                let rows = (total - b * batch_size).min(batch_size) as usize;
-                RecordBatch::try_new_with_options(
-                    Arc::clone(&schema),
-                    vec![],
-                    &RecordBatchOptions::new().with_row_count(Some(rows)),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let counted: Arc<dyn ExecutionPlan> =
-            MemorySourceConfig::try_new_exec(&[batches], schema, None)?;
+        let counted = columnless_rows(total, state.config().batch_size())?;
         if unindexed.is_empty() {
             return Ok(counted);
         }
@@ -1805,10 +2111,231 @@ impl SupertableProvider {
         Ok((live, HashSet::new()))
     }
 
+    /// The groups of `keys`' values over the rows `filters` hold, counted from the
+    /// postings, over this provider's snapshot (see [`GroupCounts`]).
+    pub(crate) fn group_counts_table(
+        &self,
+        keys: Vec<(String, Vec<String>)>,
+        key_fields: Vec<Field>,
+        filters: Vec<Expr>,
+    ) -> GroupCounts {
+        GroupCounts::new(self.sibling(), keys, key_fields, filters)
+    }
+
     /// A row of range counts, one per bucket, over this provider's snapshot
     /// (see [`RangeCounts`]).
     pub(crate) fn range_counts(&self, buckets: Vec<RangeBucket>) -> RangeCounts {
         RangeCounts::new(self.sibling(), buckets)
+    }
+
+    /// Whether the scan answers every one of `filters` exactly, and there is one:
+    /// it then keeps no filter above it, and its rows are the selection's.
+    pub(crate) fn answers_exactly(&self, filters: &[Expr]) -> bool {
+        self.exact_selection(filters).is_ok_and(|selection| {
+            selection.check.is_some() && selection.bounded.is_empty() && selection.every_exact
+        })
+    }
+
+    /// Per group of `keys`' values, the live rows `filters` hold, every conjunct of
+    /// which the scan answers exactly ([`Self::answers_exactly`]): `GROUP BY keys,
+    /// COUNT(*)` over them. Each key is a `keyword` column, with `values` its
+    /// values as the statistics list them (see the covered-aggregate rewrite).
+    ///
+    /// In each superfile, the selection's rows less its deleted ones, and each
+    /// value's rows from its postings: a group's count is the rows the selection
+    /// and its values share, with no column read. A row in no group (a NULL, or a
+    /// value the statistics do not list) has its keys read and is counted by
+    /// them, as is every row of a superfile with no `keyword` postings for a key.
+    /// Groups no row holds are left out.
+    pub(crate) async fn group_counts(
+        &self,
+        keys: &[(String, Vec<String>)],
+        filters: &[Expr],
+        batch_size: usize,
+    ) -> DfResult<Vec<(Vec<Option<String>>, u64)>> {
+        let plan = self.exact_plan(filters, "a grouped count").await?;
+        // The keys' values are located beside the selection's terms, but their postings are read
+        // only in a file the selection holds rows of.
+        let key_locations = self.located_terms(keys.to_vec(), &plan.survivors).await?;
+        let key_names: Vec<&str> = keys.iter().map(|(key, _)| key.as_str()).collect();
+        let key_schema = Arc::new(
+            self.schema.project(
+                &key_names
+                    .iter()
+                    .map(|key| self.schema.index_of(key))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )?,
+        );
+        let in_flight = self.manifest.options.superfiles_in_flight;
+        let per_file = try_join_bounded(
+            plan.survivors.iter().cloned().map(|entry| {
+                let (plan, key_locations, key_names, key_schema) =
+                    (&plan, &key_locations, &key_names, &key_schema);
+                async move {
+                    let (reader, rows) = self.exact_file_rows(plan, &entry, batch_size).await?;
+                    let mut counts: HashMap<Vec<Option<String>>, u64> = HashMap::new();
+                    if rows.is_empty() {
+                        return Ok::<_, DataFusionError>(counts);
+                    }
+                    let key_memos = memos_from_plan_locations(
+                        reader.as_ref(),
+                        key_locations,
+                        entry.superfile_id,
+                    )
+                    .await;
+                    let mut grouped = RoaringBitmap::new();
+                    if let Some(value_rows) = self.key_value_rows(&reader, keys, &key_memos).await?
+                    {
+                        group_by_postings(keys, &rows, &value_rows, &mut counts, &mut grouped);
+                    }
+                    let rest = &rows - &grouped;
+                    if !rest.is_empty() {
+                        let batch = take_file_columns(
+                            &self.manifest,
+                            &reader,
+                            rest.iter().collect(),
+                            key_names,
+                            key_schema,
+                            &None,
+                        )
+                        .await?;
+                        count_by_values(&batch, &mut counts)?;
+                    }
+                    Ok(counts)
+                }
+            }),
+            in_flight,
+        )
+        .await?;
+        let mut total: HashMap<Vec<Option<String>>, u64> = HashMap::new();
+        for counts in per_file {
+            for (group, count) in counts {
+                *total.entry(group).or_default() += count;
+            }
+        }
+        Ok(total.into_iter().filter(|(_, count)| *count > 0).collect())
+    }
+
+    /// What every count from the index starts from: the exact selection `filters` make, the
+    /// files that may hold its rows, and where the term index puts its whole terms in them.
+    /// Errors, naming `what`, when the scan does not answer every filter exactly.
+    async fn exact_plan(&self, filters: &[Expr], what: &str) -> DfResult<ExactPlan> {
+        let selection = self.exact_selection(filters)?;
+        let (Some(check), true, true) = (
+            selection.check,
+            selection.bounded.is_empty(),
+            selection.every_exact,
+        ) else {
+            return Err(DataFusionError::Internal(format!(
+                "{what} from the postings over a filter the scan does not answer"
+            )));
+        };
+        let survivors = self.select_survivors(filters).await?;
+        let now = Instant::now();
+        self.prefetch_tombstones(&survivors, now).await;
+        let locations = self.located_terms(check.whole_terms(), &survivors).await?;
+        Ok(ExactPlan {
+            check,
+            survivors,
+            locations,
+            now,
+        })
+    }
+
+    /// `entry`'s reader and the live rows of `plan`'s selection in it, from the index.
+    async fn exact_file_rows(
+        &self,
+        plan: &ExactPlan,
+        entry: &Arc<SuperfileEntry>,
+        batch_size: usize,
+    ) -> DfResult<(Arc<SuperfileReader>, RoaringBitmap)> {
+        let reader = self.scan_reader(entry).await?;
+        let tombstones = self.deleted_rows(entry.superfile_id, plan.now)?;
+        let memos = exact_memos(
+            reader.as_ref(),
+            &plan.locations,
+            entry.superfile_id,
+            &plan.check,
+            pushdown_rows(reader.n_docs()),
+        )
+        .await;
+        let (mut rows, _) = self
+            .exact_rows(
+                &reader,
+                &plan.check,
+                &memos,
+                None,
+                pushdown_rows(reader.n_docs()),
+                &tombstones,
+                batch_size,
+                None,
+            )
+            .await?;
+        rows -= tombstones.as_ref();
+        Ok((reader, rows))
+    }
+
+    /// `COUNT(*)` of the live rows `filters` hold, every conjunct of which the scan answers
+    /// exactly ([`Self::answers_exactly`]): each file's selection from the index, with no
+    /// Parquet read, so no footer page index either.
+    async fn exact_count(&self, filters: &[Expr], batch_size: usize) -> DfResult<u64> {
+        let plan = self.exact_plan(filters, "a count").await?;
+        let in_flight = self.manifest.options.superfiles_in_flight;
+        let per_file = try_join_bounded(
+            plan.survivors.iter().cloned().map(|entry| {
+                let plan = &plan;
+                async move {
+                    let (_, rows) = self.exact_file_rows(plan, &entry, batch_size).await?;
+                    Ok::<_, DataFusionError>(rows.len())
+                }
+            }),
+            in_flight,
+        )
+        .await?;
+        Ok(per_file.into_iter().sum())
+    }
+
+    /// Each key's values' rows in `reader`'s superfile, from its `keyword`
+    /// postings, in the order of `keys` and of each key's values. `None` when a
+    /// key's column has no `keyword` postings there: its rows are read instead.
+    /// A key whose column the superfile does not hold has no rows for any value.
+    async fn key_value_rows(
+        &self,
+        reader: &Arc<SuperfileReader>,
+        keys: &[(String, Vec<String>)],
+        memos: &TermMemos,
+    ) -> DfResult<Option<Vec<Vec<RoaringBitmap>>>> {
+        let dict = QueryDict::with_budget(&self.manifest.options.connection_memory_budget);
+        let mut out = Vec::with_capacity(keys.len());
+        for (key, values) in keys {
+            let Some(file_column) = reader.fts_label(self.manifest.field_id(key), key) else {
+                out.push(vec![RoaringBitmap::new(); values.len()]);
+                continue;
+            };
+            let needles: Vec<&str> = values.iter().map(String::as_str).collect();
+            let read = reader
+                .term_rows(
+                    file_column,
+                    self.whole_term_analyzer(key),
+                    &needles,
+                    memos.get(key).map(Arc::as_ref),
+                    &dict,
+                )
+                .await;
+            match read {
+                Ok((rows, _)) if rows.len() == values.len() => {
+                    out.push(rows.into_iter().map(|rows| rows.proven).collect());
+                }
+                Ok(_) => {
+                    return Err(DataFusionError::Internal(
+                        "grouped count: one result per value".into(),
+                    ));
+                }
+                Err(e) if holds_no_postings(&e) => return Ok(None),
+                Err(e) => return Err(QueryError::from(e).into()),
+            }
+        }
+        Ok(Some(out))
     }
 
     /// Load every part of a manifest whose resident view is incomplete, and
@@ -2351,6 +2878,233 @@ impl SupertableProvider {
             }
         }
         Ok(Ok(rows))
+    }
+
+    /// The first of `survivors`, in order, whose exact rows (`check`'s, less deletes) reach
+    /// `limit`, with those rows: worked out a group of files at a time, so a selection the first
+    /// file fills reads one file. Each later group is sized by the rows the files read so far
+    /// held: [`LIMIT_GROUP_MARGIN`] times the files that rate leaves to read, and at least twice
+    /// the last group. When they held none there is no rate to go by, and every file left is
+    /// read at once: a sparse or empty selection then takes two rounds, not one per doubling.
+    /// Files with no live row of the selection are left out of the files returned.
+    async fn first_exact_holding(
+        &self,
+        mut survivors: Vec<Arc<SuperfileEntry>>,
+        check: &ExactCheck,
+        locations: &PlanLocations,
+        limit: u64,
+        now: Instant,
+        batch_size: usize,
+    ) -> DfResult<(Vec<Arc<SuperfileEntry>>, HashMap<Uuid, RoaringBitmap>)> {
+        let in_flight = self.manifest.options.superfiles_in_flight;
+        let mut rows: HashMap<Uuid, RoaringBitmap> = HashMap::new();
+        let mut live = 0u64;
+        let mut kept = 0;
+        let mut group_files = 1;
+        while live < limit && kept < survivors.len() {
+            let end = (kept + group_files).min(survivors.len());
+            let group = try_join_bounded(
+                survivors[kept..end]
+                    .iter()
+                    .cloned()
+                    .map(|entry| async move {
+                        let reader = self.scan_reader(&entry).await?;
+                        let tombstones = self.deleted_rows(entry.superfile_id, now)?;
+                        let memos = exact_memos(
+                            reader.as_ref(),
+                            locations,
+                            entry.superfile_id,
+                            check,
+                            pushdown_rows(reader.n_docs()),
+                        )
+                        .await;
+                        let (found, _) = self
+                            .exact_rows(
+                                &reader,
+                                check,
+                                &memos,
+                                None,
+                                pushdown_rows(reader.n_docs()),
+                                &tombstones,
+                                batch_size,
+                                Some(limit),
+                            )
+                            .await?;
+                        let held = found
+                            .len()
+                            .saturating_sub(found.intersection_len(&tombstones));
+                        Ok::<_, DataFusionError>((entry.superfile_id, found, held))
+                    }),
+                in_flight,
+            )
+            .await?;
+            for (id, found, held) in group {
+                kept += 1;
+                live = live.saturating_add(held);
+                rows.insert(id, found);
+                if live >= limit {
+                    break;
+                }
+            }
+            group_files = match live {
+                0 => survivors.len() - kept,
+                live => {
+                    let per_file = live.div_ceil(kept as u64);
+                    let left = limit.saturating_sub(live).div_ceil(per_file) as usize;
+                    left.saturating_mul(LIMIT_GROUP_MARGIN)
+                        .max(group_files.saturating_mul(2))
+                }
+            };
+        }
+        survivors.truncate(kept);
+        // A file whose exact rows were all deleted, or that holds none, has nothing to scan: the
+        // scan does not open it.
+        survivors.retain(|entry| {
+            rows.get(&entry.superfile_id).is_some_and(|found| {
+                self.deleted_rows(entry.superfile_id, now)
+                    .map_or(true, |deleted| !found.is_subset(&deleted))
+            })
+        });
+        Ok((survivors, rows))
+    }
+
+    /// The first rows of `hint`'s order among those `filters` select, by file, when the scan
+    /// answers every filter exactly ([`Self::answers_exactly`]) and they select at most
+    /// [`SELECTED_TOP_K_MAX_ROWS`] live rows: the selection from the index, then the sort
+    /// column read for its rows alone, rather than every projected column of every selected
+    /// row. With `hint.ties`, every row tied with the last one is kept too, for the later sort
+    /// keys to choose among. `None` leaves the rows to the scan.
+    ///
+    /// Beside the answer, the live selected rows of each file it worked them out for, which a
+    /// scan it leaves the rows to takes rather than working them out again. Once the files read
+    /// select more than the cap, no file starts its read.
+    async fn selected_top_k_rows(
+        &self,
+        survivors: Vec<Arc<SuperfileEntry>>,
+        filters: &[Expr],
+        hint: &TopKHint,
+        now: Instant,
+        batch_size: usize,
+    ) -> DfResult<(
+        Option<HashMap<Uuid, RoaringBitmap>>,
+        HashMap<Uuid, RoaringBitmap>,
+    )> {
+        if !self.answers_exactly(filters) {
+            return Ok((None, HashMap::new()));
+        }
+        let selection = self.exact_selection(filters)?;
+        let Some(check) = selection.check.as_ref() else {
+            return Ok((None, HashMap::new()));
+        };
+        let locations = self.located_terms(check.whole_terms(), &survivors).await?;
+        let in_flight = self.manifest.options.superfiles_in_flight;
+        let selected_rows = &atomic::AtomicU64::new(0);
+        let selected = try_join_bounded(
+            survivors.into_iter().map(|entry| {
+                let locations = &locations;
+                async move {
+                    if selected_rows.load(atomic::Ordering::Acquire) > SELECTED_TOP_K_MAX_ROWS {
+                        return Ok::<_, DataFusionError>(None);
+                    }
+                    #[cfg(test)]
+                    walk_probe::exact_read(entry.superfile_id);
+                    let reader = self.scan_reader(&entry).await?;
+                    let tombstones = self.deleted_rows(entry.superfile_id, now)?;
+                    let memos = exact_memos(
+                        reader.as_ref(),
+                        locations,
+                        entry.superfile_id,
+                        check,
+                        pushdown_rows(reader.n_docs()),
+                    )
+                    .await;
+                    let (mut rows, _) = self
+                        .exact_rows(
+                            &reader,
+                            check,
+                            &memos,
+                            None,
+                            pushdown_rows(reader.n_docs()),
+                            &tombstones,
+                            batch_size,
+                            None,
+                        )
+                        .await?;
+                    rows -= tombstones.as_ref();
+                    selected_rows.fetch_add(rows.len(), atomic::Ordering::AcqRel);
+                    Ok(Some((entry.superfile_id, reader, rows)))
+                }
+            }),
+            in_flight,
+        )
+        .await?;
+        let read: HashMap<Uuid, RoaringBitmap> = selected
+            .iter()
+            .flatten()
+            .map(|(id, _, rows)| (*id, rows.clone()))
+            .collect();
+        if selected_rows.load(atomic::Ordering::Acquire) > SELECTED_TOP_K_MAX_ROWS {
+            return Ok((None, read));
+        }
+        let selected: Vec<(Uuid, Arc<SuperfileReader>, RoaringBitmap)> =
+            selected.into_iter().flatten().collect();
+        let column = [hint.column.as_str()];
+        let key_schema = Arc::new(
+            self.schema
+                .project(&[self.schema.index_of(&hint.column)?])?,
+        );
+        let keyed = try_join_bounded(
+            selected
+                .into_iter()
+                .filter(|(_, _, rows)| !rows.is_empty())
+                .map(|(id, reader, rows)| {
+                    let (column, key_schema) = (&column, &key_schema);
+                    async move {
+                        let locals: Vec<u32> = rows.iter().collect();
+                        let batch = take_file_columns(
+                            &self.manifest,
+                            &reader,
+                            locals.clone(),
+                            column,
+                            key_schema,
+                            &None,
+                        )
+                        .await?;
+                        Ok::<_, DataFusionError>((id, locals, Arc::clone(batch.column(0))))
+                    }
+                }),
+            in_flight,
+        )
+        .await?;
+        let mut rows: HashMap<Uuid, RoaringBitmap> = HashMap::new();
+        if keyed.is_empty() {
+            return Ok((Some(rows), read));
+        }
+        let arrays: Vec<&dyn Array> = keyed.iter().map(|(_, _, keys)| keys.as_ref()).collect();
+        let keys = concat(&arrays)?;
+        let owners: Vec<(Uuid, u32)> = keyed
+            .iter()
+            .flat_map(|(id, locals, _)| locals.iter().map(move |&local| (*id, local)))
+            .collect();
+        let options = SortOptions {
+            descending: hint.descending,
+            nulls_first: hint.nulls_first,
+        };
+        let order = sort_to_indices(&keys, Some(options), None)?;
+        let mut taken = order.len().min(hint.k);
+        if hint.ties && taken > 0 {
+            let last = ScalarValue::try_from_array(&keys, order.value(taken - 1) as usize)?;
+            while taken < order.len()
+                && ScalarValue::try_from_array(&keys, order.value(taken) as usize)? == last
+            {
+                taken += 1;
+            }
+        }
+        for &at in &order.values()[..taken] {
+            let (id, local) = owners[at as usize];
+            rows.entry(id).or_default().insert(local);
+        }
+        Ok((Some(rows), read))
     }
 
     /// Each survivor's live rows whose key lies in `lo..=hi`, from its range
@@ -2929,6 +3683,97 @@ fn spans_full_domain(min: &ScalarValue, max: &ScalarValue) -> bool {
         && max.distance(min).map(|d| d as u64) == Some(FULL_DOMAIN_ENDPOINT_DISTANCE)
 }
 
+/// The expression `filter` negates, if it is a negation: `NOT e`, or a `NOT LIKE`
+/// or `!~`, which the planner writes for a negated `LIKE` or regex match.
+fn negated_inner(filter: &Expr) -> Option<Expr> {
+    match filter {
+        Expr::Not(inner) => Some(inner.as_ref().clone()),
+        Expr::Like(like) if like.negated => Some(Expr::Like(Like {
+            negated: false,
+            ..like.clone()
+        })),
+        Expr::BinaryExpr(be) if be.op == Operator::RegexNotMatch => {
+            Some(Expr::BinaryExpr(BinaryExpr {
+                op: Operator::RegexMatch,
+                ..be.clone()
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Most live rows a top-k scan's selection may hold for the scan to read their sort column
+/// alone and keep the first rows itself (see [`SupertableProvider::selected_top_k_rows`]):
+/// each is a value read, against the scan's every projected column of every selected row.
+pub(crate) const SELECTED_TOP_K_MAX_ROWS: u64 = 1 << 16;
+
+/// How many times the files a plain `LIMIT`'s selection seems to need, by the rows the files read
+/// so far held, its next group reads: a margin for files that hold fewer.
+const LIMIT_GROUP_MARGIN: usize = 2;
+
+/// Add to `counts` each group of `keys`' values the selection's `rows` hold, from
+/// `value_rows` (each value's rows, as `keys` lists them), and mark the rows
+/// counted in `grouped`. A `keyword` row holds one value per key, so a row falls
+/// in one group at most.
+fn group_by_postings(
+    keys: &[(String, Vec<String>)],
+    rows: &RoaringBitmap,
+    value_rows: &[Vec<RoaringBitmap>],
+    counts: &mut HashMap<Vec<Option<String>>, u64>,
+    grouped: &mut RoaringBitmap,
+) {
+    let mut groups: Vec<(Vec<usize>, RoaringBitmap)> = vec![(Vec::new(), rows.clone())];
+    for values in value_rows {
+        groups = groups
+            .into_iter()
+            .flat_map(|(path, within)| {
+                values.iter().enumerate().filter_map(move |(v, rows)| {
+                    let shared = &within & rows;
+                    (!shared.is_empty()).then(|| {
+                        let mut path = path.clone();
+                        path.push(v);
+                        (path, shared)
+                    })
+                })
+            })
+            .collect();
+    }
+    for (path, shared) in groups {
+        *grouped |= &shared;
+        let group = path
+            .into_iter()
+            .zip(keys)
+            .map(|(v, (_, values))| Some(values[v].clone()))
+            .collect();
+        *counts.entry(group).or_default() += shared.len();
+    }
+}
+
+/// Add to `counts` each row of `batch`, its key columns read, under the group
+/// its keys' values make.
+fn count_by_values(
+    batch: &RecordBatch,
+    counts: &mut HashMap<Vec<Option<String>>, u64>,
+) -> DfResult<()> {
+    let columns: Vec<ArrayRef> = batch
+        .columns()
+        .iter()
+        .map(|column| cast(column, &DataType::Utf8))
+        .collect::<Result<_, _>>()?;
+    let columns: Vec<&StringArray> = columns
+        .iter()
+        .map(|column| column.as_string::<i32>())
+        .collect();
+    for row in 0..batch.num_rows() {
+        let group = columns
+            .iter()
+            .map(|column| column.is_valid(row).then(|| column.value(row).to_string()))
+            .collect();
+        *counts.entry(group).or_default() += 1;
+    }
+    Ok(())
+}
+
 /// One superfile's exact rows and the work that read them, read while its page index loaded.
 type EarlyRows = (RoaringBitmap, MatchWork);
 
@@ -2961,6 +3806,12 @@ fn lacks_positions(e: &ReadError) -> bool {
     matches!(e, ReadError::Fts(f) if matches!(f.as_ref(), FtsError::PositionsUnavailable { .. }))
 }
 
+/// The error for an exact filter holding a `NOT` outside an `AND`, which
+/// [`ExactFilter::rows`] cannot answer: the classification never builds one.
+fn lone_negation() -> DataFusionError {
+    DataFusionError::Internal("an exact filter holds a negation outside an AND".to_owned())
+}
+
 /// Whether `e` says a superfile has no `standard` postings for a column:
 /// no FTS section at all, no index on the column, or one under another
 /// analyzer.
@@ -2973,6 +3824,38 @@ pub(crate) fn holds_no_postings(e: &ReadError) -> bool {
         ),
         _ => false,
     }
+}
+
+/// The conjuncts a scan checks over its decoded rows ([`SupertableProvider::decoded_conjuncts`]),
+/// by position in its filters.
+struct DecodedConjuncts {
+    /// The word patterns a walk would answer: they leave the scan.
+    walked: Vec<usize>,
+    /// Those and the conjuncts exact only beside them, checked above the scan. Each of the
+    /// latter stays in the scan too, as a bound.
+    moved: Vec<usize>,
+}
+
+/// The survivors of an exact scan and where its terms sit in them. See
+/// [`SupertableProvider::exact_plan`].
+struct ExactPlan {
+    check: ExactCheck,
+    survivors: Vec<Arc<SuperfileEntry>>,
+    locations: PlanLocations,
+    /// The one instant every file's deletes are read at.
+    now: Instant,
+}
+
+/// A `WHERE`'s conjuncts as the scan reads them (see
+/// [`SupertableProvider::exact_selection`]).
+struct ExactSelection {
+    /// The conjuncts answered exactly; `None` when there are none.
+    check: Option<ExactCheck>,
+    /// The conjuncts the index only bounds.
+    bounded: Vec<Expr>,
+    /// Whether every exact conjunct is answered whole (none is a phrase read as
+    /// its words on a column without positions).
+    every_exact: bool,
 }
 
 /// A scan's conjuncts the index answers or narrows ([`SupertableProvider::exact_filter`]),
@@ -3043,6 +3926,64 @@ impl ExactCheck {
         }))
     }
 
+    /// This check without its `NOT` conjuncts, still checking rows against the whole predicate;
+    /// `None` when it has none.
+    fn without_negations(&self) -> Option<Self> {
+        let ExactFilter::And(conjuncts) = &self.filter else {
+            return None;
+        };
+        if !conjuncts.iter().any(|c| matches!(c, ExactFilter::Not(_))) {
+            return None;
+        }
+        Some(Self {
+            filter: ExactFilter::And(
+                conjuncts
+                    .iter()
+                    .filter(|c| !matches!(c, ExactFilter::Not(_)))
+                    .cloned()
+                    .collect(),
+            ),
+            ranges: self.ranges.clone(),
+            predicate: self.predicate.clone(),
+            columns: self.columns.clone(),
+            schema: Arc::clone(&self.schema),
+        })
+    }
+
+    /// The whole terms under its `NOT` conjuncts, as `(column, term)`.
+    fn negated_terms(&self) -> HashSet<(&str, &str)> {
+        let ExactFilter::And(conjuncts) = &self.filter else {
+            return HashSet::new();
+        };
+        conjuncts
+            .iter()
+            .filter_map(|c| match c {
+                ExactFilter::Not(negated) => Some(negated.leaves()),
+                _ => None,
+            })
+            .flatten()
+            .filter(|leaf| leaf.whole())
+            .map(|leaf| (leaf.column.as_str(), leaf.needle.as_str()))
+            .collect()
+    }
+
+    /// At most how many rows of one file its positive conjuncts (those not under a `NOT`) hold,
+    /// by `df`, a whole term's document count in that file; `None` when no positive conjunct is
+    /// bounded by those counts, or there is no `NOT`.
+    fn positive_bound(&self, df: &dyn Fn(&str, &str) -> Option<u64>) -> Option<u64> {
+        let ExactFilter::And(conjuncts) = &self.filter else {
+            return None;
+        };
+        if !conjuncts.iter().any(|c| matches!(c, ExactFilter::Not(_))) {
+            return None;
+        }
+        conjuncts
+            .iter()
+            .filter(|c| !matches!(c, ExactFilter::Not(_)))
+            .filter_map(|c| rows_bound(c, df))
+            .min()
+    }
+
     /// The whole-term leaves of a conjunction that is one `OR` of them (or
     /// a single one), in order; `None` for any other shape.
     fn whole_or_leaves(&self) -> Option<Vec<&ExactContains>> {
@@ -3061,16 +4002,16 @@ impl ExactCheck {
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>()?,
-            ExactFilter::And(_) | ExactFilter::Text(_) => return None,
+            ExactFilter::And(_) | ExactFilter::Text(_) | ExactFilter::Not(_) => return None,
         };
-        leaves.iter().all(|leaf| leaf.whole).then_some(leaves)
+        leaves.iter().all(|leaf| leaf.whole()).then_some(leaves)
     }
 
     /// Each column's distinct whole-term needles (a `text_match`'s tokens),
     /// for the term index to locate before the scan.
     fn whole_terms(&self) -> Vec<(String, Vec<String>)> {
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
-        for leaf in self.filter.leaves().into_iter().filter(|leaf| leaf.whole) {
+        for leaf in self.filter.leaves().into_iter().filter(|leaf| leaf.whole()) {
             match out.iter_mut().find(|(column, _)| *column == leaf.column) {
                 Some((_, terms)) if !terms.contains(&leaf.needle) => {
                     terms.push(leaf.needle.clone())
@@ -3229,12 +4170,10 @@ impl TableProvider for SupertableProvider {
             return Ok(vec![TableProviderFilterPushDown::Exact; filters.len()]);
         }
         let fts_cols = self.fts_cols_set();
-        let text: Vec<Option<bool>> = filters
-            .iter()
-            .map(|filter| {
-                self.exact_conjunct(filter, &fts_cols)
-                    .map(|(_, exact)| exact)
-            })
+        let text: Vec<Option<bool>> = self
+            .exact_conjuncts(filters.iter().copied(), &fts_cols)
+            .into_iter()
+            .map(|conjunct| conjunct.map(|(_, exact)| exact))
             .collect();
         let ranges = self.exact_ranges(filters.iter().copied(), text.iter().any(Option::is_some));
         Ok(text
@@ -3309,6 +4248,45 @@ impl TableProvider for SupertableProvider {
                 .scan(state, projection, filters, limit)
                 .await;
         }
+        // The conjuncts a walk would answer over a column the scan decodes for every row anyway
+        // are checked over the decoded rows, above a scan of the rest (see `decoded_conjuncts`).
+        if let Some(DecodedConjuncts { walked, moved }) =
+            self.decoded_conjuncts(projection, filters)
+        {
+            // The scan keeps every conjunct but the walked ones: those that moved with them are
+            // bounds there (a range or keyword value still prunes files) and exact above it.
+            let rest: Vec<Expr> = filters
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| !walked.contains(at))
+                .map(|(_, filter)| filter.clone())
+                .collect();
+            let scanned = self.scan(state, projection, &rest, None).await?;
+            let predicate = moved
+                .iter()
+                .map(|&at| filters[at].clone())
+                .reduce(Expr::and)
+                .map(unqualified)
+                .transpose()?
+                .unwrap_or_else(|| Expr::Literal(ScalarValue::Boolean(Some(true)), None));
+            let df_schema = DFSchema::try_from(scanned.schema())?;
+            let predicate = create_physical_expr(&predicate, &df_schema, state.execution_props())?;
+            return Ok(Arc::new(FilterExec::try_new(predicate, scanned)?));
+        }
+        // A scan reading no column, every conjunct of which the index answers, is a count of its
+        // selection: read from the index, with no Parquet open and no page index.
+        if projection.is_some_and(|indices| indices.is_empty())
+            && limit.is_none()
+            && self.top_k.is_none()
+            && self.read_rows.is_none()
+            && self.count_range.is_none()
+            && self.answers_exactly(filters)
+        {
+            let total = self
+                .exact_count(filters, state.config().batch_size())
+                .await?;
+            return columnless_rows(total, state.config().batch_size());
+        }
         // Superfile selection via the shared two-tier prune (the same
         // path FTS search uses); see `select_survivors`. Survivors go to
         // DataFusion. The span carries both counts, so a trace shows how
@@ -3342,6 +4320,8 @@ impl TableProvider for SupertableProvider {
 
         // A scan feeding `ORDER BY column LIMIT k` opens only the files holding the rows each range
         // index puts first, or the rows the walk finds (see `top_k_rows`). No file, no walk.
+        // The selected rows a top-k worked out for files before leaving the rows to the scan.
+        let mut worked_rows: HashMap<Uuid, RoaringBitmap> = HashMap::new();
         let (top_k_rows, walk_note) = match &self.top_k {
             Some(hint) if !survivor_entries.is_empty() => {
                 self.prefetch_tombstones(&survivor_entries, now).await;
@@ -3352,10 +4332,28 @@ impl TableProvider for SupertableProvider {
                             .await?
                         {
                             Ok(rows) => (Some(rows), Some(Arc::from("top-k walk: answered"))),
-                            Err(cause) => {
-                                let note = format!("top-k walk: fell back, {}", cause.reason());
-                                (None, Some(Arc::<str>::from(note)))
-                            }
+                            Err(cause) => match self
+                                .selected_top_k_rows(
+                                    survivor_entries.clone(),
+                                    filters,
+                                    hint,
+                                    now,
+                                    state.config().batch_size(),
+                                )
+                                .await
+                                .map(|(answer, read)| {
+                                    worked_rows = read;
+                                    answer
+                                })? {
+                                Some(rows) => (
+                                    Some(rows),
+                                    Some(Arc::from("top-k walk: answered from the selection")),
+                                ),
+                                None => {
+                                    let note = format!("top-k walk: fell back, {}", cause.reason());
+                                    (None, Some(Arc::<str>::from(note)))
+                                }
+                            },
                         }
                     }
                     None => (
@@ -3384,14 +4382,7 @@ impl TableProvider for SupertableProvider {
         // DataFusion checks the physical schema against the logical
         // one.
         if survivor_entries.is_empty() {
-            let projected = match projection {
-                // DataFusion projects only columns this table has.
-                Some(indices) => {
-                    Arc::new(self.schema.project(indices).map_err(QueryError::internal)?)
-                }
-                None => Arc::clone(&self.schema),
-            };
-            return Ok(Arc::new(EmptyExec::new(projected)));
+            return self.empty_scan(projection);
         }
 
         // Every surviving superfile's tombstones, before the per-superfile
@@ -3428,34 +4419,11 @@ impl TableProvider for SupertableProvider {
         // (reported `Exact`: DataFusion applies them nowhere else) and the
         // ones the index only bounds.
         let fts_cols = self.fts_cols_set();
-        let mut exact_filters: Vec<Expr> = Vec::new();
-        let mut exact_conjuncts: Vec<ExactFilter> = Vec::new();
-        let mut bounded_filters: Vec<Expr> = Vec::new();
-        // A conjunct the scan only narrows is checked again above it, so the scan
-        // must not stop at the LIMIT.
-        let mut every_exact = true;
-        let text: Vec<Option<(ExactFilter, bool)>> = filters
-            .iter()
-            .map(|filter| self.exact_conjunct(filter, &fts_cols))
-            .collect();
-        let ranges = self.exact_ranges(filters.iter(), text.iter().any(Option::is_some));
-        let mut exact_ranges = Vec::new();
-        for ((filter, text), range) in filters.iter().zip(text).zip(ranges) {
-            match (text, range) {
-                (Some((exact, is_exact)), _) => {
-                    every_exact &= is_exact;
-                    exact_filters.push(filter.clone());
-                    exact_conjuncts.push(exact);
-                }
-                (None, Some(range)) => {
-                    exact_filters.push(filter.clone());
-                    exact_ranges.push(range);
-                }
-                (None, None) => bounded_filters.push(filter.clone()),
-            }
-        }
-        let exact_check =
-            ExactCheck::compile(&exact_filters, exact_conjuncts, exact_ranges, &self.schema)?;
+        let ExactSelection {
+            check: exact_check,
+            bounded: bounded_filters,
+            every_exact,
+        } = self.exact_selection(filters)?;
         let exact_check = exact_check.as_ref();
         // With every conjunct answered exactly, DataFusion keeps no filter
         // above the scan, so its LIMIT is the scan's: any `limit` live rows
@@ -3495,16 +4463,49 @@ impl TableProvider for SupertableProvider {
         // The same for the exact conjuncts' whole terms (`text_match`): each
         // superfile then reads a term's postings from where the index says
         // they are, rather than through its dictionary.
-        let mut exact_locations = PlanLocations::new();
-        if let Some(check) = exact_check {
-            for (column, terms) in check.whole_terms() {
-                let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
-                let located =
-                    index_locations_for(&self.manifest, &column, &refs, &survivor_entries).await?;
-                exact_locations.insert(column, located);
+        let exact_locations = match exact_check {
+            Some(check) => {
+                self.located_terms(check.whole_terms(), &survivor_entries)
+                    .await?
+            }
+            None => PlanLocations::new(),
+        };
+        let exact_locations = &exact_locations;
+        // Under a plain `LIMIT` the exact conjuncts carry, any `limit` live rows
+        // of the selection answer it: only the first files whose exact rows
+        // reach it are scanned, and their rows are worked out once, here. A
+        // walk of every file's dictionary (a word pattern's) or a read of every
+        // file's postings otherwise runs ahead of a scan the first file ends.
+        let (survivor_entries, limit_rows) = match (exact_check, exact_limit) {
+            (Some(check), Some(limit))
+                if top_k_rows.is_none()
+                    && self.read_rows.is_none()
+                    && matches!(*candidate_plan, CandidatePlan::Unbounded) =>
+            {
+                self.first_exact_holding(
+                    survivor_entries,
+                    check,
+                    exact_locations,
+                    limit,
+                    now,
+                    batch_size,
+                )
+                .await?
+            }
+            _ => (survivor_entries, HashMap::new()),
+        };
+        // A `LIMIT` whose selection no file holds a live row of scans nothing.
+        if survivor_entries.is_empty() {
+            return self.empty_scan(projection);
+        }
+        // Rows a top-k that left them to the scan already worked out are taken as they are.
+        let mut limit_rows = limit_rows;
+        if top_k_rows.is_none() {
+            for (id, rows) in worked_rows {
+                limit_rows.entry(id).or_insert(rows);
             }
         }
-        let exact_locations = &exact_locations;
+        let limit_rows = &limit_rows;
 
         // Open every survivor, at most `superfiles_in_flight` at once, so a
         // scan over thousands of files does not hold thousands of opens'
@@ -3549,16 +4550,14 @@ impl TableProvider for SupertableProvider {
                 .instrument(open_span.clone())
                 .await?;
         }
-        // Superfiles answering exact conjuncts at once. Their walks and
-        // unions run on the reader pool, so more in flight than it has
-        // threads only queue there, each holding its fetched postings and
-        // bitsets; what they do hold is charged to the connection budget.
-        // Kept apart from `match_slots`: an exact check holds its slot across
-        // its reads, so sharing would park resident matches behind cold
-        // fetches.
+        // Superfiles answering exact conjuncts are bounded only by the files
+        // in flight, as a count's are: their walks and unions run on the reader
+        // pool, which bounds their CPU, and what they hold is charged to the
+        // connection budget. Most of an exact check is waiting on the store
+        // (the dictionary, then the postings), and a slot held across those
+        // waits would leave the files past the pool's threads to wait a whole
+        // round behind them.
         let reader_pool: &ThreadPool = &self.manifest.options.reader_pool;
-        let exact_slots = Semaphore::new(reader_pool.current_num_threads());
-        let exact_slots = &exact_slots;
         // A selection the exact conjuncts make alone (no other conjunct the
         // index bounds, no top-k, no rows named) needs only each file's
         // reader, which opens without a read when the manifest carries its
@@ -3574,13 +4573,19 @@ impl TableProvider for SupertableProvider {
             let Some(check) = early_exact else {
                 return Ok(None);
             };
-            let _slot = exact_slots
-                .acquire()
-                .await
-                .map_err(|e| DataFusionError::Internal(format!("exact rows slot: {e}")))?;
-            let memos =
-                memos_from_plan_locations(reader.as_ref(), exact_locations, entry.superfile_id)
-                    .await;
+            if let Some(rows) = limit_rows.get(&entry.superfile_id) {
+                return Ok(Some((rows.clone(), MatchWork::default())));
+            }
+            #[cfg(test)]
+            walk_probe::exact_read(entry.superfile_id);
+            let memos = exact_memos(
+                reader.as_ref(),
+                exact_locations,
+                entry.superfile_id,
+                check,
+                pushdown_rows(reader.n_docs()),
+            )
+            .await;
             let tombstones = self.deleted_rows(entry.superfile_id, now)?;
             self.exact_rows(
                 &reader,
@@ -3872,9 +4877,8 @@ impl TableProvider for SupertableProvider {
                         // of the dictionary (see `exact_rows`).
                         let candidates = match exact_check {
                             Some(check) => {
-                                let _slot = exact_slots.acquire().await.map_err(|e| {
-                                    DataFusionError::Internal(format!("exact rows slot: {e}"))
-                                })?;
+                                #[cfg(test)]
+                                walk_probe::exact_read(entry.superfile_id);
                                 let memos = memos_from_plan_locations(
                                     prepared.reader.as_ref(),
                                     exact_locations,
@@ -4585,6 +5589,80 @@ fn selection_access_plan_from_counts(
     plan
 }
 
+/// At most how many rows of a file `filter` holds, by `df` (see [`ExactCheck::positive_bound`]):
+/// a whole term's count, the sum of an `OR`'s, the least of an `AND`'s; `None` when unknown.
+fn rows_bound(filter: &ExactFilter, df: &dyn Fn(&str, &str) -> Option<u64>) -> Option<u64> {
+    match filter {
+        ExactFilter::Contains(leaf) if leaf.whole() => df(&leaf.column, &leaf.needle),
+        ExactFilter::Or(children) => children
+            .iter()
+            .map(|child| rows_bound(child, df))
+            .sum::<Option<u64>>(),
+        ExactFilter::And(children) => children
+            .iter()
+            .filter_map(|child| rows_bound(child, df))
+            .min(),
+        _ => None,
+    }
+}
+
+/// A whole term's document count in the file `memos` describe, when they hold it.
+fn memo_df(memos: &TermMemos, column: &str, term: &str) -> Option<u64> {
+    memos
+        .get(column)
+        .filter(|memo| memo.covers(&[term]))
+        .map(|memo| memo.df(term))
+}
+
+/// The memos `check` reads `superfile`'s exact rows through, from the term index's `locations`.
+/// Where the index counts the positive conjuncts at most `gate` rows there, and a `NOT` conjunct
+/// beside them, the negated terms' postings are not fetched: those few rows are checked against
+/// their text instead (see [`SupertableProvider::exact_rows`]).
+async fn exact_memos(
+    reader: &SuperfileReader,
+    locations: &PlanLocations,
+    superfile: Uuid,
+    check: &ExactCheck,
+    gate: u64,
+) -> TermMemos {
+    let negated = check.negated_terms();
+    let few = !negated.is_empty()
+        && check
+            .positive_bound(&|column, term| locations.get(column)?.held(superfile)?.df(term))
+            .is_some_and(|rows| rows <= gate);
+    match few {
+        true => {
+            #[cfg(test)]
+            walk_probe::negation_skipped(superfile);
+            memos_from_plan_locations_except(reader, locations, superfile, &|column, term| {
+                negated.contains(&(column, term))
+            })
+            .await
+        }
+        false => memos_from_plan_locations(reader, locations, superfile).await,
+    }
+}
+
+/// `total` rows with no columns, in batches of `batch_size`: what a `COUNT(*)` counted from an
+/// index counts. A constant it evaluates per row is never wider than a batch.
+fn columnless_rows(total: u64, batch_size: usize) -> DfResult<Arc<dyn ExecutionPlan>> {
+    let schema = Arc::new(Schema::empty());
+    let batch_size = batch_size.max(1) as u64;
+    let batches = (0..total.div_ceil(batch_size))
+        .map(|b| {
+            let rows = (total - b * batch_size).min(batch_size) as usize;
+            RecordBatch::try_new_with_options(
+                Arc::clone(&schema),
+                vec![],
+                &RecordBatchOptions::new().with_row_count(Some(rows)),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let counted: Arc<dyn ExecutionPlan> =
+        MemorySourceConfig::try_new_exec(&[batches], schema, None)?;
+    Ok(counted)
+}
+
 /// Lower scalar predicates to prune leaves. Each predicate yields a
 /// `Scalar` leaf; additionally, an equality on an FTS-indexed text
 /// column also yields a `TermPresence` leaf so the superfile's term
@@ -5183,6 +6261,8 @@ pub(crate) mod walk_probe {
         walks: usize,
         windows: usize,
         walked: usize,
+        exact_reads: usize,
+        negations_skipped: usize,
     }
 
     static ARMED: Mutex<Option<HashMap<Uuid, Armed>>> = Mutex::new(None);
@@ -5204,6 +6284,26 @@ pub(crate) mod walk_probe {
             .as_mut()?
             .get_mut(&superfile)
             .map(f)
+    }
+
+    /// Count one read of `superfile`'s exact rows, when it is watched.
+    pub(crate) fn exact_read(superfile: Uuid) {
+        watched(superfile, |a| a.exact_reads += 1);
+    }
+
+    /// Count one memo of the watched `superfile` built without its negated terms.
+    pub(crate) fn negation_skipped(superfile: Uuid) {
+        watched(superfile, |a| a.negations_skipped += 1);
+    }
+
+    /// How many memos of the watched `superfile` were built without its negated terms.
+    pub(crate) fn negations_skipped(superfile: Uuid) -> usize {
+        watched(superfile, |a| a.negations_skipped).unwrap_or(0)
+    }
+
+    /// How many times the watched `superfile`'s exact rows were read.
+    pub(crate) fn exact_reads(superfile: Uuid) -> usize {
+        watched(superfile, |a| a.exact_reads).unwrap_or(0)
     }
 
     /// Watch walks over the table holding `superfile`.
@@ -5324,11 +6424,15 @@ pub(crate) mod tests {
 
     use arrow::{
         compute::{filter_record_batch, kernels::cmp::lt},
-        util::display::{ArrayFormatter, FormatOptions},
+        util::{
+            display::{ArrayFormatter, FormatOptions},
+            pretty::pretty_format_batches,
+        },
     };
     use arrow_array::{
         Array, Date32Array, Float32Array, Float64Array, Int64Array, LargeStringArray, RecordBatch,
         RecordBatchIterator, StringArray, TimestampNanosecondArray, TimestampSecondArray,
+        cast::AsArray,
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use datafusion::{
@@ -8999,6 +10103,136 @@ pub(crate) mod tests {
         }
     }
 
+    /// The negation tests' rows, `(title, tag)`: titles holding `error`,
+    /// `cache`, both or neither, and NULLs in both columns, so a negated tag
+    /// meets NULL tags.
+    const NEGATION_ROWS: [(Option<&str>, Option<&str>); 8] = [
+        (Some("error cache miss"), Some("x")),
+        (Some("error timeout"), Some("x")),
+        (Some("error timeout again"), None),
+        (Some("cache warm"), Some("y")),
+        (None, Some("x")),
+        (Some("error late"), Some("y")),
+        (Some("ok"), None),
+        (Some("error cache cold"), None),
+    ];
+
+    /// A table of [`NEGATION_ROWS`], `title` and `tag` full-text indexed, written
+    /// as two files.
+    fn negation_table(dir: &TempDir) -> Supertable {
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, true),
+            Field::new("tag", DataType::LargeUtf8, true),
+        ]));
+        let options = SupertableOptions::new(
+            Arc::clone(&schema),
+            vec![FtsConfig::new("title"), FtsConfig::new("tag")],
+            vec![],
+        )
+        .expect("options")
+        .with_storage(storage);
+        let st = Supertable::create(options).expect("create");
+        for half in NEGATION_ROWS.chunks(NEGATION_ROWS.len() / 2) {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(
+                        half.iter().map(|(title, _)| *title).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(LargeStringArray::from(
+                        half.iter().map(|(_, tag)| *tag).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            let mut w = st.writer().expect("writer");
+            w.append(&batch).expect("append");
+            w.commit().expect("commit");
+        }
+        st
+    }
+
+    /// The one count `sql` answers, and whether its plan keeps a `FilterExec`.
+    fn count_and_filtered(reader: &SupertableReader, sql: &str) -> (i64, bool) {
+        let count = reader.query_sql(sql).expect("count")[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count")
+            .value(0);
+        let plan = reader
+            .query_sql(&format!("EXPLAIN {sql}"))
+            .expect("explain");
+        let filtered = plan.iter().any(|batch| {
+            let lines = batch.column(1).as_string::<i32>();
+            (0..lines.len()).any(|i| lines.value(i).contains("FilterExec"))
+        });
+        (count, filtered)
+    }
+
+    #[test]
+    fn a_negated_text_match_on_the_matched_column_is_answered_from_the_postings() {
+        // `error` and not `cache` on one column, over two files, before and
+        // after a delete.
+        //  - the count is the rows holding one and not the other;
+        //  - the scan answers it whole: no `FilterExec` above it.
+        // This test pins the negation as a postings difference.
+        let dir = TempDir::new().expect("tempdir");
+        let st = negation_table(&dir);
+        let sql = "SELECT count(*) FROM supertable \
+                   WHERE text_match(title, 'error') AND NOT text_match(title, 'cache')";
+        let expected = |rows: &[(Option<&str>, Option<&str>)]| {
+            rows.iter()
+                .filter(|(title, _)| {
+                    title.is_some_and(|t| t.contains("error") && !t.contains("cache"))
+                })
+                .count() as i64
+        };
+        assert_eq!(
+            count_and_filtered(&st.reader().expect("reader"), sql),
+            (expected(&NEGATION_ROWS), false)
+        );
+        st.delete(col("title").eq(lit("error late")))
+            .expect("delete");
+        let kept: Vec<_> = NEGATION_ROWS
+            .into_iter()
+            .filter(|(title, _)| *title != Some("error late"))
+            .collect();
+        assert_eq!(
+            count_and_filtered(&st.reader().expect("reader"), sql),
+            (expected(&kept), false)
+        );
+    }
+
+    #[test]
+    fn a_negated_text_match_on_another_column_is_checked_row_by_row() {
+        // `error` in the title and not `x` in the tag, where some tags are
+        // NULL.
+        //  - a NULL tag makes the negation NULL, so its row is not counted;
+        //  - the negation stays a `FilterExec`: no conjunct proves the tag
+        //    non-NULL.
+        // This test pins that a negation is exact only on a column its partner
+        // proves holds a value.
+        let dir = TempDir::new().expect("tempdir");
+        let st = negation_table(&dir);
+        let expected = NEGATION_ROWS
+            .iter()
+            .filter(|(title, tag)| {
+                title.is_some_and(|t| t.contains("error")) && tag.is_some_and(|t| t != "x")
+            })
+            .count() as i64;
+        assert_eq!(
+            count_and_filtered(
+                &st.reader().expect("reader"),
+                "SELECT count(*) FROM supertable \
+                 WHERE text_match(title, 'error') AND NOT text_match(tag, 'x')"
+            ),
+            (expected, true)
+        );
+    }
+
     /// Rows in the overlap test's file: enough distinct words that its index, and the page index
     /// before it, lie past the tail of the file a manifest entry carries.
     const OVERLAP_TEST_ROWS: usize = 20_000;
@@ -9012,8 +10246,9 @@ pub(crate) mod tests {
         // over storage whose every read is slowed; a count of a `text_match` the dictionary
         // answers exactly.
         //  - the file's page index and its postings are read at once;
-        //  - the count is the matching rows'.
-        // This test pins the overlap: without it the postings wait for the page index.
+        //  - the rows are the matching ones.
+        // This test pins the overlap: without it the postings wait for the page index. (A count
+        // reads no column and so no page index: see the count test below.)
         let storage_dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
@@ -9041,22 +10276,516 @@ pub(crate) mod tests {
         let batches = table
             .reader()
             .expect("reader")
-            .query_sql("SELECT count(*) FROM supertable WHERE text_match(title, 'beta')")
+            .query_sql("SELECT title FROM supertable WHERE text_match(title, 'beta')")
             .expect("sql");
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, OVERLAP_TEST_ROWS / 2);
+        // The file's page index and the term's postings (the manifest carries its open batch)
+        // are in flight together, before the scan reads the column.
+        assert_eq!(
+            slow.max_reads_in_flight_of(SUPERFILE_PATH_FRAGMENT),
+            2,
+            "the page index and the postings are read at once"
+        );
+    }
+
+    /// A count every conjunct of which the index answers reads each file's postings and nothing
+    /// else: no page index, no Parquet scan.
+    #[test]
+    fn an_exact_count_reads_only_the_postings() {
+        // EXACT_IN_FLIGHT_FILES files whose manifest entries carry their open batches, one row
+        // in two holding `beta`, and a few of those deleted; a cold handle over storage whose
+        // every read is slowed.
+        //  - `count(*) ... WHERE text_match(title, 'beta')` is the live matching rows;
+        //  - each file is read once, for the term's postings, all at once;
+        //  - the plan has no Parquet scan.
+        // This test pins the count from the index: without it each file reads its page index too.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        {
+            let table =
+                Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                    .expect("create");
+            let mut writer = table.writer().expect("writer");
+            for file in 0..EXACT_IN_FLIGHT_FILES {
+                let titles: Vec<String> = (0..OVERLAP_TEST_ROWS)
+                    .map(|row| match row % 2 {
+                        0 => format!("beta f{file} w{row}"),
+                        _ => format!("alpha f{file} w{row}"),
+                    })
+                    .collect();
+                let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+                writer.append(&build_title_batch(&titles)).expect("append");
+                writer.commit().expect("commit");
+            }
+            drop(writer);
+            table
+                .delete(col("title").eq(lit("beta f0 w0")))
+                .expect("delete");
+        }
+        let slow = SlowStorage::wrap(Arc::clone(&storage), SCAN_OPEN_READ_DELAY);
+        let table = Supertable::open(
+            default_supertable_options()
+                .with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>),
+        )
+        .expect("open");
+        let reader = table.reader().expect("reader");
+        let sql = "SELECT count(*) FROM supertable WHERE text_match(title, 'beta')";
+        let batches = reader.query_sql(sql).expect("sql");
         let count = batches[0]
             .column(0)
             .as_any()
             .downcast_ref::<Int64Array>()
             .expect("count")
             .value(0);
-        assert_eq!(count as usize, OVERLAP_TEST_ROWS / 2);
-        // Two reads of the file, its page index and the term's postings (the
-        // manifest carries its open batch), and the two in flight together.
-        assert_eq!(slow.reads_of(SUPERFILE_PATH_FRAGMENT), 2);
+        assert_eq!(
+            count as usize,
+            EXACT_IN_FLIGHT_FILES * OVERLAP_TEST_ROWS / 2 - 1
+        );
+        assert_eq!(
+            slow.reads_of(SUPERFILE_PATH_FRAGMENT),
+            EXACT_IN_FLIGHT_FILES
+        );
         assert_eq!(
             slow.max_reads_in_flight_of(SUPERFILE_PATH_FRAGMENT),
+            EXACT_IN_FLIGHT_FILES,
+            "every file's postings are read at once"
+        );
+        let plan = reader
+            .query_sql(&format!("EXPLAIN {sql}"))
+            .expect("explain");
+        let text = pretty_format_batches(&plan).expect("format").to_string();
+        assert!(!text.contains("DataSourceExec"), "{text}");
+    }
+
+    /// A rare term beside the `NOT` of a common one is answered from the rare term's rows checked
+    /// against their text: the common term's postings are not read.
+    #[test]
+    fn a_rare_term_beside_a_common_negation_checks_its_rows_not_the_negations_postings() {
+        // EXACT_IN_FLIGHT_FILES files of `common` in every row and `needle` in a few, some of
+        // those also saying `bad`; one `needle` row deleted.
+        //  - `text_match(title, 'needle') AND NOT text_match(title, 'bad')` returns the live
+        //    `needle` rows without `bad`;
+        //  - so does `NOT text_match(title, 'common')` beside `needle`: none;
+        //  - each file's memo leaves the negated term out.
+        // This test pins the rare positive read first, and its rows checked.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let table =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
+        let title = |file: usize, row: usize| match row % NEEDLE_EVERY {
+            0 if row.is_multiple_of(2 * NEEDLE_EVERY) => {
+                format!("common needle bad f{file} w{row}")
+            }
+            0 => format!("common needle f{file} w{row}"),
+            _ => format!("common f{file} w{row}"),
+        };
+        {
+            let mut writer = table.writer().expect("writer");
+            for file in 0..EXACT_IN_FLIGHT_FILES {
+                let titles: Vec<String> =
+                    (0..OVERLAP_TEST_ROWS).map(|row| title(file, row)).collect();
+                let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+                writer.append(&build_title_batch(&titles)).expect("append");
+                writer.commit().expect("commit");
+            }
+        }
+        let deleted = title(0, NEEDLE_EVERY);
+        table
+            .delete(col("title").eq(lit(deleted.as_str())))
+            .expect("delete");
+        let reader = table.reader().expect("reader");
+        let superfile = reader.manifest().superfiles[0].superfile_id;
+        walk_probe::watch(superfile);
+        let rows_of = |sql: &str| -> BTreeSet<String> {
+            reader
+                .query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|b| {
+                    let column = b.column(0).as_string::<i64>();
+                    (0..column.len())
+                        .map(|i| column.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let want: BTreeSet<String> = (0..EXACT_IN_FLIGHT_FILES)
+            .flat_map(|file| (0..OVERLAP_TEST_ROWS).map(move |row| (file, row)))
+            .map(|(file, row)| title(file, row))
+            .filter(|t| t.contains(" needle ") && !t.contains(" bad ") && *t != deleted)
+            .collect();
+        let got = rows_of(
+            "SELECT title FROM supertable WHERE text_match(title, 'needle') \
+             AND NOT text_match(title, 'bad')",
+        );
+        assert_eq!(got, want);
+        assert_eq!(
+            walk_probe::negations_skipped(superfile),
+            1,
+            "the memo left `bad` out"
+        );
+        let none = rows_of(
+            "SELECT title FROM supertable WHERE text_match(title, 'needle') \
+             AND NOT text_match(title, 'common')",
+        );
+        assert!(none.is_empty(), "{none:?}");
+        assert_eq!(
+            walk_probe::negations_skipped(superfile),
             2,
-            "the page index and the postings are read at once"
+            "the memo left `common` out"
+        );
+    }
+
+    /// The most reads a file in the covered-file test takes: the selection's postings, then its
+    /// keys' postings and their values.
+    const COVERED_FILE_MAX_READS: usize = 3;
+
+    /// A grouped count over a file the term index covers but lists none of the keys' values in
+    /// reads none of its dictionary to learn they are absent.
+    #[test]
+    fn a_file_the_index_covers_without_the_keys_values_reads_no_dictionary_for_them() {
+        // Two files whose bodies all say `error`; the first's `sev` holds `info`, `warn` and
+        // `error`, the second's is NULL in every row; the term index covers both. A cold handle
+        // over storage that records its reads.
+        //  - `sev, count(*) ... WHERE text_match(body, 'error') GROUP BY sev` counts both files'
+        //    rows, the second's under NULL;
+        //  - the second file is read for `error`'s postings and its NULL keys, never for its
+        //    dictionary: the index says it holds no listed value.
+        // This test pins a covered file's absent terms taken from the index.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sev", DataType::LargeUtf8, true),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let options = || {
+            SupertableOptions::new(
+                Arc::clone(&schema),
+                vec![
+                    FtsConfig::new("body"),
+                    FtsConfig::new("sev").analyzer(Analyzer::Keyword),
+                ],
+                vec![],
+            )
+            .expect("options")
+        };
+        let sev = |row: usize| ["info", "warn", "error"][row % 3];
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        {
+            let table =
+                Supertable::create(options().with_storage(Arc::clone(&storage))).expect("create");
+            let mut writer = table.writer().expect("writer");
+            for file in 0..2 {
+                let bodies: Vec<String> = (0..OVERLAP_TEST_ROWS)
+                    .map(|row| format!("error number {file} {row}"))
+                    .collect();
+                let sevs: Vec<Option<&str>> = (0..OVERLAP_TEST_ROWS)
+                    .map(|row| (file == 0).then(|| sev(row)))
+                    .collect();
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(LargeStringArray::from(sevs)),
+                        Arc::new(LargeStringArray::from(
+                            bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                        )),
+                    ],
+                )
+                .expect("batch");
+                writer.append(&batch).expect("append");
+                writer.commit().expect("commit");
+            }
+        }
+        let slow = SlowStorage::wrap(Arc::clone(&storage), Duration::ZERO);
+        let table =
+            Supertable::open(options().with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>))
+                .expect("open");
+        let reader = table.reader().expect("reader");
+        assert!(
+            reader.manifest().term_index_ref().is_some(),
+            "the table has a term index"
+        );
+        let sql =
+            "SELECT sev, count(*) FROM supertable WHERE text_match(body, 'error') GROUP BY sev";
+        let mut counts: BTreeMap<Option<String>, i64> = BTreeMap::new();
+        for batch in reader.query_sql(sql).expect("sql") {
+            let keys = batch.column(0).as_string::<i64>();
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count");
+            for i in 0..batch.num_rows() {
+                let key = (!keys.is_null(i)).then(|| keys.value(i).to_owned());
+                counts.insert(key, values.value(i));
+            }
+        }
+        let mut want: BTreeMap<Option<String>, i64> = BTreeMap::new();
+        for row in 0..OVERLAP_TEST_ROWS {
+            *want.entry(Some(sev(row).to_owned())).or_default() += 1;
+        }
+        want.insert(None, OVERLAP_TEST_ROWS as i64);
+        assert_eq!(counts, want);
+        // Each file: the selection's postings and its keys' postings or values. A file reading
+        // its dictionary for each of the three listed values would take three more.
+        let reads = slow.reads_per_object_of(SUPERFILE_PATH_FRAGMENT);
+        assert_eq!(reads.len(), 2, "{reads:?}");
+        assert!(
+            reads.iter().all(|&n| n <= COVERED_FILE_MAX_READS),
+            "no dictionary read for an absent value: {reads:?}"
+        );
+    }
+
+    /// Files in the sparse `LIMIT` test; only the last holds rows of the filter.
+    const SPARSE_LIMIT_FILES: usize = 8;
+    /// The sparse `LIMIT` test's page.
+    const SPARSE_LIMIT_PAGE: usize = 5;
+
+    /// A plain `LIMIT` over a selection the first file holds no row of reads every other file at
+    /// once, rather than in rounds that double.
+    #[test]
+    fn a_sparse_limited_selection_reads_the_rest_in_one_round() {
+        // SPARSE_LIMIT_FILES files whose manifest entries carry their open batches; only the
+        // last says `beta` in live rows, each other one in two rows, deleted (two, so its
+        // postings sit in the file rather than inline in the index), so every file must be read
+        // for `beta`. A cold handle over storage whose every read is slowed.
+        //  - `... WHERE text_match(title, 'beta') LIMIT 5` returns five `beta` rows;
+        //  - after the first file, the other files are read together.
+        // This test pins the second round's size: by doubling it would be two files.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        {
+            let table =
+                Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                    .expect("create");
+            let mut writer = table.writer().expect("writer");
+            for file in 0..SPARSE_LIMIT_FILES {
+                let titles: Vec<String> = (0..OVERLAP_TEST_ROWS)
+                    .map(|row| match (file + 1 == SPARSE_LIMIT_FILES, row) {
+                        (true, _) => format!("beta w{row}"),
+                        (false, 0 | 1) => format!("beta gone f{file}"),
+                        (false, _) => format!("alpha f{file} w{row}"),
+                    })
+                    .collect();
+                let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+                writer.append(&build_title_batch(&titles)).expect("append");
+                writer.commit().expect("commit");
+            }
+            drop(writer);
+            for file in 0..SPARSE_LIMIT_FILES - 1 {
+                table
+                    .delete(col("title").eq(lit(format!("beta gone f{file}"))))
+                    .expect("delete");
+            }
+        }
+        let slow = SlowStorage::wrap(Arc::clone(&storage), SCAN_OPEN_READ_DELAY);
+        let table = Supertable::open(
+            default_supertable_options()
+                .with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>),
+        )
+        .expect("open");
+        let batches = table
+            .reader()
+            .expect("reader")
+            .query_sql(&format!(
+                "SELECT title FROM supertable WHERE text_match(title, 'beta') LIMIT {SPARSE_LIMIT_PAGE}"
+            ))
+            .expect("sql");
+        let titles: Vec<String> = batches
+            .iter()
+            .flat_map(|b| {
+                let column = b.column(0).as_string::<i64>();
+                (0..column.len())
+                    .map(|i| column.value(i).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(titles.len(), SPARSE_LIMIT_PAGE);
+        assert!(titles.iter().all(|t| t.starts_with("beta ")), "{titles:?}");
+        assert_eq!(
+            slow.max_objects_in_flight_of(SUPERFILE_PATH_FRAGMENT),
+            SPARSE_LIMIT_FILES - 1,
+            "every file after the first is read in one round"
+        );
+    }
+
+    /// Files in the grouped-count read test; only the first holds rows of the filter.
+    const GROUPED_READ_FILES: usize = 3;
+
+    /// A grouped count from the postings reads its keys' postings only in the files the
+    /// selection holds rows of.
+    #[test]
+    fn a_grouped_count_reads_key_postings_only_where_the_selection_has_rows() {
+        // GROUPED_READ_FILES files of a `keyword` sev and a text body, whose manifest entries
+        // carry their open batches; only the first file's bodies say `error`. A cold handle over
+        // storage that records its reads.
+        //  - `sev, count(*) ... WHERE text_match(body, 'error') GROUP BY sev` counts the first
+        //    file's groups, from the postings;
+        //  - a file holding no row of the selection is not read, for the term or its keys'
+        //    postings.
+        // This test pins the keys' postings read after the selection, per file.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sev", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let options = || {
+            SupertableOptions::new(
+                Arc::clone(&schema),
+                vec![
+                    FtsConfig::new("body"),
+                    FtsConfig::new("sev").analyzer(Analyzer::Keyword),
+                ],
+                vec![],
+            )
+            .expect("options")
+        };
+        let sev = |row: usize| ["info", "warn", "error"][row % 3];
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        {
+            let table =
+                Supertable::create(options().with_storage(Arc::clone(&storage))).expect("create");
+            let mut writer = table.writer().expect("writer");
+            for file in 0..GROUPED_READ_FILES {
+                let bodies: Vec<String> = (0..OVERLAP_TEST_ROWS)
+                    .map(|row| match file {
+                        0 => format!("error number {row}"),
+                        _ => format!("fine number {file} {row}"),
+                    })
+                    .collect();
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(LargeStringArray::from(
+                            (0..OVERLAP_TEST_ROWS).map(sev).collect::<Vec<_>>(),
+                        )),
+                        Arc::new(LargeStringArray::from(
+                            bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                        )),
+                    ],
+                )
+                .expect("batch");
+                writer.append(&batch).expect("append");
+                writer.commit().expect("commit");
+            }
+        }
+        let slow = SlowStorage::wrap(Arc::clone(&storage), Duration::ZERO);
+        let table =
+            Supertable::open(options().with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>))
+                .expect("open");
+        let reader = table.reader().expect("reader");
+        let sql =
+            "SELECT sev, count(*) FROM supertable WHERE text_match(body, 'error') GROUP BY sev";
+        let plan = pretty_format_batches(
+            &reader
+                .query_sql(&format!("EXPLAIN {sql}"))
+                .expect("explain"),
+        )
+        .expect("format")
+        .to_string();
+        assert!(
+            plan.contains("__group_counts"),
+            "counted from the postings: {plan}"
+        );
+        // Planning counted the groups already (the count runs as the plan is built). The files
+        // the index lists no `error` in are known to hold no row of the selection, so neither
+        // their postings nor their keys' are read.
+        let planned = slow.reads_per_object_of(SUPERFILE_PATH_FRAGMENT);
+        assert_eq!(
+            planned.len(),
+            1,
+            "a file the selection holds no row of reads no key postings: {planned:?}"
+        );
+        let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+        for batch in reader.query_sql(sql).expect("sql") {
+            let keys = batch.column(0).as_string::<i64>();
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count");
+            for i in 0..batch.num_rows() {
+                counts.insert(keys.value(i).to_owned(), values.value(i));
+            }
+        }
+        let mut want: BTreeMap<String, i64> = BTreeMap::new();
+        for row in 0..OVERLAP_TEST_ROWS {
+            *want.entry(sev(row).to_owned()).or_default() += 1;
+        }
+        assert_eq!(counts, want);
+    }
+
+    /// Files in the test that more files than the reader pool's threads read their exact rows at
+    /// once.
+    const EXACT_IN_FLIGHT_FILES: usize = 3;
+
+    /// One row in this many says `needle` in the negation test: few enough for its rows to be
+    /// checked against their text.
+    const NEEDLE_EVERY: usize = 2_000;
+
+    /// A cold scan that the exact conjuncts select alone, over more files than the reader pool
+    /// has threads, reads every file's postings at once.
+    #[test]
+    fn exact_selections_past_the_pool_threads_read_at_once() {
+        // EXACT_IN_FLIGHT_FILES files whose manifest entries carry their open batches; a cold
+        // handle with a one-thread reader pool over storage whose every read is slowed; the rows of
+        // a `text_match` the dictionary answers exactly.
+        //  - every file's page index and postings are in flight together;
+        //  - the rows are the matching ones.
+        // This test pins exact checks waiting on the store without holding a pool slot: holding
+        // one, the files past the first read their postings one after another.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        {
+            let table =
+                Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                    .expect("create");
+            let mut writer = table.writer().expect("writer");
+            for _ in 0..EXACT_IN_FLIGHT_FILES {
+                let titles: Vec<String> = (0..OVERLAP_TEST_ROWS)
+                    .map(|row| match row % 2 {
+                        0 => format!("beta w{row}"),
+                        _ => format!("alpha w{row}"),
+                    })
+                    .collect();
+                let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+                writer.append(&build_title_batch(&titles)).expect("append");
+                writer.commit().expect("commit");
+            }
+        }
+        let one_thread = Arc::new(
+            ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("pool"),
+        );
+        let slow = SlowStorage::wrap(Arc::clone(&storage), SCAN_OPEN_READ_DELAY);
+        let table = Supertable::open(
+            default_supertable_options()
+                .with_reader_pool(one_thread)
+                .with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>),
+        )
+        .expect("open");
+        let batches = table
+            .reader()
+            .expect("reader")
+            .query_sql("SELECT title FROM supertable WHERE text_match(title, 'beta')")
+            .expect("sql");
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, EXACT_IN_FLIGHT_FILES * OVERLAP_TEST_ROWS / 2);
+        // Each file's page index and the term's postings, all in flight together before the
+        // scan reads the column.
+        assert_eq!(
+            slow.max_reads_in_flight_of(SUPERFILE_PATH_FRAGMENT),
+            2 * EXACT_IN_FLIGHT_FILES,
+            "every file's page index and postings are read at once"
         );
     }
 
@@ -9960,20 +11689,29 @@ pub(crate) mod tests {
     fn a_limit_under_a_filter_sort_or_group_plans_every_file() {
         // 4 files of 100 rows and a `LIMIT` under `WHERE`, `ORDER BY` and `GROUP BY`.
         //  - A `text_match` is pushed down exactly, so the scan gets the limit with it: the first
-        //    file holds 100 rows but only 50 pass `text_match(title, 'even')`.
-        // This test pins that none of them takes the plain-limit path: each plans all 4 files.
+        //    file holds 100 rows but only 50 pass `text_match(title, 'even')`, so the plain-limit
+        //    path, which counts rows, would stop short; the exact selection's own count plans the
+        //    two files its 100 matches need, and every row returned is even.
+        //  - The sort and the grouping plan all 4 files.
+        // This test pins that none of them takes the plain-limit path.
         let dir = TempDir::new().expect("tempdir");
         let reader = seq_table(&dir, 4, 100).reader().expect("reader");
-        for (sql, rows) in [
+        for (sql, rows, files) in [
             (
                 "SELECT seq FROM supertable WHERE text_match(title, 'even') LIMIT 100",
                 100,
+                2,
             ),
-            ("SELECT seq FROM supertable ORDER BY seq LIMIT 10", 10),
-            ("SELECT seq FROM supertable GROUP BY seq LIMIT 10", 10),
+            ("SELECT seq FROM supertable ORDER BY seq LIMIT 10", 10, 4),
+            ("SELECT seq FROM supertable GROUP BY seq LIMIT 10", 10, 4),
         ] {
             assert_eq!(seqs(&reader, sql).len(), rows, "{sql}");
-            assert_eq!(planned_files(&reader, sql), 4, "{sql}");
+            assert_eq!(planned_files(&reader, sql), files, "{sql}");
         }
+        let even = seqs(
+            &reader,
+            "SELECT seq FROM supertable WHERE text_match(title, 'even') LIMIT 100",
+        );
+        assert!(even.iter().all(|s| s % 2 == 0), "{even:?}");
     }
 }

@@ -458,31 +458,33 @@ fn a_first_batch_that_meets_a_plain_limit_opens_no_other_file() {
 }
 
 #[test]
-fn a_first_file_that_gives_no_row_opens_the_gate_when_it_ends() {
+fn a_first_file_the_index_rules_out_is_not_opened_under_a_plain_limit() {
     // `s ILIKE '%r39999%' LIMIT 5` on a full-text column: the one match is in
     // the second superfile, so the index rules out every row of the first.
-    //  - partition 0 gives no batch and ends; the gate opens and partition 1
-    //    finds the row.
-    // This test pins the row and that both files were opened.
+    //  - the row comes back, and the scan opens only the file that holds it.
+    // This test pins the row and the files opened.
     let (_dir, db, _table) = fixture_with(IndexSpec::new().fts("s"));
     let last = 2 * ROWS_PER_APPEND - 1;
     let sql = format!("SELECT n, s FROM t WHERE s ILIKE '%r{last}%' LIMIT {FETCH}");
     assert_eq!(n_values(&db.query_sql(&sql).expect("sql")), vec![last]);
-    assert!(explain(&db, "", &sql).contains(STAGED), "{sql}");
-    assert_eq!(files_opened(&db, &sql), 2, "{sql}");
+    assert_eq!(files_opened(&db, &sql), 1, "{sql}");
 }
 
 #[test]
-fn an_index_answered_where_under_a_plain_limit_is_gathered_in_stages() {
-    // `s ILIKE '%7%' LIMIT 5` on a full-text column.
-    //  - the index picks the rows, so there is no `FilterExec`, and the scan
-    //    still takes no fetch: its gather runs in stages all the same.
-    // This test pins the rows and the plan shape.
+fn an_index_answered_where_under_a_plain_limit_scans_only_the_files_it_needs() {
+    // `s ILIKE '%7%' LIMIT 5` on a full-text column, whose first superfile
+    // holds more than five matches.
+    //  - the index picks the rows, so there is no `FilterExec`;
+    //  - the first file's rows answer the limit, so the scan opens it alone
+    //    and needs no staged gather.
+    // This test pins the rows, the plan shape and the files opened.
     let (_dir, db, _table) = fixture_with(IndexSpec::new().fts("s"));
     let sql = format!("SELECT n, s FROM t WHERE s ILIKE '%{DIGIT}%' LIMIT {FETCH}");
     assert_fetch_of(&db, &sql, &matching(&[]));
     let plan = explain(&db, "", &sql);
-    assert!(plan.contains(STAGED) && plan.contains(GATE), "{plan}");
+    assert!(!plan.contains("FilterExec"), "{plan}");
+    assert!(!plan.contains(STAGED), "{plan}");
+    assert_eq!(files_opened(&db, &sql), 1, "{sql}");
 }
 
 #[test]
