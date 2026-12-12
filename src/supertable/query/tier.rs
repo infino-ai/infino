@@ -246,15 +246,21 @@ impl TierPolicy {
     /// Whether a class with as many samples each way merges first. A class
     /// is asked only within one open window of superfiles (past it the merge
     /// always runs), where every open issues at once and the merge's reads
-    /// come before them, so a first query, cold, pays them in full. One term
-    /// merges first: its heads are a read per layer, and the term's own best
-    /// documents they hold set a threshold that rules superfiles out. Several
-    /// terms go without first: the reads multiply, the candidates are the
-    /// documents of every term, and the few that carry every required term
-    /// seldom set a threshold, so the merge mostly delays opens it does not
-    /// save.
+    /// come before them, so a first query, cold, pays them in full.
+    ///
+    /// One term merges first: its heads are a read per layer, and the term's
+    /// own best documents they hold set a threshold that rules superfiles out.
+    /// So does a top-10 of any terms: a head's first level holds more
+    /// documents than that (`LEVEL0_ENTRIES`), so the merge of the first
+    /// levels alone seeds a threshold that rules superfiles out, and the
+    /// opens it spares are most of them. Several terms at a larger `k` go
+    /// without first: the reads multiply, the candidates are the documents of
+    /// every term, and the few that carry every required term seldom reach
+    /// `k`, so the merge mostly delays opens it does not save.
     fn merges_first(class: usize) -> bool {
-        (class / Self::RARITY_BUCKETS).is_multiple_of(Self::TERM_BUCKETS)
+        let terms_bucket = (class / Self::RARITY_BUCKETS) % Self::TERM_BUCKETS;
+        let k_bucket = (class / (Self::RARITY_BUCKETS * Self::TERM_BUCKETS)) % Self::K_BUCKETS;
+        terms_bucket == 0 || k_bucket == 0
     }
 
     /// Whether a query of `class` merges its tiers this time.
@@ -1901,7 +1907,7 @@ mod tests {
     #[test]
     fn the_policy_measures_both_ways_before_it_chooses() {
         let policy = TierPolicy::new();
-        let class = TierPolicy::class(true, false, 10, 2, 5.0);
+        let class = TierPolicy::class(true, false, 100, 2, 5.0);
         let mut ways = Vec::new();
         for _ in 0..(2 * TierPolicy::MIN_SAMPLES) {
             let with = policy.merge(class);
@@ -1930,12 +1936,22 @@ mod tests {
             later[0] && !later[1] && later[TierPolicy::EXPLORE_EVERY as usize],
             "the trials divisible by sixteen explore: {later:?}"
         );
-        let other = TierPolicy::class(false, true, 10, 2, 5.0);
+        let other = TierPolicy::class(false, true, 100, 2, 5.0);
         assert!(
             !policy.merge(other),
             "another class starts its own measurement, without"
         );
-        let one_term = TierPolicy::class(true, false, 10, 1, 5.0);
+        let wider = TierPolicy::class(false, true, 1000, 2, 5.0);
+        assert!(
+            !policy.merge(wider),
+            "a class of several terms past a top-10 starts without the merge"
+        );
+        let top_ten = TierPolicy::class(false, true, 10, 2, 5.0);
+        assert!(
+            policy.merge(top_ten),
+            "a top-10 of several terms starts its measurement with the merge"
+        );
+        let one_term = TierPolicy::class(true, false, 100, 1, 5.0);
         assert!(
             policy.merge(one_term),
             "a class of one term starts its measurement with the merge"
