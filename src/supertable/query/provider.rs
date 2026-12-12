@@ -61,7 +61,7 @@ use std::{
 };
 
 use arrow::compute::{SortOptions, cast, concat, sort_to_indices};
-use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray, cast::AsArray};
+use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -950,12 +950,6 @@ impl SupertableProvider {
             top_k: Some(hint),
             ..self.sibling()
         }
-    }
-
-    /// Whether this provider carries a top-k hint: the top-k rule's
-    /// idempotency guard.
-    pub(crate) fn has_top_k(&self) -> bool {
-        self.top_k.is_some()
     }
 
     /// This provider read by a sort that keeps its first rows, which gave it no hint (see

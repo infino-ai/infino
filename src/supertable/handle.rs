@@ -833,22 +833,20 @@ impl Supertable {
         // unreachable. One that fails is logged and left for the caller that
         // asks for it ([`Self::companion`]) to see the error.
         //
-        // The term index's root is read meanwhile: every text query routed by
-        // it reads the root first. Its slices' block indexes, which a lookup
-        // reads before each slice's blocks, are then read in the background,
-        // within a budget (see `TermIndex::preload_block_indexes`). The open
-        // does not wait for them: an open that no text query follows pays no
-        // round trip for them, and a lookup that comes while one is in flight
-        // joins it. A root or index that fails to load is left to the query,
-        // which reads it again and reports the error.
+        // The term index's root is read meanwhile, and then its slices' block
+        // indexes, within a budget of one round of reads (see
+        // `TermIndex::preload_block_indexes`): every text query routed by it
+        // reads the root first, and a lookup the block index of each slice it
+        // reads, so a query right after the open would otherwise wait for each
+        // in turn. The open waits for them, at most one round trip after the
+        // root, so none is still reading once it returns: read in the
+        // background, they would land in the first query, beside its own reads.
+        // A root or index that fails to load is left to the query, which reads
+        // it again and reports the error.
         let term_index_manifest = Arc::clone(&manifest);
         let load_term_index = async move {
             match term_index_manifest.term_index().await {
-                Ok(Some(index)) => {
-                    drop(tokio::spawn(
-                        async move { index.preload_block_indexes().await },
-                    ));
-                }
+                Ok(Some(index)) => index.preload_block_indexes().await,
                 Ok(None) => {}
                 Err(error) => {
                     debug!(%error, "term index root unread at open; the first query reads it");
@@ -3203,7 +3201,7 @@ mod tests {
             mpsc,
         },
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     use arrow_array::{Array, FixedSizeListArray, Float32Array, LargeStringArray, RecordBatch};
@@ -10431,14 +10429,16 @@ mod tests {
     /// enough to make a term index slice too large to be read whole, so its block index is read
     /// ahead.
     const RANGED_SLICE_ROWS: usize = 40_000;
-    /// How long that test lets an open, or the read ahead after it, take before calling it stuck.
+    /// How long that test lets an open take before calling it stuck.
     const OPEN_STUCK_AFTER: Duration = Duration::from_secs(30);
+    /// How long that test watches an open whose block index reads are held, to see it wait.
+    const OPEN_WAITS_FOR: Duration = Duration::from_millis(300);
 
-    /// An open reads its term index's root, and leaves its slices' block indexes to a read in
-    /// the background: a table opened while those reads cannot finish still opens, and the read
-    /// ahead still starts.
+    /// An open reads its term index's root and then, within one round, its slices' block
+    /// indexes, and returns once they are in: a table opened while those reads are held waits
+    /// for them, and opens once they go on.
     #[test]
-    fn an_open_does_not_wait_for_the_block_indexes_it_reads_ahead() {
+    fn an_open_waits_for_the_block_indexes_it_reads_ahead() {
         let dir = TempDir::new().expect("tempdir");
         let local: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
@@ -10460,20 +10460,14 @@ mod tests {
         thread::spawn(move || {
             drop(opened.send(Supertable::open(opts().with_storage(storage)).map(drop)));
         });
-        let outcome = open.recv_timeout(OPEN_STUCK_AFTER);
-        let stuck_at = Instant::now() + OPEN_STUCK_AFTER;
-        while slow.reads_of("term-index/slice-") == 0 && Instant::now() < stuck_at {
-            thread::sleep(Duration::from_millis(1));
-        }
+        let held = open.recv_timeout(OPEN_WAITS_FOR);
         let read_ahead_started = slow.reads_of("term-index/slice-") > 0;
         slow.release_reads();
-        outcome
-            .expect("the open returns while its slices' reads are held")
+        assert!(held.is_err(), "the open waits for its block index reads");
+        assert!(read_ahead_started, "the open reads a block index ahead");
+        open.recv_timeout(OPEN_STUCK_AFTER)
+            .expect("the open returns once its reads go on")
             .expect("open");
-        assert!(
-            read_ahead_started,
-            "a block index is read ahead after the open"
-        );
     }
 
     /// An open keeps the etag of the pointer it read, so the handle's first
