@@ -24,7 +24,7 @@ use object_store::{
 
 use super::{
     ObjectMeta, StorageError, StorageOptions, StorageProvider, child_prefix_names, counting,
-    etag_meta, io_counters, logical_list_key, options::apply, retry,
+    etag_meta, io_counters, logical_list_key, options::apply, retry, translate_list_error,
 };
 use crate::{runtime_metrics::io::UsageMeter, utils::trace::record};
 
@@ -680,6 +680,17 @@ impl StorageProvider for AzureStorageProvider {
             out.push((logical_list_key(&self.prefix, &location), etag_meta(meta)));
         }
         Ok(out)
+    }
+
+    async fn list_first_key(&self, prefix: &str) -> Result<Option<String>, StorageError> {
+        let path = self.path(prefix)?;
+        let mut stream = self.store.list(Some(&path));
+        self.meter.record_list();
+        let first = stream
+            .try_next()
+            .await
+            .map_err(|e| translate_list_error(prefix, e, translate))?;
+        Ok(first.map(|meta| logical_list_key(&self.prefix, meta.location.as_ref())))
     }
 
     async fn list_child_prefixes(&self, prefix: &str) -> Result<Vec<String>, StorageError> {

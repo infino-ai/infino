@@ -21,6 +21,7 @@ mod options;
 #[cfg(feature = "remote")]
 mod remote;
 mod search_tvf;
+mod storage_check;
 mod table;
 mod uri;
 
@@ -75,6 +76,8 @@ use manifest::{
     TableEntry, VectorEntry, commit_catalog, read_catalog, schema_from_ipc, schema_to_ipc,
 };
 pub use options::{ColdFetchMode, ConnectOptions};
+use storage_check::check_root;
+pub use storage_check::{StorageAccess, StorageCheckError};
 pub use table::Supertable;
 use tokio::{
     runtime::Runtime,
@@ -1260,6 +1263,37 @@ impl Connection {
             }
             #[cfg(feature = "remote")]
             CatalogStore::Remote(c) => c.list_tables(),
+        }
+    }
+
+    /// Check that the storage root is usable, before the first table is
+    /// opened or written.
+    ///
+    /// Lists the root (at most one key), then writes and deletes one small
+    /// object under `_infino_probe/`. A misspelled or not-yet-created bucket
+    /// or container fails as [`StorageCheckError::BucketMissing`], and
+    /// credentials that can read but not write fail as
+    /// [`StorageCheckError::PermissionDenied`] with
+    /// [`StorageAccess::Write`]. A timeout, a 5xx or a connection error is
+    /// [`StorageCheckError::Transient`], which
+    /// [`StorageCheckError::is_transient`] reports, so a caller can retry it
+    /// and give up on the rest. An in-memory catalog has no storage and
+    /// always passes; a hosted connection has no storage root to probe and
+    /// returns [`StorageCheckError::Other`].
+    ///
+    /// ```
+    /// # let db = infino::connect("memory://")?;
+    /// db.check_storage()?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn check_storage(&self) -> Result<(), StorageCheckError> {
+        match &self.inner.store {
+            CatalogStore::Memory(_) => Ok(()),
+            CatalogStore::Storage { root, .. } => bridge_sync_to_async(check_root(root.as_ref())),
+            #[cfg(feature = "remote")]
+            CatalogStore::Remote(_) => Err(StorageCheckError::no_storage_root(
+                "a hosted connection has no storage root to probe",
+            )),
         }
     }
 

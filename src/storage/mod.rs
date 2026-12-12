@@ -38,7 +38,8 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::{
-    ObjectMeta as StoreMeta, ObjectStore, Result as ObjectStoreResult, path::Path as ObjPath,
+    Error as ObjError, ObjectMeta as StoreMeta, ObjectStore, Result as ObjectStoreResult,
+    path::Path as ObjPath,
 };
 use thiserror::Error;
 
@@ -619,6 +620,20 @@ pub trait StorageProvider: Send + Sync + fmt::Debug {
             .collect())
     }
 
+    /// The first key under `prefix`, or `None` when there is none.
+    ///
+    /// A probe, not a listing: the object-store backed providers override
+    /// it to issue one LIST request and stop after one key, so it costs the
+    /// same whether the prefix holds ten objects or ten million. A missing
+    /// bucket or container surfaces as [`StorageError::NotFound`].
+    ///
+    /// The default derives it from [`list_with_prefix`](Self::list_with_prefix),
+    /// which is correct but lists everything; a provider that can stop early
+    /// should override it.
+    async fn list_first_key(&self, prefix: &str) -> Result<Option<String>, StorageError> {
+        Ok(self.list_with_prefix(prefix).await?.into_iter().next())
+    }
+
     /// The names of the immediate child directories of `prefix`, one path
     /// segment each: the first segment below `prefix` of every object
     /// stored deeper than a direct child. `""` names the provider's root.
@@ -841,6 +856,16 @@ impl StorageProvider for PrefixedStorageProvider {
             .collect())
     }
 
+    async fn list_first_key(&self, prefix: &str) -> Result<Option<String>, StorageError> {
+        let full = self.prefixed(prefix);
+        let strip_len = self.sub_prefix.len();
+        Ok(self
+            .inner
+            .list_first_key(&full)
+            .await?
+            .map(|key| key[strip_len..].to_owned()))
+    }
+
     async fn list_child_prefixes(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
         // The names are single segments below the prefix, so there is
         // nothing of the sub-prefix to strip from them.
@@ -864,6 +889,50 @@ impl StorageProvider for PrefixedStorageProvider {
     }
 }
 
+/// Text `object_store` renders just before the HTTP status of a failed
+/// request: `Server returned non-2xx status code: 404 Not Found: <body>`.
+const STATUS_MARKER: &str = "non-2xx status code: ";
+/// Digits in an HTTP status code.
+const STATUS_DIGITS: usize = 3;
+/// HTTP status for a missing bucket or container.
+const STATUS_NOT_FOUND: u16 = 404;
+/// HTTP statuses for refused credentials.
+const STATUS_UNAUTHORIZED: u16 = 401;
+const STATUS_FORBIDDEN: u16 = 403;
+
+/// The HTTP status in the rendered text of a failed `object_store` request.
+fn rendered_status(rendered: &str) -> Option<u16> {
+    let (_, rest) = rendered.split_once(STATUS_MARKER)?;
+    rest.get(..STATUS_DIGITS)?.parse().ok()
+}
+
+/// Translate a failed LIST for the object-store providers, with `translate`
+/// as their ordinary error mapping.
+///
+/// `object_store` types a failed GET, HEAD or PUT (404 is `NotFound`, 401
+/// and 403 are refused credentials) but returns every failed LIST as
+/// `Generic`, which the ordinary mapping reads as transient. A missing
+/// bucket and a wrong secret would then look like something to retry, so
+/// the status is read off the rendered message. Only a LIST that probes the
+/// storage root should use this: elsewhere a 404 on a listing is not
+/// evidence of a missing bucket.
+pub(crate) fn translate_list_error(
+    prefix: &str,
+    error: ObjError,
+    translate: fn(&str, ObjError) -> StorageError,
+) -> StorageError {
+    if let ObjError::Generic { source, .. } = &error {
+        match rendered_status(&source.to_string()) {
+            Some(STATUS_NOT_FOUND) => return StorageError::NotFound { uri: prefix.into() },
+            Some(STATUS_UNAUTHORIZED | STATUS_FORBIDDEN) => {
+                return StorageError::PermissionDenied { uri: prefix.into() };
+            }
+            _ => {}
+        }
+    }
+    translate(prefix, error)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, error::Error, ops::Range, sync::Mutex};
@@ -882,6 +951,67 @@ mod tests {
     #[derive(Debug, thiserror::Error)]
     #[error("outer")]
     struct Wrapper(#[source] Box<dyn Error + Send + Sync + 'static>);
+
+    /// A failed LIST as `object_store` returns it: `Generic`, with the status
+    /// and body in the rendered message.
+    fn failed_list(status: &str) -> ObjError {
+        ObjError::Generic {
+            store: "S3",
+            source: format!(
+                "Error performing GET https://127.0.0.1:1/bucket?list-type=2 in 3ms - \
+                 Server returned non-2xx status code: {status}: <Error><Code>X</Code></Error>"
+            )
+            .into(),
+        }
+    }
+
+    /// Stands in for a provider's ordinary mapping, so a test can tell
+    /// whether `translate_list_error` handed the error on.
+    fn ordinary_mapping(uri: &str, _error: ObjError) -> StorageError {
+        StorageError::Permanent {
+            uri: uri.into(),
+            source: "ordinary mapping".into(),
+        }
+    }
+
+    #[test]
+    fn a_404_list_is_a_missing_root() {
+        let err = translate_list_error("", failed_list("404 Not Found"), ordinary_mapping);
+        assert!(matches!(err, StorageError::NotFound { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn a_401_or_403_list_is_a_refused_credential() {
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            let err = translate_list_error("", failed_list(status), ordinary_mapping);
+            assert!(
+                matches!(err, StorageError::PermissionDenied { .. }),
+                "{status}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_list_failure_goes_to_the_ordinary_mapping() {
+        let unrelated = ObjError::Generic {
+            store: "S3",
+            source: "connection reset".into(),
+        };
+        for error in [failed_list("503 Service Unavailable"), unrelated] {
+            let err = translate_list_error("", error, ordinary_mapping);
+            assert!(matches!(err, StorageError::Permanent { .. }), "got {err:?}");
+        }
+    }
+
+    #[test]
+    fn a_typed_error_goes_to_the_ordinary_mapping() {
+        let typed = ObjError::NotFound {
+            path: "p".into(),
+            source: "raw".into(),
+        };
+        let err = translate_list_error("", typed, ordinary_mapping);
+        assert!(matches!(err, StorageError::Permanent { .. }), "got {err:?}");
+    }
 
     #[test]
     fn permission_denied_is_found_through_a_wrapped_source_chain() {
