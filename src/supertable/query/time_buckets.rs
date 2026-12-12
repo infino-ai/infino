@@ -107,9 +107,9 @@ impl Truncation {
         })
     }
 
-    /// The start of `value`'s bucket.
-    fn bucket(&self, value: i64) -> i64 {
-        value.div_euclid(self.length) * self.length
+    /// The start of `value`'s bucket; `None` when it lies below `i64::MIN`.
+    fn bucket(&self, value: i64) -> Option<i64> {
+        value.div_euclid(self.length).checked_mul(self.length)
     }
 
     /// The value of a timestamp statistic in the column's unit, `None` for a
@@ -137,8 +137,8 @@ impl Truncation {
         }
         let (min, max) = stats.min_max_values()?;
         let (low, high) = (
-            self.bucket(self.value(&min)?),
-            self.bucket(self.value(&max)?),
+            self.bucket(self.value(&min)?)?,
+            self.bucket(self.value(&max)?)?,
         );
         (low == high).then_some(low)
     }

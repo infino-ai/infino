@@ -6259,6 +6259,91 @@ mod tests {
         }
     }
 
+    /// A count by time bucket over a file whose lowest timestamp has no representable minute
+    /// start plans, scans that file, and still counts a one-minute file from the index.
+    #[test]
+    fn a_count_by_time_bucket_scans_a_file_whose_bucket_start_overflows() {
+        // A table of two files, `ts` a timestamp, `body` full-text: the first holds `i64::MIN`
+        // (`ok`) and one second (`error`), the second two `error` rows within minute 1.
+        //  - the per-minute grouping of the `error` rows equals the scan's over
+        //    `ts + 0 seconds`, rather than failing to plan on flooring `i64::MIN`;
+        //  - the plan counts the second file from the index and scans the first.
+        // This test pins a bucket start below `i64::MIN` as a file to scan, not an overflow.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs_min",
+                Arc::clone(&schema),
+                IndexSpec::new().fts("body"),
+            )
+            .expect("create");
+        for (ts, bodies) in [
+            (vec![i64::MIN, SECOND_NANOS], ["ok", "error"]),
+            (
+                vec![MINUTE_NANOS, MINUTE_NANOS + SECOND_NANOS],
+                ["error", "error"],
+            ),
+        ] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(TimestampNanosecondArray::from(ts)),
+                    Arc::new(LargeStringArray::from(bodies.to_vec())),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let query = |ts: &str| {
+            format!(
+                "SELECT date_trunc('minute', {ts}) AS bucket, count(*) AS cnt FROM logs_min \
+                 WHERE text_match(body, 'error') GROUP BY bucket ORDER BY bucket"
+            )
+        };
+        let counts = |sql: &str| -> Vec<(i64, i64)> {
+            conn.query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    let buckets = cast(batch.column(0), &DataType::Int64).expect("cast");
+                    let buckets = buckets.as_primitive::<Int64Type>().clone();
+                    let cnt = batch.column(1).as_primitive::<Int64Type>().clone();
+                    (0..batch.num_rows())
+                        .map(|i| (buckets.value(i), cnt.value(i)))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let sql = query("ts");
+        assert_eq!(counts(&sql), vec![(0, 1), (MINUTE_NANOS, 2)], "{sql}");
+        assert_eq!(
+            counts(&sql),
+            counts(&query("ts + INTERVAL '0' SECOND")),
+            "{sql}"
+        );
+        let plan: String = conn
+            .query_sql(&format!("EXPLAIN {sql}"))
+            .expect("explain")
+            .iter()
+            .flat_map(|batch| {
+                let lines = batch.column(1).as_string::<i32>();
+                (0..lines.len())
+                    .map(|i| lines.value(i).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(plan.contains("__time_buckets"), "{sql}: {plan}");
+        assert!(
+            plan.contains("scans 1 superfiles whose rows span buckets"),
+            "{sql}: {plan}"
+        );
+    }
+
     /// Files in the every-row range test's tables, and rows in each.
     const EVERY_ROW_FILES: i64 = 3;
     const EVERY_ROW_ROWS: i64 = 50;

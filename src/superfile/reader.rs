@@ -2142,7 +2142,9 @@ impl SuperfileReader {
         let k = k.min(usize::try_from(indexed.n_values()).unwrap_or(usize::MAX));
         let blocks = indexed.blocks_in(lo, hi);
         let mut out = Vec::with_capacity(k);
-        // Each block read so far, by index, for the tie re-read below.
+        // Each block a descending walk read, by index, for the tie re-read
+        // below; an ascending walk keeps none, so each run's read is freed
+        // once its blocks are decoded.
         let mut read: HashMap<usize, Bytes> = HashMap::new();
         let mut run = first_run_blocks(k, self.n_docs(), skip.len());
         // The blocks not yet read: taken from the near end of `blocks`.
@@ -2170,7 +2172,9 @@ impl SuperfileReader {
                 let at = indexed.block_span(b);
                 let block =
                     bytes.slice((at.start - span.start) as usize..(at.end - span.start) as usize);
-                read.insert(b, block.clone());
+                if descending {
+                    read.insert(b, block.clone());
+                }
                 if out.len() >= k {
                     continue;
                 }
