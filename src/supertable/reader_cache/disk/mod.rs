@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process,
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
@@ -494,6 +494,8 @@ pub struct DiskCacheStore {
     /// mutex and invoke it lock-free, so the mutex is held
     /// only for the Arc bump.
     pinned_fn: std::sync::Mutex<Arc<dyn Fn() -> HashSet<SuperfileUri> + Send + Sync>>,
+    /// The tables whose files this store caches. Eviction asks them which files they still name.
+    live_tables: LiveTables,
     /// Global cap on concurrent background full-superfile fills.
     prefetch_semaphore: Arc<Semaphore>,
     /// Background fills waiting for a query to let go of their file.
@@ -532,6 +534,7 @@ mod budget;
 mod fetch;
 mod fill_wait;
 mod heap;
+mod live;
 mod read;
 mod scratch;
 mod sources;
@@ -540,6 +543,8 @@ mod store_files;
 pub(crate) use budget::{Reservation, ScratchCharge, ScratchRoom};
 pub(crate) use fetch::{open_batch_overlay, skip_background_fill};
 pub(crate) use heap::{CachedSessions, HeapBudget, HeapReservation};
+pub(crate) use live::{CachedAheadOfCommit, LiveSuperfiles};
+use live::{LiveSets, LiveTables};
 pub(crate) use scratch::RunScratch;
 pub(crate) use sources::{
     ArcMmapOwner, give_back_temp_file_charge, mmap_charged_temp_file_bytes, mmap_readonly_bytes,
@@ -622,6 +627,7 @@ impl DiskCacheStore {
             n_madvise_calls: AtomicU64::new(0),
             n_promotion_waiters: AtomicU64::new(0),
             pinned_fn: std::sync::Mutex::new(pinned_fn),
+            live_tables: LiveTables::default(),
             prefetch_semaphore,
             fill_waiters: FillWaiters::default(),
             fills: DashMap::new(),
@@ -744,6 +750,30 @@ impl DiskCacheStore {
     pub fn set_pinned_fn(&self, pinned_fn: Arc<dyn Fn() -> HashSet<SuperfileUri> + Send + Sync>) {
         let mut g = self.pinned_fn.lock().expect("pinned_fn mutex poisoned");
         *g = pinned_fn;
+    }
+
+    /// Let eviction ask `table` which superfiles it still names, so the ones no table on this
+    /// store names go first.
+    pub(crate) fn register_live_superfiles(&self, table: Weak<dyn LiveSuperfiles>) {
+        self.live_tables.register(table);
+    }
+
+    /// Whether an eviction starting now would take the files no table names first.
+    #[cfg(test)]
+    pub(crate) fn takes_replaced_files_first(&self) -> bool {
+        self.live_tables.live().is_some()
+    }
+
+    /// Call before caching the files of a commit that has not landed, and hold the result until
+    /// it has: no table names those files yet, and eviction must not take them for replaced.
+    pub(crate) fn cache_ahead_of_commit(&self) -> CachedAheadOfCommit {
+        self.live_tables.cache_ahead_of_commit()
+    }
+
+    /// Call before opening a table, and hold the result until it is open: until the table
+    /// registers, no table names its cached files, and its vector index and companions open first.
+    pub(crate) fn opening_table(&self) -> CachedAheadOfCommit {
+        self.live_tables.cache_ahead_of_commit()
     }
 
     pub(crate) fn now_us(&self) -> u64 {
@@ -871,10 +901,11 @@ pub(crate) mod test_support {
         supertable::{
             manifest::SuperfileUri,
             reader_cache::{
+                ReadIntent,
                 block_source::{
                     BlockCachedSource, CACHE_BLOCK_BYTES, SourceLayout, serialize_index,
                 },
-                config::DiskCacheConfig,
+                config::{ColdFetchMode, DiskCacheConfig},
                 disk::*,
             },
         },
@@ -1380,6 +1411,46 @@ pub(crate) mod test_support {
             .put_atomic(&uri.storage_path(), bytes)
             .await
             .expect("put superfile");
+    }
+
+    /// Long enough for two cache uses to get different timestamps.
+    pub(crate) const CACHE_USE_STEP: Duration = Duration::from_millis(5);
+
+    /// Put a small superfile at `uri` and read it whole through `store`, as a query's read does,
+    /// letting go of it. The next cache use gets a later timestamp.
+    pub(crate) async fn read_and_release(store: &Arc<DiskCacheStore>, uri: &SuperfileUri) {
+        put_superfile(store, uri, tiny_superfile_bytes()).await;
+        store.reader_synchronous(uri).await.expect("read");
+        sleep(CACHE_USE_STEP).await;
+    }
+
+    /// Opens `uri` lazily for streaming and returns its block source.
+    pub(crate) async fn open_lazily(
+        store: &Arc<DiskCacheStore>,
+        uri: &SuperfileUri,
+    ) -> Arc<BlockCachedSource> {
+        store
+            .open_for_query(uri, &uri.storage_path(), None, None, ReadIntent::Stream)
+            .await
+            .expect("stream lazy open");
+        store
+            .cached
+            .get(uri)
+            .and_then(|entry| entry.block_source().map(Arc::clone))
+            .expect("a lazy entry")
+    }
+
+    /// Opens `uri` lazily for streaming and reads its first byte, so one block is filled.
+    pub(crate) async fn open_and_fill_a_block(store: &Arc<DiskCacheStore>, uri: &SuperfileUri) {
+        let source = open_lazily(store, uri).await;
+        source.range(0, 1).await.expect("block read");
+        store.block_jobs_settled().await;
+    }
+
+    /// Config for a store that opens files lazily and never promotes them by a timer.
+    pub(crate) fn lazy_streaming(cfg: &mut DiskCacheConfig) {
+        cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
+        cfg.promotion_defer_timeout = Duration::MAX;
     }
 
     // ----- construction / config -----

@@ -23,7 +23,7 @@ use std::{
     fmt,
     future::Future,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak,
         atomic::{AtomicBool, AtomicU64},
     },
     time::{Duration, Instant},
@@ -34,6 +34,7 @@ use arrow_schema::SchemaRef;
 use chrono::Utc;
 use datafusion::{execution::context::SessionContext, logical_expr::LogicalPlan};
 use futures::future::join_all;
+use rustc_hash::FxHashSet;
 #[cfg(test)]
 use tokio::sync::Notify;
 use tokio::{runtime::Runtime, sync::Mutex as AsyncMutex};
@@ -51,6 +52,8 @@ use super::{
     options::SupertableOptions,
     schema::LegacyNames,
 };
+#[cfg(test)]
+use crate::supertable::reader_cache::DiskCacheStore;
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
 use crate::{
@@ -77,7 +80,7 @@ use crate::{
         },
         reader_cache::{
             ReadIntent,
-            disk::{CachedSessions, DiskCacheError, skip_background_fill},
+            disk::{CachedSessions, DiskCacheError, LiveSuperfiles, skip_background_fill},
         },
         stats::process_rss_bytes,
         tombstones::{SidecarCache, TombstoneSeqView, cache::DEFAULT_SEAL_TTL},
@@ -107,6 +110,41 @@ use crate::{
 #[derive(Clone)]
 pub struct Supertable {
     inner: Arc<SupertableInner>,
+}
+
+/// Run by a user table's open after its vector index and companions open and before it
+/// registers, for the test that registered it under the table's disk cache.
+#[cfg(test)]
+pub(crate) type OpenTestProbe = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static OPEN_TEST_PROBES: Mutex<Vec<(usize, OpenTestProbe)>> = Mutex::new(Vec::new());
+
+/// Run `probe` in the next open of a user table on `cache`, before the table registers.
+#[cfg(test)]
+pub(crate) fn probe_open_before_registering(cache: &Arc<DiskCacheStore>, probe: OpenTestProbe) {
+    OPEN_TEST_PROBES
+        .lock()
+        .expect("open test probe lock")
+        .push((Arc::as_ptr(cache) as usize, probe));
+}
+
+#[cfg(test)]
+fn run_open_probe_for_test(options: &SupertableOptions) {
+    let Some(cache) = options.disk_cache.as_ref() else {
+        return;
+    };
+    let key = Arc::as_ptr(cache) as usize;
+    let probe = {
+        let mut probes = OPEN_TEST_PROBES.lock().expect("open test probe lock");
+        probes
+            .iter()
+            .position(|(probed, _)| *probed == key)
+            .map(|at| probes.remove(at).1)
+    };
+    if let Some(probe) = probe {
+        probe();
+    }
 }
 
 #[cfg(test)]
@@ -263,6 +301,9 @@ pub(super) struct SupertableInner {
     /// Keys this handle's commits dropped since its last deferred sweep was scheduled. Every
     /// pointer-swapping commit adds to it (`note_superseded`); scheduling a sweep takes it all.
     pub(super) superseded: Mutex<Superseded>,
+    /// The superfiles of the manifest with this id, kept for the disk cache's eviction so it is
+    /// built once per manifest and not per eviction (`live_superfiles`).
+    live_superfiles: Mutex<Option<(u64, Arc<FxHashSet<SuperfileUri>>)>>,
     /// Set once this handle's pointer is seen deleted — its table was dropped
     /// and purged elsewhere. Latched: the handle can only be discarded, and
     /// `Connection::open_table` checks this before serving it from cache.
@@ -717,6 +758,12 @@ impl Supertable {
         options: SupertableOptions,
         role: TableRole,
     ) -> Result<Self, OpenError> {
+        // Until the table registers, no table names its cached files, and its vector index and
+        // companions open first: eviction goes by last read until it is open.
+        let _opening = options
+            .disk_cache
+            .as_ref()
+            .map(|cache| cache.opening_table());
         let storage = options
             .storage
             .as_ref()
@@ -849,6 +896,10 @@ impl Supertable {
         };
         let open_handle = async {
             let companions = open_recorded_companions(options_arc.as_ref(), &manifest).await;
+            #[cfg(test)]
+            if role == TableRole::User {
+                run_open_probe_for_test(options_arc.as_ref());
+            }
             open_table_async(
                 Arc::clone(&options_arc),
                 Arc::clone(&manifest),
@@ -2523,6 +2574,7 @@ async fn build_handle(
         last_pointer_check: Mutex::new(None),
         last_pointer_etag: Mutex::new(None),
         superseded: Mutex::default(),
+        live_superfiles: Mutex::default(),
         pointer_vanished: OnceLock::new(),
         unowned_hits_warned: OnceLock::new(),
         unfinished_wals: UnfinishedWals::default(),
@@ -2717,6 +2769,36 @@ fn install_disk_cache_pinning(inner: &Arc<SupertableInner>) {
     // sessions so the files they prepared can leave.
     let sessions: Weak<dyn CachedSessions> = Arc::downgrade(inner) as Weak<dyn CachedSessions>;
     cache.heap_budget().register_sessions(sessions);
+    // Under disk pressure the cache evicts the files this table no longer names first.
+    let live: Weak<dyn LiveSuperfiles> = Arc::downgrade(inner) as Weak<dyn LiveSuperfiles>;
+    cache.register_live_superfiles(live);
+}
+
+impl LiveSuperfiles for SupertableInner {
+    fn live_superfiles(&self) -> Option<Arc<FxHashSet<SuperfileUri>>> {
+        let mut kept = self
+            .live_superfiles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Loaded under the lock, so a caller that loaded an older manifest cannot put its set
+        // back over a newer one.
+        let manifest = self.manifest.load();
+        if let Some((manifest_id, live)) = kept.as_ref()
+            && *manifest_id == manifest.manifest_id
+        {
+            return Some(Arc::clone(live));
+        }
+        // Only a complete list: with a part unloaded, a file it names would look replaced. A lazily
+        // opened table names its files once every part is loaded.
+        let Some(superfiles) = manifest.resident_superfiles() else {
+            *kept = None;
+            return None;
+        };
+        let live: Arc<FxHashSet<SuperfileUri>> =
+            Arc::new(superfiles.iter().map(|entry| entry.uri).collect());
+        *kept = Some((manifest.manifest_id, Arc::clone(&live)));
+        Some(live)
+    }
 }
 
 impl CachedSessions for SupertableInner {
@@ -3225,7 +3307,10 @@ mod tests {
             opann::MODALITY_MIN_CELL_DOCS,
             options::Consistency,
             query::dispatch::open_reader,
-            reader_cache::{ColdFetchMode, DiskCacheConfig, DiskCacheStore},
+            reader_cache::{
+                ColdFetchMode, DiskCacheConfig, DiskCacheStore,
+                disk::test_support::read_and_release,
+            },
             schema::LegacyNames,
             slow_vector_state::{self, PendingDrainState},
             writer::{
@@ -3234,7 +3319,7 @@ mod tests {
             },
         },
         test_helpers::{
-            build_title_batch, default_supertable_options, default_tokenizer,
+            build_title_batch, default_disk_cache, default_supertable_options, default_tokenizer,
             fault_storage::{FaultOp, FaultStorage},
         },
     };
@@ -3302,7 +3387,7 @@ mod tests {
         );
     }
 
-    /// Files in the cached-session download test's table.
+    /// Files in a table of small files ([`table_of_small_files`]).
     const HELD_FILES: usize = 3;
     /// How long that test lets downloads run while the cached session holds their files.
     const HELD_WAIT: Duration = Duration::from_millis(300);
@@ -3621,18 +3706,7 @@ mod tests {
         let cache_dir = TempDir::new().expect("cache tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
-        {
-            let producer =
-                Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
-                    .expect("create");
-            for file in 0..HELD_FILES {
-                let mut writer = producer.writer().expect("writer");
-                writer
-                    .append(&build_title_batch(&[&format!("alpha {file}"), "beta"]))
-                    .expect("append");
-                writer.commit().expect("commit");
-            }
-        }
+        drop(table_of_small_files(&storage, |options| options));
         let cache = DiskCacheStore::new_unpinned(
             Arc::clone(&storage),
             DiskCacheConfig {
@@ -3672,6 +3746,138 @@ mod tests {
                 .is_some_and(|bytes| bytes > 0),
             "and land: the files are now whole on local disk, not cancelled"
         );
+    }
+
+    /// A storage-backed table of [`HELD_FILES`] one-commit files, opened with `options`.
+    fn table_of_small_files(
+        storage: &Arc<dyn StorageProvider>,
+        options: impl Fn(SupertableOptions) -> SupertableOptions,
+    ) -> Supertable {
+        let table = Supertable::create(options(
+            default_supertable_options().with_storage(Arc::clone(storage)),
+        ))
+        .expect("create");
+        for file in 0..HELD_FILES {
+            let mut writer = table.writer().expect("writer");
+            writer
+                .append(&build_title_batch(&[&format!("alpha {file}"), "beta"]))
+                .expect("append");
+            writer.commit().expect("commit");
+        }
+        table
+    }
+
+    fn manifest_uris(table: &Supertable) -> FxHashSet<SuperfileUri> {
+        table
+            .reader()
+            .expect("reader")
+            .manifest()
+            .get_all_superfiles()
+            .iter()
+            .map(|entry| entry.uri)
+            .collect()
+    }
+
+    /// What the disk cache is told is live is the current manifest's files: a compaction's inputs
+    /// leave it and its output joins. It is built once per manifest.
+    #[test]
+    fn live_superfiles_are_the_current_manifests() {
+        let storage_dir = TempDir::new().expect("storage tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let table = table_of_small_files(&storage, |options| options);
+        let before = manifest_uris(&table);
+        assert_eq!(before.len(), HELD_FILES);
+
+        let live = table.inner.live_superfiles().expect("complete list");
+        assert_eq!(*live, before);
+        assert!(
+            Arc::ptr_eq(
+                &live,
+                &table.inner.live_superfiles().expect("complete list")
+            ),
+            "kept for the same manifest"
+        );
+
+        table
+            .compact(&compaction_test_settings())
+            .expect("compaction");
+        let after = manifest_uris(&table);
+        assert!(after.is_disjoint(&before), "every input was replaced");
+        assert_eq!(
+            *table.inner.live_superfiles().expect("complete list"),
+            after
+        );
+    }
+
+    /// A table opened without its parts cannot name its files, so it names none as live rather
+    /// than the few it has loaded, until it has loaded them all.
+    #[test]
+    fn a_table_with_unloaded_parts_names_no_live_superfiles() {
+        let storage_dir = TempDir::new().expect("storage tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let spill_every_commit =
+            |options: SupertableOptions| options.with_part_size_threshold_bytes(1);
+        drop(table_of_small_files(&storage, spill_every_commit));
+
+        let lazy = Supertable::open(spill_every_commit(
+            default_supertable_options()
+                .with_storage(Arc::clone(&storage))
+                .with_eager_load_threshold(0),
+        ))
+        .expect("open");
+        assert!(lazy.inner.live_superfiles().is_none());
+        lazy.block_on_query(async {
+            lazy.inner
+                .manifest
+                .load_full()
+                .get_all_superfiles_loaded()
+                .await
+                .expect("load every part")
+        });
+        assert_eq!(
+            lazy.inner
+                .live_superfiles()
+                .expect("every part loaded")
+                .len(),
+            HELD_FILES
+        );
+
+        let eager = Supertable::open(spill_every_commit(
+            default_supertable_options().with_storage(storage),
+        ))
+        .expect("open");
+        assert_eq!(
+            eager.inner.live_superfiles().expect("complete list").len(),
+            HELD_FILES
+        );
+    }
+
+    /// A table registers with its disk cache, so under pressure the cache evicts a file the
+    /// table does not name before an older one it does.
+    #[test]
+    fn the_disk_cache_evicts_what_the_table_no_longer_names_first() {
+        let cache_dir = TempDir::new().expect("cache tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(cache_dir.path()).expect("provider"));
+        let cache = default_disk_cache(Arc::clone(&storage), &cache_dir.path().join("cache"));
+        let table = Supertable::create(opts().with_disk_cache(Arc::clone(&cache))).expect("create");
+        let named = entry(1);
+        let replaced = SuperfileUri::new_v4();
+        table.block_on_query(async {
+            for uri in [named.uri, replaced] {
+                read_and_release(&cache, &uri).await;
+            }
+        });
+        publish_appended(&table, vec![named.clone()]);
+
+        table
+            .block_on_query(cache.evict_at_least(1))
+            .expect("evict");
+
+        assert!(cache.is_mmap_promoted(&named.uri), "the named file stays");
+        assert!(!cache.is_mmap_promoted(&replaced), "the other went");
     }
 
     #[test]

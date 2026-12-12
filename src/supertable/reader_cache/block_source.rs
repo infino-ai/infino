@@ -4888,7 +4888,7 @@ mod tests {
         );
         assert!(path.exists(), "the newer file stays");
         assert_eq!(
-            store.evict_block_files(u64::MAX, None),
+            store.evict_block_files(u64::MAX, None, None),
             0,
             "no record to evict"
         );
