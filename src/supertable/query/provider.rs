@@ -85,7 +85,7 @@ use datafusion::{
         utils::{conjunction, split_binary, split_conjunction},
     },
     object_store::path::Path as ObjPath,
-    physical_expr::create_physical_expr,
+    physical_expr::{create_physical_expr, expressions::Column as PhysicalColumn},
     physical_plan::{
         ExecutionPlan, collect,
         empty::EmptyExec,
@@ -1446,10 +1446,19 @@ impl SupertableProvider {
     /// A plain `LIMIT` reads its column for every row it returns too, and stops at the first
     /// rows the check over them keeps, as the row filter under a `LIMIT` does; a top-k ranks
     /// rows it then reads only some of, which the index serves.
+    ///
+    /// Under a plain `LIMIT` a pattern no word prefix narrows (see
+    /// [`WordPattern::word_prefix`]) is checked over the rows even when the scan does not return
+    /// its column: the scan reads the column for that check alone. Its walk visits every term of
+    /// every dictionary and unions the postings of all that match, which for a pattern most rows
+    /// hold reads more than the column and makes every file's whole selection before the first
+    /// row returns; the rows, read in order, stop at the first that are enough. A pattern with a
+    /// word prefix keeps the index: its walk reads only the dictionary blocks under the prefix.
     fn decoded_conjuncts(
         &self,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
+        limit: Option<usize>,
     ) -> Option<DecodedConjuncts> {
         if self.top_k.is_some() || self.read_rows.is_some() || self.count_range.is_some() {
             return None;
@@ -1473,9 +1482,11 @@ impl SupertableProvider {
                 let leaves = tree.leaves();
                 (!leaves.is_empty()
                     && tree.texts().is_empty()
-                    && leaves
-                        .iter()
-                        .all(|leaf| leaf.kind == LeafKind::Words && decoded(&leaf.column)))
+                    && leaves.iter().all(|leaf| {
+                        leaf.kind == LeafKind::Words
+                            && (decoded(&leaf.column)
+                                || (limit.is_some() && walks_every_term(&leaf.needle)))
+                    }))
                 .then_some(at)
             })
             .collect();
@@ -1506,19 +1517,31 @@ impl SupertableProvider {
                 moved.push(*at);
             }
         }
-        // DataFusion reads no column for a conjunct it was told the scan answers, so one whose
-        // columns the scan does not decode stays with the index, and the walk with it.
-        let all_decoded = moved.iter().all(|&at| {
-            filters[at]
-                .column_refs()
-                .iter()
-                .all(|column| decoded(&column.name))
-        });
-        if !all_decoded {
-            return None;
+        // DataFusion reads no column for a conjunct it was told the scan answers. Under a plain
+        // `LIMIT` the scan reads the ones it does not return for the check, and drops them after
+        // it; otherwise a conjunct whose columns the scan does not decode stays with the index,
+        // and the walk with it.
+        let mut read: Vec<usize> = Vec::new();
+        for &at in &moved {
+            for column in filters[at].column_refs() {
+                if decoded(&column.name) {
+                    continue;
+                }
+                let index = self.schema.index_of(&column.name).ok()?;
+                if limit.is_none() {
+                    return None;
+                }
+                if !read.contains(&index) {
+                    read.push(index);
+                }
+            }
         }
         moved.sort_unstable();
-        Some(DecodedConjuncts { walked, moved })
+        Some(DecodedConjuncts {
+            walked,
+            moved,
+            read,
+        })
     }
 
     /// `filters` (the conjuncts of one `WHERE`) split as the scan reads them: the
@@ -4098,6 +4121,16 @@ struct DecodedConjuncts {
     /// Those and the conjuncts exact only beside them, checked above the scan. Each of the
     /// latter stays in the scan too, as a bound.
     moved: Vec<usize>,
+    /// Columns the scan does not return but reads for the check, by schema index: dropped
+    /// after it.
+    read: Vec<usize>,
+}
+
+/// Whether a word pattern's walk visits every term of a dictionary: one no word prefix narrows
+/// (see [`WordPattern::word_prefix`]). A needle that is not a word pattern counts as one that
+/// does, so the scan checks it over the rows.
+fn walks_every_term(needle: &str) -> bool {
+    WordPattern::parse(needle).is_none_or(|pattern| pattern.word_prefix().is_none())
 }
 
 /// The survivors of an exact scan and where its terms sit in them. See
@@ -4520,8 +4553,11 @@ impl TableProvider for SupertableProvider {
         }
         // The conjuncts a walk would answer over a column the scan decodes for every row anyway
         // are checked over the decoded rows, above a scan of the rest (see `decoded_conjuncts`).
-        if let Some(DecodedConjuncts { walked, moved }) =
-            self.decoded_conjuncts(projection, filters)
+        if let Some(DecodedConjuncts {
+            walked,
+            moved,
+            read,
+        }) = self.decoded_conjuncts(projection, filters, limit)
         {
             // The scan keeps every conjunct but the walked ones: those that moved with them are
             // bounds there (a range or keyword value still prunes files) and exact above it.
@@ -4531,7 +4567,9 @@ impl TableProvider for SupertableProvider {
                 .filter(|(at, _)| !walked.contains(at))
                 .map(|(_, filter)| filter.clone())
                 .collect();
-            let scanned = self.scan(state, projection, &rest, None).await?;
+            let widened: Option<Vec<usize>> =
+                projection.map(|indices| indices.iter().chain(&read).copied().collect());
+            let scanned = self.scan(state, widened.as_ref(), &rest, None).await?;
             let predicate = moved
                 .iter()
                 .map(|&at| filters[at].clone())
@@ -4541,7 +4579,23 @@ impl TableProvider for SupertableProvider {
                 .unwrap_or_else(|| Expr::Literal(ScalarValue::Boolean(Some(true)), None));
             let df_schema = DFSchema::try_from(scanned.schema())?;
             let predicate = create_physical_expr(&predicate, &df_schema, state.execution_props())?;
-            return Ok(Arc::new(FilterExec::try_new(predicate, scanned)?));
+            let filtered: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(predicate, scanned)?);
+            if read.is_empty() {
+                return Ok(filtered);
+            }
+            // The columns read for the check alone are the last; the scan returns the rest.
+            let returned = projection.map_or(0, Vec::len);
+            let schema = filtered.schema();
+            let kept: Vec<ProjectionExpr> = schema
+                .fields()
+                .iter()
+                .take(returned)
+                .enumerate()
+                .map(|(at, field)| {
+                    ProjectionExpr::new(Arc::new(PhysicalColumn::new(field.name(), at)), field.name())
+                })
+                .collect();
+            return Ok(Arc::new(ProjectionExec::try_new(kept, filtered)?));
         }
         // A scan reading no column, every conjunct of which the index answers, is a count of its
         // selection: read from the index, with no Parquet open and no page index.

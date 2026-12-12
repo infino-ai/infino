@@ -6940,6 +6940,94 @@ mod tests {
         }
     }
 
+    /// Under a plain `LIMIT`, a word pattern no word prefix narrows is checked over the rows
+    /// even when the statement does not return its column; one a prefix narrows keeps the index.
+    #[test]
+    fn a_limited_pattern_without_a_word_prefix_is_checked_over_the_rows() {
+        // A `split_by_non_alpha` body with the edge cases of [`word_pattern_lines`], over two
+        // files, and a `svc` column; statements return `svc` alone.
+        //  - under `LIMIT`, each of WORD_PATTERNS returns as many rows as the row filter keeps
+        //    (`concat(body, ' ')` keeps the planner off the index), and only `svc`;
+        //  - a suffix and a literal (the planner's `LIKE '%charge%'`) are checked through a
+        //    `FilterExec`, the patterns a prefix narrows are not;
+        //  - without `LIMIT`, or as a count, the suffix keeps the index;
+        //  - `LIMIT 1` returns one row.
+        // This test pins where a limited pattern is checked, and its rows either way.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("svc", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .fts(FtsField::new("body").analyzer("split_by_non_alpha"))
+                    .fts(FtsField::new("svc").analyzer("keyword")),
+            )
+            .expect("create");
+        let lines = word_pattern_lines();
+        for half in lines.chunks(lines.len().div_ceil(2)) {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(vec!["web"; half.len()])),
+                    Arc::new(LargeStringArray::from(
+                        half.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let unprefixed = ["tion([^a-z0-9]|$)", "char[g]e"];
+        let returned = |sql: &str| -> (usize, Vec<String>, bool) {
+            let batches = conn.query_sql(sql).expect("sql");
+            let rows = batches.iter().map(RecordBatch::num_rows).sum();
+            let columns = batches
+                .first()
+                .map(|batch| {
+                    batch
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|field| field.name().clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            let filtered = plan.iter().any(|batch| {
+                let lines = batch.column(1).as_string::<i32>();
+                (0..lines.len()).any(|i| lines.value(i).contains("FilterExec"))
+            });
+            (rows, columns, filtered)
+        };
+        for pattern in WORD_PATTERNS {
+            let (want, _) = count_and_filtered(
+                &conn,
+                &format!(
+                    "SELECT count(*) FROM logs WHERE regexp_like(lower(concat(body, ' ')), '{pattern}')"
+                ),
+            );
+            let sql = format!(
+                "SELECT svc FROM logs WHERE regexp_like(lower(body), '{pattern}') LIMIT {}",
+                lines.len()
+            );
+            let (rows, columns, filtered) = returned(&sql);
+            assert_eq!(rows as i64, want, "{sql}");
+            assert_eq!(columns, ["svc"], "{sql}");
+            assert_eq!(filtered, unprefixed.contains(&pattern), "{sql}");
+        }
+        let suffix = "regexp_like(lower(body), 'tion([^a-z0-9]|$)')";
+        let (rows, _, filtered) = returned(&format!("SELECT svc FROM logs WHERE {suffix}"));
+        assert!(rows > 0 && !filtered, "without LIMIT the index answers");
+        let counted = format!("SELECT count(*) FROM logs WHERE {suffix}");
+        assert_eq!(count_and_filtered(&conn, &counted), (rows as i64, false));
+        let (one, _, _) = returned(&format!("SELECT svc FROM logs WHERE {suffix} LIMIT 1"));
+        assert_eq!(one, 1);
+    }
+
     /// A word pattern under a plain `LIMIT` scans only the first files whose
     /// matches reach it.
     #[test]
