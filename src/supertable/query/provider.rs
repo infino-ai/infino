@@ -3180,6 +3180,9 @@ impl SupertableProvider {
     /// held: [`LIMIT_GROUP_MARGIN`] times the files that rate leaves to read, and at least twice
     /// the last group. When they held none there is no rate to go by, and every file left is
     /// read at once: a sparse or empty selection then takes two rounds, not one per doubling.
+    /// So too when a group held under a [`LIMIT_GROUP_MARGIN`]th of the rows the rate it was
+    /// sized by promised: the rate did not hold, as when a term common in the first files of a
+    /// time-ordered table is rare in later ones, and rounds sized by it would only double.
     /// Files with no live row of the selection are left out of the files returned.
     async fn first_exact_holding(
         &self,
@@ -3195,7 +3198,10 @@ impl SupertableProvider {
         let mut live = 0u64;
         let mut kept = 0;
         let mut group_files = 1;
+        // The rows the group being read was sized to find, once there is a rate to size by.
+        let mut promised: Option<u64> = None;
         while live < limit && kept < survivors.len() {
+            let live_before = live;
             let end = (kept + group_files).min(survivors.len());
             let group = try_join_bounded(
                 survivors[kept..end]
@@ -3241,13 +3247,20 @@ impl SupertableProvider {
                     break;
                 }
             }
+            let rate_held = promised.is_none_or(|rows| {
+                (live - live_before).saturating_mul(LIMIT_GROUP_MARGIN as u64) >= rows
+            });
             group_files = match live {
                 0 => survivors.len() - kept,
+                _ if !rate_held => survivors.len() - kept,
                 live => {
                     let per_file = live.div_ceil(kept as u64);
                     let left = limit.saturating_sub(live).div_ceil(per_file) as usize;
-                    left.saturating_mul(LIMIT_GROUP_MARGIN)
-                        .max(group_files.saturating_mul(2))
+                    let files = left
+                        .saturating_mul(LIMIT_GROUP_MARGIN)
+                        .max(group_files.saturating_mul(2));
+                    promised = Some((files as u64).saturating_mul(per_file));
+                    files
                 }
             };
         }
@@ -11334,6 +11347,93 @@ pub(crate) mod tests {
             slow.max_objects_in_flight_of(SUPERFILE_PATH_FRAGMENT),
             SPARSE_LIMIT_FILES - 1,
             "every file after the first is read in one round"
+        );
+    }
+
+    /// Files in the misleading-rate `LIMIT` test.
+    const SKEWED_LIMIT_FILES: usize = 20;
+    /// Live `beta` rows in that test's first file: a rate the files after it do not keep.
+    const SKEWED_FIRST_FILE_ROWS: usize = 4;
+    /// That test's page.
+    const SKEWED_LIMIT_PAGE: usize = 10;
+    /// Rows in each of that test's files: enough that a file's postings lie past what its
+    /// manifest entry carries, so reading it is a read of its object.
+    const SKEWED_LIMIT_ROWS: usize = OVERLAP_TEST_ROWS;
+
+    /// A plain `LIMIT` whose first files promise a rate the next group does not keep reads every
+    /// file left at once, rather than in rounds that double.
+    #[test]
+    fn a_limited_selection_reads_the_rest_at_once_when_its_rate_does_not_hold() {
+        // SKEWED_LIMIT_FILES files: the first says `beta` in SKEWED_FIRST_FILE_ROWS live rows,
+        // the last in every row, and each between in two rows, deleted, so every file must be
+        // read for `beta`. A cold handle over storage whose every read is slowed.
+        //  - `... WHERE text_match(title, 'beta') LIMIT 10` returns ten `beta` rows;
+        //  - the second group, sized by the first file's rate, holds none, so every file left
+        //    after it is read in one round.
+        // This test pins the round after a broken rate: doubling would read 12 files, then the
+        // last three.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        {
+            let table =
+                Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                    .expect("create");
+            let mut writer = table.writer().expect("writer");
+            for file in 0..SKEWED_LIMIT_FILES {
+                let titles: Vec<String> = (0..SKEWED_LIMIT_ROWS)
+                    .map(|row| match (file, row) {
+                        (0, row) if row < SKEWED_FIRST_FILE_ROWS => format!("beta w{row}"),
+                        (0, row) => format!("alpha w{row}"),
+                        (file, row) if file + 1 == SKEWED_LIMIT_FILES => format!("beta w{row}"),
+                        (file, 0 | 1) => format!("beta gone f{file}"),
+                        (file, row) => format!("alpha f{file} w{row}"),
+                    })
+                    .collect();
+                let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+                writer.append(&build_title_batch(&titles)).expect("append");
+                writer.commit().expect("commit");
+            }
+            drop(writer);
+            for file in 1..SKEWED_LIMIT_FILES - 1 {
+                table
+                    .delete(col("title").eq(lit(format!("beta gone f{file}"))))
+                    .expect("delete");
+            }
+        }
+        let slow = SlowStorage::wrap(Arc::clone(&storage), SCAN_OPEN_READ_DELAY);
+        let table = Supertable::open(
+            default_supertable_options()
+                .with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>),
+        )
+        .expect("open");
+        let batches = table
+            .reader()
+            .expect("reader")
+            .query_sql(&format!(
+                "SELECT title FROM supertable WHERE text_match(title, 'beta') LIMIT {SKEWED_LIMIT_PAGE}"
+            ))
+            .expect("sql");
+        let titles: Vec<String> = batches
+            .iter()
+            .flat_map(|b| {
+                let column = b.column(0).as_string::<i64>();
+                (0..column.len())
+                    .map(|i| column.value(i).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(titles.len(), SKEWED_LIMIT_PAGE);
+        assert!(titles.iter().all(|t| t.starts_with("beta ")), "{titles:?}");
+        // Rounds: the first file; the four its rate sized; then every file left.
+        let second = SKEWED_LIMIT_PAGE
+            .saturating_sub(SKEWED_FIRST_FILE_ROWS)
+            .div_ceil(SKEWED_FIRST_FILE_ROWS)
+            * LIMIT_GROUP_MARGIN;
+        assert_eq!(
+            slow.max_objects_in_flight_of(SUPERFILE_PATH_FRAGMENT),
+            SKEWED_LIMIT_FILES - 1 - second,
+            "every file after the second group is read in one round"
         );
     }
 
