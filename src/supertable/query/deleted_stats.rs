@@ -1594,7 +1594,13 @@ mod tests {
                     assert_eq!(rows(&reader, &sql), rows(&reader, &forced), "{label}");
                 }
                 let plan = explain(&reader, &format!("SELECT n FROM supertable WHERE {filter}"));
-                assert!(plan.contains("FilterExec"), "{label}: {plan}");
+                // A value no superfile holds is planned as no rows at all
+                // (see `EmptyInputPlan`): no row is read for a filter to check.
+                let reads_rows = !plan.contains("physical_plan|EmptyExec");
+                assert!(
+                    !reads_rows || plan.contains("FilterExec"),
+                    "{label}: {plan}"
+                );
             }
         }
     }

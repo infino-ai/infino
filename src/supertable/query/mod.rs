@@ -25,6 +25,7 @@ pub mod covered_agg;
 pub(crate) mod deleted_stats;
 pub mod df_object_store;
 pub mod dispatch;
+pub(crate) mod empty_input;
 pub mod exec;
 pub(crate) mod filter_in_scan;
 pub(crate) mod fine_graph_cache;

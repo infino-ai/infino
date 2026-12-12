@@ -515,6 +515,112 @@ impl OpStatsCollector {
             fts_terms_indexed: self.fts_terms_indexed.load(Ordering::Relaxed),
         }
     }
+
+    /// Add everything `other` counted to this collector: for work metered
+    /// apart and then kept as this op's own, such as a prune whose answer
+    /// stood in for the scan that would have counted it.
+    pub(crate) fn add_all(&self, other: &OpStatsCollector) {
+        self.fts_postings_bytes.fetch_add(
+            other.fts_postings_bytes.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.tier_bytes
+            .fetch_add(other.tier_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.tier_entries.fetch_add(
+            other.tier_entries.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.superfiles_resolved.fetch_add(
+            other.superfiles_resolved.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.superfiles_skipped_approximate.fetch_add(
+            other.superfiles_skipped_approximate.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.approximate_gap_ppm.fetch_add(
+            other.approximate_gap_ppm.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.vector_cells_scanned.fetch_add(
+            other.vector_cells_scanned.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.vector_candidates_scanned.fetch_add(
+            other.vector_candidates_scanned.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.vector_rows_reranked.fetch_add(
+            other.vector_rows_reranked.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.planned_read_ranges.fetch_add(
+            other.planned_read_ranges.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.superfiles_considered.fetch_add(
+            other.superfiles_considered.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.presence_pruning_survived.fetch_add(
+            other.presence_pruning_survived.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.score_pruning_survived.fetch_add(
+            other.score_pruning_survived.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.sql_page_bytes.fetch_add(
+            other.sql_page_bytes.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.rows_materialized.fetch_add(
+            other.rows_materialized.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.tables_read
+            .fetch_add(other.tables_read.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.kernel_cpu_ns.fetch_add(
+            other.kernel_cpu_ns.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.rows_written.fetch_add(
+            other.rows_written.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.scalar_bytes_written.fetch_add(
+            other.scalar_bytes_written.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.vector_bytes_written.fetch_add(
+            other.vector_bytes_written.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.fts_text_bytes_written.fetch_add(
+            other.fts_text_bytes_written.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.rows_tombstoned.fetch_add(
+            other.rows_tombstoned.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.superfiles_written.fetch_add(
+            other.superfiles_written.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.planned_write_requests.fetch_add(
+            other.planned_write_requests.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.superfile_bytes_written.fetch_add(
+            other.superfile_bytes_written.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.fts_terms_indexed.fetch_add(
+            other.fts_terms_indexed.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 thread_local! {

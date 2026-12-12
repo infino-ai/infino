@@ -59,6 +59,12 @@ struct CarriedColumn {
     /// per commit the table took between reads.
     files: HashMap<Uuid, FileCounts>,
     sum: Sum,
+    /// The sum as [`ScalarValueCounts`], made once for the superfiles it
+    /// covers and handed to every statement until a superfile comes or goes:
+    /// a statement asks for a column's counts each time it plans a filter on
+    /// the column, and making them sorts and hashes every distinct value.
+    /// `None` until asked for after a change.
+    counted: Option<Option<ScalarValueCounts>>,
 }
 
 #[derive(Debug)]
@@ -73,6 +79,21 @@ enum Sum {
 }
 
 impl Sum {
+    /// The sum as counts, ordered by value; `None` when it is unknown.
+    fn counts(&self) -> Option<ScalarValueCounts> {
+        let Sum::Counts(sum) = self else {
+            return None;
+        };
+        if sum.is_empty() {
+            return Some(ScalarValueCounts::empty());
+        }
+        ScalarValueCounts::from_entries(
+            sum.iter()
+                .map(|(value, count)| (value.clone(), *count))
+                .collect(),
+        )
+    }
+
     /// Adds a superfile's `counts`; an unknown sum stays so.
     fn add(&mut self, counts: &FileCounts) {
         let Sum::Counts(sum) = self else {
@@ -235,6 +256,7 @@ impl CarriedColumn {
             data_type: data_type.clone(),
             files: HashMap::new(),
             sum: Sum::Counts(HashMap::new()),
+            counted: None,
         }
     }
 
@@ -248,12 +270,14 @@ impl CarriedColumn {
         };
         self.sum.add(&counts);
         self.files.insert(entry.superfile_id, counts);
+        self.counted = None;
     }
 
     /// Takes the counts of the superfiles `gone` off the sum. `false` when
     /// they can't be: the sum is unknown, or holds less than a superfile
     /// recorded, which a carried sum never does. The sum then starts over.
     fn take_off(&mut self, gone: &[Uuid]) -> bool {
+        self.counted = None;
         let Sum::Counts(sum) = &mut self.sum else {
             return false;
         };
@@ -275,19 +299,12 @@ impl CarriedColumn {
         true
     }
 
-    /// The sum as counts, ordered by value; `None` when it is unknown.
-    fn counts(&self) -> Option<ScalarValueCounts> {
-        let Sum::Counts(sum) = &self.sum else {
-            return None;
-        };
-        if sum.is_empty() {
-            return Some(ScalarValueCounts::empty());
-        }
-        ScalarValueCounts::from_entries(
-            sum.iter()
-                .map(|(value, count)| (value.clone(), *count))
-                .collect(),
-        )
+    /// The sum as counts, ordered by value; `None` when it is unknown. Made
+    /// once per change to the superfiles the sum covers (see `counted`).
+    fn counts(&mut self) -> Option<ScalarValueCounts> {
+        self.counted
+            .get_or_insert_with(|| self.sum.counts())
+            .clone()
     }
 }
 
@@ -451,5 +468,35 @@ mod tests {
         assert_eq!(counts(&carry, &both), vec![(1, 1), (2, 3), (3, 1)]);
         let (after_compaction, _section) = sectioned(&[Arc::clone(&second)]);
         assert_eq!(counts(&carry, &after_compaction), vec![(2, 1), (3, 1)]);
+    }
+
+    /// The counts are made once for a set of superfiles: asking again for
+    /// the same set hands out the same counts, and a superfile that comes or
+    /// goes makes them afresh.
+    #[test]
+    fn the_counts_are_made_once_per_set_of_superfiles() {
+        let first = superfile(vec![1, 2, 2]);
+        let second = superfile(vec![2, 3]);
+        let carry = ValueCountCarry::default();
+        let sum = |files: &[Arc<SuperfileEntry>]| {
+            carry
+                .sum(fid("n"), &DataType::Int64, files)
+                .expect("exact counts")
+        };
+
+        let one = [Arc::clone(&first)];
+        let made = sum(&one);
+        assert!(
+            made.entries().as_ptr() == sum(&one).entries().as_ptr(),
+            "the same set reuses the counts made for it"
+        );
+
+        let both = [Arc::clone(&first), Arc::clone(&second)];
+        assert_eq!(counts(&carry, &both), vec![(1, 1), (2, 3), (3, 1)]);
+        assert_eq!(counts(&carry, &one), vec![(1, 1), (2, 2)]);
+        assert!(
+            made.entries().as_ptr() != sum(&one).entries().as_ptr(),
+            "a superfile that came and went makes the counts afresh"
+        );
     }
 }
