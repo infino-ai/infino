@@ -124,7 +124,9 @@ more text columns. It is built in the following stages:
   find: those with a non-ASCII character, and the pieces of a word
   longer than the tokenizer's cut. A regular expression bounded to
   start a word (`(^|[^a-z0-9])charg`) is then answered from the
-  prefix's blocks and the side dictionary instead of every term.
+  prefix's blocks and the side dictionary instead of every term. A
+  file whose side terms pass a megabyte, as on text of mostly non-ASCII
+  words, is written without one, and such a pattern walks every term.
 - **Posting lists.** For each term, the documents that contain it are
   stored as a delta- and bit-packed posting list together with the
   per-document term frequencies, kept in document order.

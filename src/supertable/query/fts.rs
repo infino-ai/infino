@@ -945,6 +945,21 @@ impl<'a> HeldTerms<'a> {
     /// The `df` of `term` here, the same number the superfile's dictionary
     /// holds. `0` if asked but not held, `None` if never asked or held with
     /// no count (a term the index could not describe).
+    /// Bytes of `term`'s postings in this superfile, as the index records them: `0` when the
+    /// superfile does not hold it or holds it in one document, `None` when the index carries
+    /// no location for it.
+    pub(crate) fn postings_bytes(&self, term: &str) -> Option<u64> {
+        match self.entry(term) {
+            None => Some(0),
+            Some((_, _, location)) => match location {
+                term_index::Location::Pfor { len, .. }
+                | term_index::Location::Short { len, .. } => Some(u64::from(*len)),
+                term_index::Location::Inline { .. } => Some(0),
+                term_index::Location::None => None,
+            },
+        }
+    }
+
     pub(crate) fn df(&self, term: &str) -> Option<u64> {
         match self.entry(term) {
             Some((_, 0, _)) => None,
@@ -1369,6 +1384,52 @@ impl SupertableReader {
     ) -> Result<Vec<SuperfileHit>, QueryError> {
         self.bm25_search_scoped_async(column, query, k, opts, None)
             .await
+    }
+
+    /// Look up the term index's runs of `query`'s scored terms on `column` (parsed under `mode`
+    /// as a search parses it), so a search for it that starts later finds them resident rather
+    /// than reading them then: a caller with other work before its search (a `WHERE` to resolve)
+    /// runs this beside it. Nothing when the table has no term index; a lookup that fails is left
+    /// to the search, which reads the same runs itself.
+    pub(crate) async fn prefetch_term_runs(&self, column: &str, query: &str, mode: BoolMode) {
+        let manifest = self.manifest();
+        let (Some(tokenizer), Some(column_id)) = (
+            manifest.try_fts_tokenizer_for(column),
+            manifest.field_id(column),
+        ) else {
+            return;
+        };
+        let clauses = tokenizer.parse(query).into_clauses(mode);
+        let mut terms: Vec<String> = clauses
+            .musts
+            .iter()
+            .chain(clauses.shoulds.iter())
+            .map(|term| term.to_string())
+            .chain(
+                clauses
+                    .must_phrases
+                    .iter()
+                    .chain(clauses.should_phrases.iter())
+                    .flat_map(|phrase| phrase.iter().map(|term| term.to_string())),
+            )
+            .collect();
+        terms.sort_unstable();
+        terms.dedup();
+        if terms.is_empty() {
+            return;
+        }
+        let index = match manifest.term_index().await {
+            Ok(Some(index)) => index,
+            Ok(None) => return,
+            Err(error) => {
+                debug!(%error, "the term index did not load ahead of a search");
+                return;
+            }
+        };
+        let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
+        if let Err(error) = index.runs_many(column_id, &refs).await {
+            debug!(%error, "a search's term runs were not read ahead of it");
+        }
     }
 
     /// [`Self::bm25_search_async`] confined to a [`RankScope`]: what a

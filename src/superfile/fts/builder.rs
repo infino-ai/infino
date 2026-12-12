@@ -3250,8 +3250,8 @@ impl FtsBuilder {
         // scratch file, no streaming.
         let mut dict_inram = TermDictBuilder::new();
         // The side dictionary's terms (see `format::fts::VERSION_V12`), from the columns
-        // `side_columns` names.
-        let mut side_dict = TermDictBuilder::new();
+        // `side_columns` names, within its cap (see `SideDictBuilder`).
+        let mut side_dict = SideDictBuilder::default();
         let side_columns = side_dictionary_columns(&column_tokenizers);
 
         let mut doc_lengths_by_orig_col: Vec<Option<Vec<u32>>> =
@@ -3412,8 +3412,8 @@ impl FtsBuilder {
         // output writer.
         let dict_streaming_path = scratch_path.join("infino_fts_dict.bin");
         // The side dictionary's terms (see `format::fts::VERSION_V12`), from the columns
-        // `side_columns` names. Few terms, so built in RAM.
-        let mut side_dict = TermDictBuilder::new();
+        // `side_columns` names, held in RAM within its cap (see `SideDictBuilder`).
+        let mut side_dict = SideDictBuilder::default();
         let side_columns = side_dictionary_columns(&column_tokenizers);
         let mut dict_streaming = {
             let dict_file = File::create(&dict_streaming_path)?;
@@ -3964,7 +3964,7 @@ struct BlobAssemblyInputs {
     /// (exactly one of the two variants).
     dict_sink: DictSinkFinish,
     /// The side dictionary's terms, written after the term dictionary.
-    side_dict: TermDictBuilder,
+    side_dict: SideDictBuilder,
     n_columns: u32,
     n_docs: u32,
     /// Pre-cast checked downstream against `u32::MAX`.
@@ -3997,6 +3997,48 @@ enum DictSinkFinish {
         builder: TermBlockWriter<BufWriter<File>>,
         path: PathBuf,
     },
+}
+
+/// Most bytes of terms a side dictionary holds, keys and their entries as the builder keeps
+/// them. A word-start query reads a blob's side dictionary whole, beside the term dictionary's
+/// index: past a megabyte that read costs about what the whole term dictionary of a file of a few
+/// hundred thousand log lines does (1.7 MB measured), so the side dictionary no longer pays, as on
+/// text whose words are mostly non-ASCII. Past it the builder drops what it held and writes none,
+/// so it never holds more than this while it builds, and a reader walks every term, as for a blob
+/// written before side dictionaries.
+pub(crate) const SIDE_DICTIONARY_MAX_BYTES: usize = 1 << 20;
+
+/// The side dictionary as it is built: its terms in RAM until they pass
+/// [`SIDE_DICTIONARY_MAX_BYTES`], then nothing.
+#[derive(Default)]
+struct SideDictBuilder {
+    terms: TermDictBuilder,
+    /// The bytes [`SIDE_DICTIONARY_MAX_BYTES`] counts.
+    bytes: usize,
+    /// Whether the terms passed the cap: then they are dropped and none is written.
+    dropped: bool,
+}
+
+impl SideDictBuilder {
+    fn insert(&mut self, key: &[u8], entry: DictEntry) {
+        if self.dropped {
+            return;
+        }
+        self.bytes = self
+            .bytes
+            .saturating_add(key.len() + size_of::<DictEntry>());
+        if self.bytes > SIDE_DICTIONARY_MAX_BYTES {
+            self.dropped = true;
+            self.terms = TermDictBuilder::new();
+            return;
+        }
+        self.terms.insert(key, entry);
+    }
+
+    /// The side dictionary's bytes, or `None` when its terms passed the cap.
+    fn finish(self) -> Option<Vec<u8>> {
+        (!self.dropped).then(|| self.terms.finish())
+    }
 }
 
 /// Which of the columns `tokenizers` registers (in registration order) the side dictionary
@@ -4145,10 +4187,16 @@ fn assemble_and_write_blob<W: Write>(
             BlockIndex::start(&footer).map_err(dict_footer_error)? as u64
         }
     };
-    // The side dictionary, with its CRC.
-    let mut side_bytes = side_dict.finish();
-    let side_crc = crc32c(&side_bytes);
-    side_bytes.extend_from_slice(&side_crc.to_le_bytes());
+    // The side dictionary, with its CRC; nothing at all for one past its cap, which a reader
+    // takes for a blob without one.
+    let side_bytes = match side_dict.finish() {
+        Some(mut side_bytes) => {
+            let side_crc = crc32c(&side_bytes);
+            side_bytes.extend_from_slice(&side_crc.to_le_bytes());
+            side_bytes
+        }
+        None => Vec::new(),
+    };
 
     // Compute final-blob offsets now that both region lengths are known.
     let dl_emit_start = finish_profile.enabled.then(Instant::now);
@@ -4837,7 +4885,7 @@ struct TermSink<'a, W> {
     dict: DictSink<'a>,
     /// The side dictionary, for a column it covers: each term a word-start
     /// prefix cannot find goes there too, with the same value.
-    side_dict: Option<&'a mut TermDictBuilder>,
+    side_dict: Option<&'a mut SideDictBuilder>,
     head_sink: &'a mut Option<Box<dyn TermHeadSink>>,
 }
 

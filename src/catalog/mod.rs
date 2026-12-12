@@ -2717,10 +2717,10 @@ mod tests {
     };
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
-        Float64Array, Int64Array, LargeStringArray, StringViewArray, cast::AsArray,
-        types::Int64Type,
+        Float64Array, Int64Array, LargeStringArray, StringViewArray, TimestampNanosecondArray,
+        cast::AsArray, types::Int64Type,
     };
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use chrono::{Duration as ChronoDuration, Utc};
     use datafusion::{
         error::DataFusionError,
@@ -6126,6 +6126,239 @@ mod tests {
     /// a keyword value is read from its postings at alone.
     const COMMON_KEYWORD_RARE_EVERY: usize = 8;
 
+    /// Rows in each file of the time-bucket test's table.
+    const BUCKET_ROWS: i64 = 30;
+    /// Nanoseconds in a second and a minute, for the time-bucket test's timestamps.
+    const SECOND_NANOS: i64 = 1_000_000_000;
+    const MINUTE_NANOS: i64 = 60 * SECOND_NANOS;
+
+    /// A per-minute (or per-hour, per-second) count of a text match is counted from the index
+    /// for the files whose every row falls in one bucket, and scanned for the rest, and equals
+    /// the scan's grouping either way.
+    #[test]
+    fn a_count_by_time_bucket_counts_one_bucket_files_from_the_index() {
+        // Per zone (none, UTC and +05:30), a table of four files of BUCKET_ROWS rows, `ts` a
+        // timestamp in that zone, `body` full-text, `error` in every third row: the first file's
+        // rows within minute 0, the second's within minute 5, the third's across minutes 9 and
+        // 10, and the fourth's within minute 12 but one `error` row with no `ts`. One `error` row
+        // of the first file is deleted.
+        //  - each unit's grouping of the `error` rows equals the grouping the scan makes over
+        //    `ts + 0 seconds`, which the rewrite does not take;
+        //  - with no zone or UTC, by minute or hour the plan counts from the index, and by
+        //    minute scans the two files it cannot place; by second every file spans buckets;
+        //  - in +05:30 the plan never counts from the index: an hour or a day starts at a local
+        //    instant.
+        // This test pins the counts from the index against the scan's, and which files they take.
+        let (conn, _dir) = storage_conn();
+        let starts = [
+            0,
+            5 * MINUTE_NANOS + 10 * SECOND_NANOS,
+            9 * MINUTE_NANOS + 45 * SECOND_NANOS,
+            12 * MINUTE_NANOS,
+        ];
+        let rows = |sql: &str| -> Vec<String> {
+            conn.query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows())
+                        .map(|i| {
+                            (0..batch.num_columns())
+                                .map(|c| {
+                                    let column =
+                                        cast(batch.column(c), &DataType::Utf8).expect("cast");
+                                    let column = column.as_string::<i32>();
+                                    match column.is_null(i) {
+                                        true => "NULL".to_owned(),
+                                        false => column.value(i).to_owned(),
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join("|")
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let plan_of = |sql: &str| -> String {
+            conn.query_sql(&format!("EXPLAIN {sql}"))
+                .expect("explain")
+                .iter()
+                .flat_map(|batch| {
+                    let lines = batch.column(1).as_string::<i32>();
+                    (0..lines.len())
+                        .map(|i| lines.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for (name, zone, floors) in [
+            ("logs_plain", None, true),
+            ("logs_utc", Some("UTC"), true),
+            ("logs_ist", Some("+05:30"), false),
+        ] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new(
+                    "ts",
+                    DataType::Timestamp(TimeUnit::Nanosecond, zone.map(Arc::from)),
+                    true,
+                ),
+                Field::new("body", DataType::LargeUtf8, false),
+            ]));
+            let table = conn
+                .create_table(name, Arc::clone(&schema), IndexSpec::new().fts("body"))
+                .expect("create");
+            for (file, start) in starts.into_iter().enumerate() {
+                let ts: Vec<Option<i64>> = (0..BUCKET_ROWS)
+                    .map(|row| (file != 3 || row != 3).then_some(start + row * SECOND_NANOS))
+                    .collect();
+                let bodies: Vec<String> = (0..BUCKET_ROWS)
+                    .map(|row| match row % 3 {
+                        0 => format!("error f{file} r{row}"),
+                        _ => format!("ok f{file} r{row}"),
+                    })
+                    .collect();
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(TimestampNanosecondArray::from(ts).with_timezone_opt(zone)),
+                        Arc::new(LargeStringArray::from(
+                            bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                        )),
+                    ],
+                )
+                .expect("batch");
+                table.append(&batch, None).expect("append");
+            }
+            table
+                .delete(col("body").eq(lit("error f0 r3")))
+                .expect("delete");
+            for (unit, counted) in [("minute", floors), ("hour", floors), ("second", false)] {
+                let query = |ts: &str| {
+                    format!(
+                        "SELECT date_trunc('{unit}', {ts}) AS bucket, count(*) AS cnt FROM {name} \
+                         WHERE text_match(body, 'error') GROUP BY bucket ORDER BY bucket"
+                    )
+                };
+                let sql = query("ts");
+                assert_eq!(
+                    rows(&sql),
+                    rows(&query("ts + INTERVAL '0' SECOND")),
+                    "{sql}"
+                );
+                let plan = plan_of(&sql);
+                assert_eq!(plan.contains("__time_buckets"), counted, "{sql}: {plan}");
+                if counted && unit == "minute" {
+                    assert!(
+                        plan.contains("scans 2 superfiles whose rows span buckets"),
+                        "{sql}: {plan}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Files in the every-row range test's tables, and rows in each.
+    const EVERY_ROW_FILES: i64 = 3;
+    const EVERY_ROW_ROWS: i64 = 50;
+
+    /// A range on a range-indexed column that every file's statistics show holds every row is
+    /// checked nowhere in the plan; one they cannot show is.
+    #[test]
+    fn a_range_every_row_of_the_table_holds_is_not_checked() {
+        // Two tables of EVERY_ROW_FILES files of EVERY_ROW_ROWS rows, `seq` (range indexed,
+        // nullable) running on across files, `svc` unindexed, `x` in every third row; `holes`
+        // has one NULL `seq`.
+        //  - over `full`, `seq` over its every value, alone, beside `svc = 'x'` and under a
+        //    LIMIT: the rows the same filter on `seq + 0` keeps, and no plan line checks `seq`;
+        //  - over `full` leaving out the lowest value, or over `holes`: the same rows, with the
+        //    range checked.
+        // This test pins the conjunct left unchecked only where every row holds it.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, true),
+            Field::new("svc", DataType::LargeUtf8, false),
+        ]));
+        for (name, null_at) in [("full", None), ("holes", Some(EVERY_ROW_ROWS + 1))] {
+            let table = conn
+                .create_table(name, Arc::clone(&schema), IndexSpec::new().range("seq"))
+                .expect("create");
+            for file in 0..EVERY_ROW_FILES {
+                let rows = file * EVERY_ROW_ROWS..(file + 1) * EVERY_ROW_ROWS;
+                let seq: Vec<Option<i64>> = rows
+                    .clone()
+                    .map(|r| (Some(r) != null_at).then_some(r))
+                    .collect();
+                let svc: Vec<&str> = rows.map(|r| if r % 3 == 0 { "x" } else { "y" }).collect();
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(seq)),
+                        Arc::new(LargeStringArray::from(svc)),
+                    ],
+                )
+                .expect("batch");
+                table.append(&batch, None).expect("append");
+            }
+        }
+        let last = EVERY_ROW_FILES * EVERY_ROW_ROWS - 1;
+        let checks_seq = |sql: &str| -> bool {
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            plan.iter().any(|batch| {
+                let lines = batch.column(1).as_string::<i32>();
+                (0..lines.len()).any(|i| {
+                    let line = lines.value(i);
+                    // The expressions a line checks: a `FilterExec`'s, or a scan's predicates,
+                    // not its projection.
+                    let checked = match (line.find("FilterExec:"), line.find("predicate=")) {
+                        (Some(at), _) => &line[at..],
+                        (None, Some(at)) => &line[at..],
+                        (None, None) => "",
+                    };
+                    let checked = checked.split(", projection=").next().unwrap_or_default();
+                    checked.contains("seq")
+                })
+            })
+        };
+        let count = |sql: &str| -> i64 {
+            conn.query_sql(sql).expect("sql")[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count")
+                .value(0)
+        };
+        let rows = |sql: &str| -> usize {
+            conn.query_sql(sql)
+                .expect("sql")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum()
+        };
+        for (table, lo, dropped) in [("full", 0, true), ("full", 1, false), ("holes", 0, false)] {
+            for (filter, oracle) in [
+                (
+                    format!("seq BETWEEN {lo} AND {last}"),
+                    format!("seq + 0 BETWEEN {lo} AND {last}"),
+                ),
+                (
+                    format!("svc = 'x' AND seq >= {lo}"),
+                    format!("svc = 'x' AND seq + 0 >= {lo}"),
+                ),
+            ] {
+                let sql = format!("SELECT count(*) FROM {table} WHERE {filter}");
+                let want = count(&format!("SELECT count(*) FROM {table} WHERE {oracle}"));
+                assert_eq!(count(&sql), want, "{sql}");
+                let select = format!("SELECT seq, svc FROM {table} WHERE {filter}");
+                assert_eq!(checks_seq(&select), !dropped, "{select}");
+                let limited = format!("{select} LIMIT 7");
+                assert_eq!(rows(&limited), 7usize.min(want as usize), "{limited}");
+                assert_eq!(checks_seq(&limited), !dropped, "{limited}");
+            }
+        }
+    }
+
     /// The count `sql` answers on `conn`, and whether its plan keeps a `FilterExec`.
     fn count_and_filtered(conn: &Connection, sql: &str) -> (i64, bool) {
         let count = conn.query_sql(sql).expect("count")[0]
@@ -6704,6 +6937,294 @@ mod tests {
             let counted =
                 format!("SELECT count(*) FROM logs WHERE regexp_like(lower(body), '{pattern}')");
             assert!(!count_and_filtered(&conn, &counted).1, "{counted}");
+        }
+    }
+
+    /// Under a plain `LIMIT`, a word pattern no word prefix narrows is checked over the rows
+    /// even when the statement does not return its column; one a prefix narrows keeps the index.
+    #[test]
+    fn a_limited_pattern_without_a_word_prefix_is_checked_over_the_rows() {
+        // A `split_by_non_alpha` body with the edge cases of [`word_pattern_lines`], over two
+        // files, and a `svc` column; statements return `svc` alone.
+        //  - under `LIMIT`, each of WORD_PATTERNS returns as many rows as the row filter keeps
+        //    (`concat(body, ' ')` keeps the planner off the index), and only `svc`;
+        //  - a suffix and a literal (the planner's `LIKE '%charge%'`) are checked through a
+        //    `FilterExec`, the patterns a prefix narrows are not;
+        //  - without `LIMIT`, or as a count, the suffix keeps the index;
+        //  - `LIMIT 1` returns one row.
+        // This test pins where a limited pattern is checked, and its rows either way.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("svc", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .fts(FtsField::new("body").analyzer("split_by_non_alpha"))
+                    .fts(FtsField::new("svc").analyzer("keyword")),
+            )
+            .expect("create");
+        let lines = word_pattern_lines();
+        for half in lines.chunks(lines.len().div_ceil(2)) {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(vec!["web"; half.len()])),
+                    Arc::new(LargeStringArray::from(
+                        half.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let unprefixed = ["tion([^a-z0-9]|$)", "char[g]e"];
+        let returned = |sql: &str| -> (usize, Vec<String>, bool) {
+            let batches = conn.query_sql(sql).expect("sql");
+            let rows = batches.iter().map(RecordBatch::num_rows).sum();
+            let columns = batches
+                .first()
+                .map(|batch| {
+                    batch
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|field| field.name().clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            let filtered = plan.iter().any(|batch| {
+                let lines = batch.column(1).as_string::<i32>();
+                (0..lines.len()).any(|i| lines.value(i).contains("FilterExec"))
+            });
+            (rows, columns, filtered)
+        };
+        for pattern in WORD_PATTERNS {
+            let (want, _) = count_and_filtered(
+                &conn,
+                &format!(
+                    "SELECT count(*) FROM logs WHERE regexp_like(lower(concat(body, ' ')), '{pattern}')"
+                ),
+            );
+            let sql = format!(
+                "SELECT svc FROM logs WHERE regexp_like(lower(body), '{pattern}') LIMIT {}",
+                lines.len()
+            );
+            let (rows, columns, filtered) = returned(&sql);
+            assert_eq!(rows as i64, want, "{sql}");
+            assert_eq!(columns, ["svc"], "{sql}");
+            assert_eq!(filtered, unprefixed.contains(&pattern), "{sql}");
+        }
+        let suffix = "regexp_like(lower(body), 'tion([^a-z0-9]|$)')";
+        let (rows, _, filtered) = returned(&format!("SELECT svc FROM logs WHERE {suffix}"));
+        assert!(rows > 0 && !filtered, "without LIMIT the index answers");
+        let counted = format!("SELECT count(*) FROM logs WHERE {suffix}");
+        assert_eq!(count_and_filtered(&conn, &counted), (rows as i64, false));
+        let (one, _, _) = returned(&format!("SELECT svc FROM logs WHERE {suffix} LIMIT 1"));
+        assert_eq!(one, 1);
+    }
+
+    /// Rows in each file of the ranked-pattern test.
+    const RANKED_PATTERN_ROWS: i64 = 200;
+    /// Rows the ranked-pattern test's sort keeps.
+    const RANKED_PATTERN_K: usize = 3;
+
+    /// Under `ORDER BY ... LIMIT`, a word pattern no word prefix narrows is checked over the rows
+    /// of a scan the sort above ranks; one a prefix narrows keeps the index.
+    #[test]
+    fn a_ranked_pattern_without_a_word_prefix_is_checked_over_the_rows() {
+        // Two files of a range-indexed `seq` and a `split_by_non_alpha` body cycling through
+        // `connection lost`, `action taken`, `conn retry` and `plain`.
+        //  - `ORDER BY seq DESC LIMIT 3` under a suffix returns the three last rows the row
+        //    filter keeps, through a `FilterExec`;
+        //  - under a word-start pattern it returns its three last rows, with no `FilterExec`;
+        //  - `ORDER BY seq LIMIT 3`, which the range index hints, returns the suffix's first three
+        //    rows, through a `FilterExec`, alone and beside a range on `seq`: the scan below ranks
+        //    nothing before the check.
+        // This test pins where a ranked pattern is checked, and its rows either way.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .range("seq")
+                    .fts(FtsField::new("body").analyzer("split_by_non_alpha")),
+            )
+            .expect("create");
+        let line = |seq: i64| match seq % 4 {
+            0 => "connection lost",
+            1 => "action taken",
+            2 => "conn retry",
+            _ => "plain",
+        };
+        for file in 0..2 {
+            let seqs: Vec<i64> =
+                (file * RANKED_PATTERN_ROWS..(file + 1) * RANKED_PATTERN_ROWS).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(seqs.clone())),
+                    Arc::new(LargeStringArray::from(
+                        seqs.iter().map(|&seq| line(seq)).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let ranked_where = |filter: &str, order: &str| -> (Vec<i64>, bool) {
+            let sql = format!(
+                "SELECT seq FROM logs WHERE {filter} ORDER BY seq {order} LIMIT {RANKED_PATTERN_K}"
+            );
+            let seqs = conn
+                .query_sql(&sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    let column = batch.column(0).as_primitive::<Int64Type>();
+                    (0..column.len())
+                        .map(|i| column.value(i))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            let filtered = plan.iter().any(|batch| {
+                let lines = batch.column(1).as_string::<i32>();
+                (0..lines.len()).any(|i| lines.value(i).contains("FilterExec"))
+            });
+            (seqs, filtered)
+        };
+        let ranked_by = |pattern: &str, order: &str| {
+            ranked_where(&format!("regexp_like(lower(body), '{pattern}')"), order)
+        };
+        let ranked = |pattern: &str| ranked_by(pattern, "DESC");
+        let last = |keep: &dyn Fn(i64) -> bool| -> Vec<i64> {
+            (0..2 * RANKED_PATTERN_ROWS)
+                .rev()
+                .filter(|&seq| keep(seq))
+                .take(RANKED_PATTERN_K)
+                .collect()
+        };
+        // `connection` and `action` end in `tion`.
+        assert_eq!(
+            ranked("tion([^a-z0-9]|$)"),
+            (last(&|seq| seq % 4 <= 1), true)
+        );
+        // `connection` and `conn` start with `conn`.
+        assert_eq!(
+            ranked("(^|[^a-z0-9])conn"),
+            (last(&|seq| seq % 4 == 0 || seq % 4 == 2), false)
+        );
+        let first: Vec<i64> = (0..2 * RANKED_PATTERN_ROWS)
+            .filter(|&seq| seq % 4 <= 1)
+            .take(RANKED_PATTERN_K)
+            .collect();
+        assert_eq!(ranked_by("tion([^a-z0-9]|$)", "ASC"), (first.clone(), true));
+        assert_eq!(
+            ranked_where(
+                "seq >= 0 AND regexp_like(lower(body), 'tion([^a-z0-9]|$)')",
+                "ASC"
+            ),
+            (first, true)
+        );
+    }
+
+    /// Lines in each table of [`a_whole_dictionary_walk_is_taken_only_where_it_pays`]: enough
+    /// distinct terms for the walk's gate to apply.
+    const WALK_GATE_ROWS: usize = 70_000;
+    /// Words every line of that test's dense table carries besides its id.
+    const WALK_GATE_SHARED_WORDS: usize = 20;
+
+    /// A word pattern or fuzzy word whose walk visits every term is answered from the
+    /// dictionary only where the column holds enough tokens per distinct term; elsewhere it is a
+    /// row filter. A pattern with a word prefix keeps the index either way.
+    #[test]
+    fn a_whole_dictionary_walk_is_taken_only_where_it_pays() {
+        // Two tables of WALK_GATE_ROWS lines, past the gate's floor of distinct terms:
+        //  - `sparse`: each line `req <id> code <n> done`, two of its five words its own,
+        //    about 2.5 tokens per distinct term;
+        //  - `dense`: each line its own id and the same WALK_GATE_SHARED_WORDS words, one of
+        //    them `done`, about 21 tokens per distinct term.
+        // In each, a suffix count, a fuzzy distinct and a word-start count equal the row
+        // filter's; over `sparse` the suffix and the fuzzy word are checked through a
+        // `FilterExec`, over `dense` neither is; the word-start count keeps the index in both.
+        // This test pins the gate on tokens per distinct term, and the rows either way.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "body",
+            DataType::LargeUtf8,
+            false,
+        )]));
+        let shared: Vec<String> = (0..WALK_GATE_SHARED_WORDS - 1)
+            .map(|word| format!("word{word}"))
+            .chain(["done".to_string()])
+            .collect();
+        let tables: [(&str, Box<dyn Fn(usize) -> String>, bool); 2] = [
+            (
+                "sparse",
+                Box::new(|row| format!("req {row:05}x code {row} done")),
+                false,
+            ),
+            (
+                "dense",
+                Box::new(|row| format!("id{row:05} {}", shared.join(" "))),
+                true,
+            ),
+        ];
+        for (name, line, walks) in tables {
+            let lines: Vec<String> = (0..WALK_GATE_ROWS).map(&line).collect();
+            let table = conn
+                .create_table(
+                    name,
+                    Arc::clone(&schema),
+                    IndexSpec::new().fts(FtsField::new("body").analyzer("split_by_non_alpha")),
+                )
+                .expect("create");
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(LargeStringArray::from(
+                    lines.iter().map(String::as_str).collect::<Vec<_>>(),
+                ))],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+            let suffix = format!(
+                "SELECT count(*) FROM {name} WHERE regexp_like(lower(body), 'one([^a-z0-9]|$)')"
+            );
+            let oracle = format!(
+                "SELECT count(*) FROM {name} \
+                 WHERE regexp_like(lower(concat(body, ' ')), 'one([^a-z0-9]|$)')"
+            );
+            let (want, _) = count_and_filtered(&conn, &oracle);
+            assert_eq!(want, WALK_GATE_ROWS as i64, "{oracle}");
+            assert_eq!(
+                count_and_filtered(&conn, &suffix),
+                (want, !walks),
+                "{suffix}"
+            );
+            let fuzzy = format!(
+                "SELECT count(DISTINCT rid) FROM (SELECT _id AS rid, \
+                 unnest(string_to_array(regexp_replace(lower(body), '[^a-z0-9]+', ' ', 'g'), ' ')) \
+                 AS tok FROM {name}) WHERE tok <> '' AND levenshtein(tok, 'dome') <= 1"
+            );
+            assert_eq!(count_and_filtered(&conn, &fuzzy), (want, !walks), "{fuzzy}");
+            let prefix = format!(
+                "SELECT count(*) FROM {name} WHERE regexp_like(lower(body), '(^|[^a-z0-9])don')"
+            );
+            assert_eq!(
+                count_and_filtered(&conn, &prefix),
+                (want, false),
+                "{prefix}"
+            );
         }
     }
 

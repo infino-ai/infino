@@ -1341,15 +1341,15 @@ mod tests {
     };
     use crate::{
         superfile::{
-            format::fts::{VERSION_V11, hdr},
+            format::fts::{VERSION_V11, VERSION_V12, hdr},
             fts::{
                 bm25::Bm25Params,
-                builder::FtsBuilder,
+                builder::{FtsBuilder, SIDE_DICTIONARY_MAX_BYTES},
                 tokenize::{MAX_TOKEN_CHARS, SplitByNonAlphaTokenizer},
             },
             lazy_source::{LazyByteSource, LazyByteSourceError},
         },
-        utils::terms::TermDictBuilder,
+        utils::terms::{DictEntry, TermDictBuilder},
     };
 
     /// How long each read of an [`OverlapSource`] takes, long enough that
@@ -1950,6 +1950,66 @@ mod tests {
             "held {} after {held}, with a {index}-byte index",
             r.held_bytes()
         );
+    }
+
+    /// A blob whose side terms pass the builder's cap is written without a side dictionary, and
+    /// answers a word pattern by walking every term.
+    #[tokio::test]
+    async fn a_blob_whose_side_terms_pass_the_cap_walks_every_term() {
+        // A `split_by_non_alpha` blob of [`word_prefix_docs`] and, besides, enough distinct
+        // non-ASCII words that their side terms pass SIDE_DICTIONARY_MAX_BYTES, read lazily.
+        //  - its header says version 12, and the reader finds no side dictionary;
+        //  - each pattern's rows bracket the regex over the lowercased text;
+        //  - a pattern with a word prefix reads the whole dictionary, as one without does.
+        // This test pins the side dictionary's cap and the blob a reader makes of it.
+        let side_words = SIDE_DICTIONARY_MAX_BYTES / size_of::<DictEntry>() + 1;
+        let mut docs = word_prefix_docs(PREFIX_TEST_WORDS);
+        docs.extend((0..side_words).map(|i| format!("é{i} note")));
+        let mut b = FtsBuilder::new();
+        b.register_column_with_tokenizer(
+            "body".into(),
+            false,
+            Arc::new(SplitByNonAlphaTokenizer),
+            Bm25Params::STANDARD,
+        )
+        .expect("register");
+        for (row, doc) in docs.iter().enumerate() {
+            b.add_doc(0, row as u32, doc).expect("add doc");
+        }
+        let blob = Bytes::from(b.finish().expect("finish"));
+        assert_eq!(read_u32_le(&blob[hdr::VERSION_OFF..]), VERSION_V12);
+        let source = Arc::new(OverlapSource::new(blob));
+        let src: Arc<dyn LazyByteSource> = source.clone();
+        let r = FtsReader::open_lazy(src, SPLIT_BODY_JSON, OpenOptions::for_object_store())
+            .await
+            .expect("open_lazy");
+        assert!(
+            r.side_dict_range.is_none(),
+            "no side dictionary was written"
+        );
+        let lowered = StringArray::from_iter_values(docs.iter().map(|doc| doc.to_lowercase()));
+        let dictionary = r.dict_range.len();
+        for regex in [
+            "(^|[^a-z0-9])charg",
+            "(^|[^a-z0-9])sharg",
+            "(^|[^a-z0-9])filler123[0-9]",
+            "(^|[^a-z0-9])[cx]harg",
+        ] {
+            let pattern = WordPattern::parse(regex).expect("a word pattern");
+            source.bytes.store(0, Ordering::SeqCst);
+            let (mut rows, _) = r
+                .word_rows("body", &[&pattern], None, None)
+                .await
+                .expect("word_rows");
+            let matched =
+                regexp_is_match_scalar(&lowered, regex, None).expect("the regex compiles");
+            let oracle: RoaringBitmap = (0..docs.len() as u32)
+                .filter(|&row| matched.value(row as usize))
+                .collect();
+            assert_bracketed(&rows.remove(0), &oracle, regex);
+            let read = source.bytes.load(Ordering::SeqCst);
+            assert!(read >= dictionary, "{regex}: read {read}");
+        }
     }
 
     /// The blob the version-11 writer wrote over [`word_prefix_docs`] of

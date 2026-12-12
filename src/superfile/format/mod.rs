@@ -191,6 +191,11 @@ pub mod fts {
     /// where the side dictionary starts; the postings follow the side
     /// dictionary. A reader of `V11` refuses the file, as it would misread
     /// where the postings start.
+    ///
+    /// A writer whose side terms pass its cap writes no side dictionary:
+    /// the side dictionary's offset is then the postings' offset, with no
+    /// bytes and no CRC between them, and a reader walks every term for such
+    /// a pattern, as on a `V11` blob.
     pub const VERSION_V12: u32 = 12;
 
     /// Bytes [`VERSION_V12`] adds to the trailer before the doc-lengths

@@ -365,6 +365,9 @@ pub(super) enum PausePoint {
     /// A ranked full-text query has planned which superfiles it reads and
     /// whether any has deleted rows; no superfile is read yet.
     FtsAfterPlan,
+    /// A `WHERE` a search ranks within has resolved its scope, which is not
+    /// yet returned.
+    ScopeResolved,
 }
 
 /// A one-shot pause at one [`PausePoint`].
@@ -878,10 +881,13 @@ impl Supertable {
         // asks for it ([`Self::companion`]) to see the error.
         //
         // The term index's root is read meanwhile, and then its slices' block
-        // indexes, within a budget: every text query routed by it reads the
-        // root first, and a lookup the block index of each slice it reads, so
-        // a query right after the open would otherwise wait for each in turn.
-        // The open waits for them, so none is still reading once it returns.
+        // indexes, within a budget of one round of reads (see
+        // `TermIndex::preload_block_indexes`): every text query routed by it
+        // reads the root first, and a lookup the block index of each slice it
+        // reads, so a query right after the open would otherwise wait for each
+        // in turn. The open waits for them, at most one round trip after the
+        // root, so none is still reading once it returns: read in the
+        // background, they would land in the first query, beside its own reads.
         // A root or index that fails to load is left to the query, which reads
         // it again and reports the error.
         let term_index_manifest = Arc::clone(&manifest);
@@ -3274,6 +3280,7 @@ mod tests {
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
+            mpsc,
         },
         thread,
         time::Duration,
@@ -3321,6 +3328,7 @@ mod tests {
         test_helpers::{
             build_title_batch, default_disk_cache, default_supertable_options, default_tokenizer,
             fault_storage::{FaultOp, FaultStorage},
+            slow_storage::SlowStorage,
         },
     };
 
@@ -10621,6 +10629,51 @@ mod tests {
                 "pointer reads by the first query after an open, window {window:?}"
             );
         }
+    }
+
+    /// Rows of distinct words in [`an_open_does_not_wait_for_the_block_indexes_it_reads_ahead`]:
+    /// enough to make a term index slice too large to be read whole, so its block index is read
+    /// ahead.
+    const RANGED_SLICE_ROWS: usize = 40_000;
+    /// How long that test lets an open take before calling it stuck.
+    const OPEN_STUCK_AFTER: Duration = Duration::from_secs(30);
+    /// How long that test watches an open whose block index reads are held, to see it wait.
+    const OPEN_WAITS_FOR: Duration = Duration::from_millis(300);
+
+    /// An open reads its term index's root and then, within one round, its slices' block
+    /// indexes, and returns once they are in: a table opened while those reads are held waits
+    /// for them, and opens once they go on.
+    #[test]
+    fn an_open_waits_for_the_block_indexes_it_reads_ahead() {
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let producer = Supertable::create(opts().with_storage(Arc::clone(&local))).expect("create");
+        let words: Vec<String> = (0..RANGED_SLICE_ROWS)
+            .map(|i| format!("w{i:06}x"))
+            .collect();
+        let titles: Vec<&str> = words.iter().map(String::as_str).collect();
+        let mut w = producer.writer().expect("writer");
+        w.append(&title_batch(&titles)).expect("append");
+        w.commit().expect("commit");
+        drop(w);
+        drop(producer);
+
+        let slow = SlowStorage::wrap(Arc::clone(&local), Duration::ZERO);
+        slow.hold_reads_of("term-index/slice-");
+        let storage = Arc::clone(&slow) as Arc<dyn StorageProvider>;
+        let (opened, open) = mpsc::channel();
+        thread::spawn(move || {
+            drop(opened.send(Supertable::open(opts().with_storage(storage)).map(drop)));
+        });
+        let held = open.recv_timeout(OPEN_WAITS_FOR);
+        let read_ahead_started = slow.reads_of("term-index/slice-") > 0;
+        slow.release_reads();
+        assert!(held.is_err(), "the open waits for its block index reads");
+        assert!(read_ahead_started, "the open reads a block index ahead");
+        open.recv_timeout(OPEN_STUCK_AFTER)
+            .expect("the open returns once its reads go on")
+            .expect("open");
     }
 
     /// An open keeps the etag of the pointer it read, so the handle's first

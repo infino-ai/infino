@@ -1202,11 +1202,14 @@ impl FtsReader {
         // where the doc-id map or the doc-lengths directory begins.
         // On a blob with a side dictionary the term dictionary ends where it starts, and the
         // trailer's two offsets must fall inside the regions they name: the key area inside the
-        // term dictionary, the side dictionary between it and the postings.
+        // term dictionary, the side dictionary between it and the postings. A side dictionary
+        // that starts where the postings do was not written (its terms passed the builder's
+        // cap): it has no bytes, not even a CRC, and the blob is read as one without.
         let dict_end = match side_at {
             Some((side_offset, keys_at)) => {
+                let written = side_offset != postings_offset;
                 if side_offset < dict_offset + format::CRC_BYTES
-                    || postings_offset < side_offset + format::CRC_BYTES
+                    || (written && postings_offset < side_offset + format::CRC_BYTES)
                     || keys_at < dict_offset
                     || keys_at > side_offset - format::CRC_BYTES
                 {
@@ -1220,8 +1223,9 @@ impl FtsReader {
             None => postings_offset,
         };
         let dict_range = dict_offset..dict_end.saturating_sub(format::CRC_BYTES); // strip CRC
-        let side_dict_range =
-            side_at.map(|(side_offset, _)| side_offset..postings_offset - format::CRC_BYTES);
+        let side_dict_range = side_at
+            .filter(|&(side_offset, _)| side_offset != postings_offset)
+            .map(|(side_offset, _)| side_offset..postings_offset - format::CRC_BYTES);
         let dict_keys_at = side_at.map_or(dict_range.end, |(_, keys_at)| keys_at);
         let postings_range = postings_offset..postings_end.saturating_sub(format::CRC_BYTES); // strip CRC
         let positions_range = positions_offset..regions_end.saturating_sub(format::CRC_BYTES); // strip CRC
