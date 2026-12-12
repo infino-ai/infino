@@ -7028,6 +7028,116 @@ mod tests {
         assert_eq!(one, 1);
     }
 
+    /// Rows in each file of the ranked-pattern test.
+    const RANKED_PATTERN_ROWS: i64 = 200;
+    /// Rows the ranked-pattern test's sort keeps.
+    const RANKED_PATTERN_K: usize = 3;
+
+    /// Under `ORDER BY ... LIMIT`, a word pattern no word prefix narrows is checked over the rows
+    /// of a scan the sort above ranks; one a prefix narrows keeps the index.
+    #[test]
+    fn a_ranked_pattern_without_a_word_prefix_is_checked_over_the_rows() {
+        // Two files of a range-indexed `seq` and a `split_by_non_alpha` body cycling through
+        // `connection lost`, `action taken`, `conn retry` and `plain`.
+        //  - `ORDER BY seq DESC LIMIT 3` under a suffix returns the three last rows the row
+        //    filter keeps, through a `FilterExec`;
+        //  - under a word-start pattern it returns its three last rows, with no `FilterExec`;
+        //  - `ORDER BY seq LIMIT 3`, which the range index hints, returns the suffix's first three
+        //    rows, through a `FilterExec`, alone and beside a range on `seq`: the scan below ranks
+        //    nothing before the check.
+        // This test pins where a ranked pattern is checked, and its rows either way.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .range("seq")
+                    .fts(FtsField::new("body").analyzer("split_by_non_alpha")),
+            )
+            .expect("create");
+        let line = |seq: i64| match seq % 4 {
+            0 => "connection lost",
+            1 => "action taken",
+            2 => "conn retry",
+            _ => "plain",
+        };
+        for file in 0..2 {
+            let seqs: Vec<i64> =
+                (file * RANKED_PATTERN_ROWS..(file + 1) * RANKED_PATTERN_ROWS).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(seqs.clone())),
+                    Arc::new(LargeStringArray::from(
+                        seqs.iter().map(|&seq| line(seq)).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let ranked_where = |filter: &str, order: &str| -> (Vec<i64>, bool) {
+            let sql = format!(
+                "SELECT seq FROM logs WHERE {filter} ORDER BY seq {order} LIMIT {RANKED_PATTERN_K}"
+            );
+            let seqs = conn
+                .query_sql(&sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    let column = batch.column(0).as_primitive::<Int64Type>();
+                    (0..column.len())
+                        .map(|i| column.value(i))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            let filtered = plan.iter().any(|batch| {
+                let lines = batch.column(1).as_string::<i32>();
+                (0..lines.len()).any(|i| lines.value(i).contains("FilterExec"))
+            });
+            (seqs, filtered)
+        };
+        let ranked_by = |pattern: &str, order: &str| {
+            ranked_where(&format!("regexp_like(lower(body), '{pattern}')"), order)
+        };
+        let ranked = |pattern: &str| ranked_by(pattern, "DESC");
+        let last = |keep: &dyn Fn(i64) -> bool| -> Vec<i64> {
+            (0..2 * RANKED_PATTERN_ROWS)
+                .rev()
+                .filter(|&seq| keep(seq))
+                .take(RANKED_PATTERN_K)
+                .collect()
+        };
+        // `connection` and `action` end in `tion`.
+        assert_eq!(
+            ranked("tion([^a-z0-9]|$)"),
+            (last(&|seq| seq % 4 <= 1), true)
+        );
+        // `connection` and `conn` start with `conn`.
+        assert_eq!(
+            ranked("(^|[^a-z0-9])conn"),
+            (last(&|seq| seq % 4 == 0 || seq % 4 == 2), false)
+        );
+        let first: Vec<i64> = (0..2 * RANKED_PATTERN_ROWS)
+            .filter(|&seq| seq % 4 <= 1)
+            .take(RANKED_PATTERN_K)
+            .collect();
+        assert_eq!(ranked_by("tion([^a-z0-9]|$)", "ASC"), (first.clone(), true));
+        assert_eq!(
+            ranked_where(
+                "seq >= 0 AND regexp_like(lower(body), 'tion([^a-z0-9]|$)')",
+                "ASC"
+            ),
+            (first, true)
+        );
+    }
+
     /// Lines in each table of [`a_whole_dictionary_walk_is_taken_only_where_it_pays`]: enough
     /// distinct terms for the walk's gate to apply.
     const WALK_GATE_ROWS: usize = 70_000;

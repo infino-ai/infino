@@ -112,9 +112,15 @@ fn try_rewrite(plan: &LogicalPlan) -> DfResult<Option<LogicalPlan>> {
     let Some(provider) = provider_of(scan) else {
         return Ok(None);
     };
-    if provider.has_top_k() {
+    if provider.is_ranked() {
         return Ok(None);
     }
+    // A sort the hint is not sound for still keeps its first rows: the scan is marked so.
+    let unhinted = |plan: &LogicalPlan| -> DfResult<Option<LogicalPlan>> {
+        let source =
+            provider_as_source(Arc::new(provider.ranked_above()) as Arc<dyn TableProvider>);
+        Ok(Some(with_scan_source(plan, &source)?))
+    };
     predicates.extend(scan.filters.iter().flat_map(split_conjunction).cloned());
     let range_cols = provider.manifest().table_schema().range_column_types();
     let id_column = provider.manifest().options.id_column.as_str();
@@ -137,11 +143,11 @@ fn try_rewrite(plan: &LogicalPlan) -> DfResult<Option<LogicalPlan>> {
             &range_cols,
         )? {
             Some(walk) => Some(walk),
-            None => return Ok(None),
+            None => return unhinted(plan),
         },
     };
     if predicates.is_empty() && sort_expr.nulls_first {
-        return Ok(None);
+        return unhinted(plan);
     }
     let hinted = Arc::new(provider.with_top_k(TopKHint {
         column: column.name.clone(),

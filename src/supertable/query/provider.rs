@@ -718,6 +718,11 @@ pub(crate) struct SupertableProvider {
     /// on a range-indexed `column`: the scan then reads only the rows the index puts first, or the
     /// rows its walk finds ([`Self::top_k_rows`]).
     top_k: Option<TopKHint>,
+    /// Set by the same rule on a scan feeding `ORDER BY column LIMIT k` that it gives no hint
+    /// (the column has no range index, rows with no value sort first, the walk cannot keep the
+    /// sort's answer): a sort keeping its first rows still reads this scan, so a check over the
+    /// rows that stops early serves it (see [`Self::decoded_conjuncts`]).
+    ranked: bool,
     /// The reader the top-k walk reads through, held weakly as a cached session holds the provider.
     walk_reader: WeakReader,
     /// Set by the covered-aggregate rewrite (`covered_agg`) on the scan
@@ -840,6 +845,7 @@ impl SupertableProvider {
             dictionary_walks: Arc::default(),
             value_count_carry: Arc::default(),
             top_k: None,
+            ranked: false,
             walk_reader: WeakReader::from_reader(reader),
             count_range: None,
             read_rows: None,
@@ -906,6 +912,7 @@ impl SupertableProvider {
         Self {
             segment_filter: Some([entry.superfile_id].into_iter().collect()),
             top_k: None,
+            ranked: false,
             count_range: None,
             read_rows: Some((entry, rows)),
             ..self.sibling()
@@ -922,6 +929,7 @@ impl SupertableProvider {
         Self {
             segment_filter: Some(segments),
             top_k: None,
+            ranked: false,
             count_range: None,
             ..self.sibling()
         }
@@ -948,6 +956,21 @@ impl SupertableProvider {
     /// idempotency guard.
     pub(crate) fn has_top_k(&self) -> bool {
         self.top_k.is_some()
+    }
+
+    /// This provider read by a sort that keeps its first rows, which gave it no hint (see
+    /// `ranked`).
+    pub(crate) fn ranked_above(&self) -> Self {
+        Self {
+            ranked: true,
+            ..self.sibling()
+        }
+    }
+
+    /// Whether a sort keeping its first rows reads this provider, with a hint or without: the
+    /// top-k rule's idempotency guard for one it gave none.
+    pub(crate) fn is_ranked(&self) -> bool {
+        self.ranked || self.top_k.is_some()
     }
 
     /// The top-k hint this provider carries, for tests of the rule.
@@ -1086,6 +1109,7 @@ impl SupertableProvider {
             dictionary_walks: Arc::clone(&self.dictionary_walks),
             value_count_carry: Arc::clone(&self.value_count_carry),
             top_k: self.top_k.clone(),
+            ranked: self.ranked,
             walk_reader: self.walk_reader.clone(),
             count_range: self.count_range.clone(),
             read_rows: self.read_rows.clone(),
@@ -1524,15 +1548,26 @@ impl SupertableProvider {
     /// hold reads more than the column and makes every file's whole selection before the first
     /// row returns; the rows, read in order, stop at the first that are enough. A pattern with a
     /// word prefix keeps the index: its walk reads only the dictionary blocks under the prefix.
+    ///
+    /// So too under a top-k, for a pattern no word prefix narrows: the top-k walk cannot check
+    /// a word pattern, so the index's answer is the pattern's whole selection, a union of the
+    /// postings of every term it matches in every file, ranked to keep `k` rows. Checked over
+    /// the rows of a scan without the top-k, the sort above ranks what the check keeps, as it
+    /// did before the index answered the pattern. Any other pattern keeps the index, which ranks
+    /// its selection.
     fn decoded_conjuncts(
         &self,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Option<DecodedConjuncts> {
-        if self.top_k.is_some() || self.read_rows.is_some() || self.count_range.is_some() {
+        if self.read_rows.is_some() || self.count_range.is_some() {
             return None;
         }
+        // A top-k the index ranks: a pattern over a column the scan decodes keeps the index.
+        let hinted = self.top_k.is_some();
+        // A plan that stops at its first rows, whose check over rows read in order stops too.
+        let stops_early = limit.is_some() || self.is_ranked();
         let decoded = |column: &str| match projection {
             Some(indices) => indices
                 .iter()
@@ -1554,8 +1589,8 @@ impl SupertableProvider {
                     && tree.texts().is_empty()
                     && leaves.iter().all(|leaf| {
                         leaf.kind == LeafKind::Words
-                            && (decoded(&leaf.column)
-                                || (limit.is_some() && walks_every_term(&leaf.needle)))
+                            && ((decoded(&leaf.column) && !hinted)
+                                || (stops_early && walks_every_term(&leaf.needle)))
                     }))
                 .then_some(at)
             })
@@ -1598,7 +1633,9 @@ impl SupertableProvider {
                     continue;
                 }
                 let index = self.schema.index_of(&column.name).ok()?;
-                limit?;
+                if !stops_early {
+                    return None;
+                }
                 if !read.contains(&index) {
                     read.push(index);
                 }
@@ -4667,7 +4704,14 @@ impl TableProvider for SupertableProvider {
                 .collect();
             let widened: Option<Vec<usize>> =
                 projection.map(|indices| indices.iter().chain(&read).copied().collect());
-            let scanned = self.scan(state, widened.as_ref(), &rest, None).await?;
+            // Under a top-k the scan below reads every row the rest keeps: its rows are not yet
+            // the pattern's, so a top-k of them would rank the wrong ones. The sort above ranks.
+            let below = Self {
+                top_k: None,
+                ranked: false,
+                ..self.sibling()
+            };
+            let scanned = below.scan(state, widened.as_ref(), &rest, None).await?;
             let predicate = moved
                 .iter()
                 .map(|&at| filters[at].clone())
