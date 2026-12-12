@@ -945,6 +945,21 @@ impl<'a> HeldTerms<'a> {
     /// The `df` of `term` here, the same number the superfile's dictionary
     /// holds. `0` if asked but not held, `None` if never asked or held with
     /// no count (a term the index could not describe).
+    /// Bytes of `term`'s postings in this superfile, as the index records them: `0` when the
+    /// superfile does not hold it or holds it in one document, `None` when the index carries
+    /// no location for it.
+    pub(crate) fn postings_bytes(&self, term: &str) -> Option<u64> {
+        match self.entry(term) {
+            None => Some(0),
+            Some((_, _, location)) => match location {
+                term_index::Location::Pfor { len, .. }
+                | term_index::Location::Short { len, .. } => Some(u64::from(*len)),
+                term_index::Location::Inline { .. } => Some(0),
+                term_index::Location::None => None,
+            },
+        }
+    }
+
     pub(crate) fn df(&self, term: &str) -> Option<u64> {
         match self.entry(term) {
             Some((_, 0, _)) => None,

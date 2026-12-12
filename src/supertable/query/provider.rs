@@ -125,6 +125,7 @@ use crate::{
     superfile::{
         ReadError, SuperfileReader,
         error::FtsError,
+        format::footer::DATA_PAGE_ROW_LIMIT,
         fts::{
             fuzzy_word::FuzzyWord,
             reader::{BoolMode, ContainsRows, MatchWork, QueryDict},
@@ -1860,6 +1861,7 @@ impl SupertableProvider {
     async fn exact_rows(
         &self,
         reader: &Arc<SuperfileReader>,
+        superfile: Uuid,
         check: &ExactCheck,
         memos: &TermMemos,
         bound: Option<&RoaringBitmap>,
@@ -1935,21 +1937,24 @@ impl SupertableProvider {
                 return Ok((rows, work));
             }
         }
-        // A `NOT` beside positive conjuncts the index counts at most `gate` rows of here: their rows
-        // first, then those few checked against their text, so the negated terms' postings, as
-        // long as a common term's, are never read.
+        // A `NOT` beside positive conjuncts the index counts at most `gate` rows of here, whose
+        // negated terms' postings the memos left out (see `exact_memos`): the positive rows
+        // first, then those few checked against their text, so those postings are never read.
         if bound.is_none()
             && let Some(positives) = check.without_negations()
             && check
                 .positive_bound(&|column, term| memo_df(memos, column, term))
                 .is_some_and(|rows| rows <= gate)
+            && !negations_held(check, memos)
         {
             let (rows, positive_work) = Box::pin(self.exact_rows(
-                reader, &positives, memos, None, gate, tombstones, batch_size, None,
+                reader, superfile, &positives, memos, None, gate, tombstones, batch_size, None,
             ))
             .await?;
             work.merge(positive_work);
             let candidates = &rows - tombstones;
+            #[cfg(test)]
+            walk_probe::text_checked(superfile, candidates.len());
             let verified = check
                 .rows_holding(&self.manifest, reader, &candidates, batch_size)
                 .await?;
@@ -2512,6 +2517,7 @@ impl SupertableProvider {
         let (mut rows, _) = self
             .exact_rows(
                 &reader,
+                entry.superfile_id,
                 &plan.check,
                 &memos,
                 None,
@@ -3208,6 +3214,7 @@ impl SupertableProvider {
                         let (found, _) = self
                             .exact_rows(
                                 &reader,
+                                entry.superfile_id,
                                 check,
                                 &memos,
                                 None,
@@ -3321,6 +3328,7 @@ impl SupertableProvider {
                     let (mut rows, _) = self
                         .exact_rows(
                             &reader,
+                            entry.superfile_id,
                             check,
                             &memos,
                             None,
@@ -5001,6 +5009,7 @@ impl TableProvider for SupertableProvider {
             let tombstones = self.deleted_rows(entry.superfile_id, now)?;
             self.exact_rows(
                 &reader,
+                entry.superfile_id,
                 check,
                 &memos,
                 None,
@@ -5303,6 +5312,7 @@ impl TableProvider for SupertableProvider {
                                 let (rows, exact_work) = self
                                     .exact_rows(
                                         &prepared.reader,
+                                        entry.superfile_id,
                                         check,
                                         &memos,
                                         candidates.as_ref(),
@@ -6030,9 +6040,10 @@ fn memo_df(memos: &TermMemos, column: &str, term: &str) -> Option<u64> {
 }
 
 /// The memos `check` reads `superfile`'s exact rows through, from the term index's `locations`.
-/// Where the index counts the positive conjuncts at most `gate` rows there, and a `NOT` conjunct
-/// beside them, the negated terms' postings are not fetched: those few rows are checked against
-/// their text instead (see [`SupertableProvider::exact_rows`]).
+/// Where the index counts the positive conjuncts at most `gate` rows there, beside a `NOT`
+/// conjunct, and checking those rows against their text reads fewer bytes than the negated
+/// terms' postings ([`text_check_pays`]), the negated terms' postings are not fetched: those
+/// few rows are checked against their text instead (see [`SupertableProvider::exact_rows`]).
 async fn exact_memos(
     reader: &SuperfileReader,
     locations: &PlanLocations,
@@ -6041,10 +6052,21 @@ async fn exact_memos(
     gate: u64,
 ) -> TermMemos {
     let negated = check.negated_terms();
+    let held = |column: &str| locations.get(column)?.held(superfile);
     let few = !negated.is_empty()
         && check
-            .positive_bound(&|column, term| locations.get(column)?.held(superfile)?.df(term))
-            .is_some_and(|rows| rows <= gate);
+            .positive_bound(&|column, term| held(column)?.df(term))
+            .filter(|&rows| rows <= gate)
+            .is_some_and(|rows| {
+                let negated_bytes = negated
+                    .iter()
+                    .map(|&(column, term)| {
+                        held(column).and_then(|terms| terms.postings_bytes(term))
+                    })
+                    .try_fold(0u64, |sum, bytes| Some(sum.saturating_add(bytes?)));
+                negated_bytes
+                    .is_none_or(|bytes| text_check_pays(reader, &check.columns, rows, bytes))
+            });
     match few {
         true => {
             #[cfg(test)]
@@ -6056,6 +6078,68 @@ async fn exact_memos(
         }
         false => memos_from_plan_locations(reader, locations, superfile).await,
     }
+}
+
+/// Whether every term `check` negates is in `memos`: then its postings are read, and the rows
+/// they hold subtracted, rather than the positive rows checked against their text.
+fn negations_held(check: &ExactCheck, memos: &TermMemos) -> bool {
+    check
+        .negated_terms()
+        .iter()
+        .all(|&(column, term)| memos.get(column).is_some_and(|memo| memo.covers(&[term])))
+}
+
+/// Whether checking `candidates` rows of `reader`'s superfile against the text of `columns`
+/// reads fewer bytes than the `negated_bytes` of postings it spares. A check reads each page
+/// holding a candidate, whole: at most `candidates` pages of each column, and never more than
+/// the column. Pages hold at most [`DATA_PAGE_ROW_LIMIT`] rows, so a row group holds at least its
+/// rows over that many, and a page at most its column chunk's bytes over that many pages; the
+/// estimate errs toward reading the postings, as the scan did before the check. Candidates spread
+/// over most of a file's pages, as a few thousand rows over a few hundred thousand are, read
+/// about the whole column, which one negated term's postings seldom come near.
+fn text_check_pays(
+    reader: &SuperfileReader,
+    columns: &[String],
+    candidates: u64,
+    negated_bytes: u64,
+) -> bool {
+    let footer = reader.parquet_metadata();
+    let row_groups: Vec<(u64, u64)> = footer
+        .row_groups()
+        .iter()
+        .map(|row_group| {
+            let rows = u64::try_from(row_group.num_rows()).unwrap_or(0);
+            let bytes = row_group
+                .columns()
+                .iter()
+                .filter(|chunk| {
+                    chunk
+                        .column_path()
+                        .parts()
+                        .first()
+                        .is_some_and(|name| columns.contains(name))
+                })
+                .map(|chunk| u64::try_from(chunk.compressed_size()).unwrap_or(0))
+                .sum();
+            (rows, bytes)
+        })
+        .collect();
+    text_check_bytes(&row_groups, candidates).is_none_or(|checked| checked < negated_bytes)
+}
+
+/// The most bytes checking `candidates` rows against their text reads, over row groups of
+/// `(rows, bytes of the checked columns)`: [`text_check_pays`]'s estimate. `None` for no rows.
+fn text_check_bytes(row_groups: &[(u64, u64)], candidates: u64) -> Option<u64> {
+    let pages: u64 = row_groups
+        .iter()
+        .map(|&(rows, _)| rows.div_ceil(DATA_PAGE_ROW_LIMIT as u64))
+        .sum();
+    let bytes: u64 = row_groups.iter().map(|&(_, bytes)| bytes).sum();
+    if pages == 0 {
+        return None;
+    }
+    let checked = u128::from(candidates.min(pages)) * u128::from(bytes) / u128::from(pages);
+    Some(u64::try_from(checked).unwrap_or(u64::MAX))
 }
 
 /// `total` rows with no columns, in batches of `batch_size`: what a `COUNT(*)` counted from an
@@ -6680,6 +6764,7 @@ pub(crate) mod walk_probe {
         lookups: usize,
         ordered_by_index: usize,
         negations_skipped: usize,
+        text_checked: u64,
     }
 
     static ARMED: Mutex<Option<HashMap<Uuid, Armed>>> = Mutex::new(None);
@@ -6731,6 +6816,16 @@ pub(crate) mod walk_probe {
     /// Count one memo of the watched `superfile` built without its negated terms.
     pub(crate) fn negation_skipped(superfile: Uuid) {
         watched(superfile, |a| a.negations_skipped += 1);
+    }
+
+    /// Count `rows` of the watched `superfile` checked against their text beside a `NOT`.
+    pub(crate) fn text_checked(superfile: Uuid, rows: u64) {
+        watched(superfile, |a| a.text_checked += rows);
+    }
+
+    /// How many rows of the watched `superfile` were checked against their text beside a `NOT`.
+    pub(crate) fn rows_text_checked(superfile: Uuid) -> u64 {
+        watched(superfile, |a| a.text_checked).unwrap_or(0)
     }
 
     /// How many memos of the watched `superfile` were built without its negated terms.
@@ -10884,17 +10979,31 @@ pub(crate) mod tests {
         assert!(!text.contains("DataSourceExec"), "{text}");
     }
 
-    /// A rare term beside the `NOT` of a common one is answered from the rare term's rows checked
-    /// against their text: the common term's postings are not read.
+    /// Rows of the file in the text-check test where a dense negated term's postings outweigh
+    /// a candidate's page of text.
+    const TEXT_CHECK_ROWS: usize = 100_000;
+    /// The text-check file's needle row.
+    const TEXT_CHECK_NEEDLE_ROW: usize = 50_000;
+    /// The most times a row of that file repeats `common`: the term's frequencies vary, so its
+    /// postings do not pack to a bit a row.
+    const TEXT_CHECK_MAX_REPEATS: usize = 7;
+
+    /// A rare term beside a `NOT` is answered from the rare term's rows checked against their
+    /// text only where that reads fewer bytes than the negated term's postings; otherwise the
+    /// postings are read and subtracted.
     #[test]
-    fn a_rare_term_beside_a_common_negation_checks_its_rows_not_the_negations_postings() {
+    fn a_rare_term_beside_a_negation_checks_its_rows_only_where_that_reads_less() {
         // EXACT_IN_FLIGHT_FILES files of `common` in every row and `needle` in a few, some of
         // those also saying `bad`; one `needle` row deleted.
         //  - `text_match(title, 'needle') AND NOT text_match(title, 'bad')` returns the live
-        //    `needle` rows without `bad`;
-        //  - so does `NOT text_match(title, 'common')` beside `needle`: none;
-        //  - each file's memo leaves the negated term out.
-        // This test pins the rare positive read first, and its rows checked.
+        //    `needle` rows without `bad`, and each file's memo holds `bad`: its few postings
+        //    cost less than the pages the needles sit on.
+        // Then one file of TEXT_CHECK_ROWS rows, each saying `common` one to
+        // TEXT_CHECK_MAX_REPEATS times, and one saying `needle`:
+        //  - `needle AND NOT common` returns nothing, and the memo leaves `common` out: one
+        //    page of text costs less than its postings;
+        //  - `needle AND NOT absent` returns the needle row, and the memo holds the absent term.
+        // This test pins which way a rare term beside a negation is read, and its rows each way.
         let storage_dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
@@ -10922,10 +11031,7 @@ pub(crate) mod tests {
         table
             .delete(col("title").eq(lit(deleted.as_str())))
             .expect("delete");
-        let reader = table.reader().expect("reader");
-        let superfile = reader.manifest().superfiles[0].superfile_id;
-        walk_probe::watch(superfile);
-        let rows_of = |sql: &str| -> BTreeSet<String> {
+        let rows_of = |reader: &SupertableReader, sql: &str| -> BTreeSet<String> {
             reader
                 .query_sql(sql)
                 .expect("sql")
@@ -10938,31 +11044,126 @@ pub(crate) mod tests {
                 })
                 .collect()
         };
+        let reader = table.reader().expect("reader");
+        let superfile = reader.manifest().superfiles[0].superfile_id;
+        walk_probe::watch(superfile);
         let want: BTreeSet<String> = (0..EXACT_IN_FLIGHT_FILES)
             .flat_map(|file| (0..OVERLAP_TEST_ROWS).map(move |row| (file, row)))
             .map(|(file, row)| title(file, row))
             .filter(|t| t.contains(" needle ") && !t.contains(" bad ") && *t != deleted)
             .collect();
         let got = rows_of(
+            &reader,
             "SELECT title FROM supertable WHERE text_match(title, 'needle') \
              AND NOT text_match(title, 'bad')",
         );
         assert_eq!(got, want);
         assert_eq!(
             walk_probe::negations_skipped(superfile),
-            1,
-            "the memo left `bad` out"
+            0,
+            "the memo holds `bad`"
         );
+        let counted = |reader: &SupertableReader, sql: &str| -> i64 {
+            reader.query_sql(sql).expect("count")[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("a count")
+                .value(0)
+        };
+        assert_eq!(
+            counted(
+                &reader,
+                "SELECT count(*) FROM supertable WHERE text_match(title, 'needle') \
+                 AND NOT text_match(title, 'bad')",
+            ),
+            want.len() as i64
+        );
+        assert_eq!(
+            walk_probe::rows_text_checked(superfile),
+            0,
+            "`bad`'s postings are subtracted: no row is checked against its text"
+        );
+
+        let dense_dir = TempDir::new().expect("tempdir");
+        let dense_storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dense_dir.path()).expect("provider"));
+        let dense = Supertable::create(
+            default_supertable_options().with_storage(Arc::clone(&dense_storage)),
+        )
+        .expect("create");
+        let line = |row: usize| {
+            let common = vec!["common"; 1 + row % TEXT_CHECK_MAX_REPEATS].join(" ");
+            match row {
+                TEXT_CHECK_NEEDLE_ROW => format!("{common} needle w{row}"),
+                _ => format!("{common} w{row}"),
+            }
+        };
+        let lines: Vec<String> = (0..TEXT_CHECK_ROWS).map(line).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut writer = dense.writer().expect("writer");
+        writer.append(&build_title_batch(&lines)).expect("append");
+        writer.commit().expect("commit");
+        drop(writer);
+        let reader = dense.reader().expect("reader");
+        let superfile = reader.manifest().superfiles[0].superfile_id;
+        walk_probe::watch(superfile);
         let none = rows_of(
+            &reader,
             "SELECT title FROM supertable WHERE text_match(title, 'needle') \
              AND NOT text_match(title, 'common')",
         );
         assert!(none.is_empty(), "{none:?}");
         assert_eq!(
             walk_probe::negations_skipped(superfile),
-            2,
+            1,
             "the memo left `common` out"
         );
+        assert_eq!(
+            counted(
+                &reader,
+                "SELECT count(*) FROM supertable WHERE text_match(title, 'needle') \
+                 AND NOT text_match(title, 'common')",
+            ),
+            0
+        );
+        assert_eq!(
+            walk_probe::rows_text_checked(superfile),
+            2,
+            "the needle row is checked against its text, once a statement"
+        );
+        let kept = rows_of(
+            &reader,
+            "SELECT title FROM supertable WHERE text_match(title, 'needle') \
+             AND NOT text_match(title, 'absent')",
+        );
+        assert_eq!(kept, BTreeSet::from([line(TEXT_CHECK_NEEDLE_ROW)]));
+        assert_eq!(
+            (
+                walk_probe::negations_skipped(superfile),
+                walk_probe::rows_text_checked(superfile)
+            ),
+            (2, 2),
+            "the memo holds the absent term, and no row is checked for it"
+        );
+    }
+
+    /// The text check reads one page a candidate, never more than the column, and nothing
+    /// is known of a file of no rows.
+    #[test]
+    fn a_text_check_reads_a_page_a_candidate_up_to_the_column() {
+        let rows = 400 * DATA_PAGE_ROW_LIMIT as u64;
+        let bytes = 40_000_000;
+        let page = bytes / 400;
+        assert_eq!(text_check_bytes(&[(rows, bytes)], 1), Some(page));
+        assert_eq!(text_check_bytes(&[(rows, bytes)], 50), Some(50 * page));
+        assert_eq!(text_check_bytes(&[(rows, bytes)], 5_000), Some(bytes));
+        // Two row groups: their pages and bytes add up.
+        let half = (rows / 2, bytes / 2);
+        assert_eq!(text_check_bytes(&[half, half], 1), Some(page));
+        // A row group of fewer rows than a page is still a page.
+        assert_eq!(text_check_bytes(&[(1, 300)], 7), Some(300));
+        assert_eq!(text_check_bytes(&[], 1), None);
     }
 
     /// The most reads a file in the covered-file test takes: the selection's postings, then its
