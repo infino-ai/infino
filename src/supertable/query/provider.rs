@@ -1528,9 +1528,7 @@ impl SupertableProvider {
                     continue;
                 }
                 let index = self.schema.index_of(&column.name).ok()?;
-                if limit.is_none() {
-                    return None;
-                }
+                limit?;
                 if !read.contains(&index) {
                     read.push(index);
                 }
@@ -4579,7 +4577,8 @@ impl TableProvider for SupertableProvider {
                 .unwrap_or_else(|| Expr::Literal(ScalarValue::Boolean(Some(true)), None));
             let df_schema = DFSchema::try_from(scanned.schema())?;
             let predicate = create_physical_expr(&predicate, &df_schema, state.execution_props())?;
-            let filtered: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(predicate, scanned)?);
+            let filtered: Arc<dyn ExecutionPlan> =
+                Arc::new(FilterExec::try_new(predicate, scanned)?);
             if read.is_empty() {
                 return Ok(filtered);
             }
@@ -4592,7 +4591,10 @@ impl TableProvider for SupertableProvider {
                 .take(returned)
                 .enumerate()
                 .map(|(at, field)| {
-                    ProjectionExpr::new(Arc::new(PhysicalColumn::new(field.name(), at)), field.name())
+                    ProjectionExpr::new(
+                        Arc::new(PhysicalColumn::new(field.name(), at)),
+                        field.name(),
+                    )
                 })
                 .collect();
             return Ok(Arc::new(ProjectionExec::try_new(kept, filtered)?));

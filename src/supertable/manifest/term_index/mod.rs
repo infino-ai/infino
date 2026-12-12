@@ -3971,7 +3971,10 @@ impl TermIndex {
             return;
         }
         if ranged.len() > self.preload_max_slices {
-            debug!(slices = ranged.len(), "term index: too many block indexes to read at open");
+            debug!(
+                slices = ranged.len(),
+                "term index: too many block indexes to read at open"
+            );
             return;
         }
         let budget = &FetchBudget::new(self.fetch_budget_bytes, self.requests_at_once);
@@ -11182,7 +11185,11 @@ mod tests {
         // This test pins that an open reads at most one round of block indexes, however many
         // slices a table has.
         let (local, root, terms, _store) = two_layer_checked_index().await;
-        let slices = root.layers.iter().map(|layer| layer.slices.len()).sum::<usize>();
+        let slices = root
+            .layers
+            .iter()
+            .map(|layer| layer.slices.len())
+            .sum::<usize>();
         let watched = WatchedReads::wrap(Arc::clone(&local), false);
         let index = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>)
             .with_preload_max_slices(slices - 1);

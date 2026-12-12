@@ -845,7 +845,9 @@ impl Supertable {
         let load_term_index = async move {
             match term_index_manifest.term_index().await {
                 Ok(Some(index)) => {
-                    drop(tokio::spawn(async move { index.preload_block_indexes().await }));
+                    drop(tokio::spawn(
+                        async move { index.preload_block_indexes().await },
+                    ));
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -10440,9 +10442,10 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let local: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let producer =
-            Supertable::create(opts().with_storage(Arc::clone(&local))).expect("create");
-        let words: Vec<String> = (0..RANGED_SLICE_ROWS).map(|i| format!("w{i:06}x")).collect();
+        let producer = Supertable::create(opts().with_storage(Arc::clone(&local))).expect("create");
+        let words: Vec<String> = (0..RANGED_SLICE_ROWS)
+            .map(|i| format!("w{i:06}x"))
+            .collect();
         let titles: Vec<&str> = words.iter().map(String::as_str).collect();
         let mut w = producer.writer().expect("writer");
         w.append(&title_batch(&titles)).expect("append");
@@ -10467,7 +10470,10 @@ mod tests {
         outcome
             .expect("the open returns while its slices' reads are held")
             .expect("open");
-        assert!(read_ahead_started, "a block index is read ahead after the open");
+        assert!(
+            read_ahead_started,
+            "a block index is read ahead after the open"
+        );
     }
 
     /// An open keeps the etag of the pointer it read, so the handle's first
