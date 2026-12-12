@@ -3721,6 +3721,11 @@ impl TermIndex {
             .filter(|id| self.is_indexed(id))
             .collect();
         let mut out: HashMap<Uuid, Vec<(String, u64, Location)>> = HashMap::new();
+        // No file to place a term in: a statement whose files were all ruled out
+        // reads nothing of the index.
+        if live.is_empty() {
+            return Ok(out);
+        }
         let runs = self.runs_many(column, terms).await?;
         for (term, runs) in terms.iter().zip(runs) {
             for p in postings_of(&runs) {
@@ -11149,6 +11154,24 @@ mod tests {
             .expect("lookup");
         assert!(!found(&runs).concat().is_empty());
         assert_eq!(slice_reads(&watched), COLD_RANGED_READS * root.layers.len());
+    }
+
+    #[tokio::test]
+    async fn locating_terms_in_no_file_reads_nothing() {
+        // A term the index holds, located in no file: a statement whose files were all ruled
+        // out.
+        //  - it locates nothing;
+        //  - and reads no slice.
+        // This test pins that ruling every file out spares the term index lookup.
+        let (local, root, terms, _store) = two_layer_checked_index().await;
+        let watched = WatchedReads::wrap(Arc::clone(&local), false);
+        let index = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>);
+        let located = index
+            .locations(fid("body"), &[terms[0].as_str()], &[])
+            .await
+            .expect("locations");
+        assert!(located.is_empty());
+        assert_eq!(slice_reads(&watched), 0, "no slice read");
     }
 
     #[tokio::test]
