@@ -49,6 +49,9 @@ const FILES_OPENED: &str = "files_opened=";
 const M: i64 = 3;
 /// How `EXPLAIN` shows a scan that stops after the `LIMIT`'s rows.
 const SCAN_LIMIT: &str = "], limit=";
+/// A `LIMIT` one past the most rows a top-k hands its scan to read at once,
+/// so the Parquet scan reads them as selections.
+const HANDED_PARQUET_FETCH: usize = 4_097;
 /// Rows of the one-superfile table, appended at once in order of `n`: a
 /// superfile holds 65,536 rows per row group, so this makes two.
 const ONE_FILE_ROWS: i64 = 100_000;
@@ -364,6 +367,8 @@ fn a_scan_of_the_few_rows_a_top_k_hands_it_gets_no_row_filter() {
     // `s ILIKE '%7%'` on a full-text column under `ORDER BY n LIMIT 5`, `n` range indexed, both
     // directions.
     //  - the top-k hands the scan the page's rows, so it reads a few rows of each file it opens;
+    //  - up to 4,096 rows are read at once; under `WHERE n >= 0 ... LIMIT HANDED_PARQUET_FETCH`
+    //    the Parquet scan reads them, each file's rows a selection of its row groups;
     //  - the rows are the sort's, and no row filter runs: its first pass, the sort column's pages,
     //    would only be a read before the rest, to skip decoding rows already chosen;
     //  - `DESC` with rows without `n` first hands no rows; the scan reads thousands of selected
@@ -376,6 +381,19 @@ fn a_scan_of_the_few_rows_a_top_k_hands_it_gets_no_row_filter() {
         );
         let got = n_values(&db.query_sql(&sql).expect("sql"));
         assert_eq!(got, expected(descending, &[]), "{sql}");
+        assert!(!row_filter_ran(&db, &sql), "row filter ran for: {sql}");
+        // Past the most rows read at once, the Parquet scan reads the handed rows as selections.
+        let sql = format!(
+            "SELECT n, s FROM t WHERE n >= 0 ORDER BY n {order} LIMIT {HANDED_PARQUET_FETCH}"
+        );
+        let mut want: Vec<i64> = (0..2 * ROWS_PER_APPEND).collect();
+        if descending {
+            want.reverse();
+        }
+        want.truncate(HANDED_PARQUET_FETCH);
+        assert_eq!(n_values(&db.query_sql(&sql).expect("sql")), want, "{sql}");
+        let plan = explain(&db, "", &sql);
+        assert!(!plan.contains("handed rows at once"), "{sql}: {plan}");
         assert!(!row_filter_ran(&db, &sql), "row filter ran for: {sql}");
     }
     // `DESC` puts rows without `n` first, which nothing keeps out, so no top-k hands rows: the
