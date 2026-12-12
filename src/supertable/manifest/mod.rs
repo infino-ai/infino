@@ -3777,6 +3777,7 @@ impl ManifestPartLoader {
         // older list costs refetches until the next load corrects it.
         if let Some(cache) = &metadata_disk_cache {
             cache.keep_whole(KeptWhole::Manifest, part_bytes);
+            cache.note_listed(list.manifest_id, listed_objects(list));
         }
         Self {
             storage,
@@ -4268,6 +4269,28 @@ async fn fill_rollups(
         }
     }
     Ok(())
+}
+
+/// The objects of `list` the metadata cache may retire once a newer list
+/// drops them: each part, its routing sibling and rollups, which a reader
+/// fetches again when they are gone. Not a summaries section: a handle reads
+/// it in place for its whole life, pinned, and another cache over the same
+/// folder cannot see that pin.
+fn listed_objects(list: &Manifest) -> HashSet<ContentHash> {
+    list.parts
+        .iter()
+        .flat_map(|entry| {
+            [
+                Some(entry.content_hash),
+                entry.routing.as_ref().map(|routing| routing.content_hash),
+                entry
+                    .rollups
+                    .reference()
+                    .map(|rollups| rollups.content_hash),
+            ]
+        })
+        .flatten()
+        .collect()
 }
 
 /// Fetch, verify and parse one part's rollups object: from the disk cache
@@ -10224,19 +10247,7 @@ mod tests {
     ) {
         let opts = make_opts();
         let (dir, storage) = local_storage();
-        let amount = fid("amount");
-        let mut first = (*make_new_entry(3)).clone();
-        first.scalar_stats =
-            ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(vec![3, 9, 4]))]));
-        let mut second = (*make_new_entry(2)).clone();
-        second.scalar_stats =
-            ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(vec![10, 20]))]));
-        let entries = vec![Arc::new(first), Arc::new(second)];
-        let (committed, parts) = ManifestSnapshot::empty(Arc::clone(&opts))
-            .update(&entries, &[])
-            .await
-            .expect("update");
-        let objects: Vec<(String, Bytes)> = parts.iter().flat_map(|p| p.objects()).collect();
+        let (committed, objects) = sectioned_snapshot(&opts).await;
         committed
             .write(storage.as_ref(), None, &objects)
             .await
@@ -10246,6 +10257,89 @@ mod tests {
             .clone()
             .expect("the list names the section");
         (dir, storage, opts, reference)
+    }
+
+    /// A snapshot of two parts whose statistics go to summaries sections, and
+    /// the objects its commit writes.
+    async fn sectioned_snapshot(
+        opts: &Arc<SupertableOptions>,
+    ) -> (ManifestSnapshot, Vec<(String, Bytes)>) {
+        let amount = fid("amount");
+        let mut first = (*make_new_entry(3)).clone();
+        first.scalar_stats =
+            ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(vec![3, 9, 4]))]));
+        let mut second = (*make_new_entry(2)).clone();
+        second.scalar_stats =
+            ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(vec![10, 20]))]));
+        let entries = vec![Arc::new(first), Arc::new(second)];
+        let (committed, parts) = ManifestSnapshot::empty(Arc::clone(opts))
+            .update(&entries, &[])
+            .await
+            .expect("update");
+        let objects = parts.iter().flat_map(|p| p.objects()).collect();
+        (committed, objects)
+    }
+
+    /// A list offers its parts to the metadata cache to retire, never a
+    /// summaries section, which another cache over the same folder may hold
+    /// pinned.
+    #[tokio::test]
+    async fn a_list_never_offers_a_summaries_section_to_retire() {
+        let (committed, _) = sectioned_snapshot(&make_opts()).await;
+        let list = committed.list.as_ref().expect("a list");
+        let listed = listed_objects(list);
+        for entry in &list.parts {
+            assert!(listed.contains(&entry.content_hash));
+            let section = entry.summaries.as_ref().expect("a section");
+            assert!(!listed.contains(&section.content_hash));
+        }
+    }
+
+    /// A list names each part's routing sibling and rollups object besides the part, so once a
+    /// newer list stops naming them they leave the metadata cache at the next put.
+    #[tokio::test]
+    async fn a_parts_routing_sibling_and_rollups_retire_with_it() {
+        let (committed, _) = sectioned_snapshot(&make_opts()).await;
+        let mut list = committed.list.clone().expect("a list");
+        let routing: &'static [u8] = b"routing sibling";
+        let rollups: &'static [u8] = b"rollups";
+        list.parts[0].routing = Some(RoutingRef {
+            uri: "routing".into(),
+            content_hash: ContentHash::of(routing),
+        });
+        list.parts[0].rollups = RollupsAt::Stored(RollupsRef {
+            uri: "rollups".into(),
+            content_hash: ContentHash::of(rollups),
+            size_bytes: rollups.len() as u64,
+        });
+        let dir = TempDir::new().expect("tempdir");
+        let cache = MetadataDiskCache::new(dir.path().to_path_buf(), 1 << 20, None).expect("cache");
+        for bytes in [routing, rollups] {
+            assert!(
+                cache
+                    .put(ContentHash::of(bytes), Bytes::from_static(bytes))
+                    .await
+            );
+        }
+        cache.note_listed(1, listed_objects(&list));
+
+        let mut newer = list.clone();
+        newer.parts[0].routing = None;
+        newer.parts[0].rollups = RollupsAt::Inline;
+        cache.note_listed(2, listed_objects(&newer));
+        let next: &'static [u8] = b"a later part";
+        assert!(
+            cache
+                .put(ContentHash::of(next), Bytes::from_static(next))
+                .await
+        );
+
+        for (bytes, what) in [(routing, "routing sibling"), (rollups, "rollups")] {
+            assert!(
+                !cache.contains(&ContentHash::of(bytes)),
+                "the replaced {what} went"
+            );
+        }
     }
 
     /// Room for every part and section of the test tables in a metadata
