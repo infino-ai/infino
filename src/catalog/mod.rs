@@ -7028,6 +7028,96 @@ mod tests {
         assert_eq!(one, 1);
     }
 
+    /// Lines in each table of [`a_whole_dictionary_walk_is_taken_only_where_it_pays`]: enough
+    /// distinct terms for the walk's gate to apply.
+    const WALK_GATE_ROWS: usize = 70_000;
+    /// Words every line of that test's dense table carries besides its id.
+    const WALK_GATE_SHARED_WORDS: usize = 20;
+
+    /// A word pattern or fuzzy word whose walk visits every term is answered from the
+    /// dictionary only where the column holds enough tokens per distinct term; elsewhere it is a
+    /// row filter. A pattern with a word prefix keeps the index either way.
+    #[test]
+    fn a_whole_dictionary_walk_is_taken_only_where_it_pays() {
+        // Two tables of WALK_GATE_ROWS lines, past the gate's floor of distinct terms:
+        //  - `sparse`: each line `req <id> code <n> done`, two of its five words its own,
+        //    about 2.5 tokens per distinct term;
+        //  - `dense`: each line its own id and the same WALK_GATE_SHARED_WORDS words, one of
+        //    them `done`, about 21 tokens per distinct term.
+        // In each, a suffix count, a fuzzy distinct and a word-start count equal the row
+        // filter's; over `sparse` the suffix and the fuzzy word are checked through a
+        // `FilterExec`, over `dense` neither is; the word-start count keeps the index in both.
+        // This test pins the gate on tokens per distinct term, and the rows either way.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "body",
+            DataType::LargeUtf8,
+            false,
+        )]));
+        let shared: Vec<String> = (0..WALK_GATE_SHARED_WORDS - 1)
+            .map(|word| format!("word{word}"))
+            .chain(["done".to_string()])
+            .collect();
+        let tables: [(&str, Box<dyn Fn(usize) -> String>, bool); 2] = [
+            (
+                "sparse",
+                Box::new(|row| format!("req {row:05}x code {row} done")),
+                false,
+            ),
+            (
+                "dense",
+                Box::new(|row| format!("id{row:05} {}", shared.join(" "))),
+                true,
+            ),
+        ];
+        for (name, line, walks) in tables {
+            let lines: Vec<String> = (0..WALK_GATE_ROWS).map(&line).collect();
+            let table = conn
+                .create_table(
+                    name,
+                    Arc::clone(&schema),
+                    IndexSpec::new().fts(FtsField::new("body").analyzer("split_by_non_alpha")),
+                )
+                .expect("create");
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(LargeStringArray::from(
+                    lines.iter().map(String::as_str).collect::<Vec<_>>(),
+                ))],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+            let suffix = format!(
+                "SELECT count(*) FROM {name} WHERE regexp_like(lower(body), 'one([^a-z0-9]|$)')"
+            );
+            let oracle = format!(
+                "SELECT count(*) FROM {name} \
+                 WHERE regexp_like(lower(concat(body, ' ')), 'one([^a-z0-9]|$)')"
+            );
+            let (want, _) = count_and_filtered(&conn, &oracle);
+            assert_eq!(want, WALK_GATE_ROWS as i64, "{oracle}");
+            assert_eq!(
+                count_and_filtered(&conn, &suffix),
+                (want, !walks),
+                "{suffix}"
+            );
+            let fuzzy = format!(
+                "SELECT count(DISTINCT rid) FROM (SELECT _id AS rid, \
+                 unnest(string_to_array(regexp_replace(lower(body), '[^a-z0-9]+', ' ', 'g'), ' ')) \
+                 AS tok FROM {name}) WHERE tok <> '' AND levenshtein(tok, 'dome') <= 1"
+            );
+            assert_eq!(count_and_filtered(&conn, &fuzzy), (want, !walks), "{fuzzy}");
+            let prefix = format!(
+                "SELECT count(*) FROM {name} WHERE regexp_like(lower(body), '(^|[^a-z0-9])don')"
+            );
+            assert_eq!(
+                count_and_filtered(&conn, &prefix),
+                (want, false),
+                "{prefix}"
+            );
+        }
+    }
+
     /// A word pattern under a plain `LIMIT` scans only the first files whose
     /// matches reach it.
     #[test]

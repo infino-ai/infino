@@ -594,6 +594,22 @@ fn pushdown_rows(n_docs: u64) -> u64 {
 /// count passes (nothing to judge by).
 const LIKE_WALK_MIN_BYTES_PER_TERM: u64 = 128;
 
+/// Gate for a word pattern or a fuzzy word the index would answer by walking every term of a
+/// column's dictionaries: it is answered from the index only while the column's files hold at
+/// least this many tokens per distinct term, summed over the table, as the manifest counts
+/// them; past that it stays a row filter. [`LIKE_WALK_MIN_BYTES_PER_TERM`] in tokens, which the
+/// manifest counts where it does not count bytes: log text runs about 7 bytes a token (7.0 to
+/// 7.3 measured over a log corpus with and without ids in its lines), so 128 bytes is about 18
+/// tokens. Measured on that corpus, plain lines hold about 48 tokens per distinct term and the
+/// walk ran at a third of the scan; with three ids a line, about 12, and the walk ran at seven
+/// times the scan.
+const WORD_WALK_MIN_TOKENS_PER_TERM: u64 = 18;
+
+/// Distinct terms, summed over a column's files, under which [`WORD_WALK_MIN_TOKENS_PER_TERM`]
+/// does not apply: a walk of fewer keys costs, at about 45 bytes of scan a key, under 3 MiB of
+/// scan, about one round trip, whatever the tokens per term.
+const WORD_WALK_GATED_MIN_TERMS: u64 = 1 << 16;
+
 /// A `keyword` equality or `IN` list is read from the postings only while
 /// its values hold at most one row in this many, as the term index counts
 /// them; past that it stays a row filter. Turning a value's postings into
@@ -686,6 +702,12 @@ pub(crate) struct SupertableProvider {
     /// whether the equality is read from the postings (see
     /// [`Self::exact_filter`]). An entry, once in, never changes.
     value_frequencies: Arc<DashMap<(String, String), ValueFrequency>>,
+    /// Whether a walk of every term of each column's dictionaries pays, by column, as
+    /// [`Self::dictionary_walk_pays`] first judged it: what decides whether a pattern that walks
+    /// them is answered from the index (see [`Self::exact_filter`]). An entry, once in, never
+    /// changes, so the pushdown and the scan decide alike, even over a snapshot with statistics
+    /// read in between.
+    dictionary_walks: Arc<DashMap<String, bool>>,
     /// The table's value counts carried across snapshots, which the merge
     /// above brings to this snapshot. A provider built without the table's
     /// carries its own, and merges every superfile.
@@ -813,6 +835,7 @@ impl SupertableProvider {
             scan_footers: Arc::new(DashMap::new()),
             scalar_value_counts: Arc::new(DashMap::new()),
             value_frequencies: Arc::default(),
+            dictionary_walks: Arc::default(),
             value_count_carry: Arc::default(),
             top_k: None,
             walk_reader: WeakReader::from_reader(reader),
@@ -1058,6 +1081,7 @@ impl SupertableProvider {
             scan_footers: Arc::clone(&self.scan_footers),
             scalar_value_counts: Arc::clone(&self.scalar_value_counts),
             value_frequencies: Arc::clone(&self.value_frequencies),
+            dictionary_walks: Arc::clone(&self.dictionary_walks),
             value_count_carry: Arc::clone(&self.value_count_carry),
             top_k: self.top_k.clone(),
             walk_reader: self.walk_reader.clone(),
@@ -1179,7 +1203,10 @@ impl SupertableProvider {
     /// [`supports_filters_pushdown`](TableProvider::supports_filters_pushdown),
     /// [`scan`](TableProvider::scan) and the covered-aggregate rewrite
     /// share, so what DataFusion is told is exact is what the scan answers
-    /// exactly. It reads the expression, the table options and, for a
+    /// exactly. A word pattern or fuzzy word whose walk visits every term
+    /// of the dictionaries is not exact, and stays a row filter, over a
+    /// column where that walk does not pay (see
+    /// [`Self::dictionary_walk_pays`]). It reads the expression, the table options and, for a
     /// `keyword` equality, the snapshot's value counts; a cached plan is
     /// kept only for the snapshot it was planned on, so it stays valid.
     ///
@@ -1199,6 +1226,13 @@ impl SupertableProvider {
     fn exact_filter(&self, filter: &Expr, fts_cols: &HashSet<&str>) -> Option<ExactFilter> {
         let manifest = &self.manifest;
         let exact = exact_filter(filter, fts_cols, &|col| manifest.try_fts_tokenizer_for(col))?;
+        if exact
+            .leaves()
+            .iter()
+            .any(|leaf| walks_every_term_of(leaf) && !self.dictionary_walk_pays(&leaf.column))
+        {
+            return None;
+        }
         let keyword: Vec<_> = exact
             .leaves()
             .into_iter()
@@ -1226,6 +1260,40 @@ impl SupertableProvider {
         }
         let common = rows.saturating_mul(POSTINGS_MAX_ROW_SHARE) > out_of && out_of > 0;
         (!common).then_some(exact)
+    }
+
+    /// Whether walking every term of `column`'s dictionaries pays against scanning its text:
+    /// the column's files hold at least [`WORD_WALK_MIN_TOKENS_PER_TERM`] tokens per distinct
+    /// term, summed over the table. A walk visits each file's distinct terms, and a scan its
+    /// tokens. Judged once per column and kept (see `dictionary_walks`). A column of fewer than
+    /// [`WORD_WALK_GATED_MIN_TERMS`] distinct terms passes, and so does a table whose
+    /// statistics do not count a file's tokens or terms, as before the gate.
+    fn dictionary_walk_pays(&self, column: &str) -> bool {
+        if let Some(pays) = self.dictionary_walks.get(column) {
+            return *pays.value();
+        }
+        let counted = || -> Option<(u64, u64)> {
+            let id = self.manifest.field_id(column)?;
+            let mut tokens: u64 = 0;
+            let mut terms: u64 = 0;
+            for entry in self.manifest.complete_flat_superfiles()? {
+                let summary = entry.fts_summary.get(&id)?;
+                tokens = tokens.saturating_add(summary.length_stats?.total_tokens);
+                terms = terms.saturating_add(summary.n_terms_distinct);
+            }
+            Some((tokens, terms))
+        };
+        let pays = match counted() {
+            Some((tokens, terms)) if terms >= WORD_WALK_GATED_MIN_TERMS => {
+                tokens >= terms.saturating_mul(WORD_WALK_MIN_TOKENS_PER_TERM)
+            }
+            _ => true,
+        };
+        *self
+            .dictionary_walks
+            .entry(column.to_owned())
+            .or_insert(pays)
+            .value()
     }
 
     /// [`Self::exact_filter`], and whether the scan answers it exactly. A quoted
@@ -4122,6 +4190,16 @@ struct DecodedConjuncts {
     /// Columns the scan does not return but reads for the check, by schema index: dropped
     /// after it.
     read: Vec<usize>,
+}
+
+/// Whether answering `leaf` walks every term of its column's dictionaries: a word pattern no word
+/// prefix narrows, and a fuzzy word.
+fn walks_every_term_of(leaf: &ExactContains) -> bool {
+    match leaf.kind {
+        LeafKind::Words => walks_every_term(&leaf.needle),
+        LeafKind::Fuzzy => true,
+        _ => false,
+    }
 }
 
 /// Whether a word pattern's walk visits every term of a dictionary: one no word prefix narrows
