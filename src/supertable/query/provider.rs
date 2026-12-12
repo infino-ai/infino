@@ -2433,29 +2433,16 @@ impl SupertableProvider {
                     if rows.is_empty() {
                         return Ok::<_, DataFusionError>(counts);
                     }
-                    let mut grouped = RoaringBitmap::new();
-                    if keys_decode_cheaper(
-                        &reader,
-                        keys,
-                        key_names,
+                    let key_memos = memos_from_plan_locations(
+                        reader.as_ref(),
                         key_locations,
                         entry.superfile_id,
-                        rows.len(),
-                    ) {
-                        #[cfg(test)]
-                        walk_probe::keys_decoded(entry.superfile_id);
-                    } else {
-                        let key_memos = memos_from_plan_locations(
-                            reader.as_ref(),
-                            key_locations,
-                            entry.superfile_id,
-                        )
-                        .await;
-                        if let Some(value_rows) =
-                            self.key_value_rows(&reader, keys, &key_memos).await?
-                        {
-                            group_by_postings(keys, &rows, &value_rows, &mut counts, &mut grouped);
-                        }
+                    )
+                    .await;
+                    let mut grouped = RoaringBitmap::new();
+                    if let Some(value_rows) = self.key_value_rows(&reader, keys, &key_memos).await?
+                    {
+                        group_by_postings(keys, &rows, &value_rows, &mut counts, &mut grouped);
                     }
                     let rest = &rows - &grouped;
                     if !rest.is_empty() {
@@ -6168,66 +6155,28 @@ fn text_check_pays(
     candidates: u64,
     negated_bytes: u64,
 ) -> bool {
-    rows_read_bytes(reader, columns, candidates).is_none_or(|checked| checked < negated_bytes)
-}
-
-/// Whether a grouped count reads fewer bytes decoding `key_names`' columns for the `rows`
-/// selected rows of `superfile` than reading its keys' values' postings there, as the term
-/// index records their lengths in `key_locations`. The postings of every value of the keys are
-/// read whatever the rows, so a selection of a few rows in a large file reads far less from
-/// the columns; a dense one reads about the whole columns, which a keyword's postings seldom
-/// come under. `false`, and the postings are read, when the index records no length for one.
-fn keys_decode_cheaper(
-    reader: &SuperfileReader,
-    keys: &[(String, Vec<String>)],
-    key_names: &[&str],
-    key_locations: &PlanLocations,
-    superfile: Uuid,
-    rows: u64,
-) -> bool {
-    let postings = keys
-        .iter()
-        .map(|(column, values)| {
-            let held = key_locations.get(column)?.held(superfile)?;
-            values
-                .iter()
-                .map(|value| held.postings_bytes(value))
-                .try_fold(0u64, |sum, bytes| Some(sum.saturating_add(bytes?)))
-        })
-        .try_fold(0u64, |sum, bytes| Some(sum.saturating_add(bytes?)));
-    postings.is_some_and(|postings| {
-        rows_read_bytes(reader, key_names, rows).is_some_and(|read| read < postings)
-    })
-}
-
-/// The most bytes reading `rows` rows of `columns` from `reader`'s superfile takes, from its
-/// footer ([`text_check_bytes`]'s estimate). `None` for a file of no rows.
-fn rows_read_bytes(
-    reader: &SuperfileReader,
-    columns: &[impl AsRef<str>],
-    rows: u64,
-) -> Option<u64> {
     let footer = reader.parquet_metadata();
     let row_groups: Vec<(u64, u64)> = footer
         .row_groups()
         .iter()
         .map(|row_group| {
             let rows = u64::try_from(row_group.num_rows()).unwrap_or(0);
-            let bytes =
-                row_group
-                    .columns()
-                    .iter()
-                    .filter(|chunk| {
-                        chunk.column_path().parts().first().is_some_and(|name| {
-                            columns.iter().any(|column| column.as_ref() == name)
-                        })
-                    })
-                    .map(|chunk| u64::try_from(chunk.compressed_size()).unwrap_or(0))
-                    .sum();
+            let bytes = row_group
+                .columns()
+                .iter()
+                .filter(|chunk| {
+                    chunk
+                        .column_path()
+                        .parts()
+                        .first()
+                        .is_some_and(|name| columns.contains(name))
+                })
+                .map(|chunk| u64::try_from(chunk.compressed_size()).unwrap_or(0))
+                .sum();
             (rows, bytes)
         })
         .collect();
-    text_check_bytes(&row_groups, rows)
+    text_check_bytes(&row_groups, candidates).is_none_or(|checked| checked < negated_bytes)
 }
 
 /// The most bytes checking `candidates` rows against their text reads, over row groups of
@@ -6854,7 +6803,6 @@ pub(crate) mod walk_probe {
         ordered_by_index: usize,
         negations_skipped: usize,
         text_checked: u64,
-        keys_decoded: usize,
     }
 
     static ARMED: Mutex<Option<HashMap<Uuid, Armed>>> = Mutex::new(None);
@@ -6906,16 +6854,6 @@ pub(crate) mod walk_probe {
     /// Count one memo of the watched `superfile` built without its negated terms.
     pub(crate) fn negation_skipped(superfile: Uuid) {
         watched(superfile, |a| a.negations_skipped += 1);
-    }
-
-    /// Count one grouped count of the watched `superfile` that decoded its keys' columns.
-    pub(crate) fn keys_decoded(superfile: Uuid) {
-        watched(superfile, |a| a.keys_decoded += 1);
-    }
-
-    /// How many grouped counts of the watched `superfile` decoded their keys' columns.
-    pub(crate) fn key_decodes(superfile: Uuid) -> usize {
-        watched(superfile, |a| a.keys_decoded).unwrap_or(0)
     }
 
     /// Count `rows` of the watched `superfile` checked against their text beside a `NOT`.
@@ -11535,105 +11473,6 @@ pub(crate) mod tests {
             SKEWED_LIMIT_FILES - 1 - second,
             "every file after the second group is read in one round"
         );
-    }
-
-    /// Rows of the file in the sparse grouped-count test.
-    const SPARSE_GROUP_ROWS: usize = 40_000;
-    /// Every this many rows of that file says `rare`.
-    const SPARSE_GROUP_EVERY: usize = 13_000;
-
-    /// A grouped count over a few rows of a large file decodes its keys' columns for those rows
-    /// rather than read every value's postings.
-    #[test]
-    fn a_grouped_count_over_a_few_rows_decodes_its_keys() {
-        // One file of SPARSE_GROUP_ROWS rows, a `keyword` sev cycling through three values and a
-        // body saying `rare` every SPARSE_GROUP_EVERY rows and `number` in every row.
-        //  - `sev, count(*) ... WHERE text_match(body, 'rare') GROUP BY sev` counts the rare
-        //    rows by their sev, decoding the sev column for them;
-        //  - over `number`, every row, the counts are right too.
-        // This test pins the sparse grouping's read of the keys' columns, and its counts.
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("sev", DataType::LargeUtf8, false),
-            Field::new("body", DataType::LargeUtf8, false),
-        ]));
-        let sev = |row: usize| ["info", "warn", "error"][row % 3];
-        let storage_dir = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
-        let table = Supertable::create(
-            SupertableOptions::new(
-                Arc::clone(&schema),
-                vec![
-                    FtsConfig::new("body"),
-                    FtsConfig::new("sev").analyzer(Analyzer::Keyword),
-                ],
-                vec![],
-            )
-            .expect("options")
-            .with_storage(Arc::clone(&storage)),
-        )
-        .expect("create");
-        let bodies: Vec<String> = (0..SPARSE_GROUP_ROWS)
-            .map(|row| match row % SPARSE_GROUP_EVERY {
-                0 => format!("rare number {row}"),
-                _ => format!("number {row}"),
-            })
-            .collect();
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(LargeStringArray::from(
-                    (0..SPARSE_GROUP_ROWS).map(sev).collect::<Vec<_>>(),
-                )),
-                Arc::new(LargeStringArray::from(
-                    bodies.iter().map(String::as_str).collect::<Vec<_>>(),
-                )),
-            ],
-        )
-        .expect("batch");
-        let mut writer = table.writer().expect("writer");
-        writer.append(&batch).expect("append");
-        writer.commit().expect("commit");
-        drop(writer);
-        let reader = table.reader().expect("reader");
-        let superfile = reader.manifest().superfiles[0].superfile_id;
-        walk_probe::watch(superfile);
-        let counts = |term: &str| -> BTreeMap<String, i64> {
-            reader
-                .query_sql(&format!(
-                    "SELECT sev, count(*) FROM supertable WHERE text_match(body, '{term}') \
-                     GROUP BY sev"
-                ))
-                .expect("sql")
-                .iter()
-                .flat_map(|batch| {
-                    let keys = batch.column(0).as_string::<i64>().clone();
-                    let counts = batch
-                        .column(1)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .expect("counts")
-                        .clone();
-                    (0..batch.num_rows())
-                        .map(|i| (keys.value(i).to_owned(), counts.value(i)))
-                        .collect::<Vec<_>>()
-                })
-                .collect()
-        };
-        let want = |keep: &dyn Fn(usize) -> bool| -> BTreeMap<String, i64> {
-            let mut want = BTreeMap::new();
-            for row in (0..SPARSE_GROUP_ROWS).filter(|&row| keep(row)) {
-                *want.entry(sev(row).to_owned()).or_insert(0) += 1;
-            }
-            want
-        };
-        assert_eq!(counts("rare"), want(&|row| row % SPARSE_GROUP_EVERY == 0));
-        assert_eq!(
-            walk_probe::key_decodes(superfile),
-            1,
-            "the few rows' keys are decoded"
-        );
-        assert_eq!(counts("number"), want(&|_| true));
     }
 
     /// Files in the grouped-count read test; only the first holds rows of the filter.
