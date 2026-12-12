@@ -74,9 +74,23 @@ pub(crate) trait Table: Send + Sync {
         token: IdempotencyToken<'_>,
         since_ms: u64,
     ) -> Result<TokenStatus, InfinoError>;
-    fn update(&self, predicate: Expr, batch: &RecordBatch) -> Result<MutationStats, InfinoError>;
-    fn update_rows(&self, predicate: Expr, rows: &[Value]) -> Result<MutationStats, InfinoError>;
-    fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError>;
+    fn update(
+        &self,
+        predicate: Expr,
+        batch: &RecordBatch,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError>;
+    fn update_rows(
+        &self,
+        predicate: Expr,
+        rows: &[Value],
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError>;
+    fn delete(
+        &self,
+        predicate: Expr,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError>;
     fn bm25_search(
         &self,
         column: &str,
@@ -216,14 +230,28 @@ impl Table for SupertableHandle {
     ) -> Result<TokenStatus, InfinoError> {
         SupertableHandle::idempotency_token_status(self, token, since_ms)
     }
-    fn update(&self, predicate: Expr, batch: &RecordBatch) -> Result<MutationStats, InfinoError> {
-        SupertableHandle::update(self, predicate, batch)
+    fn update(
+        &self,
+        predicate: Expr,
+        batch: &RecordBatch,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
+        SupertableHandle::update_idempotent(self, predicate, batch, idempotency_token)
     }
-    fn update_rows(&self, predicate: Expr, rows: &[Value]) -> Result<MutationStats, InfinoError> {
-        SupertableHandle::update_rows(self, predicate, rows)
+    fn update_rows(
+        &self,
+        predicate: Expr,
+        rows: &[Value],
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
+        SupertableHandle::update_rows_idempotent(self, predicate, rows, idempotency_token)
     }
-    fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError> {
-        SupertableHandle::delete(self, predicate)
+    fn delete(
+        &self,
+        predicate: Expr,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
+        SupertableHandle::delete_idempotent(self, predicate, idempotency_token)
     }
     fn bm25_search(
         &self,
@@ -486,7 +514,10 @@ impl Supertable {
     /// again.
     ///
     /// An `idempotency_token` is recorded with the commit as
-    /// [`Self::append`] records one.
+    /// [`Self::append`] records one. With no batches the token is still
+    /// recorded, in a commit that adds no rows: a writer takes an
+    /// [`IdempotencyToken::Fence`] scope over this way, before it has rows
+    /// to write.
     pub fn commit_staged(
         &self,
         staged: &[StagedAppend],
@@ -564,13 +595,32 @@ impl Supertable {
     /// table handle run one at a time, so it can wait for another and block
     /// the calling thread; from async code, call it off the runtime's
     /// workers.
+    ///
+    /// Carries no idempotency token; [`Self::update_with_token`] takes one.
     pub fn update(
         &self,
         predicate: Expr,
         batch: &RecordBatch,
     ) -> Result<MutationStats, InfinoError> {
+        self.update_with_token(predicate, batch, None)
+    }
+
+    /// [`Self::update`] under an idempotency token, as [`Self::append`]
+    /// takes one: a token the table already records is a retry of an
+    /// update that committed, which changes nothing and returns empty
+    /// counts, and an [`IdempotencyToken::Fence`] of an epoch a later
+    /// writer has passed is refused with [`InfinoError::Fenced`] before
+    /// anything is written. The token is kept with the update until it
+    /// finishes, so recovery never replays an update of a writer another
+    /// one took over from. `None` is [`Self::update`].
+    pub fn update_with_token(
+        &self,
+        predicate: Expr,
+        batch: &RecordBatch,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
         ensure_expr_within_connective_cap(&predicate)?;
-        self.inner.update(predicate, batch)
+        self.inner.update(predicate, batch, idempotency_token)
     }
 
     /// [`Self::update`] with the replacement rows given as JSON documents,
@@ -580,16 +630,49 @@ impl Supertable {
         predicate: Expr,
         rows: &[Value],
     ) -> Result<MutationStats, InfinoError> {
+        self.update_rows_with_token(predicate, rows, None)
+    }
+
+    /// [`Self::update_rows`] under an idempotency token, as
+    /// [`Self::update_with_token`] takes one.
+    pub fn update_rows_with_token(
+        &self,
+        predicate: Expr,
+        rows: &[Value],
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
         ensure_expr_within_connective_cap(&predicate)?;
-        self.inner.update_rows(predicate, rows)
+        self.inner.update_rows(predicate, rows, idempotency_token)
     }
 
     /// Delete rows matching `predicate`. Like [`Self::update`], it runs
     /// beside appends in flight and can wait for another update or delete,
     /// so it can block the calling thread.
+    ///
+    /// Carries no idempotency token; [`Self::delete_with_token`] takes one.
     pub fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError> {
+        self.delete_with_token(predicate, None)
+    }
+
+    /// [`Self::delete`] under an idempotency token. An
+    /// [`IdempotencyToken::Fence`] of an epoch a later writer has passed is
+    /// refused with [`InfinoError::Fenced`]: before the delete's plan is
+    /// written, and again, against the latest commit, just before it writes
+    /// any tombstone. A delete records no token, so a retry runs again and
+    /// matches only the rows left.
+    ///
+    /// Tombstones are written to each superfile's sidecar outside the
+    /// table's commit, so the second check cannot be atomic with them: a
+    /// delete paused after it, and before its tombstone writes, still
+    /// removes its rows after another writer took the scope over. Those are
+    /// only rows committed before the takeover.
+    pub fn delete_with_token(
+        &self,
+        predicate: Expr,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
         ensure_expr_within_connective_cap(&predicate)?;
-        self.inner.delete(predicate)
+        self.inner.delete(predicate, idempotency_token)
     }
 
     /// Ranked BM25 full-text search over one FTS column.

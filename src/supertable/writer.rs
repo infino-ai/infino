@@ -188,7 +188,7 @@ use crate::{
             hidden_vector_cell_count, user_vector_cell_count,
         },
         hidden_deleted::{self, encode_deleted_ids},
-        idempotency::{self, IdempotencyToken, OwnedToken, TokenStatus},
+        idempotency::{self, IdempotencyToken, OwnedToken, TokenRefused, TokenStatus},
         manifest::{
             CellVectorSummary, ClusterCentroids, FtsSummaryAgg, ManifestSnapshot,
             RabitqAdmitContext, RebuiltParts, RoutingRef, ScalarStatsAgg, SubsectionOffsets,
@@ -240,7 +240,7 @@ use crate::{
             pipeline::{self, TombstonePhaseError, TombstonePhaseOutcome},
             state_doc::{
                 IdSpan, OpKind, RowId, SCHEMA_VERSION, SupertableHandleId, TombstoneEntry,
-                TombstoneOutcome, WalId, WalState, WalStateDoc,
+                TombstoneOutcome, WalId, WalState, WalStateDoc, WalToken,
             },
             unfinished::{finish_unfinished, retry_in_background},
         },
@@ -578,6 +578,8 @@ pub struct SupertableWriter {
 /// sidecar carries).
 struct PendingUpdateEntry {
     wal_id: WalId,
+    /// The caller's idempotency token, checked before the WAL is written.
+    token: Option<OwnedToken>,
     target_ids: Vec<i128>,
     preallocated_superfile_id: uuid::Uuid,
     minted_id_spans: Vec<IdSpan>,
@@ -597,6 +599,8 @@ struct PendingUpdateEntry {
 struct PendingDeleteEntry {
     wal_id: WalId,
     target_ids: Vec<i128>,
+    /// The caller's idempotency token, checked before the WAL is written.
+    token: Option<OwnedToken>,
 }
 
 impl fmt::Debug for SupertableWriter {
@@ -1459,10 +1463,21 @@ impl Supertable {
         predicate: Expr,
         rows: &[Value],
     ) -> Result<MutationStats, InfinoError> {
+        self.update_rows_idempotent(predicate, rows, None)
+    }
+
+    /// [`Self::update_rows`] under the caller's idempotency token, as
+    /// [`Self::update_idempotent`] takes one.
+    pub(crate) fn update_rows_idempotent(
+        &self,
+        predicate: Expr,
+        rows: &[Value],
+        token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
         let batch = rows_to_batch(rows, &self.table_schema()).map_err(|e| {
             InfinoError::from(BuildError::Schema(e)).with_context("update_rows", None)
         })?;
-        self.update(predicate, &batch)
+        self.update_idempotent(predicate, &batch, token)
     }
 
     /// The table's schema document as this handle last saw it.
@@ -1526,8 +1541,24 @@ impl Supertable {
         predicate: Expr,
         new_rows: &RecordBatch,
     ) -> Result<MutationStats, InfinoError> {
+        self.update_idempotent(predicate, new_rows, None)
+    }
+
+    /// [`Self::update`] under the caller's idempotency token. A token the
+    /// table already records is a retry of an update that committed: it
+    /// changes nothing and returns empty counts. A fence token of an epoch a
+    /// later writer passed is refused with [`InfinoError::Fenced`] before
+    /// anything is written.
+    pub(crate) fn update_idempotent(
+        &self,
+        predicate: Expr,
+        new_rows: &RecordBatch,
+        token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
         let mut w = self
             .mutation_writer()
+            .map_err(|e| InfinoError::from(e).with_context("update", None))?;
+        w.set_idempotency_token(token, new_rows.num_rows() as u64)
             .map_err(|e| InfinoError::from(e).with_context("update", None))?;
         let pending = w
             .update(predicate, new_rows.clone())
@@ -1570,8 +1601,21 @@ impl Supertable {
         tracing::instrument(skip_all, fields(role = self.role().as_str(), origin = OpOrigin::Ingest.as_str()))
     )]
     pub fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError> {
+        self.delete_idempotent(predicate, None)
+    }
+
+    /// [`Self::delete`] under the caller's idempotency token, as
+    /// [`Self::update_idempotent`] takes one. A delete records nothing, so
+    /// a retry runs again and matches only what is left.
+    pub(crate) fn delete_idempotent(
+        &self,
+        predicate: Expr,
+        token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
         let mut w = self
             .mutation_writer()
+            .map_err(|e| InfinoError::from(e).with_context("delete", None))?;
+        w.set_idempotency_token(token, 0)
             .map_err(|e| InfinoError::from(e).with_context("delete", None))?;
         w.delete(predicate)
             .map_err(|e| InfinoError::from(e).with_context("delete", None))?;
@@ -2255,6 +2299,7 @@ impl SupertableWriter {
         self.pending_deletes.push(PendingDeleteEntry {
             wal_id: WalId(wal_id_value),
             target_ids,
+            token: self.idempotency_token.take(),
         });
         Ok(PendingDelete { matched })
     }
@@ -2317,6 +2362,16 @@ impl SupertableWriter {
             .map_err(target_resolve_err)?
             .scan_ids_matching(predicate)
             .map_err(MutationError::PredicateEval)?;
+        // A retry of an update that committed matches the rows it left, not
+        // the ones it replaced, so its count is no longer the caller's. The
+        // token decides first, against the manifest just read: a held token
+        // changes nothing, and one of an epoch a later writer passed is refused.
+        if let Some(token) = &self.idempotency_token
+            && self.mutation_token_held(token)?
+        {
+            self.idempotency_token = None;
+            return Ok(PendingUpdate { matched: 0 });
+        }
         let matched = target_ids.len();
         if matched > MAX_TARGETS_PER_MUTATION {
             return Err(MutationError::MatchCountExceedsCap {
@@ -2385,6 +2440,7 @@ impl SupertableWriter {
         let content_hash = blake3::hash(&ipc_bytes).to_hex().to_string();
 
         self.pending_updates.push(PendingUpdateEntry {
+            token: self.idempotency_token.take(),
             wal_id: WalId(wal_id_value),
             target_ids,
             preallocated_superfile_id,
@@ -2577,7 +2633,23 @@ impl SupertableWriter {
                 })
                 .collect(),
             schema_id: Some(self.inner.manifest.load().table_schema().schema_id()),
+            idempotency_token: entry.token.as_ref().map(|t| WalToken::of(t.as_token())),
         }
+    }
+
+    /// Whether the table records `token` for a mutation that already
+    /// committed, refused when a later writer passed its epoch or when it is
+    /// held for a write of another row count. Read from the manifest the
+    /// mutation's targets were resolved against, the newest one.
+    fn mutation_token_held(&self, token: &OwnedToken) -> Result<bool, MutationError> {
+        self.inner
+            .manifest
+            .load()
+            .holds_idempotency_token(token)
+            .map_err(|refused| match refused {
+                TokenRefused::Fenced(fenced) => MutationError::Fenced(fenced.to_string()),
+                TokenRefused::Reused(reused) => MutationError::TokenReused(reused.to_string()),
+            })
     }
 
     /// Drive one pending update entry through its full WAL
@@ -2590,6 +2662,15 @@ impl SupertableWriter {
             .as_ref()
             .ok_or(MutationError::NoStorageAttached)?
             .clone();
+        // A token the table already records is a retry of a mutation that
+        // committed; one of an epoch a later writer passed is refused. Both are
+        // decided before the WAL is written, so neither leaves anything
+        // for recovery to replay.
+        if let Some(token) = &entry.token
+            && self.mutation_token_held(token)?
+        {
+            return Ok(MutationStats::empty());
+        }
 
         let wal_doc = self.update_wal_doc(entry, Utc::now());
 
@@ -2733,6 +2814,7 @@ impl SupertableWriter {
                 })
                 .collect(),
             schema_id: None,
+            idempotency_token: entry.token.as_ref().map(|t| WalToken::of(t.as_token())),
         }
     }
 
@@ -2746,6 +2828,13 @@ impl SupertableWriter {
             .as_ref()
             .ok_or(MutationError::NoStorageAttached)?
             .clone();
+        // A fence another writer took over is refused before the WAL is
+        // written, so it leaves nothing for recovery to replay. A delete
+        // records no token, so nothing else about it is held: a retry runs
+        // again on the rows left.
+        if let Some(token) = &entry.token {
+            self.mutation_token_held(&token.clone().for_mutation_step())?;
+        }
 
         let wal_doc = self.delete_wal_doc(entry, Utc::now());
 
@@ -3933,6 +4022,31 @@ impl SupertableWriter {
         Ok(())
     }
 
+    /// Publish a commit that records `token` and changes nothing else; a
+    /// token the table already records publishes nothing.
+    fn commit_token_alone(&mut self, token: OwnedToken) -> Result<(), BuildError> {
+        let storage = self
+            .inner
+            .options
+            .storage
+            .clone()
+            .ok_or_else(|| BuildError::Unsupported(NO_STORAGE_FOR_TOKENS.into()))?;
+        persist_commit(
+            &self.inner,
+            storage,
+            Vec::new(),
+            &[],
+            Vec::new(),
+            Vec::new(),
+            CommitListMetadata {
+                idempotency_token: Some(token),
+                ..CommitListMetadata::empty()
+            },
+            Vec::new(),
+        )
+        .map_err(BuildError::from)
+    }
+
     /// Publish staged appends in one commit: their superfiles join the
     /// table together, or none do. Losing the commit race to another writer
     /// is retried as any append's publish is, without building or writing
@@ -3956,7 +4070,12 @@ impl SupertableWriter {
     pub(crate) fn commit_staged(&mut self, staged: &[StagedAppend]) -> Result<(), BuildError> {
         let staged: Vec<&StagedAppend> = staged.iter().filter(|one| !one.is_empty()).collect();
         if staged.is_empty() {
-            return Ok(());
+            // A token still commits with no rows: recording it is how a
+            // writer taking a fence scope over cuts the one before it off.
+            return match self.idempotency_token.take() {
+                Some(token) => self.commit_token_alone(token),
+                None => Ok(()),
+            };
         }
         // A handle's manifest is what tells whether an append landed, so only
         // the handle that staged an append, or a clone of it, commits it.
@@ -16229,9 +16348,14 @@ pub(in crate::supertable) async fn orphaned_id_floor(
 /// the list + pointer. OCC discipline matches [`persist_commit`]:
 /// reload on contention, jittered backoff, bounded by
 /// `max_commit_retries`.
+///
+/// `token` is the mutation's own (see `WalToken::for_commit`): an attempt
+/// whose base holds a later fence epoch for its scope is refused, since another
+/// writer took the scope over from the mutation's.
 pub(in crate::supertable) async fn stamp_tombstone_seqs(
     inner: &SupertableInner,
     touched: &[Uuid],
+    token: Option<&OwnedToken>,
 ) -> Result<(), SupertableCommitError> {
     let Some(storage) = inner.options.storage.clone() else {
         return Ok(());
@@ -16247,6 +16371,11 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
         } else {
             old
         };
+        if let Some(token) = token
+            && let Err(TokenRefused::Fenced(fenced)) = old.holds_idempotency_token(token)
+        {
+            return Err(SupertableCommitError::Fenced(fenced.to_string()));
+        }
         let Some(new_manifest) = old.with_tombstone_seqs_bumped(touched) else {
             // No persisted list ⇒ in-process-only ⇒ nothing to stamp.
             return Ok(());
@@ -25656,6 +25785,7 @@ supertable:
         PendingDeleteEntry {
             wal_id: WalId(DELETE_LEASE_WAL_ID),
             target_ids: vec![DELETE_LEASE_TARGET_ID],
+            token: None,
         }
     }
 

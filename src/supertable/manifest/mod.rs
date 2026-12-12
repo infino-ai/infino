@@ -1994,10 +1994,29 @@ impl ManifestSnapshot {
     pub(crate) fn holds_idempotency_token(
         &self,
         token: &OwnedToken,
-    ) -> Result<bool, idempotency::TokenReused> {
+    ) -> Result<bool, idempotency::TokenRefused> {
         match &self.list {
             Some(list) => list.idempotency.committed(token),
             None => Ok(false),
+        }
+    }
+
+    /// Whether `token` is a fence whose writer this snapshot's list records
+    /// as replaced (see [`idempotency::Idempotency::fenced_off`]).
+    pub(crate) fn idempotency_fenced_off(&self, token: IdempotencyToken<'_>) -> bool {
+        self.list
+            .as_ref()
+            .is_some_and(|list| list.idempotency.fenced_off(token))
+    }
+
+    /// Refused when this snapshot's list holds a later epoch than `epoch`
+    /// for fence scope `scope` (see
+    /// [`idempotency::Idempotency::check_fence`]). A snapshot with no list
+    /// holds no tokens.
+    pub(crate) fn check_fence(&self, scope: &str, epoch: u32) -> Result<(), idempotency::Fenced> {
+        match &self.list {
+            Some(list) => list.idempotency.check_fence(scope, epoch),
+            None => Ok(()),
         }
     }
 

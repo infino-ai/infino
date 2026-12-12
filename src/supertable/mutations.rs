@@ -208,9 +208,30 @@ pub enum MutationError {
     /// committed after that snapshot).
     #[error("failed to refresh to the latest manifest for target resolution: {0}")]
     TargetResolve(#[source] ManifestLoadError),
+
+    /// The mutation's token was refused before it wrote anything (no WAL
+    /// document, no tombstone): another writer took its fence scope over.
+    #[error("fenced: {0}")]
+    Fenced(String),
+
+    /// The mutation's token was refused before it wrote anything: it is
+    /// held for a write of another row count.
+    #[error("{0}")]
+    TokenReused(String),
 }
 
 impl MutationError {
+    /// True when the mutation was refused because another writer took its
+    /// fence scope over, before it started or at one of its commits.
+    pub(crate) fn is_fenced(&self) -> bool {
+        match self {
+            MutationError::Fenced(_) => true,
+            MutationError::AppendPhase(e) => e.is_fenced(),
+            MutationError::TombstonePhase(e) => e.is_fenced(),
+            _ => false,
+        }
+    }
+
     /// The over-budget message if a budget-refused predicate eval caused this,
     /// else `None`. The append phase isn't budget-gated, so it never carries one.
     pub(crate) fn over_budget(&self) -> Option<&str> {
@@ -346,6 +367,16 @@ impl CommitError {
         match self {
             CommitError::AppendFlush(b) => b.is_conflict(),
             CommitError::PartialCommit { cause, .. } => cause.is_conflict(),
+        }
+    }
+
+    /// True when the commit was refused because another writer took the
+    /// writer's fence scope over. On `PartialCommit` this reports the cause
+    /// of the stop.
+    pub(crate) fn is_fenced(&self) -> bool {
+        match self {
+            CommitError::AppendFlush(b) => b.is_fenced(),
+            CommitError::PartialCommit { cause, .. } => cause.is_fenced(),
         }
     }
 

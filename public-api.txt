@@ -1459,6 +1459,10 @@ impl core::marker::UnsafeUnpin for infino::GcError
 impl !core::panic::unwind_safe::RefUnwindSafe for infino::GcError
 impl !core::panic::unwind_safe::UnwindSafe for infino::GcError
 pub enum infino::IdempotencyToken<'a>
+pub infino::IdempotencyToken::Fence
+pub infino::IdempotencyToken::Fence::epoch: u32
+pub infino::IdempotencyToken::Fence::scope: &'a str
+pub infino::IdempotencyToken::Fence::seq: u32
 pub infino::IdempotencyToken::Key(&'a str)
 pub infino::IdempotencyToken::Sequence
 pub infino::IdempotencyToken::Sequence::scope: &'a str
@@ -1492,6 +1496,7 @@ pub infino::InfinoError::Cancelled(alloc::string::String)
 pub infino::InfinoError::Cardinality(alloc::string::String)
 pub infino::InfinoError::Config(alloc::string::String)
 pub infino::InfinoError::Conflict(alloc::string::String)
+pub infino::InfinoError::Fenced(alloc::string::String)
 pub infino::InfinoError::Io(alloc::string::String)
 pub infino::InfinoError::NotFound(alloc::string::String)
 pub infino::InfinoError::OverBudget(alloc::string::String)
@@ -2487,6 +2492,7 @@ pub fn infino::Supertable::companion(&self, &str) -> core::result::Result<core::
 pub fn infino::Supertable::count(&self, &str, &str, infino::BoolMode) -> core::result::Result<u64, infino::InfinoError>
 pub fn infino::Supertable::count_where(&self, &[datafusion_expr::expr::Expr]) -> core::result::Result<alloc::vec::Vec<u64>, infino::InfinoError>
 pub fn infino::Supertable::delete(&self, datafusion_expr::expr::Expr) -> core::result::Result<infino::MutationStats, infino::InfinoError>
+pub fn infino::Supertable::delete_with_token(&self, datafusion_expr::expr::Expr, core::option::Option<infino::IdempotencyToken<'_>>) -> core::result::Result<infino::MutationStats, infino::InfinoError>
 pub fn infino::Supertable::exact_match(&self, &str, &str, core::option::Option<&[&str]>) -> core::result::Result<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>, infino::InfinoError>
 pub fn infino::Supertable::gc(&self, core::time::Duration) -> core::result::Result<infino::GcReport, infino::GcError>
 pub fn infino::Supertable::hybrid_search(&self, &str, &str, infino::BoolMode, &str, &[f32], usize, core::option::Option<&[&str]>) -> core::result::Result<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>, infino::InfinoError>
@@ -2503,6 +2509,8 @@ pub fn infino::Supertable::token_match(&self, &str, &str, infino::BoolMode, core
 pub fn infino::Supertable::tokenize(&self, &str, &str) -> core::result::Result<alloc::vec::Vec<alloc::string::String>, infino::InfinoError>
 pub fn infino::Supertable::update(&self, datafusion_expr::expr::Expr, &arrow_array::record_batch::RecordBatch) -> core::result::Result<infino::MutationStats, infino::InfinoError>
 pub fn infino::Supertable::update_rows(&self, datafusion_expr::expr::Expr, &[serde_json::value::Value]) -> core::result::Result<infino::MutationStats, infino::InfinoError>
+pub fn infino::Supertable::update_rows_with_token(&self, datafusion_expr::expr::Expr, &[serde_json::value::Value], core::option::Option<infino::IdempotencyToken<'_>>) -> core::result::Result<infino::MutationStats, infino::InfinoError>
+pub fn infino::Supertable::update_with_token(&self, datafusion_expr::expr::Expr, &arrow_array::record_batch::RecordBatch, core::option::Option<infino::IdempotencyToken<'_>>) -> core::result::Result<infino::MutationStats, infino::InfinoError>
 pub fn infino::Supertable::value_counts(&self, &str) -> core::result::Result<arrow_array::record_batch::RecordBatch, infino::InfinoError>
 pub fn infino::Supertable::vector_search(&self, &str, &[f32], usize, core::option::Option<infino::VectorFilter<'_>>, core::option::Option<&[&str]>) -> core::result::Result<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>, infino::InfinoError>
 impl core::clone::Clone for infino::Supertable

@@ -19,6 +19,16 @@
 //!    a streaming sink, and lets a resumed writer ask how far it got. The
 //!    engine requires only that the number rises within a scope; the writer
 //!    must not commit two numbers of one scope at once.
+//!  - a **fence** is a sequence whose writer can be replaced. It carries two
+//!    numbers: an `epoch`, which names the writer, and a `seq`, which counts
+//!    that writer's commits. A writer taking the scope over uses a higher
+//!    epoch, and its first commit (which may carry no rows) records it. From
+//!    then on a write of a lower epoch is refused, whatever its `seq`: its
+//!    writer has been replaced. Within one epoch the `seq` works as a
+//!    sequence's number does, so a retry is skipped. Only the write that
+//!    carries the token is checked: a write passed without one is not.
+//!    The scope's entry holds the pair as one number, `epoch << 32 | seq`,
+//!    shared with a sequence of the same scope.
 //!
 //! A token names one exact write: each entry records how many rows its write
 //! carried, and a write reusing a held token with a different row count is
@@ -34,6 +44,13 @@
 //! list remembers the newest expiry it applied, so [`TokenStatus::Expired`]
 //! tells "may have committed, no longer known" apart from
 //! [`TokenStatus::Absent`].
+//!
+//! One exception: a scope entry holding a fence epoch above zero never
+//! expires. It is what refuses the writers of every earlier epoch, and once
+//! expired it would read as absent, so a replaced writer would commit
+//! again. An entry at epoch zero refuses no writer, so it expires as a
+//! sequence's does. (A sequence number of `1 << 32` or more reads as such
+//! an epoch and is kept too; that only keeps one entry per scope.)
 
 use std::{
     collections::BTreeMap,
@@ -47,6 +64,21 @@ use serde::{Deserialize, Serialize};
 /// if they had expired. Sequence entries are not capped: there is one per
 /// writer.
 pub(crate) const MAX_KEY_ENTRIES: usize = 10_000;
+
+/// Where a fence's epoch sits in the one number its scope's entry holds:
+/// the bits above its `seq`.
+const FENCE_EPOCH_SHIFT: u32 = u32::BITS;
+
+/// The one number a scope's entry holds for fence `(epoch, seq)`: a later
+/// epoch is always the larger number, whatever the `seq`s.
+fn fence_number(epoch: u32, seq: u32) -> u64 {
+    (u64::from(epoch) << FENCE_EPOCH_SHIFT) | u64::from(seq)
+}
+
+/// The epoch of a scope's number, as [`fence_number`] wrote it.
+fn epoch_of(number: u64) -> u64 {
+    number >> FENCE_EPOCH_SHIFT
+}
 
 /// Identifies a write so that applying it twice commits it once.
 ///
@@ -64,6 +96,27 @@ pub enum IdempotencyToken<'a> {
         /// Rises with each commit the writer makes; need not be contiguous.
         seq: u64,
     },
+    /// The `seq`th commit of writer `epoch` under `scope`, where a writer
+    /// of a higher epoch may take `scope` over. A commit is refused with
+    /// `InfinoError::Fenced` when the table holds a higher epoch for
+    /// `scope`: the writer passing it has been replaced. Within one epoch
+    /// `seq` works as a [`Self::Sequence`]'s number: a commit is skipped
+    /// when the table holds it or a later one. A writer takes `scope` over
+    /// by committing its epoch, with no rows if it has none yet (see
+    /// `Supertable::commit_staged`).
+    ///
+    /// Shares the scope's entry with [`Self::Sequence`], which holds the
+    /// pair as the one number `epoch << 32 | seq`; [`TokenStatus`] reports
+    /// that number.
+    Fence {
+        /// The scope the writers take over from one another.
+        scope: &'a str,
+        /// The writer: each writer taking `scope` over uses a higher epoch
+        /// than every writer before it.
+        epoch: u32,
+        /// Rises with each commit of the writer; need not be contiguous.
+        seq: u32,
+    },
 }
 
 impl<'a> From<&'a str> for IdempotencyToken<'a> {
@@ -78,7 +131,7 @@ impl<'a> From<&'a String> for IdempotencyToken<'a> {
     }
 }
 
-impl IdempotencyToken<'_> {
+impl<'a> IdempotencyToken<'a> {
     /// An owned copy for a write of `rows` rows, carried with its commit
     /// across threads and retries.
     pub(crate) fn to_owned_token(self, rows: u64) -> OwnedToken {
@@ -88,8 +141,40 @@ impl IdempotencyToken<'_> {
                 scope: scope.to_owned(),
                 seq,
             },
+            IdempotencyToken::Fence { scope, epoch, seq } => OwnedKind::Fence {
+                scope: scope.to_owned(),
+                epoch,
+                seq,
+            },
         };
-        OwnedToken { kind, rows }
+        OwnedToken {
+            kind,
+            rows,
+            mutation_step: false,
+        }
+    }
+
+    /// The scope and the number its entry holds for a sequence or a fence;
+    /// `None` for a key.
+    fn scope_number(self) -> Option<(&'a str, u64)> {
+        match self {
+            IdempotencyToken::Key(_) => None,
+            IdempotencyToken::Sequence { scope, seq } => Some((scope, seq)),
+            IdempotencyToken::Fence { scope, epoch, seq } => {
+                Some((scope, fence_number(epoch, seq)))
+            }
+        }
+    }
+
+    /// The token as a caller reads it in a message.
+    fn describe(self) -> String {
+        match self {
+            IdempotencyToken::Key(key) => format!("{key:?}"),
+            IdempotencyToken::Sequence { scope, seq } => format!("{scope:?} seq {seq}"),
+            IdempotencyToken::Fence { scope, epoch, seq } => {
+                format!("{scope:?} epoch {epoch} seq {seq}")
+            }
+        }
     }
 }
 
@@ -127,12 +212,17 @@ pub(crate) struct OwnedToken {
     kind: OwnedKind,
     /// Rows the write carries.
     pub(crate) rows: u64,
+    /// Carried by one of the commits an update or delete makes after it was
+    /// accepted (see [`Self::for_mutation_step`]), rather than by a write
+    /// of its own.
+    mutation_step: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OwnedKind {
     Key(String),
     Sequence { scope: String, seq: u64 },
+    Fence { scope: String, epoch: u32, seq: u32 },
 }
 
 impl OwnedToken {
@@ -140,7 +230,62 @@ impl OwnedToken {
         match &self.kind {
             OwnedKind::Key(key) => IdempotencyToken::Key(key),
             OwnedKind::Sequence { scope, seq } => IdempotencyToken::Sequence { scope, seq: *seq },
+            OwnedKind::Fence { scope, epoch, seq } => IdempotencyToken::Fence {
+                scope,
+                epoch: *epoch,
+                seq: *seq,
+            },
         }
+    }
+
+    /// This token as one of the commits of an update or delete the table
+    /// already accepted under it carries it: the update's replacement rows,
+    /// the delete's tombstone stamp.
+    ///
+    /// Such a commit is never skipped: the mutation was checked against the
+    /// token before it wrote anything, and skipping one of its commits would
+    /// leave it half applied. It is refused only when a writer of a later
+    /// fence epoch has taken the scope over. A later commit of the same
+    /// writer does not refuse it, so a writer never cuts off its own
+    /// unfinished mutation. It records the token without lowering the
+    /// number the scope holds.
+    pub(crate) fn for_mutation_step(self) -> Self {
+        Self {
+            mutation_step: true,
+            ..self
+        }
+    }
+}
+
+/// Why a token's write is refused rather than committed or skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TokenRefused {
+    /// A held token passed with a write of another row count.
+    Reused(TokenReused),
+    /// A fence below the number the table holds for its scope.
+    Fenced(Fenced),
+}
+
+/// A writer the table's fence has replaced: the table holds a later epoch
+/// for the scope than the writer's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fenced {
+    /// The scope.
+    pub(crate) scope: String,
+    /// The epoch the table holds for it.
+    pub(crate) held_epoch: u64,
+    /// The writer's epoch.
+    pub(crate) epoch: u32,
+}
+
+impl fmt::Display for Fenced {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "scope {:?} is at epoch {} on this table, past this writer's {}: another writer took \
+             the scope over, so this one's writes are refused",
+            self.scope, self.held_epoch, self.epoch
+        )
     }
 }
 
@@ -269,26 +414,59 @@ impl Idempotency {
     /// entry is for that very write but recorded a different row count:
     /// the call is not a retry of it. A scope already past the number keeps
     /// no count for it, so there is nothing to compare.
-    pub(crate) fn committed(&self, token: &OwnedToken) -> Result<bool, TokenReused> {
-        let recorded_rows = match token.as_token() {
-            IdempotencyToken::Key(key) => self.keys.get(key).map(|e| e.rows),
-            IdempotencyToken::Sequence { scope, seq } => match self.sequences.get(scope) {
-                Some(e) if e.seq > seq => return Ok(true),
-                Some(e) if e.seq == seq => Some(e.rows),
+    ///
+    /// A fence is refused as fenced when the scope holds a later epoch; within
+    /// its own epoch it works as a sequence. A mutation step (see
+    /// [`OwnedToken::for_mutation_step`]) is only checked for a later epoch,
+    /// and never reads as committed.
+    pub(crate) fn committed(&self, token: &OwnedToken) -> Result<bool, TokenRefused> {
+        if let IdempotencyToken::Fence { scope, epoch, .. } = token.as_token() {
+            self.check_fence(scope, epoch)
+                .map_err(TokenRefused::Fenced)?;
+        }
+        if token.mutation_step {
+            return Ok(false);
+        }
+        let recorded_rows = match (token.as_token(), token.as_token().scope_number()) {
+            (IdempotencyToken::Key(key), _) => self.keys.get(key).map(|e| e.rows),
+            (_, Some((scope, number))) => match self.sequences.get(scope) {
+                Some(e) if e.seq > number => return Ok(true),
+                Some(e) if e.seq == number => Some(e.rows),
                 _ => None,
             },
+            (_, None) => None,
         };
         match recorded_rows {
             None => Ok(false),
             Some(recorded_rows) if recorded_rows == token.rows => Ok(true),
-            Some(recorded_rows) => Err(TokenReused {
-                token: match token.as_token() {
-                    IdempotencyToken::Key(key) => format!("{key:?}"),
-                    IdempotencyToken::Sequence { scope, seq } => format!("{scope:?} seq {seq}"),
-                },
+            Some(recorded_rows) => Err(TokenRefused::Reused(TokenReused {
+                token: token.as_token().describe(),
                 recorded_rows,
                 rows: token.rows,
+            })),
+        }
+    }
+
+    /// Refused when the table holds a later epoch than `epoch` for `scope`:
+    /// the writer of `epoch` has been replaced.
+    pub(crate) fn check_fence(&self, scope: &str, epoch: u32) -> Result<(), Fenced> {
+        match self.sequences.get(scope) {
+            Some(e) if epoch_of(e.seq) > u64::from(epoch) => Err(Fenced {
+                scope: scope.to_owned(),
+                held_epoch: epoch_of(e.seq),
+                epoch,
             }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether `token` is a fence whose writer the table has replaced: its
+    /// scope holds a later epoch. False for a key and a sequence, which name
+    /// no writer, and for a later commit of the same writer.
+    pub(crate) fn fenced_off(&self, token: IdempotencyToken<'_>) -> bool {
+        match token {
+            IdempotencyToken::Fence { scope, epoch, .. } => self.check_fence(scope, epoch).is_err(),
+            IdempotencyToken::Key(_) | IdempotencyToken::Sequence { .. } => false,
         }
     }
 
@@ -302,8 +480,8 @@ impl Idempotency {
         ttl: Duration,
     ) {
         let rows = token.rows;
-        match token.as_token() {
-            IdempotencyToken::Key(key) => {
+        match (token.as_token(), token.as_token().scope_number()) {
+            (IdempotencyToken::Key(key), _) => {
                 self.keys.insert(
                     key.to_owned(),
                     TokenEntry {
@@ -313,17 +491,22 @@ impl Idempotency {
                     },
                 );
             }
-            IdempotencyToken::Sequence { scope, seq } => {
-                self.sequences.insert(
-                    scope.to_owned(),
-                    SeqEntry {
-                        seq,
-                        manifest_id,
-                        committed_ms: now_ms,
-                        rows,
-                    },
-                );
+            (_, Some((scope, number))) => {
+                // A mutation step may commit after a later commit of its
+                // writer; the scope keeps the later number.
+                if self.sequences.get(scope).is_none_or(|e| e.seq <= number) {
+                    self.sequences.insert(
+                        scope.to_owned(),
+                        SeqEntry {
+                            seq: number,
+                            manifest_id,
+                            committed_ms: now_ms,
+                            rows,
+                        },
+                    );
+                }
             }
+            (_, None) => {}
         }
         self.ttl_ms = Some(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX));
     }
@@ -333,7 +516,8 @@ impl Idempotency {
     /// [`Self::expired_through_ms`] to the newest one dropped. Entries
     /// recorded in manifest `writing_id`, the list being written, always
     /// stay: the commit carrying a token must publish it, however short the
-    /// ttl or however far another writer's clock runs ahead.
+    /// ttl or however far another writer's clock runs ahead. A scope entry
+    /// holding a fence epoch above zero never expires (see the module docs).
     pub(crate) fn expire(&mut self, now_ms: u64, key_cap: usize, writing_id: u64) {
         let mut newest_dropped = self.expired_through_ms;
         let mut note = |committed_ms: u64| {
@@ -352,7 +536,7 @@ impl Idempotency {
                 keep
             });
             self.sequences.retain(|_, e| {
-                let keep = live(e.manifest_id, e.committed_ms);
+                let keep = epoch_of(e.seq) > 0 || live(e.manifest_id, e.committed_ms);
                 if !keep {
                     note(e.committed_ms);
                 }
@@ -388,17 +572,20 @@ impl Idempotency {
                 committed_ms: e.committed_ms,
                 seq: None,
             }),
-            IdempotencyToken::Sequence { scope, seq } => match self.sequences.get(scope) {
-                Some(e) if e.seq >= seq => Some(TokenStatus::Committed {
-                    manifest_id: e.manifest_id,
-                    committed_ms: e.committed_ms,
-                    seq: Some(e.seq),
-                }),
-                // The scope is held at an earlier number, and its numbers
-                // rise: this one has not committed.
-                Some(_) => return TokenStatus::Absent,
-                None => None,
-            },
+            IdempotencyToken::Sequence { .. } | IdempotencyToken::Fence { .. } => {
+                let (scope, number) = token.scope_number().unwrap_or_default();
+                match self.sequences.get(scope) {
+                    Some(e) if e.seq >= number => Some(TokenStatus::Committed {
+                        manifest_id: e.manifest_id,
+                        committed_ms: e.committed_ms,
+                        seq: Some(e.seq),
+                    }),
+                    // The scope is held at an earlier number, and its numbers
+                    // rise: this one has not committed.
+                    Some(_) => return TokenStatus::Absent,
+                    None => None,
+                }
+            }
         };
         match held {
             Some(status) => status,
@@ -430,6 +617,132 @@ mod tests {
         IdempotencyToken::Sequence { scope, seq }.to_owned_token(rows)
     }
 
+    fn fence(scope: &str, epoch: u32, seq: u32, rows: u64) -> OwnedToken {
+        IdempotencyToken::Fence { scope, epoch, seq }.to_owned_token(rows)
+    }
+
+    /// Within its epoch a fence works as a sequence: it skips its own number
+    /// and every earlier one, and commits a later one. A later epoch commits
+    /// whatever its `seq`, and from then on an earlier epoch is refused.
+    #[test]
+    fn a_fence_refuses_an_earlier_epoch_and_skips_within_its_own() {
+        let mut map = Idempotency::default();
+        map.record(&fence("s", 1, 3, 10), 1, 10, WEEK);
+        assert_eq!(map.committed(&fence("s", 1, 3, 10)), Ok(true));
+        assert_eq!(map.committed(&fence("s", 1, 1, 99)), Ok(true));
+        assert!(matches!(
+            map.committed(&fence("s", 1, 3, 11)),
+            Err(TokenRefused::Reused(_))
+        ));
+        assert_eq!(map.committed(&fence("s", 1, 4, 10)), Ok(false));
+        assert_eq!(map.committed(&fence("s", 2, 0, 10)), Ok(false));
+
+        map.record(&fence("s", 2, 0, 0), 2, 20, WEEK);
+        assert_eq!(
+            map.committed(&fence("s", 1, 4, 10)),
+            Err(TokenRefused::Fenced(Fenced {
+                scope: "s".to_owned(),
+                held_epoch: 2,
+                epoch: 1,
+            }))
+        );
+        assert!(map.fenced_off(IdempotencyToken::Fence {
+            scope: "s",
+            epoch: 1,
+            seq: 9
+        }));
+        assert!(!map.fenced_off(IdempotencyToken::Fence {
+            scope: "s",
+            epoch: 2,
+            seq: 0
+        }));
+        assert!(!map.fenced_off(IdempotencyToken::Sequence { scope: "s", seq: 1 }));
+        assert!(!map.fenced_off(IdempotencyToken::Key("s")));
+        assert_eq!(
+            map.status(
+                IdempotencyToken::Fence {
+                    scope: "s",
+                    epoch: 1,
+                    seq: 9
+                },
+                0
+            ),
+            TokenStatus::Committed {
+                manifest_id: 2,
+                committed_ms: 20,
+                seq: Some(fence_number(2, 0)),
+            },
+            "the status reports the pair as one number"
+        );
+    }
+
+    /// The takeover's own number does not matter: a writer of an earlier
+    /// epoch is refused even when its `seq` equals, or passes, the one the
+    /// takeover committed. With a single number, a frozen writer's commit
+    /// equal to the takeover's would be skipped and reported as committed.
+    #[test]
+    fn an_earlier_epoch_is_refused_whatever_its_seq() {
+        let mut map = Idempotency::default();
+        map.record(&fence("s", 2, 101, 0), 1, 10, WEEK);
+        for seq in [0, 101, u32::MAX] {
+            assert!(
+                matches!(
+                    map.committed(&fence("s", 1, seq, 0)),
+                    Err(TokenRefused::Fenced(_))
+                ),
+                "epoch 1 seq {seq}"
+            );
+        }
+    }
+
+    /// A mutation step is checked only for a later epoch: a later commit of
+    /// its own writer neither skips nor refuses it, and recording it keeps
+    /// the scope's later number.
+    #[test]
+    fn a_mutation_step_is_refused_only_by_a_later_epoch() {
+        let mut map = Idempotency::default();
+        map.record(&fence("s", 1, 8, 1), 1, 10, WEEK);
+        let step = fence("s", 1, 7, 1).for_mutation_step();
+        assert_eq!(
+            map.committed(&step),
+            Ok(false),
+            "seq 7 under 8: not skipped"
+        );
+        map.record(&step, 2, 20, WEEK);
+        assert_eq!(
+            map.sequences.get("s").map(|e| e.seq),
+            Some(fence_number(1, 8)),
+            "the scope keeps the later number"
+        );
+        let sequence_step = seq("q", 1, 1).for_mutation_step();
+        map.record(&seq("q", 5, 1), 3, 30, WEEK);
+        assert_eq!(map.committed(&sequence_step), Ok(false));
+
+        map.record(&fence("s", 2, 0, 0), 4, 40, WEEK);
+        assert!(matches!(map.committed(&step), Err(TokenRefused::Fenced(_))));
+    }
+
+    /// A fence entry past epoch zero outlives the token retention: an
+    /// expired entry would read as absent, and a replaced writer would
+    /// commit again. An entry at epoch zero, which refuses nobody, and a
+    /// sequence entry expire as before.
+    #[test]
+    fn a_fence_entry_past_epoch_zero_never_expires() {
+        let mut map = Idempotency::default();
+        map.record(&fence("taken", 2, 0, 0), 1, DAY_MS, WEEK);
+        map.record(&fence("first", 0, 3, 1), 1, DAY_MS, WEEK);
+        map.record(&seq("loader", 3, 1), 1, DAY_MS, WEEK);
+        map.expire(1_000 * DAY_MS, MAX_KEY_ENTRIES, 2);
+        assert!(matches!(
+            map.committed(&fence("taken", 1, 5, 1)),
+            Err(TokenRefused::Fenced(_))
+        ));
+        assert_eq!(
+            map.sequences.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["taken"]
+        );
+    }
+
     #[test]
     fn a_key_is_committed_once_recorded() {
         let mut map = Idempotency::default();
@@ -453,11 +766,11 @@ mod tests {
         map.record(&key("order-1", 1_000), 7, 1_000, WEEK);
         assert_eq!(
             map.committed(&key("order-1", 1_500)),
-            Err(TokenReused {
+            Err(TokenRefused::Reused(TokenReused {
                 token: "\"order-1\"".to_owned(),
                 recorded_rows: 1_000,
                 rows: 1_500,
-            }),
+            })),
             "a retry carrying more rows would drop the 500 the first write did not"
         );
         assert_eq!(map.committed(&key("order-1", 1_000)), Ok(true));
@@ -475,11 +788,11 @@ mod tests {
         assert_eq!(map.committed(&seq("s", 3, 10)), Ok(true));
         assert_eq!(
             map.committed(&seq("s", 3, 11)),
-            Err(TokenReused {
+            Err(TokenRefused::Reused(TokenReused {
                 token: "\"s\" seq 3".to_owned(),
                 recorded_rows: 10,
                 rows: 11,
-            })
+            }))
         );
         assert_eq!(map.committed(&seq("s", 4, 10)), Ok(false));
         assert_eq!(
