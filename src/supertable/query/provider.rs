@@ -159,6 +159,7 @@ use crate::{
                     CachedFile, CachedScanExec, RowGroupFilter, as_scan_type, has_columns,
                     projected_schema,
                 },
+                columnless_rows_exec::ColumnlessRowsExec,
                 common::{
                     BoundPredicate, PushedPredicate, hit_output_schema, take_file_columns,
                     unqualified,
@@ -6143,23 +6144,9 @@ fn text_check_bytes(row_groups: &[(u64, u64)], candidates: u64) -> Option<u64> {
 }
 
 /// `total` rows with no columns, in batches of `batch_size`: what a `COUNT(*)` counted from an
-/// index counts. A constant it evaluates per row is never wider than a batch.
+/// index counts (see [`ColumnlessRowsExec`]).
 fn columnless_rows(total: u64, batch_size: usize) -> DfResult<Arc<dyn ExecutionPlan>> {
-    let schema = Arc::new(Schema::empty());
-    let batch_size = batch_size.max(1) as u64;
-    let batches = (0..total.div_ceil(batch_size))
-        .map(|b| {
-            let rows = (total - b * batch_size).min(batch_size) as usize;
-            RecordBatch::try_new_with_options(
-                Arc::clone(&schema),
-                vec![],
-                &RecordBatchOptions::new().with_row_count(Some(rows)),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let counted: Arc<dyn ExecutionPlan> =
-        MemorySourceConfig::try_new_exec(&[batches], schema, None)?;
-    Ok(counted)
+    Ok(Arc::new(ColumnlessRowsExec::try_new(total, batch_size)?))
 }
 
 /// Lower scalar predicates to prune leaves. Each predicate yields a
@@ -10977,6 +10964,16 @@ pub(crate) mod tests {
             .expect("explain");
         let text = pretty_format_batches(&plan).expect("format").to_string();
         assert!(!text.contains("DataSourceExec"), "{text}");
+        // The count is the selection's exact row count, answered with no batch read.
+        assert!(text.contains("PlaceholderRowExec"), "{text}");
+        // A constant per row reads the same rows, a batch at a time.
+        let ones = reader
+            .query_sql("SELECT 1 FROM supertable WHERE text_match(title, 'beta')")
+            .expect("sql");
+        assert_eq!(
+            ones.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            count as usize
+        );
     }
 
     /// Rows of the file in the text-check test where a dense negated term's postings outweigh
