@@ -99,6 +99,11 @@ use crate::{
         wal::pipeline::DEFAULT_MAX_SEALED_RETRIES,
     },
 };
+#[cfg(test)]
+use crate::{
+    runtime_bridge::bridge_sync_to_async_send, superfile::SuperfileReader,
+    supertable::manifest::SuperfileEntry,
+};
 
 /// Sorted reverse index for one gapped user superfile (#556): `ids` ascending
 /// and deduped (ties broken by local so a repeated id keeps its SMALLEST local
@@ -1454,6 +1459,17 @@ impl SupertableOptions {
     }
 
     test_visible! {
+        /// The bytes this table's kept lazy readers hold against the
+        /// connection's budget: a table with storage and no disk cache keeps
+        /// the readers its queries open, weighed by what the queries loaded
+        /// into them. For tests that tell a query's other charges apart.
+        #[cfg(any(test, feature = "test-helpers"))]
+        fn kept_reader_bytes(&self) -> usize {
+            self.store.kept_lazy_bytes()
+        }
+    }
+
+    test_visible! {
         /// The connection memory budget these options carry. Exposed for
         /// integration tests that assert budget accounting (peak / denials)
         /// after a query, confirming the budget was wired to the query path.
@@ -1728,6 +1744,33 @@ fn check_user_column_name(name: &str) -> Result<(), BuildError> {
         return Err(BuildError::ReservedPrefixInColumnName(name.to_string()));
     }
     Ok(())
+}
+
+/// A committed superfile's reader, for tests that inspect a file a table
+/// wrote: from the in-memory store when the file lives there (a table with
+/// no storage), else opened over the whole object read from storage.
+#[cfg(test)]
+impl SupertableOptions {
+    pub(crate) fn committed_superfile_reader(
+        &self,
+        entry: &SuperfileEntry,
+    ) -> Arc<SuperfileReader> {
+        if let Ok(reader) = self.store.reader(&entry.uri) {
+            return reader;
+        }
+        let storage = Arc::clone(
+            self.storage
+                .as_ref()
+                .expect("a file not in memory is in storage"),
+        );
+        let key = entry.storage_path();
+        let (bytes, _) = bridge_sync_to_async_send(async move { storage.get(&key).await })
+            .expect("read the superfile from storage");
+        Arc::new(
+            SuperfileReader::open_with(bytes, self.superfile_open_options())
+                .expect("open the superfile"),
+        )
+    }
 }
 
 #[cfg(test)]

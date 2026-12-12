@@ -180,6 +180,11 @@ impl SuperfileReaderCache for InMemoryReaderCache {
     fn attach_memory_budget(&self, budget: &Arc<ConnectionMemoryBudget>) {
         self.kept_lazy.attach(budget);
     }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn kept_lazy_bytes(&self) -> usize {
+        self.kept_lazy.bytes()
+    }
 }
 
 #[cfg(test)]
