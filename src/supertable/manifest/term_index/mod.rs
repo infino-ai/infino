@@ -10882,6 +10882,18 @@ mod tests {
         (levels, segments)
     }
 
+    /// Whether each of `levels` is held as used, rather than as read ahead of any use.
+    fn levels_used(index: &TermIndex, object: &ContentHash, levels: &[LevelRef]) -> Vec<bool> {
+        let chunks = index.tier_chunks.lock().expect("tier chunk cache lock");
+        levels
+            .iter()
+            .map(|level| {
+                let (_, tick) = &chunks.head_levels.map[&(*object, level.offset)];
+                *tick > RESIDENT_FIRST_USE_TICK
+            })
+            .collect()
+    }
+
     fn decoded(segment: &[u8]) -> Vec<LevelBlock> {
         let mut blocks = Vec::new();
         decode_segment(segment, &mut blocks).expect("decode");
@@ -10910,17 +10922,7 @@ mod tests {
         assert_eq!(fetched, levels.iter().map(|l| l.len).sum::<u64>());
         assert_eq!(slow.reads_of("tier-"), 1);
         // The level asked for is kept as used, those read ahead as unused, first to go.
-        let used: Vec<bool> = {
-            let chunks = index.tier_chunks.lock().expect("tier chunk cache lock");
-            levels
-                .iter()
-                .map(|level| {
-                    let (_, tick) = &chunks.head_levels.map[&(object, level.offset)];
-                    *tick > RESIDENT_FIRST_USE_TICK
-                })
-                .collect()
-        };
-        assert_eq!(used, [true, false, false]);
+        assert_eq!(levels_used(&index, &object, &levels), [true, false, false]);
         for at in 1..levels.len() {
             let (blocks, fetched) = index
                 .head_level(&object, &levels[at..])
@@ -10930,6 +10932,40 @@ mod tests {
             assert_eq!(fetched, 0, "level {at} from memory");
         }
         assert_eq!(slow.reads_of("tier-"), 1, "no read after the first");
+    }
+
+    #[tokio::test]
+    async fn a_head_level_read_stops_at_a_level_read_ahead_and_leaves_it_unused() {
+        // A head of three levels, the first read, so the two after it are held as read ahead;
+        // then the first level dropped from memory.
+        //  - reading the first level again reads it alone, stopping at the second, held;
+        //  - the levels read ahead are still held as unused: finding one held is not a use.
+        // This test pins that the read-ahead's check for a held level does not count as a use.
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let object = ContentHash([9; 32]);
+        let (levels, segments) = head_object(&local, &object, &HEAD_TEST_LEVELS).await;
+        let slow = SlowStorage::wrap(Arc::clone(&local), Duration::ZERO);
+        let index = ranged_index(
+            &Root::default(),
+            Arc::clone(&slow) as Arc<dyn StorageProvider>,
+        );
+        index.head_level(&object, &levels).await.expect("level 0");
+        assert!(
+            index
+                .tier_chunks
+                .lock()
+                .expect("tier chunk cache lock")
+                .head_levels
+                .remove(&(object, levels[0].offset))
+                .is_some()
+        );
+        let (first, fetched) = index.head_level(&object, &levels).await.expect("level 0");
+        assert_eq!(*first, decoded(&segments[0]));
+        assert_eq!(fetched, levels[0].len, "the first level alone");
+        assert_eq!(slow.reads_of("tier-"), 2);
+        assert_eq!(levels_used(&index, &object, &levels), [true, false, false]);
     }
 
     #[tokio::test]
