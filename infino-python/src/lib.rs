@@ -268,10 +268,13 @@ fn cold_fetch_from_str(s: &str) -> PyResult<ColdFetchMode> {
 ///
 /// `connection_memory_budget_bytes` caps this connection's heap: the memory
 /// used to ingest data and run queries over it (keyword, vector, hybrid, or
-/// SQL). Crossing it raises `ConnectionMemoryBudgetError` rather than risking an
-/// OOM. Separate from `cache_budget_bytes` (the disk cache). Omit or `0` to
-/// measure only, never enforce. See
-/// <https://infino.ai/docs/guides/storage#connection-memory-budget>.
+/// SQL). The merges `optimize` runs are partly counted (their rows, column
+/// writers, postings and document order) but never refused, so ingest and
+/// queries are refused sooner while one runs; the rest of what merges and
+/// `optimize` hold is not counted yet. Crossing it raises
+/// `ConnectionMemoryBudgetError` rather than risking an OOM. Separate from
+/// `cache_budget_bytes` (the disk cache). Omit or `0` to measure only, never
+/// enforce. See <https://infino.ai/docs/guides/storage#connection-memory-budget>.
 #[pyfunction]
 // Each keyword mirrors a `ConnectOptions` setter; grouping them into a struct
 // would just move the surface without simplifying the Python-facing signature.

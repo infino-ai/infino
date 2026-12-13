@@ -102,6 +102,7 @@ use tracing::{info, warn};
 pub use crate::superfile::vector::builder::VectorConfig;
 use crate::{
     config::{global, scratch_root},
+    memory::{Charge, ConnectionMemoryBudget},
     superfile::{
         BuildError, FtsError, ReadError, SuperfileReader,
         format::{
@@ -319,6 +320,8 @@ struct DecodedBytes {
 #[derive(Default)]
 struct DecodedBytesState {
     in_flight: u64,
+    /// `in_flight`, charged to the merge's budget.
+    held: Charge,
     closed: bool,
     /// The takers parked on the bound, so a test can tell one is waiting.
     #[cfg(test)]
@@ -326,9 +329,13 @@ struct DecodedBytesState {
 }
 
 impl DecodedBytes {
-    fn new(limit: u64) -> Self {
+    /// A bound of `limit`, charging what is in flight to `budget`.
+    fn new(limit: u64, budget: Option<&Arc<ConnectionMemoryBudget>>) -> Self {
         Self {
-            state: Mutex::default(),
+            state: Mutex::new(DecodedBytesState {
+                held: Charge::on(budget),
+                ..DecodedBytesState::default()
+            }),
             changed: Condvar::new(),
             limit,
         }
@@ -359,6 +366,7 @@ impl DecodedBytes {
             return false;
         }
         state.in_flight = state.in_flight.saturating_add(bytes);
+        state.charge();
         true
     }
 
@@ -366,6 +374,7 @@ impl DecodedBytes {
     fn give_back(&self, bytes: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.in_flight = state.in_flight.saturating_sub(bytes);
+        state.charge();
         self.changed.notify_all();
     }
 
@@ -393,6 +402,14 @@ impl DecodedBytes {
     }
 }
 
+impl DecodedBytesState {
+    /// Charge what is in flight now.
+    fn charge(&mut self) {
+        self.held
+            .to(usize::try_from(self.in_flight).unwrap_or(usize::MAX));
+    }
+}
+
 /// A decoded batch on its way from a merge's decoder to its encoder: the
 /// rows, their stats, and what they decode to, by
 /// [`decoded_bytes`].
@@ -416,6 +433,7 @@ impl Drop for CloseOnDrop<'_> {
 /// them. The first error, the decoder's or `consume`'s, ends both.
 fn decode_alongside<I>(
     ahead_bytes: u64,
+    budget: Option<&Arc<ConnectionMemoryBudget>>,
     decode: impl FnOnce() -> Result<I, BuildError> + Send,
     stats_of: impl Fn(&RecordBatch) -> Result<SuperfileStats, BuildError> + Send,
     mut consume: impl FnMut(RecordBatch, SuperfileStats, Duration) -> Result<(), BuildError>,
@@ -423,7 +441,7 @@ fn decode_alongside<I>(
 where
     I: Iterator<Item = Result<RecordBatch, BuildError>>,
 {
-    let in_flight = DecodedBytes::new(ahead_bytes);
+    let in_flight = DecodedBytes::new(ahead_bytes, budget);
     let (sender, decoded) = sync_channel::<DecodedBatch>(DECODED_BATCHES_AHEAD);
     thread::scope(|scope| -> Result<(), BuildError> {
         // Owned here, so a consume that fails drops them on the way out:
@@ -1312,6 +1330,9 @@ pub struct BuilderOptions {
     /// `None` outside compaction, where there is no run to honour and the
     /// configured value is the only one there is.
     pub(crate) merge_input_mb: Option<u64>,
+    /// The connection's memory budget, which a compaction merge charges the
+    /// buffers it holds to, as it holds them. `None` outside compaction.
+    pub(crate) merge_budget: Option<Arc<ConnectionMemoryBudget>>,
     /// Range-indexed columns, by name: each must be a stored scalar column
     /// of `schema` of a type [`KeyKind::of`] keys. The superfile carries a
     /// range index region over them (`superfile::range`), built from the
@@ -1535,6 +1556,7 @@ impl BuilderOptions {
             schema_id: 1,
             field_ids_outside_schema: HashMap::new(),
             merge_input_mb: None,
+            merge_budget: None,
             range_columns: Vec::new(),
             json_paths: Vec::new(),
             finish_serial: false,
@@ -1611,6 +1633,13 @@ impl BuilderOptions {
         self
     }
 
+    /// Charge the merge's buffers to `budget` (see
+    /// [`BuilderOptions::merge_budget`]).
+    pub(crate) fn with_merge_budget(mut self, budget: Arc<ConnectionMemoryBudget>) -> Self {
+        self.merge_budget = Some(budget);
+        self
+    }
+
     /// How the Parquet body of a superfile whose body has `schema` is
     /// written: this builder's codec, row-group size and id page limit, with
     /// every flat column a candidate to drop its dictionary. The encoder
@@ -1632,6 +1661,7 @@ impl BuilderOptions {
             encode_groups_together: !self.finish_serial,
             held_group_bytes: HELD_GROUP_BYTES,
             scratch: self.scratch_dir(),
+            budget: self.merge_budget.clone(),
         }
     }
 
@@ -3830,6 +3860,7 @@ impl SuperfileBuilder {
         n_out_docs: u32,
         rows_of: &[Vec<Option<RowId>>],
         merge_input_mb: Option<u64>,
+        budget: Option<&Arc<ConnectionMemoryBudget>>,
     ) -> Result<Option<Vec<u32>>, BuildError> {
         if (n_out_docs as usize) <= REORDER_MIN_DOCS {
             return Ok(None);
@@ -3912,6 +3943,16 @@ impl SuperfileBuilder {
         .entered();
         let n = n_out_docs as usize;
         let mut order: Vec<u32> = Vec::with_capacity(n);
+        // What the choice holds throughout, charged with each run's slots
+        // and picks while the run is chosen.
+        let held_throughout = rows_by_blob
+            .iter()
+            .map(|rows| rows.capacity() * size_of::<Option<RowId>>())
+            .sum::<usize>()
+            + (df.capacity() + row_lengths.capacity() + order.capacity()) * size_of::<u32>()
+            + span_of.capacity() * size_of::<Option<(usize, usize)>>();
+        let mut held = Charge::on(budget);
+        held.to(held_throughout);
         let mut grouped_any = false;
         let mut first_row = 0usize;
         while first_row < n {
@@ -3919,6 +3960,11 @@ impl SuperfileBuilder {
             let run = past_row - first_row;
             let mut slots: Vec<u32> = vec![0; run * terms_per_doc];
             let mut picks: Vec<RowPick> = vec![RowPick::default(); run];
+            // With the slot counts, as many as the slots, whether or not the
+            // run's inputs interleave and need them.
+            let run_bytes =
+                2 * slots.capacity() * size_of::<u32>() + picks.capacity() * size_of::<RowPick>();
+            held.to(held_throughout + run_bytes);
             let collect_span = detail_span!("merge_order_collect", docs = run).entered();
             let picker = TermPicker {
                 n_fts_columns,
@@ -4137,12 +4183,14 @@ impl SuperfileBuilder {
         out: &mut MergeOut,
     ) -> Result<(), BuildError> {
         let mut feed = self.row_feed(out.reanalyze, out.flags);
+        let budget = self.opts.merge_budget.clone();
         for input in inputs {
             let opts = self.opts.clone();
             let values = value_bytes_per_row(&input.reader.parquet_metadata());
             let batch_rows = out.window.batch_rows(&values, &opts.schema, None);
             decode_alongside(
                 out.window.ahead_bytes,
+                budget.as_ref(),
                 || input.batches_of(&opts, batch_rows),
                 SuperfileStats::try_compute_from_record_batch,
                 |record_batch, batch_stats, waited| {
@@ -4279,8 +4327,10 @@ impl SuperfileBuilder {
         let schema = self.pass_schema(fields)?;
         let mut feed = self.pass_feed(fields, first_doc, out.reanalyze, out.flags);
         let holds_ids = feed.holds_ids;
+        let budget = self.opts.merge_budget.clone();
         decode_alongside(
             out.window.ahead_bytes,
+            budget.as_ref(),
             move || Ok(source.batches(schema)),
             move |batch| pass_stats(holds_ids, batch),
             |batch, batch_stats, waited| {
@@ -4555,6 +4605,11 @@ impl SuperfileBuilder {
             }
             firsts.push(input_firsts);
         }
+        let _rows_held = self
+            .opts
+            .merge_budget
+            .as_ref()
+            .map(|budget| budget.charge(batches.iter().map(decoded_bytes).sum()));
         out.timings.read_parquet += start.elapsed();
         let locate = |&(input, index): &(u32, u32)| -> Result<(usize, usize), BuildError> {
             let (input, index) = (input as usize, index as usize);
@@ -4614,6 +4669,15 @@ impl SuperfileBuilder {
                 .is_ok_and(|id| id == 0);
         let wide = superfile_builder.parquet_schema.fields().len() > window.pass_fields;
         let schema = &superfile_builder.parquet_schema;
+        // The preordered batches a held merge keeps until its body finishes.
+        let held_rows = match &rows {
+            MergeRows::Held(batches, _) => superfile_builder
+                .opts
+                .merge_budget
+                .as_ref()
+                .map(|budget| budget.charge(batches.iter().map(decoded_bytes).sum())),
+            _ => None,
+        };
         let (mut body, stats) = match rows {
             MergeRows::InputOrder if wide && passable => (
                 MergeBody::Passes(PassBodyEncoder::new(schema, plan)?),
@@ -4743,6 +4807,7 @@ impl SuperfileBuilder {
             .map(|input| (Arc::clone(&input.reader), input.deleted.clone()))
             .collect();
         let merge_input_mb = superfile_builder.opts.merge_input_mb;
+        let reorder_budget = superfile_builder.opts.merge_budget.clone();
         // The body is written in arrival order whatever order the blob
         // stores its documents under, so the rows are copied while the
         // order is chosen. The copy is one decode-and-encode stream over
@@ -4758,6 +4823,7 @@ impl SuperfileBuilder {
                     n_out_docs,
                     &rows_of,
                     merge_input_mb,
+                    reorder_budget.as_ref(),
                 ),
                 false => Ok(None),
             },
@@ -4801,6 +4867,11 @@ impl SuperfileBuilder {
                 None => (0..n_out_docs).collect(),
             }),
         };
+        // The order outlives the merge's maps: the blob keeps it as its
+        // doc map through the finish.
+        let _order_held = reorder_budget.as_ref().map(|budget| {
+            budget.charge(order.as_ref().map_or(0, Vec::capacity) * size_of::<u32>())
+        });
 
         // Doc lengths are scattered rather than appended when the order
         // moves, so they are collected per column and pushed once.
@@ -4810,6 +4881,16 @@ impl SuperfileBuilder {
                 .collect(),
             false => Vec::new(),
         };
+        // The per-row maps, given back where they are freed, before the
+        // finish.
+        let maps_held = reorder_budget.as_ref().map(|budget| {
+            let lengths: usize = out_lengths.iter().map(Vec::capacity).sum();
+            let rows: usize = rows_of.iter().map(Vec::capacity).sum();
+            budget.charge(
+                (new_of_row.as_ref().map_or(0, Vec::capacity) + lengths) * size_of::<u32>()
+                    + rows * size_of::<Option<RowId>>(),
+            )
+        });
         #[cfg(test)]
         if merge == PostingMerge::Accumulator && new_of_row.is_some() {
             // A feed that is not ascending per term is only sorted by the
@@ -4885,8 +4966,9 @@ impl SuperfileBuilder {
         drop(out_lengths);
         drop(new_of_row);
         drop(rows_of);
+        drop(maps_held);
         if let Some(fb) = superfile_builder.fts_builder.as_mut() {
-            fb.set_sorted_inputs(sorted_inputs);
+            fb.set_sorted_inputs(sorted_inputs, superfile_builder.opts.merge_budget.clone());
         }
 
         if let MergeBody::Held(body, batches) = &mut body {
@@ -4923,6 +5005,7 @@ impl SuperfileBuilder {
             return Ok(out.stats);
         }
         let body = body.finish()?;
+        drop(held_rows);
         drop(finish_span);
 
         // The sidecar's blocks come back off scratch through an independent
@@ -10709,7 +10792,7 @@ mod tests {
     #[test]
     fn decoded_bytes_hold_the_decoder_to_the_bound() {
         const LIMIT: u64 = 100;
-        let bytes = DecodedBytes::new(LIMIT);
+        let bytes = DecodedBytes::new(LIMIT, None);
         assert!(
             bytes.take(3 * LIMIT),
             "a batch passes when none is in flight"
@@ -12227,10 +12310,13 @@ mod tests {
         let mut fb = FtsBuilder::new();
         fb.register_column("title".into(), false).expect("register");
         fb.add_doc(0, 0, "hello").expect("add doc");
-        fb.set_sorted_inputs(vec![SortedInput {
-            reader: input,
-            remap: vec![None; docs as usize],
-        }]);
+        fb.set_sorted_inputs(
+            vec![SortedInput {
+                reader: input,
+                remap: vec![None; docs as usize],
+            }],
+            None,
+        );
         assert!(
             fb.finish().is_err(),
             "accumulated postings must not be dropped"

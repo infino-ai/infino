@@ -20,7 +20,13 @@
 //!   - the working state of the SQL operators that buffer — sorts, aggregates,
 //!     joins, repartitions — which DataFusion reserves through the pool in
 //!     `datafusion_pool`,
-//!   - ingest buffers.
+//!   - ingest buffers,
+//!   - the buffers a compaction merge holds: its decoded rows, its column
+//!     writers, its postings and its document order. These are charged as
+//!     they are held and never refused ([`ConnectionMemoryBudget::charge`]):
+//!     the merge runs anyway, and the foreground is refused sooner while it
+//!     does. Not yet its vector-index buffers or a full-text index it
+//!     rebuilds from rows.
 //!
 //! # What we don't
 //!
@@ -316,6 +322,18 @@ impl ConnectionMemoryBudget {
         })
     }
 
+    /// Charge `n` bytes held by background work, such as a merge, returning a
+    /// guard that frees them on drop. Never refuses, waits or asks anyone to
+    /// give memory back: the work runs as it would anyway, and the
+    /// foreground sees the bytes in [`Self::used`].
+    pub(crate) fn charge(self: &Arc<Self>, n: usize) -> Reservation {
+        self.grow_unchecked(n);
+        Reservation {
+            budget: Arc::clone(self),
+            size: n,
+        }
+    }
+
     /// Charge `n` bytes to the counter. If that would cross the ceiling, ask
     /// every [`Reclaim`] holder to give its memory back and try once more; on
     /// refusal the counter is left unchanged. Backs [`Self::try_reserve`],
@@ -525,8 +543,8 @@ impl ConnectionMemoryBudget {
     /// Return `n` bytes to the budget.
     ///
     /// Never underflows: a [`Reservation`] only releases the exact bytes it
-    /// added (its `size` grows solely through a successful [`Self::try_grow`]),
-    /// so `used` is always at least `n` when this runs.
+    /// added (its `size` grows only by what it adds to `used`), so `used` is
+    /// always at least `n` when this runs.
     pub(crate) fn release(&self, n: usize) {
         self.used.fetch_sub(n, Ordering::Relaxed);
         // Room came back, whoever held it: let waiting cold reads try again.
@@ -724,11 +742,65 @@ impl Reservation {
     pub(crate) fn size(&self) -> usize {
         self.size
     }
+
+    /// Hold exactly `n` bytes, growing without a check or shrinking, so a
+    /// [`ConnectionMemoryBudget::charge`] follows a buffer as it changes.
+    pub(crate) fn charge_to(&mut self, n: usize) {
+        if n > self.size {
+            self.budget.grow_unchecked(n - self.size);
+            self.size = n;
+        } else if n < self.size {
+            self.shrink(self.size - n);
+        }
+    }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.budget.release(self.size);
+    }
+}
+
+/// Bytes some work holds, charged to a budget when it has one: a merge
+/// charges its buffers, the same code outside a merge charges nothing.
+/// Never refused (see [`ConnectionMemoryBudget::charge`]); the bytes are
+/// given back on drop.
+#[derive(Debug, Default)]
+pub(crate) struct Charge(Option<Reservation>);
+
+impl Charge {
+    /// Charged to `budget`, from 0 bytes, or uncharged without one.
+    pub(crate) fn on(budget: Option<&Arc<ConnectionMemoryBudget>>) -> Self {
+        Self(budget.map(|budget| budget.charge(0)))
+    }
+
+    /// Hold exactly `n` bytes.
+    pub(crate) fn to(&mut self, n: usize) {
+        if let Some(held) = &mut self.0 {
+            held.charge_to(n);
+        }
+    }
+
+    /// Hold the bytes `size` returns, called only when charged, so work
+    /// outside a merge does not pay to measure them.
+    pub(crate) fn set_with(&mut self, size: impl FnOnce() -> usize) {
+        if let Some(held) = &mut self.0 {
+            held.charge_to(size());
+        }
+    }
+
+    /// Hold at least `n` bytes: a high-water, raised only when it covers
+    /// less, so it moves with a buffer's growth rather than with each use.
+    pub(crate) fn at_least(&mut self, n: usize) {
+        if let Some(held) = self.0.as_mut().filter(|held| held.size() < n) {
+            held.charge_to(n);
+        }
+    }
+
+    /// Bytes held; 0 when uncharged.
+    #[cfg(test)]
+    pub(crate) fn size(&self) -> usize {
+        self.0.as_ref().map_or(0, Reservation::size)
     }
 }
 
@@ -806,7 +878,11 @@ impl Drop for ColdReadPermit {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, thread};
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::Arc,
+        thread,
+    };
 
     use futures::FutureExt;
     use tokio::time::timeout;
@@ -931,6 +1007,62 @@ mod tests {
         assert_eq!(budget.denials(), 0); // not a refusal path
         budget.release(5000);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn a_charge_is_never_refused_and_refuses_the_foreground_until_dropped() {
+        let budget = ConnectionMemoryBudget::with_limit(1000); // gate = 900
+        let mut held = budget.charge(2000);
+        assert_eq!(
+            (budget.used(), budget.peak(), budget.denials()),
+            (2000, 2000, 0)
+        );
+        budget.try_reserve(1).expect_err("a charge holds the room");
+        held.charge_to(3000);
+        held.charge_to(100);
+        assert_eq!(
+            (held.size(), budget.used(), budget.peak()),
+            (100, 100, 3000)
+        );
+        let _foreground = budget.try_reserve(800).expect("800 + 100 = 900 fits");
+        drop(held);
+        assert_eq!(budget.used(), 800);
+    }
+
+    #[test]
+    fn a_charge_without_a_budget_holds_and_measures_nothing_and_one_with_follows_its_buffer() {
+        let mut none = Charge::default();
+        none.to(1 << 20);
+        none.at_least(1 << 21);
+        none.set_with(|| unreachable!("an uncharged size is never measured"));
+        assert_eq!(none.size(), 0);
+        let budget = ConnectionMemoryBudget::measured();
+        let mut held = Charge::on(Some(&budget));
+        held.to(300);
+        held.at_least(200);
+        assert_eq!(
+            (held.size(), budget.used()),
+            (300, 300),
+            "a high-water never lowers"
+        );
+        held.at_least(500);
+        held.to(100);
+        assert_eq!((held.size(), budget.used(), budget.peak()), (100, 100, 500));
+        held.set_with(|| 150);
+        assert_eq!(held.size(), 150);
+        drop(held);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn a_charge_is_given_back_when_its_holder_panics() {
+        let budget = ConnectionMemoryBudget::measured();
+        let held = catch_unwind(AssertUnwindSafe(|| {
+            let _held = budget.charge(4096);
+            panic!("the work failed");
+        }));
+        assert!(held.is_err());
+        assert_eq!((budget.used(), budget.peak()), (0, 4096));
     }
 
     #[test]

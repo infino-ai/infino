@@ -200,13 +200,18 @@ impl ConnectOptions {
     /// across its steps while the budget is at most a quarter full, so it reads it once rather than
     /// at each step. Unset, it reads it at each step.
     ///
-    /// Covers search and ingest. It does **not** cover compaction: a merge is
-    /// not work done on behalf of a connection, and sizing it from a budget set
-    /// for queries meant a pass could be refused on a machine with the memory
-    /// to spare. What bounds a merge is the host — the compaction runner admits
-    /// one at a time against free memory, and `compaction.max_merge_input_mb` caps
-    /// the input bytes a single merge packs. So this is not a ceiling on the
-    /// process: an optimize running alongside holds memory outside it.
+    /// Covers search and ingest, and the main buffers of the merges `optimize`
+    /// runs: their decoded rows, column writers, postings and document order.
+    /// A merge's buffers are counted but never refused: the merge runs as it
+    /// would without a budget and can take the connection past its limit while
+    /// it does, so search and ingest are refused sooner. What bounds a merge is
+    /// the host: the compaction runner admits merges against free memory, and
+    /// `compaction.max_merge_input_mb` caps the input bytes one merge packs.
+    /// Not counted yet: a merge's input dictionaries, per-term encode state and
+    /// full-text document lengths; the vector-index buffers a merge holds; the
+    /// full-text index a merge rebuilds from rows when an input's index no
+    /// longer matches the table's; and the rest of `optimize` (the term-index
+    /// fold and vector index builds).
     pub fn with_connection_memory_budget_bytes(mut self, bytes: u64) -> Self {
         self.connection_memory_budget_bytes = Some(bytes);
         self
