@@ -942,9 +942,6 @@ impl<'a> HeldTerms<'a> {
             .map(|i| &held[i])
     }
 
-    /// The `df` of `term` here, the same number the superfile's dictionary
-    /// holds. `0` if asked but not held, `None` if never asked or held with
-    /// no count (a term the index could not describe).
     /// Bytes of `term`'s postings in this superfile, as the index records them: `0` when the
     /// superfile does not hold it or holds it in one document, `None` when the index carries
     /// no location for it.
@@ -960,6 +957,9 @@ impl<'a> HeldTerms<'a> {
         }
     }
 
+    /// The `df` of `term` here, the same number the superfile's dictionary
+    /// holds. `0` if asked but not held, `None` if never asked or held with
+    /// no count (a term the index could not describe).
     pub(crate) fn df(&self, term: &str) -> Option<u64> {
         match self.entry(term) {
             Some((_, 0, _)) => None,
