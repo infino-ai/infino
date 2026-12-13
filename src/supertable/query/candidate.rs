@@ -1521,6 +1521,33 @@ pub(crate) fn exact_range(
     }
 }
 
+/// Whether every row of `entry` holds a key of the column `field` in
+/// `lo..=hi`, from the superfile's statistics alone: the column holds no
+/// NULL there, and its lowest and highest values both lie in the interval.
+/// `false` whenever the statistics cannot say: none recorded, a null count
+/// unknown, or bounds whose keys the column's type does not share.
+pub(crate) fn range_covers(
+    entry: &SuperfileEntry,
+    field: FieldId,
+    data_type: &DataType,
+    lo: u64,
+    hi: u64,
+) -> bool {
+    let Some(stats) = entry.scalar_stats.column(field) else {
+        return false;
+    };
+    if stats.null_count() != Some(0) {
+        return false;
+    }
+    let Some((min, max)) = stats.min_max_values() else {
+        return false;
+    };
+    match (literal_key(&min, data_type), literal_key(&max, data_type)) {
+        (Some((_, min)), Some((_, max))) => lo <= min && max <= hi,
+        _ => false,
+    }
+}
+
 /// Lower `column BETWEEN low AND high` on a range-indexed column.
 fn between_range(between: &Between, range_cols: &RangeColumns) -> CandidatePlan {
     let (Expr::Column(c), Expr::Literal(low, _), Expr::Literal(high, _)) = (

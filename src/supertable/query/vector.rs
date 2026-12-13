@@ -94,6 +94,8 @@ use tracing::{Instrument, debug, warn};
 use uuid::Uuid;
 
 pub use crate::superfile::reader::VectorSearchOptions;
+#[cfg(test)]
+use crate::supertable::handle::PausePoint;
 #[cfg(feature = "test-helpers")]
 use crate::test_helpers::{admit_trace, check_hits_probe, served_shortlist_probe};
 #[cfg(feature = "detailed-tracing")]
@@ -8451,6 +8453,8 @@ impl SupertableReader {
             CandidatePlan::Unbounded => None,
             bounded => Some(self.admitted_from_plan(&superfiles, bounded).await?),
         };
+        #[cfg(test)]
+        self.inner_arc().pause_at(PausePoint::ScopeResolved).await;
         Ok(RankScope { superfiles, allow })
     }
 
