@@ -1596,6 +1596,8 @@ mod tests {
     const ENDS_KEPT_EVERY: u32 = 500;
     /// Rows the walks ask for.
     const ENDS_K: usize = 10;
+    /// Rows the few-kept walks leave unskipped, fewer than [`ENDS_K`].
+    const ENDS_FEW_KEPT: u32 = 5;
 
     /// A sparse walk over many blocks reads them in runs, not one at a time, and keeps what a
     /// block-by-block walk keeps.
@@ -1605,7 +1607,9 @@ mod tests {
         // source counting its reads; walks for ENDS_K rows.
         //  - skipping every row but each ENDS_KEPT_EVERY-th, both directions: the oracle's rows,
         //    in two reads (the directory and one run);
-        //  - skipping nothing: the oracle's rows, in one read of one block.
+        //  - skipping nothing: the oracle's rows, in one read of one block;
+        //  - keeping only the first ENDS_FEW_KEPT rows, ascending, or the last, descending:
+        //    those rows, in one read, rather than doubling runs to the interval's far end.
         // This test pins the runs' sizing and their answer.
         let rows = (ENDS_BLOCKS * BLOCK_VALUES) as i64;
         let schema = Arc::new(Schema::new(vec![
@@ -1648,10 +1652,14 @@ mod tests {
             .expect("lazy open");
         let n = rows as u32;
         let sparse: RoaringBitmap = (0..n).filter(|r| r % ENDS_KEPT_EVERY != 0).collect();
+        let few_low: RoaringBitmap = (ENDS_FEW_KEPT..n).collect();
+        let few_high: RoaringBitmap = (0..n - ENDS_FEW_KEPT).collect();
         for (skip, descending, reads) in [
             (&sparse, true, 2),
             (&sparse, false, 1),
             (&RoaringBitmap::new(), true, 1),
+            (&few_low, false, 1),
+            (&few_high, true, 1),
         ] {
             source.reads.store(0, Ordering::SeqCst);
             let ends = reader
@@ -1670,7 +1678,7 @@ mod tests {
             if descending {
                 kept.reverse();
             }
-            let want: Vec<(u64, u32)> = kept[..ENDS_K]
+            let want: Vec<(u64, u32)> = kept[..ENDS_K.min(kept.len())]
                 .iter()
                 .map(|&r| (signed_key(i64::from(r)), r))
                 .collect();

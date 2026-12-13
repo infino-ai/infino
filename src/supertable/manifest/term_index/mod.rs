@@ -3151,8 +3151,9 @@ pub(crate) struct TermIndex {
 }
 
 /// The first tick a use of a [`Resident`] entry takes. Entries taken in
-/// ahead of any use ([`Resident::insert_unused`]) count down from below it, so
-/// every one of them is older than every entry used.
+/// ahead of any use ([`Resident::insert_unused`]) count up from 0 below it, so
+/// every one of them is older than every entry used, and the first taken in is
+/// the oldest of them.
 const RESIDENT_FIRST_USE_TICK: u64 = 1 << 62;
 
 /// A bounded resident set, least recently used first out: `weigh` gives
@@ -3162,7 +3163,7 @@ pub(crate) struct Resident<K, V> {
     map: HashMap<K, (V, u64)>,
     by_use: std::collections::BTreeMap<u64, K>,
     tick: u64,
-    /// The tick the last entry taken in ahead of any use took.
+    /// The tick the next entry taken in ahead of any use takes.
     unused_tick: u64,
     total: usize,
     budget: usize,
@@ -3175,7 +3176,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> Resident<K, V> {
             map: HashMap::new(),
             by_use: std::collections::BTreeMap::new(),
             tick: RESIDENT_FIRST_USE_TICK,
-            unused_tick: RESIDENT_FIRST_USE_TICK,
+            unused_tick: 0,
             total: 0,
             budget,
             weigh,
@@ -3249,32 +3250,36 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> Resident<K, V> {
 
     /// Insert `value` for `key`, unless resident, as an entry no read has used
     /// yet: older than every used entry, so the first to go, and never pushing
-    /// one of those out. It evicts only other unused entries to fit, and is
-    /// left out when they do not make room. A read of it ([`Self::get`])
-    /// makes it used. Returns the evicted values.
+    /// one of those out. It evicts only other unused entries to fit, the
+    /// oldest first, and is left out, evicting nothing, when they cannot make
+    /// room. A read of it ([`Self::get`]) makes it used. Returns the evicted
+    /// values.
     fn insert_unused(&mut self, key: K, value: V) -> Vec<V> {
         let mut evicted = Vec::new();
-        if self.map.contains_key(&key) {
+        if self.map.contains_key(&key) || self.unused_tick == RESIDENT_FIRST_USE_TICK {
             return evicted;
         }
         let weight = (self.weigh)(&value);
-        while self.total + weight > self.budget
-            && let Some(entry) = self.by_use.first_entry()
-            && *entry.key() < RESIDENT_FIRST_USE_TICK
-        {
-            let old = entry.remove();
-            if let Some((gone, _)) = self.map.remove(&old) {
-                self.total -= (self.weigh)(&gone);
-                evicted.push(gone);
+        // The oldest unused entries that make room, before any is evicted.
+        let mut room = self.room();
+        let mut out = Vec::new();
+        for (_, old) in self.by_use.range(..RESIDENT_FIRST_USE_TICK) {
+            if room >= weight {
+                break;
             }
+            room += self.weight_of(old);
+            out.push(old.clone());
         }
-        if self.total + weight > self.budget || self.unused_tick == 0 {
+        if room < weight {
             return evicted;
         }
+        for old in out {
+            evicted.extend(self.remove(&old));
+        }
         self.total += weight;
-        self.unused_tick -= 1;
         self.by_use.insert(self.unused_tick, key.clone());
         self.map.insert(key, (value, self.unused_tick));
+        self.unused_tick += 1;
         evicted
     }
 }
@@ -4695,7 +4700,7 @@ impl TermIndex {
                 };
                 if next.offset != end
                     || next_end - level.offset > HEAD_LEVELS_READ_BYTES
-                    || chunks.head_levels.get(&(*object, next.offset)).is_some()
+                    || chunks.head_levels.holds(&(*object, next.offset))
                 {
                     break;
                 }
@@ -10328,10 +10333,6 @@ mod tests {
             );
         }
     }
-    /// The resident set evicts least recently used against its budget —
-    /// bytes for slices, a count for runs — and a read refreshes recency,
-    /// so a burst that cycles through more than fits keeps what it keeps
-    /// touching. Re-inserting a resident key is a no-op.
     /// An entry taken in ahead of any use goes before every used entry, never pushes one out,
     /// and is kept like any other once read.
     #[test]
@@ -10369,6 +10370,41 @@ mod tests {
         assert!(set.total <= RESIDENT_SLICE_BUDGET_BYTES);
     }
 
+    /// Unused entries go oldest first, and one that cannot fit evicts nothing.
+    #[test]
+    fn resident_unused_entries_go_oldest_first_and_one_too_big_evicts_none() {
+        let h = |n: u8| ContentHash([n; 32]);
+        // Three of these fit the budget; four do not.
+        let size = RESIDENT_SLICE_BUDGET_BYTES / 4 + 1;
+        let block = |slots: usize| Bytes::from(vec![0u8; slots * size]);
+        //  - used 1, then unused 2, 3 and 4: 4 pushes out 2, the oldest read-ahead.
+        let mut set: Resident<ContentHash, Bytes> =
+            Resident::new(RESIDENT_SLICE_BUDGET_BYTES, Bytes::len);
+        set.insert(h(1), block(1));
+        set.insert_unused(h(2), block(1));
+        set.insert_unused(h(3), block(1));
+        set.insert_unused(h(4), block(1));
+        assert!(!set.holds(&h(2)), "the oldest unused entry went");
+        assert!(set.holds(&h(1)) && set.holds(&h(3)) && set.holds(&h(4)));
+        //  - used 1 and 2, unused 3: an unused entry two slots wide cannot fit even with 3
+        //    gone, so it is left out and 3 stays.
+        let mut set: Resident<ContentHash, Bytes> =
+            Resident::new(RESIDENT_SLICE_BUDGET_BYTES, Bytes::len);
+        set.insert(h(1), block(1));
+        set.insert(h(2), block(1));
+        set.insert_unused(h(3), block(1));
+        assert!(
+            set.insert_unused(h(4), block(2)).is_empty(),
+            "nothing evicted"
+        );
+        assert!(!set.holds(&h(4)), "too big to fit");
+        assert!(set.holds(&h(3)), "the unused entry stays");
+    }
+
+    /// The resident set evicts least recently used against its budget —
+    /// bytes for slices, a count for runs — and a read refreshes recency,
+    /// so a burst that cycles through more than fits keeps what it keeps
+    /// touching. Re-inserting a resident key is a no-op.
     #[test]
     fn resident_sets_evict_least_recently_used_within_budget() {
         let h = |n: u8| ContentHash([n; 32]);
@@ -10846,6 +10882,18 @@ mod tests {
         (levels, segments)
     }
 
+    /// Whether each of `levels` is held as used, rather than as read ahead of any use.
+    fn levels_used(index: &TermIndex, object: &ContentHash, levels: &[LevelRef]) -> Vec<bool> {
+        let chunks = index.tier_chunks.lock().expect("tier chunk cache lock");
+        levels
+            .iter()
+            .map(|level| {
+                let (_, tick) = &chunks.head_levels.map[&(*object, level.offset)];
+                *tick > RESIDENT_FIRST_USE_TICK
+            })
+            .collect()
+    }
+
     fn decoded(segment: &[u8]) -> Vec<LevelBlock> {
         let mut blocks = Vec::new();
         decode_segment(segment, &mut blocks).expect("decode");
@@ -10874,17 +10922,7 @@ mod tests {
         assert_eq!(fetched, levels.iter().map(|l| l.len).sum::<u64>());
         assert_eq!(slow.reads_of("tier-"), 1);
         // The level asked for is kept as used, those read ahead as unused, first to go.
-        let used: Vec<bool> = {
-            let chunks = index.tier_chunks.lock().expect("tier chunk cache lock");
-            levels
-                .iter()
-                .map(|level| {
-                    let (_, tick) = &chunks.head_levels.map[&(object, level.offset)];
-                    *tick > RESIDENT_FIRST_USE_TICK
-                })
-                .collect()
-        };
-        assert_eq!(used, [true, false, false]);
+        assert_eq!(levels_used(&index, &object, &levels), [true, false, false]);
         for at in 1..levels.len() {
             let (blocks, fetched) = index
                 .head_level(&object, &levels[at..])
@@ -10894,6 +10932,40 @@ mod tests {
             assert_eq!(fetched, 0, "level {at} from memory");
         }
         assert_eq!(slow.reads_of("tier-"), 1, "no read after the first");
+    }
+
+    #[tokio::test]
+    async fn a_head_level_read_stops_at_a_level_read_ahead_and_leaves_it_unused() {
+        // A head of three levels, the first read, so the two after it are held as read ahead;
+        // then the first level dropped from memory.
+        //  - reading the first level again reads it alone, stopping at the second, held;
+        //  - the levels read ahead are still held as unused: finding one held is not a use.
+        // This test pins that the read-ahead's check for a held level does not count as a use.
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let object = ContentHash([9; 32]);
+        let (levels, segments) = head_object(&local, &object, &HEAD_TEST_LEVELS).await;
+        let slow = SlowStorage::wrap(Arc::clone(&local), Duration::ZERO);
+        let index = ranged_index(
+            &Root::default(),
+            Arc::clone(&slow) as Arc<dyn StorageProvider>,
+        );
+        index.head_level(&object, &levels).await.expect("level 0");
+        assert!(
+            index
+                .tier_chunks
+                .lock()
+                .expect("tier chunk cache lock")
+                .head_levels
+                .remove(&(object, levels[0].offset))
+                .is_some()
+        );
+        let (first, fetched) = index.head_level(&object, &levels).await.expect("level 0");
+        assert_eq!(*first, decoded(&segments[0]));
+        assert_eq!(fetched, levels[0].len, "the first level alone");
+        assert_eq!(slow.reads_of("tier-"), 2);
+        assert_eq!(levels_used(&index, &object, &levels), [true, false, false]);
     }
 
     #[tokio::test]
