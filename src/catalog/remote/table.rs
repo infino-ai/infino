@@ -367,6 +367,13 @@ impl Table for RemoteTable {
         opts: Bm25SearchOptions,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
+        // The request has no field for it, and a search without it would
+        // return documents holding too few words.
+        if opts.min_should_match > 1 {
+            return Err(InfinoError::Unsupported(
+                "min_should_match is not available on a hosted table yet".to_string(),
+            ));
+        }
         let body = json!({
             "table_name": self.table_name,
             "field_name": column,

@@ -22,7 +22,8 @@
 //!     10, 'and', '{"title": 2.0}') ORDER BY score DESC;
 //! ```
 //!
-//! `clauses` is a JSON array of `{"query": string, "fields": [string]}`;
+//! `clauses` is a JSON array of `{"query": string, "fields": [string]}`,
+//! each optionally with `"min_should_match": n`;
 //! `mode` is `'or'` (the default: a row matching any clause is a hit) or
 //! `'and'` (it must match every clause), and also the mode of each clause's
 //! bare terms; `weights` is a JSON object multiplying each named column's
@@ -499,7 +500,13 @@ mod tests {
         let json = serde_json::Value::Array(
             clauses
                 .iter()
-                .map(|c| serde_json::json!({ "query": c.query(), "fields": c.fields() }))
+                .map(|c| {
+                    serde_json::json!({
+                        "query": c.query(),
+                        "fields": c.fields(),
+                        "min_should_match": c.min_should_match(),
+                    })
+                })
                 .collect(),
         )
         .to_string();

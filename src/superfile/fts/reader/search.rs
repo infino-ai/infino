@@ -633,7 +633,7 @@ impl FtsReader {
     /// prefix expands to in this superfile, thousands for a short prefix, and
     /// the scan is quadratic there, so past [`DEDUP_SCAN_MAX_TERMS`] a map
     /// finds each term's slot instead. Both give the same output.
-    fn dedup_terms_with_qtf<'a>(terms: &[&'a str]) -> (Vec<&'a str>, Vec<u32>) {
+    pub(crate) fn dedup_terms_with_qtf<'a>(terms: &[&'a str]) -> (Vec<&'a str>, Vec<u32>) {
         let mut distinct: Vec<&str> = Vec::with_capacity(terms.len());
         let mut qtf: Vec<u32> = Vec::with_capacity(terms.len());
         if terms.len() <= DEDUP_SCAN_MAX_TERMS {
@@ -931,21 +931,36 @@ impl FtsReader {
         }
 
         if musts.is_empty() {
-            let cursors = self
-                .build_term_cursors(
+            let slots = self
+                .build_term_cursors_opt(
                     column_id,
                     &shoulds,
                     lists.idf,
                     CursorUse::Score,
                     Some(&should_qtf),
                     lists.prefetched,
+                    None,
                 )
                 .await?;
             dict_ranges += 1;
-            if cursors.is_empty() {
-                let postings_bytes = neg_filter.as_ref().map_or(0, ExcludeFilter::postings_bytes);
-                let planned_ranges =
-                    neg_filter.as_ref().map_or(0, ExcludeFilter::planned_ranges) + dict_ranges;
+            let gate = match lists.min_should_match > 1 {
+                true => WordCount::new(should_qtf, lists.min_should_match)
+                    .over_held(slots.iter().map(Option::is_some)),
+                false => WordGate::AnyWord,
+            };
+            let cursors: Vec<TermCursor> = slots.into_iter().flatten().collect();
+            let (nothing, at_least) = match gate {
+                WordGate::Nothing => (true, None),
+                WordGate::AnyWord => (false, None),
+                WordGate::Count(count) => (false, Some(count)),
+            };
+            if cursors.is_empty() || nothing {
+                // A count that skips the file still fetched its words' postings.
+                let postings_bytes = term_cursor_bytes(&cursors)
+                    + neg_filter.as_ref().map_or(0, ExcludeFilter::postings_bytes);
+                let planned_ranges = term_cursor_ranges(&cursors)
+                    + neg_filter.as_ref().map_or(0, ExcludeFilter::planned_ranges)
+                    + dict_ranges;
                 return Ok(PreparedClauses::Done {
                     hits: Vec::new(),
                     count: 0,
@@ -963,6 +978,7 @@ impl FtsReader {
                 floor_eff,
                 dict_ranges,
                 exact_count: lists.exact_count,
+                at_least,
             });
         }
         // Build must cursors; if any must is missing, the
@@ -1557,7 +1573,7 @@ impl FtsReader {
                 k,
                 ..
             } if must_cursors.len() == 1 => {
-                self.run_windowed_union_counted(column_id, must_cursors, k, filter.as_mut())?
+                self.run_windowed_union_counted(column_id, must_cursors, k, filter.as_mut(), None)?
             }
             PreparedClauses::Must {
                 column_id,
@@ -1585,8 +1601,15 @@ impl FtsReader {
                 cursors,
                 mut filter,
                 k,
+                at_least,
                 ..
-            } => self.run_windowed_union_counted(column_id, cursors, k, filter.as_mut())?,
+            } => self.run_windowed_union_counted(
+                column_id,
+                cursors,
+                k,
+                filter.as_mut(),
+                at_least.as_ref().map(WordTally::new),
+            )?,
         };
         Ok((hits, count))
     }
@@ -1662,7 +1685,23 @@ impl FtsReader {
                 floor_eff,
                 dict_ranges: _,
                 exact_count: _,
-            } => self.dispatch_or_algo(column_id, cursors, k, filter.as_mut(), floor_eff),
+                at_least,
+            } => match at_least {
+                // The windowed union scores every document it tallies; the
+                // other union kernels prune on bounds that assume any one
+                // word qualifies a document.
+                Some(count) => self.run_windowed_union(
+                    column_id,
+                    cursors,
+                    k,
+                    filter.as_mut(),
+                    floor_eff,
+                    0,
+                    u32::MAX,
+                    Some(WordTally::new(&count)),
+                ),
+                None => self.dispatch_or_algo(column_id, cursors, k, filter.as_mut(), floor_eff),
+            },
         }
     }
 

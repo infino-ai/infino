@@ -19,6 +19,8 @@
 //! -- rows whose `title` contains every token (AND) / any token (OR):
 //! SELECT _id FROM token_match('title', 'rust async', 'and');
 //! SELECT _id FROM token_match('title', 'rust async');          -- OR (default)
+//! -- rows whose `title` holds at least two of the tokens:
+//! SELECT _id FROM token_match('title', 'rust async web', 'or', 2);
 //! -- rows whose `title` equals the raw string exactly:
 //! SELECT _id FROM exact_match('title', 'Rust Compiler');
 //! ```
@@ -64,7 +66,7 @@ use crate::{
                     Arity, arg_to_string, live_reader, output_schema_with_score, resolve_hits,
                     scope_to_call, traced_tvf, traced_tvf_rows, unqualified,
                 },
-                fts_exec::arg_to_bool_mode,
+                fts_exec::{arg_to_bool_mode, arg_to_min_should_match},
             },
             match_order::MatchOrder,
             range_top_k::{sort_over_scan, with_scan_source},
@@ -87,8 +89,8 @@ pub(crate) const EXACT_MATCH_UDTF: &str = "exact_match";
 /// `token_match(column, query, mode)`.
 pub(crate) const TOKEN_MATCH_ARITY: Arity = Arity {
     min: 2,
-    max: 3,
-    arguments: "column, query[, mode]",
+    max: 4,
+    arguments: "column, query[, mode[, min_should_match]]",
 };
 /// Arguments of `exact_match(column, value)`.
 pub(crate) const EXACT_MATCH_ARITY: Arity = Arity {
@@ -121,8 +123,13 @@ pub(crate) fn register_match(
 /// Which unranked kernel a `MatchExec` invocation runs.
 #[derive(Debug, Clone)]
 enum MatchQuery {
-    /// `token_match(col, query, mode)` — token AND/OR retrieval.
-    Token { query: String, mode: BoolMode },
+    /// `token_match(col, query, mode, min_should_match)`: token AND/OR
+    /// retrieval.
+    Token {
+        query: String,
+        mode: BoolMode,
+        min_should_match: u32,
+    },
     /// `exact_match(col, value)` — two-pass raw-string match.
     Exact { value: String },
 }
@@ -156,13 +163,21 @@ impl TableFunctionImpl for TokenMatchFunc {
             Some(expr) => arg_to_bool_mode(expr)?,
             None => BoolMode::Or,
         };
+        let min_should_match = match args.get(3) {
+            Some(expr) => arg_to_min_should_match(expr, "token_match min_should_match")?,
+            None => 0,
+        };
         let reader = live_reader(&self.reader, "token_match")?;
         scope_to_call(
             TOKEN_MATCH_UDTF,
             Arc::new(MatchTable {
                 reader,
                 column,
-                query: MatchQuery::Token { query, mode },
+                query: MatchQuery::Token {
+                    query,
+                    mode,
+                    min_should_match,
+                },
                 scalar_schema: Arc::clone(&self.scalar_schema),
                 output_schema: Arc::clone(&self.output_schema),
                 order: None,
@@ -588,8 +603,14 @@ impl ExecutionPlan for MatchExec {
             && !needs_ids
             && !needs_score
             && order.is_none()
-            && let (Some(indices), MatchQuery::Token { query, mode }) =
-                (projection.clone(), query.clone())
+            && let (
+                Some(indices),
+                MatchQuery::Token {
+                    query,
+                    mode,
+                    min_should_match,
+                },
+            ) = (projection.clone(), query.clone())
         {
             let mut names: Vec<String> = Vec::new();
             for &p in &indices {
@@ -613,7 +634,15 @@ impl ExecutionPlan for MatchExec {
                 let out = batches.tx();
                 let produce = async move {
                     let rows = reader
-                        .token_match_columns_async(&column, &query, mode, names, &filters, out)
+                        .token_match_columns_async(
+                            &column,
+                            &query,
+                            mode,
+                            min_should_match,
+                            names,
+                            &filters,
+                            out,
+                        )
                         .await?;
                     Ok::<usize, DataFusionError>(rows)
                 };
@@ -657,9 +686,15 @@ impl ExecutionPlan for MatchExec {
         let count_schema = Arc::clone(&projected_schema);
 
         let fut = async move {
-            if counts_only && let MatchQuery::Token { query, mode } = &query {
+            if counts_only
+                && let MatchQuery::Token {
+                    query,
+                    mode,
+                    min_should_match,
+                } = &query
+            {
                 let n = reader
-                    .token_match_count_async(&column, query, *mode)
+                    .token_match_count_async(&column, query, *mode, *min_should_match)
                     .await?;
                 let n = usize::try_from(n).map_err(QueryError::internal)?;
                 return RecordBatch::try_new_with_options(
@@ -670,12 +705,17 @@ impl ExecutionPlan for MatchExec {
                 .map_err(|e| QueryError::internal(e).into());
             }
             let hits = match &query {
-                MatchQuery::Token { query, mode } => {
+                MatchQuery::Token {
+                    query,
+                    mode,
+                    min_should_match,
+                } => {
                     reader
                         .token_match_hits_async(
                             &column,
                             query,
                             *mode,
+                            *min_should_match,
                             needs_ids,
                             &filters,
                             order.as_ref(),
@@ -856,6 +896,7 @@ mod tests {
             MatchQuery::Token {
                 query: "rust".into(),
                 mode: BoolMode::Or,
+                min_should_match: 0,
             },
             scalar_schema,
             output_schema,
@@ -1055,6 +1096,48 @@ mod tests {
         let first = format!("SELECT title FROM {tvf} LIMIT 5");
         column_path(&first);
         assert_eq!(column(&first, 0).len(), 5);
+    }
+
+    #[test]
+    fn a_word_count_narrows_every_match_path() {
+        // Titles `rust`, `rust zero`, `rust`, `rust one`.
+        //  - two of `rust zero one` keeps the two rows holding a second word.
+        //  - a repeated word counts each time, so two of `rust rust` keeps all.
+        //  - the id, column and count paths each agree; `and` is refused.
+        let reader = two_bucket_superfiles().reader().expect("reader");
+        let rows = |sql: &str| -> usize {
+            let batches = reader.query_sql(sql).expect(sql);
+            batches.iter().map(RecordBatch::num_rows).sum()
+        };
+        let counted = |sql: &str| -> i64 {
+            let batches = reader.query_sql(sql).expect(sql);
+            batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count")
+                .value(0)
+        };
+        for (query, want) in [("rust zero one", 2), ("rust rust", 4), ("rust zero", 1)] {
+            let tvf = format!("token_match('title', '{query}', 'or', 2)");
+            assert_eq!(rows(&format!("SELECT _id FROM {tvf}")), want, "{query} ids");
+            assert_eq!(
+                rows(&format!("SELECT title FROM {tvf}")),
+                want,
+                "{query} titles"
+            );
+            assert_eq!(
+                counted(&format!("SELECT count(*) FROM {tvf}")),
+                want as i64,
+                "{query} count"
+            );
+            let ranked = format!("SELECT _id FROM bm25_search('title', '{query}', 10, 'or', 2)");
+            assert_eq!(rows(&ranked), want, "{query} ranked");
+        }
+        let err = reader
+            .query_sql("SELECT _id FROM token_match('title', 'rust zero', 'and', 2)")
+            .expect_err("a count under and");
+        assert!(err.to_string().contains("min_should_match"), "{err}");
     }
 
     #[test]
@@ -1448,7 +1531,15 @@ mod tests {
                         .into_iter()
                         .collect();
                     let hits = reader
-                        .token_match_hits_async("title", "rust", BoolMode::Or, true, &filters, None)
+                        .token_match_hits_async(
+                            "title",
+                            "rust",
+                            BoolMode::Or,
+                            0,
+                            true,
+                            &filters,
+                            None,
+                        )
                         .await
                         .expect("hits");
                     let batches = reader
@@ -1701,7 +1792,7 @@ mod tests {
         let rt = Runtime::new().expect("runtime");
         rt.block_on(async {
             let hits = reader
-                .token_match_hits_async("title", term, BoolMode::Or, true, filters, None)
+                .token_match_hits_async("title", term, BoolMode::Or, 0, true, filters, None)
                 .await
                 .expect("hits");
             let batches = reader
@@ -2319,6 +2410,7 @@ mod tests {
             MatchQuery::Token {
                 query: "rust".into(),
                 mode: BoolMode::Or,
+                min_should_match: 0,
             },
             scalar_schema,
             output_schema,
@@ -2373,6 +2465,7 @@ mod tests {
             MatchQuery::Token {
                 query: "rust".into(),
                 mode: BoolMode::And,
+                min_should_match: 0,
             },
             scalar_schema,
             output_schema,
@@ -2823,6 +2916,7 @@ mod tests {
             MatchQuery::Token {
                 query: "zyzzyva".into(),
                 mode: BoolMode::Or,
+                min_should_match: 0,
             },
             scalar_schema,
             output_schema,
@@ -3172,6 +3266,7 @@ mod tests {
                     "title",
                     "zyzzyva",
                     BoolMode::Or,
+                    0,
                     false,
                     &[],
                     Some(&Arc::new(order)),
