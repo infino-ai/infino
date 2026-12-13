@@ -1773,13 +1773,10 @@ impl SupertableReader {
         column: &str,
         fuzzy: &FuzzyTerm,
     ) -> Result<Vec<(String, f32)>, QueryError> {
-        // Every term starts with the empty prefix: the superfiles holding any
-        // term of the column.
-        let leaf = PruneLeaf::Prefix {
-            column: column.to_owned(),
-            prefix: Vec::new(),
-        };
-        let kept = self.select_scored(column, &leaf, None).await?;
+        // Every superfile holding the column, unpruned: routing them through
+        // the term index by the empty prefix would walk, and read, every
+        // slice of the column whole, the cost the walk below avoids.
+        let kept = select_fts_superfiles(self.manifest().as_ref(), &[], column).await?;
         let column_field_id = self.manifest().field_id(column);
         let index = self
             .manifest()
