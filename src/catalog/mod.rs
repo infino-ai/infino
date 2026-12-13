@@ -6244,9 +6244,7 @@ mod tests {
                 table.append(&batch, None).expect("append");
             }
             for deleted in ["error f0 r3".to_owned(), format!("error f{all_deleted} r0")] {
-                table
-                    .delete(col("body").eq(lit(deleted)))
-                    .expect("delete");
+                table.delete(col("body").eq(lit(deleted))).expect("delete");
             }
             for (unit, counted) in [("minute", floors), ("hour", floors), ("second", false)] {
                 let query = |ts: &str| {
@@ -7291,11 +7289,7 @@ mod tests {
                 Box::new(|row| format!("id{row:05} {middling}")),
                 false,
             ),
-            (
-                "dense",
-                Box::new(|row| format!("id{row:05} {dense}")),
-                true,
-            ),
+            ("dense", Box::new(|row| format!("id{row:05} {dense}")), true),
         ];
         for (name, line, walks) in tables {
             let lines: Vec<String> = (0..WALK_GATE_ROWS).map(&line).collect();

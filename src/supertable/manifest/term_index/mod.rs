@@ -10393,7 +10393,10 @@ mod tests {
         set.insert(h(1), block(1));
         set.insert(h(2), block(1));
         set.insert_unused(h(3), block(1));
-        assert!(set.insert_unused(h(4), block(2)).is_empty(), "nothing evicted");
+        assert!(
+            set.insert_unused(h(4), block(2)).is_empty(),
+            "nothing evicted"
+        );
         assert!(!set.holds(&h(4)), "too big to fit");
         assert!(set.holds(&h(3)), "the unused entry stays");
     }
