@@ -602,6 +602,8 @@ diagnostics:
 # buffers), so one connection can't grow memory until the process is OOM-
 # killed. The memory-mapped superfiles and the disk cache are bounded
 # separately; this bounds heap only.
+# Compaction merges are partly counted against it (rows, column writers,
+# postings, document order) but never refused.
 #
 # Applies to connections built from this config file. Code that opens a
 # connection programmatically sets the budget on ConnectOptions
