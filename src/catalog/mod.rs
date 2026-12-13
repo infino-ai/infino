@@ -6137,13 +6137,16 @@ mod tests {
     /// the scan's grouping either way.
     #[test]
     fn a_count_by_time_bucket_counts_one_bucket_files_from_the_index() {
-        // Per zone (none, UTC and +05:30), a table of four files of BUCKET_ROWS rows, `ts` a
-        // timestamp in that zone, `body` full-text, `error` in every third row: the first file's
-        // rows within minute 0, the second's within minute 5, the third's across minutes 9 and
-        // 10, and the fourth's within minute 12 but one `error` row with no `ts`. One `error` row
-        // of the first file is deleted.
+        // Per zone (none, UTC and +05:30) of a nanosecond `ts`, and a millisecond `ts` with no
+        // zone, a table of five files of BUCKET_ROWS rows, `ts` a timestamp in that zone,
+        // `body` full-text, `error` in every third row: the first file's rows within minute 0,
+        // the second's within minute 5, the third's across minutes 9 and 10, the fourth's within
+        // minute 12 but one `error` row with no `ts`, and the fifth's within minute 20, `error`
+        // in its first row alone. One `error` row of the first file is deleted, and the fifth
+        // file's only one.
         //  - each unit's grouping of the `error` rows equals the grouping the scan makes over
-        //    `ts + 0 seconds`, which the rewrite does not take;
+        //    `ts + 0 seconds`, which the rewrite does not take: a bucket in the column's own
+        //    unit, and none for a file whose every match is deleted;
         //  - with no zone or UTC, by minute or hour the plan counts from the index, and by
         //    minute scans the two files it cannot place; by second every file spans buckets;
         //  - in +05:30 the plan never counts from the index: an hour or a day starts at a local
@@ -6155,7 +6158,10 @@ mod tests {
             5 * MINUTE_NANOS + 10 * SECOND_NANOS,
             9 * MINUTE_NANOS + 45 * SECOND_NANOS,
             12 * MINUTE_NANOS,
+            20 * MINUTE_NANOS,
         ];
+        // The file whose only `error` row is deleted.
+        let all_deleted = starts.len() - 1;
         let rows = |sql: &str| -> Vec<String> {
             conn.query_sql(sql)
                 .expect("sql")
@@ -6193,17 +6199,15 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        for (name, zone, floors) in [
-            ("logs_plain", None, true),
-            ("logs_utc", Some("UTC"), true),
-            ("logs_ist", Some("+05:30"), false),
+        for (name, zone, time_unit, floors) in [
+            ("logs_plain", None, TimeUnit::Nanosecond, true),
+            ("logs_utc", Some("UTC"), TimeUnit::Nanosecond, true),
+            ("logs_ist", Some("+05:30"), TimeUnit::Nanosecond, false),
+            ("logs_millis", None, TimeUnit::Millisecond, true),
         ] {
+            let ts_type = DataType::Timestamp(time_unit, zone.map(Arc::from));
             let schema = Arc::new(Schema::new(vec![
-                Field::new(
-                    "ts",
-                    DataType::Timestamp(TimeUnit::Nanosecond, zone.map(Arc::from)),
-                    true,
-                ),
+                Field::new("ts", ts_type.clone(), true),
                 Field::new("body", DataType::LargeUtf8, false),
             ]));
             let table = conn
@@ -6214,15 +6218,23 @@ mod tests {
                     .map(|row| (file != 3 || row != 3).then_some(start + row * SECOND_NANOS))
                     .collect();
                 let bodies: Vec<String> = (0..BUCKET_ROWS)
-                    .map(|row| match row % 3 {
-                        0 => format!("error f{file} r{row}"),
-                        _ => format!("ok f{file} r{row}"),
+                    .map(|row| {
+                        let error = match file == all_deleted {
+                            true => row == 0,
+                            false => row % 3 == 0,
+                        };
+                        match error {
+                            true => format!("error f{file} r{row}"),
+                            false => format!("ok f{file} r{row}"),
+                        }
                     })
                     .collect();
+                let ts: ArrayRef =
+                    Arc::new(TimestampNanosecondArray::from(ts).with_timezone_opt(zone));
                 let batch = RecordBatch::try_new(
                     Arc::clone(&schema),
                     vec![
-                        Arc::new(TimestampNanosecondArray::from(ts).with_timezone_opt(zone)),
+                        cast(&ts, &ts_type).expect("cast"),
                         Arc::new(LargeStringArray::from(
                             bodies.iter().map(String::as_str).collect::<Vec<_>>(),
                         )),
@@ -6231,9 +6243,11 @@ mod tests {
                 .expect("batch");
                 table.append(&batch, None).expect("append");
             }
-            table
-                .delete(col("body").eq(lit("error f0 r3")))
-                .expect("delete");
+            for deleted in ["error f0 r3".to_owned(), format!("error f{all_deleted} r0")] {
+                table
+                    .delete(col("body").eq(lit(deleted)))
+                    .expect("delete");
+            }
             for (unit, counted) in [("minute", floors), ("hour", floors), ("second", false)] {
                 let query = |ts: &str| {
                     format!(
@@ -7228,6 +7242,9 @@ mod tests {
     const WALK_GATE_ROWS: usize = 70_000;
     /// Words every line of that test's dense table carries besides its id.
     const WALK_GATE_SHARED_WORDS: usize = 20;
+    /// Words every line of that test's middling table carries besides its id: about 11 tokens
+    /// per distinct term, under the gate's 18 but well above the sparse table's 2.5.
+    const WALK_GATE_MIDDLING_WORDS: usize = 10;
 
     /// A word pattern or fuzzy word whose walk visits every term is answered from the
     /// dictionary only where the column holds enough tokens per distinct term; elsewhere it is a
@@ -7237,11 +7254,14 @@ mod tests {
         // Two tables of WALK_GATE_ROWS lines, past the gate's floor of distinct terms:
         //  - `sparse`: each line `req <id> code <n> done`, two of its five words its own,
         //    about 2.5 tokens per distinct term;
+        //  - `middling`: each line its own id and the same WALK_GATE_MIDDLING_WORDS words, one
+        //    of them `done`, about 11 tokens per distinct term;
         //  - `dense`: each line its own id and the same WALK_GATE_SHARED_WORDS words, one of
         //    them `done`, about 21 tokens per distinct term.
         // In each, a suffix count, a fuzzy distinct and a word-start count equal the row
-        // filter's; over `sparse` the suffix and the fuzzy word are checked through a
-        // `FilterExec`, over `dense` neither is; the word-start count keeps the index in both.
+        // filter's; over `sparse` and `middling` the suffix and the fuzzy word are checked
+        // through a `FilterExec`, over `dense` neither is; the word-start count keeps the index
+        // in all three.
         // This test pins the gate on tokens per distinct term, and the rows either way.
         let (conn, _dir) = storage_conn();
         let schema = Arc::new(Schema::new(vec![Field::new(
@@ -7249,19 +7269,31 @@ mod tests {
             DataType::LargeUtf8,
             false,
         )]));
-        let shared: Vec<String> = (0..WALK_GATE_SHARED_WORDS - 1)
-            .map(|word| format!("word{word}"))
-            .chain(["done".to_string()])
-            .collect();
-        let tables: [(&str, Box<dyn Fn(usize) -> String>, bool); 2] = [
+        let shared = |words: usize| -> String {
+            (0..words - 1)
+                .map(|word| format!("word{word}"))
+                .chain(["done".to_string()])
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (middling, dense) = (
+            shared(WALK_GATE_MIDDLING_WORDS),
+            shared(WALK_GATE_SHARED_WORDS),
+        );
+        let tables: [(&str, Box<dyn Fn(usize) -> String>, bool); 3] = [
             (
                 "sparse",
                 Box::new(|row| format!("req {row:05}x code {row} done")),
                 false,
             ),
             (
+                "middling",
+                Box::new(|row| format!("id{row:05} {middling}")),
+                false,
+            ),
+            (
                 "dense",
-                Box::new(|row| format!("id{row:05} {}", shared.join(" "))),
+                Box::new(|row| format!("id{row:05} {dense}")),
                 true,
             ),
         ];
