@@ -106,10 +106,11 @@ use datafusion::{
 use crate::{
     superfile::fts::{
         analysis::Analyzer,
+        fuzzy_term::FuzzyTerm,
         reader::{BoolMode, distinct_members, sloppy::SloppyMatcher},
         tokenize::{
             PatternTokenizer, Phrase, SplitByNonAlphaTokenizer, StandardTokenizer, Tokenizer,
-            phrase_slop, quoted_phrase,
+            fuzzy_run, phrase_slop, quoted_phrase,
         },
     },
     supertable::query::{exec::common::searched_reader, provider::SupertableProvider},
@@ -203,6 +204,9 @@ pub(crate) struct TextQuery {
     pub(crate) words: Vec<String>,
     /// The distinct quoted runs of two or more tokens.
     pub(crate) phrases: Vec<Phrase<String>>,
+    /// The distinct fuzzy words (`word~N` outside quotes, see [`FuzzyTerm`]):
+    /// a value holds one when it holds a term within its edits of its target.
+    pub(crate) fuzzies: Vec<FuzzyTerm>,
     /// Every distinct token, words then phrase terms.
     tokens: Vec<String>,
 }
@@ -227,12 +231,32 @@ impl TextQuery {
         let mut words = Distinct::default();
         let mut phrases = HashSet::new();
         let mut out = Self::default();
+        // Outside quotes a run of one token, `~` and an optional number is a
+        // fuzzy word, as in Lucene's query syntax; any other run is split into
+        // words as the text is.
+        let unquoted = |text: &str, words: &mut Distinct, out: &mut Self| {
+            // Text with no `~` is split as before, whole: a space only some
+            // tokenizers split at (a narrow no-break space inside `10 000`) must
+            // not cut it here. With one, runs part at ASCII whitespace, which
+            // every tokenizer splits at.
+            if !text.contains('~') {
+                tokenizer.each(text, |token| words.add(token));
+                return;
+            }
+            for run in text.split_ascii_whitespace() {
+                match fuzzy_run(tokenizer.as_dyn(), run) {
+                    Some(fuzzy) if !out.fuzzies.contains(&fuzzy) => out.fuzzies.push(fuzzy),
+                    Some(_) => {}
+                    None => tokenizer.each(run, |token| words.add(token)),
+                }
+            }
+        };
         let mut rest = query;
         while let Some(open) = rest.find('"') {
             let Some(len) = rest[open + 1..].find('"') else {
                 break;
             };
-            tokenizer.each(&rest[..open], |token| words.add(token));
+            unquoted(&rest[..open], &mut words, &mut out);
             let phrase = quoted_phrase(tokenizer.as_dyn(), &rest[open + 1..open + 1 + len]);
             rest = &rest[open + len + 2..];
             // A `~` right after the closing quote is the phrase's slop, as in
@@ -258,7 +282,7 @@ impl TextQuery {
                 }
             }
         }
-        tokenizer.each(rest, |token| words.add(token));
+        unquoted(rest, &mut words, &mut out);
         out.words = words.list.clone();
         for term in out.phrases.iter().flat_map(|phrase| &phrase.terms) {
             words.add(term);
@@ -268,7 +292,28 @@ impl TextQuery {
     }
 
     fn is_empty(&self) -> bool {
-        self.words.is_empty() && self.phrases.is_empty()
+        self.words.is_empty() && self.phrases.is_empty() && self.fuzzies.is_empty()
+    }
+
+    /// A query of these words, phrases and fuzzy words, as if parsed.
+    pub(crate) fn of_parts(
+        words: Vec<String>,
+        phrases: Vec<Phrase<String>>,
+        fuzzies: Vec<FuzzyTerm>,
+    ) -> Self {
+        let mut tokens = Distinct::default();
+        for token in words
+            .iter()
+            .chain(phrases.iter().flat_map(|phrase| phrase.terms.iter()))
+        {
+            tokens.add(token);
+        }
+        Self {
+            words,
+            phrases,
+            fuzzies,
+            tokens: tokens.list,
+        }
     }
 
     /// Every distinct token, words then phrase terms: a matching row holds all
@@ -743,7 +788,11 @@ impl<'q> Matcher<'q> {
         // being tokenized. (Non-ASCII text can lowercase into an ASCII token,
         // the Kelvin sign into `k`, so it is always tokenized.) A phrase's
         // terms are among the tokens, so this check is safe for phrases too.
-        if value.is_ascii() && self.tokens.iter().all(|t| t.is_ascii()) {
+        // A fuzzy word needs no token of the query in the value, so under
+        // `'or'` it rules nothing out; under `'and'` the other tokens must
+        // still all be there.
+        let screen = self.query.fuzzies.is_empty() || self.mode == TextMatchMode::All;
+        if screen && value.is_ascii() && self.tokens.iter().all(|t| t.is_ascii()) {
             lowered.clear();
             lowered.push_str(value);
             lowered.make_ascii_lowercase();
@@ -756,11 +805,19 @@ impl<'q> Matcher<'q> {
                 return false;
             }
         }
-        if self.query.phrases.is_empty() {
+        if self.query.phrases.is_empty() && self.query.fuzzies.is_empty() {
             return self.holds_words(tokenizer, value);
         }
         positioned.fill(tokenizer, value);
         let has_word = |word: &String| positioned.tokens().any(|(_, token)| token == word);
+        // Any token within the edits: the index keeps at most the closest
+        // terms of the whole table (Lucene's cap), which a value alone cannot
+        // know, so a row checked here holds every term within the edits.
+        let has_fuzzy = |fuzzy: &FuzzyTerm| {
+            positioned
+                .tokens()
+                .any(|(_, token)| fuzzy.edits(token).is_some())
+        };
         let has_phrase =
             |phrase: &Phrase<String>| match phrase.slop {
                 0 => positioned.tokens().any(|(start, token)| {
@@ -775,10 +832,14 @@ impl<'q> Matcher<'q> {
             };
         match self.mode {
             TextMatchMode::Any => {
-                self.query.words.iter().any(has_word) || self.query.phrases.iter().any(has_phrase)
+                self.query.words.iter().any(has_word)
+                    || self.query.phrases.iter().any(has_phrase)
+                    || self.query.fuzzies.iter().any(has_fuzzy)
             }
             TextMatchMode::All => {
-                self.query.words.iter().all(has_word) && self.query.phrases.iter().all(has_phrase)
+                self.query.words.iter().all(has_word)
+                    && self.query.phrases.iter().all(has_phrase)
+                    && self.query.fuzzies.iter().all(has_fuzzy)
             }
         }
     }
@@ -1198,5 +1259,9 @@ mod tests {
         let quoted = TextQuery::parse("10\u{202F}000 \"pope leo\"");
         assert_eq!(quoted.words, vec!["10\u{202F}000"]);
         assert_eq!(quoted.phrases, vec![phrase(&["pope", "leo"])]);
+        // So it is beside a fuzzy word.
+        let fuzzy = TextQuery::parse("10\u{202F}000 pope~1");
+        assert_eq!(fuzzy.words, vec!["10\u{202F}000"]);
+        assert_eq!(fuzzy.fuzzies.len(), 1);
     }
 }

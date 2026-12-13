@@ -2975,6 +2975,12 @@ impl SuperfileReader {
         // tokens' polarity from the default operator. The parsed
         // tokens borrow `query`, so nothing is copied here.
         let clauses = tok.parse(query).into_clauses(mode);
+        if !clauses.must_fuzzies.is_empty()
+            || !clauses.should_fuzzies.is_empty()
+            || !clauses.negative_fuzzies.is_empty()
+        {
+            return Err(ReadError::Fts(Box::new(FtsError::FuzzyNeedsTable)));
+        }
         let musts: Vec<&str> = clauses.musts.iter().map(|t| &**t).collect();
         let shoulds: Vec<&str> = clauses.shoulds.iter().map(|t| &**t).collect();
         let negatives: Vec<&str> = clauses.negatives.iter().map(|t| &**t).collect();

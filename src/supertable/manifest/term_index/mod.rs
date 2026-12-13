@@ -99,7 +99,7 @@ use crate::{
     storage::{StorageError, StorageProvider, permission_denied_in_chain},
     superfile::{
         FtsError,
-        fts::{bm25::BOUND_ROUNDING_SLACK, reader::BoolMode},
+        fts::{bm25::BOUND_ROUNDING_SLACK, fuzzy_term::FuzzyTerm, reader::BoolMode},
         lazy_source::RangeCoalescePlan,
     },
     supertable::{
@@ -3801,6 +3801,35 @@ impl TermIndex {
             });
             if held && let Some(term) = key.get(head..) {
                 out.insert(term.to_vec());
+            }
+            true
+        })
+        .await?;
+        Ok(out)
+    }
+
+    /// Every term of `column` that a superfile in `live` holds and that lies
+    /// within `fuzzy`'s edits of its target, with its edits: a fuzzy term's
+    /// expansion over the superfiles the index covers, from a walk of every
+    /// key of the column.
+    pub(crate) async fn similar_terms(
+        &self,
+        column: FieldId,
+        fuzzy: &FuzzyTerm,
+        live: &HashSet<Uuid>,
+    ) -> Result<Vec<(String, u32)>, TermIndexError> {
+        let head = column.term_key("").len();
+        let mut out = Vec::new();
+        self.for_each_prefix(column, "", |key, run| {
+            let term = key.get(head..).and_then(|t| str::from_utf8(t).ok());
+            if let Some(term) = term
+                && let Some(edits) = fuzzy.edits(term)
+                && run.iter().any(|p| {
+                    self.superfile_id(p.superfile)
+                        .is_some_and(|id| live.contains(&id))
+                })
+            {
+                out.push((term.to_owned(), edits));
             }
             true
         })

@@ -2718,7 +2718,8 @@ mod tests {
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
         Float64Array, Int64Array, LargeStringArray, StringViewArray, TimestampNanosecondArray,
-        cast::AsArray, types::Int64Type,
+        cast::AsArray,
+        types::{Float32Type, Int64Type},
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use chrono::{Duration as ChronoDuration, Utc};
@@ -6567,6 +6568,247 @@ mod tests {
                 ids(&conn.query_sql(&search).expect("search")),
                 expected,
                 "{search}"
+            );
+        }
+    }
+
+    /// Rows of each word in the fuzzy-term test, per file: the target and
+    /// its common neighbour many times, the typos once.
+    const FUZZY_COMMON_ROWS: usize = 12;
+
+    /// A fuzzy term in `bm25_search` (`connection~N`) matches the rows holding
+    /// a term within `N` edits, a transposition counting once, and scores as
+    /// Lucene's fuzzy rewrite does: every expansion at the largest document
+    /// count among them (one idf), times `1 − edits / min(lengths)`. So rows
+    /// of one length and one occurrence score in the ratio of their boosts,
+    /// and a rare typo does not outrank the word itself, as it would on its
+    /// own idf. A negated fuzzy term excludes its expansions; a required one
+    /// stands alone; one expanding to a phrase's word is refused.
+    #[test]
+    fn a_fuzzy_term_ranks_its_expansions_as_lucene_does() {
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(
+                    FtsField::new("body")
+                        .analyzer("split_by_non_alpha")
+                        .positions(true),
+                ),
+            )
+            .expect("create");
+        // Every body is two words, so every row has one length.
+        let mut bodies: Vec<String> = Vec::new();
+        for _ in 0..FUZZY_COMMON_ROWS {
+            bodies.push("connection open".into());
+            bodies.push("connections open".into());
+            bodies.push("error open".into());
+        }
+        for typo in ["conection", "connectoin", "collection", "conversion"] {
+            bodies.push(format!("{typo} open"));
+        }
+        let half = bodies.len() / 2;
+        for (file, rows) in [&bodies[..half], &bodies[half..]].into_iter().enumerate() {
+            let base = if file == 0 { 0 } else { half };
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(
+                        (0..rows.len())
+                            .map(|i| (base + i) as i64)
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(LargeStringArray::from(rows.to_vec())),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let search = |query: &str| -> Result<Vec<(String, f32)>, InfinoError> {
+            let batches = table.bm25_search(
+                "body",
+                query,
+                bodies.len(),
+                Bm25SearchOptions::new(),
+                Some(&["id", "score"]),
+            )?;
+            let mut hits = Vec::new();
+            for b in &batches {
+                let ids = b.column(0).as_primitive::<Int64Type>();
+                let scores = b.column(1).as_primitive::<Float32Type>();
+                for i in 0..b.num_rows() {
+                    hits.push((bodies[ids.value(i) as usize].clone(), scores.value(i)));
+                }
+            }
+            Ok(hits)
+        };
+        let first_word = |hits: &[(String, f32)]| -> BTreeSet<String> {
+            hits.iter()
+                .map(|(b, _)| b.split(' ').next().unwrap_or_default().to_owned())
+                .collect()
+        };
+        let score_of = |hits: &[(String, f32)], word: &str| -> f32 {
+            hits.iter()
+                .find(|(b, _)| b.starts_with(&format!("{word} ")))
+                .map(|h| h.1)
+                .expect(word)
+        };
+        let one = search("connection~1").expect("one edit");
+        assert_eq!(
+            first_word(&one),
+            ["conection", "connection", "connections", "connectoin"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+        // Same length, one occurrence: scores in the ratio of the boosts.
+        let exact = score_of(&one, "connection");
+        let close = |a: f32, b: f32| (a - b).abs() <= 1e-4 * b.abs();
+        assert!(close(score_of(&one, "connections"), exact * 0.9), "{one:?}");
+        assert!(close(score_of(&one, "connectoin"), exact * 0.9), "{one:?}");
+        assert!(
+            close(score_of(&one, "conection"), exact * (1.0 - 1.0 / 9.0)),
+            "{one:?}"
+        );
+        assert!(
+            one[0].0.starts_with("connection "),
+            "the word itself ranks first: {one:?}"
+        );
+        let two = search("connection~").expect("two edits");
+        assert!(first_word(&two).contains("collection"));
+        assert!(!first_word(&two).contains("conversion"), "three edits away");
+        let negated = search("open -connection~1").expect("negated");
+        assert_eq!(
+            first_word(&negated),
+            ["collection", "conversion", "error"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+        assert_eq!(
+            first_word(&search("+connection~1").expect("alone")),
+            first_word(&one)
+        );
+        assert!(
+            search("+connection~1 error").is_err(),
+            "required fuzzy beside a should"
+        );
+        assert!(
+            search("connection~1 \"connections open\"").is_err(),
+            "expands to a phrase word"
+        );
+        assert!(search("zzzzzzzz~1").expect("no expansion").is_empty());
+    }
+
+    /// A fuzzy word in `text_match` (`connection~1`) selects and counts the rows
+    /// holding a term within its edits, from the postings (no `FilterExec`),
+    /// over two files and after a delete; beside a word under `'and'` and
+    /// `'or'`; and negated beside a positive conjunct.
+    #[test]
+    fn a_fuzzy_word_in_text_match_selects_from_the_postings() {
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let words = [
+            "connection",
+            "Conection",
+            "connections",
+            "connectoin",
+            "collection",
+            "conversion",
+        ];
+        let body = |row: usize| {
+            let tail = if row.is_multiple_of(4) {
+                "refused"
+            } else {
+                "ok"
+            };
+            format!("{} {tail} {row}", words[row % words.len()])
+        };
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(
+                    FtsField::new("body")
+                        .analyzer("split_by_non_alpha")
+                        .positions(true),
+                ),
+            )
+            .expect("create");
+        let per_file = 30usize;
+        for file in 0..2 {
+            let rows: Vec<usize> = (file * per_file..(file + 1) * per_file).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(
+                        rows.iter().map(|&r| r as i64).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(LargeStringArray::from(
+                        rows.iter().map(|&r| body(r)).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let deleted = 0_i64;
+        table.delete(col("id").eq(lit(deleted))).expect("delete");
+        let live = |r: &usize| *r as i64 != deleted;
+        let within_one = |row: usize| (row % words.len()) < 4;
+        let refused = |row: usize| row.is_multiple_of(4);
+        let ids = |sql: &str| {
+            let batches = conn.query_sql(sql).expect(sql);
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let rows = |keep: &dyn Fn(usize) -> bool| -> Vec<i64> {
+            (0..2 * per_file)
+                .filter(live)
+                .filter(|&r| keep(r))
+                .map(|r| r as i64)
+                .collect()
+        };
+        let cases: [(&str, Box<dyn Fn(usize) -> bool>); 4] = [
+            ("text_match(body, 'connection~1')", Box::new(within_one)),
+            (
+                "text_match(body, 'connection~1 refused', 'and')",
+                Box::new(move |r| within_one(r) && refused(r)),
+            ),
+            (
+                "text_match(body, 'connection~2 refused')",
+                Box::new(move |r| (r % words.len()) < 5 || refused(r)),
+            ),
+            (
+                "text_match(body, 'refused') AND NOT text_match(body, 'connection~1')",
+                Box::new(move |r| refused(r) && !within_one(r)),
+            ),
+        ];
+        for (filter, keep) in cases {
+            let expected = rows(&*keep);
+            assert!(!expected.is_empty(), "{filter}");
+            assert_eq!(
+                ids(&format!("SELECT id FROM logs WHERE {filter}")),
+                expected,
+                "{filter}"
+            );
+            let count = format!("SELECT count(*) FROM logs WHERE {filter}");
+            assert_eq!(
+                count_and_filtered(&conn, &count),
+                (expected.len() as i64, false),
+                "{count}"
             );
         }
     }
