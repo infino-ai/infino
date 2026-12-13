@@ -1647,6 +1647,15 @@ impl SupertableReader {
         } = clauses;
         let has_phrases =
             !must_phrases.is_empty() || !should_phrases.is_empty() || !negative_phrases.is_empty();
+        // A sloppy phrase scores its sloppy frequency, which can pass every
+        // member's tf, so the bounds the index derives for a phrase from its
+        // members (the tiers' heads, the ceilings, the candidate scores) do
+        // not hold for it. Such a query skips them and runs on each
+        // superfile's own walk, whose phrase bound is summed for a slop.
+        let sloppy = must_phrases
+            .iter()
+            .chain(&should_phrases)
+            .any(|phrase| phrase.slop > 0);
         let manifest = self.manifest();
         let pool_threads = manifest.options.reader_pool.current_num_threads();
         let column_owned = column.to_owned();
@@ -1943,6 +1952,7 @@ impl SupertableReader {
             if let Some(params) = column_params(manifest, column)
                 && !repeated
                 && deny_known
+                && !sloppy
             {
                 tier_query = Some(tier::TierQuery {
                     column: column_id,
@@ -1972,7 +1982,9 @@ impl SupertableReader {
                 });
             }
         }
-        if let Some((index, column_id)) = index_column {
+        if let Some((index, column_id)) = index_column
+            && !sloppy
+        {
             // Ceilings rescale by each term's table idf, so they order and
             // skip only when the map holds every scored term.
             let terms: Vec<&str> = musts
@@ -2072,6 +2084,7 @@ impl SupertableReader {
         // A multi-term or phrase query with nothing negated and no exact
         // count scores only what can reach the floor.
         let candidate_shape = !exact_count
+            && !sloppy
             && neg_arc.is_empty()
             && neg_ph_arc.is_empty()
             && (must_arc.len() + should_arc.len() >= 2

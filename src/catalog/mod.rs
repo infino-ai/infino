@@ -6460,6 +6460,117 @@ mod tests {
         (count, filtered)
     }
 
+    /// Rows in each file of the sloppy-phrase test.
+    const SLOPPY_ROWS_PER_FILE: usize = 60;
+    /// Largest slop the sloppy-phrase test asks for.
+    const SLOPPY_MAX_SLOP: usize = 3;
+
+    /// A sloppy phrase in `text_match` counts and selects exactly the rows a
+    /// scan of the words gives, from the postings (no `FilterExec`), over two
+    /// files and after a delete, at every slop; `bm25_search` takes the same
+    /// syntax and returns the same rows. For two distinct words Lucene's slop
+    /// means `order` within `slop` of the position right after `failed`:
+    /// after it, or before it once the slop reaches 2.
+    #[test]
+    fn a_sloppy_phrase_counts_and_selects_from_the_postings() {
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let body = |row: usize| match row % 6 {
+            0 => format!("failed to place order {row}"),
+            1 => format!("order failed {row}"),
+            2 => format!("failed a b c order {row}"),
+            3 => format!("Failed-order {row}"),
+            4 => format!("order x failed {row}"),
+            _ => format!("nothing here {row}"),
+        };
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(
+                    FtsField::new("body")
+                        .analyzer("split_by_non_alpha")
+                        .positions(true),
+                ),
+            )
+            .expect("create");
+        for file in 0..2 {
+            let rows: Vec<usize> =
+                (file * SLOPPY_ROWS_PER_FILE..(file + 1) * SLOPPY_ROWS_PER_FILE).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(
+                        rows.iter().map(|&r| r as i64).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(LargeStringArray::from(
+                        rows.iter().map(|&r| body(r)).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let deleted = 3_i64;
+        table.delete(col("id").eq(lit(deleted))).expect("delete");
+        let words = |row: usize| -> Vec<String> {
+            body(row)
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        };
+        let holds = |row: usize, slop: usize| {
+            let w = words(row);
+            let at = |word: &str| (0..w.len()).filter(|&i| w[i] == word).collect::<Vec<_>>();
+            at("failed").iter().any(|&f| {
+                at("order")
+                    .iter()
+                    .any(|&o| (o as i64 - f as i64 - 1).unsigned_abs() as usize <= slop)
+            })
+        };
+        let ids = |batches: &[RecordBatch]| {
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        for slop in 0..=SLOPPY_MAX_SLOP {
+            let expected: Vec<i64> = (0..2 * SLOPPY_ROWS_PER_FILE)
+                .filter(|&r| r as i64 != deleted && holds(r, slop))
+                .map(|r| r as i64)
+                .collect();
+            assert!(!expected.is_empty(), "slop {slop} matches some row");
+            let filter = format!("text_match(body, '\"failed order\"~{slop}')");
+            let count = format!("SELECT count(*) FROM logs WHERE {filter}");
+            assert_eq!(
+                count_and_filtered(&conn, &count),
+                (expected.len() as i64, false),
+                "{count}"
+            );
+            let select = format!("SELECT id FROM logs WHERE {filter}");
+            assert_eq!(
+                ids(&conn.query_sql(&select).expect("select")),
+                expected,
+                "{select}"
+            );
+            let search = format!(
+                "SELECT id FROM bm25_search('logs', 'body', '\"failed order\"~{slop}', {})",
+                2 * SLOPPY_ROWS_PER_FILE
+            );
+            assert_eq!(
+                ids(&conn.query_sql(&search).expect("search")),
+                expected,
+                "{search}"
+            );
+        }
+    }
+
     /// A common `keyword` value beside a `text_match` is answered from its postings:
     /// the scan makes the whole selection.
     #[test]

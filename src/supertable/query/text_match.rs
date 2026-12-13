@@ -106,10 +106,10 @@ use datafusion::{
 use crate::{
     superfile::fts::{
         analysis::Analyzer,
-        reader::BoolMode,
+        reader::{BoolMode, distinct_members, sloppy::SloppyMatcher},
         tokenize::{
             PatternTokenizer, Phrase, SplitByNonAlphaTokenizer, StandardTokenizer, Tokenizer,
-            quoted_phrase,
+            phrase_slop, quoted_phrase,
         },
     },
     supertable::query::{exec::common::searched_reader, provider::SupertableProvider},
@@ -234,6 +234,15 @@ impl TextQuery {
             };
             tokenizer.each(&rest[..open], |token| words.add(token));
             let phrase = quoted_phrase(tokenizer.as_dyn(), &rest[open + 1..open + 1 + len]);
+            rest = &rest[open + len + 2..];
+            // A `~` right after the closing quote is the phrase's slop, as in
+            // Lucene's query syntax, read here so the tokenizer never splits
+            // it into a word. A quote of one token is that word, slop or not.
+            let mut slop = 0;
+            if let Some((read, spans)) = phrase_slop(rest) {
+                slop = read;
+                rest = &rest[spans..];
+            }
             match phrase.terms.as_slice() {
                 [] => {}
                 [word] => words.add(word),
@@ -241,13 +250,13 @@ impl TextQuery {
                     let phrase = Phrase {
                         terms: phrase.terms.into_iter().map(Cow::into_owned).collect(),
                         offsets: phrase.offsets,
+                        slop,
                     };
                     if phrases.insert(phrase.clone()) {
                         out.phrases.push(phrase);
                     }
                 }
             }
-            rest = &rest[open + len + 2..];
         }
         tokenizer.each(rest, |token| words.add(token));
         out.words = words.list.clone();
@@ -662,6 +671,33 @@ impl Positioned {
             .map(|&(position, start, end)| (position, &self.text[start..end]))
     }
 
+    /// Whether these tokens hold `phrase` within `slop`, as the index
+    /// matches it ([`SloppyMatcher`]): each distinct term's positions here,
+    /// walked the way Lucene walks a sloppy phrase.
+    fn holds_sloppy(&self, phrase: &Phrase<String>, slop: u32) -> bool {
+        let (distinct, list_at) = distinct_members(&phrase.terms);
+        let lists: Vec<Vec<u32>> = distinct
+            .iter()
+            .map(|term| {
+                self.tokens()
+                    .filter(|(_, token)| token == term)
+                    .map(|(position, _)| u32::try_from(position).unwrap_or(u32::MAX))
+                    .collect()
+            })
+            .collect();
+        if lists.iter().any(Vec::is_empty) {
+            return false;
+        }
+        let (matches, _) = SloppyMatcher::default().matches(
+            |l| lists[l].as_slice(),
+            &list_at,
+            &phrase.offsets,
+            slop,
+            true,
+        );
+        matches > 0
+    }
+
     fn at(&self, position: u64) -> Option<&str> {
         let i = self
             .spans
@@ -726,15 +762,16 @@ impl<'q> Matcher<'q> {
         positioned.fill(tokenizer, value);
         let has_word = |word: &String| positioned.tokens().any(|(_, token)| token == word);
         let has_phrase =
-            |phrase: &Phrase<String>| {
-                positioned.tokens().any(|(start, token)| {
+            |phrase: &Phrase<String>| match phrase.slop {
+                0 => positioned.tokens().any(|(start, token)| {
                     token == phrase.terms[0]
                         && phrase.terms.iter().zip(&phrase.offsets).skip(1).all(
                             |(term, &offset)| {
                                 positioned.at(start + u64::from(offset)) == Some(term.as_str())
                             },
                         )
-                })
+                }),
+                slop => positioned.holds_sloppy(phrase, slop),
             };
         match self.mode {
             TextMatchMode::Any => {
@@ -1082,6 +1119,46 @@ mod tests {
         );
     }
 
+    /// `text_match` reads a phrase's slop as the search parser does, and the
+    /// row check holds a value exactly when the words fall within it, in
+    /// either order (Lucene's sloppy phrase).
+    #[test]
+    fn a_sloppy_phrase_is_read_and_checked_within_its_slop() {
+        let q = TextQuery::parse("\"failed order\"~2 x");
+        assert_eq!(q.phrases.len(), 1);
+        assert_eq!(q.phrases[0].terms, vec!["failed", "order"]);
+        assert_eq!(q.phrases[0].slop, 2);
+        assert_eq!(q.words, vec!["x"]);
+        assert_eq!(TextQuery::parse("\"failed order\"~").phrases[0].slop, 0);
+        // The same words at another slop are another phrase.
+        assert_eq!(TextQuery::parse("\"a b\" \"a b\"~1").phrases.len(), 2);
+        let values = [
+            Some("failed to place order"),
+            Some("failed order"),
+            Some("order failed"),
+            Some("failed a b c order"),
+            Some("order x failed"),
+        ];
+        assert_eq!(
+            eval(&values, "\"failed order\"~2", TextMatchMode::Any),
+            vec![Some(true), Some(true), Some(true), Some(false), Some(false)]
+        );
+        assert_eq!(
+            eval(&values, "\"failed order\"~3", TextMatchMode::Any),
+            vec![Some(true), Some(true), Some(true), Some(true), Some(true)]
+        );
+        assert_eq!(
+            eval(&values, "\"failed order\"", TextMatchMode::Any),
+            vec![
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(false)
+            ]
+        );
+    }
+
     #[test]
     fn parse_time_grows_linearly_with_the_phrases() {
         let few = parse_time(FEW_PHRASES);
@@ -1099,6 +1176,7 @@ mod tests {
             .map(|p| Phrase {
                 terms: p.terms.into_iter().map(Cow::into_owned).collect(),
                 offsets: p.offsets,
+                slop: p.slop,
             })
             .collect();
         assert_eq!(TextQuery::parse(query).phrases, search);
