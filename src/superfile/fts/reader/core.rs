@@ -2447,9 +2447,9 @@ impl FtsReader {
             }
             // Building the cursor seeks its first verified match, which can
             // decode many position runs, so it runs on the pool.
-            let offsets = phrase.offsets().to_vec();
+            let (offsets, slop) = (phrase.offsets().to_vec(), phrase.slop);
             let cursor = on_pool_or_here(pool, "phrase cursor", move || {
-                PhraseCursor::new(cursors, positions, positional, member_at, offsets)
+                PhraseCursor::new(cursors, positions, positional, member_at, offsets, slop)
             })
             .await??;
             out.push(Some(AnyCursor::Phrase(cursor)));
@@ -7314,6 +7314,7 @@ mod tests {
         let phrase = [Phrase {
             terms: vec!["the".to_string(), "alpha".to_string()],
             offsets: vec![0, 1],
+            slop: 0,
         }];
         let lists = |name: &str| match name {
             "or" => ClauseLists {

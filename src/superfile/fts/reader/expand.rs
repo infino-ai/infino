@@ -32,6 +32,7 @@ use crate::{
         error::FtsError,
         format::{self, checksum::crc32c},
         fts::{
+            fuzzy_term::{FuzzyTerm, FuzzyWalker},
             fuzzy_word::FuzzyWord,
             posting::BLOCK_LEN,
             tokenize::{Phrase, SPLIT_BY_NON_ALPHA_TOKENIZER, STANDARD_TOKENIZER, is_cut_length},
@@ -115,6 +116,9 @@ pub(crate) enum TermPattern<'a> {
     /// Terms holding a word within an edit distance of a target, read as their
     /// lowercase (see [`FuzzyWord`]).
     Fuzzy(&'a FuzzyWord),
+    /// Whole terms within a fuzzy term's edits of its target (see
+    /// [`FuzzyTerm`]), compared as they are indexed.
+    Similar(&'a FuzzyTerm),
 }
 
 /// How much of the dictionary a pattern has to see.
@@ -136,7 +140,7 @@ impl TermPattern<'_> {
             | TermPattern::Suffix(text)
             | TermPattern::Contains(text) => text,
             // A word pattern has no literal text: it is matched in the full walk.
-            TermPattern::Words(_) | TermPattern::Fuzzy(_) => "",
+            TermPattern::Words(_) | TermPattern::Fuzzy(_) | TermPattern::Similar(_) => "",
         }
     }
 
@@ -154,7 +158,8 @@ impl TermPattern<'_> {
             TermPattern::Suffix(_)
             | TermPattern::Contains(_)
             | TermPattern::Words(_)
-            | TermPattern::Fuzzy(_) => Walk::Full,
+            | TermPattern::Fuzzy(_)
+            | TermPattern::Similar(_) => Walk::Full,
         }
     }
 
@@ -168,6 +173,7 @@ impl TermPattern<'_> {
             TermPattern::Contains(text) => term.contains(text),
             TermPattern::Words(pattern) => pattern.matches_term(term),
             TermPattern::Fuzzy(fuzzy) => fuzzy.matches_term(term),
+            TermPattern::Similar(fuzzy) => fuzzy.edits(term).is_some(),
         }
     }
 
@@ -188,7 +194,9 @@ impl TermPattern<'_> {
                 straddles_cut(term, view, text)
             }
             TermPattern::Words(_) | TermPattern::Fuzzy(_) => is_cut_length(term),
-            TermPattern::Exact(_) | TermPattern::Prefix(_) => false,
+            // A fuzzy term compares whole indexed terms, cut pieces as they
+            // are, as Lucene compares its indexed terms.
+            TermPattern::Exact(_) | TermPattern::Prefix(_) | TermPattern::Similar(_) => false,
         }
     }
 
@@ -209,6 +217,7 @@ impl TermPattern<'_> {
     fn doubtful_cover(&self, term: &str, fold: bool) -> bool {
         match self {
             TermPattern::Words(_) | TermPattern::Fuzzy(_) => is_cut_length(term),
+            TermPattern::Similar(_) => false,
             _ => {
                 fold && self.text().ends_with(DOTTED_I_BASE)
                     && (term.contains(COMBINING_DOT_ABOVE) || is_cut_length(term))
@@ -264,6 +273,7 @@ enum OwnedPattern {
     Contains(String),
     Words(WordPattern),
     Fuzzy(FuzzyWord),
+    Similar(FuzzyTerm),
 }
 
 impl OwnedPattern {
@@ -275,6 +285,7 @@ impl OwnedPattern {
             OwnedPattern::Contains(text) => TermPattern::Contains(text),
             OwnedPattern::Words(pattern) => TermPattern::Words(pattern),
             OwnedPattern::Fuzzy(fuzzy) => TermPattern::Fuzzy(fuzzy),
+            OwnedPattern::Similar(fuzzy) => TermPattern::Similar(fuzzy),
         }
     }
 }
@@ -288,6 +299,7 @@ impl TermPattern<'_> {
             TermPattern::Contains(text) => OwnedPattern::Contains(text.to_owned()),
             TermPattern::Words(pattern) => OwnedPattern::Words(pattern.clone()),
             TermPattern::Fuzzy(fuzzy) => OwnedPattern::Fuzzy(fuzzy.clone()),
+            TermPattern::Similar(fuzzy) => OwnedPattern::Similar(fuzzy.clone()),
         }
     }
 }
@@ -575,6 +587,42 @@ impl FtsReader {
         })
         .await
         .map_err(|_| FtsError::TaskDropped("prefix expansion"))?
+    }
+
+    /// Every indexed term of `column` within `fuzzy`'s edits of its target,
+    /// with its edits, from a walk of every term (see [`FuzzyTerm`]). The
+    /// fuzzy term's expansion over this superfile; the caller keeps the
+    /// top terms across the table. Empty when `column` is not FTS-indexed
+    /// here. The dictionary fetch stays on the calling runtime and the walk
+    /// runs on `pool`, as in [`Self::expand_terms`].
+    pub(crate) async fn similar_terms(
+        &self,
+        column: &str,
+        fuzzy: &FuzzyTerm,
+        pool: Option<&ThreadPool>,
+    ) -> Result<Vec<(String, u32)>, FtsError> {
+        if !self.has_column(column) {
+            return Ok(Vec::new());
+        }
+        let (mut expanded, _) = self
+            .expand_terms(
+                column,
+                &[TermPattern::Similar(fuzzy)],
+                false,
+                usize::MAX,
+                true,
+                pool,
+                &QueryDict::default(),
+            )
+            .await?;
+        let terms = expanded.pop().flatten().unwrap_or_default();
+        // The walk's matches arrive in key order, so one walker shares each
+        // term's rows with the next.
+        let mut walker = FuzzyWalker::new(fuzzy);
+        Ok(terms
+            .into_iter()
+            .filter_map(|term| walker.edits(&term).map(|edits| (term, edits)))
+            .collect())
     }
 
     /// For each of `needles`, the Parquet rows of `column` an `ILIKE

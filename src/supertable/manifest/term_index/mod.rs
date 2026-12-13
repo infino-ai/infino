@@ -40,6 +40,7 @@ mod level_head_build_tests;
 pub(crate) mod tier;
 
 use std::{
+    cell::Cell,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt, fs,
@@ -99,7 +100,11 @@ use crate::{
     storage::{StorageError, StorageProvider, permission_denied_in_chain},
     superfile::{
         FtsError,
-        fts::{bm25::BOUND_ROUNDING_SLACK, reader::BoolMode},
+        fts::{
+            bm25::BOUND_ROUNDING_SLACK,
+            fuzzy_term::{FuzzyTerm, FuzzyWalker},
+            reader::BoolMode,
+        },
         lazy_source::RangeCoalescePlan,
     },
     supertable::{
@@ -679,6 +684,21 @@ impl SliceSpan {
             len: (slice.len > 0).then_some(slice.len),
             index_end: (slice.index_end > 0).then_some(slice.index_end),
         }
+    }
+}
+
+/// The term of index key `key`, past its column's `head` bytes; `None` for
+/// a key that is not UTF-8 there.
+fn term_of(key: &[u8], head: usize) -> Option<&str> {
+    key.get(head..).and_then(|term| str::from_utf8(term).ok())
+}
+
+/// The longest whole-character start of `bytes`: a shared prefix of keys
+/// can end inside a character.
+fn utf8_prefix(bytes: &[u8]) -> &str {
+    match str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default(),
     }
 }
 
@@ -3811,6 +3831,191 @@ impl TermIndex {
         })
         .await?;
         Ok(out)
+    }
+
+    /// Every term of `column` that a superfile in `live` holds and that lies
+    /// within `fuzzy`'s edits of its target, with its edits: a fuzzy term's
+    /// expansion over the superfiles the index covers. Each slice holding the
+    /// column is walked on its own ([`Self::similar_in_slice`]); a term two
+    /// layers hold comes once from each.
+    pub(crate) async fn similar_terms(
+        &self,
+        column: FieldId,
+        fuzzy: &FuzzyTerm,
+        live: &HashSet<Uuid>,
+    ) -> Result<Vec<(String, u32)>, TermIndexError> {
+        let key_prefix = column.term_key("");
+        let head = key_prefix.len();
+        let budget = FetchBudget::new(self.fetch_budget_bytes, self.requests_at_once);
+        let found = try_join_all(self.root.based_slices_for_prefix(&key_prefix).map(
+            |(base, slice)| {
+                let (key_prefix, budget) = (&key_prefix, &budget);
+                async move {
+                    let terms = self
+                        .similar_in_slice(slice, key_prefix, fuzzy, budget)
+                        .await?;
+                    Ok::<_, TermIndexError>((base, terms))
+                }
+            },
+        ))
+        .await?;
+        let mut out = Vec::new();
+        for (base, terms) in found {
+            for (key, edits, postings) in terms {
+                let held = postings.iter().any(|p| {
+                    self.superfile_id(p.superfile + base)
+                        .is_some_and(|id| live.contains(&id))
+                });
+                if held && let Some(term) = term_of(&key, head) {
+                    out.push((term.to_owned(), edits));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The keys of slice `slice` starting with `key_prefix` whose terms lie
+    /// within `fuzzy`'s edits, each with its edits and postings (ordinals
+    /// relative to the slice's layer).
+    /// - A checked slice read by range, as a lookup reads it (see
+    ///   [`Self::slice_runs`]): of its blocks holding the column, only those
+    ///   whose keys' shared prefix some match may start
+    ///   ([`FuzzyWalker::may_extend`]), then the runs of the terms that
+    ///   match. Not promoted to a whole read after: a walk touching a few
+    ///   blocks says nothing about the rest of the slice.
+    /// - Otherwise, or when a ranged read fails, read whole; postings are
+    ///   decoded for the matching terms only.
+    async fn similar_in_slice(
+        &self,
+        slice: &SliceRef,
+        key_prefix: &[u8],
+        fuzzy: &FuzzyTerm,
+        budget: &FetchBudget,
+    ) -> Result<Vec<(Vec<u8>, u32, Vec<Posting>)>, TermIndexError> {
+        let hash = &slice.content_hash;
+        let span = SliceSpan::of(slice);
+        let (resident, read_whole) = {
+            let mut chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
+            (
+                chunks.slices.get(hash),
+                chunks.read_whole.get(hash).is_some(),
+            )
+        };
+        let whole_resident = matches!(resident, Some(ResidentSlice::Whole(_)));
+        if let Some(index_end) = span.index_end
+            && !whole_resident
+            && !read_whole
+            && !self.is_small(span.len)
+        {
+            let index = match resident {
+                Some(ResidentSlice::Index(index)) => Ok(index),
+                _ => self.shared_index(hash, span.len, index_end, budget).await,
+            };
+            let ranged = match index {
+                Ok(index) => {
+                    self.similar_ranged(hash, &index, key_prefix, fuzzy, budget)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            match ranged {
+                Ok(found) => return Ok(found),
+                Err(error @ (TermIndexError::Malformed(_) | TermIndexError::HashMismatch)) => {
+                    warn!(
+                        %error, slice = %hash,
+                        "term index: a slice failed its checks; reading it whole from now on"
+                    );
+                    self.tier_chunks
+                        .lock()
+                        .expect("tier chunk cache lock")
+                        .read_whole
+                        .insert(*hash, ());
+                }
+                Err(error) => {
+                    warn!(%error, slice = %hash, "term index: a ranged slice read failed");
+                }
+            }
+        }
+        let (bytes, _held) = self.whole_slice(hash, span.len, budget).await?;
+        let head = key_prefix.len();
+        let mut walker = FuzzyWalker::new(fuzzy);
+        let edits = Cell::new(None);
+        let mut found = Vec::new();
+        Slice::open(&bytes)?.for_each_prefix_where(
+            key_prefix,
+            |key| {
+                edits.set(term_of(key, head).and_then(|term| walker.edits(term)));
+                edits.get().is_some()
+            },
+            |key, postings| {
+                if let Some(edits) = edits.get() {
+                    found.push((key.to_vec(), edits, postings));
+                }
+                true
+            },
+        )?;
+        Ok(found)
+    }
+
+    /// [`Self::similar_in_slice`] by range, given checked slice `hash`'s
+    /// block `index`: the blocks some match may lie in, read together, then
+    /// the matching terms' runs.
+    async fn similar_ranged(
+        &self,
+        hash: &ContentHash,
+        index: &SliceIndex,
+        key_prefix: &[u8],
+        fuzzy: &FuzzyTerm,
+        budget: &FetchBudget,
+    ) -> Result<Vec<(Vec<u8>, u32, Vec<Posting>)>, TermIndexError> {
+        let Some(blocks) = index.prefix_blocks(key_prefix) else {
+            return Ok(Vec::new());
+        };
+        let head = key_prefix.len();
+        let mut walker = FuzzyWalker::new(fuzzy);
+        // A block whose keys share less than the column's prefix may hold
+        // another column's keys too, and is read.
+        let kept: Vec<usize> = blocks
+            .filter(
+                |&b| match index.block_shared_prefix(b).strip_prefix(key_prefix) {
+                    Some(shared) => walker.may_extend(utf8_prefix(shared)),
+                    None => true,
+                },
+            )
+            .collect();
+        let block_ranges = kept
+            .iter()
+            .map(|&b| {
+                index
+                    .block_byte_range(b)
+                    .ok_or_else(|| TermIndexError::Malformed("slice block past the index".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let entries = self
+            .read_merged(hash, &block_ranges, budget, |k, bytes| {
+                index
+                    .block(kept[k], bytes)?
+                    .runs_where(|key| key.starts_with(key_prefix))
+            })
+            .await?;
+        let (matched, run_ranges): (Vec<(Vec<u8>, u32)>, Vec<Range<u64>>) = entries
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, run)| {
+                let edits = term_of(&key, head).and_then(|term| walker.edits(term))?;
+                Some(((key, edits), run))
+            })
+            .unzip();
+        let runs = self
+            .read_merged(hash, &run_ranges, budget, |_, bytes| {
+                index.decode_run(bytes)
+            })
+            .await?;
+        Ok(matched
+            .into_iter()
+            .zip(runs)
+            .map(|((key, edits), run)| (key, edits, run.postings))
+            .collect())
     }
 
     /// The superfiles holding any term with `prefix` in `column`.
@@ -10616,6 +10821,8 @@ mod tests {
         reads_past_head: AtomicUsize,
         /// Slice reads made, of any part.
         total_reads: AtomicUsize,
+        /// Bytes asked for by every slice read, of any part.
+        total_bytes: AtomicU64,
         /// Set to return the next block or run read one byte short, as a cloud
         /// store returns a range of a truncated object.
         cut_next: AtomicBool,
@@ -10657,6 +10864,7 @@ mod tests {
                 most_held_past_head: AtomicU64::new(0),
                 reads_past_head: AtomicUsize::new(0),
                 total_reads: AtomicUsize::new(0),
+                total_bytes: AtomicU64::new(0),
                 cut_next: AtomicBool::new(false),
             })
         }
@@ -10665,6 +10873,7 @@ mod tests {
         /// flight while it runs.
         async fn watch<T>(&self, start: u64, len: u64, read: impl Future<Output = T>) -> T {
             self.total_reads.fetch_add(1, Ordering::SeqCst);
+            self.total_bytes.fetch_add(len, Ordering::SeqCst);
             let requests = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
             self.most_requests.fetch_max(requests, Ordering::SeqCst);
             let bytes = self.bytes.fetch_add(len, Ordering::SeqCst) + len;
@@ -10783,6 +10992,139 @@ mod tests {
         .expect("append delta");
         let root = load_root(local.as_ref(), &reference).await.expect("load");
         (local, root, terms, store_dir)
+    }
+
+    /// Syllables the fuzzy-expansion test builds its terms from: shared
+    /// starts, so a block's keys share prefixes as real words' do.
+    const FUZZY_SYLLABLES: [&str; 12] = [
+        "con", "nec", "tion", "ser", "vice", "or", "der", "fail", "ed", "pay", "ment", "s",
+    ];
+    /// Terms the fuzzy-expansion test builds, before duplicates drop.
+    const FUZZY_TERMS: usize = 6_000;
+    /// Slice target for the fuzzy-expansion test: several slices, each of
+    /// many blocks.
+    const FUZZY_SLICE_TARGET_BYTES: usize = 32 * 1024;
+    /// Most of the slices' bytes a ranged fuzzy walk of a target sharing
+    /// little with most terms may read: a small share of them.
+    const FUZZY_RANGED_MAX_SHARE: f64 = 0.25;
+
+    /// A two-layer index for the fuzzy-expansion test: every term under
+    /// `body` in superfile 1, every third also in superfile 2, and each also
+    /// under `title`, so a walk must keep to its column. Returns the
+    /// `body` terms.
+    async fn fuzzy_index() -> (Arc<dyn StorageProvider>, Root, Vec<String>, TempDir) {
+        let dir = TempDir::new().expect("tempdir");
+        let mut terms: Vec<String> = (0..FUZZY_TERMS)
+            .map(|mut i| {
+                let mut term = String::new();
+                for _ in 0..1 + i % 4 {
+                    term.push_str(FUZZY_SYLLABLES[i % FUZZY_SYLLABLES.len()]);
+                    i /= FUZZY_SYLLABLES.len();
+                    i += 7;
+                }
+                term
+            })
+            .chain(["connection", "connections", "conection", "collection"].map(String::from))
+            .collect();
+        terms.sort();
+        terms.dedup();
+        let entries = |step: usize, df: u64| -> Vec<(&str, &str, u64)> {
+            terms
+                .iter()
+                .step_by(step)
+                .flat_map(|t| [("body", t.as_str(), df), ("title", t.as_str(), df)])
+                .collect()
+        };
+        let policy = BuildPolicy {
+            slice_target_bytes: FUZZY_SLICE_TARGET_BYTES,
+            ..BuildPolicy::default()
+        };
+        let store_dir = TempDir::new().expect("store dir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(store_dir.path()).expect("local fs"));
+        let built = build(&[contribution(&dir, 1, &entries(1, 2))], &policy).expect("build");
+        let prior = built.root.clone();
+        write_built(&local, built).await.expect("write base");
+        let reference = append_delta(
+            &local,
+            Some(prior),
+            &[contribution(&dir, 2, &entries(3, 5))],
+            &policy,
+            None,
+        )
+        .await
+        .expect("append delta");
+        let root = load_root(local.as_ref(), &reference).await.expect("load");
+        (local, root, terms, store_dir)
+    }
+
+    #[tokio::test]
+    async fn a_fuzzy_walk_reads_only_the_blocks_a_match_may_lie_in() {
+        // Fuzzy terms of 0 to 2 edits, for targets present, near and absent,
+        // expanded over a two-layer index of checked slices by range, and read
+        // whole, with every superfile live and with superfile 2 alone:
+        //  - by range and read whole, each finds exactly the terms within the
+        //    edits that a live superfile holds, with their edits, by brute
+        //    force over every term;
+        //  - by range, a target sharing little with most terms reads a small
+        //    share of the slices' bytes.
+        // This test pins that skipping blocks never drops a match.
+        let (local, root, terms, _store) = fuzzy_index().await;
+        let every: HashSet<Uuid> = root.superfiles.iter().copied().collect();
+        let second: HashSet<Uuid> = [Uuid::from_u128(2)].into();
+        let second_terms: HashSet<&str> = terms.iter().step_by(3).map(String::as_str).collect();
+        let slice_bytes: u64 = root
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.slices)
+            .map(|slice| slice.len)
+            .sum();
+        for (target, edits) in [
+            ("connection", 2),
+            ("connection", 1),
+            ("conection", 2),
+            ("servicer", 1),
+            ("paymentss", 2),
+            ("xyzzy", 2),
+            ("ordered", 0),
+            ("", 1),
+        ] {
+            let fuzzy = FuzzyTerm::new(target, edits);
+            for (live, held) in [(&every, None), (&second, Some(&second_terms))] {
+                let mut expected: Vec<(String, u32)> = terms
+                    .iter()
+                    .filter(|t| held.is_none_or(|h| h.contains(t.as_str())))
+                    .filter_map(|t| Some((t.clone(), fuzzy.edits(t)?)))
+                    .collect();
+                expected.sort();
+                let watched = WatchedReads::wrap(Arc::clone(&local), false);
+                let ranged = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>);
+                let mut got = ranged
+                    .similar_terms(fid("body"), &fuzzy, live)
+                    .await
+                    .expect("ranged");
+                got.sort();
+                got.dedup();
+                assert_eq!(got, expected, "by range: {target}~{edits}");
+                if target == "xyzzy" {
+                    let read = watched.total_bytes.load(Ordering::SeqCst);
+                    assert!(
+                        (read as f64) < slice_bytes as f64 * FUZZY_RANGED_MAX_SHARE,
+                        "read {read} of {slice_bytes} bytes"
+                    );
+                }
+                let whole = TermIndex::new(root.clone(), String::new(), Arc::clone(&local), None)
+                    .with_small_slice_bytes(u64::MAX)
+                    .with_promote(Promote::Never);
+                let mut got = whole
+                    .similar_terms(fid("body"), &fuzzy, live)
+                    .await
+                    .expect("whole");
+                got.sort();
+                got.dedup();
+                assert_eq!(got, expected, "read whole: {target}~{edits}");
+            }
+        }
     }
 
     #[tokio::test]

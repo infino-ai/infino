@@ -21,6 +21,7 @@ mod scorers;
 mod search;
 mod sink;
 mod size;
+pub(crate) mod sloppy;
 mod staleness;
 #[cfg(test)]
 pub(crate) mod test_util;
@@ -38,6 +39,7 @@ pub(crate) use expand::{ContainsRows, LONG_S_ASCII, TermPattern};
 pub use metadata::{ColumnLengthStats, ColumnMeta, OpenOptions};
 pub(crate) use metadata::{ColumnNorms, build_lut as norm_table};
 pub use options::{Bm25SearchOptions, BoolMode};
+pub(crate) use phrase::distinct_members;
 pub(crate) use search::FetchedTermMemo;
 #[cfg(test)]
 pub(crate) use search::FetchedTermSlot;

@@ -118,7 +118,7 @@ use crate::{
     supertable::manifest::{part::ContentHash, term_range::prefix_upper_bound},
     utils::{
         bytes::{u32_le_at, u64_le_at},
-        terms::{BlockIndex, DictEntry, TermBlocks, lookup_in_block},
+        terms::{BlockIndex, DictEntry, TermBlocks, for_each_in_block, lookup_in_block},
         varint::{
             push_doc_facts, push_u64_varint, push_varint, read_doc_facts, read_u64_varint,
             read_varint,
@@ -1542,6 +1542,38 @@ impl SliceIndex {
         Some((b, at + range.start as u64..at + range.end as u64))
     }
 
+    /// The blocks that may hold a key starting with `prefix`, by number;
+    /// `None` when none can.
+    pub(crate) fn prefix_blocks(&self, prefix: &[u8]) -> Option<Range<usize>> {
+        let blocks = self.block_index();
+        let mut upper = prefix.to_vec();
+        upper.push(u8::MAX);
+        let last = blocks.block_for(&upper)?;
+        let first = blocks.block_for(prefix).unwrap_or(0);
+        Some(first..last + 1)
+    }
+
+    /// The bytes every key of block `b` starts with: those its first key
+    /// shares with the next block's, which bound its keys from above. Only
+    /// the slice's last block has no such bound, and gets nothing.
+    pub(crate) fn block_shared_prefix(&self, b: usize) -> &[u8] {
+        let blocks = self.block_index();
+        match (blocks.first_key(b), blocks.first_key(b + 1)) {
+            (Some(first), Some(next)) => {
+                let shared = first.iter().zip(next).take_while(|(a, b)| a == b).count();
+                &first[..shared]
+            }
+            _ => &[],
+        }
+    }
+
+    /// Block `b`'s byte range in the slice.
+    pub(crate) fn block_byte_range(&self, b: usize) -> Option<Range<u64>> {
+        let range = self.block_index().block_range(b)?;
+        let at = self.blocks.start;
+        Some(at + range.start as u64..at + range.end as u64)
+    }
+
     /// Block `b` of this slice, from its `bytes` once they match their
     /// crc32c. Checked once, then asked for any of its terms.
     pub(crate) fn block<'a>(
@@ -1579,25 +1611,50 @@ impl CheckedBlock<'_> {
     /// Where `key`'s run sits in the slice; `None` when the block has no such
     /// term.
     pub(crate) fn run_range(&self, key: &[u8]) -> Result<Option<Range<u64>>, TermIndexError> {
-        match lookup_in_block(self.bytes, key) {
-            None => Ok(None),
-            Some(DictEntry::Pfor {
-                metadata_offset,
-                postings_length,
-                ..
-            }) => {
-                let run = self
-                    .index
-                    .postings
-                    .start
-                    .checked_add(metadata_offset)
-                    .and_then(|start| Some(start..start.checked_add(u64::from(postings_length))?))
-                    .filter(|run| run.end <= self.index.postings.end)
-                    .ok_or_else(|| malformed("slice entry range past postings region"))?;
-                Ok(Some(run))
+        lookup_in_block(self.bytes, key)
+            .map(|entry| self.entry_run(entry))
+            .transpose()
+    }
+
+    /// Each key of the block that `wanted` takes, in order, with where its run
+    /// sits in the slice.
+    pub(crate) fn runs_where(
+        &self,
+        mut wanted: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Vec<(Vec<u8>, Range<u64>)>, TermIndexError> {
+        let mut out = Vec::new();
+        let mut failed = None;
+        for_each_in_block(self.bytes, |key, entry| {
+            if failed.is_none() && wanted(key) {
+                match self.entry_run(entry) {
+                    Ok(run) => out.push((key.to_vec(), run)),
+                    Err(e) => failed = Some(e),
+                }
             }
-            Some(_) => Err(malformed("slice entry is not a postings range")),
+        });
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(out),
         }
+    }
+
+    /// Where the run of a block's `entry` sits in the slice.
+    fn entry_run(&self, entry: DictEntry) -> Result<Range<u64>, TermIndexError> {
+        let DictEntry::Pfor {
+            metadata_offset,
+            postings_length,
+            ..
+        } = entry
+        else {
+            return Err(malformed("slice entry is not a postings range"));
+        };
+        self.index
+            .postings
+            .start
+            .checked_add(metadata_offset)
+            .and_then(|start| Some(start..start.checked_add(u64::from(postings_length))?))
+            .filter(|run| run.end <= self.index.postings.end)
+            .ok_or_else(|| malformed("slice entry range past postings region"))
     }
 }
 
@@ -1811,17 +1868,32 @@ impl<'a> Slice<'a> {
     pub(crate) fn for_each_prefix(
         &self,
         prefix: &[u8],
+        visit: impl FnMut(&[u8], Vec<Posting>) -> bool,
+    ) -> Result<(), TermIndexError> {
+        self.for_each_prefix_where(prefix, |_| true, visit)
+    }
+
+    /// [`Self::for_each_prefix`] over only the terms `wanted` takes: the
+    /// others' postings are never decoded.
+    pub(crate) fn for_each_prefix_where(
+        &self,
+        prefix: &[u8],
+        mut wanted: impl FnMut(&[u8]) -> bool,
         mut visit: impl FnMut(&[u8], Vec<Posting>) -> bool,
     ) -> Result<(), TermIndexError> {
         let mut failed: Option<TermIndexError> = None;
-        self.dict
-            .for_each_prefix(prefix, |key, value| match self.run_at(value) {
+        self.dict.for_each_prefix(prefix, |key, value| {
+            if !wanted(key) {
+                return true;
+            }
+            match self.run_at(value) {
                 Ok(run) => visit(key, run.postings),
                 Err(e) => {
                     failed = Some(e);
                     false
                 }
-            });
+            }
+        });
         match failed {
             Some(e) => Err(e),
             None => Ok(()),

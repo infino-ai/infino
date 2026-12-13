@@ -434,7 +434,7 @@ impl<'a> BlockIndex<'a> {
     }
 
     /// Block `b`'s first key.
-    fn first_key(&self, b: usize) -> Option<&'a [u8]> {
+    pub(crate) fn first_key(&self, b: usize) -> Option<&'a [u8]> {
         let (_, start) = self.entry(b)?;
         let end = match self.entry(b + 1) {
             Some((_, next)) => next,
@@ -511,6 +511,15 @@ impl<'a> BlockIndex<'a> {
             None => self.blocks_end,
         };
         (start <= end && end <= self.blocks_end).then_some(start..end)
+    }
+}
+
+/// Visit every `(key, entry)` of one block, read from that block's bytes
+/// alone, in order.
+pub(crate) fn for_each_in_block(block: &[u8], mut visit: impl FnMut(&[u8], DictEntry)) {
+    let mut cur = BlockCursor::new(block);
+    while let Some(entry) = cur.next() {
+        visit(cur.key.as_slice(), entry);
     }
 }
 

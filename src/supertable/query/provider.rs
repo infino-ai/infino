@@ -68,7 +68,12 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use datafusion::{
     catalog::{Session, TableProvider},
-    common::{ColumnStatistics, DFSchema, Statistics, runtime::SpawnedTask, stats::Precision},
+    common::{
+        ColumnStatistics, DFSchema, Statistics,
+        runtime::SpawnedTask,
+        stats::Precision,
+        tree_node::{TreeNode, TreeNodeRecursion},
+    },
     datasource::{
         listing::PartitionedFile,
         memory::MemorySourceConfig,
@@ -127,6 +132,7 @@ use crate::{
         error::FtsError,
         format::footer::DATA_PAGE_ROW_LIMIT,
         fts::{
+            fuzzy_term::FuzzyTerm,
             fuzzy_word::FuzzyWord,
             reader::{BoolMode, ContainsRows, MatchWork, QueryDict},
             tokenize::{STANDARD_TOKENIZER, Tokenizer, unique_tokens},
@@ -182,6 +188,7 @@ use crate::{
             superfile_reader::{
                 OpenTierCounts, superfile_reader_in_memory, superfile_reader_tiered,
             },
+            text_match::{FuzzyExpansions, text_match_call},
             value_count_carry::ValueCountCarry,
         },
         reader_cache::{DiskCacheStore, OpenTier, ReadIntent, SuperfileReaderCache},
@@ -203,6 +210,9 @@ pub(crate) const TABLE_NAME: &str = "supertable";
 /// 64-bit column type's entire domain (`0 ..= u64::MAX` for `UInt64`,
 /// `i64::MIN ..= i64::MAX` for `Int64`, and the same span for `Date64`
 /// / `Timestamp`). See [`spans_full_domain`].
+/// Message for a scan that needs its table's reader after the table closed.
+const TABLE_CLOSED_MSG: &str = "the table was closed while a query read it";
+
 const FULL_DOMAIN_ENDPOINT_DISTANCE: u64 = u64::MAX;
 
 /// Object-store URL *prefix* the surviving superfiles are registered under
@@ -710,6 +720,12 @@ pub(crate) struct SupertableProvider {
     /// changes, so the pushdown and the scan decide alike, even over a snapshot with statistics
     /// read in between.
     dictionary_walks: Arc<DashMap<String, bool>>,
+    /// The terms each `text_match` fuzzy word expands to over this snapshot,
+    /// by column and fuzzy word, read before a scan builds its selection (see
+    /// [`Self::prepare_fuzzies`]): what [`Self::exact_filter`] replaces the
+    /// fuzzy word with, and what a row check of the word keeps (see
+    /// [`FuzzyExpansions`]). An entry, once in, never changes.
+    fuzzy_expansions: Arc<FuzzyExpansions>,
     /// The table's value counts carried across snapshots, which the merge
     /// above brings to this snapshot. A provider built without the table's
     /// carries its own, and merges every superfile.
@@ -843,6 +859,7 @@ impl SupertableProvider {
             scalar_value_counts: Arc::new(DashMap::new()),
             value_frequencies: Arc::default(),
             dictionary_walks: Arc::default(),
+            fuzzy_expansions: Arc::default(),
             value_count_carry: Arc::default(),
             top_k: None,
             ranked: false,
@@ -1101,6 +1118,7 @@ impl SupertableProvider {
             scalar_value_counts: Arc::clone(&self.scalar_value_counts),
             value_frequencies: Arc::clone(&self.value_frequencies),
             dictionary_walks: Arc::clone(&self.dictionary_walks),
+            fuzzy_expansions: Arc::clone(&self.fuzzy_expansions),
             value_count_carry: Arc::clone(&self.value_count_carry),
             top_k: self.top_k.clone(),
             ranked: self.ranked,
@@ -1246,6 +1264,17 @@ impl SupertableProvider {
     fn exact_filter(&self, filter: &Expr, fts_cols: &HashSet<&str>) -> Option<ExactFilter> {
         let manifest = &self.manifest;
         let exact = exact_filter(filter, fts_cols, &|col| manifest.try_fts_tokenizer_for(col))?;
+        // A fuzzy word becomes the terms it expands to, once a scan has read
+        // them; before that (the pushdown's judgement) it stays a fuzzy leaf,
+        // exact all the same.
+        let exact = match exact.fuzzies().is_empty() {
+            true => exact,
+            false => {
+                let expansion =
+                    |column: &str, fuzzy: &FuzzyTerm| self.fuzzy_expansions.terms(column, fuzzy);
+                exact.clone().expand_fuzzies(&expansion).unwrap_or(exact)
+            }
+        };
         if exact
             .leaves()
             .iter()
@@ -1314,6 +1343,52 @@ impl SupertableProvider {
             .entry(column.to_owned())
             .or_insert(pays)
             .value()
+    }
+
+    /// Read the terms every `text_match` fuzzy word of `filters` expands to over
+    /// the whole table, as Lucene's fuzzy rewrite keeps them (see
+    /// [`SupertableReader::expand_fuzzy`]), into [`Self::fuzzy_expansions`], so
+    /// the selection a scan builds next reads the fuzzy word as those terms.
+    /// Each fuzzy word is read once per snapshot.
+    pub(crate) async fn prepare_fuzzies(&self, filters: &[Expr]) -> DfResult<()> {
+        let mut wanted = self.fuzzy_expansions.take_wanted();
+        for filter in filters {
+            filter.apply(|expr| {
+                if let Some(call) = text_match_call(expr) {
+                    for fuzzy in call.query.fuzzies {
+                        let key = (call.column.clone(), fuzzy);
+                        if !self.fuzzy_expansions.holds(&key) && !wanted.contains(&key) {
+                            wanted.push(key);
+                        }
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        wanted.retain(|key| !self.fuzzy_expansions.holds(key));
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let Some(reader) = self.reader() else {
+            return Err(DataFusionError::Execution(TABLE_CLOSED_MSG.to_owned()));
+        };
+        for (column, fuzzy) in wanted {
+            let terms: Vec<String> = reader
+                .expand_fuzzy(&column, &fuzzy)
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .into_iter()
+                .map(|(term, _)| term)
+                .collect();
+            self.fuzzy_expansions.insert((column, fuzzy), terms);
+        }
+        Ok(())
+    }
+
+    /// The table's fuzzy-word expansions, shared with the `text_match` calls
+    /// bound to its columns.
+    pub(crate) fn fuzzy_expansions(&self) -> Arc<FuzzyExpansions> {
+        Arc::clone(&self.fuzzy_expansions)
     }
 
     /// [`Self::exact_filter`], and whether the scan answers it exactly. A quoted
@@ -2128,6 +2203,14 @@ impl SupertableProvider {
                 text_rows.push((text, ContainsRows::default()));
                 continue;
             };
+            // A fuzzy word is read as the terms it expands to, which the scan
+            // puts in its place before any row is read (`prepare_fuzzies`).
+            if !text.query.fuzzies.is_empty() {
+                return Err(DataFusionError::Internal(format!(
+                    "text_match on {:?}: a fuzzy word reached a file unexpanded",
+                    text.column
+                )));
+            }
             let words: Vec<&str> = text.query.words.iter().map(String::as_str).collect();
             let read = reader
                 .text_rows(
@@ -2493,6 +2576,7 @@ impl SupertableProvider {
         what: &str,
         also: Vec<(String, Vec<String>)>,
     ) -> DfResult<(ExactPlan, PlanLocations)> {
+        self.prepare_fuzzies(filters).await?;
         let selection = self.exact_selection(filters)?;
         let (Some(check), true, true) = (
             selection.check,
@@ -3330,6 +3414,7 @@ impl SupertableProvider {
         if !self.answers_exactly(filters) {
             return Ok((None, HashMap::new()));
         }
+        self.prepare_fuzzies(filters).await?;
         let selection = self.exact_selection(filters)?;
         let Some(check) = selection.check.as_ref() else {
             return Ok((None, HashMap::new()));
@@ -4640,6 +4725,10 @@ impl TableProvider for SupertableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        // Fuzzy words first, those of the filters and those the statement's
+        // other `text_match` calls on this table asked for: a row check of any
+        // of them reads the terms expanded here.
+        self.prepare_fuzzies(filters).await?;
         // A plain `LIMIT k` (no filter, sort or count) reads only the first files holding `k` live
         // rows, with deletes read once so the rows it counts live are the rows the scan returns.
         let bare_limit = limit.is_some()
@@ -4887,6 +4976,7 @@ impl TableProvider for SupertableProvider {
         // (reported `Exact`: DataFusion applies them nowhere else) and the
         // ones the index only bounds.
         let fts_cols = self.fts_cols_set();
+        self.prepare_fuzzies(filters).await?;
         let ExactSelection {
             check: exact_check,
             bounded: bounded_filters,
