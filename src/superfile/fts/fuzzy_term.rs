@@ -75,8 +75,7 @@ impl FuzzyTerm {
 
     /// `term`'s edits from the target, or `None` past the bound.
     pub(crate) fn edits(&self, term: &str) -> Option<u32> {
-        let term: Vec<char> = term.chars().collect();
-        osa_within(&self.target, &term, self.max_edits)
+        FuzzyWalker::new(self).edits(term)
     }
 
     /// The weight a term `edits` away from the target scores with, Lucene's
@@ -130,41 +129,108 @@ pub(crate) fn edits_for_similarity(similarity: f64, len: usize) -> u32 {
     (((1.0 - similarity) * len as f64) as u32).min(MAX_EDITS)
 }
 
-/// The optimal string alignment distance between `a` and `b` (Levenshtein
-/// with a transposition of two adjacent characters counting as one edit),
-/// or `None` once it must pass `bound`: each row's smallest cell is a lower
-/// bound on the distance, so the walk stops as soon as one passes.
-fn osa_within(a: &[char], b: &[char], bound: u32) -> Option<u32> {
-    let bound = bound as usize;
-    if a.len().abs_diff(b.len()) > bound {
-        return None;
-    }
-    let width = b.len() + 1;
-    // Three rows: two back for a transposition, one back, and the current.
-    let mut two_back = vec![0usize; width];
-    let mut one_back: Vec<usize> = (0..width).collect();
-    let mut row = vec![0usize; width];
-    for i in 1..=a.len() {
-        row[0] = i;
-        let mut smallest = row[0];
-        for j in 1..width {
-            let substitution = usize::from(a[i - 1] != b[j - 1]);
-            let mut cell = (one_back[j] + 1)
-                .min(row[j - 1] + 1)
-                .min(one_back[j - 1] + substitution);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                cell = cell.min(two_back[j - 2] + 1);
-            }
-            row[j] = cell;
-            smallest = smallest.min(cell);
+/// A walk of terms in byte order against one fuzzy term: the optimal string
+/// alignment distance (Levenshtein with a transposition of two adjacent
+/// characters counting as one edit), one table row per character of the term
+/// walked, a term reusing the rows of the prefix it shares with the one before
+/// it, as Lucene's automaton walks a terms dictionary.
+///
+/// A row's smallest cell bounds the distance of every term the prefix so far
+/// starts: a row past the bound stops the walk, so a term a few characters
+/// into a prefix nothing extends costs those few rows, and
+/// [`Self::may_extend`] says before reading them whether any term with a
+/// prefix can match. The bound holds across a transposition, which reaches
+/// back two rows: a row's smallest cell is at most one more than the row
+/// before's, so a row past the bound follows one at the bound at least, and
+/// a transposition from that row costs one more.
+pub(crate) struct FuzzyWalker<'a> {
+    fuzzy: &'a FuzzyTerm,
+    /// The characters the rows below were computed for.
+    chars: Vec<char>,
+    /// `rows[i]`: the table row after the first `i` characters of `chars`,
+    /// one cell per prefix of the target; the last one may be past the bound,
+    /// and then no row follows it.
+    rows: Vec<Vec<u32>>,
+}
+
+impl<'a> FuzzyWalker<'a> {
+    /// A walk against `fuzzy`, with no term walked yet.
+    pub(crate) fn new(fuzzy: &'a FuzzyTerm) -> Self {
+        let first = (0..=fuzzy.target.len() as u32).collect();
+        Self {
+            fuzzy,
+            chars: Vec::new(),
+            rows: vec![first],
         }
-        if smallest > bound {
+    }
+
+    /// `term`'s edits from the target, or `None` past the bound.
+    pub(crate) fn edits(&mut self, term: &str) -> Option<u32> {
+        let term: Vec<char> = term.chars().collect();
+        if term.len().abs_diff(self.fuzzy.target.len()) > self.fuzzy.max_edits as usize {
             return None;
         }
-        (two_back, one_back, row) = (one_back, row, two_back);
+        self.walk(&term)
+            .then(|| self.last_row()[self.fuzzy.target.len()])
+            .filter(|&edits| edits <= self.fuzzy.max_edits)
     }
-    let distance = one_back[b.len()];
-    (distance <= bound).then_some(distance as u32)
+
+    /// Whether any term starting with `prefix` may be within the bound: false
+    /// only when none is.
+    pub(crate) fn may_extend(&mut self, prefix: &str) -> bool {
+        let prefix: Vec<char> = prefix.chars().collect();
+        self.walk(&prefix)
+    }
+
+    /// The rows for `term`, reusing those of the prefix it shares with the
+    /// characters walked before; whether every row is within the bound.
+    fn walk(&mut self, term: &[char]) -> bool {
+        let shared = self
+            .chars
+            .iter()
+            .zip(term)
+            .take_while(|(a, b)| a == b)
+            .count();
+        self.chars.truncate(shared);
+        self.rows.truncate(shared + 1);
+        let target = &self.fuzzy.target;
+        for &c in &term[shared..] {
+            if self.row_past_bound() {
+                return false;
+            }
+            let i = self.chars.len();
+            let one_back = &self.rows[i];
+            let mut row = Vec::with_capacity(target.len() + 1);
+            row.push(one_back[0] + 1);
+            for j in 1..=target.len() {
+                let substitution = u32::from(c != target[j - 1]);
+                let mut cell = (one_back[j] + 1)
+                    .min(row[j - 1] + 1)
+                    .min(one_back[j - 1] + substitution);
+                if i > 0 && j > 1 && c == target[j - 2] && self.chars[i - 1] == target[j - 1] {
+                    cell = cell.min(self.rows[i - 1][j - 2] + 1);
+                }
+                row.push(cell);
+            }
+            self.chars.push(c);
+            self.rows.push(row);
+        }
+        !self.row_past_bound()
+    }
+
+    /// Whether the last row's smallest cell is past the bound.
+    fn row_past_bound(&self) -> bool {
+        self.last_row()
+            .iter()
+            .min()
+            .is_some_and(|&smallest| smallest > self.fuzzy.max_edits)
+    }
+
+    fn last_row(&self) -> &[u32] {
+        self.rows
+            .last()
+            .expect("the walk always holds the first row")
+    }
 }
 
 #[cfg(test)]
@@ -300,18 +366,55 @@ mod tests {
     }
 
     proptest! {
-        /// The bounded walk agrees with the full table: the distance where it
-        /// is within the bound, `None` past it.
+        /// The walk agrees with the full table term by term, whatever came
+        /// before: the distance where it is within the bound, `None` past it.
         #[test]
-        fn bounded_distance_agrees_with_the_full_table(
-            a in "[abc]{0,7}",
-            b in "[abc]{0,7}",
+        fn the_walk_agrees_with_the_full_table(
+            target in "[abc]{0,7}",
+            mut terms in prop::collection::vec("[abc]{0,7}", 1..12),
+            bound in 0u32..=MAX_EDITS,
+            sorted in any::<bool>(),
+        ) {
+            if sorted {
+                terms.sort();
+            }
+            let fuzzy = FuzzyTerm::new(&target, bound);
+            let t: Vec<char> = target.chars().collect();
+            let mut walker = FuzzyWalker::new(&fuzzy);
+            for term in &terms {
+                let full = osa(&t, &term.chars().collect::<Vec<_>>());
+                prop_assert_eq!(
+                    walker.edits(term),
+                    (full <= bound as usize).then_some(full as u32),
+                    "{} against {}", term, target
+                );
+            }
+        }
+
+        /// A prefix the walk says nothing extends starts no term within the
+        /// bound: tried on every term of up to three more characters.
+        #[test]
+        fn a_prefix_ruled_out_extends_to_no_match(
+            target in "[abc]{0,6}",
+            prefix in "[abc]{0,6}",
             bound in 0u32..=MAX_EDITS,
         ) {
-            let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-            let full = osa(&a, &b);
-            let got = osa_within(&a, &b, bound);
-            prop_assert_eq!(got, (full <= bound as usize).then_some(full as u32));
+            let fuzzy = FuzzyTerm::new(&target, bound);
+            if FuzzyWalker::new(&fuzzy).may_extend(&prefix) {
+                return Ok(());
+            }
+            let mut tails = vec![String::new()];
+            for _ in 0..3 {
+                let longer: Vec<String> = tails
+                    .iter()
+                    .flat_map(|t| ['a', 'b', 'c'].map(|c| format!("{t}{c}")))
+                    .collect();
+                tails.extend(longer);
+            }
+            for tail in tails {
+                let term = format!("{prefix}{tail}");
+                prop_assert_eq!(fuzzy.edits(&term), None, "{} against {}", term, target);
+            }
         }
     }
 }
