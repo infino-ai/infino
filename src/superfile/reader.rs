@@ -2138,8 +2138,14 @@ impl SuperfileReader {
             return Ok(None);
         };
         // Never more than the column holds: `k` sizes the buffer below, and a
-        // caller's `k` can be any size.
-        let k = k.min(usize::try_from(indexed.n_values()).unwrap_or(usize::MAX));
+        // caller's `k` can be any size. Nor more than the rows `skip` leaves,
+        // so a walk that has found every one of them stops there rather than
+        // reading on to the interval's far end.
+        let skipped =
+            u32::try_from(self.n_docs()).map_or(skip.len(), |rows| skip.range_cardinality(..rows));
+        let k = k
+            .min(usize::try_from(indexed.n_values()).unwrap_or(usize::MAX))
+            .min(usize::try_from(self.n_docs().saturating_sub(skipped)).unwrap_or(usize::MAX));
         let blocks = indexed.blocks_in(lo, hi);
         let mut out = Vec::with_capacity(k);
         // Each block a descending walk read, by index, for the tie re-read

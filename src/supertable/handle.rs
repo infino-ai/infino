@@ -10631,7 +10631,7 @@ mod tests {
         }
     }
 
-    /// Rows of distinct words in [`an_open_does_not_wait_for_the_block_indexes_it_reads_ahead`]:
+    /// Rows of distinct words in [`an_open_waits_for_the_block_indexes_it_reads_ahead`]:
     /// enough to make a term index slice too large to be read whole, so its block index is read
     /// ahead.
     const RANGED_SLICE_ROWS: usize = 40_000;
