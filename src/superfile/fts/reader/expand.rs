@@ -32,7 +32,7 @@ use crate::{
         error::FtsError,
         format::{self, checksum::crc32c},
         fts::{
-            fuzzy_term::FuzzyTerm,
+            fuzzy_term::{FuzzyTerm, FuzzyWalker},
             fuzzy_word::FuzzyWord,
             posting::BLOCK_LEN,
             tokenize::{Phrase, SPLIT_BY_NON_ALPHA_TOKENIZER, STANDARD_TOKENIZER, is_cut_length},
@@ -616,9 +616,12 @@ impl FtsReader {
             )
             .await?;
         let terms = expanded.pop().flatten().unwrap_or_default();
+        // The walk's matches arrive in key order, so one walker shares each
+        // term's rows with the next.
+        let mut walker = FuzzyWalker::new(fuzzy);
         Ok(terms
             .into_iter()
-            .filter_map(|term| fuzzy.edits(&term).map(|edits| (term, edits)))
+            .filter_map(|term| walker.edits(&term).map(|edits| (term, edits)))
             .collect())
     }
 

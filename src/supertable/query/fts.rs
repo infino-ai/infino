@@ -1354,13 +1354,15 @@ struct ScoredClauses {
 /// terms, with their boosts. Within one fuzzy term every expansion takes the
 /// largest document count among them, so the smallest idf (`blended`), and
 /// scores `blended × boost`; the expansions a document holds add up. A term
-/// the query also names on its own adds that score to its own.
+/// the query also names on its own adds that score to its own, once however
+/// often the query names the term.
 #[derive(Debug, Default)]
 struct FuzzyWeights {
     /// Each fuzzy term's kept expansions and their boosts.
     groups: Vec<Vec<(String, f32)>>,
-    /// The terms the query names on its own, outside any fuzzy term.
-    plain: HashSet<String>,
+    /// The terms the query names on its own, outside any fuzzy term, each
+    /// with how many times it names them.
+    plain: HashMap<String, usize>,
 }
 
 impl FuzzyWeights {
@@ -1368,9 +1370,22 @@ impl FuzzyWeights {
         self.groups.is_empty()
     }
 
+    /// How a query's shoulds combine when nothing is required: under `mode`,
+    /// unless they hold fuzzy expansions, which are any-of. A fuzzy term under
+    /// `And` is required and stands alone (beside negations only), so its
+    /// expansions are then the only shoulds.
+    fn should_mode(&self, mode: BoolMode) -> BoolMode {
+        match self.is_empty() {
+            true => mode,
+            false => BoolMode::Or,
+        }
+    }
+
     /// `idf` with each fuzzy expansion's weight in place of its idf: its
     /// fuzzy terms' `blended × boost`, plus its own idf where the query also
-    /// names it on its own.
+    /// names it on its own. The kernels score a term the query names `n` times
+    /// `n` times its weight, so the fuzzy part is split over the `n`: the
+    /// clauses add up as Lucene sums them, `n × own + fuzzy`.
     fn reweigh(&self, idf: HashMap<String, f32>) -> HashMap<String, f32> {
         if self.is_empty() {
             return idf;
@@ -1390,11 +1405,11 @@ impl FuzzyWeights {
         }
         let mut out = idf.clone();
         for (term, weight) in weights {
-            let own = match self.plain.contains(term) {
-                true => idf.get(term).copied().unwrap_or(0.0),
-                false => 0.0,
+            let weight = match self.plain.get(term) {
+                Some(&named) => idf.get(term).copied().unwrap_or(0.0) + weight / named as f32,
+                None => weight,
             };
-            out.insert(term.to_owned(), own + weight);
+            out.insert(term.to_owned(), weight);
         }
         out
     }
@@ -1633,7 +1648,7 @@ impl SupertableReader {
             .await?
         {
             Some(fuzzy) => fuzzy,
-            // A required fuzzy term with no expansion matches nothing.
+            // A fuzzy term with no expansion, standing alone, matches nothing.
             None => return Ok((Vec::new(), 0)),
         };
         let has_musts = !musts.is_empty() || !must_phrases.is_empty();
@@ -1662,7 +1677,12 @@ impl SupertableReader {
         // must exists, since they only affect scores.
         let prune_leaf = match has_musts {
             true => presence_leaf(&column_owned, &musts, &must_phrases, BoolMode::And),
-            false => presence_leaf(&column_owned, &shoulds, &should_phrases, mode),
+            false => presence_leaf(
+                &column_owned,
+                &shoulds,
+                &should_phrases,
+                fuzzy.should_mode(mode),
+            ),
         };
         let kept = self.select_scored(column, &prune_leaf, scope).await?;
         self.bm25_search_clauses(
@@ -1691,8 +1711,13 @@ impl SupertableReader {
     /// into its clauses, as Lucene's fuzzy rewrite does: a should or required
     /// fuzzy term's kept expansions join `shoulds` (a term already named once),
     /// a negated one's join `negatives`. Returns how the expansions score, or
-    /// `None` when a required fuzzy term has no expansion, so the query
-    /// matches nothing.
+    /// `None` when the query matches nothing: a required fuzzy term has no
+    /// expansion, or the query's only positive clauses are fuzzy terms and
+    /// none has one.
+    ///
+    /// The expansions of one fuzzy term are alternatives, so the shoulds they
+    /// join are matched as a union whatever the query's mode (see
+    /// [`FuzzyWeights::should_mode`]).
     ///
     /// A required fuzzy term asks for any one of its expansions. The kernels
     /// take each required term as required on its own, so a required fuzzy
@@ -1728,7 +1753,14 @@ impl SupertableReader {
                 REQUIRED_FUZZY_BESIDE_CLAUSES_MSG.to_owned(),
             ));
         }
-        let plain: HashSet<String> = musts.iter().chain(shoulds.iter()).cloned().collect();
+        let mut plain: HashMap<String, usize> = HashMap::new();
+        for term in musts.iter().chain(shoulds.iter()) {
+            *plain.entry(term.clone()).or_default() += 1;
+        }
+        let positive_before = !musts.is_empty()
+            || !must_phrases.is_empty()
+            || !shoulds.is_empty()
+            || !should_phrases.is_empty();
         let phrase_words: HashSet<&str> = must_phrases
             .iter()
             .chain(should_phrases)
@@ -1747,11 +1779,17 @@ impl SupertableReader {
                 return Err(QueryError::InvalidQuery(FUZZY_PHRASE_WORD_MSG.to_owned()));
             }
             for (term, _) in &kept {
-                if !plain.contains(term) && !shoulds.contains(term) {
+                if !plain.contains_key(term) && !shoulds.contains(term) {
                     shoulds.push(term.clone());
                 }
             }
             groups.push(kept);
+        }
+        // Positive fuzzy terms, none of which expanded, beside nothing else
+        // positive: the query matches nothing, as a lone fuzzy term with no
+        // expansion does, rather than reading as negations alone.
+        if !positive_before && !groups.is_empty() && groups.iter().all(Vec::is_empty) {
+            return Ok(None);
         }
         for fuzzy in &fuzzies.negative {
             for (term, _) in self.expand_fuzzy(column, fuzzy).await? {
@@ -3874,11 +3912,11 @@ impl SupertableReader {
                 &should_phrases,
             )
             .await?;
-        if expanded.is_none() {
-            // A required fuzzy term with no expansion matches nothing.
+        let Some(fuzzy) = expanded else {
+            // A fuzzy term with no expansion, standing alone, matches nothing.
             let negs = UnrankedNegatives::default();
             return Ok((UnrankedMatchSet::default(), negs, Vec::new()));
-        }
+        };
         let negs = UnrankedNegatives {
             terms: negatives,
             phrases: negative_phrases,
@@ -3905,7 +3943,7 @@ impl SupertableReader {
             false => UnrankedMatchSet {
                 terms: shoulds,
                 phrases: should_phrases,
-                mode,
+                mode: fuzzy.should_mode(mode),
             },
         };
         let manifest = self.manifest();
@@ -6177,7 +6215,7 @@ mod tests {
 
     use super::{
         BoolMode, CHECKED_UNIT_GROWTH, CHECKED_UNIT_MAX_ROWS, FEW_NORMS_MAX_DOCS, FanOut,
-        LocatedTerms, SharedTopK, SuperfileHit, SupertableReader, build_work_units,
+        FuzzyWeights, LocatedTerms, SharedTopK, SuperfileHit, SupertableReader, build_work_units,
         ceilings_at_table_avgdl, fanout_for, next_checked_want, walk_dict,
     };
     use crate::{
@@ -7268,6 +7306,49 @@ mod tests {
     /// terms are the target and the lowest variants in byte order, whichever
     /// superfile holds them; ranked search and unranked `token_match` both
     /// match exactly those rows, on either path.
+    /// Idf of the fuzzy-weight test's expansions: unequal, so the blend's
+    /// choice shows.
+    const NEAR_IDF: f32 = 1.0;
+    const FAR_IDF: f32 = 3.0;
+    /// Boost of the farther expansion in the fuzzy-weight test.
+    const FAR_BOOST: f32 = 0.5;
+    /// Times the fuzzy-weight test's query names the nearer expansion itself.
+    const NEAR_NAMED: usize = 2;
+
+    /// A fuzzy term's expansions share the smallest idf among them (the
+    /// largest document count, as Lucene's blended rewrite takes it), each
+    /// times its boost; a term the query also names on its own keeps its idf
+    /// for each naming and adds the fuzzy weight once over them all.
+    #[test]
+    fn fuzzy_weights_blend_at_the_smallest_idf_and_add_the_word_once() {
+        let idf: HashMap<String, f32> = [("near", NEAR_IDF), ("far", FAR_IDF)]
+            .into_iter()
+            .map(|(t, w)| (t.to_owned(), w))
+            .collect();
+        let groups = vec![vec![
+            ("near".to_owned(), 1.0),
+            ("far".to_owned(), FAR_BOOST),
+        ]];
+        let alone = FuzzyWeights {
+            groups: groups.clone(),
+            plain: HashMap::new(),
+        }
+        .reweigh(idf.clone());
+        assert_eq!(alone["near"], NEAR_IDF);
+        assert_eq!(alone["far"], NEAR_IDF * FAR_BOOST);
+        let named = FuzzyWeights {
+            groups,
+            plain: [("near".to_owned(), NEAR_NAMED)].into_iter().collect(),
+        }
+        .reweigh(idf);
+        // The kernels score the named term NEAR_NAMED times this weight.
+        assert_eq!(
+            named["near"] * NEAR_NAMED as f32,
+            NEAR_NAMED as f32 * NEAR_IDF + NEAR_IDF
+        );
+        assert_eq!(named["far"], NEAR_IDF * FAR_BOOST);
+    }
+
     #[test]
     fn a_fuzzy_term_keeps_the_table_wide_top_terms_on_either_path() {
         let target = "abcde";

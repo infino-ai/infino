@@ -204,8 +204,9 @@ impl SloppyMatcher {
     }
 
     /// After walker `w` moved, advance whichever of two repeats of its term
-    /// share a document position, the one with the smaller offset, until no
-    /// two do; `false` when one runs out. Lucene's `advanceRpts`. The queue
+    /// share a document position, the one with the smaller phrase position
+    /// (so the larger offset, since the two share position + offset), until
+    /// no two do; `false` when one runs out. Lucene's `advanceRpts`. The queue
     /// here is scanned, not a heap, so a queued walker that moves needs no
     /// re-queueing.
     fn part_repeats<'a>(&mut self, mut w: usize, positions: &impl Fn(usize) -> &'a [u32]) -> bool {
@@ -281,6 +282,39 @@ mod tests {
     const MAX_SLOP: u32 = 4;
     /// Tolerance on a summed sloppy frequency.
     const FREQ_TOLERANCE: f32 = 1e-5;
+
+    /// Sloppy phrases repeating a term, with the frequency Lucene 10.6.1's
+    /// sloppy matcher gives each in its document (`phraseFreq` in its score
+    /// explanation): document, phrase, slop, frequency.
+    const LUCENE_REPEATED_TERM_FREQS: [(&str, &str, u32, f32); 8] = [
+        ("a a a", "a a", 1, 2.0),
+        ("a a a a", "a a", 1, 3.0),
+        ("a b a a", "a b a", 2, 4.0 / 3.0),
+        ("a a a b", "a a b", 1, 1.5),
+        ("b a b b a", "a b a b", 3, 7.0 / 12.0),
+        ("a b a b a", "a b a b", 2, 4.0 / 3.0),
+        ("a b a b a", "a b a", 1, 2.0),
+        ("a a b a", "a a b", 2, 4.0 / 3.0),
+    ];
+
+    /// A phrase repeating a term matches as Lucene's sloppy matcher matches
+    /// it, which of two colliding repeats it advances included: checked
+    /// against the frequencies Lucene gives, not against this matcher.
+    #[test]
+    fn repeated_terms_match_with_lucene_s_frequencies() {
+        let ids = |text: &str| -> Vec<usize> {
+            text.split(' ')
+                .map(|w| usize::from(w.as_bytes()[0] - b'a'))
+                .collect()
+        };
+        for (doc, phrase, slop, want) in LUCENE_REPEATED_TERM_FREQS {
+            let (_, freq) = run(&ids(doc), &ids(phrase), slop, false).expect(doc);
+            assert!(
+                (freq - want).abs() < FREQ_TOLERANCE,
+                "\"{phrase}\"~{slop} in \"{doc}\": {freq}, Lucene {want}"
+            );
+        }
+    }
 
     /// Match a phrase of `terms` (offsets `0..n`) in `doc`, whose words are
     /// term ids: `None` when the document lacks a term.

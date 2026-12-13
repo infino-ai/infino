@@ -2779,52 +2779,71 @@ mod tests {
             match d % 11 {
                 0 => "movement the movement",
                 3 => "the people movement",
+                5 => "movement the movement the movement the",
                 7 => "movement filler filler the",
                 _ => "people of the town",
             }
             .to_string()
         }));
         let norms = r.columns[0].dl_norm_k1();
-        let phrases = vec![phrase(&["the", "movement"])[0].clone().with_slop(2)];
-        let mut pc = phrase_atom(&r, &phrases[0], CursorUse::Score).await;
-        let mut matched = 0usize;
-        while !pc.is_exhausted() {
-            let d = pc.current_doc_id();
-            let score = pc.score_current(norms.get(d));
+        // Distinct words, and a phrase repeating one: its bounds count the
+        // repeated word once per position it holds.
+        for words in [
+            &["the", "movement"][..],
+            &["movement", "the", "movement"][..],
+        ] {
+            let phrases = vec![phrase(words)[0].clone().with_slop(2)];
+            let mut pc = phrase_atom(&r, &phrases[0], CursorUse::Score).await;
+            // Over every document, the block bound is the term bound: both sum
+            // the members' bounds over the phrase's positions.
+            let whole = pc.block_max_in_range(0, N_DOCS - 1);
             assert!(
-                score <= pc.term_max_bm25 + 1e-6,
-                "doc {d}: {score} over the term bound {}",
+                (whole - pc.term_max_bm25).abs() <= 1e-4 * pc.term_max_bm25,
+                "{words:?}: block bound {whole} over every document, term bound {}",
                 pc.term_max_bm25
             );
-            let block = pc.block_max_in_range(d, d);
-            assert!(
-                score <= block + 1e-6,
-                "doc {d}: {score} over the block bound {block}"
-            );
-            matched += 1;
-            pc.seek_match(d + 1, f32::NEG_INFINITY, Some(norms))
-                .expect("seek");
-        }
-        assert!(matched > 0);
-        let clauses = || ClauseLists {
-            should_phrases: &phrases,
-            ..ClauseLists::default()
-        };
-        let mut all = r
-            .search_excluding("title", clauses(), N_DOCS as usize + 1, f32::NEG_INFINITY)
-            .await
-            .expect("unpruned");
-        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        assert_eq!(all.len(), matched);
-        for k in [1usize, 5, 20, 100] {
-            let pruned = r
-                .search_excluding("title", clauses(), k, f32::NEG_INFINITY)
+            let mut matched = 0usize;
+            while !pc.is_exhausted() {
+                let d = pc.current_doc_id();
+                let score = pc.score_current(norms.get(d));
+                assert!(
+                    score <= pc.term_max_bm25 + 1e-6,
+                    "{words:?} doc {d}: {score} over the term bound {}",
+                    pc.term_max_bm25
+                );
+                let block = pc.block_max_in_range(d, d);
+                assert!(
+                    score <= block + 1e-6,
+                    "{words:?} doc {d}: {score} over the block bound {block}"
+                );
+                matched += 1;
+                pc.seek_match(d + 1, f32::NEG_INFINITY, Some(norms))
+                    .expect("seek");
+            }
+            assert!(matched > 0, "{words:?}");
+            let clauses = || ClauseLists {
+                should_phrases: &phrases,
+                ..ClauseLists::default()
+            };
+            let mut all = r
+                .search_excluding("title", clauses(), N_DOCS as usize + 1, f32::NEG_INFINITY)
                 .await
-                .expect("pruned");
-            assert_eq!(pruned.len(), k, "k={k}");
-            for (i, ((dp, sp), (da, sa))) in pruned.iter().zip(&all).enumerate() {
-                assert_eq!(dp, da, "doc k={k} rank {i}");
-                assert!((sp - sa).abs() < 1e-4, "score k={k} rank {i}: {sp} vs {sa}");
+                .expect("unpruned");
+            all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            assert_eq!(all.len(), matched, "{words:?}");
+            for k in [1usize, 5, 20, 100] {
+                let pruned = r
+                    .search_excluding("title", clauses(), k, f32::NEG_INFINITY)
+                    .await
+                    .expect("pruned");
+                assert_eq!(pruned.len(), k, "{words:?} k={k}");
+                for (i, ((dp, sp), (da, sa))) in pruned.iter().zip(&all).enumerate() {
+                    assert_eq!(dp, da, "{words:?} doc k={k} rank {i}");
+                    assert!(
+                        (sp - sa).abs() < 1e-4,
+                        "{words:?} score k={k} rank {i}: {sp} vs {sa}"
+                    );
+                }
             }
         }
     }

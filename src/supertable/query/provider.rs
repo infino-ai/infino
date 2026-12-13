@@ -188,7 +188,7 @@ use crate::{
             superfile_reader::{
                 OpenTierCounts, superfile_reader_in_memory, superfile_reader_tiered,
             },
-            text_match::text_match_call,
+            text_match::{FuzzyExpansions, text_match_call},
             value_count_carry::ValueCountCarry,
         },
         reader_cache::{DiskCacheStore, OpenTier, ReadIntent, SuperfileReaderCache},
@@ -723,8 +723,9 @@ pub(crate) struct SupertableProvider {
     /// The terms each `text_match` fuzzy word expands to over this snapshot,
     /// by column and fuzzy word, read before a scan builds its selection (see
     /// [`Self::prepare_fuzzies`]): what [`Self::exact_filter`] replaces the
-    /// fuzzy word with. An entry, once in, never changes.
-    fuzzy_expansions: Arc<DashMap<(String, FuzzyTerm), Vec<String>>>,
+    /// fuzzy word with, and what a row check of the word keeps (see
+    /// [`FuzzyExpansions`]). An entry, once in, never changes.
+    fuzzy_expansions: Arc<FuzzyExpansions>,
     /// The table's value counts carried across snapshots, which the merge
     /// above brings to this snapshot. A provider built without the table's
     /// carries its own, and merges every superfile.
@@ -1269,10 +1270,8 @@ impl SupertableProvider {
         let exact = match exact.fuzzies().is_empty() {
             true => exact,
             false => {
-                let expansion = |column: &str, fuzzy: &FuzzyTerm| {
-                    let key = (column.to_owned(), fuzzy.clone());
-                    self.fuzzy_expansions.get(&key).map(|terms| terms.clone())
-                };
+                let expansion =
+                    |column: &str, fuzzy: &FuzzyTerm| self.fuzzy_expansions.terms(column, fuzzy);
                 exact.clone().expand_fuzzies(&expansion).unwrap_or(exact)
             }
         };
@@ -1352,13 +1351,13 @@ impl SupertableProvider {
     /// the selection a scan builds next reads the fuzzy word as those terms.
     /// Each fuzzy word is read once per snapshot.
     pub(crate) async fn prepare_fuzzies(&self, filters: &[Expr]) -> DfResult<()> {
-        let mut wanted: Vec<(String, FuzzyTerm)> = Vec::new();
+        let mut wanted = self.fuzzy_expansions.take_wanted();
         for filter in filters {
             filter.apply(|expr| {
                 if let Some(call) = text_match_call(expr) {
                     for fuzzy in call.query.fuzzies {
                         let key = (call.column.clone(), fuzzy);
-                        if !self.fuzzy_expansions.contains_key(&key) && !wanted.contains(&key) {
+                        if !self.fuzzy_expansions.holds(&key) && !wanted.contains(&key) {
                             wanted.push(key);
                         }
                     }
@@ -1366,6 +1365,7 @@ impl SupertableProvider {
                 Ok(TreeNodeRecursion::Continue)
             })?;
         }
+        wanted.retain(|key| !self.fuzzy_expansions.holds(key));
         if wanted.is_empty() {
             return Ok(());
         }
@@ -1383,6 +1383,12 @@ impl SupertableProvider {
             self.fuzzy_expansions.insert((column, fuzzy), terms);
         }
         Ok(())
+    }
+
+    /// The table's fuzzy-word expansions, shared with the `text_match` calls
+    /// bound to its columns.
+    pub(crate) fn fuzzy_expansions(&self) -> Arc<FuzzyExpansions> {
+        Arc::clone(&self.fuzzy_expansions)
     }
 
     /// [`Self::exact_filter`], and whether the scan answers it exactly. A quoted
@@ -4719,6 +4725,10 @@ impl TableProvider for SupertableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        // Fuzzy words first, those of the filters and those the statement's
+        // other `text_match` calls on this table asked for: a row check of any
+        // of them reads the terms expanded here.
+        self.prepare_fuzzies(filters).await?;
         // A plain `LIMIT k` (no filter, sort or count) reads only the first files holding `k` live
         // rows, with deletes read once so the rows it counts live are the rows the scan returns.
         let bare_limit = limit.is_some()

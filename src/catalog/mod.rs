@@ -2706,6 +2706,7 @@ mod tests {
         collections::{BTreeMap, BTreeSet, HashSet},
         fs,
         path::{Path, PathBuf},
+        slice,
         sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc},
         thread,
         time::{Duration, Instant},
@@ -2742,7 +2743,7 @@ mod tests {
         FieldClause, FieldPatch, Metric, OptimizeOptions, SchemaPatch, Stemmer, Stopwords,
         catalog::manifest::CATALOG_PATH,
         runtime_metrics::{io::UriClass, op_stats::with_op_stats},
-        superfile::fts::tokenize::MAX_TOKEN_CHARS,
+        superfile::fts::{fuzzy_term::MAX_EXPANSIONS, tokenize::MAX_TOKEN_CHARS},
         supertable::{
             manifest::{
                 commit::{MANIFEST_PARTS_DIR, POINTER_PATH},
@@ -6715,6 +6716,223 @@ mod tests {
             "expands to a phrase word"
         );
         assert!(search("zzzzzzzz~1").expect("no expansion").is_empty());
+        // A should fuzzy term with no expansion beside a negation matches
+        // nothing, as it does alone or required; it is not a negation-only
+        // query, on either path.
+        assert!(
+            search("zzzzzzzz~1 -open")
+                .expect("no expansion, negated word")
+                .is_empty()
+        );
+        let unranked = table
+            .token_match("body", "zzzzzzzz~1 -open", BoolMode::Or, Some(&["id"]))
+            .expect("unranked, no expansion, negated word");
+        assert_eq!(unranked.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        // The word beside its own fuzzy form adds as Lucene sums the clauses:
+        // each naming of the word once, the fuzzy clause once. Here every
+        // expansion's document count is at most the word's, so the fuzzy clause
+        // scores the word as the word alone does.
+        let alone = score_of(&search("connection").expect("alone"), "connection");
+        for (named, query) in [
+            (1.0, "connection connection~1"),
+            (2.0, "connection connection connection~1"),
+        ] {
+            let got = score_of(&search(query).expect(query), "connection");
+            assert!(
+                close(got, (named + 1.0) * alone),
+                "{query}: {got} vs {alone}"
+            );
+        }
+    }
+
+    /// Bodies of the fuzzy-term tests' tables, by file: each file one append;
+    /// with `range_id`, `id` is range indexed too, so an `ORDER BY id LIMIT`
+    /// walks it.
+    fn fuzzy_test_table(conn: &Connection, files: &[Vec<String>], range_id: bool) -> Supertable {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let spec = IndexSpec::new().fts(
+            FtsField::new("body")
+                .analyzer("split_by_non_alpha")
+                .positions(true),
+        );
+        let spec = match range_id {
+            true => spec.range("id"),
+            false => spec,
+        };
+        let table = conn
+            .create_table("logs", Arc::clone(&schema), spec)
+            .expect("create");
+        let mut next = 0_i64;
+        for bodies in files {
+            let ids: Vec<i64> = (next..next + bodies.len() as i64).collect();
+            next += bodies.len() as i64;
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(LargeStringArray::from(bodies.clone())),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        table
+    }
+
+    /// The `id`s of `batches`, sorted.
+    fn sorted_ids(batches: &[RecordBatch]) -> Vec<i64> {
+        let mut ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// A lone fuzzy term under `And` asks for any of its expansions, ranked
+    /// and unranked, whether the rows holding them are in one file or two.
+    #[test]
+    fn a_fuzzy_term_under_and_matches_any_of_its_expansions() {
+        for files in [
+            vec![
+                vec!["connection".to_owned()],
+                vec!["connections".to_owned()],
+            ],
+            vec![vec!["connection".to_owned(), "connections".to_owned()]],
+        ] {
+            let (conn, _dir) = storage_conn();
+            let table = fuzzy_test_table(&conn, &files, false);
+            let ranked = table
+                .bm25_search(
+                    "body",
+                    "connection~1",
+                    10,
+                    Bm25SearchOptions::new().with_mode(BoolMode::And),
+                    Some(&["id"]),
+                )
+                .expect("ranked");
+            assert_eq!(sorted_ids(&ranked), [0, 1], "ranked, {files:?}");
+            let unranked = table
+                .token_match("body", "connection~1", BoolMode::And, Some(&["id"]))
+                .expect("unranked");
+            assert_eq!(sorted_ids(&unranked), [0, 1], "unranked, {files:?}");
+        }
+    }
+
+    /// Rows of each body in the boost-floor test.
+    const BOOST_FLOOR_ROWS: usize = 100;
+
+    /// An expansion as many edits away as the shorter of it and the target is
+    /// long has no positive boost, and is not kept: `it~` (two edits) does not
+    /// match the term `a`, so a row holding `a` beside `it` scores as `it`
+    /// alone would, and one holding only `a` is not a hit.
+    #[test]
+    fn a_fuzzy_expansion_with_no_positive_boost_is_not_kept() {
+        let (conn, _dir) = storage_conn();
+        let bodies: Vec<String> = ["it", "it a", "a"]
+            .iter()
+            .flat_map(|body| (0..BOOST_FLOOR_ROWS).map(|_| (*body).to_owned()))
+            .collect();
+        let table = fuzzy_test_table(&conn, slice::from_ref(&bodies), false);
+        let hits = table
+            .bm25_search(
+                "body",
+                "it~",
+                bodies.len(),
+                Bm25SearchOptions::new(),
+                Some(&["id", "score"]),
+            )
+            .expect("every hit");
+        let mut kept = BTreeSet::new();
+        for batch in &hits {
+            let ids = batch.column(0).as_primitive::<Int64Type>();
+            let scores = batch.column(1).as_primitive::<Float32Type>();
+            for i in 0..batch.num_rows() {
+                assert!(
+                    scores.value(i) > 0.0,
+                    "row {}: {}",
+                    ids.value(i),
+                    scores.value(i)
+                );
+                kept.insert(bodies[ids.value(i) as usize].clone());
+            }
+        }
+        assert_eq!(kept, ["it", "it a"].into_iter().map(String::from).collect());
+        let top = table
+            .bm25_search("body", "it~", 5, Bm25SearchOptions::new(), Some(&["id"]))
+            .expect("top 5");
+        assert_eq!(top.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+    }
+
+    /// A fuzzy word checked on rows (`NOT`, or beside a conjunct the index
+    /// does not answer) keeps the terms the index reads it as, Lucene's top
+    /// 50 over the table, so every row matches the predicate or its negation.
+    #[test]
+    fn a_fuzzy_word_checked_on_rows_keeps_the_index_s_terms() {
+        let (conn, _dir) = storage_conn();
+        let target = "abcde";
+        let mut bodies = vec![target.to_owned(), "other".to_owned()];
+        for at in 0..target.len() {
+            for c in 'a'..='z' {
+                let mut chars: Vec<char> = target.chars().collect();
+                if chars[at] != c {
+                    chars[at] = c;
+                    bodies.push(chars.into_iter().collect());
+                }
+            }
+        }
+        let table = fuzzy_test_table(&conn, slice::from_ref(&bodies), false);
+        drop(table);
+        let count = |sql: &str| count_and_filtered(&conn, sql).0;
+        let matched = count("SELECT count(*) FROM logs WHERE text_match(body, 'abcde~1')");
+        assert_eq!(matched, MAX_EXPANSIONS as i64);
+        for filter in [
+            "NOT text_match(body, 'abcde~1')",
+            "id >= 0 AND NOT text_match(body, 'abcde~1')",
+        ] {
+            assert_eq!(
+                count(&format!("SELECT count(*) FROM logs WHERE {filter}")),
+                bodies.len() as i64 - matched,
+                "{filter}"
+            );
+        }
+        assert_eq!(
+            count("SELECT count(*) FROM logs WHERE id >= 0 AND text_match(body, 'abcde~1')"),
+            matched
+        );
+    }
+
+    /// Rows of each file in the sorted fuzzy test.
+    const SORTED_FUZZY_ROWS: usize = 20;
+    /// Rows the sorted fuzzy test asks for.
+    const SORTED_FUZZY_LIMIT: usize = 5;
+
+    /// An `ORDER BY ... LIMIT` over a `text_match` holding a fuzzy word reads
+    /// the files holding the word's expansions, though the term index counts
+    /// none of the query's plain words there.
+    #[test]
+    fn a_sorted_scan_reads_the_files_a_fuzzy_word_matches_in() {
+        let (conn, _dir) = storage_conn();
+        let refused: Vec<String> = (0..SORTED_FUZZY_ROWS)
+            .map(|_| "refused".to_owned())
+            .collect();
+        let fuzzy: Vec<String> = (0..SORTED_FUZZY_ROWS)
+            .map(|_| "conection".to_owned())
+            .collect();
+        let table = fuzzy_test_table(&conn, &[refused, fuzzy], true);
+        drop(table);
+        let sql = format!(
+            "SELECT id FROM logs WHERE text_match(body, 'connection~1 refused') \
+             ORDER BY id DESC NULLS LAST LIMIT {SORTED_FUZZY_LIMIT}"
+        );
+        let mut ids = sorted_ids(&conn.query_sql(&sql).expect("sorted"));
+        ids.reverse();
+        let last = 2 * SORTED_FUZZY_ROWS as i64 - 1;
+        let expected: Vec<i64> = (0..SORTED_FUZZY_LIMIT as i64).map(|i| last - i).collect();
+        assert_eq!(ids, expected);
     }
 
     /// A fuzzy word in `text_match` (`connection~1`) selects and counts the rows

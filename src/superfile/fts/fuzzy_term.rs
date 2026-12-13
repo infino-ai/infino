@@ -91,6 +91,11 @@ impl FuzzyTerm {
     /// The terms Lucene's rewrite keeps from `candidates` (each with its
     /// edits): the [`MAX_EXPANSIONS`] highest boosts, a tie keeping the
     /// lower term. Returned with their boosts, highest first.
+    ///
+    /// A term at least as many edits away as the shorter of it and the target
+    /// has, `a` for `it~2`, has a boost of 0 or less. It is dropped before the
+    /// cut: it would score nothing, or less than nothing, and Lucene refuses a
+    /// negative boost.
     pub(crate) fn top_terms(
         &self,
         candidates: impl IntoIterator<Item = (String, u32)>,
@@ -101,6 +106,7 @@ impl FuzzyTerm {
                 let boost = self.boost(&term, edits);
                 (term, boost)
             })
+            .filter(|(_, boost)| *boost > 0.0)
             .collect();
         scored.sort_by(|a, b| {
             b.1.total_cmp(&a.1)
@@ -330,6 +336,10 @@ mod tests {
         assert!((f.boost("connections", 1) - 0.9).abs() < BOOST_TOLERANCE);
     }
 
+    /// Terms Lucene's `FuzzyQuery` keeps by default
+    /// (`defaultMaxExpansions`), written out so the cap is pinned to it.
+    const LUCENE_DEFAULT_MAX_EXPANSIONS: usize = 50;
+
     #[test]
     fn top_terms_keep_the_highest_boosts_and_the_lower_term_on_a_tie() {
         let f = FuzzyTerm::new("abcde", 2);
@@ -346,7 +356,7 @@ mod tests {
         }
         candidates.push(("zzcde".into(), 2));
         let kept = f.top_terms(candidates.clone());
-        assert_eq!(kept.len(), MAX_EXPANSIONS);
+        assert_eq!(kept.len(), LUCENE_DEFAULT_MAX_EXPANSIONS);
         assert_eq!(kept[0].0, "abcde");
         let ties: Vec<&String> = kept[1..].iter().map(|k| &k.0).collect();
         let mut lowest: Vec<String> = candidates
