@@ -21,6 +21,7 @@ use std::sync::{
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
+use futures::future::try_join_all;
 
 use crate::{
     storage::{StorageError, StorageProvider},
@@ -34,6 +35,32 @@ use crate::{
 /// from spinning forever before it surfaces a typed
 /// [`LazyByteSourceError::ShortRead`].
 const MAX_SHORT_READ_RETRIES: u32 = 4;
+
+/// Reads of at least this many bytes are split into parts fetched at once. One object-store GET
+/// streams its bytes over one connection, at a rate well below what several in parallel reach, so
+/// a large cold read (a merged file's length array or doc-id map, tens of megabytes) arrives in
+/// the time of its largest part rather than of the whole. Smaller reads stay one request:
+/// requests are priced, and a small read is bound by its round trip, not its transfer.
+const STRIPE_MIN_BYTES: u64 = 8 << 20;
+/// The size the parts of a split read aim at.
+const STRIPE_PART_BYTES: u64 = 4 << 20;
+/// The most parts one read is split into.
+const STRIPE_MAX_PARTS: u64 = 8;
+
+/// The parts `start..start + len` is fetched as: one, or, from [`STRIPE_MIN_BYTES`], up to
+/// [`STRIPE_MAX_PARTS`] contiguous parts of about [`STRIPE_PART_BYTES`], equal but for the last.
+fn stripes(start: u64, len: u64) -> Vec<(u64, u64)> {
+    if len < STRIPE_MIN_BYTES {
+        return vec![(start, len)];
+    }
+    let parts = len.div_ceil(STRIPE_PART_BYTES).min(STRIPE_MAX_PARTS);
+    let part = len.div_ceil(parts);
+    (0..parts)
+        .map(|i| i * part)
+        .take_while(|&offset| offset < len)
+        .map(|offset| (start + offset, part.min(len - offset)))
+        .collect()
+}
 
 /// `LazyByteSource` over a `StorageProvider::get_range`.
 ///
@@ -158,7 +185,49 @@ impl LazyByteSource for StorageRangeSource {
         if len == 0 {
             return Ok(Bytes::new());
         }
+        let parts = stripes(start, len);
+        if let [(start, len)] = parts[..] {
+            return self.fetch_exact(start, len).await;
+        }
+        let fetched = try_join_all(
+            parts
+                .into_iter()
+                .map(|(at, part)| self.fetch_exact(at, part)),
+        )
+        .await?;
+        let mut out = BytesMut::with_capacity(len as usize);
+        for part in &fetched {
+            out.extend_from_slice(part);
+        }
+        Ok(out.freeze())
+    }
 
+    /// single-RTT tail fetch.
+    ///
+    /// Routes through `StorageProvider::tail`, which on S3
+    /// uses a native suffix-range GET so the response carries
+    /// both the bytes AND the total object size. The first
+    /// `tail()` call on a [`Self::with_unknown_size`] source
+    /// patches the cached size atomic, so subsequent
+    /// `range()` callers get the same bounds-checking
+    /// behavior as if the source had been constructed with
+    /// a known size.
+    async fn tail(&self, len: u64) -> Result<(Bytes, u64), LazyByteSourceError> {
+        let (bytes, total) = self.storage.tail(&self.uri, len).await?;
+        // Patch the size atomic if this was the first call
+        // against an `with_unknown_size` source. Use
+        // `store(Release)` rather than CAS — concurrent
+        // `tail` calls would all observe the same total, so
+        // a last-writer-wins store is correct.
+        self.size.store(total, Ordering::Release);
+        Ok((bytes, total))
+    }
+}
+
+impl StorageRangeSource {
+    /// Exactly `start..start + len` of the object, `len > 0`, as one GET completed by re-issuing
+    /// for a short read's missing tail.
+    async fn fetch_exact(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
         // Completion loop. `StorageProvider::get_range` is
         // contractually exact-length-or-error, but object-store
         // backends have been observed to return a *short* buffer
@@ -219,27 +288,6 @@ impl LazyByteSource for StorageRangeSource {
             out.extend_from_slice(p);
         }
         Ok(out.freeze())
-    }
-
-    /// single-RTT tail fetch.
-    ///
-    /// Routes through `StorageProvider::tail`, which on S3
-    /// uses a native suffix-range GET so the response carries
-    /// both the bytes AND the total object size. The first
-    /// `tail()` call on a [`Self::with_unknown_size`] source
-    /// patches the cached size atomic, so subsequent
-    /// `range()` callers get the same bounds-checking
-    /// behavior as if the source had been constructed with
-    /// a known size.
-    async fn tail(&self, len: u64) -> Result<(Bytes, u64), LazyByteSourceError> {
-        let (bytes, total) = self.storage.tail(&self.uri, len).await?;
-        // Patch the size atomic if this was the first call
-        // against an `with_unknown_size` source. Use
-        // `store(Release)` rather than CAS — concurrent
-        // `tail` calls would all observe the same total, so
-        // a last-writer-wins store is correct.
-        self.size.store(total, Ordering::Release);
-        Ok((bytes, total))
     }
 }
 
@@ -343,6 +391,67 @@ mod tests {
         async fn delete(&self, _uri: &str) -> Result<(), StorageError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn stripes_split_only_a_large_read_into_contiguous_parts() {
+        // - Under the threshold: one part, the read itself.
+        // - From it: parts of about the part size, contiguous, covering the read exactly, never
+        //   more than the cap.
+        // This test pins how a read is split.
+        assert_eq!(stripes(7, 100), vec![(7, 100)]);
+        assert_eq!(
+            stripes(7, STRIPE_MIN_BYTES - 1),
+            vec![(7, STRIPE_MIN_BYTES - 1)]
+        );
+        for len in [
+            STRIPE_MIN_BYTES,
+            STRIPE_MIN_BYTES + 1,
+            16_600_000,
+            STRIPE_PART_BYTES * STRIPE_MAX_PARTS * 3 + 5,
+        ] {
+            let parts = stripes(1_000, len);
+            assert!(
+                parts.len() > 1 && parts.len() as u64 <= STRIPE_MAX_PARTS,
+                "{len}"
+            );
+            let mut at = 1_000;
+            for &(start, part) in &parts {
+                assert_eq!(start, at, "{len}: parts are contiguous");
+                assert!(part > 0, "{len}: no empty part");
+                at += part;
+            }
+            assert_eq!(at, 1_000 + len, "{len}: the parts cover the read");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_read_is_fetched_as_parts_and_stitched_in_order() {
+        // A read past the threshold from an interior offset, on a backend that also returns
+        // short buffers:
+        // - the bytes are the object's, in order;
+        // - it takes one GET per part when no part comes back short, more when parts do.
+        // This test pins that a split read returns exactly the range asked for.
+        let size = (STRIPE_MIN_BYTES * 2 + 12_345) as usize;
+        let blob = Bytes::from((0..size).map(|i| (i % 251) as u8).collect::<Vec<u8>>());
+        let (start, len) = (777_u64, STRIPE_MIN_BYTES + 99_999);
+        let want = blob.slice(start as usize..(start + len) as usize);
+        let whole = Arc::new(ChunkedStorage::new(blob.clone(), usize::MAX, size));
+        let src = StorageRangeSource::with_known_size(
+            Arc::clone(&whole) as Arc<dyn StorageProvider>,
+            "seg.sf.parquet",
+            size as u64,
+        );
+        assert_eq!(src.range(start, len).await.expect("range"), want);
+        assert_eq!(whole.call_count(), stripes(start, len).len());
+        let short = Arc::new(ChunkedStorage::new(blob.clone(), 1 << 20, size));
+        let src = StorageRangeSource::with_known_size(
+            Arc::clone(&short) as Arc<dyn StorageProvider>,
+            "seg.sf.parquet",
+            size as u64,
+        );
+        assert_eq!(src.range(start, len).await.expect("range"), want);
+        assert!(short.call_count() > stripes(start, len).len());
     }
 
     /// A `get_range` that comes back short (capped chunks) must be

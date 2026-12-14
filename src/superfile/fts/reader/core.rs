@@ -700,6 +700,11 @@ pub struct FtsReader {
     /// The term dictionary's index, footer and CRC and the side dictionary, read once by the
     /// first word pattern that needs them. Shared by every view cloned from this reader.
     pub(super) word_index: Arc<OnceCell<Bytes>>,
+    /// One gate per column around reading its length array into its norms: concurrent scored
+    /// queries (or one query's cursors) on a cold column wait on the read in flight, not issue
+    /// their own. Held across the read's `await`, never across a thread: a waiter parks a task.
+    /// Shared by every view cloned from this reader.
+    pub(super) norms_reads: Arc<[tokio::sync::Mutex<()>]>,
     pub(super) postings_range: Range<usize>,
     /// Byte range of the positions region (CRC stripped). Phrase queries
     /// fetch per-term group ranges out of it via
@@ -1512,6 +1517,10 @@ impl FtsReader {
             side_dict_range,
             dict_keys_at,
             word_index: Arc::default(),
+            norms_reads: columns
+                .iter()
+                .map(|_| tokio::sync::Mutex::new(()))
+                .collect(),
             postings_range,
             positions_range,
             version,
@@ -1877,8 +1886,16 @@ impl FtsReader {
     /// cursors; the synchronous fallback inside [`ColumnMeta::norms`] then
     /// never has to read on a lazy source. A match-only query skips it, and
     /// never touches the array at all.
+    ///
+    /// One read per column at a time: a caller arriving while another's read is in flight waits
+    /// for it and finds the norms built. A failed read builds nothing, and the next caller reads
+    /// again.
     pub(super) async fn ensure_norms(&self, column_id: u32) -> Result<(), FtsError> {
         let col = &self.columns[column_id as usize];
+        if col.norms_loaded() {
+            return Ok(());
+        }
+        let _reading = self.norms_reads[column_id as usize].lock().await;
         if col.norms_loaded() {
             return Ok(());
         }
@@ -6799,13 +6816,14 @@ mod tests {
 
     /// A whole-blob source that serves bytes only asynchronously, the way
     /// an object store does, and parks the first read touching `region`
-    /// until told to go on.
+    /// until told to go on. Counts the reads touching `region`.
     struct PausingSource {
         inner: BytesLazyByteSource,
         region: Range<usize>,
         armed: AtomicBool,
         paused: AtomicBool,
         resume: Notify,
+        touched: AtomicUsize,
     }
 
     #[async_trait]
@@ -6817,6 +6835,9 @@ mod tests {
         async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
             let touches =
                 (start as usize) < self.region.end && (start + len) as usize > self.region.start;
+            if touches {
+                self.touched.fetch_add(1, Ordering::SeqCst);
+            }
             if touches && self.armed.swap(false, Ordering::SeqCst) {
                 self.paused.store(true, Ordering::SeqCst);
                 self.resume.notified().await;
@@ -6842,6 +6863,7 @@ mod tests {
             armed: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             resume: Notify::new(),
+            touched: AtomicUsize::new(0),
         });
         let src: Arc<dyn LazyByteSource> = source.clone();
         let reader = Arc::new(
@@ -6853,18 +6875,18 @@ mod tests {
         (source, reader)
     }
 
-    /// Two scored single-term searches racing on a cold column: the second
-    /// completes while the first is still waiting for the length array.
+    /// Two scored single-term searches racing on a cold column share one read
+    /// of its length array: the second waits on the first's read rather than
+    /// issue its own, as a parked task, never a parked thread.
     ///
     /// The single-term path used to reach the norms through the synchronous
     /// fallback, whose initializer held the norms cell's lock across the
-    /// read, so the second search parked on that lock — a thread, and on an
-    /// `infino-io` worker the core the read needed — for as long as the
-    /// read took. Two workers, so a parked one is visible. This pins the
-    /// prewarm on the single-term path; the fallback's own lock behaviour
-    /// is pinned below.
+    /// read, so the second search parked a thread — on an `infino-io` worker
+    /// the core the read needed — for as long as the read took. The wait is
+    /// now an `await` on the column's read gate. Two workers, so a parked
+    /// thread would be visible: another task runs while both searches wait.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_cold_scored_search_does_not_hold_a_racing_one_on_the_norms() {
+    async fn racing_cold_searches_share_one_read_of_the_norms() {
         let (source, reader) = reader_pausing_on_the_length_array().await;
 
         let first = {
@@ -6884,18 +6906,28 @@ mod tests {
             let reader = Arc::clone(&reader);
             spawn(async move { reader.search("body", &["rust"], 10, BoolMode::Or).await })
         };
-        let second_done = timeout(RACING_SEARCH_DEADLINE, second).await;
-        // Release the first read before asserting, so a failure leaves no
-        // thread parked behind it.
+        // Both searches wait on the one read; neither holds a worker.
+        let other = timeout(RACING_SEARCH_DEADLINE, spawn(async { 7 })).await;
+        sleep(PAUSE_POLL * 4).await;
+        let second_waited = !second.is_finished();
+        // Release the read before asserting, so a failure leaves nothing parked behind it.
         source.resume.notify_one();
         let first_hits = first
             .await
             .expect("first search task")
             .expect("first search");
-        let second_hits = second_done
-            .expect("the second search must not wait on the first search's read")
+        let second_hits = timeout(RACING_SEARCH_DEADLINE, second)
+            .await
+            .expect("the second search ends once the read does")
             .expect("second search task")
             .expect("second search");
+        assert_eq!(other.expect("a worker stays free").expect("other task"), 7);
+        assert!(second_waited, "the second search waits on the first's read");
+        assert_eq!(
+            source.touched.load(Ordering::SeqCst),
+            1,
+            "one read of the length array for both searches"
+        );
         let first_ids: HashSet<u32> = first_hits.iter().map(|(d, _)| d.get()).collect();
         let second_ids: HashSet<u32> = second_hits.iter().map(|(d, _)| d.get()).collect();
         assert_eq!(first_ids, second_ids);
