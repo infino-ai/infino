@@ -218,7 +218,7 @@ fn reject_remote_overrides(opts: &VectorSearchOptions) -> Result<(), InfinoError
 /// rows twice.
 fn refuse_token(op: &str) -> InfinoError {
     InfinoError::Unsupported(format!(
-        "{op} with an idempotency token is not available on a hosted table yet; append without \
+        "{op} with an idempotency token is not available on a hosted table yet; call it without \
          one"
     ))
 }

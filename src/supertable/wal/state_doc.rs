@@ -33,9 +33,19 @@ use uuid::Uuid;
 use crate::supertable::idempotency::{IdempotencyToken, OwnedToken};
 
 /// Schema version for the state-document JSON shape. Bumped
-/// when a field is added or semantics changes. Old readers
-/// reject anything > the version they were built against.
-pub const SCHEMA_VERSION: u32 = 1;
+/// when a field is added or semantics changes. A reader refuses a
+/// doc of a version past the one it was built against (see
+/// `WalStore::read`), so it never drives a WAL whose meaning it
+/// does not know.
+///
+/// Version 2 adds [`WalStateDoc::idempotency_token`], which recovery
+/// must honor: a WAL whose token the table already records from
+/// another attempt, or whose fence a later writer passed, is
+/// dropped, not replayed. Engines before version 2 did not check the
+/// version at all, so they read a version 2 doc and replay it without
+/// its token; the list format keeps them off a table holding fences
+/// (see `manifest::list::FORMAT_VERSION_FENCES`).
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Byte width of a 128-bit identifier (`i128`), big-endian on the
 /// wire.
@@ -463,11 +473,11 @@ impl WalToken {
         }
     }
 
-    /// The token the mutation's own commits carry, for a write of `rows`
-    /// rows: refused only once a writer of a later fence epoch took the
-    /// scope over, never skipped (see `OwnedToken::for_mutation_step`).
-    pub(crate) fn for_commit(&self, rows: u64) -> OwnedToken {
-        self.as_token().to_owned_token(rows).for_mutation_step()
+    /// The token an update's replacement rows commit under, for `rows`
+    /// rows: refused, not skipped, when the table already holds it (see
+    /// `OwnedToken::for_update_rows`).
+    pub(crate) fn for_update_rows(&self, rows: u64) -> OwnedToken {
+        self.as_token().to_owned_token(rows).for_update_rows()
     }
 }
 

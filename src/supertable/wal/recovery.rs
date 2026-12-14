@@ -105,6 +105,9 @@ pub struct RecoveryReport {
     /// WALs whose fence token a writer of a later epoch has passed, whose
     /// changes were never published, dropped without being replayed.
     pub n_fenced_off_dropped: usize,
+    /// Update WALs whose rows never landed, dropped because the table
+    /// already records their token from another attempt of the update.
+    pub n_superseded_dropped: usize,
 }
 
 /// Typed sweep failures. Per-WAL errors aren't terminal — the
@@ -187,6 +190,7 @@ enum OneWalOutcome {
         n_not_found: usize,
     },
     FencedOffDropped,
+    SupersededDropped,
 }
 
 impl OneWalOutcome {
@@ -213,6 +217,9 @@ impl OneWalOutcome {
             }
             OneWalOutcome::FencedOffDropped => {
                 report.n_fenced_off_dropped += 1;
+            }
+            OneWalOutcome::SupersededDropped => {
+                report.n_superseded_dropped += 1;
             }
         }
     }
@@ -332,12 +339,16 @@ async fn recover_one(
 ///
 /// Tombstones a dropped delete wrote before it was cut off stay in the
 /// sidecars: tombstone bits are written to each superfile's sidecar outside
-/// the manifest's compare-and-swap, so nothing can take them back. The
-/// delete checks its fence against a fresh manifest just before it writes
-/// them (see `pipeline::run_tombstone_phase`), so this is only a delete
-/// that passed that check before the later writer's first commit and was
-/// paused between the check and its sidecar writes. They name only rows
-/// committed before that first commit.
+/// the manifest's compare-and-swap, so nothing can take them back. They are
+/// settled before the WAL is dropped (`pipeline::settle_landed_tombstones`),
+/// so readers and the hidden vector index see the same rows retired. The
+/// delete checks its fence against a fresh manifest before each round of
+/// sidecar writes (see `pipeline::check_delete_fence`), so such bits come
+/// from a round that passed that check before the later writer's first
+/// commit. They name only rows committed before that first commit. A round
+/// paused between its check and its writes may still land bits after this
+/// settles them; they retire their rows but no reader is told until the
+/// next stamp of that superfile.
 async fn settle_fenced_off(
     supertable: &Supertable,
     wal_store: &WalStore,
@@ -372,10 +383,16 @@ async fn settle_fenced_off(
         };
         return drive_to_complete(supertable, wal_store, doc, etag).await;
     }
-    // The payload first: a failure after it leaves a state doc the next
-    // sweep drops again, never a payload no doc names.
-    if wal_store.delete_arrow(doc.wal_id).await.is_err()
-        || wal_store.delete_state(doc.wal_id).await.is_err()
+    if doc.op_kind == OpKind::Delete
+        && pipeline::settle_landed_tombstones(supertable, wal_store, &doc)
+            .await
+            .is_err()
+    {
+        return Err(SweepStep::CasLost);
+    }
+    if pipeline::drop_unpublished_wal(wal_store, doc.wal_id)
+        .await
+        .is_err()
     {
         return Err(SweepStep::CasLost);
     }
@@ -398,6 +415,14 @@ async fn drive_to_complete(
             // live op's work, so no collector.
             match pipeline::run_append_phase(supertable, wal_store, &doc, &etag, None).await {
                 Ok((_, d, e)) => (d, e, true),
+                // Another attempt of the update published its rows under its
+                // token: this one's must not land too.
+                Err(e) if e.is_superseded() => {
+                    return pipeline::drop_unpublished_wal(wal_store, doc.wal_id)
+                        .await
+                        .map(|()| OneWalOutcome::SupersededDropped)
+                        .map_err(|_| SweepStep::CasLost);
+                }
                 Err(AppendPhaseError::WalStore(WalStoreError::CasFailed { .. })) => {
                     return Err(SweepStep::CasLost);
                 }

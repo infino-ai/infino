@@ -46,7 +46,7 @@ use thiserror::Error;
 use crate::{
     storage::{StorageError, StorageProvider},
     supertable::wal::{
-        state_doc::{WalId, WalStateDoc},
+        state_doc::{SCHEMA_VERSION, WalId, WalStateDoc},
         tombstones_codec::{self, SidecarCodecError, TombstonesSidecar},
     },
 };
@@ -110,6 +110,19 @@ pub enum WalStoreError {
         path: String,
         #[source]
         source: serde_json::Error,
+    },
+
+    /// The state doc was written by a newer engine, at a schema version
+    /// past the one this engine knows. Refused rather than driven: a field
+    /// this engine does not know may change what replaying the WAL means.
+    #[error(
+        "WAL state doc at {path:?} has schema version {version}, past the {supported} this \
+         engine knows"
+    )]
+    NewerSchema {
+        path: String,
+        version: u32,
+        supported: u32,
     },
 
     /// Sidecar codec error surfaced on tombstone-sidecar GET.
@@ -329,6 +342,13 @@ impl WalStore {
                 path: path.clone(),
                 source: e,
             })?;
+        if state.schema_version > SCHEMA_VERSION {
+            return Err(WalStoreError::NewerSchema {
+                path,
+                version: state.schema_version,
+                supported: SCHEMA_VERSION,
+            });
+        }
         Ok((state, meta.etag.unwrap_or_default()))
     }
 
@@ -655,6 +675,24 @@ mod tests {
     }
 
     // ---- create twice fails ----------------------------------------------
+
+    /// A doc a newer engine wrote, past the schema version this one knows,
+    /// is refused rather than driven.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn read_refuses_a_doc_of_a_newer_schema() {
+        let (_dir, ws) = store();
+        let newer = WalStateDoc {
+            schema_version: SCHEMA_VERSION + 1,
+            ..sample_state(0xBEE)
+        };
+        ws.create(&newer).await.expect("create");
+        let err = ws.read(newer.wal_id).await.expect_err("must refuse");
+        assert!(
+            matches!(err, WalStoreError::NewerSchema { version, supported, .. }
+                if version == SCHEMA_VERSION + 1 && supported == SCHEMA_VERSION),
+            "{err:?}"
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn create_twice_fails_with_already_exists() {

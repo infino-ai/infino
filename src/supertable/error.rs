@@ -458,6 +458,13 @@ pub enum CommitError {
     #[error("fenced: {0}")]
     Fenced(String),
 
+    /// The commit carries an update's replacement rows, and the table
+    /// already records the update's token from another attempt of it,
+    /// which published its own rows. Nothing is published; the update's
+    /// WAL is dropped.
+    #[error("superseded: {0}")]
+    Superseded(String),
+
     /// The commit trained the table's vector cell grid, and the table has
     /// one now: another writer's first batch published first. The commit's
     /// rows are placed in cells of its own grid, so it is rebuilt against
@@ -475,6 +482,12 @@ impl CommitError {
             CommitError::Build(b) => b.is_fenced(),
             _ => false,
         }
+    }
+
+    /// True when the commit carried an update's replacement rows that
+    /// another attempt of the update already published.
+    pub(crate) fn is_superseded(&self) -> bool {
+        matches!(self, CommitError::Superseded(_))
     }
 
     /// True when the commit failed because a concurrent writer won the

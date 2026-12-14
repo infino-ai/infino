@@ -464,6 +464,11 @@ impl Supertable {
     /// recent as `since_ms`, so whether it committed is unknown: pass the
     /// time the write was first attempted as `since_ms`, so that an expired
     /// token is never read as absent.
+    ///
+    /// A fence token whose writer another one replaced is refused with
+    /// [`InfinoError::Fenced`]: the table holds the later writer's number,
+    /// which does not say whether this write landed before the takeover,
+    /// and resending it is refused the same way.
     pub fn idempotency_token_status(
         &self,
         token: IdempotencyToken<'_>,
@@ -657,15 +662,16 @@ impl Supertable {
     /// [`Self::delete`] under an idempotency token. An
     /// [`IdempotencyToken::Fence`] of an epoch a later writer has passed is
     /// refused with [`InfinoError::Fenced`]: before the delete's plan is
-    /// written, and again, against the latest commit, just before it writes
-    /// any tombstone. A delete records no token, so a retry runs again and
-    /// matches only the rows left.
+    /// written, and again, against the latest commit, before each round of
+    /// its tombstone writes. A delete records no token, so a retry runs
+    /// again and matches only the rows left.
     ///
     /// Tombstones are written to each superfile's sidecar outside the
-    /// table's commit, so the second check cannot be atomic with them: a
-    /// delete paused after it, and before its tombstone writes, still
-    /// removes its rows after another writer took the scope over. Those are
-    /// only rows committed before the takeover.
+    /// table's commit, so the later checks cannot be atomic with them: a
+    /// delete paused after one, and before that round's tombstone writes,
+    /// still removes those rows after another writer took the scope over,
+    /// and a delete refused after an earlier round keeps the rows that round
+    /// removed. Those are only rows committed before the takeover.
     pub fn delete_with_token(
         &self,
         predicate: Expr,

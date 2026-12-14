@@ -1458,7 +1458,7 @@ impl core::marker::Unpin for infino::GcError
 impl core::marker::UnsafeUnpin for infino::GcError
 impl !core::panic::unwind_safe::RefUnwindSafe for infino::GcError
 impl !core::panic::unwind_safe::UnwindSafe for infino::GcError
-pub enum infino::IdempotencyToken<'a>
+#[non_exhaustive] pub enum infino::IdempotencyToken<'a>
 pub infino::IdempotencyToken::Fence
 pub infino::IdempotencyToken::Fence::epoch: u32
 pub infino::IdempotencyToken::Fence::scope: &'a str

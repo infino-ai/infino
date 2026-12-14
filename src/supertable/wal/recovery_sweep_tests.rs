@@ -15,11 +15,13 @@ use datafusion::prelude::{col, lit};
 use tempfile::TempDir;
 
 use crate::{
+    error::InfinoError,
     storage::{LocalFsStorageProvider, StorageProvider},
     superfile::fts::reader::{Bm25SearchOptions, BoolMode},
     supertable::{
         Supertable, SupertableOptions,
         idempotency::IdempotencyToken,
+        mutations::MutationStats,
         query::exec::common::test_support::sql_row_count,
         reader_cache::{ColdFetchMode, DiskCacheConfig, DiskCacheStore},
         wal::{
@@ -70,6 +72,10 @@ const LIVE_WAL_ID: i128 = 0x5EED_0002;
 const OWN_WAL_ID: i128 = 0x5EED_0003;
 /// Rows the stale-plan test appends.
 const HANDOVER_TITLES: [&str; 3] = ["alpha", "beta", "gamma"];
+/// The key token the retry tests send one update under twice, and the
+/// title that update writes.
+const UPDATE_KEY: &str = "update-alpha";
+const UPDATED_TITLE: &str = "delta";
 
 fn make_disk_cache(storage: Arc<dyn StorageProvider>, cache_root: &Path) -> Arc<DiskCacheStore> {
     let cfg = DiskCacheConfig {
@@ -616,6 +622,103 @@ async fn a_takeover_drops_the_replaced_writers_unpublished_update() {
         0,
         "the replaced writer's stale row never lands"
     );
+}
+
+/// A table holding [`SEEDED_TITLES`], over `storage`.
+fn seeded_table(storage: &Arc<dyn StorageProvider>) -> Supertable {
+    let st = Supertable::create(default_supertable_options().with_storage(Arc::clone(storage)))
+        .expect("create");
+    let mut w = st.writer().expect("writer");
+    w.append(&build_title_batch(&SEEDED_TITLES))
+        .expect("append");
+    w.commit().expect("commit appends");
+    st
+}
+
+/// Update [`SEEDED_TITLES`]' first row to [`UPDATED_TITLE`] under
+/// [`UPDATE_KEY`].
+fn update_under_key(st: &Supertable) -> Result<MutationStats, InfinoError> {
+    st.update_idempotent(
+        col("title").eq(lit(SEEDED_TITLES[0])),
+        &build_title_batch(&[UPDATED_TITLE]),
+        Some(IdempotencyToken::Key(UPDATE_KEY)),
+    )
+}
+
+/// How many rows hold [`UPDATED_TITLE`].
+fn updated_rows(st: &Supertable) -> usize {
+    sql_row_count(
+        st,
+        &format!("SELECT title FROM supertable WHERE title = '{UPDATED_TITLE}'"),
+    )
+}
+
+/// An update whose rows never landed leaves its plan in `Intent`. The
+/// caller's retry under the same token publishes the rows itself. A later
+/// sweep drops the first plan rather than replaying it: replayed, its rows
+/// would land a second time beside the retry's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_supersedes_the_plan_its_first_try_left() {
+    let dir = TempDir::new().expect("tempdir");
+    let local: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let faults = FaultStorage::wrap(local);
+    let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+    let st = seeded_table(&storage);
+    faults.fail(FaultOp::PutAtomic, DATA_PREFIX, SIDECAR_FAULTS);
+    update_under_key(&st).expect_err("a superfile that never lands fails the first try");
+    faults.clear();
+    let ws = WalStore::new(Arc::clone(&storage));
+    let first_try = ws.list_wal_ids().await.expect("list");
+    assert_eq!(first_try.len(), 1, "the first try's plan is left");
+
+    let retried = update_under_key(&st).expect("the retry");
+    assert_eq!(retried.matched(), 1);
+    drop(st);
+
+    let later = Supertable::open(default_supertable_options().with_storage(Arc::clone(&storage)))
+        .expect("a later open runs the sweep");
+    assert!(
+        ws.read(first_try[0]).await.is_err(),
+        "the sweep dropped the first try's plan"
+    );
+    assert_eq!(updated_rows(&later), 1, "one copy of the updated row");
+    assert_eq!(sql_row_count(&later, ALL_ROWS), SEEDED_TITLES.len());
+}
+
+/// An update whose rows landed but whose old rows were not retired fails, and
+/// the table already records its token. The caller's retry under that token
+/// is skipped, but finishes the first try before it returns, so it never
+/// returns with both versions of the row live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_skipped_retry_finishes_the_update_its_first_try_left() {
+    let dir = TempDir::new().expect("tempdir");
+    let local: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let faults = FaultStorage::wrap(local);
+    let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+    let st = seeded_table(&storage);
+    faults.fail_with(
+        FaultKind::Precondition,
+        FaultOp::PutIfMatch,
+        TOMBSTONES_SUFFIX,
+        SIDECAR_FAULTS,
+    );
+    update_under_key(&st).expect_err("a tombstone that never lands fails the first try");
+    faults.clear();
+
+    let retried = update_under_key(&st).expect("the retry");
+    assert_eq!(
+        retried.matched(),
+        0,
+        "the token is held: the retry is skipped"
+    );
+    assert_eq!(
+        sql_row_count(&st, ALL_ROWS),
+        SEEDED_TITLES.len(),
+        "one version of the updated row"
+    );
+    assert_eq!(updated_rows(&st), 1);
 }
 
 /// Create a table holding [`HANDOVER_TITLES`], then commit fence

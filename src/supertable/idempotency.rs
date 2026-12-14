@@ -10,7 +10,7 @@
 //! token visible. A later commit carrying a token the list already holds
 //! succeeds without publishing anything.
 //!
-//! Two forms:
+//! Three forms:
 //!  - a **key** is an opaque string, one entry per write. It suits
 //!    independent requests, such as an HTTP client retrying an append.
 //!  - a **sequence** is a scope and a number that rises with each commit
@@ -27,8 +27,9 @@
 //!    writer has been replaced. Within one epoch the `seq` works as a
 //!    sequence's number does, so a retry is skipped. Only the write that
 //!    carries the token is checked: a write passed without one is not.
-//!    The scope's entry holds the pair as one number, `epoch << 32 | seq`,
-//!    shared with a sequence of the same scope.
+//!    The scope's entry holds the pair as one number, `epoch << 32 | seq`.
+//!    Fence scopes are kept apart from sequence scopes, so a sequence and
+//!    a fence of the same scope name never read each other's number.
 //!
 //! A token names one exact write: each entry records how many rows its write
 //! carried, and a write reusing a held token with a different row count is
@@ -45,12 +46,11 @@
 //! tells "may have committed, no longer known" apart from
 //! [`TokenStatus::Absent`].
 //!
-//! One exception: a scope entry holding a fence epoch above zero never
-//! expires. It is what refuses the writers of every earlier epoch, and once
-//! expired it would read as absent, so a replaced writer would commit
-//! again. An entry at epoch zero refuses no writer, so it expires as a
-//! sequence's does. (A sequence number of `1 << 32` or more reads as such
-//! an epoch and is kept too; that only keeps one entry per scope.)
+//! One exception: a fence entry holding an epoch above zero never expires.
+//! It is what refuses the writers of every earlier epoch, and once expired
+//! it would read as absent, so a replaced writer would commit again. An
+//! entry at epoch zero refuses no writer, so it expires as a sequence's
+//! does.
 
 use std::{
     collections::BTreeMap,
@@ -84,7 +84,10 @@ fn epoch_of(number: u64) -> u64 {
 ///
 /// Passed as the trailing argument of the write calls; `None` there commits
 /// as a write without a token always has, and records nothing.
+///
+/// New forms may be added, so a `match` on it needs a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum IdempotencyToken<'a> {
     /// One write, named by an opaque string the caller chooses.
     Key(&'a str),
@@ -105,9 +108,9 @@ pub enum IdempotencyToken<'a> {
     /// by committing its epoch, with no rows if it has none yet (see
     /// `Supertable::commit_staged`).
     ///
-    /// Shares the scope's entry with [`Self::Sequence`], which holds the
-    /// pair as the one number `epoch << 32 | seq`; [`TokenStatus`] reports
-    /// that number.
+    /// The table holds the pair as the one number `epoch << 32 | seq`, which
+    /// [`TokenStatus`] reports. Fence scopes are apart from
+    /// [`Self::Sequence`] scopes: the two never share an entry.
     Fence {
         /// The scope the writers take over from one another.
         scope: &'a str,
@@ -150,7 +153,7 @@ impl<'a> IdempotencyToken<'a> {
         OwnedToken {
             kind,
             rows,
-            mutation_step: false,
+            role: TokenRole::Write,
         }
     }
 
@@ -164,6 +167,11 @@ impl<'a> IdempotencyToken<'a> {
                 Some((scope, fence_number(epoch, seq)))
             }
         }
+    }
+
+    /// Whether this is a fence, whose scope is kept apart from sequences'.
+    fn is_fence(self) -> bool {
+        matches!(self, IdempotencyToken::Fence { .. })
     }
 
     /// The token as a caller reads it in a message.
@@ -191,8 +199,9 @@ pub enum TokenStatus {
         manifest_id: u64,
         /// When that commit was made, in milliseconds since the Unix epoch.
         committed_ms: u64,
-        /// For a sequence token, the scope's latest committed number: the one
-        /// asked about or a later one. `None` for a key.
+        /// For a sequence or fence token, the scope's latest committed number
+        /// (a fence's as `epoch << 32 | seq`): the one asked about or a later
+        /// one. `None` for a key.
         seq: Option<u64>,
     },
     /// The table never held the token, or held it before `since_ms`. For a
@@ -212,10 +221,21 @@ pub(crate) struct OwnedToken {
     kind: OwnedKind,
     /// Rows the write carries.
     pub(crate) rows: u64,
-    /// Carried by one of the commits an update or delete makes after it was
-    /// accepted (see [`Self::for_mutation_step`]), rather than by a write
-    /// of its own.
-    mutation_step: bool,
+    /// What the commit carrying the token is to the write it names.
+    role: TokenRole,
+}
+
+/// What a commit carrying an [`OwnedToken`] is to the write the token names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenRole {
+    /// The write itself: skipped when the table holds the token.
+    Write,
+    /// The replacement rows of an update the table accepted under the token
+    /// (see [`OwnedToken::for_update_rows`]).
+    UpdateRows,
+    /// A later commit of an update or delete the table accepted under the
+    /// token (see [`OwnedToken::for_mutation_step`]).
+    MutationStep,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,9 +258,8 @@ impl OwnedToken {
         }
     }
 
-    /// This token as one of the commits of an update or delete the table
-    /// already accepted under it carries it: the update's replacement rows,
-    /// the delete's tombstone stamp.
+    /// This token as a later commit of an update or delete the table already
+    /// accepted under it carries it.
     ///
     /// Such a commit is never skipped: the mutation was checked against the
     /// token before it wrote anything, and skipping one of its commits would
@@ -251,9 +270,33 @@ impl OwnedToken {
     /// number the scope holds.
     pub(crate) fn for_mutation_step(self) -> Self {
         Self {
-            mutation_step: true,
+            role: TokenRole::MutationStep,
             ..self
         }
+    }
+
+    /// This token as the commit of an update's replacement rows carries it,
+    /// from the update's first try or from recovery replaying its WAL.
+    ///
+    /// Nothing of the update is applied before these rows land, so a table
+    /// that already holds the token got it from another attempt of the same
+    /// update (an earlier WAL a caller's retry superseded, or the retry
+    /// itself), or the writer moved its scope past this number and so gave
+    /// the update up. Either way these rows must not land: the commit is
+    /// refused rather than skipped (see [`Self::refused_when_held`]), and the
+    /// update's WAL is dropped with nothing applied. Refused as a fence
+    /// too, as any commit under the token is.
+    pub(crate) fn for_update_rows(self) -> Self {
+        Self {
+            role: TokenRole::UpdateRows,
+            ..self
+        }
+    }
+
+    /// Whether a commit carrying this token is refused, rather than skipped,
+    /// when another commit recorded the token (see [`Self::for_update_rows`]).
+    pub(crate) fn refused_when_held(&self) -> bool {
+        self.role == TokenRole::UpdateRows
     }
 }
 
@@ -374,6 +417,11 @@ pub struct Idempotency {
     /// Sequence tokens, by scope.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sequences: BTreeMap<String, SeqEntry>,
+    /// Fence tokens, by scope, each holding `epoch << 32 | seq` as its
+    /// number. Apart from [`Self::sequences`], so a sequence's number is
+    /// never read as a fence epoch, nor a fence's as a sequence number.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fences: BTreeMap<String, SeqEntry>,
     /// The newest `committed_ms` among the entries retention dropped. A
     /// token absent from the list may have committed at or before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -396,7 +444,14 @@ impl Idempotency {
     /// format major that engines unaware of tokens refuse (see
     /// [`super::manifest::list::FORMAT_VERSION`]).
     pub fn holds_tokens(&self) -> bool {
-        !self.keys.is_empty() || !self.sequences.is_empty()
+        !self.keys.is_empty() || !self.sequences.is_empty() || self.holds_fences()
+    }
+
+    /// Whether any fence token is held. A list holding one is written at
+    /// the format major that engines unaware of fences refuse (see
+    /// [`super::manifest::list::FORMAT_VERSION_FENCES`]).
+    pub fn holds_fences(&self) -> bool {
+        !self.fences.is_empty()
     }
 
     /// Whether manifest `manifest_id` recorded a token: the commit that
@@ -406,7 +461,21 @@ impl Idempotency {
             || self
                 .sequences
                 .values()
+                .chain(self.fences.values())
                 .any(|e| e.manifest_id == manifest_id)
+    }
+
+    /// The entry `token`'s scope holds, with the number `token` asks about:
+    /// a sequence's from [`Self::sequences`], a fence's from
+    /// [`Self::fences`]. `None` for a key, or a scope not held.
+    fn scope_entry(&self, token: IdempotencyToken<'_>) -> Option<(&SeqEntry, u64)> {
+        let (scope, number) = token.scope_number()?;
+        let entries = if token.is_fence() {
+            &self.fences
+        } else {
+            &self.sequences
+        };
+        entries.get(scope).map(|e| (e, number))
     }
 
     /// Whether the write `token` names was already applied: the key is held,
@@ -424,17 +493,16 @@ impl Idempotency {
             self.check_fence(scope, epoch)
                 .map_err(TokenRefused::Fenced)?;
         }
-        if token.mutation_step {
+        if token.role == TokenRole::MutationStep {
             return Ok(false);
         }
-        let recorded_rows = match (token.as_token(), token.as_token().scope_number()) {
-            (IdempotencyToken::Key(key), _) => self.keys.get(key).map(|e| e.rows),
-            (_, Some((scope, number))) => match self.sequences.get(scope) {
-                Some(e) if e.seq > number => return Ok(true),
-                Some(e) if e.seq == number => Some(e.rows),
+        let recorded_rows = match token.as_token() {
+            IdempotencyToken::Key(key) => self.keys.get(key).map(|e| e.rows),
+            scoped => match self.scope_entry(scoped) {
+                Some((e, number)) if e.seq > number => return Ok(true),
+                Some((e, number)) if e.seq == number => Some(e.rows),
                 _ => None,
             },
-            (_, None) => None,
         };
         match recorded_rows {
             None => Ok(false),
@@ -450,7 +518,7 @@ impl Idempotency {
     /// Refused when the table holds a later epoch than `epoch` for `scope`:
     /// the writer of `epoch` has been replaced.
     pub(crate) fn check_fence(&self, scope: &str, epoch: u32) -> Result<(), Fenced> {
-        match self.sequences.get(scope) {
+        match self.fences.get(scope) {
             Some(e) if epoch_of(e.seq) > u64::from(epoch) => Err(Fenced {
                 scope: scope.to_owned(),
                 held_epoch: epoch_of(e.seq),
@@ -491,11 +559,16 @@ impl Idempotency {
                     },
                 );
             }
-            (_, Some((scope, number))) => {
+            (scoped, Some((scope, number))) => {
+                let entries = if scoped.is_fence() {
+                    &mut self.fences
+                } else {
+                    &mut self.sequences
+                };
                 // A mutation step may commit after a later commit of its
                 // writer; the scope keeps the later number.
-                if self.sequences.get(scope).is_none_or(|e| e.seq <= number) {
-                    self.sequences.insert(
+                if entries.get(scope).is_none_or(|e| e.seq <= number) {
+                    entries.insert(
                         scope.to_owned(),
                         SeqEntry {
                             seq: number,
@@ -516,8 +589,8 @@ impl Idempotency {
     /// [`Self::expired_through_ms`] to the newest one dropped. Entries
     /// recorded in manifest `writing_id`, the list being written, always
     /// stay: the commit carrying a token must publish it, however short the
-    /// ttl or however far another writer's clock runs ahead. A scope entry
-    /// holding a fence epoch above zero never expires (see the module docs).
+    /// ttl or however far another writer's clock runs ahead. A fence entry
+    /// holding an epoch above zero never expires (see the module docs).
     pub(crate) fn expire(&mut self, now_ms: u64, key_cap: usize, writing_id: u64) {
         let mut newest_dropped = self.expired_through_ms;
         let mut note = |committed_ms: u64| {
@@ -536,6 +609,13 @@ impl Idempotency {
                 keep
             });
             self.sequences.retain(|_, e| {
+                let keep = live(e.manifest_id, e.committed_ms);
+                if !keep {
+                    note(e.committed_ms);
+                }
+                keep
+            });
+            self.fences.retain(|_, e| {
                 let keep = epoch_of(e.seq) > 0 || live(e.manifest_id, e.committed_ms);
                 if !keep {
                     note(e.committed_ms);
@@ -565,33 +645,42 @@ impl Idempotency {
 
     /// What the list knows of `token`, for a caller whose write could not
     /// have committed before `since_ms`.
-    pub(crate) fn status(&self, token: IdempotencyToken<'_>, since_ms: u64) -> TokenStatus {
+    ///
+    /// Refused for a fence whose writer the table has replaced: the scope's
+    /// entry now holds the later epoch's number, which says nothing of
+    /// whether this writer's write landed before the takeover, and a resend
+    /// is refused too.
+    pub(crate) fn status(
+        &self,
+        token: IdempotencyToken<'_>,
+        since_ms: u64,
+    ) -> Result<TokenStatus, Fenced> {
+        if let IdempotencyToken::Fence { scope, epoch, .. } = token {
+            self.check_fence(scope, epoch)?;
+        }
         let held = match token {
             IdempotencyToken::Key(key) => self.keys.get(key).map(|e| TokenStatus::Committed {
                 manifest_id: e.manifest_id,
                 committed_ms: e.committed_ms,
                 seq: None,
             }),
-            IdempotencyToken::Sequence { .. } | IdempotencyToken::Fence { .. } => {
-                let (scope, number) = token.scope_number().unwrap_or_default();
-                match self.sequences.get(scope) {
-                    Some(e) if e.seq >= number => Some(TokenStatus::Committed {
-                        manifest_id: e.manifest_id,
-                        committed_ms: e.committed_ms,
-                        seq: Some(e.seq),
-                    }),
-                    // The scope is held at an earlier number, and its numbers
-                    // rise: this one has not committed.
-                    Some(_) => return TokenStatus::Absent,
-                    None => None,
-                }
-            }
+            scoped => match self.scope_entry(scoped) {
+                Some((e, number)) if e.seq >= number => Some(TokenStatus::Committed {
+                    manifest_id: e.manifest_id,
+                    committed_ms: e.committed_ms,
+                    seq: Some(e.seq),
+                }),
+                // The scope is held at an earlier number, and its numbers
+                // rise: this one has not committed.
+                Some(_) => return Ok(TokenStatus::Absent),
+                None => None,
+            },
         };
-        match held {
+        Ok(match held {
             Some(status) => status,
             None if self.expired_through_ms.is_some_and(|w| w >= since_ms) => TokenStatus::Expired,
             None => TokenStatus::Absent,
-        }
+        })
     }
 }
 
@@ -662,17 +751,34 @@ mod tests {
             map.status(
                 IdempotencyToken::Fence {
                     scope: "s",
+                    epoch: 2,
+                    seq: 0
+                },
+                0
+            ),
+            Ok(TokenStatus::Committed {
+                manifest_id: 2,
+                committed_ms: 20,
+                seq: Some(fence_number(2, 0)),
+            }),
+            "the status reports the pair as one number"
+        );
+        assert_eq!(
+            map.status(
+                IdempotencyToken::Fence {
+                    scope: "s",
                     epoch: 1,
                     seq: 9
                 },
                 0
             ),
-            TokenStatus::Committed {
-                manifest_id: 2,
-                committed_ms: 20,
-                seq: Some(fence_number(2, 0)),
-            },
-            "the status reports the pair as one number"
+            Err(Fenced {
+                scope: "s".to_owned(),
+                held_epoch: 2,
+                epoch: 1,
+            }),
+            "a replaced writer's write is not reported committed: the held number is the later \
+             epoch's, and says nothing of whether this one landed"
         );
     }
 
@@ -710,7 +816,7 @@ mod tests {
         );
         map.record(&step, 2, 20, WEEK);
         assert_eq!(
-            map.sequences.get("s").map(|e| e.seq),
+            map.fences.get("s").map(|e| e.seq),
             Some(fence_number(1, 8)),
             "the scope keeps the later number"
         );
@@ -738,25 +844,52 @@ mod tests {
             Err(TokenRefused::Fenced(_))
         ));
         assert_eq!(
-            map.sequences.keys().map(String::as_str).collect::<Vec<_>>(),
+            map.fences.keys().map(String::as_str).collect::<Vec<_>>(),
             ["taken"]
         );
+        assert!(map.sequences.is_empty(), "the sequence expired");
+    }
+
+    /// A sequence and a fence of one scope name are apart: a sequence
+    /// number of `1 << 32` or more (a millisecond clock, say) is not read
+    /// as a fence epoch, so it neither refuses a fence nor outlives its
+    /// retention, and a fence's number is not read as a sequence's.
+    #[test]
+    fn a_sequence_and_a_fence_of_one_scope_name_are_apart() {
+        const CLOCK_SEQ: u64 = 1_765_000_000_000;
+        let mut map = Idempotency::default();
+        map.record(&seq("s", CLOCK_SEQ, 1), 1, DAY_MS, WEEK);
+        assert_eq!(
+            map.committed(&fence("s", 1, 0, 1)),
+            Ok(false),
+            "not fenced by the sequence"
+        );
+        map.record(&fence("s", 1, 0, 1), 2, DAY_MS, WEEK);
+        assert_eq!(
+            map.committed(&seq("s", CLOCK_SEQ + 1, 1)),
+            Ok(false),
+            "not skipped by the fence"
+        );
+        assert_eq!(map.committed(&seq("s", CLOCK_SEQ, 1)), Ok(true));
+        map.expire(1_000 * DAY_MS, MAX_KEY_ENTRIES, 3);
+        assert!(map.sequences.is_empty(), "the sequence expires as before");
+        assert_eq!(map.fences.len(), 1, "the fence at epoch 1 is kept");
     }
 
     #[test]
     fn a_key_is_committed_once_recorded() {
         let mut map = Idempotency::default();
         assert_eq!(map.committed(&key("k", 3)), Ok(false));
-        assert_eq!(map.status("k".into(), 0), TokenStatus::Absent);
+        assert_eq!(map.status("k".into(), 0), Ok(TokenStatus::Absent));
         map.record(&key("k", 3), 7, 1_000, WEEK);
         assert_eq!(map.committed(&key("k", 3)), Ok(true));
         assert_eq!(
             map.status("k".into(), 0),
-            TokenStatus::Committed {
+            Ok(TokenStatus::Committed {
                 manifest_id: 7,
                 committed_ms: 1_000,
                 seq: None
-            }
+            })
         );
     }
 
@@ -803,11 +936,11 @@ mod tests {
         map.record(&seq("s", 5, 10), 2, 20, WEEK);
         assert_eq!(
             map.status(IdempotencyToken::Sequence { scope: "s", seq: 1 }, 0),
-            TokenStatus::Committed {
+            Ok(TokenStatus::Committed {
                 manifest_id: 2,
                 committed_ms: 20,
                 seq: Some(5)
-            },
+            }),
             "status names the scope's latest number"
         );
     }
@@ -824,7 +957,7 @@ mod tests {
                 },
                 0
             ),
-            TokenStatus::Absent,
+            Ok(TokenStatus::Absent),
             "the scope holds 4, so 5 has not committed"
         );
         map.expired_through_ms = Some(5);
@@ -836,7 +969,7 @@ mod tests {
                 },
                 0
             ),
-            TokenStatus::Absent,
+            Ok(TokenStatus::Absent),
             "a held scope's numbers rise, so expiry cannot hide 5"
         );
     }
@@ -852,15 +985,15 @@ mod tests {
         assert!(map.sequences.is_empty());
         assert_eq!(map.committed(&key("new", 1)), Ok(true));
         assert_eq!(map.expired_through_ms, Some(2 * DAY_MS));
-        assert_eq!(map.status("old".into(), 0), TokenStatus::Expired);
+        assert_eq!(map.status("old".into(), 0), Ok(TokenStatus::Expired));
         assert_eq!(
             map.status("old".into(), 2 * DAY_MS),
-            TokenStatus::Expired,
+            Ok(TokenStatus::Expired),
             "a write marked at the newest expired entry may be that entry"
         );
         assert_eq!(
             map.status("never".into(), 3 * DAY_MS),
-            TokenStatus::Absent,
+            Ok(TokenStatus::Absent),
             "nothing at or after since_ms was dropped"
         );
     }
@@ -952,7 +1085,7 @@ mod tests {
         map.expire(DAY_MS, MAX_KEY_ENTRIES, 2);
         assert!(!map.holds_tokens());
         assert!(!map.is_empty());
-        assert_eq!(map.status("k".into(), 0), TokenStatus::Expired);
+        assert_eq!(map.status("k".into(), 0), Ok(TokenStatus::Expired));
     }
 
     #[test]

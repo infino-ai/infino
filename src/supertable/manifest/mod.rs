@@ -2027,8 +2027,8 @@ impl ManifestSnapshot {
         &self,
         token: IdempotencyToken<'_>,
         since_ms: u64,
-    ) -> TokenStatus {
-        self.list.as_ref().map_or(TokenStatus::Absent, |list| {
+    ) -> Result<TokenStatus, idempotency::Fenced> {
+        self.list.as_ref().map_or(Ok(TokenStatus::Absent), |list| {
             list.idempotency.status(token, since_ms)
         })
     }
