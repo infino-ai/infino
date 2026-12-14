@@ -2095,7 +2095,10 @@ mod tests {
                 tombstones_codec::TombstonesSidecar,
             },
         },
-        test_helpers::{build_title_batch, default_supertable_options},
+        test_helpers::{
+            build_title_batch, default_supertable_options,
+            fault_storage::{FaultKind, FaultOp, FaultStorage},
+        },
     };
 
     /// A manifest listing, for the refund tests below.
@@ -3004,13 +3007,39 @@ mod tests {
         titles: &[&str],
         minted_first: i128,
     ) -> (TempDir, Supertable, WalStore, Uuid, i128, i128) {
-        let (dir, st, ws, wal, etag) = fixture_with_ipc_payload(titles, 101, minted_first).await;
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let (st, ws, sf, first, last) =
+            published_superfile_fixture_on(storage, titles, minted_first).await;
+        (dir, st, ws, sf, first, last)
+    }
+
+    /// [`published_superfile_fixture`] on a caller-supplied storage, so a
+    /// test can wrap the provider in a fault injector.
+    async fn published_superfile_fixture_on(
+        storage: Arc<dyn StorageProvider>,
+        titles: &[&str],
+        minted_first: i128,
+    ) -> (Supertable, WalStore, Uuid, i128, i128) {
+        let st =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
+        let ws = WalStore::new(storage);
+        let (wal, etag) = seed_update_wal(
+            &ws,
+            titles,
+            101,
+            minted_first,
+            Uuid::from_u128(FIXTURE_SUPERFILE_UUID),
+        )
+        .await;
         let pre_uuid = wal.preallocated_superfile_id.expect("set");
         run_append_phase(&st, &ws, &wal, &etag, None)
             .await
             .expect("append phase");
         let n = titles.len() as i128;
-        (dir, st, ws, pre_uuid, minted_first, minted_first + n - 1)
+        (st, ws, pre_uuid, minted_first, minted_first + n - 1)
     }
 
     /// The titles a reader of `st` sees, in order.
@@ -3143,10 +3172,9 @@ mod tests {
             .expect("finish");
     }
 
-    /// Seed an update of row `target` to `title` and land its bit, without
-    /// publishing it.
-    async fn land_update(
-        st: &Supertable,
+    /// Seed an update of row `target` to `title` with its target pending: the
+    /// state [`land_update_tombstones`] expects, before it lands.
+    async fn seed_landing_update(
         ws: &WalStore,
         target: i128,
         title: &str,
@@ -3166,6 +3194,22 @@ mod tests {
             .update_with_etag(wal.wal_id, &etag, &wal)
             .await
             .expect("target the row");
+        (wal, etag)
+    }
+
+    /// Seed an update of row `target` to `title` and land its bit, without
+    /// publishing it.
+    async fn land_update(
+        st: &Supertable,
+        ws: &WalStore,
+        target: i128,
+        title: &str,
+        wal_id_value: i128,
+        minted_first: i128,
+        superfile_id: Uuid,
+    ) -> (WalStateDoc, Etag) {
+        let (wal, etag) =
+            seed_landing_update(ws, target, title, wal_id_value, minted_first, superfile_id).await;
         land_update_tombstones(st, ws, &wal, &etag)
             .await
             .expect("land")
@@ -3247,6 +3291,56 @@ mod tests {
             "released: the stored bit reads as it does in any other process"
         );
 
+        let (_, wal, etag) = run_append_phase(&st, &ws, &wal, &etag, None)
+            .await
+            .expect("a retry publishes the replacement");
+        assert_eq!(visible_titles(&st), ["a2", "b2"], "published");
+        run_tombstone_phase(&st, &ws, &wal, &etag)
+            .await
+            .expect("finish");
+    }
+
+    /// The landing-time twin of [`a_failed_update_stops_holding_its_landed_bits`]:
+    /// a sidecar write that fails after storing its bit stops holding it, so
+    /// a read here sees what a read in any other process sees until a retry
+    /// publishes the replacement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_landing_stops_holding_its_landed_bits() {
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let faults = FaultStorage::wrap(local);
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let (st, ws, sf, first, last) =
+            published_superfile_fixture_on(Arc::clone(&storage), &["a", "b"], 9_000).await;
+        // The superfile has a stamped delete, so its lookups read the sidecar.
+        update_row(&st, &ws, first, "a2", 9_100, 9_500, Uuid::from_u128(0x9A01)).await;
+        let (wal, etag) =
+            seed_landing_update(&ws, last, "b2", 9_200, 9_600, Uuid::from_u128(0x9A02)).await;
+        let cache = st.inner().tombstone_cache.clone().expect("cache");
+
+        faults.fail_with(
+            FaultKind::LandedThenFailed,
+            FaultOp::PutIfMatch,
+            &WalStore::tombstones_path(sf),
+            1,
+        );
+        let err = land_update_tombstones(&st, &ws, &wal, &etag)
+            .await
+            .expect_err("a sidecar write that fails after landing fails the landing");
+        assert!(matches!(err, TombstonePhaseError::WalStore(_)), "{err:?}");
+        faults.clear();
+
+        cache.clear();
+        assert_eq!(
+            visible_titles(&st),
+            ["a2"],
+            "released: the stored bit reads as it does in any other process"
+        );
+
+        let (wal, etag) = land_update_tombstones(&st, &ws, &wal, &etag)
+            .await
+            .expect("a retry lands the bit");
         let (_, wal, etag) = run_append_phase(&st, &ws, &wal, &etag, None)
             .await
             .expect("a retry publishes the replacement");
