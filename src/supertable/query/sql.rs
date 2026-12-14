@@ -376,28 +376,26 @@ pub(crate) struct KeptTables {
     pub(crate) columns: Option<Arc<NamedColumns>>,
 }
 
-/// The names a statement may give its tables' columns: every word and
-/// string in its text, and every dotted run of words, folded to lower case.
-/// A superset of the columns it reads: a column is named by a word (quoted
-/// or not), and a word that names no column keeps nothing. A table is
-/// registered for the statement with only these columns (see
+/// The names a statement gives its tables' columns: each identifier it
+/// holds, each part of a dotted one and each `USING` column, normalized as
+/// the planner normalizes them (unquoted folded to lower case, quoted as
+/// written). The planner resolves a column only by one of these names, so
+/// they are a superset of the columns the statement reads. A table is
+/// registered for the statement with only the columns they name (see
 /// [`SupertableProvider::narrowed`]).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct NamedColumns(HashSet<String>);
 
 impl NamedColumns {
-    /// The names `words` holds, already folded to lower case.
-    pub(crate) fn new(words: HashSet<String>) -> Self {
-        Self(words)
+    /// The names `names` holds, already normalized.
+    pub(crate) fn new(names: HashSet<String>) -> Self {
+        Self(names)
     }
 
-    /// Whether the statement may name `column`, in any case.
+    /// Whether the statement may name `column`: the planner matches a
+    /// normalized name to a column's exactly.
     pub(crate) fn may_name(&self, column: &str) -> bool {
-        if column.chars().any(char::is_uppercase) {
-            self.0.contains(&column.to_lowercase())
-        } else {
-            self.0.contains(column)
-        }
+        self.0.contains(column)
     }
 }
 

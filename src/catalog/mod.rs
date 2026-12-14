@@ -55,13 +55,14 @@ use datafusion::{
     prelude::{Expr, SessionContext},
     sql::{
         parser::{DFParserBuilder, Statement as DFStatement},
-        planner::object_name_to_table_reference,
+        planner::{IdentNormalizer, object_name_to_table_reference},
         sqlparser::{
             ast::{
-                CastKind, DataType as SqlDataType, DollarQuotedString, ExactNumberInfo,
-                Expr as SqlExpr, GroupByExpr, Query, SelectItem, SetExpr,
-                Statement as SqlStatement, TableFactor, TableWithJoins, Value as SqlValue, Visit,
-                Visitor, visit_expressions, visit_expressions_mut, visit_statements,
+                CastKind, DataType as SqlDataType, ExactNumberInfo, Expr as SqlExpr, FunctionArg,
+                FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, Join, JoinConstraint,
+                JoinOperator, Query, Select, SelectItem, SetExpr, Statement as SqlStatement,
+                TableAlias, TableFactor, TableWithJoins, Value as SqlValue, Visit, Visitor,
+                visit_expressions, visit_expressions_mut, visit_statements,
             },
             dialect::GenericDialect,
             keywords::Keyword,
@@ -1447,7 +1448,7 @@ impl Connection {
                     declared_types,
                     // A statement that shows a table's columns shows them all.
                     columns: (!declared_types)
-                        .then(|| named_columns(sql, &statement))
+                        .then(|| named_columns(&statement, normalize))
                         .flatten()
                         .map(Arc::new),
                 };
@@ -2073,104 +2074,201 @@ struct Registration {
     columns: Option<Arc<NamedColumns>>,
 }
 
-/// The columns `statement` (whose text is `sql`) may name, when it reads no
-/// others, or `None` when it may read every column of a table:
+/// The columns `statement` may name, when it reads no others, or `None` when
+/// it may read every column of a table, or name its columns by position:
 ///
 /// - it is not a query (or an `EXPLAIN` of one);
 /// - a `*` or `t.*` selects every column of a table it reads directly, or
-///   `TABLE t` does;
+///   `TABLE t` does, or a `SELECT` of no columns (`FROM t`);
+/// - a query pipes on (`|>`), or a `*` or `t.*` stands as an expression or
+///   as a function's argument (other than `COUNT(*)`'s);
 /// - it joins `NATURAL`ly, on the columns two tables share;
-/// - its text does not tokenize.
+/// - it renames a table's columns by position (`FROM t AS x(a, b)`).
 ///
-/// Otherwise every column it reads is named in its text, so its tables are
-/// registered with only the columns some word or string of it may name.
-fn named_columns(sql: &str, statement: &DFStatement) -> Option<NamedColumns> {
-    match statement {
-        DFStatement::Statement(inner) => {
-            if !matches!(
-                inner.as_ref(),
-                SqlStatement::Query(_) | SqlStatement::Explain { .. }
-            ) {
-                return None;
-            }
-            if inner.visit(&mut WholeRows).is_break() {
-                return None;
-            }
-        }
-        DFStatement::Explain(explain) => return named_columns(sql, &explain.statement),
+/// Otherwise the planner resolves every column it reads from an identifier
+/// it holds: a bare one, a part of a dotted one, or a `USING` column. Each is
+/// normalized as the planner normalizes it (`normalize`: unquoted folded to
+/// lower case, quoted as written), and its tables are registered with only
+/// the columns those names match.
+fn named_columns(statement: &DFStatement, normalize: bool) -> Option<NamedColumns> {
+    let inner = match statement {
+        DFStatement::Statement(inner) => inner,
+        DFStatement::Explain(explain) => return named_columns(&explain.statement, normalize),
+        _ => return None,
+    };
+    match inner.as_ref() {
+        SqlStatement::Query(_) => {}
+        SqlStatement::Explain { statement, .. }
+            if matches!(statement.as_ref(), SqlStatement::Query(_)) => {}
         _ => return None,
     }
-    let tokens = SqlTokenizer::new(&GenericDialect {}, sql).tokenize().ok()?;
-    let mut words = HashSet::new();
-    // The dotted run the last word ended, and whether a `.` followed it.
-    let mut run: Option<String> = None;
-    let mut dot = false;
-    for token in &tokens {
-        match token {
-            Token::Word(word) => {
-                if word.quote_style.is_none() && word.keyword == Keyword::NATURAL {
-                    return None;
-                }
-                let value = word.value.to_lowercase();
-                let dotted = match (run.take(), dot) {
-                    (Some(before), true) => format!("{before}.{value}"),
-                    _ => value.clone(),
-                };
-                words.insert(dotted.clone());
-                words.insert(value);
-                run = Some(dotted);
-                dot = false;
-            }
-            Token::Period => dot = run.is_some(),
-            Token::Whitespace(_) => {}
-            Token::SingleQuotedString(text)
-            | Token::DoubleQuotedString(text)
-            | Token::DollarQuotedString(DollarQuotedString { value: text, .. })
-            | Token::EscapedStringLiteral(text)
-            | Token::UnicodeStringLiteral(text)
-            | Token::NationalStringLiteral(text) => {
-                words.insert(text.to_lowercase());
-                run = None;
-                dot = false;
-            }
-            _ => {
-                run = None;
-                dot = false;
-            }
-        }
+    let mut names = ColumnNames {
+        normalizer: IdentNormalizer::new(normalize),
+        names: HashSet::new(),
+    };
+    if inner.visit(&mut names).is_break() {
+        return None;
     }
-    Some(NamedColumns::new(words))
+    Some(NamedColumns::new(names.names))
 }
 
-/// Finds a query that reads every column of a table it reads directly (see
-/// [`named_columns`]).
-struct WholeRows;
+/// Collects the names a query gives its tables' columns, and stops at one
+/// that may read every column of a table (see [`named_columns`]).
+struct ColumnNames {
+    normalizer: IdentNormalizer,
+    names: HashSet<String>,
+}
 
-impl Visitor for WholeRows {
+impl ColumnNames {
+    fn add(&mut self, ident: &Ident) {
+        self.names.insert(self.normalizer.normalize(ident.clone()));
+    }
+
+    /// The `USING` columns of `joins`; stops at a `NATURAL` join.
+    fn add_joins(&mut self, joins: &[Join]) -> ControlFlow<()> {
+        for join in joins {
+            match join_constraint(&join.join_operator) {
+                Some(JoinConstraint::Natural) => return ControlFlow::Break(()),
+                Some(JoinConstraint::Using(columns)) => {
+                    for part in columns.iter().flat_map(|column| &column.0) {
+                        match part.as_ident() {
+                            Some(ident) => self.add(ident),
+                            None => return ControlFlow::Break(()),
+                        }
+                    }
+                }
+                Some(JoinConstraint::On(_) | JoinConstraint::None) | None => {}
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl Visitor for ColumnNames {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        if reads_whole_rows(&query.body) {
-            ControlFlow::Break(())
-        } else {
+        if query.pipe_operators.is_empty() && !reads_whole_rows(&query.body) {
             ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
         }
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        for from in &select.from {
+            self.add_joins(&from.joins)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        let renamed = |alias: &Option<TableAlias>| {
+            alias
+                .as_ref()
+                .is_some_and(|alias| !alias.columns.is_empty())
+        };
+        match factor {
+            TableFactor::Table {
+                alias, args: None, ..
+            } if renamed(alias) => ControlFlow::Break(()),
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias,
+            } => {
+                if renamed(alias) {
+                    return ControlFlow::Break(());
+                }
+                self.add_joins(&table_with_joins.joins)
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
+    fn pre_visit_expr(&mut self, expr: &SqlExpr) -> ControlFlow<()> {
+        match expr {
+            SqlExpr::Identifier(ident) => self.add(ident),
+            SqlExpr::CompoundIdentifier(idents) => {
+                for ident in idents {
+                    self.add(ident);
+                }
+            }
+            SqlExpr::Wildcard(_) | SqlExpr::QualifiedWildcard(..) => {
+                return ControlFlow::Break(());
+            }
+            SqlExpr::Function(function)
+                if [&function.parameters, &function.args]
+                    .into_iter()
+                    .any(passes_whole_rows) =>
+            {
+                return ControlFlow::Break(());
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
     }
 }
 
+/// The constraint `operator` joins on, if it takes one.
+fn join_constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
+    match operator {
+        JoinOperator::Join(constraint)
+        | JoinOperator::Inner(constraint)
+        | JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::Right(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint)
+        | JoinOperator::CrossJoin(constraint)
+        | JoinOperator::Semi(constraint)
+        | JoinOperator::LeftSemi(constraint)
+        | JoinOperator::RightSemi(constraint)
+        | JoinOperator::Anti(constraint)
+        | JoinOperator::LeftAnti(constraint)
+        | JoinOperator::RightAnti(constraint)
+        | JoinOperator::StraightJoin(constraint)
+        | JoinOperator::AsOf { constraint, .. } => Some(constraint),
+        JoinOperator::CrossApply
+        | JoinOperator::OuterApply
+        | JoinOperator::ArrayJoin
+        | JoinOperator::LeftArrayJoin
+        | JoinOperator::InnerArrayJoin => None,
+    }
+}
+
+/// Whether `arguments` pass a function a table's whole row: a `t.*`, or a
+/// `*` with options. A bare `*` (`COUNT(*)`) passes no column.
+fn passes_whole_rows(arguments: &FunctionArguments) -> bool {
+    let FunctionArguments::List(list) = arguments else {
+        return false;
+    };
+    list.args.iter().any(|arg| {
+        let (FunctionArg::Named { arg, .. }
+        | FunctionArg::ExprNamed { arg, .. }
+        | FunctionArg::Unnamed(arg)) = arg;
+        matches!(
+            arg,
+            FunctionArgExpr::QualifiedWildcard(_) | FunctionArgExpr::WildcardWithOptions(_)
+        )
+    })
+}
+
 /// Whether `body` selects every column of a table it reads directly: a `*`
-/// or `t.*` over a `FROM` that names a table, or `TABLE t`. A `*` over a
-/// subquery selects the subquery's columns, which its own query names. A
-/// body of a kind not listed here is taken to read every column.
+/// or `t.*`, or no column at all (`FROM t`), over a `FROM` that names a
+/// table, or `TABLE t`. A `*` over a subquery selects the subquery's columns,
+/// which its own query names. A body of a kind not listed here is taken to
+/// read every column.
 fn reads_whole_rows(body: &SetExpr) -> bool {
     match body {
         SetExpr::Select(select) => {
-            select.projection.iter().any(|item| {
-                matches!(
-                    item,
-                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
-                )
-            }) && select.from.iter().any(reads_a_table)
+            (select.projection.is_empty()
+                || select.projection.iter().any(|item| {
+                    matches!(
+                        item,
+                        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+                    )
+                }))
+                && select.from.iter().any(reads_a_table)
         }
         SetExpr::SetOperation { left, right, .. } => {
             reads_whole_rows(left) || reads_whole_rows(right)
@@ -2206,13 +2304,17 @@ mod named_columns_tests {
         read_only_statement(&SessionContext::new().state(), sql).expect("parses")
     }
 
+    /// Which of a table's columns `sql` may name, or `None` when it may read
+    /// them all.
     fn named(sql: &str) -> Option<Vec<&'static str>> {
-        let columns = named_columns(sql, &parsed(sql))?;
+        let columns = named_columns(&parsed(sql), true)?;
         Some(
-            ["a", "b", "Mixed", "x.y", "tags[]", "unnamed"]
-                .into_iter()
-                .filter(|column| columns.may_name(column))
-                .collect(),
+            [
+                "a", "b", "k", "x", "y", "Mixed", "mixed", "x.y", "tags[]", "count", "select",
+            ]
+            .into_iter()
+            .filter(|column| columns.may_name(column))
+            .collect(),
         )
     }
 
@@ -2220,17 +2322,43 @@ mod named_columns_tests {
     fn a_statement_that_names_its_columns_reads_only_those() {
         assert_eq!(named("SELECT a FROM t WHERE b = 1"), Some(vec!["a", "b"]));
         assert_eq!(named("SELECT COUNT(*) FROM t"), Some(vec![]));
+        // Quoted names keep their case; unquoted ones fold to lower case, as
+        // the planner resolves them.
         assert_eq!(named(r#"SELECT "Mixed" FROM t"#), Some(vec!["Mixed"]));
-        assert_eq!(named("SELECT MIXED FROM t"), Some(vec!["Mixed"]));
+        assert_eq!(named("SELECT MIXED FROM t"), Some(vec!["mixed"]));
         assert_eq!(
             named(r#"SELECT "x.y", "tags[]" FROM t"#),
             Some(vec!["x.y", "tags[]"])
         );
-        assert_eq!(named("SELECT x.y FROM t AS x"), Some(vec!["x.y"]));
+        // Each part of a dotted name may be a column, but not the whole.
+        assert_eq!(named("SELECT x.y FROM t AS x"), Some(vec!["x", "y"]));
+        // Columns named like keywords, and a function named like a column.
+        assert_eq!(
+            named(r#"SELECT "count" FROM t WHERE "select" > 1"#),
+            Some(vec!["count", "select"])
+        );
+        assert_eq!(named("SELECT COUNT(a) FROM t"), Some(vec!["a"]));
+        // A string names no column.
+        assert_eq!(named("SELECT f('b') FROM t"), Some(vec![]));
+        // A `USING` column.
+        assert_eq!(
+            named("SELECT a FROM t JOIN u USING (k)"),
+            Some(vec!["a", "k"])
+        );
+        assert_eq!(
+            named("SELECT a FROM t JOIN (u JOIN v USING (k)) ON t.a = u.b"),
+            Some(vec!["a", "b", "k"])
+        );
         // A `*` over a subquery selects what the subquery names.
         assert_eq!(named("SELECT * FROM (SELECT a FROM t) s"), Some(vec!["a"]));
-        // A string may name a column a function reads.
-        assert_eq!(named("SELECT f('b') FROM t"), Some(vec!["b"]));
+        assert_eq!(
+            named("WITH s AS (SELECT a, b FROM t) SELECT a FROM s"),
+            Some(vec!["a", "b"])
+        );
+        assert_eq!(
+            named("SELECT a FROM t WHERE EXISTS (SELECT b FROM u WHERE u.k = t.k)"),
+            Some(vec!["a", "b", "k"])
+        );
         assert_eq!(named("EXPLAIN SELECT a FROM t"), Some(vec!["a"]));
     }
 
@@ -2239,10 +2367,16 @@ mod named_columns_tests {
         for sql in [
             "SELECT * FROM t",
             "SELECT t.* FROM t",
+            "SELECT * EXCLUDE (a) FROM t",
             "SELECT * FROM t JOIN (SELECT a FROM u) s ON t.a = s.a",
             "SELECT a FROM t UNION ALL SELECT * FROM u",
             "SELECT a FROM (SELECT * FROM t) s",
+            "WITH s AS (SELECT * FROM t) SELECT a FROM s",
+            "SELECT a FROM t WHERE EXISTS (SELECT * FROM u WHERE u.k = t.k)",
             "SELECT a FROM t NATURAL JOIN u",
+            "SELECT a FROM t AS x(a, b)",
+            "FROM t",
+            "SELECT a FROM t |> WHERE a > 1",
             "EXPLAIN SELECT * FROM t",
             "SHOW TABLES",
         ] {
@@ -9447,6 +9581,100 @@ mod tests {
             conn.inner.statement_plans.get(search).is_none(),
             "a search function's statement"
         );
+    }
+
+    /// Runs `sql` on `conn`: its rows, and the columns of the one table its
+    /// kept plan scans.
+    fn rows_and_scanned_columns(conn: &Connection, sql: &str) -> (String, Vec<String>) {
+        let rows = pretty_format_batches(&conn.query_sql(sql).expect(sql))
+            .expect("format")
+            .to_string();
+        let (_, plan) = conn.inner.statement_plans.get(sql).expect("kept");
+        let mut scans = Vec::new();
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                scans.push(
+                    scan.source
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|field| field.name().clone())
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("walk the plan");
+        let [scanned] = <[_; 1]>::try_from(scans).expect("one scan");
+        (rows, scanned)
+    }
+
+    /// A statement that names a few of a table's columns plans over only
+    /// those and the id column, and answers as a statement over every column
+    /// does. Run again after a column its text names is added, a kept
+    /// statement plans over that column too.
+    #[test]
+    fn a_statement_plans_over_only_the_columns_it_names() {
+        let conn = connect("memory://").expect("connect");
+        let mut fields = vec![
+            Field::new("k", DataType::LargeUtf8, false),
+            Field::new("Mixed", DataType::Int64, true),
+        ];
+        fields.extend((0..20).map(|i| Field::new(format!("c{i}"), DataType::Int64, true)));
+        let schema = Arc::new(Schema::new(fields));
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(LargeStringArray::from(vec!["a", "b", "c"])),
+            Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])),
+        ];
+        columns
+            .extend((0..20).map(|i| Arc::new(Int64Array::from(vec![i, i + 1, i + 2])) as ArrayRef));
+        conn.create_table("wide", Arc::clone(&schema), IndexSpec::new())
+            .expect("create")
+            .append(&RecordBatch::try_new(schema, columns).expect("batch"), None)
+            .expect("append");
+
+        let id_column = crate::supertable::options::default_id_column();
+        // The columns of `every` that `names` holds, and the id column.
+        let kept = |every: &[String], names: &[&str]| -> Vec<String> {
+            every
+                .iter()
+                .filter(|name| **name == id_column || names.contains(&name.as_str()))
+                .cloned()
+                .collect()
+        };
+
+        let (_, every) = rows_and_scanned_columns(&conn, "SELECT * FROM wide");
+        let narrow = r#"SELECT k, "Mixed" FROM wide WHERE c3 > 3 ORDER BY k"#;
+        let whole = r#"SELECT k, "Mixed" FROM (SELECT * FROM wide) s WHERE c3 > 3 ORDER BY k"#;
+        let (rows, scanned) = rows_and_scanned_columns(&conn, narrow);
+        assert_eq!(scanned, kept(&every, &["k", "Mixed", "c3"]));
+        assert!(scanned.len() < every.len(), "narrowed: {scanned:?}");
+        assert_eq!(rows, rows_and_scanned_columns(&conn, whole).0);
+
+        // `note` names no column of `wide` yet, only the subquery's alias.
+        let narrow = "SELECT note FROM (SELECT k AS note FROM wide) s ORDER BY note";
+        let whole = "SELECT note FROM (SELECT k AS note FROM (SELECT * FROM wide) w) s \
+                     ORDER BY note";
+        let (rows, scanned) = rows_and_scanned_columns(&conn, narrow);
+        assert_eq!(scanned, kept(&every, &["k"]));
+        assert_eq!(rows, rows_and_scanned_columns(&conn, whole).0);
+        conn.apply_schema(
+            "wide",
+            &SchemaPatch::new(vec![
+                FieldPatch::named("note").with_type(DataType::LargeUtf8),
+            ]),
+            None,
+        )
+        .expect("add a column");
+        let (_, every) = rows_and_scanned_columns(&conn, "SELECT * FROM wide");
+        assert!(every.iter().any(|name| name == "note"), "{every:?}");
+        let (rows, scanned) = rows_and_scanned_columns(&conn, narrow);
+        assert_eq!(
+            scanned,
+            kept(&every, &["k", "note"]),
+            "a column added since"
+        );
+        assert_eq!(rows, rows_and_scanned_columns(&conn, whole).0);
     }
 
     /// A kept statement whose column has changed type since is parsed again:
