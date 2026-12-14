@@ -70,7 +70,9 @@ pub enum BuildError {
     #[error("FTS column {column:?} not found in schema")]
     FtsColumnMissing { column: String },
 
-    #[error("FTS column {column:?} must be LargeUtf8; found {actual}")]
+    #[error(
+        "FTS column {column:?} must be LargeUtf8, or a list of strings under the keyword analyzer without positions; found {actual}"
+    )]
     FtsColumnMustBeLargeUtf8 { column: String, actual: String },
 
     /// A column declared BM25 parameters outside their valid ranges.

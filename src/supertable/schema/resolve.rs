@@ -206,6 +206,14 @@ fn check_term_lengths(
             .map(term_len)
             .max(),
         DataType::Utf8View => array.as_string_view().iter().flatten().map(term_len).max(),
+        // A list's values are each one term (see `is_string_list`).
+        DataType::List(_) | DataType::LargeList(_) => {
+            let values = match array.data_type() {
+                DataType::List(_) => array.as_list::<i32>().values().clone(),
+                _ => array.as_list::<i64>().values().clone(),
+            };
+            return check_term_lengths(column, index, &values);
+        }
         _ => None,
     };
     match longest {

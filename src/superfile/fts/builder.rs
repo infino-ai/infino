@@ -2384,21 +2384,35 @@ impl FtsBuilder {
         local_doc_id: u32,
         text: &str,
     ) -> Result<(), BuildError> {
-        self.add_row(column_id, local_doc_id, Some(text))
+        self.add_row(column_id, local_doc_id, &[text])
+    }
+
+    /// Index each of `values` for `(column_id, local_doc_id)`, all one
+    /// document's: a list column's values for one row. The document's
+    /// length is the tokens of every value together. No value is a document
+    /// with no tokens, as [`Self::add_null_doc`] records. A list column is
+    /// indexed without positions, so no position spans two values.
+    pub fn add_doc_values(
+        &mut self,
+        column_id: u32,
+        local_doc_id: u32,
+        values: &[&str],
+    ) -> Result<(), BuildError> {
+        self.add_row(column_id, local_doc_id, values)
     }
 
     /// Record a null value for `(column_id, local_doc_id)`: a document
     /// with no tokens. Not the same as `add_doc` with `""`, which a
     /// keyword column indexes as the empty-string term.
     pub fn add_null_doc(&mut self, column_id: u32, local_doc_id: u32) -> Result<(), BuildError> {
-        self.add_row(column_id, local_doc_id, None)
+        self.add_row(column_id, local_doc_id, &[])
     }
 
     fn add_row(
         &mut self,
         column_id: u32,
         local_doc_id: u32,
-        text: Option<&str>,
+        texts: &[&str],
     ) -> Result<(), BuildError> {
         let col_idx = column_id as usize;
         if col_idx >= self.columns.len() {
@@ -2492,7 +2506,7 @@ impl FtsBuilder {
                 }
                 *slot += 1;
             };
-            if let Some(text) = text {
+            for &text in texts {
                 if let Some(standard) = standard_tok {
                     standard.tokenize_each_inline(text, &mut on_token);
                 } else if let Some(chain) = chain_tok {
@@ -2566,7 +2580,7 @@ impl FtsBuilder {
                     }
                 }
             };
-            if let Some(text) = text {
+            for &text in texts {
                 if let Some(standard) = standard_tok {
                     // `standard` drops nothing — every segment carrying an
                     // alphanumeric is emitted — so an emission ordinal *is*

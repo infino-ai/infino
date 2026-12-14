@@ -877,7 +877,7 @@ impl SupertableOptions {
                     column: fc.column.clone(),
                 })?;
             let f = schema.field(idx);
-            if f.data_type() != &DataType::LargeUtf8 {
+            if !crate::superfile::builder::fts_column_type_fits(f.data_type(), fc) {
                 return Err(BuildError::FtsColumnMustBeLargeUtf8 {
                     column: fc.column.clone(),
                     actual: format!("{:?}", f.data_type()),

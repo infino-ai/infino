@@ -485,10 +485,21 @@ async fn term_counts_wanted(provider: &SupertableProvider, column: &str) -> bool
 
 /// Whether `column` is indexed by the `keyword` analyzer, which holds each
 /// whole value as one term.
+/// A list column's index holds each of a row's values, so its terms count
+/// values, not rows: it is never one here.
 pub(crate) fn is_keyword_column(manifest: &ManifestSnapshot, column: &str) -> bool {
     manifest
         .try_fts_tokenizer_for(column)
         .is_some_and(|tokenizer| tokenizer.name() == KEYWORD_TOKENIZER)
+        && !is_list_column(manifest, column)
+}
+
+/// Whether `column` of `manifest`'s table is a list.
+fn is_list_column(manifest: &ManifestSnapshot, column: &str) -> bool {
+    manifest
+        .table_schema()
+        .field_named(column)
+        .is_some_and(|field| matches!(field.data_type, DataType::List(_) | DataType::LargeList(_)))
 }
 
 /// The `keyword` columns of `manifest`'s table. Read from each column's
@@ -499,7 +510,9 @@ fn keyword_columns(manifest: &ManifestSnapshot) -> Vec<String> {
     manifest
         .fts_configs()
         .into_iter()
-        .filter(|config| config.analyzer == Analyzer::Keyword)
+        .filter(|config| {
+            config.analyzer == Analyzer::Keyword && !is_list_column(manifest, &config.column)
+        })
         .map(|config| config.column)
         .collect()
 }

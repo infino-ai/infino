@@ -22,7 +22,11 @@ use super::{
     error::SchemaError,
     types::{data_type_from_keys, type_keys},
 };
-use crate::superfile::{fts::analysis::check_chain, range::KeyKind};
+use crate::superfile::{
+    builder::is_string_list,
+    fts::analysis::{Analyzer, check_chain},
+    range::KeyKind,
+};
 
 /// One change to the schema. Not public API: the write is the patch.
 #[derive(Debug, Clone, PartialEq)]
@@ -712,6 +716,23 @@ fn check_index_fits(
     data_type: &DataType,
 ) -> Result<(), SchemaError> {
     match index {
+        ColumnIndex::Fts {
+            analyzer,
+            positions,
+            stored,
+            ..
+        } if is_string_list(data_type) => {
+            if *analyzer == Analyzer::Keyword && !*positions && *stored {
+                Ok(())
+            } else {
+                Err(SchemaError::InvalidIndex {
+                    column: column.to_owned(),
+                    reason: "a full-text index over a list of strings takes the keyword \
+                             analyzer, stored and without positions"
+                        .to_owned(),
+                })
+            }
+        }
         ColumnIndex::Fts { .. }
             if !matches!(
                 data_type,
@@ -720,7 +741,10 @@ fn check_index_fits(
         {
             Err(SchemaError::InvalidIndex {
                 column: column.to_owned(),
-                reason: format!("a full-text index needs a string column, not `{data_type}`"),
+                reason: format!(
+                    "a full-text index needs a string column or a list of strings, not \
+                     `{data_type}`"
+                ),
             })
         }
         ColumnIndex::Fts {
@@ -764,6 +788,14 @@ fn index_after_retype(index: Option<ColumnIndex>, to: &DataType) -> Option<Colum
         {
             index
         }
+        // A list keeps its index only as a list of strings: an index a
+        // string column held may take positions or another analyzer.
+        Some(ColumnIndex::Fts {
+            analyzer: Analyzer::Keyword,
+            positions: false,
+            stored: true,
+            ..
+        }) if is_string_list(to) => index,
         Some(ColumnIndex::Range) if KeyKind::of(to).is_some() => index,
         _ => None,
     }

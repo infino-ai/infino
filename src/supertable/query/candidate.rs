@@ -109,6 +109,7 @@ use std::{
     sync::Arc,
 };
 
+use arrow_array::{ArrayRef, cast::AsArray};
 use arrow_schema::{DataType, TimeUnit};
 use datafusion::{
     logical_expr::{
@@ -2412,6 +2413,7 @@ pub(crate) fn exact_filter(
         }
         _ => exact_text_match(filter, resolve)
             .or_else(|| exact_keyword_equality(filter, resolve))
+            .or_else(|| exact_list_membership(filter, resolve))
             .or_else(|| exact_contains(filter, fts_cols, resolve).map(ExactFilter::Contains))
             .or_else(|| exact_word_pattern(filter, resolve).map(ExactFilter::Contains))
             .or_else(|| exact_word_within(filter, resolve).map(ExactFilter::Contains)),
@@ -2639,6 +2641,90 @@ fn terms_all(
 }
 
 /// Extract a UTF-8 string from a scalar literal, if it is one.
+/// A list membership test as [`list_membership`] reads it, over a column
+/// whose `keyword` index holds each of a row's values as one term: the rows
+/// of a value's term are exactly the rows whose list holds the value, so
+/// each value is one whole-term leaf, under `OR` for several. A null list
+/// holds no term, as `array_has` holds for no null list.
+fn exact_list_membership(
+    filter: &Expr,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> Option<ExactFilter> {
+    let (column, values) = list_membership(filter)?;
+    if resolve(column)?.name() != KEYWORD_TOKENIZER {
+        return None;
+    }
+    let mut leaves: Vec<ExactFilter> = values
+        .into_iter()
+        .map(|value| {
+            ExactFilter::Contains(ExactContains {
+                column: column.to_owned(),
+                needle: value,
+                kind: LeafKind::Term,
+            })
+        })
+        .collect();
+    match leaves.len() {
+        0 => None,
+        1 => leaves.pop(),
+        _ => Some(ExactFilter::Or(leaves)),
+    }
+}
+
+/// The column and values of a list membership test: `array_has(column, 'v')`,
+/// one value, or `array_has_any(column, ['a', 'b'])`, any of them, over a
+/// bare column with string literals (a null value among them matches
+/// nothing and is left out). `None` for any other shape, or no value left.
+pub(crate) fn list_membership(filter: &Expr) -> Option<(&str, Vec<String>)> {
+    let Expr::ScalarFunction(call) = filter else {
+        return None;
+    };
+    let [Expr::Column(column), needles] = call.args.as_slice() else {
+        return None;
+    };
+    let values = match call.func.name() {
+        "array_has" => match needles {
+            Expr::Literal(value, _) => vec![scalar_str(value)?.to_owned()],
+            _ => return None,
+        },
+        "array_has_any" => literal_strings(needles)?,
+        _ => return None,
+    };
+    (!values.is_empty()).then_some((column.name.as_str(), values))
+}
+
+/// The strings of a list literal, or of `make_array` over string literals;
+/// a null item is left out. `None` when an item is not a string.
+fn literal_strings(expr: &Expr) -> Option<Vec<String>> {
+    match expr {
+        Expr::Literal(ScalarValue::List(list), _) => array_strings(list.values()),
+        Expr::Literal(ScalarValue::LargeList(list), _) => array_strings(list.values()),
+        Expr::ScalarFunction(call) if call.func.name() == "make_array" => call
+            .args
+            .iter()
+            .filter(|arg| !matches!(arg, Expr::Literal(value, _) if value.is_null()))
+            .map(|arg| match arg {
+                Expr::Literal(value, _) => scalar_str(value).map(str::to_owned),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// The non-null strings of `values`, a string array of any width.
+fn array_strings(values: &ArrayRef) -> Option<Vec<String>> {
+    if !matches!(
+        values.data_type(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) {
+        return None;
+    }
+    let values = arrow::compute::cast(values, &DataType::LargeUtf8).ok()?;
+    let strings = values.as_string::<i64>();
+    Some(strings.iter().flatten().map(str::to_owned).collect())
+}
+
 fn scalar_str(v: &ScalarValue) -> Option<&str> {
     match v {
         ScalarValue::Utf8(Some(s))

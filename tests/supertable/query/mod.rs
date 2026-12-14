@@ -13,6 +13,7 @@ mod hybrid_hidden_index;
 pub mod hybrid_search;
 mod id_resolve;
 mod json_functions;
+mod keyword_lists;
 pub mod match_search;
 mod op_stats;
 mod phrase_prune;

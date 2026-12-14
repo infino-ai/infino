@@ -79,8 +79,8 @@ use std::{
 };
 
 use arrow_array::{
-    Array, ArrayRef, Decimal128Array, LargeStringArray, RecordBatch, RecordBatchOptions,
-    RecordBatchReader,
+    Array, ArrayRef, Decimal128Array, LargeListArray, LargeStringArray, ListArray, RecordBatch,
+    RecordBatchOptions, RecordBatchReader,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use parquet::{
@@ -2121,7 +2121,7 @@ impl SuperfileBuilder {
                 Err(_) => return Err(BuildError::FtsColumnMissing(fc.column.clone())),
             };
             let f = opts.schema.field(idx);
-            if f.data_type() != &DataType::LargeUtf8 {
+            if !fts_column_type_fits(f.data_type(), fc) {
                 return Err(BuildError::FtsColumnMustBeLargeUtf8 {
                     column: fc.column.clone(),
                     actual: format!("{:?}", f.data_type()),
@@ -5189,20 +5189,81 @@ pub(crate) fn index_fts_rows(
             continue;
         };
         let arr = batch.column(schema_idx);
-        let strs = arr
+        if let Some(strs) = arr.as_any().downcast_ref::<LargeStringArray>() {
+            for row in 0..batch.num_rows() {
+                let local_doc_id = first_doc + row as u32;
+                if strs.is_null(row) {
+                    fb.add_null_doc(col_id as u32, local_doc_id)?;
+                } else {
+                    fb.add_doc(col_id as u32, local_doc_id, strs.value(row))?;
+                }
+            }
+            continue;
+        }
+        // A list of strings (see [`fts_column_type_fits`]): each row is one
+        // document of its values; a null value is skipped.
+        let invalid = || BuildError::FtsColumnTypeInvalid {
+            column: batch.schema().field(schema_idx).name().clone(),
+            actual: format!("{:?}", arr.data_type()),
+        };
+        let (offsets, values): (Vec<usize>, ArrayRef) =
+            if let Some(list) = arr.as_any().downcast_ref::<ListArray>() {
+                let offsets = list.value_offsets().iter().map(|&o| o as usize).collect();
+                (offsets, Arc::clone(list.values()))
+            } else if let Some(list) = arr.as_any().downcast_ref::<LargeListArray>() {
+                let offsets = list.value_offsets().iter().map(|&o| o as usize).collect();
+                (offsets, Arc::clone(list.values()))
+            } else {
+                return Err(invalid());
+            };
+        let values = arrow::compute::cast(&values, &DataType::LargeUtf8).map_err(|_| invalid())?;
+        let strs = values
             .as_any()
             .downcast_ref::<LargeStringArray>()
-            .expect("schema validated as LargeUtf8");
+            .ok_or_else(invalid)?;
+        let mut row_values: Vec<&str> = Vec::new();
         for row in 0..batch.num_rows() {
             let local_doc_id = first_doc + row as u32;
-            if strs.is_null(row) {
+            if arr.is_null(row) {
                 fb.add_null_doc(col_id as u32, local_doc_id)?;
-            } else {
-                fb.add_doc(col_id as u32, local_doc_id, strs.value(row))?;
+                continue;
             }
+            row_values.clear();
+            row_values.extend(
+                (offsets[row]..offsets[row + 1])
+                    .filter(|&at| strs.is_valid(at))
+                    .map(|at| strs.value(at)),
+            );
+            fb.add_doc_values(col_id as u32, local_doc_id, &row_values)?;
         }
     }
     Ok(())
+}
+
+/// Whether a column of `data_type` can carry the full-text index `config`
+/// describes: a `LargeUtf8` column under any analyzer, or a stored list of
+/// strings under the `keyword` analyzer without positions, each value of a
+/// row one term of its document (a field a document gives several values).
+/// The list is stored: its values check a row the index leaves in doubt.
+pub(crate) fn fts_column_type_fits(data_type: &DataType, config: &FtsConfig) -> bool {
+    match data_type {
+        DataType::LargeUtf8 => true,
+        list if is_string_list(list) => {
+            config.analyzer == Analyzer::Keyword && !config.positions && config.stored
+        }
+        _ => false,
+    }
+}
+
+/// Whether `data_type` is a list (or large list) of strings.
+pub(crate) fn is_string_list(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(item) | DataType::LargeList(item) => matches!(
+            item.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ),
+        _ => false,
+    }
 }
 
 /// Finalize the FTS + vector blobs to two scratch temp files. At corpus scale

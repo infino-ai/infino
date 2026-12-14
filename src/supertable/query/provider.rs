@@ -154,7 +154,7 @@ use crate::{
             candidate::{
                 CandidatePlan, ExactContains, ExactFilter, ExactText, LeafKind, PoolFile,
                 RangeColumns, Resolved, SelectionGate, TermMemos, exact_filter, exact_range,
-                like_prune_leaves, negation_covered, range_covers, single_range,
+                like_prune_leaves, list_membership, negation_covered, range_covers, single_range,
             },
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
@@ -6606,7 +6606,19 @@ fn collect_value_set_leaves(
                 emit_value_set_leaves(c.name.clone(), values, fts_cols, resolve, out);
             }
         }
-        _ => {}
+        // A list membership test on a list column whose index holds each
+        // value as a term: a superfile holding none of the values holds no
+        // matching row. A list has no min/max, so there is no value-set leaf.
+        _ => {
+            if let Some((column, values)) = list_membership(expr)
+                && fts_cols.contains(column)
+                && let Some(tok) = resolve(column)
+                && let Some(leaf) =
+                    value_set_term_leaf(column, tok.as_ref(), values.iter().map(String::as_str))
+            {
+                out.push(leaf);
+            }
+        }
     }
 }
 
