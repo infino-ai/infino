@@ -1094,9 +1094,10 @@ impl Supertable {
         &self,
         op_stats: Option<Arc<OpStatsCollector>>,
     ) -> SupertableReader {
+        let manifest = self.inner.manifest.load_full();
         SupertableReader {
-            manifest: self.inner.manifest.load_full(),
-            tombstone_cache: self.inner.tombstone_cache.clone(),
+            tombstone_cache: pinned_cache(self.inner.tombstone_cache.as_ref(), &manifest),
+            manifest,
             inner: Arc::clone(&self.inner),
             op_stats,
         }
@@ -2849,6 +2850,15 @@ fn build_tombstone_cache(
 /// The tombstone-seq view of `manifest`, in the shape the sidecar
 /// cache validates against. An in-process-only manifest (no
 /// persisted list) has no sidecars, so its view is empty.
+/// `cache` for a reader of `manifest`: its deletes are read as of that
+/// manifest (see [`SidecarCache::pinned_to`]).
+pub(crate) fn pinned_cache(
+    cache: Option<&Arc<SidecarCache>>,
+    manifest: &Arc<ManifestSnapshot>,
+) -> Option<Arc<SidecarCache>> {
+    cache.map(|c| Arc::new(c.pinned_to(Arc::clone(manifest))))
+}
+
 fn tombstone_seq_view(manifest: &ManifestSnapshot) -> Arc<TombstoneSeqView> {
     Arc::new(TombstoneSeqView {
         manifest_id: manifest.manifest_id,
@@ -2955,6 +2965,7 @@ impl WeakReader {
     /// This handle over `manifest`, another snapshot of the same table.
     pub(crate) fn over(&self, manifest: Arc<ManifestSnapshot>) -> Self {
         Self {
+            tombstone_cache: pinned_cache(self.tombstone_cache.as_ref(), &manifest),
             manifest,
             ..self.clone()
         }

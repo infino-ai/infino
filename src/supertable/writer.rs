@@ -8179,7 +8179,10 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             let reader = crate::supertable::handle::SupertableReader::from_inner_pinned(
                 Arc::clone(&hidden_inner),
                 Arc::clone(&hidden_manifest),
-                hidden_inner.tombstone_cache.clone(),
+                crate::supertable::handle::pinned_cache(
+                    hidden_inner.tombstone_cache.as_ref(),
+                    &hidden_manifest,
+                ),
                 None,
             );
             reader.build_global_fine_assign_router(&column).await
