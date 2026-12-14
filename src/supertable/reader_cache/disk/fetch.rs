@@ -9,6 +9,7 @@ use std::{
     fs,
     io::{ErrorKind, SeekFrom},
     mem,
+    ops::Range,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
@@ -54,7 +55,7 @@ use crate::{
             config::ColdFetchMode,
             disk::{
                 fill_wait::{FillWait, FillWaiters, PromotionDefer},
-                sources::mmap_readonly_with_handle,
+                sources::{mmap_readonly_with_handle, open_mapped_reader},
                 *,
             },
         },
@@ -132,7 +133,7 @@ impl DiskCacheStore {
         verify_crc: bool,
     ) -> Result<Arc<CachedEntry>, DiskCacheError> {
         let (mmap, bytes) = mmap_readonly_with_handle(path).map_err(DiskCacheError::Io)?;
-        let reader = SuperfileReader::open_with(bytes, OpenOptions { verify_crc })?;
+        let reader = open_mapped_reader(&mmap, bytes, OpenOptions { verify_crc })?;
         Ok(self.build_mmap_entry(Arc::new(reader), mmap, size, None))
     }
 
@@ -1017,7 +1018,8 @@ impl DiskCacheStore {
         // their tempfile for the same reason; the mmap survives the rename,
         // since it is the same inode under a new name.
         let (mmap, bytes) = mmap_readonly_with_handle(&tmp).map_err(DiskCacheError::Io)?;
-        let reader = match SuperfileReader::open_with(
+        let reader = match open_mapped_reader(
+            &mmap,
             bytes,
             OpenOptions {
                 verify_crc: self.config.crc_verification.verifies_on_landing(),
@@ -1155,7 +1157,8 @@ async fn finalize_to_mmap(
         drop(file);
         // A landing: the finalizer has just completed the file on disk.
         let (mmap, bytes) = mmap_readonly_with_handle(&tmp_path)?;
-        let reader = SuperfileReader::open_with(
+        let reader = open_mapped_reader(
+            &mmap,
             bytes,
             OpenOptions {
                 verify_crc: store.config.crc_verification.verifies_on_landing(),
@@ -1808,7 +1811,8 @@ async fn lazy_background_fill(
                 .await?
         }
         None => {
-            let reader = SuperfileReader::open_with(
+            let reader = open_mapped_reader(
+                &mmap_arc,
                 mapped,
                 OpenOptions {
                     verify_crc: store.config.crc_verification.verifies_on_landing(),
@@ -2004,6 +2008,20 @@ impl LazyByteSource for HoleFallbackSource {
         }
         // Spanning sync reads are rare; force the async path.
         None
+    }
+
+    fn will_need(&self, ranges: &[Range<u64>]) {
+        let (mut local, mut fallback) = (Vec::new(), Vec::new());
+        for r in ranges {
+            let len = r.end - r.start;
+            if !self.overlaps_hole(r.start, len) {
+                local.push(r.clone());
+            } else if self.fully_in_hole(r.start, len) {
+                fallback.push(r.clone());
+            }
+        }
+        self.local.will_need(&local);
+        self.fallback.will_need(&fallback);
     }
 }
 

@@ -547,8 +547,9 @@ pub(crate) use live::{CachedAheadOfCommit, LiveSuperfiles};
 use live::{LiveSets, LiveTables};
 pub(crate) use scratch::RunScratch;
 pub(crate) use sources::{
-    ArcMmapOwner, give_back_temp_file_charge, mmap_charged_temp_file_bytes, mmap_readonly_bytes,
-    mmap_temp_file_bytes, release_temp_file, restore_temp_file_charge, temp_file_behind,
+    ArcMmapOwner, advise_not_resident, give_back_temp_file_charge, mmap_charged_temp_file_bytes,
+    mmap_readonly_bytes, mmap_temp_file_bytes, release_temp_file, restore_temp_file_charge,
+    temp_file_behind,
 };
 
 impl DiskCacheStore {

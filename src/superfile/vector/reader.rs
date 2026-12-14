@@ -50,7 +50,7 @@ use crate::{
         },
         lazy_source::{
             ARC_COUNTS_BYTES, LazyByteSource, LazyByteSourceError, PrefetchedSource,
-            RangeCoalescePlan, Source,
+            RangeCoalescePlan, RangeHint, Source,
         },
         load_watch::{LoadListener, LoadWatch},
         vector::{
@@ -404,9 +404,38 @@ pub struct VectorReader {
     cold_stable_id_region: std::sync::Mutex<Option<Bytes>>,
     /// Told when a cold probe stashes the stable-id region.
     loads: LoadWatch,
+    /// The mapping under an in-memory [`Source`], told which ranges a query
+    /// reads next. `None` for bytes not read from a mapped file.
+    range_hint: Option<Arc<dyn RangeHint>>,
 }
 
 impl VectorReader {
+    /// Tell `hint` which ranges of this reader's in-memory bytes a query reads
+    /// next. Only for bytes that are a slice of the mapping `hint` advises.
+    pub(crate) fn set_range_hint(&mut self, hint: Arc<dyn RangeHint>) {
+        self.range_hint = Some(hint);
+    }
+
+    /// Start reading `ranges` of the blob in the background, ahead of the
+    /// reads that touch them, so each range is read once and whole instead
+    /// of page by page as it is touched.
+    fn will_need(&self, ranges: &[Range<usize>]) {
+        match &self.source {
+            Source::InMemory(bytes) => {
+                if let Some(hint) = self.range_hint.as_deref() {
+                    hint.will_need(bytes, ranges);
+                }
+            }
+            Source::Lazy(source) => {
+                let ranges: Vec<Range<u64>> = ranges
+                    .iter()
+                    .map(|r| r.start as u64..r.end as u64)
+                    .collect();
+                source.will_need(&ranges);
+            }
+        }
+    }
+
     /// Call `listener` after each read that loads a column's quantizer and
     /// norms or stashes the stable-id region.
     pub(crate) fn watch_loads(&self, listener: &LoadListener) {
@@ -1365,6 +1394,7 @@ impl VectorReader {
             flat_cluster_base: Vec::new(),
             cold_stable_id_region: std::sync::Mutex::new(None),
             loads: LoadWatch::default(),
+            range_hint: None,
         })
     }
 
@@ -1562,6 +1592,7 @@ impl VectorReader {
             flat_cluster_base,
             cold_stable_id_region: std::sync::Mutex::new(None),
             loads: LoadWatch::default(),
+            range_hint: None,
         })
     }
 
@@ -3959,6 +3990,8 @@ impl VectorReader {
                     kernel_cpu_ns: 0,
                 };
                 tally.kernel_cpu_ns += meta_ns;
+                // Start reading every prefix of the cell before the scan touches the first.
+                self.will_need(&prefix_ranges);
                 // Warm fast path: every prefix resident -> defer rerank.
                 // The resident-range assembly is a real memcpy per cell
                 // (codes + doc-ids blocks), so it counts as this query's
@@ -4180,6 +4213,8 @@ impl VectorReader {
                 // (measured on Cohere-1M defaults: 25.3K sync lookups
                 // ≈ 8.5 ms of a 22 ms warm query). Any missing span falls
                 // back to the coalesced remote plan, as before.
+                // Start reading each survivor's row, not its cluster's whole span.
+                self.will_need(&ranges);
                 let span_by_cluster = survivor_cluster_spans(&rerank_cands, &ranges);
                 let spans: Option<HashMap<u32, (usize, Bytes)>> = span_by_cluster
                     .iter()
@@ -6740,6 +6775,7 @@ mod tests {
         collections::HashSet,
         fs::File,
         hint::black_box,
+        mem::take,
         path::{Path, PathBuf},
         sync::Arc,
         time::Duration,
@@ -11083,6 +11119,102 @@ mod tests {
             immediate.0, deferred,
             "deferred scan+select+rerank must equal the immediate probe's top-k"
         );
+    }
+
+    /// Byte ranges of one blob a reader asked to have read ahead.
+    #[derive(Debug)]
+    struct RecordingHint {
+        blob_start: usize,
+        asked: Mutex<Vec<Range<usize>>>,
+    }
+
+    impl RecordingHint {
+        fn drain_asked(&self) -> Vec<Range<usize>> {
+            take(&mut *self.asked.lock().expect("hint lock"))
+        }
+    }
+
+    impl RangeHint for RecordingHint {
+        fn will_need(&self, base: &[u8], ranges: &[Range<usize>]) {
+            let offset = base.as_ptr() as usize - self.blob_start;
+            self.asked
+                .lock()
+                .expect("hint lock")
+                .extend(ranges.iter().map(|r| offset + r.start..offset + r.end));
+        }
+    }
+
+    /// A warm scan asks for each selected cluster's 1-bit codes and doc ids
+    /// and nothing of its rerank rows, and the rerank asks for each survivor's
+    /// row alone, not the span of its cluster.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn warm_reads_ask_for_exact_ranges_ahead() {
+        const DIM: usize = 16;
+        const N_CENT: usize = 4;
+        const N_DOCS: u32 = 2600;
+        const K: usize = 10;
+        const RERANK_MULT: usize = 4;
+        const QUERY_ROW: usize = 7;
+        let selected: Vec<u32> = vec![1, 3];
+
+        let (blob, json, all) =
+            build_large_corpus(DIM, N_CENT, N_DOCS, RerankCodec::Sq8Residual, Metric::L2Sq);
+        let hint = Arc::new(RecordingHint {
+            blob_start: blob.as_ptr() as usize,
+            asked: Mutex::new(Vec::new()),
+        });
+        let mut r = VectorReader::open(blob, &json).expect("open");
+        r.set_range_hint(Arc::clone(&hint) as Arc<dyn RangeHint>);
+        let col = &r.columns[0];
+        let prefix_row_bytes = col.quant.code_bytes() + format::vec::DOC_ID_BYTES;
+        let rerank_row_bytes = col.rerank_codec.per_vector_bytes(col.dim);
+
+        let scan = r
+            .search_clusters_scan_async(
+                "v",
+                &all[QUERY_ROW],
+                K,
+                &selected,
+                None,
+                RERANK_MULT,
+                RERANK_MULT,
+                true,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("scan");
+        let scan_asks = hint.drain_asked();
+        assert_eq!(
+            scan_asks.len(),
+            selected.len(),
+            "one range per selected cluster"
+        );
+        for range in &scan_asks {
+            assert!(
+                range.len().is_multiple_of(prefix_row_bytes),
+                "a scan range holds whole code-and-id rows only: {range:?}"
+            );
+        }
+
+        let n_candidates = scan.candidates.len();
+        assert!(n_candidates > 0, "the warm scan defers its survivors");
+        r.rerank_selected_async("v", &all[QUERY_ROW], K, scan.candidates, None, None)
+            .await
+            .expect("rerank");
+        let rerank_asks = hint.drain_asked();
+        assert!(!rerank_asks.is_empty() && rerank_asks.len() <= n_candidates);
+        for range in &rerank_asks {
+            assert_eq!(range.len(), rerank_row_bytes, "one survivor row: {range:?}");
+            assert!(
+                scan_asks
+                    .iter()
+                    .all(|scanned| range.start >= scanned.end || range.end <= scanned.start),
+                "a rerank row is not in a scanned prefix: {range:?}"
+            );
+        }
     }
 
     /// With the per-cluster budget on, a cell keeps `k * rerank_mult` rows for
