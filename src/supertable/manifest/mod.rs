@@ -3488,7 +3488,22 @@ impl RebuiltPart {
     }
 }
 
-/// build one `ManifestPart` from `superfiles` + the
+/// Fail when any of `entries` cannot read every statistic it holds.
+///
+/// A commit folds these statistics into the part's rollup and writes them
+/// into a new section, so an entry read short must not be treated as one
+/// that simply has none. The caller decides which entries it is about to
+/// read; the rest are checked by the section writer.
+fn ensure_statistics_readable(entries: &[Arc<SuperfileEntry>]) -> Result<(), ManifestError> {
+    if let Some(entry) = entries.iter().find(|entry| !entry.scalar_stats.readable()) {
+        return Err(ManifestError::StatisticsUnavailable {
+            superfile_id: entry.superfile_id,
+        });
+    }
+    Ok(())
+}
+
+/// build one `ManifestPart` from `superfiles` +
 /// matching `ManifestPartEntry`. Encodes the part in both wire forms —
 /// full (fp32 + slab) and routing-only (counts + slab) — content-hashes
 /// each, and computes the list-level aggregate skip summaries that
@@ -3520,6 +3535,13 @@ fn rebuild_part_and_entry(
     // (`get_partition_strategy`), never re-derived from raw options: a
     // handle opened with mismatched options must not flip a user part to
     // routing-only wire (fp32 would be dropped durably, with no sibling).
+    // `section_entries` checks readability too, but only after this fold,
+    // and the removal path passes the part's survivors as `new_superfiles`.
+    // A group read from storage can fail for one row and succeed on that
+    // later check, leaving the rollup without the row's bounds and null
+    // count while the section written for it keeps them; the list-level
+    // pruner would then skip the part for a value only that row holds.
+    ensure_statistics_readable(&new_superfiles)?;
     let aggregates = aggregates::compute(&new_superfiles, base_part);
     let superfiles = old_superfiles
         .into_iter()
@@ -3626,11 +3648,7 @@ fn section_entries(
     entries: Vec<Arc<SuperfileEntry>>,
     part_id: PartId,
 ) -> Result<(Vec<Arc<SuperfileEntry>>, Option<(Bytes, ContentHash)>), ManifestError> {
-    if let Some(entry) = entries.iter().find(|entry| !entry.scalar_stats.readable()) {
-        return Err(ManifestError::StatisticsUnavailable {
-            superfile_id: entry.superfile_id,
-        });
-    }
+    ensure_statistics_readable(&entries)?;
     let ids: Vec<Uuid> = entries.iter().map(|entry| entry.superfile_id).collect();
     let bytes = match SummariesSection::encode(part_id, &ids, rows_from_entries(&entries)) {
         Ok(bytes) => Bytes::from(bytes),
@@ -6640,7 +6658,11 @@ mod tests {
             },
             schema::LegacyNames,
         },
-        test_helpers::{build_title_batch, default_supertable_options, default_tokenizer, fid},
+        test_helpers::{
+            build_title_batch, default_supertable_options, default_tokenizer,
+            fault_storage::{FaultOp, FaultStorage},
+            fid,
+        },
     };
 
     /// Deterministic synthetic fp32 centroids for cluster-scoring tests.
@@ -10494,6 +10516,42 @@ mod tests {
             length,
             "the section, not the torn bytes"
         );
+    }
+
+    /// A removal rebuilds the part's rollup from the survivors before the
+    /// section writer checks that their statistics can be read. A group
+    /// read that fails for one row and succeeds on that later check would
+    /// leave the rollup without the row's bounds and null count, and the
+    /// list-level pruner would skip the part for a value only that row
+    /// holds. The rebuild is refused instead.
+    #[tokio::test]
+    async fn a_rebuild_refuses_a_rollup_folded_from_a_group_that_could_not_be_read() {
+        let (_dir, storage, opts, reference) = published_sectioned_table().await;
+        let amount = fid("amount");
+        let faults = FaultStorage::wrap(Arc::clone(&storage));
+        let faulty_storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let loaded = ManifestSnapshot::load(None, faulty_storage, Some(opts))
+            .await
+            .expect("load");
+        let entries = loaded.get_all_superfiles();
+        faults.fail(FaultOp::GetRange, &reference.uri, 1);
+
+        assert!(matches!(
+            rebuild_part_and_entry(vec![], entries.to_vec(), None, false),
+            Err(ManifestError::StatisticsUnavailable { .. })
+        ));
+        assert_eq!(faults.fired(), 1);
+
+        // The failure is not kept: once the group reads, the same rebuild
+        // folds both rows' statistics.
+        faults.clear();
+        let (entry, _) =
+            rebuild_part_and_entry(vec![], entries.to_vec(), None, false).expect("rebuild");
+        let stats = entry.scalar_stats_agg.get(&amount).expect("amount rollup");
+        let scalar = |a: &ArrayRef| ScalarValue::try_from_array(a, 0).expect("decode");
+        assert_eq!(scalar(&stats.min), ScalarValue::Int64(Some(3)));
+        assert_eq!(scalar(&stats.max), ScalarValue::Int64(Some(20)));
+        assert_eq!(stats.null_count, Some(0));
     }
 
     /// A query path loads the groups of the columns it will read before
