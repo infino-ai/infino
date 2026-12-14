@@ -109,7 +109,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::{
-    superfile::fts::{analysis::Analyzer, tokenize::KEYWORD_TOKENIZER},
+    superfile::fts::analysis::Analyzer,
     supertable::{
         error::QueryError,
         manifest::{
@@ -130,7 +130,7 @@ use crate::{
             time_buckets::{TIME_BUCKET, TIME_BUCKET_COUNT, TimeBuckets, Truncation},
             value_count_carry::{counts_of, counts_without, take_off},
         },
-        schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
+        schema::{ColumnIndex, DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldDef, FieldId},
     },
 };
 
@@ -291,21 +291,23 @@ pub(crate) async fn prepare_aggregate_inputs(
     read_value_frequencies(plan).await?;
     let mut sources: Vec<Arc<dyn TableSource>> = Vec::new();
     let mut aggregated: Vec<Arc<dyn TableSource>> = Vec::new();
-    // The columns the plan groups by alone, and the `keyword` columns of the
-    // tables it reads: term counts can answer only a grouping of one of
-    // those, so only such a plan pays for the dry run below.
+    // The columns the plan groups by alone, and the tables it reads: term
+    // counts can answer only a grouping of a `keyword` column of one of
+    // those, so only such a plan pays for the dry run below. Each table is
+    // looked at once, for the columns grouped: a statement that groups by
+    // nothing, as most do, looks at none of a wide table's columns.
     let mut grouped: Vec<String> = Vec::new();
-    let mut keywords: Vec<(SupertableProvider, String)> = Vec::new();
+    let mut scanned: Vec<Arc<dyn TableSource>> = Vec::new();
     plan.apply_with_subqueries(|node| {
-        if let Some(column) = single_grouped_column(node) {
+        if let Some(column) = single_grouped_column(node)
+            && !grouped.iter().any(|seen| seen == column)
+        {
             grouped.push(column.to_string());
         }
         if let LogicalPlan::TableScan(scan) = node
-            && let Some(provider) = supertable_provider(&scan.source)
+            && supertable_provider(&scan.source).is_some()
         {
-            for column in keyword_columns(provider.manifest()) {
-                keywords.push((provider.share(), column));
-            }
+            scanned.push(Arc::clone(&scan.source));
         }
         if let LogicalPlan::Aggregate(agg) = node
             && let Some(scan) = aggregated_scan(agg)
@@ -323,10 +325,14 @@ pub(crate) async fn prepare_aggregate_inputs(
     // The dry run costs about what a small grouping does, so it runs for
     // term counts only when a grouped `keyword` column would read them.
     let mut over_keywords = false;
-    for (provider, column) in &keywords {
-        if grouped.contains(column) && term_counts_wanted(provider, column).await {
-            over_keywords = true;
-            break;
+    'scans: for provider in scanned.iter().filter_map(supertable_provider) {
+        for column in &grouped {
+            if is_keyword_column(provider.manifest(), column)
+                && term_counts_wanted(provider, column).await
+            {
+                over_keywords = true;
+                break 'scans;
+            }
         }
     }
     try_join_all(
@@ -408,7 +414,7 @@ async fn read_value_frequencies(plan: &LogicalPlan) -> Result<(), QueryError> {
             LogicalPlan::TableScan(scan) => {
                 filters.extend(scan.filters.iter().cloned());
                 if let Some(provider) = supertable_provider(&scan.source)
-                    && !keyword_columns(provider.manifest()).is_empty()
+                    && has_keyword_column(provider.manifest())
                 {
                     providers.push(provider.share());
                 }
@@ -489,32 +495,32 @@ async fn term_counts_wanted(provider: &SupertableProvider, column: &str) -> bool
 /// values, not rows: it is never one here.
 pub(crate) fn is_keyword_column(manifest: &ManifestSnapshot, column: &str) -> bool {
     manifest
-        .try_fts_tokenizer_for(column)
-        .is_some_and(|tokenizer| tokenizer.name() == KEYWORD_TOKENIZER)
-        && !is_list_column(manifest, column)
-}
-
-/// Whether `column` of `manifest`'s table is a list.
-fn is_list_column(manifest: &ManifestSnapshot, column: &str) -> bool {
-    manifest
         .table_schema()
         .field_named(column)
-        .is_some_and(|field| matches!(field.data_type, DataType::List(_) | DataType::LargeList(_)))
+        .is_some_and(is_keyword_field)
 }
 
-/// The `keyword` columns of `manifest`'s table. Read from each column's
-/// analyzer, the one [`is_keyword_column`] builds its tokenizer from: this
-/// runs on every statement, and looking each column up by name and building
-/// its tokenizer costs time in the square of a wide table's columns.
-fn keyword_columns(manifest: &ManifestSnapshot) -> Vec<String> {
-    manifest
-        .fts_configs()
-        .into_iter()
-        .filter(|config| {
-            config.analyzer == Analyzer::Keyword && !is_list_column(manifest, &config.column)
+/// Whether `field` is a `keyword` column as [`is_keyword_column`] means it:
+/// indexed by the `keyword` analyzer, and not a list.
+fn is_keyword_field(field: &FieldDef) -> bool {
+    matches!(
+        field.index,
+        Some(ColumnIndex::Fts {
+            analyzer: Analyzer::Keyword,
+            ..
         })
-        .map(|config| config.column)
-        .collect()
+    ) && !matches!(field.data_type, DataType::List(_) | DataType::LargeList(_))
+}
+
+/// Whether `manifest`'s table has a `keyword` column. Reads each column
+/// once and copies none: this runs on every statement, over tables of
+/// hundreds of columns.
+fn has_keyword_column(manifest: &ManifestSnapshot) -> bool {
+    manifest
+        .table_schema()
+        .fields()
+        .iter()
+        .any(is_keyword_field)
 }
 
 /// The one column `node` groups by, as the statement is written, before
