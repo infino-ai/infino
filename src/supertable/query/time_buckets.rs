@@ -12,11 +12,19 @@
 //! it too. A time-ordered table of small files, logs among them, has most of
 //! its files so.
 //!
+//! A superfile whose rows span a few buckets, over a range-indexed column, is
+//! counted here too: its selection's rows, from the index, split by the range
+//! index's rows of each bucket but the largest, which holds the rest. No
+//! column is read for it either.
+//!
 //! The covered-aggregate rewrite plans the grouping as a sum, by bucket, over
 //! this table's rows (one per bucket of the superfiles it counts) and the
 //! truncated rows of a scan of the other superfiles.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use arrow::compute::cast;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
@@ -30,9 +38,22 @@ use datafusion::{
     physical_plan::ExecutionPlan,
     scalar::ScalarValue,
 };
+use roaring::RoaringBitmap;
 use uuid::Uuid;
 
-use crate::supertable::{SuperfileEntry, query::provider::SupertableProvider, schema::FieldId};
+use crate::{
+    superfile::{SuperfileReader, range::signed_key},
+    supertable::{
+        SuperfileEntry,
+        error::QueryError,
+        query::{exec::common::take_file_columns, provider::SupertableProvider},
+        schema::FieldId,
+    },
+};
+
+/// Most buckets a superfile may span and still be counted from the index ([`Truncation::spans`]):
+/// each but the largest is a read of the range index. A file spanning more is scanned.
+pub(crate) const MAX_SPANNED_BUCKETS: i64 = 16;
 
 /// The column holding each bucket's start.
 pub(crate) const TIME_BUCKET: &str = "__time_bucket";
@@ -142,6 +163,36 @@ impl Truncation {
         );
         (low == high).then_some(low)
     }
+
+    /// The buckets every row of `entry` falls in, from its statistics of the column `field`,
+    /// when they are from two to [`MAX_SPANNED_BUCKETS`]: it holds no NULL there, and its lowest
+    /// and highest values truncate to buckets that far apart. `None` otherwise, or when the
+    /// statistics cannot say.
+    pub(crate) fn spans(&self, entry: &SuperfileEntry, field: FieldId) -> Option<Vec<i64>> {
+        let stats = entry.scalar_stats.column(field)?;
+        if stats.null_count() != Some(0) {
+            return None;
+        }
+        let (min, max) = stats.min_max_values()?;
+        let (low, high) = (
+            self.bucket(self.value(&min)?)?,
+            self.bucket(self.value(&max)?)?,
+        );
+        let spanned = high.checked_sub(low)? / self.length + 1;
+        if !(2..=MAX_SPANNED_BUCKETS).contains(&spanned) {
+            return None;
+        }
+        (0..spanned)
+            .map(|at| low.checked_add(at * self.length))
+            .collect()
+    }
+
+    /// The keys of `bucket`'s values in a range index over the column: the
+    /// interval from its start to the last value before the next bucket's.
+    fn keys(&self, bucket: i64) -> Option<(u64, u64)> {
+        let last = bucket.checked_add(self.length - 1)?;
+        Some((signed_key(bucket), signed_key(last)))
+    }
 }
 
 /// A table of one row per bucket of the superfiles it counts, each with its
@@ -152,6 +203,10 @@ pub(crate) struct TimeBuckets {
     table: SupertableProvider,
     /// Each counted superfile's bucket.
     buckets: HashMap<Uuid, i64>,
+    /// Each counted superfile whose rows span buckets, with its buckets, ascending.
+    spanned: HashMap<Uuid, Vec<i64>>,
+    /// The truncated column: its name, id and type.
+    column: (String, FieldId, DataType),
     truncation: Truncation,
     /// The `WHERE`'s conjuncts, every one answered exactly by the scan.
     filters: Vec<Expr>,
@@ -165,6 +220,8 @@ impl TimeBuckets {
     pub(crate) fn new(
         table: SupertableProvider,
         buckets: HashMap<Uuid, i64>,
+        spanned: HashMap<Uuid, Vec<i64>>,
+        column: (String, FieldId, DataType),
         truncation: Truncation,
         filters: Vec<Expr>,
         bucket_type: DataType,
@@ -176,10 +233,105 @@ impl TimeBuckets {
         Self {
             table,
             buckets,
+            spanned,
+            column,
             truncation,
             filters,
             schema,
         }
+    }
+}
+
+impl TimeBuckets {
+    /// The live `rows` of `reader`'s superfile (a selection, its deleted rows left out), by
+    /// bucket of `buckets`, which every row of the file falls in. Each bucket but the one the
+    /// range index puts the most rows in counts the rows the index puts in it; that one holds
+    /// the rest. A file without the column's range index has its rows' values read instead.
+    async fn split(
+        &self,
+        table: &SupertableProvider,
+        reader: &Arc<SuperfileReader>,
+        rows: &RoaringBitmap,
+        buckets: &[i64],
+    ) -> DfResult<Vec<(i64, u64)>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (name, field, data_type) = &self.column;
+        let keys: Vec<(u64, u64)> = buckets
+            .iter()
+            .map(|&bucket| self.truncation.keys(bucket))
+            .collect::<Option<_>>()
+            .ok_or_else(|| DataFusionError::Internal("a bucket past the column's range".into()))?;
+        let mut held = Vec::with_capacity(keys.len());
+        for &(lo, hi) in &keys {
+            match reader
+                .range_count(*field, data_type, lo, hi)
+                .await
+                .map_err(QueryError::from)?
+            {
+                Some(rows) => held.push(rows),
+                None => return self.split_by_values(table, reader, rows, name).await,
+            }
+        }
+        let largest = (0..held.len())
+            .max_by_key(|&at| held[at])
+            .expect("a spanning file has buckets");
+        let pool = &table.manifest().options.reader_pool;
+        let mut counts = vec![0u64; buckets.len()];
+        for (at, &(lo, hi)) in keys.iter().enumerate() {
+            if at == largest {
+                continue;
+            }
+            match reader
+                .range_rows(*field, data_type, lo, hi, Some(pool))
+                .await
+                .map_err(QueryError::from)?
+            {
+                Some(in_bucket) => counts[at] = rows.intersection_len(&in_bucket),
+                None => return self.split_by_values(table, reader, rows, name).await,
+            }
+        }
+        let others: u64 = counts.iter().sum();
+        counts[largest] = rows.len().checked_sub(others).ok_or_else(|| {
+            DataFusionError::Internal("a spanning file's buckets hold more rows than it".into())
+        })?;
+        Ok(buckets.iter().copied().zip(counts).collect())
+    }
+
+    /// [`Self::split`] by `rows`' values of the column `name`, read from the file.
+    async fn split_by_values(
+        &self,
+        table: &SupertableProvider,
+        reader: &Arc<SuperfileReader>,
+        rows: &RoaringBitmap,
+        name: &str,
+    ) -> DfResult<Vec<(i64, u64)>> {
+        let column_schema = Arc::new(table.schema().project(&[table.schema().index_of(name)?])?);
+        let batch = take_file_columns(
+            table.manifest().as_ref(),
+            reader,
+            rows.iter().collect(),
+            &[name],
+            &column_schema,
+            &None,
+        )
+        .await?;
+        let values = cast(batch.column(0), &DataType::Int64)?;
+        let values = values
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| DataFusionError::Internal("timestamps read as integers".into()))?;
+        let mut counts: HashMap<i64, u64> = HashMap::new();
+        for value in values.iter() {
+            let bucket = value
+                .and_then(|value| self.truncation.bucket(value))
+                .ok_or_else(|| {
+                    DataFusionError::Internal("a spanning file's row has no bucket".into())
+                })?;
+            *counts.entry(bucket).or_default() += 1;
+        }
+        Ok(counts.into_iter().collect())
     }
 }
 
@@ -203,16 +355,28 @@ impl TableProvider for TimeBuckets {
         // Each superfile's deleted rows as the first read found them, for the
         // whole count.
         let table = self.table.reading_tombstones_once();
+        let spanning: HashSet<Uuid> = self.spanned.keys().copied().collect();
         let per_file = table
-            .exact_counts_by_file(&self.filters, state.config().batch_size())
+            .exact_counts_by_file(&self.filters, state.config().batch_size(), &spanning)
             .await?;
         let mut totals: HashMap<i64, u64> = HashMap::new();
-        for (id, rows) in per_file {
-            let bucket = self.buckets.get(&id).ok_or_else(|| {
+        for file in per_file {
+            if let Some(buckets) = self.spanned.get(&file.superfile) {
+                let (reader, rows) = file.rows.ok_or_else(|| {
+                    DataFusionError::Internal("a spanning file's count came without rows".into())
+                })?;
+                for (bucket, rows) in self.split(&table, &reader, &rows, buckets).await? {
+                    if rows > 0 {
+                        *totals.entry(bucket).or_default() += rows;
+                    }
+                }
+                continue;
+            }
+            let bucket = self.buckets.get(&file.superfile).ok_or_else(|| {
                 DataFusionError::Internal("a time bucket count read an uncounted file".to_owned())
             })?;
-            if rows > 0 {
-                *totals.entry(*bucket).or_default() += rows;
+            if file.count > 0 {
+                *totals.entry(*bucket).or_default() += file.count;
             }
         }
         let (starts, counts): (Vec<i64>, Vec<u64>) = totals.into_iter().unzip();

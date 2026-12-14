@@ -2569,8 +2569,9 @@ impl SupertableProvider {
                 let (plan, key_locations, key_names, key_schema) =
                     (&plan, &key_locations, &key_names, &key_schema);
                 async move {
-                    let (reader, selected) =
-                        self.exact_file_selection(plan, &entry, batch_size).await?;
+                    let (reader, selected) = self
+                        .exact_file_selection(plan, &entry, batch_size, false)
+                        .await?;
                     let mut counts: HashMap<Vec<Option<String>>, u64> = HashMap::new();
                     if selected.len() == 0 {
                         return Ok::<_, DataFusionError>(counts);
@@ -2738,18 +2739,22 @@ impl SupertableProvider {
     /// holding every row of the file by its statistics. A count of the selection is then a count
     /// of the postings, and no doc-id map is read for it. Any other file is read in rows; a file
     /// stored in row order has the same numbers either way.
+    ///
+    /// With `in_rows`, the file is read in rows whatever it holds, for a caller that needs them.
     async fn exact_file_selection(
         &self,
         plan: &ExactPlan,
         entry: &Arc<SuperfileEntry>,
         batch_size: usize,
+        in_rows: bool,
     ) -> DfResult<(Arc<SuperfileReader>, Selected)> {
         let reader = match plan.opened.get(&entry.superfile_id) {
             Some(reader) => Arc::clone(reader),
             None => self.scan_reader(entry).await?,
         };
         let tombstones = self.deleted_rows(entry.superfile_id, plan.now)?;
-        let space = match reader.has_doc_map()
+        let space = match !in_rows
+            && reader.has_doc_map()
             && tombstones.is_empty()
             && plan.check.ranges.iter().all(|(field, data_type, lo, hi)| {
                 reader.range_holds_every_row(*field, data_type, *lo, *hi)
@@ -2788,24 +2793,36 @@ impl SupertableProvider {
     /// exactly ([`Self::answers_exactly`]): each file's selection from the index, with no
     /// Parquet read, so no footer page index either.
     async fn exact_count(&self, filters: &[Expr], batch_size: usize) -> DfResult<u64> {
-        let per_file = self.exact_counts_by_file(filters, batch_size).await?;
-        Ok(per_file.into_iter().map(|(_, rows)| rows).sum())
+        let per_file = self
+            .exact_counts_by_file(filters, batch_size, &HashSet::new())
+            .await?;
+        Ok(per_file.into_iter().map(|file| file.count).sum())
     }
 
-    /// [`Self::exact_count`] of each superfile that may hold rows of the selection, by id.
+    /// [`Self::exact_count`] of each superfile that may hold rows of the selection, by id; for
+    /// those `in_rows` names, with the selection's live rows there and the file's reader.
     pub(crate) async fn exact_counts_by_file(
         &self,
         filters: &[Expr],
         batch_size: usize,
-    ) -> DfResult<Vec<(Uuid, u64)>> {
+        in_rows: &HashSet<Uuid>,
+    ) -> DfResult<Vec<FileCount>> {
         let plan = self.exact_plan(filters, "a count").await?;
         let in_flight = self.manifest.options.superfiles_in_flight;
         try_join_bounded(
             plan.survivors.iter().cloned().map(|entry| {
                 let plan = &plan;
                 async move {
-                    let (_, selected) = self.exact_file_selection(plan, &entry, batch_size).await?;
-                    Ok::<_, DataFusionError>((entry.superfile_id, selected.len()))
+                    let rows_wanted = in_rows.contains(&entry.superfile_id);
+                    let (reader, selected) = self
+                        .exact_file_selection(plan, &entry, batch_size, rows_wanted)
+                        .await?;
+                    let count = selected.len();
+                    Ok::<_, DataFusionError>(FileCount {
+                        superfile: entry.superfile_id,
+                        count,
+                        rows: rows_wanted.then(|| (reader, selected.into_rows())),
+                    })
                 }
             }),
             in_flight,
@@ -4485,6 +4502,15 @@ fn walks_every_term(needle: &str) -> bool {
 
 /// The survivors of an exact scan and where its terms sit in them. See
 /// [`SupertableProvider::exact_plan`].
+/// One superfile's count of an exact selection ([`SupertableProvider::exact_counts_by_file`]).
+pub(crate) struct FileCount {
+    pub(crate) superfile: Uuid,
+    /// The selection's live rows in the file.
+    pub(crate) count: u64,
+    /// Those rows and the file's reader, when asked for.
+    pub(crate) rows: Option<(Arc<SuperfileReader>, RoaringBitmap)>,
+}
+
 struct ExactPlan {
     check: ExactCheck,
     survivors: Vec<Arc<SuperfileEntry>>,
