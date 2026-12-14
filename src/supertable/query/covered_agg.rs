@@ -109,7 +109,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::{
-    superfile::fts::tokenize::KEYWORD_TOKENIZER,
+    superfile::fts::{analysis::Analyzer, tokenize::KEYWORD_TOKENIZER},
     supertable::{
         error::QueryError,
         manifest::{
@@ -491,13 +491,16 @@ pub(crate) fn is_keyword_column(manifest: &ManifestSnapshot, column: &str) -> bo
         .is_some_and(|tokenizer| tokenizer.name() == KEYWORD_TOKENIZER)
 }
 
-/// The `keyword` columns of `manifest`'s table.
+/// The `keyword` columns of `manifest`'s table. Read from each column's
+/// analyzer, the one [`is_keyword_column`] builds its tokenizer from: this
+/// runs on every statement, and looking each column up by name and building
+/// its tokenizer costs time in the square of a wide table's columns.
 fn keyword_columns(manifest: &ManifestSnapshot) -> Vec<String> {
     manifest
         .fts_configs()
-        .iter()
-        .filter(|config| is_keyword_column(manifest, &config.column))
-        .map(|config| config.column.clone())
+        .into_iter()
+        .filter(|config| config.analyzer == Analyzer::Keyword)
+        .map(|config| config.column)
         .collect()
 }
 
