@@ -667,6 +667,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::config::OptimizeSteps;
 
     /// Upgrade with re-analysis on, the repair that leaves a table current.
     fn reanalyzing() -> OptimizeOptions {
@@ -808,6 +809,30 @@ mod tests {
             "the rewrite changed how many rows a corpus-wide term matches"
         );
         assert_eq!(hits(&table, SURVIVOR), 1, "a survivor is still findable");
+    }
+
+    /// An upgrade refuses to start while a compaction holds the table, and
+    /// an optimize reports it as already running.
+    #[test]
+    fn an_upgrade_beside_a_running_compaction_is_already_running() {
+        let dir = TempDir::new().expect("tempdir");
+        copy_dir_recursive(&old_format_fts_fixture(), dir.path());
+        let (_storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
+        let _held = table.try_hold_compaction_slot().expect("the slot is free");
+
+        assert!(matches!(
+            table.upgrade_format(&reanalyzing()),
+            Err(OptimizeError::AlreadyRunning)
+        ));
+        let steps = OptimizeSteps {
+            drain_hidden_cells: false,
+            compact: false,
+            ..OptimizeSteps::default()
+        };
+        assert!(matches!(
+            table.optimize(&reanalyzing().with_steps(steps)),
+            Err(OptimizeError::AlreadyRunning)
+        ));
     }
 
     /// The status counts exactly the superfiles the upgrade then rewrites,

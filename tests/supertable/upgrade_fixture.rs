@@ -18,7 +18,7 @@
 //! regions an upgrade must carry across are this engine's own bytes.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     ops::Range,
     path::{Path, PathBuf},
@@ -43,6 +43,7 @@ use infino::{
 use parquet::file::metadata::ParquetMetaDataReader;
 use serde_json::Value;
 use tempfile::TempDir;
+use uuid::Uuid;
 
 /// Name of the fixture table.
 pub(crate) const TABLE: &str = "docs";
@@ -107,11 +108,25 @@ pub(crate) fn status(table: &Supertable, opts: &OptimizeOptions) -> OptimizeStat
     table.optimize_status(opts).expect("optimize status")
 }
 
-/// Run an optimize under `opts` and return how many superfiles it upgraded.
+/// Run an optimize under `opts` and return how many superfiles it
+/// rewrote: the ids it took out of the manifest.
 pub(crate) fn upgrade(table: &Supertable, opts: &OptimizeOptions) -> usize {
-    let before = status(table, opts).needing_upgrade;
+    let before = superfile_ids(table);
     table.optimize(opts).expect("optimize");
-    before - status(table, opts).needing_upgrade
+    before.difference(&superfile_ids(table)).count()
+}
+
+/// The ids of every superfile `table`'s manifest lists.
+fn superfile_ids(table: &Supertable) -> BTreeSet<Uuid> {
+    table
+        .local_handle()
+        .reader()
+        .expect("reader")
+        .manifest()
+        .get_all_superfiles()
+        .iter()
+        .map(|entry| entry.superfile_id)
+        .collect()
 }
 
 /// The `body` column: `common` in every document, `shared` in three

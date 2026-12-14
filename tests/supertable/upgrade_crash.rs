@@ -50,7 +50,7 @@ use crate::{
 
 /// Directory the child upgrades. Set by the parent; its presence is what
 /// makes the child a child.
-const ENV_DIR: &str = "INFINO_REINDEX_CRASH_DIR";
+const ENV_DIR: &str = "INFINO_UPGRADE_CRASH_DIR";
 
 /// The staleness this runs against. The fixture holds several superfiles,
 /// so a run has jobs left to resume after the kill: a single-superfile
