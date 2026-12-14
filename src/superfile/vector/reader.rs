@@ -419,22 +419,19 @@ impl VectorReader {
     /// Start reading `ranges` of the blob in the background, ahead of the
     /// reads that touch them, so each range is read once and whole instead
     /// of page by page as it is touched.
-    fn will_need<'a>(&self, ranges: impl IntoIterator<Item = &'a Range<usize>>) {
+    fn will_need(&self, ranges: &[Range<usize>]) {
         match &self.source {
             Source::InMemory(bytes) => {
-                let Some(hint) = self.range_hint.as_deref() else {
-                    return;
-                };
-                for range in ranges {
-                    if let Some(slice) = bytes.get(range.clone()) {
-                        hint.will_need(slice);
-                    }
+                if let Some(hint) = self.range_hint.as_deref() {
+                    hint.will_need(bytes, ranges);
                 }
             }
             Source::Lazy(source) => {
-                for range in ranges {
-                    source.will_need(range.start as u64, range.len() as u64);
-                }
+                let ranges: Vec<Range<u64>> = ranges
+                    .iter()
+                    .map(|r| r.start as u64..r.end as u64)
+                    .collect();
+                source.will_need(&ranges);
             }
         }
     }
@@ -11138,12 +11135,12 @@ mod tests {
     }
 
     impl RangeHint for RecordingHint {
-        fn will_need(&self, bytes: &[u8]) {
-            let start = bytes.as_ptr() as usize - self.blob_start;
+        fn will_need(&self, base: &[u8], ranges: &[Range<usize>]) {
+            let offset = base.as_ptr() as usize - self.blob_start;
             self.asked
                 .lock()
                 .expect("hint lock")
-                .push(start..start + bytes.len());
+                .extend(ranges.iter().map(|r| offset + r.start..offset + r.end));
         }
     }
 

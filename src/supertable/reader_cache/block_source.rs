@@ -121,6 +121,7 @@ use std::{
     array,
     collections::BTreeMap,
     fs,
+    ops::Range,
     os::unix::fs::{FileExt, MetadataExt},
     panic::resume_unwind,
     path::PathBuf,
@@ -142,13 +143,13 @@ use futures::{
     future::{FutureExt, Shared, WeakShared, join_all},
     stream,
 };
-use memmap2::{Advice, Mmap};
+use memmap2::Mmap;
 use roaring::RoaringBitmap;
 use tokio::{select, sync::oneshot, task::JoinHandle, time::timeout};
 use tracing::{Instrument, warn};
 
 use super::disk::{
-    ArcMmapOwner, DiskCacheStore, Reservation,
+    ArcMmapOwner, DiskCacheStore, Reservation, advise_not_resident,
     block_writers::{JobKind, on_block_writer},
     unix_us,
 };
@@ -2388,25 +2389,28 @@ impl LazyByteSource for BlockCachedSource {
         Some(bytes)
     }
 
-    fn will_need(&self, start: u64, len: u64) {
+    fn will_need(&self, ranges: &[Range<u64>]) {
         // Only a block file that exists: a hint never creates one.
         let Some(bf) = self.created_block_file() else {
             return;
         };
-        if len == 0 || start.saturating_add(len) > bf.size {
+        let mut filled: Vec<Range<usize>> = {
+            let blocks = self.filled.lock().expect("filled bitmap mutex poisoned");
+            ranges
+                .iter()
+                .filter(|r| r.start < r.end && r.end <= bf.size)
+                .filter(|r| {
+                    let (b0, b1) = Self::block_span(r.start, r.end - r.start);
+                    blocks.contains_range(b0..=b1)
+                })
+                .filter_map(|r| Some(usize::try_from(r.start).ok()?..usize::try_from(r.end).ok()?))
+                .collect()
+        };
+        if filled.is_empty() {
             return;
         }
-        let (b0, b1) = Self::block_span(start, len);
-        if !self.all_filled(b0, b1) {
-            return;
-        }
-        if let (Some(m), Ok(offset), Ok(len)) = (
-            self.mapping(bf),
-            usize::try_from(start),
-            usize::try_from(len),
-        ) {
-            // A hint that fails leaves the read to the page fault, as without it.
-            let _ = m.advise_range(Advice::WillNeed, offset, len);
+        if let Some(m) = self.mapping(bf) {
+            advise_not_resident(m, &mut filled);
         }
     }
 
@@ -2879,13 +2883,19 @@ mod tests {
         );
         store.install_block_entry_for_test(uri, Arc::clone(&src));
 
-        src.will_need(0, UNIT);
+        src.will_need(&[Range {
+            start: 0,
+            end: UNIT,
+        }]);
         assert_eq!(inner.calls(), 0, "a hint downloads nothing");
         assert!(!path.exists(), "a hint creates no blocks file");
 
         let first = src.range(0, UNIT).await.expect("read");
         store.block_jobs_settled().await;
-        src.will_need(0, UNIT);
+        src.will_need(&[Range {
+            start: 0,
+            end: UNIT,
+        }]);
         assert_eq!(inner.calls(), 1, "only the read downloaded");
         assert_eq!(src.try_get_range_sync(0, UNIT), Some(first));
     }

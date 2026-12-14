@@ -9,6 +9,7 @@ use std::{
     fs,
     io::{ErrorKind, SeekFrom},
     mem,
+    ops::Range,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
@@ -2009,12 +2010,18 @@ impl LazyByteSource for HoleFallbackSource {
         None
     }
 
-    fn will_need(&self, start: u64, len: u64) {
-        if !self.overlaps_hole(start, len) {
-            self.local.will_need(start, len);
-        } else if self.fully_in_hole(start, len) {
-            self.fallback.will_need(start, len);
+    fn will_need(&self, ranges: &[Range<u64>]) {
+        let (mut local, mut fallback) = (Vec::new(), Vec::new());
+        for r in ranges {
+            let len = r.end - r.start;
+            if !self.overlaps_hole(r.start, len) {
+                local.push(r.clone());
+            } else if self.fully_in_hole(r.start, len) {
+                fallback.push(r.clone());
+            }
         }
+        self.local.will_need(&local);
+        self.fallback.will_need(&fallback);
     }
 }
 

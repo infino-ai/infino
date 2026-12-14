@@ -6,13 +6,17 @@
 
 use std::{
     collections::HashMap,
+    ffi::c_void,
     fs, io,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 
 use bytes::Bytes;
+use libc::mincore;
 use memmap2::{Advice, Mmap};
+use rustix::param::page_size;
 use tempfile::{NamedTempFile, TempPath};
 use tracing::debug;
 
@@ -20,6 +24,84 @@ use crate::{
     superfile::{OpenOptions, RangeHint, ReadError, SuperfileReader},
     supertable::reader_cache::disk::ScratchCharge,
 };
+
+/// Longest span, first range's start to last range's end, whose residency one
+/// `mincore` call checks for a batch of read-ahead hints.
+const RESIDENCY_WINDOW_BYTES: usize = 2 << 20;
+
+/// Bit `mincore` sets on a page that is in memory.
+const PAGE_RESIDENT: u8 = 1;
+
+/// Which pages of one span of a mapping are in memory.
+struct Residency {
+    /// Page size, in bytes.
+    page: usize,
+    /// Index in the mapping of the span's first page.
+    first_page: usize,
+    /// One `mincore` byte per page of the span.
+    pages: Vec<u8>,
+}
+
+impl Residency {
+    /// Whether every page under `range` is in memory. `range` lies in the span.
+    fn holds(&self, range: &Range<usize>) -> bool {
+        let first = range.start / self.page - self.first_page;
+        let last = (range.end - 1) / self.page - self.first_page;
+        self.pages[first..=last]
+            .iter()
+            .all(|p| p & PAGE_RESIDENT != 0)
+    }
+}
+
+/// Which pages of `span` of `map` are in memory, or `None` when the kernel
+/// does not say. `span` is non-empty and lies within the mapping.
+fn residency(map: &Mmap, span: Range<usize>) -> Option<Residency> {
+    let page = page_size();
+    let first_page = span.start / page;
+    let start = first_page * page;
+    let end = span.end.div_ceil(page) * page;
+    let mut pages = vec![0u8; (end - start) / page];
+    let addr = map.as_ptr().wrapping_add(start).cast::<c_void>();
+    // SAFETY: `addr` is page aligned, since the mapping starts on a page and
+    // `start` is a multiple of the page size, and `[addr, addr + end - start)`
+    // lies in the mapping, whose last page the kernel maps whole although the
+    // file may end inside it. `mincore` only writes one byte per page of that
+    // span into `pages`, which holds exactly that many bytes.
+    let rc = unsafe { mincore(addr as _, end - start, pages.as_mut_ptr() as _) };
+    (rc == 0).then_some(Residency {
+        page,
+        first_page,
+        pages,
+    })
+}
+
+/// Start reading each of `ranges` of `map` that has a page not in memory, in
+/// the background. Nearby ranges share one residency check, so ranges already
+/// in memory cost one `mincore` per window instead of one `madvise` each. A
+/// range outside the mapping is ignored.
+pub(crate) fn advise_not_resident(map: &Mmap, ranges: &mut Vec<Range<usize>>) {
+    ranges.retain(|r| !r.is_empty() && r.end <= map.len());
+    ranges.sort_unstable_by_key(|r| r.start);
+    let mut rest = ranges.as_slice();
+    while let Some(first) = rest.first() {
+        let n = rest
+            .iter()
+            .take_while(|r| r.end - first.start <= RESIDENCY_WINDOW_BYTES)
+            .count()
+            .max(1);
+        let (window, tail) = rest.split_at(n);
+        rest = tail;
+        let end = window.iter().map(|r| r.end).max().unwrap_or(first.end);
+        let resident = residency(map, first.start..end);
+        for r in window {
+            if resident.as_ref().is_some_and(|res| res.holds(r)) {
+                continue;
+            }
+            // A hint that fails leaves the read to the page fault, as without it.
+            let _ = map.advise_range(Advice::WillNeed, r.start, r.len());
+        }
+    }
+}
 
 /// Newtype around `Arc<Mmap>` that delegates `AsRef<[u8]>`
 /// to the underlying `Mmap`. Lets the cache's `mmap: Arc<Mmap>`
@@ -70,15 +152,19 @@ pub(crate) fn mmap_readonly_bytes(path: &Path) -> io::Result<Bytes> {
 pub(crate) struct MappedPages(Arc<Mmap>);
 
 impl RangeHint for MappedPages {
-    fn will_need(&self, bytes: &[u8]) {
-        let Some(offset) = (bytes.as_ptr() as usize).checked_sub(self.0.as_ptr() as usize) else {
+    fn will_need(&self, base: &[u8], ranges: &[Range<usize>]) {
+        let Some(offset) = (base.as_ptr() as usize).checked_sub(self.0.as_ptr() as usize) else {
             return;
         };
-        if bytes.is_empty() || offset.saturating_add(bytes.len()) > self.0.len() {
+        if offset.saturating_add(base.len()) > self.0.len() {
             return;
         }
-        // A hint that fails leaves the read to the page fault, as without it.
-        let _ = self.0.advise_range(Advice::WillNeed, offset, bytes.len());
+        let mut in_map: Vec<Range<usize>> = ranges
+            .iter()
+            .filter(|r| r.end <= base.len())
+            .map(|r| offset + r.start..offset + r.end)
+            .collect();
+        advise_not_resident(&self.0, &mut in_map);
     }
 }
 
@@ -272,6 +358,33 @@ mod tests {
     use tempfile::{NamedTempFile, TempDir};
 
     use super::*;
+
+    /// Pages of the file the residency test maps.
+    const TEST_PAGES: usize = 4;
+
+    /// Once every page of a mapping has been read, the residency check finds
+    /// each page in memory, including a range ending inside the file's last
+    /// partial page, and a hint on ranges past the mapping is ignored.
+    #[test]
+    fn residency_finds_read_pages_in_memory() {
+        let page = page_size();
+        let len = TEST_PAGES * page - page / 2;
+        let mut file = NamedTempFile::new().expect("temp file");
+        file.write_all(&vec![1u8; len]).expect("write");
+        file.flush().expect("flush");
+        let (map, bytes) = mmap_readonly_with_handle(file.path()).expect("map");
+        assert_eq!(bytes.iter().map(|&b| usize::from(b)).sum::<usize>(), len);
+
+        let resident = residency(&map, 0..len).expect("mincore");
+        assert_eq!(resident.pages.len(), TEST_PAGES);
+        assert!(resident.holds(&(0..1)));
+        assert!(resident.holds(&(page - 1..page + 1)));
+        assert!(resident.holds(&(len - 1..len)));
+
+        let mut ranges = vec![len..len + 1, 0..0, len - 10..len, 0..page];
+        advise_not_resident(&map, &mut ranges);
+        assert_eq!(ranges, vec![0..page, len - 10..len]);
+    }
 
     /// The sealed file is found behind the whole mapping only — a slice
     /// of it would link the whole file for a part — and is forgotten with
