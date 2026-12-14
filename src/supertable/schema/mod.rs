@@ -32,7 +32,7 @@ pub mod types;
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use arrow_schema::{DataType, Field, Schema};
@@ -273,6 +273,13 @@ pub struct TableSchema {
     /// Rebuilt by [`TableSchema::reindex`] whenever `fields` moves, which is
     /// only ever at the end of a construction or an `apply`.
     by_name: HashMap<String, usize>,
+    /// The Arrow schemas [`TableSchema::scalar_schema`] and
+    /// [`TableSchema::stored_schema`] build from `fields`, kept once built.
+    /// Every statement asks for them, several times over, and each build
+    /// makes every field anew with its own metadata map: on a table of a
+    /// thousand columns that was a large share of planning a statement.
+    /// Reset with [`TableSchema::by_name`], as both derive from `fields`.
+    arrow: ArrowSchemas,
     /// Ids retired by a drop. Never reused.
     tombstoned: Vec<FieldId>,
     /// The highest id ever minted, live or tombstoned.
@@ -286,8 +293,10 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
-    /// Rebuild [`TableSchema::by_name`] from `fields`.
+    /// Rebuild [`TableSchema::by_name`] from `fields`, and drop the Arrow
+    /// schemas built from the fields before.
     pub(crate) fn reindex(&mut self) {
+        self.arrow = ArrowSchemas::default();
         self.by_name = self
             .fields
             .iter()
@@ -330,6 +339,7 @@ impl TableSchema {
         let mut schema = Self {
             fields,
             by_name: HashMap::new(),
+            arrow: ArrowSchemas::default(),
             tombstoned: Vec::new(),
             last_field_id,
             schema_id: 1,
@@ -394,18 +404,22 @@ impl TableSchema {
     /// hold, stamped with ids. A vector-indexed column lives in the vector
     /// blob, never in Parquet.
     pub(crate) fn scalar_schema(&self, id_column: &str) -> Arc<Schema> {
-        self.stored_fields(id_column, |f| {
-            !matches!(f.index, Some(ColumnIndex::Vector { .. }))
+        built_once(&self.arrow.scalar, id_column, || {
+            self.stored_fields(id_column, |f| {
+                !matches!(f.index, Some(ColumnIndex::Vector { .. }))
+            })
         })
     }
 
     /// [`Self::scalar_schema`] without the index-only full-text columns:
     /// exactly the columns a superfile's Parquet body holds.
     pub(crate) fn stored_schema(&self, id_column: &str) -> Arc<Schema> {
-        self.stored_fields(id_column, |f| match &f.index {
-            Some(ColumnIndex::Vector { .. }) => false,
-            Some(ColumnIndex::Fts { stored, .. }) => *stored,
-            Some(ColumnIndex::Range) | None => true,
+        built_once(&self.arrow.stored, id_column, || {
+            self.stored_fields(id_column, |f| match &f.index {
+                Some(ColumnIndex::Vector { .. }) => false,
+                Some(ColumnIndex::Fts { stored, .. }) => *stored,
+                Some(ColumnIndex::Range) | None => true,
+            })
         })
     }
 
@@ -620,6 +634,7 @@ impl TableSchema {
         let mut schema = Self {
             fields,
             by_name: HashMap::new(),
+            arrow: ArrowSchemas::default(),
             tombstoned,
             last_field_id,
             schema_id,
@@ -706,6 +721,45 @@ impl TableSchema {
             })
             .collect();
         Arc::new(Schema::new_with_metadata(fields, stored.metadata().clone()))
+    }
+}
+
+/// The Arrow schemas a [`TableSchema`] builds from its fields, each kept
+/// with the id column it was built for. Derived state: two schemas with the
+/// same fields are equal whatever each has built.
+#[derive(Debug, Clone, Default)]
+struct ArrowSchemas {
+    scalar: OnceLock<(String, Arc<Schema>)>,
+    stored: OnceLock<(String, Arc<Schema>)>,
+}
+
+impl PartialEq for ArrowSchemas {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// The schema `cell` kept for `id_column`, or `build`'s, kept when `cell`
+/// holds none. A table has one id column, so the cell is filled once; a call
+/// for another builds afresh rather than answer with the kept one.
+fn built_once(
+    cell: &OnceLock<(String, Arc<Schema>)>,
+    id_column: &str,
+    build: impl FnOnce() -> Arc<Schema>,
+) -> Arc<Schema> {
+    if let Some((kept, schema)) = cell.get() {
+        return if kept == id_column {
+            Arc::clone(schema)
+        } else {
+            build()
+        };
+    }
+    let schema = build();
+    let (kept, held) = cell.get_or_init(|| (id_column.to_owned(), Arc::clone(&schema)));
+    if kept == id_column {
+        Arc::clone(held)
+    } else {
+        schema
     }
 }
 
@@ -1045,6 +1099,31 @@ mod tests {
             metadata: BTreeMap::new(),
         }])
         .expect("add")
+    }
+
+    #[test]
+    fn a_schema_builds_its_arrow_schemas_once_and_again_after_a_change() {
+        let base = TableSchema::from_user_schema(&user());
+        let stored = base.stored_schema("_id");
+        assert!(Arc::ptr_eq(&stored, &base.stored_schema("_id")));
+        assert!(Arc::ptr_eq(
+            &base.scalar_schema("_id"),
+            &base.scalar_schema("_id")
+        ));
+        // Another id column is built for, never answered with the kept one.
+        assert_eq!(base.stored_schema("rowid").field(0).name(), "rowid");
+        assert_eq!(base.stored_schema("_id").field(0).name(), "_id");
+
+        let grown = with_added(&base, "tag");
+        let after = grown.stored_schema("_id");
+        assert_eq!(after.fields().len(), stored.fields().len() + 1);
+        assert_eq!(after.field(after.fields().len() - 1).name(), "tag");
+        assert_eq!(
+            grown.scalar_schema("_id").fields().len(),
+            after.fields().len()
+        );
+        // What a schema has built leaves it equal to one that has built nothing.
+        assert_eq!(base, TableSchema::from_user_schema(&user()));
     }
 
     #[test]
