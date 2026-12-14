@@ -1649,31 +1649,28 @@ impl ManifestSnapshot {
             }
         };
         published?;
-        self.release_stored_sections(parts_to_write).await;
+        self.release_sealed_sections().await;
         Ok(())
     }
 
-    /// Let this snapshot's summaries sections that `stored` just stored go
-    /// of their bytes, now the commit naming them is published: a commit
-    /// encodes each section it writes and holds it whole until here. From
-    /// here on its groups are read back from the metadata disk cache, or by
-    /// range from storage, as a loaded section's are, so a handle that keeps
-    /// committing holds each section's header, not its bytes.
+    /// Let every summaries section except the open latest part's go of its
+    /// bytes, now the commit naming it is published: a commit encodes the
+    /// sections it writes and holds each whole until here. The latest part
+    /// is the next commit's append target, so its section stays resident and
+    /// the next commit neither reads its groups back from the metadata disk
+    /// cache nor writes them again. A part is sealed when a later append
+    /// starts a fresh latest part; that commit releases the section of the
+    /// part it sealed. From here on a sealed section's groups are read back
+    /// from the metadata disk cache, or by range from storage, as a loaded
+    /// section's are, so a handle that keeps committing holds each sealed
+    /// section's header, not its bytes.
     ///
     /// The commit is published whatever this does: a section it could not
     /// let go of keeps its bytes, which reads the same, after a warning.
-    async fn release_stored_sections(&self, stored: &[(String, Bytes)]) {
+    async fn release_sealed_sections(&self) {
         let Some(loader) = &self.loader else {
             return;
         };
-        let stored: HashSet<&str> = stored
-            .iter()
-            .map(|(uri, _)| uri.as_str())
-            .filter(|uri| uri.starts_with(summaries::MANIFEST_SUMMARIES_DIR))
-            .collect();
-        if stored.is_empty() {
-            return;
-        }
         // The list this commit publishes already names each section by the
         // hash the encoder computed for it, keyed by the part the section
         // was written for. Reading the hash from there keeps a section from
@@ -1681,20 +1678,7 @@ impl ManifestSnapshot {
         let Some(list) = self.list.as_ref() else {
             return;
         };
-        let written: HashMap<PartId, (&str, ContentHash)> = list
-            .parts
-            .iter()
-            .filter_map(|entry| {
-                let reference = entry.summaries.as_ref()?;
-                stored.contains(reference.uri.as_str()).then_some((
-                    entry.part_id,
-                    (reference.uri.as_str(), reference.content_hash),
-                ))
-            })
-            .collect();
-        if written.is_empty() {
-            return;
-        }
+        let open_part = list.parts.last().map(|entry| entry.part_id);
         // Entries share their part's section; each is visited once. The
         // pointers are dropped before the first await, which they would
         // otherwise keep the future from being sent across.
@@ -1713,6 +1697,29 @@ impl ManifestSnapshot {
                 })
                 .collect()
         };
+        // Only the parts whose sections are still held need their references
+        // looked up. Usually that is just the open latest part and, on the
+        // commit that seals it, the part it was appended beside.
+        let sealed: HashSet<PartId> = held
+            .iter()
+            .filter_map(|(section, _)| section.part_id())
+            .filter(|id| Some(*id) != open_part)
+            .collect();
+        if sealed.is_empty() {
+            return;
+        }
+        let written: HashMap<PartId, (&str, ContentHash)> = list
+            .parts
+            .iter()
+            .filter(|entry| sealed.contains(&entry.part_id))
+            .filter_map(|entry| {
+                let reference = entry.summaries.as_ref()?;
+                Some((
+                    entry.part_id,
+                    (reference.uri.as_str(), reference.content_hash),
+                ))
+            })
+            .collect();
         for (section, bytes) in held {
             let Some((uri, hash)) = section.part_id().and_then(|id| written.get(&id)).copied()
             else {
@@ -1728,7 +1735,7 @@ impl ManifestSnapshot {
             )
             .await
             {
-                warn!(%error, %uri, "a stored summaries section keeps its bytes");
+                warn!(%error, %uri, "a sealed summaries section keeps its bytes");
             }
         }
     }
@@ -10473,6 +10480,196 @@ mod tests {
             section.resident_bytes() < reference.size_bytes as usize,
             "less than the section"
         );
+    }
+
+    /// A commit keeps the open latest part's section resident instead of
+    /// writing it to the metadata cache. The next commit therefore reads its
+    /// statistics from memory, not back from the cache, and a split releases
+    /// the part it sealed while keeping the new latest part's section.
+    #[tokio::test]
+    async fn the_open_latest_sections_section_is_kept_until_the_part_is_sealed() {
+        const PARTS_BEFORE_SPLIT: u64 = 2;
+        const CACHE_BUDGET_BYTES: u64 = 1 << 20;
+
+        let (dir, storage) = local_storage();
+        let cache =
+            MetadataDiskCache::new(dir.path().join("metadata-cache"), CACHE_BUDGET_BYTES, None)
+                .expect("cache");
+        let mut opts = SupertableOptions::new(simple_schema(), vec![], vec![])
+            .expect("valid options")
+            .with_storage(Arc::clone(&storage))
+            .with_metadata_disk_cache(Arc::clone(&cache));
+        opts.target_superfiles_per_part = PARTS_BEFORE_SPLIT;
+        let opts = Arc::new(opts);
+        let amount = fid("amount");
+        let entry = |docs: u64, values: Vec<i64>| {
+            let mut entry = (*make_new_entry(docs)).clone();
+            entry.scalar_stats =
+                ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(values))]));
+            Arc::new(entry)
+        };
+        let commit = |snapshot: ManifestSnapshot, entries: Vec<Arc<SuperfileEntry>>| {
+            let storage = Arc::clone(&storage);
+            async move {
+                let (committed, parts) = snapshot.update(&entries, &[]).await.expect("update");
+                let objects: Vec<(String, Bytes)> =
+                    parts.iter().flat_map(|p| p.objects()).collect();
+                let etag = read_pointer(storage.as_ref())
+                    .await
+                    .expect("read pointer")
+                    .and_then(|(_, meta)| meta.etag);
+                committed
+                    .write(storage.as_ref(), etag.as_deref(), &objects)
+                    .await
+                    .expect("write");
+                committed
+            }
+        };
+
+        let first = commit(
+            ManifestSnapshot::empty(Arc::clone(&opts)),
+            vec![entry(1, vec![1, 2])],
+        )
+        .await;
+        let first_reference = first.get_all_list_entries()[0]
+            .summaries
+            .clone()
+            .expect("first section ref");
+        let first_section = first.get_all_superfiles()[0]
+            .scalar_stats
+            .section()
+            .expect("first section")
+            .clone();
+        assert!(
+            first_section.holds_bytes(),
+            "the open latest section stays in memory"
+        );
+        assert!(
+            !cache.contains(&first_reference.content_hash),
+            "the open latest section is not written to the cache"
+        );
+
+        // The second commit rewrites the same open part. Its section must be
+        // read from memory, not back from the cache.
+        let before = cache.stats();
+        let second = commit(first, vec![entry(1, vec![3, 4])]).await;
+        let after = cache.stats();
+        assert_eq!(after.n_hits, before.n_hits, "no cache hit on the rewrite");
+        assert_eq!(
+            after.n_misses, before.n_misses,
+            "no cache miss on the rewrite"
+        );
+        let second_reference = second.get_all_list_entries()[0]
+            .summaries
+            .clone()
+            .expect("second section ref");
+        let second_section = second.get_all_superfiles()[0]
+            .scalar_stats
+            .section()
+            .expect("second section")
+            .clone();
+        assert!(second_section.holds_bytes());
+        assert!(!cache.contains(&second_reference.content_hash));
+
+        // A third entry exceeds the part target, so the second part is sealed
+        // and the new entries start a fresh latest part.
+        let third = commit(second, vec![entry(1, vec![5, 6])]).await;
+        let listed = third.get_all_list_entries();
+        assert_eq!(listed.len(), 2, "the open part was sealed beside a new one");
+        let sealed_reference = listed[0].summaries.clone().expect("sealed section ref");
+        assert_eq!(
+            sealed_reference.content_hash, second_reference.content_hash,
+            "the sealed part is the one the second commit wrote"
+        );
+        assert!(
+            !second_section.holds_bytes(),
+            "the sealed section is released"
+        );
+        assert!(
+            cache.contains(&sealed_reference.content_hash),
+            "the sealed section is handed to the cache"
+        );
+        let open_section = third
+            .get_all_superfiles()
+            .last()
+            .expect("open entry")
+            .scalar_stats
+            .section()
+            .expect("open section")
+            .clone();
+        let open_reference = listed[1].summaries.clone().expect("open section ref");
+        assert!(
+            open_section.holds_bytes(),
+            "the new open latest section stays in memory"
+        );
+        assert!(!cache.contains(&open_reference.content_hash));
+    }
+
+    /// The same release policy with no metadata cache: the open latest
+    /// section stays in memory and a sealed section reads its groups back by
+    /// range from storage.
+    #[tokio::test]
+    async fn the_open_latest_sections_section_is_kept_without_a_metadata_cache() {
+        const PARTS_BEFORE_SPLIT: u64 = 1;
+
+        let (_dir, storage) = local_storage();
+        let mut opts = SupertableOptions::new(simple_schema(), vec![], vec![])
+            .expect("valid options")
+            .with_storage(Arc::clone(&storage));
+        opts.target_superfiles_per_part = PARTS_BEFORE_SPLIT;
+        let opts = Arc::new(opts);
+        let amount = fid("amount");
+        let entry = |docs: u64, values: Vec<i64>| {
+            let mut entry = (*make_new_entry(docs)).clone();
+            entry.scalar_stats =
+                ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(values))]));
+            Arc::new(entry)
+        };
+        let commit = |snapshot: ManifestSnapshot, entries: Vec<Arc<SuperfileEntry>>| {
+            let storage = Arc::clone(&storage);
+            async move {
+                let (committed, parts) = snapshot.update(&entries, &[]).await.expect("update");
+                let objects: Vec<(String, Bytes)> =
+                    parts.iter().flat_map(|p| p.objects()).collect();
+                let etag = read_pointer(storage.as_ref())
+                    .await
+                    .expect("read pointer")
+                    .and_then(|(_, meta)| meta.etag);
+                committed
+                    .write(storage.as_ref(), etag.as_deref(), &objects)
+                    .await
+                    .expect("write");
+                committed
+            }
+        };
+
+        let first = commit(
+            ManifestSnapshot::empty(Arc::clone(&opts)),
+            vec![entry(1, vec![1, 2])],
+        )
+        .await;
+        let first_section = first.get_all_superfiles()[0]
+            .scalar_stats
+            .section()
+            .expect("first section")
+            .clone();
+        assert!(first_section.holds_bytes());
+
+        let second = commit(first, vec![entry(1, vec![3, 4])]).await;
+        assert_eq!(second.get_all_list_entries().len(), 2);
+        assert!(
+            !first_section.holds_bytes(),
+            "the sealed section reads its groups from storage"
+        );
+        let open_section = second
+            .get_all_superfiles()
+            .last()
+            .expect("open entry")
+            .scalar_stats
+            .section()
+            .expect("open section")
+            .clone();
+        assert!(open_section.holds_bytes());
     }
 
     /// A cache file that is not the section it is named for, as a crash
