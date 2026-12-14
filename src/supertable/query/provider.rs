@@ -103,7 +103,7 @@ use datafusion::{
 };
 use futures::{
     FutureExt,
-    future::{BoxFuture, join_all, try_join_all},
+    future::{BoxFuture, try_join_all},
 };
 use object_store::ObjectStore as OsObjectStore;
 use parquet::{
@@ -2667,70 +2667,35 @@ impl SupertableProvider {
                 "{what} from the postings over a filter the scan does not answer"
             )));
         };
-        // A file's open depends on neither the selection nor the term index's lookups, while the
-        // selection itself reads the term index. On a table of at most a fan-out's files, every
-        // listed file is opened while the selection runs, and the ones it keeps stay open: on a
-        // cold table that is one round trip to the store instead of two. A file it drops was
-        // opened for nothing, which a table that small can afford; a larger one opens only what
-        // the selection keeps.
-        let in_flight = self.manifest.options.superfiles_in_flight.max(1);
-        let listed: Vec<Arc<SuperfileEntry>> = self
-            .manifest
-            .resident_superfiles()
-            .filter(|all| all.len() <= in_flight)
-            .map(|all| all.to_vec())
-            .unwrap_or_default();
-        // Each open on a task of its own: an open decodes what it reads, and on the selection's
-        // task it would hold the selection's term-index reads back until it was done.
-        let opening: Vec<_> = listed
-            .iter()
-            .map(|entry| {
-                let id = entry.superfile_id;
-                let open = tokio::spawn(self.reader_opening(Arc::clone(entry)));
-                async move {
-                    // An open that fails here is retried, and reported, when the file is reached.
-                    let reader = open.await.ok()?.ok()?;
-                    Some((id, reader))
-                }
-            })
-            .collect();
-        let (survivors, mut opened) = tokio::try_join!(
-            self.select_survivors(filters),
-            join_all(opening)
-                .map(|opened| Ok(opened.into_iter().flatten().collect::<HashMap<_, _>>())),
-        )?;
-        let kept: HashSet<Uuid> = survivors.iter().map(|entry| entry.superfile_id).collect();
-        opened.retain(|id, _| kept.contains(id));
+        let survivors = self.select_survivors(filters).await?;
         let now = Instant::now();
         let terms = check.whole_terms();
         let (beside, after): (Vec<_>, Vec<_>) = also
             .into_iter()
             .partition(|(column, _)| !terms.iter().any(|(own, _)| own == column));
         let beside_columns: Vec<String> = beside.iter().map(|(column, _)| column.clone()).collect();
-        // The files' deletes, the term index's lookups and the opens of the files read first
-        // depend on none of each other: on a cold table each is a round trip to the store, taken
-        // at once rather than one after another. A file's postings follow its open and the
+        // The files' deletes, the term index's lookups of the terms' locations and the opens of
+        // the files read first depend on none of each other: on a cold table each is a round trip
+        // to the store, taken at once rather than one after another. Each open runs on a task of
+        // its own, as it decodes what it reads. A file's postings follow its open and the
         // lookups, a round later.
-        let first = survivors
+        let opening: Vec<_> = survivors
             .iter()
-            .filter(|entry| !opened.contains_key(&entry.superfile_id))
-            .take(in_flight);
-        let (mut locations, first_opened, ()) = tokio::try_join!(
+            .take(self.manifest.options.superfiles_in_flight.max(1))
+            .map(|entry| {
+                let id = entry.superfile_id;
+                let open = tokio::spawn(self.reader_opening(Arc::clone(entry)));
+                async move {
+                    let reader = open
+                        .await
+                        .map_err(|e| DataFusionError::External(Box::new(e)))??;
+                    Ok::<_, DataFusionError>((id, reader))
+                }
+            })
+            .collect();
+        let (mut locations, opened, ()) = tokio::try_join!(
             self.located_terms(terms.into_iter().chain(beside).collect(), &survivors),
-            try_join_all(
-                first
-                    .map(|entry| {
-                        let id = entry.superfile_id;
-                        let open = tokio::spawn(self.reader_opening(Arc::clone(entry)));
-                        async move {
-                            let reader = open
-                                .await
-                                .map_err(|e| DataFusionError::External(Box::new(e)))??;
-                            Ok::<_, DataFusionError>((id, reader))
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            ),
+            try_join_all(opening),
             self.prefetch_tombstones(&survivors, now)
                 .map(Ok::<_, DataFusionError>),
         )?;
@@ -2747,7 +2712,7 @@ impl SupertableProvider {
                 survivors,
                 locations,
                 now,
-                opened: opened.into_iter().chain(first_opened).collect(),
+                opened: opened.into_iter().collect(),
             },
             also_locations,
         ))
