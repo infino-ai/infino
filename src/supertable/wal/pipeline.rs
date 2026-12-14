@@ -429,14 +429,16 @@ async fn do_apply(
         }
     };
 
-    // Warm the in-memory reader cache with the freshly-published
-    // bytes so this process's later reads (queries, tombstone
-    // resolves) don't take the cold-fetch round-trip back to
-    // storage. Mirrors the synchronous writer's pattern in
-    // `commit`; a failure here is non-fatal because the bytes
-    // are durable in storage and a subsequent read can refetch
-    // them.
-    let _ = inner.options.store.insert(uri, bytes);
+    // Only a table with no storage keeps a committed superfile's bytes in
+    // the in-memory store, where it is the superfile's one home. The store
+    // never evicts, so keeping every replacement there would grow a writer
+    // by commits x columns; `prepare_superfile_named` makes the same choice
+    // for the append path. An update requires storage, so its readers reach
+    // the replacement through the disk cache when attached, else through
+    // the storage tier's bounded kept readers.
+    if inner.options.storage.is_none() {
+        let _ = inner.options.store.insert(uri, bytes);
+    }
 
     // ---- Step 7: Advance WAL state to Appended ----
     advance_to_appended_if_needed(wal_store, wal_doc, wal_etag).await
@@ -2280,6 +2282,32 @@ mod tests {
         let (read_back, read_etag) = ws.read(wal.wal_id).await.expect("read back");
         assert_eq!(read_back.state, WalState::Appended);
         assert_eq!(read_etag, new_etag);
+    }
+
+    /// An update's replacement superfile must not stay in the in-memory
+    /// store: the store never evicts, so a writer doing many updates on a
+    /// table with storage would grow by commits x columns. The bytes are
+    /// durable in storage and are served through the disk cache / storage
+    /// tier, as `prepare_superfile_named` does for an append.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn update_leaves_no_replacement_bytes_in_the_in_memory_store() {
+        let (_dir, st, ws, wal, etag) =
+            fixture_with_ipc_payload(&["alpha bravo", "charlie delta"], 19, 8_500).await;
+        let pre_uuid = wal.preallocated_superfile_id.expect("set in fixture");
+
+        let (outcome, _new_wal, _new_etag) = run_append_phase(&st, &ws, &wal, &etag, None)
+            .await
+            .expect("append phase");
+        assert_eq!(outcome, AppendPhaseOutcome::Applied);
+
+        assert!(
+            st.inner()
+                .options
+                .store
+                .reader(&SuperfileUri(pre_uuid))
+                .is_err(),
+            "the update's replacement superfile must not fill the in-memory store"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
