@@ -2088,7 +2088,11 @@ pub fn rows_from_entries(entries: &[Arc<SuperfileEntry>]) -> Vec<SummaryRow<'_>>
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, iter::repeat_n};
+    use std::{
+        fs,
+        iter::repeat_n,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use arrow_array::{
         BooleanArray, Decimal128Array, Float64Array, Int64Array, LargeStringArray, StringArray,
@@ -2101,6 +2105,8 @@ mod tests {
 
     /// Room for every test section in a metadata cache.
     const TEST_CACHE_BUDGET_BYTES: u64 = 1 << 20;
+    /// GetRange calls a test counts before it stops counting.
+    const GROUP_READ_PROBES: usize = 4;
 
     /// Build the statistics of one column from an array, as the writer
     /// does.
@@ -2743,8 +2749,19 @@ mod tests {
         assert!(!opened.holds_bytes(), "the groups read back from storage");
 
         faults.fail(FaultOp::GetRange, &uri, 1);
+        let reads = Arc::new(AtomicUsize::new(0));
+        for _ in 0..GROUP_READ_PROBES {
+            let reads = Arc::clone(&reads);
+            faults.before(FaultOp::GetRange, &uri, move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+            });
+        }
         assert_eq!(opened.stat(0, AMOUNT), None);
-        assert_eq!(faults.fired(), 1, "one read fetched every group");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "one read fetched every group"
+        );
         assert!(opened.has_unreadable_group());
 
         faults.clear();
