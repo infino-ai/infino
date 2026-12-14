@@ -270,8 +270,9 @@ pub struct TableSchema {
     /// type, the shadow check — so without it a wide table makes a write
     /// quadratic in its own width.
     ///
-    /// Rebuilt by [`TableSchema::reindex`] whenever `fields` moves, which is
-    /// only ever at the end of a construction or an `apply`.
+    /// Rebuilt by [`TableSchema::reindex`], which every change to `fields`
+    /// ends with: a construction, an `apply`, and the single-purpose edits
+    /// ([`TableSchema::with_range_indexes`], `with_conversions_cleared`).
     by_name: HashMap<String, usize>,
     /// The Arrow schemas [`TableSchema::scalar_schema`] and
     /// [`TableSchema::stored_schema`] build from `fields`, kept once built.
@@ -360,6 +361,7 @@ impl TableSchema {
                 field.index = Some(ColumnIndex::Range);
             }
         }
+        self.reindex();
         self
     }
 
@@ -508,7 +510,7 @@ impl TableSchema {
     /// The analyzer of the full-text column named `column`, or `None` when
     /// the column carries no full-text index.
     pub(crate) fn fts_analyzer_for(&self, column: &str) -> Option<Analyzer> {
-        match &self.fields.iter().find(|f| f.name == column)?.index {
+        match &self.field_named(column)?.index {
             Some(ColumnIndex::Fts { analyzer, .. }) => Some(*analyzer),
             _ => None,
         }

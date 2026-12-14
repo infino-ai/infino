@@ -109,7 +109,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::{
-    superfile::fts::{analysis::Analyzer, tokenize::KEYWORD_TOKENIZER},
+    superfile::fts::analysis::Analyzer,
     supertable::{
         error::QueryError,
         manifest::{
@@ -484,13 +484,12 @@ async fn term_counts_wanted(provider: &SupertableProvider, column: &str) -> bool
 }
 
 /// Whether `column` is indexed by the `keyword` analyzer, which holds each
-/// whole value as one term.
+/// whole value as one term. Read from the column's analyzer, as
+/// [`keyword_columns`] reads every column's.
 /// A list column's index holds each of a row's values, so its terms count
 /// values, not rows: it is never one here.
 pub(crate) fn is_keyword_column(manifest: &ManifestSnapshot, column: &str) -> bool {
-    manifest
-        .try_fts_tokenizer_for(column)
-        .is_some_and(|tokenizer| tokenizer.name() == KEYWORD_TOKENIZER)
+    manifest.table_schema().fts_analyzer_for(column) == Some(Analyzer::Keyword)
         && !is_list_column(manifest, column)
 }
 
@@ -502,10 +501,9 @@ fn is_list_column(manifest: &ManifestSnapshot, column: &str) -> bool {
         .is_some_and(|field| matches!(field.data_type, DataType::List(_) | DataType::LargeList(_)))
 }
 
-/// The `keyword` columns of `manifest`'s table. Read from each column's
-/// analyzer, the one [`is_keyword_column`] builds its tokenizer from: this
-/// runs on every statement, and looking each column up by name and building
-/// its tokenizer costs time in the square of a wide table's columns.
+/// The `keyword` columns of `manifest`'s table, read from each column's
+/// analyzer in one pass: this runs on every statement, and looking each
+/// column up by name costs time in the square of a wide table's columns.
 fn keyword_columns(manifest: &ManifestSnapshot) -> Vec<String> {
     manifest
         .fts_configs()
