@@ -95,6 +95,10 @@ pub struct Bm25SearchOptions {
     /// network ignores this field, as it ignores [`Self::bm25`], because the
     /// request carries neither: the result is exact rather than wrong.
     pub score_tolerance: f32,
+    /// Whether the caller reads its hits' rows, columns beyond `_id` and the score, after the
+    /// search: then each file the search opens reads its page index beside the search, which
+    /// that read goes through. Set only inside the crate, by the SQL search's projection.
+    pub(crate) rows_after: bool,
 }
 
 impl Bm25SearchOptions {
@@ -133,6 +137,13 @@ impl Bm25SearchOptions {
     /// `0.0` restores exact scoring, which is the default.
     pub fn with_score_tolerance(mut self, fraction: f32) -> Self {
         self.score_tolerance = fraction;
+        self
+    }
+
+    /// These options for a caller that reads its hits' rows after the search
+    /// ([`Bm25SearchOptions::rows_after`]).
+    pub(crate) fn reading_rows(mut self, rows_after: bool) -> Self {
+        self.rows_after = rows_after;
         self
     }
 }

@@ -1592,6 +1592,7 @@ impl SupertableReader {
             mode,
             bm25: bm25_params,
             score_tolerance,
+            rows_after,
         } = opts;
         if let Some(p) = bm25_params {
             Self::validate_bm25_params(p)?;
@@ -1703,6 +1704,7 @@ impl SupertableReader {
             scope,
             check,
             exact_count,
+            rows_after,
         )
         .await
     }
@@ -1916,6 +1918,7 @@ impl SupertableReader {
         scope: Option<&RankScope>,
         check: Option<Arc<RowCheck>>,
         exact_count: bool,
+        rows_after: bool,
     ) -> Result<(Vec<SuperfileHit>, u64), QueryError> {
         let ScoredClauses {
             musts,
@@ -2442,11 +2445,13 @@ impl SupertableReader {
             None => HashSet::new(),
         });
         let merge_in_unit = exact_count || ceilings.is_none();
-        // A search returning rows reads its hits' pages through each file's page index, which a
-        // cold reader has not read: after the search, one more round trip. Each opened file reads
-        // it beside the search instead, on a search over few enough files that the ones without a
-        // hit cost little.
-        let page_index_ahead = !exact_count && kept.len() <= PAGE_INDEX_AHEAD_MAX_FILES;
+        // A search whose caller reads its hits' rows reads their pages through each file's page
+        // index, which a cold reader has not read: after the search, one more round trip. Each
+        // opened file reads it beside the search instead, on a search over few enough files that
+        // the ones without a hit cost little. A caller taking only ids and scores reads no page
+        // index, so none is read for it.
+        let page_index_ahead =
+            rows_after && !exact_count && kept.len() <= PAGE_INDEX_AHEAD_MAX_FILES;
         // What the merge, started at the fan-out below, scores and seeds.
         let merge_idf = global_idf.clone();
         let merge_floor = Arc::clone(&shared);
@@ -3614,7 +3619,9 @@ impl SupertableReader {
         // Prefix search takes no search options, so columns score with the
         // parameters they declared.
         let (hits, _) = self
-            .bm25_search_clauses(column, clauses, kept, k, None, 0.0, None, None, false)
+            .bm25_search_clauses(
+                column, clauses, kept, k, None, 0.0, None, None, false, false,
+            )
             .await?;
         Ok(hits)
     }

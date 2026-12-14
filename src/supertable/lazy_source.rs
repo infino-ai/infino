@@ -21,7 +21,7 @@ use std::sync::{
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
-use futures::future::try_join_all;
+use futures::{StreamExt, stream::FuturesUnordered};
 
 use crate::{
     storage::{StorageError, StorageProvider},
@@ -185,21 +185,28 @@ impl LazyByteSource for StorageRangeSource {
         if len == 0 {
             return Ok(Bytes::new());
         }
+        // A local directory gains nothing from parallel parts: one read is as fast, and needs no
+        // stitching.
+        if self.storage.local_path(&self.uri).is_some() {
+            return self.fetch_exact(start, len).await;
+        }
         let parts = stripes(start, len);
         if let [(start, len)] = parts[..] {
             return self.fetch_exact(start, len).await;
         }
-        let fetched = try_join_all(
-            parts
-                .into_iter()
-                .map(|(at, part)| self.fetch_exact(at, part)),
-        )
-        .await?;
-        let mut out = BytesMut::with_capacity(len as usize);
-        for part in &fetched {
-            out.extend_from_slice(part);
+        // Each part is copied into its place as it lands and let go, so the read holds the range
+        // once and only the parts still landing besides, not every part until the last.
+        let mut out = vec![0u8; len as usize];
+        let mut landing: FuturesUnordered<_> = parts
+            .into_iter()
+            .map(|(at, part)| async move { self.fetch_exact(at, part).await.map(|b| (at, b)) })
+            .collect();
+        while let Some(landed) = landing.next().await {
+            let (at, bytes) = landed?;
+            let offset = (at - start) as usize;
+            out[offset..offset + bytes.len()].copy_from_slice(&bytes);
         }
-        Ok(out.freeze())
+        Ok(Bytes::from(out))
     }
 
     /// single-RTT tail fetch.
@@ -315,6 +322,8 @@ mod tests {
         /// this clamp to it (mimicking S3 clamping to object size).
         obj_size: usize,
         calls: AtomicUsize,
+        /// Whether the object reads as a file in a local directory.
+        local: bool,
     }
 
     impl ChunkedStorage {
@@ -324,6 +333,7 @@ mod tests {
                 chunk_cap,
                 obj_size,
                 calls: AtomicUsize::new(0),
+                local: false,
             }
         }
 
@@ -391,6 +401,10 @@ mod tests {
         async fn delete(&self, _uri: &str) -> Result<(), StorageError> {
             Ok(())
         }
+
+        fn local_path(&self, uri: &str) -> Option<std::path::PathBuf> {
+            self.local.then(|| std::path::PathBuf::from(uri))
+        }
     }
 
     #[test]
@@ -430,7 +444,8 @@ mod tests {
         // A read past the threshold from an interior offset, on a backend that also returns
         // short buffers:
         // - the bytes are the object's, in order;
-        // - it takes one GET per part when no part comes back short, more when parts do.
+        // - it takes one GET per part when no part comes back short, more when parts do;
+        // - from a local directory it takes one read.
         // This test pins that a split read returns exactly the range asked for.
         let size = (STRIPE_MIN_BYTES * 2 + 12_345) as usize;
         let blob = Bytes::from((0..size).map(|i| (i % 251) as u8).collect::<Vec<u8>>());
@@ -452,6 +467,17 @@ mod tests {
         );
         assert_eq!(src.range(start, len).await.expect("range"), want);
         assert!(short.call_count() > stripes(start, len).len());
+        // Read from a local directory, the same read is one request.
+        let mut local = ChunkedStorage::new(blob, usize::MAX, size);
+        local.local = true;
+        let local = Arc::new(local);
+        let src = StorageRangeSource::with_known_size(
+            Arc::clone(&local) as Arc<dyn StorageProvider>,
+            "seg.sf.parquet",
+            size as u64,
+        );
+        assert_eq!(src.range(start, len).await.expect("range"), want);
+        assert_eq!(local.call_count(), 1, "a local read is not split");
     }
 
     /// A `get_range` that comes back short (capped chunks) must be

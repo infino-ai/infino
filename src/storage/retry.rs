@@ -446,11 +446,12 @@ const LATENCY_HEDGE_PRIOR: Duration = Duration::from_millis(150);
 /// little, and a burst of fast reads would otherwise send seconds for what is only jitter.
 const LATENCY_HEDGE_FLOOR: Duration = Duration::from_millis(50);
 
-/// The header latencies of a process's first read requests, newest [`LATENCY_SAMPLES`], and the
+/// The header latencies of one store's reads, newest [`LATENCY_SAMPLES`], and the
 /// delay after which a read's first second request goes out: their [`LATENCY_HEDGE_PERMILLE`]th
 /// quantile, between [`LATENCY_HEDGE_FLOOR`] and [`STUCK_AFTER`], recomputed every
 /// [`LATENCY_RECOMPUTE_EVERY`] samples. Lock-free: samples are relaxed atomics, and a delay read
 /// while another thread recomputes it is the last one, never a torn one.
+#[derive(Debug)]
 pub(crate) struct HeaderLatency {
     samples: [AtomicU32; LATENCY_SAMPLES],
     taken: AtomicUsize,
@@ -458,7 +459,7 @@ pub(crate) struct HeaderLatency {
 }
 
 impl HeaderLatency {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             samples: [const { AtomicU32::new(0) }; LATENCY_SAMPLES],
             taken: AtomicUsize::new(0),
@@ -498,9 +499,6 @@ impl HeaderLatency {
     }
 }
 
-/// The header latencies of the process's reads.
-static READ_LATENCY: HeaderLatency = HeaderLatency::new();
-
 /// How a read hedges a request whose headers are late: the permits its second requests take, the
 /// meter that counts them and, when it hedges by latency, the latencies that set when.
 pub(crate) struct Hedging<'a> {
@@ -514,12 +512,12 @@ pub(crate) struct Hedging<'a> {
 
 impl<'a> Hedging<'a> {
     /// Hedge under the process-wide read bound ([`READ_HEDGES_IN_FLIGHT`]), counting each second
-    /// request on `meter`.
-    pub(crate) fn reads(meter: &'a UsageMeter) -> Self {
+    /// request on `meter`, by the store's own header latencies, `latency`.
+    pub(crate) fn reads(meter: &'a UsageMeter, latency: &'a HeaderLatency) -> Self {
         Self {
             permits: &READ_HEDGES,
             meter,
-            latency: Some(&READ_LATENCY),
+            latency: Some(latency),
         }
     }
 

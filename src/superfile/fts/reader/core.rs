@@ -683,6 +683,15 @@ impl Reclaim for KeptDict {
     }
 }
 
+/// One column's gate around reading its length array into its norms ([`FtsReader::ensure_norms`]):
+/// the lock a read holds, how many reads have failed, and the last failure's message.
+#[derive(Debug, Default)]
+pub(super) struct NormsGate {
+    lock: tokio::sync::Mutex<()>,
+    failures: std::sync::atomic::AtomicU64,
+    last_error: std::sync::Mutex<String>,
+}
+
 /// FTS blob reader. Self-contained — owns its `Bytes` (which the storage
 /// layer assembled from mmap / range-fetch / full-read).
 #[derive(Debug, Clone)]
@@ -704,7 +713,7 @@ pub struct FtsReader {
     /// queries (or one query's cursors) on a cold column wait on the read in flight, not issue
     /// their own. Held across the read's `await`, never across a thread: a waiter parks a task.
     /// Shared by every view cloned from this reader.
-    pub(super) norms_reads: Arc<[tokio::sync::Mutex<()>]>,
+    pub(super) norms_reads: Arc<[NormsGate]>,
     pub(super) postings_range: Range<usize>,
     /// Byte range of the positions region (CRC stripped). Phrase queries
     /// fetch per-term group ranges out of it via
@@ -1517,10 +1526,7 @@ impl FtsReader {
             side_dict_range,
             dict_keys_at,
             word_index: Arc::default(),
-            norms_reads: columns
-                .iter()
-                .map(|_| tokio::sync::Mutex::new(()))
-                .collect(),
+            norms_reads: columns.iter().map(|_| NormsGate::default()).collect(),
             postings_range,
             positions_range,
             version,
@@ -1888,30 +1894,54 @@ impl FtsReader {
     /// never touches the array at all.
     ///
     /// One read per column at a time: a caller arriving while another's read is in flight waits
-    /// for it and finds the norms built. A failed read builds nothing, and the next caller reads
-    /// again.
+    /// for it and finds the norms built. A failed read builds nothing: the callers that waited on
+    /// it fail with it rather than each read again in turn, which against a store that keeps
+    /// failing would hold the last of them for one failing read per caller before it. A caller
+    /// arriving after the failure reads again.
     pub(super) async fn ensure_norms(&self, column_id: u32) -> Result<(), FtsError> {
         let col = &self.columns[column_id as usize];
         if col.norms_loaded() {
             return Ok(());
         }
-        let _reading = self.norms_reads[column_id as usize].lock().await;
+        let gate = &self.norms_reads[column_id as usize];
+        let failed_before = gate.failures.load(std::sync::atomic::Ordering::SeqCst);
+        let _reading = gate.lock.lock().await;
         if col.norms_loaded() {
             return Ok(());
+        }
+        if gate.failures.load(std::sync::atomic::Ordering::SeqCst) != failed_before {
+            let error = gate.last_error.lock().expect("norms error lock").clone();
+            return Err(FtsError::RangeFetch {
+                what: LENGTH_ARRAY,
+                source: crate::superfile::LazyByteSourceError::Storage(
+                    crate::storage::StorageError::TransientExhausted {
+                        uri: String::new(),
+                        source: format!("the read this query waited on failed: {error}").into(),
+                    },
+                ),
+            });
         }
         // The array plus its CRC, checked when verification is on. The
         // range is the open path's, bounded against the blob there; a source
         // that answers short errors (`ShortRead`) rather than handing up a
         // truncated buffer, so the slice below is within what came back.
-        let array = self
-            .source
-            .range_async(col.norms_fetch_range())
-            .await
-            .map_err(|e| FtsError::RangeFetch {
-                what: LENGTH_ARRAY,
-                source: e,
-            })?;
-        col.install_fetched_norms(&array)?;
+        let read = async {
+            let array = self
+                .source
+                .range_async(col.norms_fetch_range())
+                .await
+                .map_err(|e| FtsError::RangeFetch {
+                    what: LENGTH_ARRAY,
+                    source: e,
+                })?;
+            col.install_fetched_norms(&array)
+        };
+        if let Err(error) = read.await {
+            *gate.last_error.lock().expect("norms error lock") = error.to_string();
+            gate.failures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(error);
+        }
         self.loads.loaded();
         Ok(())
     }
@@ -6824,6 +6854,8 @@ mod tests {
         paused: AtomicBool,
         resume: Notify,
         touched: AtomicUsize,
+        /// Whether the parked read fails once it goes on, rather than answering.
+        fail_parked: AtomicBool,
     }
 
     #[async_trait]
@@ -6841,6 +6873,13 @@ mod tests {
             if touches && self.armed.swap(false, Ordering::SeqCst) {
                 self.paused.store(true, Ordering::SeqCst);
                 self.resume.notified().await;
+                if self.fail_parked.load(Ordering::SeqCst) {
+                    return Err(LazyByteSourceError::ShortRead {
+                        start,
+                        requested: len,
+                        got: 0,
+                    });
+                }
             }
             self.inner.range(start, len).await
         }
@@ -6864,6 +6903,7 @@ mod tests {
             paused: AtomicBool::new(false),
             resume: Notify::new(),
             touched: AtomicUsize::new(0),
+            fail_parked: AtomicBool::new(false),
         });
         let src: Arc<dyn LazyByteSource> = source.clone();
         let reader = Arc::new(
@@ -6932,6 +6972,44 @@ mod tests {
         let second_ids: HashSet<u32> = second_hits.iter().map(|(d, _)| d.get()).collect();
         assert_eq!(first_ids, second_ids);
         assert!(first_ids.contains(&0) && first_ids.contains(&1));
+    }
+
+    /// Two scored searches racing on a cold column whose length-array read fails: the one that
+    /// waited on the read fails with it rather than read again, and a search after reads again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn searches_waiting_on_a_failed_norms_read_fail_with_it() {
+        let (source, reader) = reader_pausing_on_the_length_array().await;
+        source.fail_parked.store(true, Ordering::SeqCst);
+        let search = |reader: &Arc<FtsReader>| {
+            let reader = Arc::clone(reader);
+            spawn(async move { reader.search("body", &["rust"], 10, BoolMode::Or).await })
+        };
+        let first = search(&reader);
+        timeout(RACING_SEARCH_DEADLINE, async {
+            while !source.paused.load(Ordering::SeqCst) {
+                sleep(PAUSE_POLL).await;
+            }
+        })
+        .await
+        .expect("the first scored search must read the length array");
+        let second = search(&reader);
+        sleep(PAUSE_POLL * 4).await;
+        source.resume.notify_one();
+        let first = first.await.expect("first search task");
+        let second = timeout(RACING_SEARCH_DEADLINE, second)
+            .await
+            .expect("the waiting search ends with the failed read")
+            .expect("second search task");
+        assert!(first.is_err(), "the failed read fails its search");
+        assert!(second.is_err(), "the search waiting on it fails with it");
+        assert_eq!(
+            source.touched.load(Ordering::SeqCst),
+            1,
+            "the waiting search did not read again"
+        );
+        let third = search(&reader).await.expect("third search task");
+        assert!(third.is_ok(), "a search after the failure reads again");
+        assert_eq!(source.touched.load(Ordering::SeqCst), 2);
     }
 
     /// Two threads reaching a cold column's norms through the synchronous

@@ -78,7 +78,7 @@ use crate::{
             SuperfileHit,
             candidate::RankScope,
             exec::common::{
-                Arity, PushedPredicate, RowCheck, arg_to_string, arg_to_usize,
+                Arity, PushedPredicate, RowCheck, SCORE_COLUMN, arg_to_string, arg_to_usize,
                 candidate_plan_for_filters, fill_ceiling, fill_top_k_within, live_reader,
                 output_schema_with_score, scope_to_call, top_k_statistics, traced_tvf,
                 widening_ended_short,
@@ -526,6 +526,22 @@ struct RankedCall<'a> {
 }
 
 impl RankedCall<'_> {
+    /// Whether the call returns columns beyond the id and the score, which its hits' rows are
+    /// read for after the search.
+    fn reads_rows(&self) -> bool {
+        let fields = self.output_schema.fields();
+        let id = self.reader.options().id_column.as_str();
+        let beyond = |at: usize| {
+            fields
+                .get(at)
+                .is_some_and(|field| field.name() != id && field.name() != SCORE_COLUMN)
+        };
+        match self.projection {
+            Some(projection) => projection.iter().any(|&at| beyond(at)),
+            None => (0..fields.len()).any(beyond),
+        }
+    }
+
     /// The kernel's `want` best hits within `scope` (`None` searches the
     /// whole table; the prefix kernel has no scoped form and ignores it).
     async fn hits(
@@ -540,7 +556,9 @@ impl RankedCall<'_> {
                         self.column,
                         query,
                         want,
-                        Bm25SearchOptions::new().with_mode(*mode),
+                        Bm25SearchOptions::new()
+                            .with_mode(*mode)
+                            .reading_rows(self.reads_rows()),
                         scope,
                     )
                     .await
@@ -576,7 +594,9 @@ impl RankedCall<'_> {
                     self.column,
                     text,
                     want,
-                    Bm25SearchOptions::new().with_mode(mode),
+                    Bm25SearchOptions::new()
+                        .with_mode(mode)
+                        .reading_rows(self.reads_rows()),
                     scope,
                     Arc::clone(&check),
                 )
@@ -2865,10 +2885,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_ranked_search_reads_its_files_page_index_beside_it() {
-        // A reordered superfile opened cold, then a ranked search with no row fetched after it:
-        // - before the search the reader holds no page index;
-        // - the search reads it, beside its own reads, so the take after a search finds it.
-        // This test pins the page index read ahead of the take that needs it.
+        // A reordered superfile opened cold, then ranked searches with no row fetched after them:
+        // - before them the reader holds no page index;
+        // - a search for ids and scores alone reads none: its caller takes no rows;
+        // - a search whose caller reads rows reads it, beside its own reads, so the take after it
+        //   finds it.
+        // This test pins the page index read ahead of the take that needs it, and only then.
         let (st, _storage_dir, _cache_dir) = mapped_body_tag_table(MAPPED_COMMITS);
         let file = the_superfile_reader(&st).await;
         assert!(
@@ -2876,14 +2898,24 @@ mod tests {
             "a cold reader holds no page index"
         );
         let reader = st.reader().expect("reader");
-        let search = reader.bm25_search_scoped_async(
-            "body",
-            "shared",
-            MAPPED_FEW_HITS,
-            Bm25SearchOptions::new(),
-            None,
+        let search = |opts: Bm25SearchOptions| {
+            reader
+                .block_on(reader.bm25_search_scoped_async(
+                    "body",
+                    "shared",
+                    MAPPED_FEW_HITS,
+                    opts,
+                    None,
+                ))
+                .expect("search")
+        };
+        assert_eq!(search(Bm25SearchOptions::new()).len(), MAPPED_FEW_HITS);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            file.loaded_parquet_metadata_with_page_index().is_none(),
+            "a search for ids and scores reads no page index"
         );
-        let hits = reader.block_on(search).expect("search");
+        let hits = search(Bm25SearchOptions::new().reading_rows(true));
         assert_eq!(hits.len(), MAPPED_FEW_HITS);
         let read = tokio::time::timeout(Duration::from_secs(10), async {
             while file.loaded_parquet_metadata_with_page_index().is_none() {
