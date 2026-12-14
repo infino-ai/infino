@@ -100,7 +100,8 @@ use crate::{
         wal::{
             persistence::{Etag, WalStore, WalStoreError},
             state_doc::{
-                IdSpan, OpKind, RowId, TombstoneEntry, TombstoneOutcome, WalState, WalStateDoc,
+                IdSpan, OpKind, RowId, TombstoneEntry, TombstoneOutcome, WalId, WalState,
+                WalStateDoc,
             },
             tombstones_admin,
             tombstones_codec::TombstonesSidecar,
@@ -441,6 +442,7 @@ async fn do_apply(
             &user_batch,
             &flat_ids,
             preallocated_superfile_id,
+            wal_doc.wal_id,
             &stamps,
             &op_stats,
         )
@@ -492,6 +494,7 @@ async fn append_replacement_rows(
     user_batch: &RecordBatch,
     flat_ids: &[i128],
     preallocated_superfile_id: Uuid,
+    wal_id: WalId,
     stamps: &BTreeSet<Uuid>,
     op_stats: &Option<Arc<OpStatsCollector>>,
 ) -> Result<(SuperfileUri, Bytes), AppendPhaseError> {
@@ -704,6 +707,10 @@ async fn append_replacement_rows(
         term_contribution.into_iter().collect(),
     )
     .map_err(|e| AppendPhaseError::ManifestCommit(Box::new(e)))?;
+    if let Some(cache) = inner.tombstone_cache.as_ref() {
+        cache.published(wal_id.0);
+    }
+    capture_stamped(inner, stamps.iter().copied()).await;
     Ok((uri, bytes))
 }
 
@@ -1029,6 +1036,25 @@ pub(crate) async fn land_update_tombstones(
     renew_lease(&mut doc, lease_span, Utc::now());
     let etag = wal_store.update_with_etag(doc.wal_id, &etag, &doc).await?;
     Ok((doc, etag))
+}
+
+/// Keep the bitmap of each of `superfile_ids` as of the seq the current
+/// manifest names for it, read right after the commit that stamped it, for
+/// readers that pinned that manifest (see
+/// [`crate::supertable::tombstones::SidecarCache::capture`]).
+async fn capture_stamped(inner: &SupertableInner, superfile_ids: impl IntoIterator<Item = Uuid>) {
+    let Some(cache) = inner.tombstone_cache.as_ref() else {
+        return;
+    };
+    let manifest = inner.manifest.load_full();
+    let Some(seqs) = manifest.get_tombstone_seqs() else {
+        return;
+    };
+    let stamped: Vec<(Uuid, u64)> = superfile_ids
+        .into_iter()
+        .filter_map(|id| seqs.get(&id).map(|&seq| (id, seq)))
+        .collect();
+    cache.capture(&stamped).await;
 }
 
 /// The superfiles an UPDATE's settled targets landed their bits in: the
@@ -1518,6 +1544,16 @@ async fn settle_targets(
         let mut landed_any = false;
         for (superfile_id, hits) in doc_ids_in_superfile_map {
             let doc_ids: Vec<u32> = hits.iter().map(|&(doc_id, _)| doc_id).collect();
+            // An update's bits must not read as deletes before the commit
+            // that publishes its replacement rows: the cache takes them out
+            // of every read until then.
+            let unpublished = inner
+                .tombstone_cache
+                .as_ref()
+                .filter(|_| wal_cur.op_kind == OpKind::Update);
+            if let Some(cache) = unpublished {
+                cache.landing(wal_cur.wal_id.0, superfile_id, &doc_ids);
+            }
             match cas_tombstone_bits(wal_store, superfile_id, &doc_ids, stale_seal_timeout).await? {
                 SidecarCasOutcome::Landed => {
                     landed_any = true;
@@ -1527,10 +1563,15 @@ async fn settle_targets(
                         wal_cur.tombstone_progress[idx].outcome = TombstoneOutcome::Tombstoned;
                     }
                 }
-                SidecarCasOutcome::Sealed => sealed.extend(
-                    hits.into_iter()
-                        .map(|(_, idx)| (idx, wal_cur.tombstone_progress[idx].target_id)),
-                ),
+                SidecarCasOutcome::Sealed => {
+                    if let Some(cache) = unpublished {
+                        cache.not_landed(wal_cur.wal_id.0, superfile_id);
+                    }
+                    sealed.extend(
+                        hits.into_iter()
+                            .map(|(_, idx)| (idx, wal_cur.tombstone_progress[idx].target_id)),
+                    );
+                }
             }
 
             // A mutation spanning many superfiles pays a GET + PUT per
@@ -1636,6 +1677,7 @@ async fn finish_retired(
         stamp_tombstone_seqs(inner, &touched)
             .await
             .map_err(|e| TombstonePhaseError::ManifestStamp(Box::new(e)))?;
+        capture_stamped(inner, touched.iter().copied()).await;
     }
 
     if let Some(hidden) = inner.vector_index_table.as_ref() {
@@ -2934,13 +2976,14 @@ mod tests {
         (dir, st, ws, pre_uuid, minted_first, minted_first + n - 1)
     }
 
-    /// Build a DELETE WAL targeting the supplied `_id` values
-    /// against an already-set-up supertable + WalStore.
     /// The titles a reader of `st` sees, in order.
     fn visible_titles(st: &Supertable) -> Vec<String> {
-        let batches = st
-            .reader()
-            .expect("reader")
+        titles_of(&st.reader().expect("reader"))
+    }
+
+    /// The titles `reader` sees, in order.
+    fn titles_of(reader: &crate::supertable::SupertableReader) -> Vec<String> {
+        let batches = reader
             .query_sql("SELECT title FROM supertable ORDER BY title")
             .expect("sql");
         batches
@@ -3034,6 +3077,110 @@ mod tests {
         );
     }
 
+    /// Update row `target` of `st` to a row titled `title`: land, append,
+    /// finish.
+    async fn update_row(
+        st: &Supertable,
+        ws: &WalStore,
+        target: i128,
+        title: &str,
+        wal_id_value: i128,
+        minted_first: i128,
+        superfile_id: Uuid,
+    ) {
+        let (wal, etag) = land_update(
+            st,
+            ws,
+            target,
+            title,
+            wal_id_value,
+            minted_first,
+            superfile_id,
+        )
+        .await;
+        let (_, wal, etag) = run_append_phase(st, ws, &wal, &etag, None)
+            .await
+            .expect("append");
+        run_tombstone_phase(st, ws, &wal, &etag)
+            .await
+            .expect("finish");
+    }
+
+    /// Seed an update of row `target` to `title` and land its bit, without
+    /// publishing it.
+    async fn land_update(
+        st: &Supertable,
+        ws: &WalStore,
+        target: i128,
+        title: &str,
+        wal_id_value: i128,
+        minted_first: i128,
+        superfile_id: Uuid,
+    ) -> (WalStateDoc, Etag) {
+        let (mut wal, etag) =
+            seed_update_wal(ws, &[title], wal_id_value, minted_first, superfile_id).await;
+        wal.target_ids = vec![RowId(target)];
+        wal.tombstone_progress = vec![TombstoneEntry {
+            target_id: RowId(target),
+            outcome: TombstoneOutcome::Pending,
+            tombstoned_in_superfile: None,
+        }];
+        let etag = ws
+            .update_with_etag(wal.wal_id, &etag, &wal)
+            .await
+            .expect("target the row");
+        land_update_tombstones(st, ws, &wal, &etag)
+            .await
+            .expect("land")
+    }
+
+    /// A reader keeps the rows its own snapshot holds while later updates
+    /// retire them: it reads each superfile's tombstones at the seq its
+    /// manifest names. Before, it read the newest seq, and lost a row whose
+    /// replacement its snapshot does not hold.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pinned_reader_keeps_its_rows_through_later_updates() {
+        let (_dir, st, ws, _sf, first, last) =
+            published_superfile_fixture(&["a", "b"], 9_000).await;
+        update_row(&st, &ws, first, "a2", 9_100, 9_500, Uuid::from_u128(0x9A01)).await;
+        let pinned = st.reader().expect("reader");
+        update_row(&st, &ws, last, "b2", 9_200, 9_600, Uuid::from_u128(0x9A02)).await;
+        assert_eq!(
+            titles_of(&pinned),
+            ["a2", "b"],
+            "the snapshot before the update"
+        );
+        assert_eq!(visible_titles(&st), ["a2", "b2"], "a snapshot after it");
+    }
+
+    /// A bit an update has landed but not published reads as live even to a
+    /// lookup that misses the cache and reads the sidecar from storage, which
+    /// already holds the bit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cold_read_keeps_a_row_whose_replacement_is_unpublished() {
+        let (_dir, st, ws, _sf, first, last) =
+            published_superfile_fixture(&["a", "b"], 9_000).await;
+        // The superfile has a stamped delete, so its lookups read the sidecar.
+        update_row(&st, &ws, first, "a2", 9_100, 9_500, Uuid::from_u128(0x9A01)).await;
+        let (wal, etag) =
+            land_update(&st, &ws, last, "b2", 9_200, 9_600, Uuid::from_u128(0x9A02)).await;
+        let cache = st.inner().tombstone_cache.clone().expect("cache");
+        cache.clear();
+        assert_eq!(visible_titles(&st), ["a2", "b"], "landed, not published");
+
+        let (_, wal, etag) = run_append_phase(&st, &ws, &wal, &etag, None)
+            .await
+            .expect("append");
+        assert_eq!(visible_titles(&st), ["a2", "b2"], "published");
+        cache.clear();
+        assert_eq!(visible_titles(&st), ["a2", "b2"], "published, read cold");
+        run_tombstone_phase(&st, &ws, &wal, &etag)
+            .await
+            .expect("finish");
+    }
+
+    /// Build a DELETE WAL targeting the supplied `_id` values
+    /// against an already-set-up supertable + WalStore.
     async fn create_delete_wal(
         ws: &WalStore,
         wal_id_value: i128,
