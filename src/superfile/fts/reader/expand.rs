@@ -944,14 +944,25 @@ impl FtsReader {
         let mut work = MatchWork::default();
         let mut out = Vec::with_capacity(terms.len());
         for term in terms {
-            let (ids, term_work) = self
-                .token_match_prefetched_in_blob_ids(column, &[term], BoolMode::Or, prefetched, dict)
-                .await?;
-            work.merge(term_work);
-            let proven = match space {
-                SetSpace::BlobIds => blob_id_bitmap(&ids),
-                SetSpace::Rows => row_bitmap(&self.ids_to_rows_async(ids).await?),
+            let (proven, term_work) = match space {
+                SetSpace::BlobIds => {
+                    self.term_blob_id_bitmap(column, term, prefetched, dict)
+                        .await?
+                }
+                SetSpace::Rows => {
+                    let (ids, term_work) = self
+                        .token_match_prefetched_in_blob_ids(
+                            column,
+                            &[term],
+                            BoolMode::Or,
+                            prefetched,
+                            dict,
+                        )
+                        .await?;
+                    (row_bitmap(&self.ids_to_rows_async(ids).await?), term_work)
+                }
             };
+            work.merge(term_work);
             out.push(ContainsRows {
                 proven,
                 doubtful: RoaringBitmap::new(),
