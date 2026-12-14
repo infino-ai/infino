@@ -2443,14 +2443,6 @@ impl ManifestSnapshot {
         list.tombstone_seqs.insert(id, list.manifest_id);
     }
 
-    /// Build a successor manifest identical to `self` except that every
-    /// superfile in `touched` has its tombstone seq set to the successor's
-    /// `manifest_id`. This is the mutation pipeline's post-sidecar stamp:
-    /// no superfile entries or parts change, so persisting the successor
-    /// is a list + pointer write only (empty `parts_to_write`).
-    ///
-    /// Returns `None` for in-process-only manifests (no persisted list —
-    /// nothing to stamp, and no cross-process readers to inform).
     /// Stamp `seq` as the tombstone seq of each of `touched` this manifest
     /// still lists, for a commit that publishes the stamps beside other
     /// work: the commit path gives the list its generation. A superfile a
@@ -2484,6 +2476,14 @@ impl ManifestSnapshot {
         }
     }
 
+    /// Build a successor manifest identical to `self` except that every
+    /// superfile in `touched` has its tombstone seq set to the successor's
+    /// `manifest_id`. This is the mutation pipeline's post-sidecar stamp:
+    /// no superfile entries or parts change, so persisting the successor
+    /// is a list + pointer write only (empty `parts_to_write`).
+    ///
+    /// Returns `None` for in-process-only manifests (no persisted list —
+    /// nothing to stamp, and no cross-process readers to inform).
     pub(crate) fn with_tombstone_seqs_bumped(&self, touched: &[Uuid]) -> Option<Self> {
         let list = self.list.as_ref()?;
         let next_id = self.get_next_manifest_id();

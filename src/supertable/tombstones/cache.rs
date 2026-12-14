@@ -244,7 +244,7 @@ impl Deref for SidecarCache {
 
 impl SidecarStore {
     /// Update `op` is about to land `locals` in `superfile_id`'s sidecar:
-    /// keep them out of every read until [`Self::published`]. Called
+    /// keep them out of every read until [`Self::released`]. Called
     /// before the write, so no read can see the bits before the cache
     /// knows to take them out.
     pub fn landing(&self, op: i128, superfile_id: Uuid, locals: &[u32]) {
@@ -266,9 +266,16 @@ impl SidecarStore {
             .remove_if(&superfile_id, |_, held| held.is_empty());
     }
 
-    /// The commit publishing update `op`'s replacement rows and its
-    /// tombstone stamps is in the manifest: its bits read as deletes now.
-    pub fn published(&self, op: i128) {
+    /// Stop taking update `op`'s bits out of reads. Either the commit
+    /// publishing its replacement rows and tombstone stamps is in the
+    /// manifest, so its bits read as deletes now; or this process stopped
+    /// driving it (a step failed), and whoever finishes it (a retry or a
+    /// recovery sweep, here or in another process) publishes it later. Held
+    /// past that point, the bits would hide every later delete of those rows
+    /// here for as long as the process lives, since only a publish in this
+    /// process would clear them; released, this process reads the update's
+    /// rows as any other process does until it is published.
+    pub fn released(&self, op: i128) {
         for mut held in self.unpublished.iter_mut() {
             held.retain(|(o, _)| *o != op);
         }

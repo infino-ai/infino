@@ -2847,9 +2847,6 @@ fn build_tombstone_cache(
     )))
 }
 
-/// The tombstone-seq view of `manifest`, in the shape the sidecar
-/// cache validates against. An in-process-only manifest (no
-/// persisted list) has no sidecars, so its view is empty.
 /// `cache` for a reader of `manifest`: its deletes are read as of that
 /// manifest (see [`SidecarCache::pinned_to`]).
 pub(crate) fn pinned_cache(
@@ -2859,6 +2856,9 @@ pub(crate) fn pinned_cache(
     cache.map(|c| Arc::new(c.pinned_to(Arc::clone(manifest))))
 }
 
+/// The tombstone-seq view of `manifest`, in the shape the sidecar
+/// cache validates against. An in-process-only manifest (no
+/// persisted list) has no sidecars, so its view is empty.
 fn tombstone_seq_view(manifest: &ManifestSnapshot) -> Arc<TombstoneSeqView> {
     Arc::new(TombstoneSeqView {
         manifest_id: manifest.manifest_id,

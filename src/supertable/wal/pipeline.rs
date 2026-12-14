@@ -272,7 +272,8 @@ impl AppendPhaseError {
 /// recovery process can re-run this function and reach the same
 /// end state because every step is idempotent on replay (steps
 /// 1-4) or content-addressed (step 5's manifest writes go
-/// through the normal CAS).
+/// through the normal CAS). On any failure this process stops holding
+/// the update's landed bits out of its reads ([`release_held_bits`]).
 pub(crate) async fn run_append_phase(
     supertable: &Supertable,
     wal_store: &WalStore,
@@ -282,6 +283,21 @@ pub(crate) async fn run_append_phase(
     // runtime's thread, so the caller's thread-local scope cannot reach it.
     // The recovery sweep passes None — a recovered WAL is maintenance, not
     // any live op's work.
+    op_stats: Option<Arc<OpStatsCollector>>,
+) -> Result<(AppendPhaseOutcome, WalStateDoc, Etag), AppendPhaseError> {
+    let appended = append_phase(supertable, wal_store, wal_doc, wal_etag, op_stats).await;
+    if appended.is_err() {
+        release_held_bits(supertable.inner(), wal_doc.wal_id);
+    }
+    appended
+}
+
+/// [`run_append_phase`] without the release on failure.
+async fn append_phase(
+    supertable: &Supertable,
+    wal_store: &WalStore,
+    wal_doc: &WalStateDoc,
+    wal_etag: &Etag,
     op_stats: Option<Arc<OpStatsCollector>>,
 ) -> Result<(AppendPhaseOutcome, WalStateDoc, Etag), AppendPhaseError> {
     // Pre-condition: only UPDATE has an append phase.
@@ -707,9 +723,7 @@ async fn append_replacement_rows(
         term_contribution.into_iter().collect(),
     )
     .map_err(|e| AppendPhaseError::ManifestCommit(Box::new(e)))?;
-    if let Some(cache) = inner.tombstone_cache.as_ref() {
-        cache.published(wal_id.0);
-    }
+    release_held_bits(inner, wal_id);
     capture_stamped(inner, stamps.iter().copied()).await;
     Ok((uri, bytes))
 }
@@ -1029,13 +1043,35 @@ pub(crate) async fn land_update_tombstones(
         (op_kind, state) => return Err(TombstonePhaseError::InvalidPreState { op_kind, state }),
     }
     let lease_span = granted_lease_span(wal_doc);
-    let (mut doc, etag) =
-        settle_targets(supertable, wal_store, wal_doc, wal_etag, lease_span).await?;
-    // Persisted before the append, so the commit's stamps (read from the
-    // settled targets) are the same on any replay.
-    renew_lease(&mut doc, lease_span, Utc::now());
-    let etag = wal_store.update_with_etag(doc.wal_id, &etag, &doc).await?;
-    Ok((doc, etag))
+    let landed = async {
+        let (mut doc, etag) =
+            settle_targets(supertable, wal_store, wal_doc, wal_etag, lease_span).await?;
+        // Persisted before the append, so the commit's stamps (read from the
+        // settled targets) are the same on any replay.
+        renew_lease(&mut doc, lease_span, Utc::now());
+        let etag = wal_store.update_with_etag(doc.wal_id, &etag, &doc).await?;
+        Ok::<_, TombstonePhaseError>((doc, etag))
+    }
+    .await;
+    if landed.is_err() {
+        release_held_bits(supertable.inner(), wal_doc.wal_id);
+    }
+    landed
+}
+
+/// Stop taking update `wal_id`'s landed bits out of this process's reads:
+/// its replacement is published, or a step failed and this process no
+/// longer drives it (see
+/// [`crate::supertable::tombstones::SidecarStore::released`]). A failed sidecar
+/// write may still have stored its bits, so until a retry or a recovery
+/// sweep publishes the replacement, a read here can miss the rows the
+/// update replaces, as a read in any other process can; held instead, the
+/// bits would hide every later delete of those rows in this process until
+/// it exits, since only a publish here would clear them.
+fn release_held_bits(inner: &SupertableInner, wal_id: WalId) {
+    if let Some(cache) = inner.tombstone_cache.as_ref() {
+        cache.released(wal_id.0);
+    }
 }
 
 /// Keep the bitmap of each of `superfile_ids` as of the seq the current
@@ -2038,6 +2074,7 @@ mod tests {
     //! used elsewhere in this crate.
 
     use arrow::ipc::writer::StreamWriter;
+    use arrow_array::{Array, LargeStringArray};
     use chrono::Utc;
     use tempfile::TempDir;
     use tokio::time::timeout;
@@ -2048,7 +2085,7 @@ mod tests {
         runtime_metrics::io::{UriClass, UsageMeter},
         storage::{LocalFsStorageProvider, StorageProvider},
         supertable::{
-            Supertable,
+            Supertable, SupertableReader,
             manifest::ManifestSnapshot,
             wal::{
                 state_doc::{
@@ -2982,7 +3019,7 @@ mod tests {
     }
 
     /// The titles `reader` sees, in order.
-    fn titles_of(reader: &crate::supertable::SupertableReader) -> Vec<String> {
+    fn titles_of(reader: &SupertableReader) -> Vec<String> {
         let batches = reader
             .query_sql("SELECT title FROM supertable ORDER BY title")
             .expect("sql");
@@ -2992,7 +3029,7 @@ mod tests {
                 let titles = b
                     .column(0)
                     .as_any()
-                    .downcast_ref::<arrow_array::LargeStringArray>()
+                    .downcast_ref::<LargeStringArray>()
                     .expect("title column")
                     .clone();
                 (0..titles.len()).map(move |i| titles.value(i).to_string())
@@ -3174,6 +3211,46 @@ mod tests {
         assert_eq!(visible_titles(&st), ["a2", "b2"], "published");
         cache.clear();
         assert_eq!(visible_titles(&st), ["a2", "b2"], "published, read cold");
+        run_tombstone_phase(&st, &ws, &wal, &etag)
+            .await
+            .expect("finish");
+    }
+
+    /// An update that fails after landing its bits stops holding them out of
+    /// this process's reads: a retry or a recovery sweep may finish it
+    /// anywhere, and only a publish here would clear them. Until it is
+    /// published, a read here sees what a read in any other process sees;
+    /// once it is, the replacement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_update_stops_holding_its_landed_bits() {
+        let (_dir, st, ws, _sf, first, last) =
+            published_superfile_fixture(&["a", "b"], 9_000).await;
+        // The superfile has a stamped delete, so its lookups read the sidecar.
+        update_row(&st, &ws, first, "a2", 9_100, 9_500, Uuid::from_u128(0x9A01)).await;
+        let (wal, etag) =
+            land_update(&st, &ws, last, "b2", 9_200, 9_600, Uuid::from_u128(0x9A02)).await;
+        let cache = st.inner().tombstone_cache.clone().expect("cache");
+
+        let mut broken = wal.clone();
+        broken.preallocated_superfile_id = None;
+        let err = run_append_phase(&st, &ws, &broken, &etag, None)
+            .await
+            .expect_err("an append with no superfile id fails");
+        assert!(
+            matches!(err, AppendPhaseError::MissingField { .. }),
+            "{err:?}"
+        );
+        cache.clear();
+        assert_eq!(
+            visible_titles(&st),
+            ["a2"],
+            "released: the stored bit reads as it does in any other process"
+        );
+
+        let (_, wal, etag) = run_append_phase(&st, &ws, &wal, &etag, None)
+            .await
+            .expect("a retry publishes the replacement");
+        assert_eq!(visible_titles(&st), ["a2", "b2"], "published");
         run_tombstone_phase(&st, &ws, &wal, &etag)
             .await
             .expect("finish");
