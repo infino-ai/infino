@@ -159,10 +159,10 @@ pub enum BuildError {
     Store(String),
 
     /// The build's temp files have no room right now in the table's disk
-    /// budget. Nothing is wrong with the table, so maintenance skips the
-    /// step for now rather than failing; the message says what stopped and
-    /// what it needed. A full disk is not this: it is a [`Self::Store`]
-    /// error.
+    /// budget, or, for a merge, on the scratch disk. Nothing is wrong with
+    /// the table, so maintenance skips the step for now rather than failing;
+    /// the message says what stopped and what it needed. A drain stopped by
+    /// a full disk is not this: it is a [`Self::Store`] error.
     #[error("{0}")]
     ScratchFull(String),
 
@@ -843,9 +843,9 @@ pub(crate) enum CompactionError {
     #[error("compaction batch dropped: {0}")]
     BatchDropped(String),
 
-    /// The merge's temp files have no room in the table's disk budget right
-    /// now (see [`BuildError::ScratchFull`]). The job is skipped for this
-    /// pass; it is not a failed merge.
+    /// The merge's temp files have no room in the table's disk budget or on
+    /// the scratch disk right now (see [`BuildError::ScratchFull`]). The job
+    /// is skipped for this pass; it is not a failed merge.
     #[error("{0}")]
     ScratchFull(String),
 

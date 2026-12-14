@@ -6762,7 +6762,7 @@ fn drain_epoch_id(
 /// subdirectory per drain epoch.
 const DRAIN_SCRATCH_SUBDIR: &str = "infino-drain";
 
-/// Share of the scratch disk a drain or merge leaves free, in divisor form
+/// Share of the scratch disk a drain leaves free, in divisor form
 /// (`total / this`): temp files that would eat into it are not written.
 const SCRATCH_DISK_RESERVE_DIVISOR: u64 = 20;
 

@@ -14,7 +14,6 @@ use std::{
     io::{BufWriter, Write},
     mem,
     panic::{self, AssertUnwindSafe},
-    path::Path,
     pin::pin,
     sync::{
         Arc, Mutex, OnceLock,
@@ -84,8 +83,8 @@ use crate::{
             CommitFence, CommitListMetadata, NewEntryBirthVersions, PreparedSuperfile, ShardOutput,
             backoff_delay, finalize_compaction_commit, maint_pool, orphaned_id_floor,
             pending_drain_sources, persist_list_metadata_async, prepare_superfile_named,
-            recalibrate_probe_laws, refresh_slow_vector_state, scratch_disk_fits,
-            split_overflow_cells, term_head_sink_for, try_commit_attempt, write_superfile_list,
+            recalibrate_probe_laws, refresh_slow_vector_state, split_overflow_cells,
+            term_head_sink_for, try_commit_attempt, write_superfile_list,
         },
     },
     utils::{
@@ -950,7 +949,8 @@ impl Supertable {
     /// `temp_files` is the charge the merge's temp files take on the table's
     /// disk budget and the bytes to grow it by before anything is written.
     /// It comes back holding the output's size, or fails the merge with
-    /// [`BuildError::ScratchFull`] when the budget has no room right now.
+    /// [`BuildError::ScratchFull`] when the budget or the scratch disk has no
+    /// room right now.
     pub(crate) async fn merge_superfiles_with(
         &self,
         superfiles: &[Arc<SuperfileEntry>],
@@ -1060,7 +1060,7 @@ impl Supertable {
         // that room is made.
         if let Some((charge, bytes)) = temp_files.as_mut() {
             charge_merge_temp_files(charge, *bytes).await?;
-            check_scratch_disk_holds(&manifest.options.scratch_dir(), *bytes)?;
+            check_scratch_disk_holds(disk_space(&manifest.options.scratch_dir()), *bytes)?;
         }
 
         // The merged file replaces its inputs, so it bakes the table-wide
@@ -2616,7 +2616,8 @@ fn collect_merge(
             dropped.record_skipped(&e, "left its input to another compactor");
             return false;
         }
-        // The table's disk budget had no room for this merge's temp files.
+        // The table's disk budget or the scratch disk had no room for this
+        // merge's temp files.
         // The job is dropped for this pass with nothing written and no seal
         // left behind, and a later pass plans it again. Neither a failure
         // streak nor the pass's result: the table is not sick, and the rest
@@ -2733,17 +2734,17 @@ async fn temp_file_room_within(charge: &ScratchCharge, bytes: u64, wait: Duratio
     true
 }
 
-/// Fail a merge about to write `bytes` of temp files in `scratch` when the
-/// disk holding it would be left with less than its reserve: everything
-/// else on the disk (the caches, other tables' work) fails once it is full.
-fn check_scratch_disk_holds(scratch: &Path, bytes: u64) -> Result<(), BuildError> {
-    match disk_space(scratch) {
-        Some((free, total)) if !scratch_disk_fits(free, total, bytes) => {
-            Err(BuildError::Store(format!(
-                "merge stopped before writing: its temp files need {bytes} bytes and the \
-                 scratch disk has {free} of {total} free"
-            )))
-        }
+/// Skip a merge about to write `bytes` of temp files when the scratch disk,
+/// read as `(free, total)` bytes, has less than that free. The reserve a
+/// drain leaves does not apply: a merge replaces many files with one, so on
+/// a nearly full disk it is what frees room, and one that needs nothing
+/// always runs. A disk that cannot be read holds any merge.
+fn check_scratch_disk_holds(space: Option<(u64, u64)>, bytes: u64) -> Result<(), BuildError> {
+    match space {
+        Some((free, total)) if bytes > free => Err(BuildError::ScratchFull(format!(
+            "the scratch disk has {free} of {total} bytes free and this merge's temp files \
+             need {bytes}"
+        ))),
         _ => Ok(()),
     }
 }
@@ -3345,8 +3346,8 @@ mod tests {
     use crate::{
         BoolMode, Stemmer, Stopwords, VectorSearchOptions,
         config::{
-            CompactionSteps, DEFAULT_GC_SAFETY_GAP, DEFAULT_STALE_SEAL_TIMEOUT_MS, OptimizeOptions,
-            OptimizeSteps, scratch_root,
+            CompactionSteps, DEFAULT_GC_SAFETY_GAP, DEFAULT_STALE_SEAL_TIMEOUT_MS, GcSettings,
+            OptimizeOptions, OptimizeSteps, scratch_root,
         },
         memory::ConnectionMemoryBudget,
         storage::{ObjectMeta, StorageError},
@@ -3361,7 +3362,7 @@ mod tests {
         },
         supertable::{
             Supertable, SupertableOptions,
-            error::CompactionError,
+            error::{CompactionError, OptimizeError},
             manifest::{
                 commit::{
                     MANIFEST_PARTS_DIR, POINTER_PATH, get_current_manifest_etag, manifest_uri,
@@ -3376,7 +3377,7 @@ mod tests {
             },
             storage::{LocalFsStorageProvider, StorageProvider},
             wal::persistence::WAL_DIR,
-            writer::{persist_commit_async, stamp_term_index},
+            writer::{persist_commit_async, scratch_disk_fits, stamp_term_index},
         },
         test_helpers::{
             build_title_batch, copy_dir_recursive, default_supertable_options,
@@ -5322,18 +5323,41 @@ mod tests {
         }
     }
 
-    /// A merge whose temp files would leave the scratch disk short of its
-    /// reserve fails as a store error, which stops the pass, and is not
-    /// reported as a merge with no room in the disk budget.
+    /// Size of the scratch disk in the disk check tests.
+    const DISK_BYTES: u64 = 1_000;
+    /// Free bytes of a scratch disk under the reserve a drain leaves.
+    const NEARLY_FULL_FREE: u64 = 49;
+    /// Free bytes of a scratch disk well above that reserve.
+    const HALF_FREE: u64 = DISK_BYTES / 2;
+
+    /// A merge runs when the scratch disk has its temp files' bytes free,
+    /// on a disk under the reserve too, so one that needs nothing always
+    /// runs. One that needs more is skipped for the pass, not failed.
     #[test]
-    fn a_merge_the_scratch_disk_cannot_hold_is_a_store_error() {
-        let dir = TempDir::new().expect("tempdir");
-        let (free, total) = disk_space(dir.path()).expect("disk space");
-        let err = check_scratch_disk_holds(dir.path(), free).expect_err("the whole free disk");
-        assert!(matches!(err, BuildError::Store(_)), "{err}");
-        assert_eq!(
-            check_scratch_disk_holds(dir.path(), 0).is_ok(),
-            scratch_disk_fits(free, total, 0)
+    fn a_merge_runs_when_the_scratch_disk_has_room_for_its_temp_files() {
+        assert!(
+            !scratch_disk_fits(NEARLY_FULL_FREE, DISK_BYTES, 0),
+            "under the reserve"
+        );
+        for (free, needed) in [
+            (NEARLY_FULL_FREE, 0),
+            (NEARLY_FULL_FREE, NEARLY_FULL_FREE),
+            (HALF_FREE, 0),
+            (HALF_FREE, HALF_FREE),
+        ] {
+            assert!(
+                check_scratch_disk_holds(Some((free, DISK_BYTES)), needed).is_ok(),
+                "{needed} bytes with {free} free"
+            );
+        }
+        for free in [NEARLY_FULL_FREE, HALF_FREE] {
+            let err = check_scratch_disk_holds(Some((free, DISK_BYTES)), free + 1)
+                .expect_err("more than is free");
+            assert!(matches!(err, BuildError::ScratchFull(_)), "{err}");
+        }
+        assert!(
+            check_scratch_disk_holds(None, u64::MAX).is_ok(),
+            "an unread disk"
         );
     }
 
@@ -5430,6 +5454,100 @@ mod tests {
             .await
             .expect("compact");
         assert!(superfile_count(&st) < before.len(), "the later pass merged");
+    }
+
+    /// A merge whose temp files need more than the scratch disk has free is
+    /// skipped for the pass, like one with no room in the disk budget: the
+    /// pass succeeds, its inputs stay listed and unsealed, and a merge that
+    /// fits still runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_merge_the_scratch_disk_cannot_hold_is_skipped_for_the_pass() {
+        let dir = TempDir::new().expect("tempdir");
+        let (st, storage, _cache) = table_with_disk_cache(&dir);
+        for term in ["alpha", "bravo", "charlie", "delta"] {
+            commit_titles(&st, &[&format!("{term} first"), &format!("{term} second")]);
+        }
+        let live = listed_ids(&st);
+        let (free, _) = disk_space(&st.inner().options.scratch_dir()).expect("disk space");
+
+        let too_big = CompactionJob {
+            inputs: vec![live[0], live[1]],
+            estimated_output_bytes: free,
+            ..CompactionJob::default()
+        };
+        let fits = CompactionJob {
+            inputs: vec![live[2], live[3]],
+            ..CompactionJob::default()
+        };
+        let dropped = st
+            .run_compaction_jobs(vec![too_big, fits], DEFAULT_STALE_SEAL_TIMEOUT, 1)
+            .await
+            .expect("a merge the disk cannot hold is not a failed pass");
+        assert_eq!(dropped, 1, "the merge that does not fit");
+
+        let after = listed_ids(&st);
+        assert!(
+            after.contains(&live[0]) && after.contains(&live[1]),
+            "not merged"
+        );
+        assert!(
+            !after.contains(&live[2]) && !after.contains(&live[3]),
+            "merged"
+        );
+        let wal_store = WalStore::new(storage);
+        for id in &live[..2] {
+            assert!(!is_sealed(&wal_store, *id).await, "{id} must be unsealed");
+        }
+    }
+
+    /// A compaction that fails does not stop optimize's gc: the inputs an
+    /// earlier pass replaced are still deleted, and the failure is still
+    /// returned.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn optimize_runs_gc_when_compaction_fails() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = make_st(&dir);
+        let storage = local_storage(&dir);
+        commit_ten_small_files(&st);
+        st.compact_async(&small_compact_cfg())
+            .await
+            .expect("compact");
+        let data_objects = |storage: Arc<dyn StorageProvider>| async move {
+            storage
+                .list_with_prefix_metadata("data")
+                .await
+                .expect("list data/")
+                .len()
+        };
+        assert!(
+            data_objects(Arc::clone(&storage)).await > superfile_count(&st),
+            "the merged inputs wait for gc"
+        );
+
+        // Another compaction holds the slot, so this one fails.
+        st.inner()
+            .compaction_outstanding
+            .store(true, Ordering::Release);
+        let opts = OptimizeOptions::compact(small_compact_cfg())
+            .with_gc(GcSettings::default().with_safety_gap(Duration::ZERO));
+        let (st, optimized) = task::spawn_blocking(move || {
+            let optimized = st.optimize(&opts);
+            (st, optimized)
+        })
+        .await
+        .expect("join");
+        assert!(
+            matches!(optimized, Err(OptimizeError::AlreadyRunning)),
+            "{optimized:?}"
+        );
+        assert_eq!(
+            data_objects(storage).await,
+            superfile_count(&st),
+            "gc deleted the replaced inputs"
+        );
+        st.inner()
+            .compaction_outstanding
+            .store(false, Ordering::Release);
     }
 
     #[tokio::test(flavor = "multi_thread")]
