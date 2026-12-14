@@ -16,7 +16,7 @@
 //! then it's a borrowed view).
 
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
@@ -24,7 +24,10 @@ use std::{
     num::NonZeroUsize,
     ops::Range,
     ptr,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::available_parallelism,
 };
 
@@ -50,8 +53,9 @@ use super::{
 use crate::{
     memory::{ConnectionMemoryBudget, Reclaim, Reservation},
     runtime_bridge::{run_on_pool_unless_blocking, run_on_pool_while_awaited},
+    storage::StorageError,
     superfile::{
-        ReadError,
+        LazyByteSourceError, ReadError,
         error::FtsError,
         format::{
             self, KEY_SEPARATOR,
@@ -688,8 +692,8 @@ impl Reclaim for KeptDict {
 #[derive(Debug, Default)]
 pub(super) struct NormsGate {
     lock: tokio::sync::Mutex<()>,
-    failures: std::sync::atomic::AtomicU64,
-    last_error: std::sync::Mutex<String>,
+    failures: AtomicU64,
+    last_error: Mutex<String>,
 }
 
 /// FTS blob reader. Self-contained — owns its `Bytes` (which the storage
@@ -1904,21 +1908,19 @@ impl FtsReader {
             return Ok(());
         }
         let gate = &self.norms_reads[column_id as usize];
-        let failed_before = gate.failures.load(std::sync::atomic::Ordering::SeqCst);
+        let failed_before = gate.failures.load(Ordering::SeqCst);
         let _reading = gate.lock.lock().await;
         if col.norms_loaded() {
             return Ok(());
         }
-        if gate.failures.load(std::sync::atomic::Ordering::SeqCst) != failed_before {
+        if gate.failures.load(Ordering::SeqCst) != failed_before {
             let error = gate.last_error.lock().expect("norms error lock").clone();
             return Err(FtsError::RangeFetch {
                 what: LENGTH_ARRAY,
-                source: crate::superfile::LazyByteSourceError::Storage(
-                    crate::storage::StorageError::TransientExhausted {
-                        uri: String::new(),
-                        source: format!("the read this query waited on failed: {error}").into(),
-                    },
-                ),
+                source: LazyByteSourceError::Storage(StorageError::TransientExhausted {
+                    uri: String::new(),
+                    source: format!("the read this query waited on failed: {error}").into(),
+                }),
             });
         }
         // The array plus its CRC, checked when verification is on. The
@@ -1938,8 +1940,7 @@ impl FtsReader {
         };
         if let Err(error) = read.await {
             *gate.last_error.lock().expect("norms error lock") = error.to_string();
-            gate.failures
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            gate.failures.fetch_add(1, Ordering::SeqCst);
             return Err(error);
         }
         self.loads.loaded();

@@ -300,7 +300,9 @@ impl StorageRangeSource {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, ops::Range, sync::atomic::AtomicUsize, time::SystemTime};
+    use std::{
+        error::Error, ops::Range, path::PathBuf, sync::atomic::AtomicUsize, time::SystemTime,
+    };
 
     use object_store::MultipartUpload;
 
@@ -402,8 +404,8 @@ mod tests {
             Ok(())
         }
 
-        fn local_path(&self, uri: &str) -> Option<std::path::PathBuf> {
-            self.local.then(|| std::path::PathBuf::from(uri))
+        fn local_path(&self, uri: &str) -> Option<PathBuf> {
+            self.local.then(|| PathBuf::from(uri))
         }
     }
 

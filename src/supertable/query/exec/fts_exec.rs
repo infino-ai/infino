@@ -660,7 +660,9 @@ mod tests {
         FieldPatch, SchemaPatch,
         config::{CompactionSettings, OptimizeOptions},
         storage::{LocalFsStorageProvider, StorageProvider},
-        superfile::{SuperfileReader, builder::FtsConfig, id_space::Admitted},
+        superfile::{
+            SuperfileReader, builder::FtsConfig, fts::tokenize::MAX_TOKEN_CHARS, id_space::Admitted,
+        },
         supertable::{
             Supertable, SupertableOptions,
             handle::PausePoint,
@@ -2617,7 +2619,7 @@ mod tests {
         if n % 11 == 10 {
             return None;
         }
-        let cut = crate::superfile::fts::tokenize::MAX_TOKEN_CHARS;
+        let cut = MAX_TOKEN_CHARS;
         let lines = [
             "Charge failed for order".to_owned(),
             "recharge ok".to_owned(),
