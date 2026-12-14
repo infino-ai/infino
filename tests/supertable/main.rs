@@ -48,6 +48,7 @@ mod compact_gc;
 mod damaged_id_sidecar;
 mod disk_cache;
 mod drain_tombstones;
+mod fts_versions_fixture;
 mod gc_stale_snapshot;
 mod manifest;
 mod query;
