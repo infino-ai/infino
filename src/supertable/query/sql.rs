@@ -371,6 +371,34 @@ pub(crate) struct KeptTables {
     pub(crate) reads_data: bool,
     pub(crate) statistics: bool,
     pub(crate) declared_types: bool,
+    /// The columns the statement may name, when it can only read those
+    /// (see [`NamedColumns`]); `None` when it may read every column.
+    pub(crate) columns: Option<Arc<NamedColumns>>,
+}
+
+/// The names a statement may give its tables' columns: every word and
+/// string in its text, and every dotted run of words, folded to lower case.
+/// A superset of the columns it reads: a column is named by a word (quoted
+/// or not), and a word that names no column keeps nothing. A table is
+/// registered for the statement with only these columns (see
+/// [`SupertableProvider::narrowed`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NamedColumns(HashSet<String>);
+
+impl NamedColumns {
+    /// The names `words` holds, already folded to lower case.
+    pub(crate) fn new(words: HashSet<String>) -> Self {
+        Self(words)
+    }
+
+    /// Whether the statement may name `column`, in any case.
+    pub(crate) fn may_name(&self, column: &str) -> bool {
+        if column.chars().any(char::is_uppercase) {
+            self.0.contains(&column.to_lowercase())
+        } else {
+            self.0.contains(column)
+        }
+    }
 }
 
 /// A kept statement: what its parse found about its tables, its parsed
@@ -1390,6 +1418,7 @@ impl Supertable {
         ctx: &SessionContext,
         name: &str,
         declared_types: bool,
+        columns: Option<&NamedColumns>,
     ) -> Result<Arc<SupertableReader>, QueryError> {
         // `reader()` applies the read-consistency freshness check itself (and,
         // under Strong, fails rather than serving a stale snapshot), so no
@@ -1399,6 +1428,11 @@ impl Supertable {
             true => reader.declared_sql_provider(),
             // Provider scans the cached string-viewed schema.
             false => reader.sql_provider(),
+        };
+        // A statement that can name only some columns plans over those.
+        let provider = match columns {
+            Some(columns) => provider.narrowed(|column| columns.may_name(column)),
+            None => provider,
         };
         // Registering the table we just built is ours to get right.
         ctx.register_table(name, Arc::new(provider))

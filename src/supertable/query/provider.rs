@@ -871,6 +871,33 @@ impl SupertableProvider {
         }
     }
 
+    /// This provider planning over only the columns `keep` keeps, and the id
+    /// column, in the order the schema holds them. A statement that names a
+    /// few of a wide table's columns plans over those: every plan holds the
+    /// schema of each table it scans, and checking, copying and merging a
+    /// schema of a thousand columns is most of planning a small statement.
+    /// The scan reads columns by name, so a narrower schema reads the same
+    /// values for the columns it keeps.
+    pub(crate) fn narrowed(mut self, keep: impl Fn(&str) -> bool) -> Self {
+        let id_column = self.manifest.options.id_column.as_str();
+        let kept: Vec<usize> = self
+            .schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| field.name() == id_column || keep(field.name()))
+            .map(|(index, _)| index)
+            .collect();
+        if kept.len() < self.schema.fields().len() {
+            self.schema = Arc::new(
+                self.schema
+                    .project(&kept)
+                    .expect("invariant: the indices are the schema's own"),
+            );
+        }
+        self
+    }
+
     /// This provider merging value counts through the table's `carry`, so
     /// each snapshot adds only the superfiles that changed.
     pub(crate) fn with_value_count_carry(mut self, carry: Arc<ValueCountCarry>) -> Self {

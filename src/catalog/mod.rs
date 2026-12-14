@@ -58,9 +58,10 @@ use datafusion::{
         planner::object_name_to_table_reference,
         sqlparser::{
             ast::{
-                CastKind, DataType as SqlDataType, ExactNumberInfo, Expr as SqlExpr, GroupByExpr,
-                SelectItem, SetExpr, Statement as SqlStatement, TableFactor, Value as SqlValue,
-                Visit, Visitor, visit_expressions, visit_expressions_mut, visit_statements,
+                CastKind, DataType as SqlDataType, DollarQuotedString, ExactNumberInfo,
+                Expr as SqlExpr, GroupByExpr, Query, SelectItem, SetExpr,
+                Statement as SqlStatement, TableFactor, TableWithJoins, Value as SqlValue, Visit,
+                Visitor, visit_expressions, visit_expressions_mut, visit_statements,
             },
             dialect::GenericDialect,
             keywords::Keyword,
@@ -161,7 +162,7 @@ use crate::{
         query::{
             covered_agg::prepare_aggregate_inputs,
             exec::common::{collect_plan_metered, run_within_process_limit},
-            sql::{KeptTables, SessionTemplate, StatementPlans},
+            sql::{KeptTables, NamedColumns, SessionTemplate, StatementPlans},
         },
         reader_cache::{DiskCacheConfig, DiskCacheError, DiskCacheStore},
         schema::{ColumnIndex, TableSchema, change::SchemaPatch, error::SchemaError},
@@ -1437,12 +1438,18 @@ impl Connection {
                     .filter(|r| !calls.contains(*r))
                     .map(|r| r.table().to_string())
                     .collect();
+                let declared_types =
+                    describes_table(&statement) || references_information_schema(&refs);
                 let tables = KeptTables {
                     names,
                     reads_data: reads_table_data(&statement),
                     statistics: uses_statistics(&statement),
-                    declared_types: describes_table(&statement)
-                        || references_information_schema(&refs),
+                    declared_types,
+                    // A statement that shows a table's columns shows them all.
+                    columns: (!declared_types)
+                        .then(|| named_columns(sql, &statement))
+                        .flatten()
+                        .map(Arc::new),
                 };
                 (Some(statement), refs, tables)
             }
@@ -1462,6 +1469,7 @@ impl Connection {
         let registration = Registration {
             statistics: tables.statistics,
             declared_types: tables.declared_types,
+            columns: tables.columns.clone(),
         };
         let mut seen = HashSet::new();
         let mut handles: Vec<SupertableHandle> = Vec::new();
@@ -1472,7 +1480,7 @@ impl Connection {
                 continue;
             }
             if let Some(table) = self
-                .open_and_register_cancellable(&ctx, &name, cancel, registration)
+                .open_and_register_cancellable(&ctx, &name, cancel, registration.clone())
                 .map_err(|e| e.with_context("query_sql", None))?
             {
                 // A relation the statement names and the catalog holds:
@@ -1495,6 +1503,10 @@ impl Connection {
         // to name elsewhere. The views are synthesized from the registered
         // catalog, so this is what makes them non-empty.
         if references_information_schema(&refs) {
+            let registration = Registration {
+                columns: None,
+                ..registration
+            };
             let names: Vec<String> = self
                 .list_tables()
                 .map_err(|e| e.with_context("query_sql", None))?
@@ -1738,7 +1750,7 @@ impl Connection {
         if let Some(table) =
             live_handle(handles, name).filter(|t| ready(t, registration.statistics))
         {
-            return register(table, ctx, name, registration.declared_types);
+            return register(table, ctx, name, &registration);
         }
         let Ok(slot) = CANCELLABLE_OPENS.try_acquire() else {
             return self.open_and_register(ctx, name, registration);
@@ -1798,7 +1810,7 @@ impl Connection {
             // These opens read no storage, so one by one costs nothing.
             let mut tables = Vec::new();
             for name in names {
-                tables.extend(self.open_and_register(ctx, name, registration)?);
+                tables.extend(self.open_and_register(ctx, name, registration.clone())?);
             }
             return Ok(tables);
         };
@@ -1806,11 +1818,12 @@ impl Connection {
         let opens = stream::iter(names.iter().enumerate())
             .map(|(index, name)| {
                 let collector = collector.clone();
+                let registration = registration.clone();
                 async move {
                     let warm =
                         live_handle(handles, name).filter(|t| ready(t, registration.statistics));
                     let opened = match warm {
-                        Some(table) => register(table, ctx, name, registration.declared_types)?,
+                        Some(table) => register(table, ctx, name, &registration)?,
                         None => {
                             let slot = CANCELLABLE_OPENS
                                 .acquire()
@@ -1842,7 +1855,7 @@ impl Connection {
         registration: Registration,
     ) -> Result<Option<SupertableHandle>, InfinoError> {
         match self.open_table_handle_for(name, registration.statistics) {
-            Ok(table) => register(table, ctx, name, registration.declared_types),
+            Ok(table) => register(table, ctx, name, &registration),
             Err(InfinoError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -2031,10 +2044,15 @@ fn register(
     table: SupertableHandle,
     ctx: &SessionContext,
     name: &str,
-    declared_types: bool,
+    registration: &Registration,
 ) -> Result<Option<SupertableHandle>, InfinoError> {
     match table
-        .register_into(ctx, name, declared_types)
+        .register_into(
+            ctx,
+            name,
+            registration.declared_types,
+            registration.columns.as_deref(),
+        )
         .map_err(InfinoError::from)
     {
         Ok(_) => Ok(Some(table)),
@@ -2046,11 +2064,191 @@ fn register(
 /// What a statement needs of each table it registers: per-column statistics
 /// (`statistics`), and the column types the table declares in place of the
 /// string views the scan reads (`declared_types`, for a statement that shows
-/// the columns).
-#[derive(Clone, Copy, Debug)]
+/// the columns), and the columns it may name (`columns`, when it reads no
+/// others; see [`named_columns`]).
+#[derive(Clone, Debug)]
 struct Registration {
     statistics: bool,
     declared_types: bool,
+    columns: Option<Arc<NamedColumns>>,
+}
+
+/// The columns `statement` (whose text is `sql`) may name, when it reads no
+/// others, or `None` when it may read every column of a table:
+///
+/// - it is not a query (or an `EXPLAIN` of one);
+/// - a `*` or `t.*` selects every column of a table it reads directly, or
+///   `TABLE t` does;
+/// - it joins `NATURAL`ly, on the columns two tables share;
+/// - its text does not tokenize.
+///
+/// Otherwise every column it reads is named in its text, so its tables are
+/// registered with only the columns some word or string of it may name.
+fn named_columns(sql: &str, statement: &DFStatement) -> Option<NamedColumns> {
+    match statement {
+        DFStatement::Statement(inner) => {
+            if !matches!(
+                inner.as_ref(),
+                SqlStatement::Query(_) | SqlStatement::Explain { .. }
+            ) {
+                return None;
+            }
+            if inner.visit(&mut WholeRows).is_break() {
+                return None;
+            }
+        }
+        DFStatement::Explain(explain) => return named_columns(sql, &explain.statement),
+        _ => return None,
+    }
+    let tokens = SqlTokenizer::new(&GenericDialect {}, sql).tokenize().ok()?;
+    let mut words = HashSet::new();
+    // The dotted run the last word ended, and whether a `.` followed it.
+    let mut run: Option<String> = None;
+    let mut dot = false;
+    for token in &tokens {
+        match token {
+            Token::Word(word) => {
+                if word.quote_style.is_none() && word.keyword == Keyword::NATURAL {
+                    return None;
+                }
+                let value = word.value.to_lowercase();
+                let dotted = match (run.take(), dot) {
+                    (Some(before), true) => format!("{before}.{value}"),
+                    _ => value.clone(),
+                };
+                words.insert(dotted.clone());
+                words.insert(value);
+                run = Some(dotted);
+                dot = false;
+            }
+            Token::Period => dot = run.is_some(),
+            Token::Whitespace(_) => {}
+            Token::SingleQuotedString(text)
+            | Token::DoubleQuotedString(text)
+            | Token::DollarQuotedString(DollarQuotedString { value: text, .. })
+            | Token::EscapedStringLiteral(text)
+            | Token::UnicodeStringLiteral(text)
+            | Token::NationalStringLiteral(text) => {
+                words.insert(text.to_lowercase());
+                run = None;
+                dot = false;
+            }
+            _ => {
+                run = None;
+                dot = false;
+            }
+        }
+    }
+    Some(NamedColumns::new(words))
+}
+
+/// Finds a query that reads every column of a table it reads directly (see
+/// [`named_columns`]).
+struct WholeRows;
+
+impl Visitor for WholeRows {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        if reads_whole_rows(&query.body) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+/// Whether `body` selects every column of a table it reads directly: a `*`
+/// or `t.*` over a `FROM` that names a table, or `TABLE t`. A `*` over a
+/// subquery selects the subquery's columns, which its own query names. A
+/// body of a kind not listed here is taken to read every column.
+fn reads_whole_rows(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(select) => {
+            select.projection.iter().any(|item| {
+                matches!(
+                    item,
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+                )
+            }) && select.from.iter().any(reads_a_table)
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            reads_whole_rows(left) || reads_whole_rows(right)
+        }
+        SetExpr::Query(query) => reads_whole_rows(&query.body),
+        SetExpr::Values(_) => false,
+        _ => true,
+    }
+}
+
+/// Whether `from` reads a table directly: a named relation that is not a
+/// table function call, or a relation of a kind not listed here.
+fn reads_a_table(from: &TableWithJoins) -> bool {
+    std::iter::once(&from.relation)
+        .chain(from.joins.iter().map(|join| &join.relation))
+        .any(|factor| match factor {
+            TableFactor::Table { args, .. } => args.is_none(),
+            TableFactor::Derived { .. } => false,
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => reads_a_table(table_with_joins),
+            _ => true,
+        })
+}
+
+#[cfg(test)]
+mod named_columns_tests {
+    use datafusion::prelude::SessionContext;
+
+    use super::{DFStatement, named_columns, read_only_statement};
+
+    fn parsed(sql: &str) -> DFStatement {
+        read_only_statement(&SessionContext::new().state(), sql).expect("parses")
+    }
+
+    fn named(sql: &str) -> Option<Vec<&'static str>> {
+        let columns = named_columns(sql, &parsed(sql))?;
+        Some(
+            ["a", "b", "Mixed", "x.y", "tags[]", "unnamed"]
+                .into_iter()
+                .filter(|column| columns.may_name(column))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_statement_that_names_its_columns_reads_only_those() {
+        assert_eq!(named("SELECT a FROM t WHERE b = 1"), Some(vec!["a", "b"]));
+        assert_eq!(named("SELECT COUNT(*) FROM t"), Some(vec![]));
+        assert_eq!(named(r#"SELECT "Mixed" FROM t"#), Some(vec!["Mixed"]));
+        assert_eq!(named("SELECT MIXED FROM t"), Some(vec!["Mixed"]));
+        assert_eq!(
+            named(r#"SELECT "x.y", "tags[]" FROM t"#),
+            Some(vec!["x.y", "tags[]"])
+        );
+        assert_eq!(named("SELECT x.y FROM t AS x"), Some(vec!["x.y"]));
+        // A `*` over a subquery selects what the subquery names.
+        assert_eq!(named("SELECT * FROM (SELECT a FROM t) s"), Some(vec!["a"]));
+        // A string may name a column a function reads.
+        assert_eq!(named("SELECT f('b') FROM t"), Some(vec!["b"]));
+        assert_eq!(named("EXPLAIN SELECT a FROM t"), Some(vec!["a"]));
+    }
+
+    #[test]
+    fn a_statement_that_may_read_every_column_narrows_nothing() {
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT t.* FROM t",
+            "SELECT * FROM t JOIN (SELECT a FROM u) s ON t.a = s.a",
+            "SELECT a FROM t UNION ALL SELECT * FROM u",
+            "SELECT a FROM (SELECT * FROM t) s",
+            "SELECT a FROM t NATURAL JOIN u",
+            "EXPLAIN SELECT * FROM t",
+            "SHOW TABLES",
+        ] {
+            assert_eq!(named(sql), None, "{sql}");
+        }
+    }
 }
 
 /// Whether `statement` is a `DESCRIBE`, which lists a table's columns and
@@ -2782,6 +2980,7 @@ mod tests {
     const QUERY_REGISTRATION: Registration = Registration {
         statistics: true,
         declared_types: false,
+        columns: None,
     };
 
     /// Total rows across the materialized search batches.
@@ -9335,6 +9534,7 @@ mod tests {
             reads_data: true,
             statistics: true,
             declared_types: false,
+            columns: None,
         };
         let bytes: Vec<usize> = sqls
             .iter()
