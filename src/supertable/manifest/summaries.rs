@@ -75,6 +75,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use datafusion::{logical_expr::type_coercion::binary::comparison_coercion, scalar::ScalarValue};
+use futures::future::join_all;
 use thiserror::Error;
 use tracing::warn;
 use uuid::Uuid;
@@ -89,7 +90,7 @@ use crate::{
             encoding::stats_ipc_options,
             hll::{HLL_REGISTERS, HllSketch},
             list::{ScalarStatsAgg, ScalarValueCounts, held_rows, value_order},
-            part::{ContentHash, PartId},
+            part::{ContentHash, ContentHasher, PartId},
         },
         schema::FieldId,
     },
@@ -110,7 +111,7 @@ const VERSION: u32 = 2;
 /// The first layout, without the part id; still read.
 const VERSION_WITHOUT_PART_ID: u32 = 1;
 /// Magic, the version, the part id and three `u32` counts.
-const HEADER_BYTES: usize = MAGIC.len() + U32_BYTES + ID_BYTES + 3 * U32_BYTES;
+pub(crate) const HEADER_BYTES: usize = MAGIC.len() + U32_BYTES + ID_BYTES + 3 * U32_BYTES;
 /// Width of a little-endian `u32`.
 const U32_BYTES: usize = 4;
 /// Width of a little-endian `u64`.
@@ -682,6 +683,29 @@ fn value_counts_of(item: &ArrayRef) -> Option<ScalarValueCounts> {
     ScalarValueCounts::from_entries(entries)
 }
 
+/// What a header-only open keeps to check the read that fetches a
+/// section's groups together: the section's content hash, where its groups
+/// start, and the running hash of the header already read. Cloning the
+/// hasher continues from the header without keeping its bytes.
+#[derive(Clone)]
+struct SectionVerification {
+    content_hash: ContentHash,
+    tables_end: usize,
+    len: usize,
+    header_hash: ContentHasher,
+}
+
+/// A stored section's group hashes, and what learns them.
+struct StoredGroups {
+    /// Each group's hash, in group order, once the groups have been read
+    /// together and checked against the section's content hash.
+    hashes: Option<Arc<Vec<ContentHash>>>,
+    /// Present until the first read learns `hashes`: cloned for that read,
+    /// and cleared once it succeeds, so a failed read leaves it for the
+    /// next one to retry.
+    verification: Option<Box<SectionVerification>>,
+}
+
 /// Where a section's group bytes are read from.
 enum GroupSource {
     /// The whole section, resident: a section a commit has just encoded,
@@ -700,22 +724,30 @@ enum GroupSource {
         /// Each group's hash, in group order.
         group_hashes: Vec<ContentHash>,
     },
-    /// The section's object in the table's storage, at `uri`: each group is
-    /// fetched by range on first use and checked against its hash, taken
-    /// from the bytes the section was stored or verified with, so the handle
-    /// holds no section bytes. What a handle with no metadata disk cache
-    /// reads a stored section through.
+    /// The section's object in the table's storage, at `uri`: its groups are
+    /// fetched together on first use, checked against the section's hash
+    /// and then each by range against its own hash, so the handle holds no
+    /// section bytes. What a handle with no metadata disk cache reads a
+    /// stored section through.
     Stored {
         storage: Arc<dyn StorageProvider>,
         uri: String,
-        /// Each group's hash, in group order.
-        group_hashes: Vec<ContentHash>,
+        /// The groups' hashes. A section opened by its header alone learns
+        /// them from one read of every group together; a section whose
+        /// bytes the writer already had starts with them.
+        groups: Mutex<StoredGroups>,
     },
 }
 
 impl GroupSource {
     /// The bytes of group `index`, at `offset..offset + length`.
-    fn read(&self, index: usize, offset: usize, length: usize) -> Result<Bytes, SummariesError> {
+    fn read(
+        &self,
+        groups: &[(usize, usize)],
+        index: usize,
+        offset: usize,
+        length: usize,
+    ) -> Result<Bytes, SummariesError> {
         match self {
             Self::Resident(bytes) => Ok(bytes.slice(offset..offset + length)),
             Self::Cached { pin, group_hashes } => {
@@ -730,23 +762,109 @@ impl GroupSource {
             Self::Stored {
                 storage,
                 uri,
-                group_hashes,
+                groups: state,
             } => {
-                let expected = group_hashes.get(index).ok_or_else(|| {
+                let (hashes, tail) = Self::stored_hashes(storage, uri, state, groups)?;
+                if let Some((tail, tables_end)) = tail {
+                    return slice_group(&tail, tables_end, offset, length);
+                }
+                let expected = hashes.get(index).ok_or_else(|| {
                     SummariesError::Malformed(format!("no hash for group {index}"))
                 })?;
-                let (storage, uri) = (Arc::clone(storage), uri.clone());
-                let range = offset as u64..(offset + length) as u64;
-                let bytes =
-                    bridge_sync_to_async_send(async move { storage.get_range(&uri, range).await })
-                        .map_err(|error| SummariesError::StoredRead(error.to_string()))?;
-                if bytes.len() != length || ContentHash::of(&bytes) != *expected {
-                    return Err(SummariesError::StoredRead(format!(
-                        "group {index} does not hold what it held when the section was stored"
-                    )));
-                }
-                Ok(bytes)
+                read_stored_range(storage, uri, index, offset, length, expected)
             }
+        }
+    }
+
+    /// The bytes of every group in `indices`, fetched together where the
+    /// source reads remotely: a section whose hashes are not known yet is
+    /// read once, every group together, and its groups come out of those
+    /// bytes; one whose hashes are known has its ranges fetched
+    /// concurrently in one batch.
+    fn read_batch(
+        &self,
+        groups: &[(usize, usize)],
+        indices: &[usize],
+    ) -> Vec<Result<Bytes, SummariesError>> {
+        match self {
+            Self::Resident(bytes) => indices
+                .iter()
+                .map(|&index| {
+                    let (offset, length) = groups[index];
+                    Ok(bytes.slice(offset..offset + length))
+                })
+                .collect(),
+            Self::Cached { .. } => indices
+                .iter()
+                .map(|&index| {
+                    let (offset, length) = groups[index];
+                    self.read(groups, index, offset, length)
+                })
+                .collect(),
+            Self::Stored {
+                storage,
+                uri,
+                groups: state,
+            } => {
+                let (hashes, tail) = match Self::stored_hashes(storage, uri, state, groups) {
+                    Ok(found) => found,
+                    Err(error) => {
+                        return indices.iter().map(|_| Err(error.clone())).collect();
+                    }
+                };
+                if let Some((tail, tables_end)) = tail {
+                    return indices
+                        .iter()
+                        .map(|&index| {
+                            let (offset, length) = groups[index];
+                            slice_group(&tail, tables_end, offset, length)
+                        })
+                        .collect();
+                }
+                let ranges: Vec<(usize, usize)> =
+                    indices.iter().map(|&index| groups[index]).collect();
+                let fetched = read_stored_ranges(storage, uri, &ranges);
+                indices
+                    .iter()
+                    .zip(fetched)
+                    .map(|(&index, bytes)| {
+                        let expected = hashes.get(index).ok_or_else(|| {
+                            SummariesError::Malformed(format!("no hash for group {index}"))
+                        })?;
+                        let (_, length) = groups[index];
+                        checked_group(index, bytes?, length, expected)
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// The group hashes of a stored section, learned with one fetch of
+    /// every group when they are not known yet. The caller that makes that
+    /// fetch also gets the tail it read, to slice its groups from.
+    fn stored_hashes(
+        storage: &Arc<dyn StorageProvider>,
+        uri: &str,
+        state: &Mutex<StoredGroups>,
+        groups: &[(usize, usize)],
+    ) -> Result<(Arc<Vec<ContentHash>>, Option<(Bytes, usize)>), SummariesError> {
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hashes) = &state.hashes {
+            return Ok((Arc::clone(hashes), None));
+        }
+        let Some(verification) = state.verification.as_deref().cloned() else {
+            return Err(SummariesError::StoredRead(
+                "the section has neither group hashes nor a way to verify them".to_string(),
+            ));
+        };
+        match read_all_groups(storage, uri, &verification, groups) {
+            Ok((tail, hashes)) => {
+                let hashes = Arc::new(hashes);
+                state.hashes = Some(Arc::clone(&hashes));
+                state.verification = None;
+                Ok((hashes, Some((tail, verification.tables_end))))
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -757,6 +875,145 @@ impl GroupSource {
             Self::Cached { .. } | Self::Stored { .. } => 0,
         }
     }
+}
+
+/// The bytes of the group at `offset..offset + length` out of a section's
+/// tail, which starts at `tables_end`.
+fn slice_group(
+    tail: &Bytes,
+    tables_end: usize,
+    offset: usize,
+    length: usize,
+) -> Result<Bytes, SummariesError> {
+    let start = offset.checked_sub(tables_end).ok_or_else(|| {
+        SummariesError::Malformed("a group starts before the section's tables".to_string())
+    })?;
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| SummariesError::Malformed("group range overflows".to_string()))?;
+    tail.get(start..end)
+        .map(|_| tail.slice(start..end))
+        .ok_or(SummariesError::Truncated {
+            what: "group payload",
+            needed: end,
+            had: tail.len(),
+        })
+}
+
+/// One group's bytes from storage, checked against the hash it had when
+/// the section was verified.
+fn read_stored_range(
+    storage: &Arc<dyn StorageProvider>,
+    uri: &str,
+    index: usize,
+    offset: usize,
+    length: usize,
+    expected: &ContentHash,
+) -> Result<Bytes, SummariesError> {
+    let (storage, uri) = (Arc::clone(storage), uri.to_owned());
+    let range = offset as u64..(offset + length) as u64;
+    let bytes = bridge_sync_to_async_send(async move { storage.get_range(&uri, range).await })
+        .map_err(|error| SummariesError::StoredRead(error.to_string()))?;
+    checked_group(index, bytes, length, expected)
+}
+
+/// `ranges` fetched from storage concurrently in one batch, in order.
+fn read_stored_ranges(
+    storage: &Arc<dyn StorageProvider>,
+    uri: &str,
+    ranges: &[(usize, usize)],
+) -> Vec<Result<Bytes, SummariesError>> {
+    let fetches = ranges.iter().map(|&(offset, length)| {
+        let storage = Arc::clone(storage);
+        let uri = uri.to_owned();
+        async move {
+            storage
+                .get_range(&uri, offset as u64..(offset + length) as u64)
+                .await
+        }
+    });
+    bridge_sync_to_async_send(join_all(fetches))
+        .into_iter()
+        .map(|result| result.map_err(|error| SummariesError::StoredRead(error.to_string())))
+        .collect()
+}
+
+/// `bytes` of group `index`, checked against its length and the hash it had
+/// when the section was verified.
+fn checked_group(
+    index: usize,
+    bytes: Bytes,
+    length: usize,
+    expected: &ContentHash,
+) -> Result<Bytes, SummariesError> {
+    if bytes.len() != length || ContentHash::of(&bytes) != *expected {
+        return Err(SummariesError::StoredRead(format!(
+            "group {index} does not hold what it held when the section was verified"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Read every group of a section in one range read, check the section's
+/// content hash over its header and those bytes, and hash each group. The
+/// header's running hash is continued over the tail, so the header's bytes
+/// need not be kept after the open that read them.
+fn read_all_groups(
+    storage: &Arc<dyn StorageProvider>,
+    uri: &str,
+    verification: &SectionVerification,
+    groups: &[(usize, usize)],
+) -> Result<(Bytes, Vec<ContentHash>), SummariesError> {
+    let tail_len = verification
+        .len
+        .checked_sub(verification.tables_end)
+        .ok_or_else(|| {
+            SummariesError::Malformed("a section's tables reach past its end".to_string())
+        })?;
+    let tail = if tail_len == 0 {
+        Bytes::new()
+    } else {
+        let storage = Arc::clone(storage);
+        let uri = uri.to_owned();
+        let range = verification.tables_end as u64..verification.len as u64;
+        let tail = bridge_sync_to_async_send(async move { storage.get_range(&uri, range).await })
+            .map_err(|error| SummariesError::StoredRead(error.to_string()))?;
+        if tail.len() != tail_len {
+            return Err(SummariesError::StoredRead(format!(
+                "the section's groups read as {} bytes, expected {tail_len}",
+                tail.len()
+            )));
+        }
+        tail
+    };
+    let mut hasher = verification.header_hash.clone();
+    hasher.update(&tail);
+    let actual = hasher.finalize();
+    if actual != verification.content_hash {
+        return Err(SummariesError::StoredRead(format!(
+            "the section does not hash to {} as it did when it was stored",
+            verification.content_hash.to_hex()
+        )));
+    }
+    let mut hashes = Vec::with_capacity(groups.len());
+    for &(offset, length) in groups {
+        let start = offset.checked_sub(verification.tables_end).ok_or_else(|| {
+            SummariesError::Malformed(format!(
+                "group at {offset} starts before the section's tables end at {}",
+                verification.tables_end
+            ))
+        })?;
+        let end = start
+            .checked_add(length)
+            .ok_or_else(|| SummariesError::Malformed("group range overflows".to_string()))?;
+        let bytes = tail.get(start..end).ok_or(SummariesError::Truncated {
+            what: "group payload",
+            needed: end,
+            had: tail.len(),
+        })?;
+        hashes.push(ContentHash::of(bytes));
+    }
+    Ok((tail, hashes))
 }
 
 /// A section's header and tables, parsed: everything but the groups.
@@ -954,6 +1211,53 @@ impl SummariesSection {
         Ok(Self::new(GroupSource::Resident(bytes), len, head))
     }
 
+    /// Open a section by its header alone, `head` being exactly its bytes
+    /// through the tables: the groups are fetched together from `storage`
+    /// on first use, checked against `content_hash` and kept by hash, so
+    /// the handle holds none of the section's group bytes. `len` is the
+    /// section's length on the wire.
+    pub(crate) fn open_stored(
+        head: Bytes,
+        len: usize,
+        content_hash: ContentHash,
+        storage: Arc<dyn StorageProvider>,
+        uri: String,
+    ) -> Result<Self, SummariesError> {
+        let tables_end = head_length(&head)?;
+        if tables_end != head.len() {
+            return Err(SummariesError::Malformed(
+                "a section's head is not exactly its header and tables".to_string(),
+            ));
+        }
+        if tables_end > len {
+            return Err(SummariesError::Truncated {
+                what: "tables",
+                needed: tables_end,
+                had: len,
+            });
+        }
+        let mut header_hash = ContentHasher::new();
+        header_hash.update(&head);
+        let head = parse_head(&head, len)?;
+        Ok(Self::new(
+            GroupSource::Stored {
+                storage,
+                uri,
+                groups: Mutex::new(StoredGroups {
+                    hashes: None,
+                    verification: Some(Box::new(SectionVerification {
+                        content_hash,
+                        tables_end,
+                        len,
+                        header_hash,
+                    })),
+                }),
+            },
+            len,
+            head,
+        ))
+    }
+
     /// Open the section cached under `hash` in `cache`, holding its header
     /// and tables: the file is verified against `hash` end to end, streamed
     /// and never held whole, and each group's hash is kept, against which
@@ -1036,7 +1340,10 @@ impl SummariesSection {
         self.release(|group_hashes| GroupSource::Stored {
             storage,
             uri,
-            group_hashes,
+            groups: Mutex::new(StoredGroups {
+                hashes: Some(Arc::new(group_hashes)),
+                verification: None,
+            }),
         });
     }
 
@@ -1184,9 +1491,7 @@ impl SummariesSection {
     /// ([`load_section_groups`](super::load_section_groups)). A group that
     /// cannot be read reads as it would on first use.
     pub(crate) fn decode_groups_of(&self, columns: &[FieldId]) {
-        for index in self.groups_of(columns) {
-            let _ = self.group(index);
-        }
+        self.decode_group_indices(self.groups_of(columns).collect());
     }
 
     /// Whether every group that holds a row of one of `columns` has been
@@ -1216,6 +1521,35 @@ impl SummariesSection {
         })
     }
 
+    /// Read and decode the groups `indices`, the ones not already decoded,
+    /// fetching their bytes together where the source reads remotely.
+    fn decode_group_indices(&self, mut indices: Vec<usize>) {
+        indices.sort_unstable();
+        indices.dedup();
+        indices.retain(|&index| {
+            self.cells
+                .get(index)
+                .is_some_and(|cell| cell.decoded.get().is_none())
+        });
+        if indices.is_empty() {
+            return;
+        }
+        let results = self.source.load_full().read_batch(&self.groups, &indices);
+        for (index, result) in indices.into_iter().zip(results) {
+            let Some(cell) = self.cells.get(index) else {
+                continue;
+            };
+            if cell.decoded.get().is_some() {
+                continue;
+            }
+            let _reading = cell.reading.lock().unwrap_or_else(PoisonError::into_inner);
+            if cell.decoded.get().is_some() {
+                continue;
+            }
+            let _ = self.fill_group(index, result);
+        }
+    }
+
     /// Whether every group decodes, reading each that has not been read:
     /// what a writer asks before it re-encodes the section's rows into a
     /// new section, or carries an entry's statistics into a rewritten
@@ -1224,7 +1558,10 @@ impl SummariesSection {
     /// not decode. A group whose read failed before is read again, so a
     /// section whose cache file is back reads whole again.
     pub(crate) fn all_groups_readable(&self) -> bool {
-        (0..self.groups.len()).all(|index| self.group(index).is_some())
+        self.decode_group_indices((0..self.groups.len()).collect());
+        self.cells
+            .iter()
+            .all(|cell| matches!(cell.decoded.get(), Some(Ok(_))))
     }
 
     /// Whether a group does not decode, or its last read failed. Cheap: it
@@ -1280,7 +1617,19 @@ impl SummariesSection {
             return decoded.as_ref().ok();
         }
         let (offset, length) = self.groups[index];
-        let bytes = match self.source.load_full().read(index, offset, length) {
+        let bytes = self
+            .source
+            .load_full()
+            .read(&self.groups, index, offset, length);
+        self.fill_group(index, bytes)
+    }
+
+    /// Record the read `result` of group `index` in its cell and return the
+    /// group when it read and decodes. The caller holds the cell's `reading`
+    /// lock. A failed read is not kept, so the next read tries again.
+    fn fill_group(&self, index: usize, result: Result<Bytes, SummariesError>) -> Option<&Group> {
+        let cell = self.cells.get(index)?;
+        let bytes = match result {
             Ok(bytes) => bytes,
             Err(error) => {
                 if !cell.read_failed.swap(true, Ordering::AcqRel) {
@@ -1376,7 +1725,7 @@ fn parse_fixed_header(reader: &mut Reader<'_>) -> Result<FixedHeader, SummariesE
 
 /// How many bytes of a section, whose first bytes are `prefix`, hold its
 /// header and tables: what a reader of the header alone must read.
-fn head_length(prefix: &[u8]) -> Result<usize, SummariesError> {
+pub(crate) fn head_length(prefix: &[u8]) -> Result<usize, SummariesError> {
     let mut reader = Reader {
         bytes: prefix,
         at: 0,
@@ -1747,6 +2096,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::test_helpers::fault_storage::{FaultOp, FaultStorage};
 
     /// Room for every test section in a metadata cache.
     const TEST_CACHE_BUDGET_BYTES: u64 = 1 << 20;
@@ -2354,6 +2704,68 @@ mod tests {
             whole.stat(0, AMOUNT),
             "a decoded group stays"
         );
+    }
+
+    /// A section opened by its header alone learns every group's hash from
+    /// one read of the groups together, so one failed range read leaves
+    /// every group unread and a retry reads them all. A section whose
+    /// object changed under the handle reads as unreadable, never as the
+    /// other object's values.
+    #[tokio::test]
+    async fn a_header_only_open_reads_the_groups_together_once() {
+        let (ids, owned) = two_superfiles();
+        let real = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(crate::storage::LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let uri = summaries_uri(&ContentHash::of(&real));
+        storage
+            .put_overwrite(&uri, Bytes::from(real.clone()))
+            .await
+            .expect("store");
+        let hash = ContentHash::of(&real);
+        let len = real.len();
+        let tables_end = head_length(&real).expect("head");
+        let head = Bytes::from(real[..tables_end].to_vec());
+        let whole = SummariesSection::parse(Bytes::from(real.clone())).expect("parse");
+
+        let faults = FaultStorage::wrap(Arc::clone(&storage));
+        let faulty: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let opened = SummariesSection::open_stored(
+            head.clone(),
+            len,
+            hash,
+            Arc::clone(&faulty),
+            uri.clone(),
+        )
+        .expect("open");
+        assert!(!opened.holds_bytes(), "the groups read back from storage");
+
+        faults.fail(FaultOp::GetRange, &uri, 1);
+        assert_eq!(opened.stat(0, AMOUNT), None);
+        assert_eq!(faults.fired(), 1, "one read fetched every group");
+        assert!(opened.has_unreadable_group());
+
+        faults.clear();
+        assert_eq!(opened.stat(0, AMOUNT), whole.stat(0, AMOUNT));
+        assert_eq!(opened.stat(0, KIND), whole.stat(0, KIND));
+        assert_eq!(opened.stat(0, FLAG), whole.stat(0, FLAG));
+        assert_eq!(opened.stat(1, ONLY_SECOND), whole.stat(1, ONLY_SECOND));
+        assert!(!opened.has_unreadable_group());
+
+        // The same header and hash against an object whose groups changed:
+        // the one read that learns the group hashes refuses it.
+        let mut impostor = real;
+        let last = impostor.len() - 1;
+        impostor[last] ^= 0xff;
+        storage
+            .put_overwrite(&uri, Bytes::from(impostor))
+            .await
+            .expect("overwrite");
+        let changed = SummariesSection::open_stored(head, len, hash, Arc::clone(&storage), uri)
+            .expect("open");
+        assert_eq!(changed.stat(0, AMOUNT), None);
+        assert!(changed.has_unreadable_group());
     }
 
     /// The one file of the cache under `dir`.

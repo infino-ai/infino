@@ -130,7 +130,8 @@ use crate::{
             partition::{assign_partition, encode_partition_key},
             rollups::{RollupsAt, RollupsError, RollupsRef, rollups_uri},
             summaries::{
-                SummariesError, SummariesRef, SummariesSection, rows_from_entries, summaries_uri,
+                HEADER_BYTES, SummariesError, SummariesRef, SummariesSection, head_length,
+                rows_from_entries, summaries_uri,
             },
         },
         query::{
@@ -1649,7 +1650,7 @@ impl ManifestSnapshot {
             }
         };
         published?;
-        self.release_sealed_sections().await;
+        self.release_sealed_sections(parts_to_write).await;
         Ok(())
     }
 
@@ -1667,10 +1668,14 @@ impl ManifestSnapshot {
     ///
     /// The commit is published whatever this does: a section it could not
     /// let go of keeps its bytes, which reads the same, after a warning.
-    async fn release_sealed_sections(&self) {
+    async fn release_sealed_sections(&self, parts_to_write: &[(String, Bytes)]) {
         let Some(loader) = &self.loader else {
             return;
         };
+        // List-only churn writes no parts, so it has no section to let go of.
+        if parts_to_write.is_empty() {
+            return;
+        }
         // The list this commit publishes already names each section by the
         // hash the encoder computed for it, keyed by the part the section
         // was written for. Reading the hash from there keeps a section from
@@ -4116,10 +4121,10 @@ impl ManifestPartLoader {
     /// section fetched from storage. A section from storage is verified and
     /// parsed whole, off the runtime as a part is, then handed to the cache
     /// and read from there too; with no cache, or one that cannot take it,
-    /// its groups are read back by range from the object in storage, so the
-    /// handle holds none of its bytes either way. A section in the cache
-    /// pins its cache file, so no other occupant of the cache evicts it
-    /// while the section lives.
+    /// the open reads only the section's header and its groups are fetched
+    /// together on first use, so the handle holds none of its bytes either
+    /// way. A section in the cache pins its cache file, so no other occupant
+    /// of the cache evicts it while the section lives.
     async fn load_summaries(
         &self,
         reference: &SummariesRef,
@@ -4129,6 +4134,23 @@ impl ManifestPartLoader {
                 open_cached_summaries_off_thread(Arc::clone(cache), reference.content_hash).await?
         {
             return Ok(Arc::new(section));
+        }
+        if self.metadata_disk_cache.is_none() {
+            let len = usize::try_from(reference.size_bytes).map_err(|_| {
+                ManifestLoadError::Summaries(SummariesError::Malformed(
+                    "a section is too large for this platform".to_string(),
+                ))
+            })?;
+            let head = read_summaries_head(&self.storage, &reference.uri, len).await?;
+            return SummariesSection::open_stored(
+                head,
+                len,
+                reference.content_hash,
+                Arc::clone(&self.storage),
+                reference.uri.clone(),
+            )
+            .map(Arc::new)
+            .map_err(ManifestLoadError::from);
         }
         let (bytes, _) = self
             .storage
@@ -4149,6 +4171,67 @@ impl ManifestPartLoader {
         .await?;
         Ok(section)
     }
+}
+
+/// The header of the section at `uri`, `len` bytes long: its fixed header,
+/// superfile ids, directory and group table, and nothing of its groups.
+/// The fixed header is read first to learn the tables' length, then the
+/// rest of the tables in one more range when they reach past it.
+async fn read_summaries_head(
+    storage: &Arc<dyn StorageProvider>,
+    uri: &str,
+    len: usize,
+) -> Result<Bytes, ManifestLoadError> {
+    if len == 0 {
+        return Err(SummariesError::Truncated {
+            what: "header",
+            needed: HEADER_BYTES,
+            had: 0,
+        }
+        .into());
+    }
+    let fixed_len = len.min(HEADER_BYTES);
+    let prefix = storage
+        .get_range(uri, 0..fixed_len as u64)
+        .await
+        .map_err(ManifestLoadError::Storage)?;
+    if prefix.len() != fixed_len {
+        return Err(SummariesError::Truncated {
+            what: "fixed header",
+            needed: fixed_len,
+            had: prefix.len(),
+        }
+        .into());
+    }
+    let tables_end = head_length(&prefix)?;
+    if tables_end > len {
+        return Err(SummariesError::Truncated {
+            what: "tables",
+            needed: tables_end,
+            had: len,
+        }
+        .into());
+    }
+    let mut head = Vec::with_capacity(tables_end);
+    head.extend_from_slice(&prefix);
+    if tables_end > prefix.len() {
+        let rest = storage
+            .get_range(uri, prefix.len() as u64..tables_end as u64)
+            .await
+            .map_err(ManifestLoadError::Storage)?;
+        if rest.len() != tables_end - prefix.len() {
+            return Err(SummariesError::Truncated {
+                what: "tables",
+                needed: tables_end,
+                had: prefix.len() + rest.len(),
+            }
+            .into());
+        }
+        head.extend_from_slice(&rest);
+    } else {
+        head.truncate(tables_end);
+    }
+    Ok(Bytes::from(head))
 }
 
 /// Give a sectioned part's entries their rows of its summaries section,
@@ -10482,24 +10565,78 @@ mod tests {
         );
     }
 
+    /// With no metadata cache the open reads only the section's header:
+    /// the section object is never read whole, and the groups are read by
+    /// range when a statistic first needs them.
+    #[tokio::test]
+    async fn a_section_open_without_a_cache_reads_only_its_header() {
+        let (_dir, storage, opts, reference) = published_sectioned_table().await;
+        let amount = fid("amount");
+        let expected = [
+            sectioned_stats(vec![3, 9, 4]),
+            sectioned_stats(vec![10, 20]),
+        ];
+        let faults = FaultStorage::wrap(Arc::clone(&storage));
+        let faulty: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        // A whole GET of the section is what the open used to do; make it
+        // fail so a regression cannot hide.
+        faults.fail(FaultOp::Get, &reference.uri, 1);
+        let loaded = ManifestSnapshot::load(None, faulty, Some(opts))
+            .await
+            .expect("load");
+        assert_eq!(faults.fired(), 0, "the section was read whole at open");
+
+        for (row, entry) in loaded.get_all_superfiles().iter().enumerate() {
+            let section = entry.scalar_stats.section().expect("a section");
+            assert!(!section.holds_bytes(), "the groups read back from storage");
+            assert_eq!(
+                entry.scalar_stats.get(amount).as_ref(),
+                Some(&expected[row])
+            );
+        }
+        assert_eq!(faults.fired(), 0, "the groups read by range");
+    }
+
+    /// Publish `entries` on top of `snapshot`, writing the parts the update
+    /// encodes and the pointer that names them.
+    async fn commit_entries(
+        snapshot: ManifestSnapshot,
+        storage: &Arc<dyn StorageProvider>,
+        entries: Vec<Arc<SuperfileEntry>>,
+    ) -> ManifestSnapshot {
+        let (committed, parts) = snapshot.update(&entries, &[]).await.expect("update");
+        let objects: Vec<(String, Bytes)> = parts.iter().flat_map(|p| p.objects()).collect();
+        let etag = read_pointer(storage.as_ref())
+            .await
+            .expect("read pointer")
+            .and_then(|(_, meta)| meta.etag);
+        committed
+            .write(storage.as_ref(), etag.as_deref(), &objects)
+            .await
+            .expect("write");
+        committed
+    }
+
     /// A commit keeps the open latest part's section resident instead of
     /// writing it to the metadata cache. The next commit therefore reads its
     /// statistics from memory, not back from the cache, and a split releases
     /// the part it sealed while keeping the new latest part's section.
     #[tokio::test]
-    async fn the_open_latest_sections_section_is_kept_until_the_part_is_sealed() {
-        const PARTS_BEFORE_SPLIT: u64 = 2;
-        const CACHE_BUDGET_BYTES: u64 = 1 << 20;
+    async fn the_open_latest_part_section_is_kept_until_the_part_is_sealed() {
+        const SUPERFILES_PER_PART: u64 = 2;
 
         let (dir, storage) = local_storage();
-        let cache =
-            MetadataDiskCache::new(dir.path().join("metadata-cache"), CACHE_BUDGET_BYTES, None)
-                .expect("cache");
+        let cache = MetadataDiskCache::new(
+            dir.path().join("metadata-cache"),
+            SECTION_TEST_CACHE_BUDGET_BYTES,
+            None,
+        )
+        .expect("cache");
         let mut opts = SupertableOptions::new(simple_schema(), vec![], vec![])
             .expect("valid options")
             .with_storage(Arc::clone(&storage))
             .with_metadata_disk_cache(Arc::clone(&cache));
-        opts.target_superfiles_per_part = PARTS_BEFORE_SPLIT;
+        opts.target_superfiles_per_part = SUPERFILES_PER_PART;
         let opts = Arc::new(opts);
         let amount = fid("amount");
         let entry = |docs: u64, values: Vec<i64>| {
@@ -10508,26 +10645,10 @@ mod tests {
                 ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(values))]));
             Arc::new(entry)
         };
-        let commit = |snapshot: ManifestSnapshot, entries: Vec<Arc<SuperfileEntry>>| {
-            let storage = Arc::clone(&storage);
-            async move {
-                let (committed, parts) = snapshot.update(&entries, &[]).await.expect("update");
-                let objects: Vec<(String, Bytes)> =
-                    parts.iter().flat_map(|p| p.objects()).collect();
-                let etag = read_pointer(storage.as_ref())
-                    .await
-                    .expect("read pointer")
-                    .and_then(|(_, meta)| meta.etag);
-                committed
-                    .write(storage.as_ref(), etag.as_deref(), &objects)
-                    .await
-                    .expect("write");
-                committed
-            }
-        };
 
-        let first = commit(
+        let first = commit_entries(
             ManifestSnapshot::empty(Arc::clone(&opts)),
+            &storage,
             vec![entry(1, vec![1, 2])],
         )
         .await;
@@ -10552,7 +10673,7 @@ mod tests {
         // The second commit rewrites the same open part. Its section must be
         // read from memory, not back from the cache.
         let before = cache.stats();
-        let second = commit(first, vec![entry(1, vec![3, 4])]).await;
+        let second = commit_entries(first, &storage, vec![entry(1, vec![3, 4])]).await;
         let after = cache.stats();
         assert_eq!(after.n_hits, before.n_hits, "no cache hit on the rewrite");
         assert_eq!(
@@ -10573,7 +10694,7 @@ mod tests {
 
         // A third entry exceeds the part target, so the second part is sealed
         // and the new entries start a fresh latest part.
-        let third = commit(second, vec![entry(1, vec![5, 6])]).await;
+        let third = commit_entries(second, &storage, vec![entry(1, vec![5, 6])]).await;
         let listed = third.get_all_list_entries();
         assert_eq!(listed.len(), 2, "the open part was sealed beside a new one");
         let sealed_reference = listed[0].summaries.clone().expect("sealed section ref");
@@ -10609,14 +10730,14 @@ mod tests {
     /// section stays in memory and a sealed section reads its groups back by
     /// range from storage.
     #[tokio::test]
-    async fn the_open_latest_sections_section_is_kept_without_a_metadata_cache() {
-        const PARTS_BEFORE_SPLIT: u64 = 1;
+    async fn the_open_latest_part_section_is_kept_without_a_metadata_cache() {
+        const SUPERFILES_PER_PART: u64 = 1;
 
         let (_dir, storage) = local_storage();
         let mut opts = SupertableOptions::new(simple_schema(), vec![], vec![])
             .expect("valid options")
             .with_storage(Arc::clone(&storage));
-        opts.target_superfiles_per_part = PARTS_BEFORE_SPLIT;
+        opts.target_superfiles_per_part = SUPERFILES_PER_PART;
         let opts = Arc::new(opts);
         let amount = fid("amount");
         let entry = |docs: u64, values: Vec<i64>| {
@@ -10625,26 +10746,10 @@ mod tests {
                 ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(values))]));
             Arc::new(entry)
         };
-        let commit = |snapshot: ManifestSnapshot, entries: Vec<Arc<SuperfileEntry>>| {
-            let storage = Arc::clone(&storage);
-            async move {
-                let (committed, parts) = snapshot.update(&entries, &[]).await.expect("update");
-                let objects: Vec<(String, Bytes)> =
-                    parts.iter().flat_map(|p| p.objects()).collect();
-                let etag = read_pointer(storage.as_ref())
-                    .await
-                    .expect("read pointer")
-                    .and_then(|(_, meta)| meta.etag);
-                committed
-                    .write(storage.as_ref(), etag.as_deref(), &objects)
-                    .await
-                    .expect("write");
-                committed
-            }
-        };
 
-        let first = commit(
+        let first = commit_entries(
             ManifestSnapshot::empty(Arc::clone(&opts)),
+            &storage,
             vec![entry(1, vec![1, 2])],
         )
         .await;
@@ -10655,7 +10760,7 @@ mod tests {
             .clone();
         assert!(first_section.holds_bytes());
 
-        let second = commit(first, vec![entry(1, vec![3, 4])]).await;
+        let second = commit_entries(first, &storage, vec![entry(1, vec![3, 4])]).await;
         assert_eq!(second.get_all_list_entries().len(), 2);
         assert!(
             !first_section.holds_bytes(),
