@@ -38,7 +38,7 @@ use crate::{
             tokenize::{Phrase, SPLIT_BY_NON_ALPHA_TOKENIZER, STANDARD_TOKENIZER, is_cut_length},
             word_pattern::WordPattern,
         },
-        id_space::{FtsDocId, SetSpace, blob_id_bitmap, row_bitmap},
+        id_space::{FtsDocId, SetSpace, bitset_bitmap, blob_id_bitmap, row_bitmap},
     },
     utils::terms::{BlockIndex, TermBlocks, make_key, value::DictEntry},
 };
@@ -1158,21 +1158,16 @@ fn documents_of(
         }
         bits[(doc / u64::BITS) as usize] |= 1u64 << (doc % u64::BITS);
     }
-    let mut docs = RoaringBitmap::new();
-    for (index, &word) in bits.iter().enumerate() {
-        let mut rest = word;
-        while rest != 0 {
-            let doc = index as u32 * u64::BITS + rest.trailing_zeros();
-            // The bitset's last word runs past the blob's last document; a
-            // bit set there came from a damaged posting body.
-            if doc >= n_docs {
-                return Err(posting_past_documents());
-            }
-            rest &= rest - 1;
-            docs.insert(doc);
-        }
+    // The bitset's last word runs past the blob's last document; a bit set
+    // there came from a damaged posting body.
+    let past = (n_docs as usize).div_ceil(u64::BITS as usize);
+    let tail = n_docs % u64::BITS;
+    let damaged = bits[past.min(bits.len())..].iter().any(|&word| word != 0)
+        || (tail != 0 && past > 0 && bits.get(past - 1).is_some_and(|&word| word >> tail != 0));
+    if damaged {
+        return Err(posting_past_documents());
     }
-    Ok(docs)
+    Ok(bitset_bitmap(&bits))
 }
 
 /// Charge `admitted` values to `charge`, when the walk carries one. `false`,
@@ -2416,5 +2411,40 @@ mod tests {
             ))
             .expect_err("unknown column");
         assert!(matches!(err, FtsError::UnknownColumn(_)));
+    }
+
+    #[test]
+    fn documents_of_refuses_a_bit_past_the_blob_and_keeps_the_rest() {
+        // A bitset of 100 documents (two words, the second part used) with inline documents:
+        // - set bits and inline documents within the blob are the documents;
+        // - a bit past the last document, in the last word's unused part or a word after it, or
+        //   an inline document past it, is a damaged posting.
+        let n_docs = 100;
+        let mut bits = vec![0u64; 3];
+        bits[0] = 1 | 1 << 63;
+        bits[1] = 1 << 35;
+        let docs = documents_of(bits.clone(), &[7], n_docs).expect("within the blob");
+        assert_eq!(docs, [0u32, 7, 63, 99].into_iter().collect());
+        let mut past = bits.clone();
+        past[1] |= 1 << 36;
+        assert!(
+            documents_of(past, &[], n_docs).is_err(),
+            "a bit at document 100"
+        );
+        let mut after = bits.clone();
+        after[2] = 1;
+        assert!(
+            documents_of(after, &[], n_docs).is_err(),
+            "a bit in a word past the blob"
+        );
+        assert!(
+            documents_of(bits, &[100], n_docs).is_err(),
+            "an inline document past it"
+        );
+        assert!(
+            documents_of(vec![0; 2], &[], 128)
+                .expect("empty")
+                .is_empty()
+        );
     }
 }

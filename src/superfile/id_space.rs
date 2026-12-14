@@ -77,17 +77,43 @@ pub(crate) enum SetSpace {
 /// strictly ascending (only a corrupt doc-id map, naming a row twice, gives them) are inserted one
 /// by one.
 pub(crate) fn row_bitmap(rows: &[RowId]) -> RoaringBitmap {
-    bitmap_of(|| rows.iter().map(|row| row.get()))
+    bitmap_of(rows.iter().map(|row| row.get()))
 }
 
 /// [`row_bitmap`] for blob ids. A match walks postings in blob order, so `ids` come ascending.
 pub(crate) fn blob_id_bitmap(ids: &[FtsDocId]) -> RoaringBitmap {
-    bitmap_of(|| ids.iter().map(|id| id.get()))
+    bitmap_of(ids.iter().map(|id| id.get()))
 }
 
-/// A bitmap of what `positions` yields: built in one pass when ascending, else one by one.
-fn bitmap_of<I: Iterator<Item = u32>>(positions: impl Fn() -> I) -> RoaringBitmap {
-    RoaringBitmap::from_sorted_iter(positions()).unwrap_or_else(|_| positions().collect())
+/// A bitmap of `positions`. A dense set (at least one position in [`DENSE_WORDS_PER_POSITION`]
+/// words up to its highest) is set in a word bitset and handed to the bitmap whole
+/// ([`bitset_bitmap`]), which settles each chunk's form once; inserting millions of positions one
+/// at a time rechecks the chunk's form at every insert, and was most of a grouped count's time. A
+/// sparse set is appended in one pass when ascending, else inserted one by one.
+fn bitmap_of(positions: impl ExactSizeIterator<Item = u32> + Clone) -> RoaringBitmap {
+    let len = positions.len();
+    if len >= DENSE_MIN_POSITIONS
+        && let Some(highest) = positions.clone().max()
+        && (highest as usize / u64::BITS as usize) < len * DENSE_WORDS_PER_POSITION
+    {
+        let mut words = vec![0u64; highest as usize / u64::BITS as usize + 1];
+        for position in positions {
+            words[(position / u64::BITS) as usize] |= 1u64 << (position % u64::BITS);
+        }
+        return bitset_bitmap(&words);
+    }
+    RoaringBitmap::from_sorted_iter(positions.clone()).unwrap_or_else(|_| positions.collect())
+}
+
+/// Fewest positions [`bitmap_of`] sets in a word bitset; fewer are appended.
+const DENSE_MIN_POSITIONS: usize = 4_096;
+/// Most bitset words per position [`bitmap_of`] sets in a bitset: one position in 256 bits.
+const DENSE_WORDS_PER_POSITION: usize = 4;
+
+/// The positions set in `words`, bit `i` of word `w` standing for position `64 * w + i`.
+pub(crate) fn bitset_bitmap(words: &[u64]) -> RoaringBitmap {
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    RoaringBitmap::from_lsb0_bytes(0, &bytes)
 }
 
 impl Display for RowId {
@@ -389,5 +415,43 @@ mod tests {
         assert!(set.contains(RowId::new(1)));
         assert!(set.contains(RowId::new(4)));
         assert!(!set.contains(RowId::new(2)));
+    }
+
+    proptest::proptest! {
+        /// Positions dense and sparse, ascending, out of order and repeated: the bitmap built from
+        /// them holds exactly the positions inserted one by one.
+        #[test]
+        fn a_bitmap_holds_exactly_its_positions(
+            mut positions in proptest::collection::vec(0u32..200_000, 0..20_000),
+            spread in 1u32..64,
+            sort in proptest::bool::ANY,
+        ) {
+            for position in &mut positions {
+                *position = position.saturating_mul(spread);
+            }
+            if sort {
+                positions.sort_unstable();
+            }
+            let want: RoaringBitmap = positions.iter().copied().collect();
+            let rows: Vec<RowId> = positions.iter().map(|&p| RowId::new(p)).collect();
+            let ids: Vec<FtsDocId> = positions.iter().map(|&p| FtsDocId::new(p)).collect();
+            proptest::prop_assert_eq!(row_bitmap(&rows), want.clone());
+            proptest::prop_assert_eq!(blob_id_bitmap(&ids), want);
+        }
+    }
+
+    /// A word bitset's set bits, across words and chunks, are the bitmap's positions.
+    #[test]
+    fn a_bitset_becomes_the_bitmap_of_its_set_bits() {
+        let mut words = vec![0u64; 3_000];
+        let set = [0u32, 1, 63, 64, 65_535, 65_536, 100_000, 191_999];
+        for &position in &set {
+            words[(position / 64) as usize] |= 1 << (position % 64);
+        }
+        assert_eq!(
+            bitset_bitmap(&words),
+            set.iter().copied().collect::<RoaringBitmap>()
+        );
+        assert!(bitset_bitmap(&[]).is_empty());
     }
 }
