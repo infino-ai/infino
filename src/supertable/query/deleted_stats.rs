@@ -1574,6 +1574,13 @@ mod tests {
         deleted_below: 100,
     };
 
+    /// The filters of [`KEYWORD_EQUALITIES`] whose values no superfile of
+    /// [`FEW_VALUES`] holds. Its pool is a multiple of ten, so a row's
+    /// spelling (its draw modulo ten) follows its number's last digit:
+    /// `Tag 7` and `ünï/7` are never drawn.
+    const FEW_VALUES_HELD_BY_NONE: [&str; 3] =
+        ["{c} = 'Tag 7'", "'ünï/7' = {c}", "{c} = 'no such value'"];
+
     /// On a keyword column whose exact value counts the statistics hold,
     /// `=` and `IN` are left to the filter, so a count under them is
     /// answered from those counts rather than from the postings, and the
@@ -1585,6 +1592,7 @@ mod tests {
             let (_dir, _cache_dir, table, _schema) = keyword_value_table(term_index, &FEW_VALUES);
             let reader = table.reader().expect("reader");
             for filter in KEYWORD_EQUALITIES {
+                let held_by_none = FEW_VALUES_HELD_BY_NONE.contains(&filter);
                 let checked = filter.replace("{c}", "(tag || '')");
                 let filter = filter.replace("{c}", "tag");
                 let label = format!("{filter}, term index {term_index}");
@@ -1595,10 +1603,16 @@ mod tests {
                 }
                 let plan = explain(&reader, &format!("SELECT n FROM supertable WHERE {filter}"));
                 // A value no superfile holds is planned as no rows at all
-                // (see `EmptyInputPlan`): no row is read for a filter to check.
-                let reads_rows = !plan.contains("physical_plan|EmptyExec");
-                assert!(
-                    !reads_rows || plan.contains("FilterExec"),
+                // (see `EmptyInputPlan`): no row is read for a filter to
+                // check. Every other filter reads rows and checks them.
+                assert_eq!(
+                    plan.contains("physical_plan|EmptyExec"),
+                    held_by_none,
+                    "{label}: {plan}"
+                );
+                assert_eq!(
+                    plan.contains("FilterExec"),
+                    !held_by_none,
                     "{label}: {plan}"
                 );
             }

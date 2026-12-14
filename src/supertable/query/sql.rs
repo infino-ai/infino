@@ -90,7 +90,10 @@ use datafusion::{
         Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, LogicalTableSource, TableScan, lit,
         simplify::SimplifyContext, utils::split_conjunction,
     },
-    optimizer::simplify_expressions::ExprSimplifier,
+    optimizer::{
+        Optimizer,
+        simplify_expressions::{ExprSimplifier, SimplifyExpressions},
+    },
 };
 use futures::future::try_join_all;
 use uuid::Uuid;
@@ -1494,8 +1497,11 @@ fn count_where_name(i: usize) -> String {
 /// `state`'s analyzer on it (every column resolves, every operand coerces to
 /// what its operator takes, the whole reads as a truth value), then checks
 /// that the physical planner can build each expression (a cast between types
-/// with no conversion passes the analyzer). These are the statement's own
-/// checks, short of optimizing it.
+/// with no conversion passes the analyzer). In between it runs the
+/// optimizer's expression simplification, the one optimizer rule that can
+/// refuse a statement: coercion turns `rating = 'abc'` into a cast of
+/// `'abc'` to the column type, and only folding that cast finds it invalid.
+/// These are the statement's own checks, short of optimizing it.
 fn analyzes_as_predicate(predicate: &Expr, schema: &SchemaRef, state: &SessionState) -> bool {
     let source = Arc::new(LogicalTableSource::new(Arc::clone(schema)));
     LogicalPlanBuilder::scan(TABLE_NAME, source, None)
@@ -1506,7 +1512,14 @@ fn analyzes_as_predicate(predicate: &Expr, schema: &SchemaRef, state: &SessionSt
                 .analyzer()
                 .execute_and_check(plan, state.config_options(), |_, _| {})
         })
-        .and_then(|analyzed| builds_every_expression(&analyzed, state))
+        .and_then(|analyzed| {
+            Optimizer::with_rules(vec![Arc::new(SimplifyExpressions::new())]).optimize(
+                analyzed,
+                state,
+                |_, _| {},
+            )
+        })
+        .and_then(|simplified| builds_every_expression(&simplified, state))
         .unwrap_or(false)
 }
 
@@ -2427,6 +2440,9 @@ mod tests {
                 )
                 .not_eq(lit(ScalarValue::new_interval_mdn(0, 1, 0))),
             ),
+            // Coercion casts the string to the column type; that cast of a
+            // literal fails only when simplification folds it.
+            outside.clone().and(col("rating").eq(lit("abc"))),
         ];
         let valid = [
             outside.clone().and(col("rating").not_eq(lit(3i64))),

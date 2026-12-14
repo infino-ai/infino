@@ -520,104 +520,72 @@ impl OpStatsCollector {
     /// apart and then kept as this op's own, such as a prune whose answer
     /// stood in for the scan that would have counted it.
     pub(crate) fn add_all(&self, other: &OpStatsCollector) {
-        self.fts_postings_bytes.fetch_add(
-            other.fts_postings_bytes.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.tier_bytes
-            .fetch_add(other.tier_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
-        self.tier_entries.fetch_add(
-            other.tier_entries.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.superfiles_resolved.fetch_add(
-            other.superfiles_resolved.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.superfiles_skipped_approximate.fetch_add(
-            other.superfiles_skipped_approximate.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.approximate_gap_ppm.fetch_add(
-            other.approximate_gap_ppm.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.vector_cells_scanned.fetch_add(
-            other.vector_cells_scanned.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.vector_candidates_scanned.fetch_add(
-            other.vector_candidates_scanned.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.vector_rows_reranked.fetch_add(
-            other.vector_rows_reranked.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.planned_read_ranges.fetch_add(
-            other.planned_read_ranges.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.superfiles_considered.fetch_add(
-            other.superfiles_considered.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.presence_pruning_survived.fetch_add(
-            other.presence_pruning_survived.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.score_pruning_survived.fetch_add(
-            other.score_pruning_survived.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.sql_page_bytes.fetch_add(
-            other.sql_page_bytes.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.rows_materialized.fetch_add(
-            other.rows_materialized.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.tables_read
-            .fetch_add(other.tables_read.load(Ordering::Relaxed), Ordering::Relaxed);
-        self.kernel_cpu_ns.fetch_add(
-            other.kernel_cpu_ns.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.rows_written.fetch_add(
-            other.rows_written.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.scalar_bytes_written.fetch_add(
-            other.scalar_bytes_written.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.vector_bytes_written.fetch_add(
-            other.vector_bytes_written.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.fts_text_bytes_written.fetch_add(
-            other.fts_text_bytes_written.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.rows_tombstoned.fetch_add(
-            other.rows_tombstoned.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.superfiles_written.fetch_add(
-            other.superfiles_written.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.planned_write_requests.fetch_add(
-            other.planned_write_requests.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.superfile_bytes_written.fetch_add(
-            other.superfile_bytes_written.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        self.fts_terms_indexed.fetch_add(
-            other.fts_terms_indexed.load(Ordering::Relaxed),
+        // Every field is named, so one added later fails to compile here
+        // until it is merged too.
+        let OpStatsCollector {
+            fts_postings_bytes,
+            tier_bytes,
+            tier_entries,
+            superfiles_resolved,
+            superfiles_skipped_approximate,
+            approximate_gap_ppm,
+            vector_cells_scanned,
+            vector_candidates_scanned,
+            vector_rows_reranked,
+            planned_read_ranges,
+            score_pruning_survived,
+            superfiles_considered,
+            presence_pruning_survived,
+            sql_page_bytes,
+            rows_materialized,
+            tables_read,
+            kernel_cpu_ns,
+            rows_written,
+            scalar_bytes_written,
+            vector_bytes_written,
+            fts_text_bytes_written,
+            rows_tombstoned,
+            superfiles_written,
+            planned_write_requests,
+            superfile_bytes_written,
+            fts_terms_indexed,
+        } = other;
+        for (total, part) in [
+            (&self.fts_postings_bytes, fts_postings_bytes),
+            (&self.tier_bytes, tier_bytes),
+            (&self.tier_entries, tier_entries),
+            (&self.superfiles_resolved, superfiles_resolved),
+            (
+                &self.superfiles_skipped_approximate,
+                superfiles_skipped_approximate,
+            ),
+            (&self.vector_cells_scanned, vector_cells_scanned),
+            (&self.vector_candidates_scanned, vector_candidates_scanned),
+            (&self.vector_rows_reranked, vector_rows_reranked),
+            (&self.planned_read_ranges, planned_read_ranges),
+            (&self.score_pruning_survived, score_pruning_survived),
+            (&self.superfiles_considered, superfiles_considered),
+            (&self.presence_pruning_survived, presence_pruning_survived),
+            (&self.sql_page_bytes, sql_page_bytes),
+            (&self.rows_materialized, rows_materialized),
+            (&self.tables_read, tables_read),
+            (&self.kernel_cpu_ns, kernel_cpu_ns),
+            (&self.rows_written, rows_written),
+            (&self.scalar_bytes_written, scalar_bytes_written),
+            (&self.vector_bytes_written, vector_bytes_written),
+            (&self.fts_text_bytes_written, fts_text_bytes_written),
+            (&self.rows_tombstoned, rows_tombstoned),
+            (&self.superfiles_written, superfiles_written),
+            (&self.planned_write_requests, planned_write_requests),
+            (&self.superfile_bytes_written, superfile_bytes_written),
+            (&self.fts_terms_indexed, fts_terms_indexed),
+        ] {
+            total.fetch_add(part.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        // A bound, not a tally (`u64::MAX` when unknown): keep the largest,
+        // as [`Self::add_approximate`] does. A sum could wrap.
+        self.approximate_gap_ppm.fetch_max(
+            approximate_gap_ppm.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
     }
@@ -904,6 +872,25 @@ mod tests {
     use tokio::{runtime::Builder, task::yield_now};
 
     use super::*;
+
+    #[test]
+    fn add_all_sums_tallies_and_keeps_the_largest_gap_bound() {
+        let total = OpStatsCollector::default();
+        total.add_approximate(1, u64::MAX);
+        total.add_fts_postings_bytes(10);
+        let part = OpStatsCollector::default();
+        part.add_approximate(2, u64::MAX);
+        part.add_fts_postings_bytes(5);
+        total.add_all(&part);
+        let stats = total.snapshot();
+        assert_eq!(stats.fts_postings_bytes, 15);
+        assert_eq!(stats.superfiles_skipped_approximate, 3);
+        assert_eq!(
+            stats.approximate_gap_ppm,
+            u64::MAX,
+            "an unknown gap stays unknown, it does not wrap"
+        );
+    }
 
     #[test]
     fn scope_collects_and_clears() {
