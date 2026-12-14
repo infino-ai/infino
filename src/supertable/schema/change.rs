@@ -588,8 +588,8 @@ impl TableSchema {
                 let name = self.field_mut(*id)?.name.clone();
                 check_type_buildable(&name, to)?;
                 let field = self.field_mut(*id)?;
+                field.index = index_after_retype(field.index.take(), &field.data_type, to);
                 field.data_type = to.clone();
-                field.index = index_after_retype(field.index.take(), to);
             }
             SchemaChange::RewriteColumn { id, to } => {
                 let name = self.field_mut(*id)?.name.clone();
@@ -600,10 +600,10 @@ impl TableSchema {
                         column: field.name.clone(),
                     });
                 }
+                field.index = index_after_retype(field.index.take(), &field.data_type, to);
                 field.converting_from = Some(field.data_type.clone());
                 field.data_type = to.clone();
                 field.nullable = true;
-                field.index = index_after_retype(field.index.take(), to);
             }
             SchemaChange::SetNonNullable { id } => self.field_mut(*id)?.nullable = false,
             SchemaChange::SetNullable { id } => self.field_mut(*id)?.nullable = true,
@@ -772,19 +772,30 @@ fn check_index_fits(
     }
 }
 
-/// The index a column keeps after its type changes to `to`: a full-text
-/// index survives a string-to-string change, a range index a change to
-/// another type it keys, nothing else does. A superfile written under the
-/// old type keeps the region it was built with; a range over it is served
-/// from that region only where the region keys values the way the new type
-/// does, and scans otherwise.
-fn index_after_retype(index: Option<ColumnIndex>, to: &DataType) -> Option<ColumnIndex> {
+/// The index a column keeps after its type changes from `from` to `to`: a
+/// full-text index survives a string-to-string change, a `keyword` index
+/// stored without positions a change to a list of strings, a range index a
+/// change to another type it keys, nothing else does. A superfile written
+/// under the old type keeps the region it was built with; a range over it
+/// is served from that region only where the region keys values the way
+/// the new type does, and scans otherwise.
+///
+/// A list retyped to a string loses its index: a superfile written as a
+/// list holds each value as its own term, where the column now reads the
+/// whole list cast to one string, so its terms would answer for values
+/// the string does not equal, and a merge would carry them on.
+fn index_after_retype(
+    index: Option<ColumnIndex>,
+    from: &DataType,
+    to: &DataType,
+) -> Option<ColumnIndex> {
     match index {
         Some(ColumnIndex::Fts { .. })
-            if matches!(
-                to,
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-            ) =>
+            if !is_string_list(from)
+                && matches!(
+                    to,
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) =>
         {
             index
         }
@@ -803,6 +814,8 @@ fn index_after_retype(index: Option<ColumnIndex>, to: &DataType) -> Option<Colum
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use arrow_schema::{Field, Schema, TimeUnit};
 
     use super::*;
@@ -1232,6 +1245,86 @@ mod tests {
             .expect("apply");
         assert_eq!(widened.fields()[1].data_type, DataType::Float64);
         assert!(widened.fields()[1].converting_from.is_none());
+    }
+
+    /// A string column's `keyword` index, stored and without positions,
+    /// holds each value as one term, as a list of strings holds each of its
+    /// values: it follows the column into a list. An index under another
+    /// analyzer, or with positions, does not fit a list and is dropped, and
+    /// is refused on a list column added with it. A list retyped back to a
+    /// string loses its index: its files hold each value as its own term.
+    #[test]
+    fn a_keyword_index_follows_a_string_into_a_list_and_not_back() {
+        let list = DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
+        let t = TableSchema::from_options(
+            &Schema::new(vec![
+                Field::new("tags", DataType::Utf8, true),
+                Field::new("text", DataType::Utf8, true),
+                Field::new("phrases", DataType::Utf8, true),
+            ]),
+            &[
+                FtsConfig::new("tags").analyzer(Analyzer::Keyword),
+                FtsConfig::new("text"),
+                FtsConfig::new("phrases")
+                    .analyzer(Analyzer::Keyword)
+                    .positions(true),
+            ],
+            &[],
+        );
+        let retyped = |t: &TableSchema, name: &str, to: &DataType| -> TableSchema {
+            let patch = SchemaPatch {
+                fields: vec![add(name, to.clone())],
+                max_fields: None,
+                max_depth: None,
+            };
+            t.apply(&merge(t, &patch, ctx(false)).expect("merge"))
+                .expect("apply")
+        };
+        let index_of = |t: &TableSchema, name: &str| {
+            t.field_named(name)
+                .expect("the column is there")
+                .index
+                .clone()
+        };
+
+        let listed = retyped(&t, "tags", &list);
+        assert_eq!(
+            index_of(&listed, "tags"),
+            index_of(&t, "tags"),
+            "a keyword index, stored and without positions, fits a list"
+        );
+        for name in ["text", "phrases"] {
+            assert!(
+                index_of(&t, name).is_some(),
+                "{name}: indexed to begin with"
+            );
+            assert!(
+                index_of(&retyped(&t, name, &list), name).is_none(),
+                "{name}: the index does not fit a list"
+            );
+        }
+
+        let back = retyped(&listed, "tags", &DataType::Utf8);
+        assert_eq!(
+            back.field_named("tags").expect("tags").data_type,
+            DataType::Utf8
+        );
+        assert!(
+            index_of(&back, "tags").is_none(),
+            "a list retyped to a string loses its index"
+        );
+
+        let standard_list = t.apply(&[SchemaChange::AddColumn {
+            name: "labels".into(),
+            data_type: list.clone(),
+            nullable: true,
+            index: index_of(&t, "text"),
+            metadata: BTreeMap::new(),
+        }]);
+        assert!(
+            matches!(standard_list, Err(SchemaError::InvalidIndex { column, .. }) if column == "labels"),
+            "a list column takes no standard index"
+        );
     }
 
     #[test]

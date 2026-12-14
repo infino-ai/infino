@@ -83,7 +83,7 @@ use crate::{
     },
     superfile::{
         OpenOptions,
-        builder::{BuilderOptions, FtsConfig, VectorConfig},
+        builder::{BuilderOptions, FtsConfig, VectorConfig, fts_column_type_fits},
         vector::layout::VectorLayout,
     },
     supertable::{
@@ -877,8 +877,8 @@ impl SupertableOptions {
                     column: fc.column.clone(),
                 })?;
             let f = schema.field(idx);
-            if !crate::superfile::builder::fts_column_type_fits(f.data_type(), fc) {
-                return Err(BuildError::FtsColumnMustBeLargeUtf8 {
+            if !fts_column_type_fits(f.data_type(), fc) {
+                return Err(BuildError::FtsColumnTypeUnfit {
                     column: fc.column.clone(),
                     actual: format!("{:?}", f.data_type()),
                 });
@@ -1837,9 +1837,7 @@ mod tests {
         // `body` is Utf8 not LargeUtf8 — must reject.
         let s = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, false)]));
         let err = SupertableOptions::new(s, vec![fc("body")], vec![]).expect_err("expected error");
-        assert!(
-            matches!(err, BuildError::FtsColumnMustBeLargeUtf8 { column, .. } if column == "body")
-        );
+        assert!(matches!(err, BuildError::FtsColumnTypeUnfit { column, .. } if column == "body"));
     }
 
     /// A declared pair outside its valid ranges is refused before

@@ -71,9 +71,9 @@ pub enum BuildError {
     FtsColumnMissing { column: String },
 
     #[error(
-        "FTS column {column:?} must be LargeUtf8, or a list of strings under the keyword analyzer without positions; found {actual}"
+        "FTS column {column:?} must be LargeUtf8, or a list of strings indexed by the keyword analyzer, stored and without positions; found {actual}"
     )]
-    FtsColumnMustBeLargeUtf8 { column: String, actual: String },
+    FtsColumnTypeUnfit { column: String, actual: String },
 
     /// A column declared BM25 parameters outside their valid ranges.
     /// Caught before anything is written: the build bakes the

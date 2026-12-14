@@ -17,7 +17,9 @@ use std::{
     sync::Arc,
 };
 
-use arrow_array::{ArrayRef, RecordBatch, cast::AsArray};
+use arrow_array::{
+    Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, StringArrayType, cast::AsArray,
+};
 use arrow_schema::{DataType, Field, Schema};
 
 use super::{
@@ -207,13 +209,8 @@ fn check_term_lengths(
             .max(),
         DataType::Utf8View => array.as_string_view().iter().flatten().map(term_len).max(),
         // A list's values are each one term (see `is_string_list`).
-        DataType::List(_) | DataType::LargeList(_) => {
-            let values = match array.data_type() {
-                DataType::List(_) => array.as_list::<i32>().values().clone(),
-                _ => array.as_list::<i64>().values().clone(),
-            };
-            return check_term_lengths(column, index, &values);
-        }
+        DataType::List(_) => longest_list_term(array.as_list::<i32>(), term_len),
+        DataType::LargeList(_) => longest_list_term(array.as_list::<i64>(), term_len),
         _ => None,
     };
     match longest {
@@ -231,6 +228,38 @@ fn check_term_lengths(
         }),
         _ => Ok(()),
     }
+}
+
+/// The longest of `term_len` over the values `list`'s rows hold. Only the
+/// values a non-null row's offsets name are measured: a sliced list, or a
+/// null row, leaves values in the child array that no row holds and that
+/// are never indexed.
+fn longest_list_term<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    term_len: fn(&str) -> usize,
+) -> Option<usize> {
+    let offsets = list.value_offsets();
+    let held = (0..list.len())
+        .filter(|&row| list.is_valid(row))
+        .flat_map(|row| offsets[row].as_usize()..offsets[row + 1].as_usize());
+    let values = list.values();
+    match values.data_type() {
+        DataType::Utf8 => longest_held(values.as_string::<i32>(), held, term_len),
+        DataType::LargeUtf8 => longest_held(values.as_string::<i64>(), held, term_len),
+        DataType::Utf8View => longest_held(values.as_string_view(), held, term_len),
+        _ => None,
+    }
+}
+
+/// The longest of `term_len` over the non-null `strings` at `held`.
+fn longest_held<'a, S: StringArrayType<'a>>(
+    strings: S,
+    held: impl Iterator<Item = usize>,
+    term_len: fn(&str) -> usize,
+) -> Option<usize> {
+    held.filter(|&at| strings.is_valid(at))
+        .map(|at| term_len(strings.value(at)))
+        .max()
 }
 
 /// The schema a commit of `batches` publishes over `current`: `current`

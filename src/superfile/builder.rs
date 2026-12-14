@@ -79,8 +79,8 @@ use std::{
 };
 
 use arrow_array::{
-    Array, ArrayRef, Decimal128Array, LargeListArray, LargeStringArray, ListArray, RecordBatch,
-    RecordBatchOptions, RecordBatchReader,
+    Array, ArrayRef, Decimal128Array, GenericListArray, LargeStringArray, OffsetSizeTrait,
+    RecordBatch, RecordBatchOptions, RecordBatchReader, StringArrayType, cast::AsArray,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use parquet::{
@@ -2122,7 +2122,7 @@ impl SuperfileBuilder {
             };
             let f = opts.schema.field(idx);
             if !fts_column_type_fits(f.data_type(), fc) {
-                return Err(BuildError::FtsColumnMustBeLargeUtf8 {
+                return Err(BuildError::FtsColumnTypeUnfit {
                     column: fc.column.clone(),
                     actual: format!("{:?}", f.data_type()),
                 });
@@ -5201,41 +5201,70 @@ pub(crate) fn index_fts_rows(
             continue;
         }
         // A list of strings (see [`fts_column_type_fits`]): each row is one
-        // document of its values; a null value is skipped.
+        // document of its values.
         let invalid = || BuildError::FtsColumnTypeInvalid {
             column: batch.schema().field(schema_idx).name().clone(),
             actual: format!("{:?}", arr.data_type()),
         };
-        let (offsets, values): (Vec<usize>, ArrayRef) =
-            if let Some(list) = arr.as_any().downcast_ref::<ListArray>() {
-                let offsets = list.value_offsets().iter().map(|&o| o as usize).collect();
-                (offsets, Arc::clone(list.values()))
-            } else if let Some(list) = arr.as_any().downcast_ref::<LargeListArray>() {
-                let offsets = list.value_offsets().iter().map(|&o| o as usize).collect();
-                (offsets, Arc::clone(list.values()))
-            } else {
-                return Err(invalid());
-            };
-        let values = arrow::compute::cast(&values, &DataType::LargeUtf8).map_err(|_| invalid())?;
-        let strs = values
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .ok_or_else(invalid)?;
-        let mut row_values: Vec<&str> = Vec::new();
-        for row in 0..batch.num_rows() {
-            let local_doc_id = first_doc + row as u32;
-            if arr.is_null(row) {
-                fb.add_null_doc(col_id as u32, local_doc_id)?;
-                continue;
-            }
-            row_values.clear();
-            row_values.extend(
-                (offsets[row]..offsets[row + 1])
-                    .filter(|&at| strs.is_valid(at))
-                    .map(|at| strs.value(at)),
-            );
-            fb.add_doc_values(col_id as u32, local_doc_id, &row_values)?;
+        if let Some(list) = arr.as_list_opt::<i32>() {
+            index_list_column(fb, col_id as u32, first_doc, list).ok_or_else(invalid)??;
+        } else if let Some(list) = arr.as_list_opt::<i64>() {
+            index_list_column(fb, col_id as u32, first_doc, list).ok_or_else(invalid)??;
+        } else {
+            return Err(invalid());
         }
+    }
+    Ok(())
+}
+
+/// Index each row of `list` as one document of its values, read through
+/// the string array they are. `None` when the values are not strings.
+fn index_list_column<O: OffsetSizeTrait>(
+    fb: &mut FtsBuilder,
+    column_id: u32,
+    first_doc: u32,
+    list: &GenericListArray<O>,
+) -> Option<Result<(), BuildError>> {
+    let values = list.values();
+    Some(match values.data_type() {
+        DataType::Utf8 => {
+            index_list_rows(fb, column_id, first_doc, list, values.as_string::<i32>())
+        }
+        DataType::LargeUtf8 => {
+            index_list_rows(fb, column_id, first_doc, list, values.as_string::<i64>())
+        }
+        DataType::Utf8View => {
+            index_list_rows(fb, column_id, first_doc, list, values.as_string_view())
+        }
+        _ => return None,
+    })
+}
+
+/// Index each row of `list`, whose values are `strings`, as one document
+/// of the values its offsets name: a null row is a null document, and a
+/// null value adds no term.
+fn index_list_rows<'a, O: OffsetSizeTrait, S: StringArrayType<'a>>(
+    fb: &mut FtsBuilder,
+    column_id: u32,
+    first_doc: u32,
+    list: &GenericListArray<O>,
+    strings: S,
+) -> Result<(), BuildError> {
+    let offsets = list.value_offsets();
+    let mut row_values: Vec<&'a str> = Vec::new();
+    for row in 0..list.len() {
+        let local_doc_id = first_doc + row as u32;
+        if list.is_null(row) {
+            fb.add_null_doc(column_id, local_doc_id)?;
+            continue;
+        }
+        row_values.clear();
+        row_values.extend(
+            (offsets[row].as_usize()..offsets[row + 1].as_usize())
+                .filter(|&at| strings.is_valid(at))
+                .map(|at| strings.value(at)),
+        );
+        fb.add_doc_values(column_id, local_doc_id, &row_values)?;
     }
     Ok(())
 }
@@ -6470,7 +6499,7 @@ mod tests {
         ]));
         let opts = BuilderOptions::new(schema, "doc_id", vec![FtsConfig::new("title")], vec![]);
         let err = SuperfileBuilder::new(opts).expect_err("expected error");
-        assert!(matches!(err, BuildError::FtsColumnMustBeLargeUtf8 { .. }));
+        assert!(matches!(err, BuildError::FtsColumnTypeUnfit { .. }));
     }
 
     #[test]
