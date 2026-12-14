@@ -6,7 +6,14 @@
 //! request for the missing bytes when a body goes quiet). One copy so the rules can't drift between
 //! backends; each backend keeps its own error translation and feeds translated results in.
 
-use std::{error::Error, future::Future, ops::Range, pin::pin, time::Duration};
+use std::{
+    error::Error,
+    future::Future,
+    ops::Range,
+    pin::pin,
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream::BoxStream};
@@ -424,11 +431,85 @@ const READ_HEDGES_IN_FLIGHT: usize = 16;
 /// The permits [`READ_HEDGES_IN_FLIGHT`] counts.
 static READ_HEDGES: Semaphore = Semaphore::const_new(READ_HEDGES_IN_FLIGHT);
 
-/// How a read hedges a request whose headers are late: the permits its second requests take, and
-/// the meter that counts them.
+/// Header latencies the process's reads keep, the newest [`LATENCY_SAMPLES`].
+const LATENCY_SAMPLES: usize = 256;
+/// Samples taken between recomputations of [`HeaderLatency`]'s hedge delay, and before the first.
+const LATENCY_RECOMPUTE_EVERY: usize = 32;
+/// The share of reads, in thousandths, whose headers come later than the hedge delay: their
+/// second request goes out then. A read whose headers are among the slowest 5% is usually one
+/// slow request, not a slow store, and a second one answers at the usual speed.
+const LATENCY_HEDGE_PERMILLE: usize = 950;
+/// The hedge delay before enough samples are kept to estimate it: above a usual read's headers
+/// on any of the stores (tens of milliseconds in region), below the tail a hedge cuts.
+const LATENCY_HEDGE_PRIOR: Duration = Duration::from_millis(150);
+/// The earliest a second request goes out, however fast the store: below this a hedge saves
+/// little, and a burst of fast reads would otherwise send seconds for what is only jitter.
+const LATENCY_HEDGE_FLOOR: Duration = Duration::from_millis(50);
+
+/// The header latencies of a process's first read requests, newest [`LATENCY_SAMPLES`], and the
+/// delay after which a read's first second request goes out: their [`LATENCY_HEDGE_PERMILLE`]th
+/// quantile, between [`LATENCY_HEDGE_FLOOR`] and [`STUCK_AFTER`], recomputed every
+/// [`LATENCY_RECOMPUTE_EVERY`] samples. Lock-free: samples are relaxed atomics, and a delay read
+/// while another thread recomputes it is the last one, never a torn one.
+pub(crate) struct HeaderLatency {
+    samples: [AtomicU32; LATENCY_SAMPLES],
+    taken: AtomicUsize,
+    hedge_after_us: AtomicU64,
+}
+
+impl HeaderLatency {
+    const fn new() -> Self {
+        Self {
+            samples: [const { AtomicU32::new(0) }; LATENCY_SAMPLES],
+            taken: AtomicUsize::new(0),
+            hedge_after_us: AtomicU64::new(0),
+        }
+    }
+
+    /// Keep `latency`, a first request's time to its headers.
+    fn record(&self, latency: Duration) {
+        let at = self.taken.fetch_add(1, Ordering::Relaxed);
+        let us = u32::try_from(latency.as_micros()).unwrap_or(u32::MAX);
+        self.samples[at % LATENCY_SAMPLES].store(us, Ordering::Relaxed);
+        let taken = at + 1;
+        if !taken.is_multiple_of(LATENCY_RECOMPUTE_EVERY) {
+            return;
+        }
+        let mut kept: Vec<u32> = self.samples[..taken.min(LATENCY_SAMPLES)]
+            .iter()
+            .map(|sample| sample.load(Ordering::Relaxed))
+            .collect();
+        let at = (kept.len() * LATENCY_HEDGE_PERMILLE / 1000).min(kept.len() - 1);
+        let quantile = *kept.select_nth_unstable(at).1;
+        let delay =
+            Duration::from_micros(u64::from(quantile)).clamp(LATENCY_HEDGE_FLOOR, STUCK_AFTER);
+        self.hedge_after_us.store(
+            u64::try_from(delay.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// How long a read's first request waits for its headers before a second one goes out.
+    fn hedge_after(&self) -> Duration {
+        match self.hedge_after_us.load(Ordering::Relaxed) {
+            0 => LATENCY_HEDGE_PRIOR,
+            us => Duration::from_micros(us),
+        }
+    }
+}
+
+/// The header latencies of the process's reads.
+static READ_LATENCY: HeaderLatency = HeaderLatency::new();
+
+/// How a read hedges a request whose headers are late: the permits its second requests take, the
+/// meter that counts them and, when it hedges by latency, the latencies that set when.
 pub(crate) struct Hedging<'a> {
     permits: &'a Semaphore,
     meter: &'a UsageMeter,
+    /// With latencies, the first second request goes out once the first request's headers are
+    /// later than most reads' ([`HeaderLatency::hedge_after`]); without, only once it is stuck
+    /// ([`STUCK_AFTER`]). Every later one goes out [`STUCK_AFTER`] after the last.
+    latency: Option<&'a HeaderLatency>,
 }
 
 impl<'a> Hedging<'a> {
@@ -438,6 +519,7 @@ impl<'a> Hedging<'a> {
         Self {
             permits: &READ_HEDGES,
             meter,
+            latency: Some(&READ_LATENCY),
         }
     }
 
@@ -585,8 +667,9 @@ enum Stop {
 }
 
 /// Open a read's response: `open` sends one request and answers once its headers arrive. While the
-/// first request has no headers, a second request goes out beside it [`STUCK_AFTER`] after it was
-/// sent, under one of `hedging`'s permits, and runs until one of the two answers: the first headers
+/// first request has no headers, a second request goes out beside it once its headers are later
+/// than most reads' ([`HeaderLatency::hedge_after`]), or, for a hedging without latencies,
+/// [`STUCK_AFTER`] after it was sent, under one of `hedging`'s permits, and runs until one of the two answers: the first headers
 /// win. It is not cut short, so on a store whose every answer takes longer than [`STUCK_AFTER`] a
 /// stuck read still finishes through it. A read has one second request at a time; after one fails,
 /// the next goes out [`STUCK_AFTER`] later.
@@ -603,13 +686,33 @@ where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<T, StorageError>>,
 {
+    let sent = time::Instant::now();
+    let answer = hedged_headers(hedging, open).await;
+    // What the read waited for its headers, from whichever request answered: a slow request a
+    // hedge overtook counts as the time the hedge took, so the delay follows what reads see.
+    if let (Ok(_), Some(latency)) = (&answer, hedging.latency) {
+        latency.record(sent.elapsed());
+    }
+    answer
+}
+
+/// [`race_headers`] but for keeping the latency.
+async fn hedged_headers<T, F, Fut>(hedging: &Hedging<'_>, open: F) -> Result<T, StorageError>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<T, StorageError>>,
+{
     let mut first = pin!(open());
+    let mut wait = hedging
+        .latency
+        .map_or(STUCK_AFTER, HeaderLatency::hedge_after);
     loop {
         tokio::select! {
             biased;
             answer = &mut first => return answer,
-            () = time::sleep(STUCK_AFTER) => {}
+            () = time::sleep(wait) => {}
         }
+        wait = STUCK_AFTER;
         let _permit = tokio::select! {
             biased;
             answer = &mut first => return answer,
@@ -1639,6 +1742,7 @@ mod tests {
         let hedging = Hedging {
             permits: bound(1),
             meter: hedges,
+            latency: None,
         };
         time::timeout(TEST_READ_BOUND, read_range("u", range, hedging, open))
             .await
@@ -1657,6 +1761,7 @@ mod tests {
         let hedging = Hedging {
             permits: bound(1),
             meter: hedges,
+            latency: None,
         };
         time::timeout(TEST_READ_BOUND, read_whole("u", hedging, open))
             .await
@@ -1848,6 +1953,75 @@ mod tests {
 
     /// A body that stops sending is dropped after `BODY_IDLE`, and only its missing bytes are asked
     /// for again: no second request beside it, no bytes read twice.
+    #[test]
+    fn a_hedge_delay_follows_the_slowest_twentieth_of_reads_within_bounds() {
+        // - Before a recomputation's worth of samples: the prior.
+        // - Reads of 20 ms but for one in ten at 300 ms: the 95th percentile, 300 ms.
+        // - Reads all of 5 ms: the floor; all of 10 s: the stuck bound.
+        // - The newest LATENCY_SAMPLES only: a slow past is forgotten.
+        // This test pins how the hedge delay is chosen.
+        let latency = HeaderLatency::new();
+        assert_eq!(latency.hedge_after(), LATENCY_HEDGE_PRIOR);
+        for n in 0..LATENCY_RECOMPUTE_EVERY - 1 {
+            latency.record(Duration::from_millis(if n % 10 == 0 { 300 } else { 20 }));
+        }
+        assert_eq!(
+            latency.hedge_after(),
+            LATENCY_HEDGE_PRIOR,
+            "not yet recomputed"
+        );
+        latency.record(Duration::from_millis(20));
+        assert_eq!(latency.hedge_after(), Duration::from_millis(300));
+        let fast = HeaderLatency::new();
+        for _ in 0..LATENCY_RECOMPUTE_EVERY {
+            fast.record(Duration::from_millis(5));
+        }
+        assert_eq!(fast.hedge_after(), LATENCY_HEDGE_FLOOR);
+        let slow = HeaderLatency::new();
+        for _ in 0..LATENCY_RECOMPUTE_EVERY {
+            slow.record(Duration::from_secs(10));
+        }
+        assert_eq!(slow.hedge_after(), STUCK_AFTER);
+        for _ in 0..LATENCY_SAMPLES {
+            slow.record(Duration::from_millis(80));
+        }
+        assert_eq!(slow.hedge_after(), Duration::from_millis(80));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_slower_than_most_is_answered_by_its_hedge_at_the_latency_delay() {
+        // A read hedging by latency whose first request's headers take 1 s, under a bound of one
+        // permit, the second answering at once:
+        // - the read ends at the latency delay (the prior: no samples yet), not STUCK_AFTER;
+        // - one second request was sent;
+        // - the wait it saw is kept as a sample.
+        // This test pins that a slow request, not only a stuck one, is hedged.
+        let latency = HeaderLatency::new();
+        let hedges = UsageMeter::new();
+        let opens = Opens::new();
+        let started = time::Instant::now();
+        let hedging = Hedging {
+            permits: bound(1),
+            meter: &hedges,
+            latency: Some(&latency),
+        };
+        let r = read_range("u", 0..3, hedging, |range| {
+            let first = opens.note(&range) == 0;
+            async move {
+                if first {
+                    time::sleep(Duration::from_secs(1)).await;
+                }
+                Ok(whole(range))
+            }
+        })
+        .await
+        .expect("read");
+        assert_eq!(&r[..], b"abc");
+        assert_eq!(started.elapsed(), LATENCY_HEDGE_PRIOR);
+        assert_eq!(hedges.hedge_count(), 1);
+        assert_eq!(latency.taken.load(Ordering::Relaxed), 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_stalled_body_is_dropped_and_only_its_tail_asked_for() {
         let hedges = UsageMeter::new();
@@ -2038,6 +2212,7 @@ mod tests {
         let hedging = Hedging {
             permits,
             meter: &hedges,
+            latency: None,
         };
         let r = time::timeout(
             TEST_READ_BOUND,
@@ -2072,6 +2247,7 @@ mod tests {
             Hedging {
                 permits,
                 meter: &hedges,
+                latency: None,
             },
             |range| {
                 let first = stuck_opens.note(&range) == 0;
@@ -2092,6 +2268,7 @@ mod tests {
             Hedging {
                 permits,
                 meter: &hedges,
+                latency: None,
             },
             |range| {
                 let first = opens.note(&range) == 0;
@@ -2522,6 +2699,7 @@ mod tests {
         let hedging = Hedging {
             permits,
             meter: &hedges,
+            latency: None,
         };
         let r = time::timeout(
             TEST_READ_BOUND,
@@ -2552,6 +2730,7 @@ mod tests {
             Hedging {
                 permits,
                 meter: &hedges,
+                latency: None,
             },
             |_| pending::<Result<Response<'static>, StorageError>>(),
         );
@@ -2577,6 +2756,7 @@ mod tests {
             Hedging {
                 permits,
                 meter: &hedges,
+                latency: None,
             },
             |range| {
                 let first = opens.note(&range) == 0;
@@ -2637,6 +2817,7 @@ mod tests {
         let hedging = Hedging {
             permits,
             meter: &hedges,
+            latency: None,
         };
         let r = time::timeout(
             TEST_READ_BOUND,
@@ -2730,6 +2911,7 @@ mod tests {
                 Hedging {
                     permits,
                     meter: &hedges,
+                    latency: None,
                 },
                 |_| {
                     live.set(live.get() + 1);
