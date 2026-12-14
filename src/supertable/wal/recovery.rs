@@ -312,6 +312,13 @@ async fn drive_to_complete(
 ) -> Result<OneWalOutcome, SweepStep> {
     let (post_doc, post_etag, append_ran) = match (doc.op_kind, doc.state) {
         (OpKind::Update, WalState::Intent) => {
+            // As the writer drives it: the old rows' bits land (those a crash
+            // left unlanded), then the replacement publishes with their stamps.
+            let (doc, etag) =
+                match pipeline::land_update_tombstones(supertable, wal_store, &doc, &etag).await {
+                    Ok(landed) => landed,
+                    Err(_) => return Err(SweepStep::CasLost),
+                };
             // Recovery is maintenance — a recovered WAL's build is not any
             // live op's work, so no collector.
             match pipeline::run_append_phase(supertable, wal_store, &doc, &etag, None).await {

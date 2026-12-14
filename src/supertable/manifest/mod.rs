@@ -2451,6 +2451,39 @@ impl ManifestSnapshot {
     ///
     /// Returns `None` for in-process-only manifests (no persisted list —
     /// nothing to stamp, and no cross-process readers to inform).
+    /// Stamp `seq` as the tombstone seq of each of `touched` this manifest
+    /// still lists, for a commit that publishes the stamps beside other
+    /// work: the commit path gives the list its generation. A superfile a
+    /// compaction removed since its bits landed is not stamped: its rows
+    /// left with it, and the map names only listed superfiles.
+    pub(crate) fn with_tombstone_seqs_stamped(&self, touched: &BTreeSet<Uuid>, seq: u64) -> Self {
+        let listed: HashSet<Uuid> = self
+            .get_all_superfiles()
+            .iter()
+            .map(|e| e.superfile_id)
+            .filter(|id| touched.contains(id))
+            .collect();
+        let new_list = self.list.as_ref().map(|list| {
+            let mut list = list.clone();
+            for id in &listed {
+                list.tombstone_seqs.insert(*id, seq);
+            }
+            list
+        });
+        Self {
+            superfile_list: self.superfile_list.clone(),
+            list: new_list.or_else(|| self.list.clone()),
+            parts: self.parts.clone(),
+            loader: self.loader.clone(),
+            stamped_partition_strategy: self.stamped_partition_strategy.clone(),
+            stamped_global_vector_index: self.stamped_global_vector_index.clone(),
+            stamped_drained_ranges: self.stamped_drained_ranges.clone(),
+            stamped_schema: self.stamped_schema.clone(),
+            derived_length_totals: Arc::clone(&self.derived_length_totals),
+            inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+        }
+    }
+
     pub(crate) fn with_tombstone_seqs_bumped(&self, touched: &[Uuid]) -> Option<Self> {
         let list = self.list.as_ref()?;
         let next_id = self.get_next_manifest_id();
