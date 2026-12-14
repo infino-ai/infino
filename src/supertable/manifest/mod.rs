@@ -4142,15 +4142,17 @@ impl ManifestPartLoader {
                 ))
             })?;
             let head = read_summaries_head(&self.storage, &reference.uri, len).await?;
-            return SummariesSection::open_stored(
-                head,
-                len,
-                reference.content_hash,
+            let (storage, uri, content_hash) = (
                 Arc::clone(&self.storage),
                 reference.uri.clone(),
-            )
-            .map(Arc::new)
-            .map_err(ManifestLoadError::from);
+                reference.content_hash,
+            );
+            let section = summaries_task(move || {
+                SummariesSection::open_stored(head, len, content_hash, storage, uri)
+                    .map_err(ManifestLoadError::from)
+            })
+            .await?;
+            return Ok(Arc::new(section));
         }
         let (bytes, _) = self
             .storage

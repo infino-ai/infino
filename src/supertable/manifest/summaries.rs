@@ -15,12 +15,13 @@
 //! query asks for a column in it, reading the group's bytes back from the
 //! table's metadata disk cache, where the loader or the commit wrote the
 //! section, or, with no cache, by range from the section's object in
-//! storage. Only a section not yet stored (one a commit has encoded and not
-//! yet published, or one of a table with no storage) keeps its bytes. So an
-//! open table, and one a long ingest keeps committing to, costs each
-//! section's header, not its bytes, which at thousands of columns over
-//! thousands of superfiles are most of the manifest's weight. A bound read out of a group is a slice of the group's arrays,
-//! never a buffer of its own.
+//! storage, whose groups are read together on first use. Only a section
+//! not yet stored (one a commit has encoded and not yet published, or one
+//! of a table with no storage) keeps its bytes. So an open table, and one
+//! a long ingest keeps committing to, costs each section's header, not its
+//! bytes, which at thousands of columns over thousands of superfiles are
+//! most of the manifest's weight. A bound read out of a group is a slice
+//! of the group's arrays, never a buffer of its own.
 //!
 //! Layout, little-endian:
 //!

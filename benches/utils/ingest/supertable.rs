@@ -16,7 +16,10 @@ use infino::{
         builder::{FtsConfig, VectorConfig},
         vector::distance::Metric,
     },
-    supertable::{LocalFsStorageProvider, Supertable, SupertableOptions, storage::StorageProvider},
+    supertable::{
+        LocalFsStorageProvider, Supertable, SupertableOptions,
+        manifest::disk_cache::MetadataDiskCache, storage::StorageProvider,
+    },
 };
 use tempfile::TempDir;
 
@@ -170,6 +173,9 @@ fn bench_cell_counts() -> Option<(usize, usize)> {
 const WRITER_MEMORY_BUDGET_GIB: u64 = 8;
 /// Producer memory budget in bytes, derived from [`WRITER_MEMORY_BUDGET_GIB`].
 const WRITER_MEMORY_BUDGET_BYTES: u64 = WRITER_MEMORY_BUDGET_GIB * GIB_BYTES;
+
+/// Metadata cache budget for the disk-cache A/B arm of the commit bench.
+const BENCH_METADATA_CACHE_BYTES: u64 = 1 << 30;
 
 /// Result of one object-storage ingest run.
 pub struct IngestResult {
@@ -684,12 +690,28 @@ pub fn build_on_storage(modality: Modality, corpus: &PreparedCorpus) -> IngestRe
     // Disk cache attached only to keep superfile bytes out of the unbounded
     // in-memory store; this producer is dropped right after ingest, so skip
     // the post-commit warm-fill (pure waste + "budget exceeded" log spam).
-    let (cache_dir, cache) = tiers::fresh_disk_cache(ingest_meter.provider());
+    let no_disk_cache = env::var_os("INFINO_BENCH_NO_INGEST_DISK_CACHE").is_some();
+    let (cache_dir, cache, metadata_cache) = if no_disk_cache {
+        (None, None, None)
+    } else {
+        let (dir, cache) = tiers::fresh_disk_cache(ingest_meter.provider());
+        let metadata = MetadataDiskCache::new(
+            dir.path().join("metadata-cache"),
+            BENCH_METADATA_CACHE_BYTES,
+            Some(Arc::clone(&cache)),
+        )
+        .expect("metadata cache");
+        (Some(dir), Some(cache), Some(metadata))
+    };
 
-    let opts = options_for(modality, Some(ingest_meter.provider()))
-        .with_disk_cache(cache.clone())
+    let mut opts = options_for(modality, Some(ingest_meter.provider()))
         .with_memory_budget(WRITER_MEMORY_BUDGET_BYTES)
         .with_cache_prepopulation(false);
+    if let (Some(cache), Some(metadata)) = (&cache, &metadata_cache) {
+        opts = opts
+            .with_disk_cache(Arc::clone(cache))
+            .with_metadata_disk_cache(Arc::clone(metadata));
+    }
     let st = Supertable::create(opts).expect("create supertable");
     let mut w = st.writer().expect("writer");
     let chunk_size = n_docs.div_ceil(commits);
@@ -722,11 +744,13 @@ pub fn build_on_storage(modality: Modality, corpus: &PreparedCorpus) -> IngestRe
         if let Some(vectors) = &corpus.vectors {
             vectors.advise_consumed(start, len);
         }
-        let commit_t0 = std::time::Instant::now();
+        let append_t0 = std::time::Instant::now();
         w.append(&batch).expect("append");
+        let append_ms = append_t0.elapsed().as_millis();
+        let commit_t0 = std::time::Instant::now();
         w.commit().expect("commit");
         eprintln!(
-            "[supertable_ingest] commit {commit_idx}/{commits} took {} ms ({len} docs)",
+            "[supertable_ingest] commit {commit_idx}/{commits} took {} ms (append {append_ms} ms, {len} docs)",
             commit_t0.elapsed().as_millis(),
         );
         // Anonymous-vs-file split per commit: a monotonic anonymous
@@ -755,6 +779,7 @@ pub fn build_on_storage(modality: Modality, corpus: &PreparedCorpus) -> IngestRe
     }
     drop(st);
     drop(cache);
+    drop(metadata_cache);
     drop(cache_dir);
     let ingest_io = ingest_meter.snapshot();
     eprintln!(
