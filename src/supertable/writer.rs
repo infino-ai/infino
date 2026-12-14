@@ -2608,6 +2608,19 @@ impl SupertableWriter {
                 .create(&wal_doc)
                 .await
                 .map_err(MutationError::WalStore)?;
+            // The old rows' tombstone bits land first, unstamped; the append
+            // then publishes the replacement and the stamps in one commit, so
+            // no read sees a row and its replacement together.
+            let (wal_doc, etag) =
+                match pipeline::land_update_tombstones(&supertable, &wal_store, &wal_doc, &etag)
+                    .await
+                {
+                    Ok(landed) => landed,
+                    Err(cause) => {
+                        release_mutation_lease(&wal_store, wal_id, owner).await;
+                        return Err(cause.into());
+                    }
+                };
             let append = pipeline::run_append_phase(
                 &supertable,
                 &wal_store,
@@ -3055,6 +3068,7 @@ impl SupertableWriter {
             global_vector_index: None,
             drained_ranges: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -3477,6 +3491,7 @@ impl SupertableWriter {
             global_vector_index: pending_gvi.clone(),
             drained_ranges: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: schema_change,
@@ -9271,6 +9286,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             drained_ranges: Some(new_drained),
             global_vector_index: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -11906,6 +11922,7 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
         drained_ranges: None,
         global_vector_index: None,
         superseded_cells_additions: Some(superseded_additions),
+        tombstone_stamps: None,
         split_checks_additions: None,
         graph_ref: None,
         schema: None,
@@ -12470,6 +12487,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
         drained_ranges: None,
         global_vector_index: None,
         superseded_cells_additions: Some(superseded_additions),
+        tombstone_stamps: None,
         split_checks_additions: None,
         graph_ref: None,
         schema: None,
@@ -13485,6 +13503,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             drained_ranges: None,
             global_vector_index: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -15036,6 +15055,12 @@ pub(crate) struct CommitListMetadata {
     /// superfiles here so their now-dead blocks are excluded from reads,
     /// counts, and merges without rewriting the parents.
     pub(crate) superseded_cells_additions: Option<BTreeMap<Uuid, BTreeSet<u32>>>,
+    /// Superfiles whose tombstone sidecars this commit stamps (see
+    /// [`ManifestSnapshot::with_tombstone_seqs_stamped`]): an update lands
+    /// its tombstone bits first, then publishes its replacement rows and
+    /// these stamps in the one list, so a reader sees the old rows or the
+    /// new ones, never both.
+    pub(crate) tombstone_stamps: Option<BTreeSet<Uuid>>,
     /// Split-check verdicts to record this commit, merged into the memo (last
     /// writer wins per cell).
     pub(crate) split_checks_additions: Option<BTreeMap<u32, CellSplitCheck>>,
@@ -15099,6 +15124,7 @@ impl CommitListMetadata {
             && self.global_vector_index.is_none()
             && self.drained_ranges.is_none()
             && self.superseded_cells_additions.is_none()
+            && self.tombstone_stamps.is_none()
             && self.split_checks_additions.is_none()
             && self.graph_ref.is_none()
             && self.schema.is_none()
@@ -15204,6 +15230,9 @@ impl CommitListMetadata {
         }
         if let Some(additions) = &self.superseded_cells_additions {
             out = out.with_superseded_cells_added(additions);
+        }
+        if let Some(stamps) = &self.tombstone_stamps {
+            out = out.with_tombstone_seqs_stamped(stamps, base.get_next_manifest_id());
         }
         if let Some(additions) = &self.split_checks_additions {
             out = out.with_split_checks_added(additions);
