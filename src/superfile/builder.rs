@@ -4755,8 +4755,9 @@ impl SuperfileBuilder {
         // it is carried too — re-packed when the source predates the packed
         // layout, which is the upgrade a rewrite is expected to perform.
         // Opening the source checked only a packed sidecar's header, so its
-        // blocks are checked here. One with a bad block is rebuilt from the
-        // `_id` column instead, so a rewrite repairs it rather than failing.
+        // blocks are checked here. One with a bad block, or a source that
+        // predates the sidecar, gets one built from the `_id` column, so a
+        // rewrite leaves no superfile without a packed sidecar.
         let raw_ids = region(kv::IDS_OFFSET, kv::IDS_LENGTH)?.map(|r| bytes.slice(r));
         let ids_bytes: Vec<u8> = match (&raw_ids, source.id_sidecar_is_packed()) {
             (Some(ids), true) => match ids::PackedIds::open(ids, source.n_docs() as usize)
@@ -4769,7 +4770,7 @@ impl SuperfileBuilder {
                 }
             },
             (Some(ids), false) => ids::encode_packed(ids),
-            (None, _) => Vec::new(),
+            (None, _) => rebuild_id_sidecar(source)?,
         };
 
         let n_docs = self.next_local_doc_id as u64;
@@ -10984,7 +10985,7 @@ mod tests {
         (opts, batch, bytes)
     }
 
-    /// Rewrite `source` the way a reindex does: keep its body and FTS index,
+    /// Rewrite `source` the way an upgrade does: keep its body and FTS index,
     /// and write the new file.
     fn carry_rewrite(
         opts: BuilderOptions,
@@ -11035,6 +11036,66 @@ mod tests {
         )
         .expect("splice the raw sidecar");
         Bytes::from(out)
+    }
+
+    /// `bytes` re-spliced with no stable-id sidecar and none of its footer
+    /// keys, the form a writer that predates the sidecar left.
+    fn without_id_sidecar(bytes: &Bytes) -> Bytes {
+        let source = SuperfileReader::open(bytes.clone()).expect("open packed superfile");
+        let src_kv = extract_kv_map(&source.parquet_metadata()).expect("footer kvs");
+        let at = |key: &str| -> usize { src_kv[key].parse().expect("numeric region key") };
+        let fts = at(kv::FTS_OFFSET)..at(kv::FTS_OFFSET) + at(kv::FTS_LENGTH);
+        let sidecar_keys = [kv::IDS_LAYOUT, kv::IDS_OFFSET, kv::IDS_LENGTH];
+        let kvs: Vec<(String, String)> = src_kv
+            .iter()
+            .filter(|(k, _)| !sidecar_keys.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut out = Vec::new();
+        splice_carried_body_to(
+            &bytes[..fts.start],
+            fts.start as u64,
+            &source.parquet_metadata(),
+            &bytes[fts.clone()],
+            fts.len() as u64,
+            empty(),
+            0,
+            empty(),
+            0,
+            RangeStream::none(),
+            &kvs,
+            &mut out,
+        )
+        .expect("splice without a sidecar");
+        Bytes::from(out)
+    }
+
+    /// A carried rewrite of a superfile with no id sidecar builds a packed
+    /// one, so an upgrade leaves it current instead of rewriting it again.
+    #[test]
+    fn a_missing_id_sidecar_is_built_on_carry() {
+        let (opts, _batch, packed) = sidecar_fixture();
+        let locals: Vec<u32> = (0..SIDECAR_ROWS as u32).collect();
+        let expected = SuperfileReader::open(packed.clone())
+            .expect("open packed superfile")
+            .take_by_local_doc_ids(&locals, &["doc_id"])
+            .expect("ids via the packed sidecar");
+
+        let bare = SuperfileReader::open(without_id_sidecar(&packed)).expect("open bare superfile");
+        assert!(!bare.id_sidecar_is_packed(), "the fixture has no sidecar");
+
+        let out = carry_rewrite(opts, &bare).expect("carry the body");
+        let rewritten = SuperfileReader::open(Bytes::from(out)).expect("open the rewrite");
+        assert!(
+            rewritten.id_sidecar_is_packed(),
+            "the carry builds the sidecar"
+        );
+        assert_eq!(
+            rewritten
+                .take_by_local_doc_ids(&locals, &["doc_id"])
+                .expect("ids via the built sidecar"),
+            expected
+        );
     }
 
     /// A superfile whose id sidecar is in the raw layout resolves `_id`
