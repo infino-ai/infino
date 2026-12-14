@@ -1,19 +1,19 @@
 name: Review loop
 
-# `/autofix` on a PR runs review -> fix rounds until nothing is left for the fixer, then every check
-# CI runs; when nothing is left for it to fix and those checks pass on the head commit, it says so in a
-# comment. It never approves: a person reviews and approves.
-# Started by hand, it can also review without fixing. Only maintainers (write access) can start it,
-# after reading the diff.
+# Started by hand on a PR, it runs review -> fix rounds until nothing is left for the fixer, then
+# every check CI runs; when nothing is left for it to fix and those checks pass on the head commit, it
+# says so in a comment. It never approves: a person reviews and approves. It can also review without
+# fixing. Only maintainers (write access) can start it, after reading the diff.
 #
-# `warm` builds main and saves the build cache the loop starts from. A loop started by a PR comment
-# may read the cache but not write it (GitHub gives `issue_comment` runs a read-only cache), so the
-# cache is written here instead: when main's dependencies or toolchain change, weekly (a cache unread
-# for 7 days is evicted, and the runner image's toolchain moves), and by hand. It runs the same `loop`
-# job as a review, so its cache key and paths are the ones a review looks up.
+# A `/autofix` comment on a PR does not start this workflow: the SuperGrep App answers it. Two loops
+# answering one comment would both push to the PR's branch, and whichever pushed second would find
+# the head moved and throw its work away.
+#
+# `warm` builds main and saves the build cache the loop starts from: when main's dependencies or
+# toolchain change, weekly (a cache unread for 7 days is evicted, and the runner image's toolchain
+# moves), and by hand. It runs the same `loop` job as a review, so its cache key and paths are the
+# ones a review looks up.
 on:
-  issue_comment:
-    types: [created]
   push:
     branches: [main]
     paths: [Cargo.lock, rust-toolchain.toml, .github/workflows/review-loop.yml]
@@ -54,22 +54,12 @@ jobs:
   # Decide whether this event is a loop request, and with which settings, before paying for a runner
   # with Rust and the agents on it.
   request:
-    # GitHub cannot filter comment events by text, so this expression does the rough cut without a
-    # runner: other comments end as skipped, and the bots' own comments (App tokens start workflows,
-    # unlike the workflow token) are ignored. The step below checks the command exactly.
-    if: >-
-      github.event_name == 'workflow_dispatch' || github.event_name == 'push' ||
-      github.event_name == 'schedule' ||
-      (github.event.issue.pull_request && github.event.comment.user.type != 'Bot' &&
-       contains(github.event.comment.body, '/autofix'))
     runs-on: ubuntu-latest
-    # Write only to react to the command (a comment on a PR counts as the PR's, so reacting to it
-    # takes pull-requests: write as well as issues: write); this job checks out and runs nothing of
-    # the PR.
+    # This job checks out and runs nothing of the PR.
     permissions:
       contents: read
-      pull-requests: write
-      issues: write
+      pull-requests: read
+      issues: read
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -88,10 +78,6 @@ jobs:
         id: req
         env:
           EVENT: ${{ github.event_name }}
-          COMMENT: ${{ github.event.comment.body }}
-          COMMENTER: ${{ github.event.comment.user.login }}
-          COMMENT_ID: ${{ github.event.comment.id }}
-          ISSUE: ${{ github.event.issue.number }}
           IN_PR: ${{ github.event.inputs.pr }}
           IN_MODE: ${{ github.event.inputs.mode }}
           IN_REVIEWER: ${{ github.event.inputs.reviewer_model }}
@@ -102,7 +88,7 @@ jobs:
         run: |
           # The loop spends model credits, runs the PR's code with the model keys in its environment,
           # and pushes to the PR's branch: only maintainers (write access now, as GitHub reports it)
-          # may start it. Their `/autofix` says they have read the diff and trust its code to run.
+          # may start it. Starting it says they have read the diff and trust its code to run.
           # Anyone else is ignored without a run; a failed lookup counts as no access.
           allowed() {
             # `role_name` names the role; `permission` reports maintain as write.
@@ -110,19 +96,7 @@ jobs:
             case "$perm" in admin|maintain|write) return 0;; *) return 1;; esac
           }
           refuse() { echo "go=false" >> "$GITHUB_OUTPUT"; echo "::notice::$1 has no write access; nothing to do"; exit 0; }
-          if [ "$EVENT" = "issue_comment" ]; then
-            # A run starts only when a line of the comment begins with /autofix, in any case. This is
-            # intended: /autofix anywhere else in a line is talk about the command, not the command.
-            # GitHub's comment box ends lines with \r\n and awk keeps the \r in a word, so it goes first.
-            if [ -z "$(printf '%s\n' "$COMMENT" | tr -d '\r' | awk 'tolower($1) == "/autofix" { print; exit }')" ]; then
-              echo "go=false" >> "$GITHUB_OUTPUT"; echo "not a loop command"; exit 0
-            fi
-            mode=autofix
-            allowed "$COMMENTER" || refuse "$COMMENTER"
-            # 👀 on the command: it was seen and a run is starting. A reaction that fails starts the run anyway.
-            gh api -X POST "repos/$REPO/issues/comments/$COMMENT_ID/reactions" -f content=eyes --silent || true
-            pr="$ISSUE"; reviewer=gpt-6.1-sol; effort=high; fixer=claude-opus-5-5-fast; iter=3
-          elif [ "$EVENT" = "push" ] || [ "$EVENT" = "schedule" ] || [ "$IN_MODE" = "warm" ]; then
+          if [ "$EVENT" = "push" ] || [ "$EVENT" = "schedule" ] || [ "$IN_MODE" = "warm" ]; then
             # Builds main into the cache: no PR code, no model, no push.
             { echo "go=true"; echo "mode=warm"; echo "pr=warm"; echo "head=main"; } >> "$GITHUB_OUTPUT"
             echo "warm: build main into the cache"
@@ -319,8 +293,8 @@ jobs:
           REVIEWLOOP_CODEX_NO_SANDBOX: "1"
           # The loop mints the bot's installation token itself, and again before it expires: a token
           # lasts an hour, and a run with a long final check outlasts it. The fixer's commits and
-          # comments go through the same App. The maintainer who comments `/autofix` has read the
-          # diff, so the PR's code running beside the key is code they chose to trust.
+          # comments go through the same App. The maintainer who starts the run has read the diff,
+          # so the PR's code running beside the key is code they chose to trust.
           REVIEWER_APP_ID: ${{ secrets.REVIEWER_APP_ID }}
           REVIEWER_APP_PRIVATE_KEY: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
           PR: ${{ needs.request.outputs.pr }}
