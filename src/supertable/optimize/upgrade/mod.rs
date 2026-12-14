@@ -98,7 +98,7 @@ pub(crate) enum FooterState {
     Inconsistent,
 }
 
-/// What one scan found: the superfiles a reindex can repair, the ones it
+/// What one scan found: the superfiles an upgrade can repair, the ones it
 /// must leave for a person, and how many the snapshot held.
 pub(crate) struct Assessment {
     pub(crate) stale: Vec<StaleSuperfile>,
@@ -125,7 +125,8 @@ impl StaleSuperfile {
             live_bytes,
             fts,
             has_duplicated_region_keys,
-            // The writer leaves the sidecar out only for a file with no rows.
+            // A supertable's `_id` is always Decimal128, so only a file with
+            // no rows has no sidecar once a rewrite has run.
             id_sidecar_unpacked: n_docs > 0 && !reader.id_sidecar_is_packed(),
         }
     }
@@ -136,7 +137,7 @@ impl StaleSuperfile {
         self.fts.needs_rewrite() || self.has_duplicated_region_keys || self.id_sidecar_unpacked
     }
 
-    /// Whether this file is behind on anything a reindex repairs.
+    /// Whether this file is behind on anything an upgrade repairs.
     pub(crate) fn is_current(&self) -> bool {
         self.fts.is_current() && !self.has_duplicated_region_keys && !self.id_sidecar_unpacked
     }
@@ -214,7 +215,8 @@ pub struct OptimizeStatus {
 
 impl OptimizeStatus {
     /// Whether every superfile is in the current format, with its terms
-    /// from the current analyzer. A current table can still hold
+    /// from the current analyzer wherever an upgrade can re-analyze them. A
+    /// current table can still hold [`Self::unrepairable_columns`] and
     /// [`Self::inconsistent_footers`].
     pub fn is_current(&self) -> bool {
         self.needing_upgrade == 0 && self.awaiting_reanalysis == 0
@@ -760,7 +762,7 @@ mod tests {
     /// A re-analysis that repairs a table with a delete already on it.
     ///
     /// Runs on the committed fixture rather than the generated corpus, so
-    /// it exercises the reindex path — the carried body, the re-analysis
+    /// it exercises the upgrade path — the carried body, the re-analysis
     /// and the tombstone carry — wherever the corpus is absent. The
     /// corpus-backed tests cover the older formats this one cannot.
     #[test]

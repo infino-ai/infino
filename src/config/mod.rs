@@ -1316,7 +1316,8 @@ pub struct OptimizeOptions {
 }
 
 impl OptimizeOptions {
-    /// Options for a compaction-only optimize with the given settings.
+    /// Options for an optimize under the given compaction settings, running
+    /// the steps [`OptimizeSteps::default`] turns on.
     pub fn compact(settings: CompactionSettings) -> Self {
         Self {
             compaction: settings,
@@ -1368,8 +1369,8 @@ impl OptimizeOptions {
     }
 
     /// Have the format upgrade also rebuild the terms of superfiles an
-    /// older analyzer indexed, from their stored text. A superfile with a
-    /// vector index is refused: re-encoding its vectors would move them.
+    /// older analyzer indexed, from their stored text. Vectors are carried
+    /// as stored.
     pub fn with_reanalysis(mut self, reanalyze: bool) -> Self {
         self.reanalyze = reanalyze;
         self

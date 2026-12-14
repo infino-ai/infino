@@ -586,8 +586,8 @@ impl Table for RemoteTable {
     }
 
     fn optimize_status(&self, _opts: &OptimizeOptions) -> Result<OptimizeStatus, OptimizeError> {
-        // Reads every superfile's footer off the storage backend a client
-        // does not hold; server-side, like the optimize it describes.
+        // Reads the table's manifest off the storage backend a client does
+        // not hold; server-side, like the optimize it describes.
         Err(OptimizeError::NoStorage)
     }
 

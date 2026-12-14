@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
-//! How a reindex builds the superfile it commits.
+//! How the format upgrade builds the superfile it commits.
 //!
 //! The migration drives compaction's seal → build → commit → unseal cycle,
 //! because that cycle is what makes a rewrite safe across processes and is
@@ -42,7 +42,7 @@ use crate::{
 /// rows dropped (the carried body would describe rows the output no longer
 /// has).
 ///
-/// A reindex job opens its input with no tombstone bitmap, so the
+/// An upgrade job opens its input with no tombstone bitmap, so the
 /// `deleted` half is true today. It is kept because the cost is one
 /// compare and the alternative is a silently wrong body the day a caller
 /// does pass one.
@@ -101,7 +101,7 @@ fn carried_doc_count(
     Ok(())
 }
 
-/// A reindex's build, parameterised by the repair the plan chose.
+/// An upgrade's build, parameterised by the repair the plan chose.
 ///
 /// One type rather than two: the two repairs differ in which builder call
 /// produces the terms and whether the stored columns are re-analyzed, and
