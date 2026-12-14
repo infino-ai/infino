@@ -296,6 +296,8 @@ pub(crate) struct RepairsRun {
     pub(crate) rewritten: usize,
     /// Superfiles skipped because another run held them.
     pub(crate) held_by_another_run: usize,
+    /// The first rewrite that failed for any other reason, by superfile.
+    pub(crate) first_failure: Option<(Uuid, CompactionError)>,
 }
 
 /// The repair one superfile gets, resolved against what that file is
@@ -492,10 +494,10 @@ impl Supertable {
             return Ok(0);
         }
         let stale_seal_timeout = Duration::from_millis(opts.compaction.stale_seal_timeout_ms);
-        let ran = self
-            .run_repairs(jobs, stale_seal_timeout)
-            .await
-            .map_err(|(_, e)| OptimizeError::from(e))?;
+        let ran = self.run_repairs(jobs, stale_seal_timeout).await;
+        if let Some((superfile_id, e)) = ran.first_failure {
+            return Err(naming_superfile(superfile_id, OptimizeError::from(e)));
+        }
         if ran.held_by_another_run > 0 {
             warn!(
                 "[supertable optimize] {} superfile(s) to upgrade are sealed by another \
@@ -568,13 +570,14 @@ impl Supertable {
     ///
     /// A superfile another run holds is counted and skipped, and one another
     /// writer already replaced is skipped silently: either way the work is
-    /// still there, or gone, for the next run. Any other failure stops the
-    /// run and names the superfile it was rewriting.
+    /// still there, or gone, for the next run. Any other failure is logged
+    /// with the superfile it was rewriting and the run goes on, so one file
+    /// that cannot be rewritten holds back no other.
     pub(crate) async fn run_repairs(
         &self,
         jobs: Vec<(CompactionJob, Repair)>,
         stale_seal_timeout: Duration,
-    ) -> Result<RepairsRun, (Uuid, CompactionError)> {
+    ) -> RepairsRun {
         // `Layout` is compaction's build with deletions off; `Terms` is
         // this tool's own. Both carry the row set. Built once and shared,
         // because the plan picks between them per superfile.
@@ -607,7 +610,11 @@ impl Supertable {
                 // Another writer replaced this superfile between the plan
                 // and the job. Its staleness went with it.
                 Err(CompactionError::SuperfileNotFound(_)) => continue,
-                Err(e) => return Err((superfile_id, e)),
+                Err(e) => {
+                    warn!(%superfile_id, "[supertable optimize] upgrade of a superfile failed: {e}");
+                    ran.first_failure.get_or_insert((superfile_id, e));
+                    continue;
+                }
             };
             // A job whose inputs another writer had already replaced did no
             // work; counting it would report more rewrites than the table
@@ -624,7 +631,7 @@ impl Supertable {
         if ran.rewritten > 0 {
             self.refresh_term_index_best_effort();
         }
-        Ok(ran)
+        ran
     }
 
     /// Index the superfiles the term index does not list, logging rather
@@ -636,6 +643,18 @@ impl Supertable {
         if let Err(e) = self.refresh_term_index_sync(fold_max_bytes) {
             warn!("[supertable optimize] term-index refresh failed: {e}");
         }
+    }
+}
+
+/// `e` with the superfile whose rewrite failed named in its message.
+fn naming_superfile(superfile_id: Uuid, e: OptimizeError) -> OptimizeError {
+    let name = |s: String| format!("superfile {superfile_id}: {s}");
+    match e {
+        OptimizeError::Build(s) => OptimizeError::Build(name(s)),
+        OptimizeError::Seal(s) => OptimizeError::Seal(name(s)),
+        OptimizeError::Commit(s) => OptimizeError::Commit(name(s)),
+        OptimizeError::Unsupported(s) => OptimizeError::Unsupported(name(s)),
+        other => other,
     }
 }
 

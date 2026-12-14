@@ -92,8 +92,16 @@ impl Supertable {
             }
         }
 
+        // A superfile the upgrade cannot rewrite is reported once the steps
+        // below have run: the table is as readable as before, and gc and the
+        // WAL sweep must not wait on a file that may never be rewritten.
+        let mut upgrade_failure = None;
         if opts.steps.upgrade_format {
-            self.upgrade_format(opts)?;
+            match self.upgrade_format(opts) {
+                Ok(_) => {}
+                Err(OptimizeError::AlreadyRunning) => return Err(OptimizeError::AlreadyRunning),
+                Err(e) => upgrade_failure = Some(e),
+            }
             if phase_timers {
                 tracing::info!(secs = __t.elapsed().as_secs_f64(), "[optphase] upgrade");
                 __t = Instant::now();
@@ -152,6 +160,6 @@ impl Supertable {
                 Err(e) => return Err(OptimizeError::WalGc(e)),
             }
         }
-        Ok(())
+        upgrade_failure.map_or(Ok(()), Err)
     }
 }

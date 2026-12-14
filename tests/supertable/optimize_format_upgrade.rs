@@ -18,8 +18,8 @@ use std::{
 };
 
 use infino::{
-    CompactionSettings, OptimizeOptions, OptimizeStatus, OptimizeSteps, Supertable, connect,
-    storage::StorageProvider, superfile::format::fts::VERSION_CURRENT,
+    CompactionSettings, GcSettings, OptimizeOptions, OptimizeStatus, OptimizeSteps, Supertable,
+    connect, storage::StorageProvider, superfile::format::fts::VERSION_CURRENT,
     test_helpers::fault_storage::FaultStorage,
 };
 
@@ -176,6 +176,50 @@ fn the_status_without_the_upgrade_step_has_nothing_to_upgrade() {
 
     assert_eq!(status.superfiles, FIXTURE_VERSIONS.len(), "{status:?}");
     assert!(status.is_current(), "{status:?}");
+}
+
+/// A superfile the upgrade cannot rewrite fails the optimize by name, after
+/// every other one is upgraded and gc has swept what they replaced.
+#[test]
+fn a_superfile_that_cannot_be_rewritten_holds_back_no_other() {
+    let (dir, table) = open_fixture();
+    let damaged = superfile_paths(dir.path())
+        .into_iter()
+        .next()
+        .expect("a superfile");
+    let name = damaged.file_name().expect("file name").to_string_lossy();
+    let id = table
+        .local_handle()
+        .reader()
+        .expect("reader")
+        .manifest()
+        .get_all_superfiles()
+        .iter()
+        .find(|entry| entry.storage_path().ends_with(name.as_ref()))
+        .expect("the manifest lists the damaged file")
+        .superfile_id
+        .to_string();
+    let len = fs::metadata(&damaged).expect("stat").len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&damaged)
+        .expect("open the superfile")
+        .set_len(len / 2)
+        .expect("cut the superfile short");
+    let opts =
+        OptimizeOptions::default().with_gc(GcSettings::default().with_safety_gap(Duration::ZERO));
+
+    let err = table
+        .optimize(&opts)
+        .expect_err("the damaged superfile fails the optimize");
+
+    assert!(err.to_string().contains(&id), "{err}");
+    assert_eq!(staleness(&table).needing_upgrade, 1);
+    assert_eq!(
+        superfile_paths(dir.path()).len(),
+        FIXTURE_VERSIONS.len(),
+        "gc swept every superfile the upgrade replaced"
+    );
 }
 
 /// After an optimize, the table cannot be told apart from one the current
