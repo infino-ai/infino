@@ -1063,12 +1063,12 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_between_the_walk_and_the_scan_leaves_k_rows() {
+    fn a_delete_between_the_walk_and_the_scan_leaves_the_readers_page() {
         // A delete lands after the walk found its rows and before the scan reads them.
-        //  - The walk's rows are checked against the scan's deletes; one is gone, so the scan
-        //    reads every row.
-        //  - The statement answers the same 10 rows as one run after the delete.
-        // This test pins that a delete between the walk and the scan never shortens the page.
+        //  - The walk and the scan read deletes as of the reader's snapshot, which predates the
+        //    delete: they agree, the walk's rows stand, and the page is the one before it.
+        //  - A reader after the delete answers without the deleted row.
+        // This test pins that a delete between the walk and the scan never changes the page.
         let dir = TempDir::new().expect("tempdir");
         let st = tagged_table(&dir);
         let sql = "SELECT seq FROM supertable WHERE tag = 'kernel' \
@@ -1098,14 +1098,14 @@ mod tests {
             fired.load(Ordering::SeqCst),
             "the walk ran and the delete landed"
         );
+        assert_eq!(got, before, "{sql}");
+        assert!(
+            walk_probe::fallbacks(superfile).is_empty(),
+            "the walk and the scan read the same deletes"
+        );
         let after = seqs(&st.reader().expect("reader").query_sql(sql).expect("sql"));
         assert!(!after.contains(&first), "{after:?}");
-        assert_eq!(got, after, "{sql}");
-        assert_eq!(
-            walk_probe::fallbacks(superfile),
-            vec![WalkFallback::RowDeleted],
-            "the check declined the walk's rows once"
-        );
+        assert_eq!(after.len(), 10, "{sql}");
     }
 
     #[test]

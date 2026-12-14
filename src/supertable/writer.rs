@@ -26069,9 +26069,9 @@ supertable:
         );
     }
 
-    /// An update that fails in its *tombstone* phase — after the append
-    /// phase has landed — hands its lease back too, so recovery can finish
-    /// the WAL from `Appended` on its next pass.
+    /// An update that fails landing its old rows' bits, before its append,
+    /// hands its lease back too, so recovery can finish the WAL from
+    /// `Intent` on its next pass.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_failed_update_hands_back_its_wal_lease() {
         let directory = TempDir::new().expect("tempdir");
@@ -26090,8 +26090,8 @@ supertable:
         writer.commit().expect("commit appends");
 
         // Buffer while storage is healthy, then break every sidecar CAS.
-        // The append phase writes superfile + manifest and is untouched, so
-        // the failure lands in the tombstone phase that follows it.
+        // The old rows' bits land before the append, so the failure stops
+        // the update there.
         writer
             .update(col("title").eq(lit("alpha")), build_title_batch(&["gamma"]))
             .expect("buffer update");
@@ -26125,8 +26125,8 @@ supertable:
         let (doc, _etag) = wal_store.read(wal_ids[0]).await.expect("read wal doc");
         assert_eq!(
             doc.state,
-            WalState::Appended,
-            "the append phase landed; only the tombstone phase is left"
+            WalState::Intent,
+            "the bits never landed, so nothing was appended"
         );
         assert!(
             doc.lease.is_none(),
