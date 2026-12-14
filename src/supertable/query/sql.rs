@@ -1117,31 +1117,38 @@ impl SupertableReader {
         // again, so until then they are counted apart.
         let ruled_out_prunes = Arc::new(OpStatsCollector::default());
         if !ruled_out.is_empty() {
+            // One predicate a superfile may hold sends the whole call to the
+            // statement, so the prunes stop at the first such predicate.
+            let provider = &provider;
+            let none_match = self
+                .block_on(op_stats::attached_to_future(
+                    Some(Arc::clone(&ruled_out_prunes)),
+                    async {
+                        for (_, filters) in &ruled_out {
+                            if !provider.rules_out_every_superfile(filters).await? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok::<_, DataFusionError>(true)
+                    },
+                ))
+                .map_err(QueryError::DataFusion)?;
+            if !none_match {
+                return Ok(None);
+            }
             // The statistics read only the conjuncts that rule superfiles
             // out, so a conjunct beside them (an unknown column, an operand
             // of the wrong type) would go unchecked: a predicate the
             // statement could not plan as a WHERE clause is left to the
-            // statement, which refuses it.
+            // statement, which refuses it. Checked only here, once every
+            // predicate is ruled out, so a count that falls back does not
+            // pay for it.
             let schemas = self.sql_schemas();
             let state = self.sql_session_context()?.state();
             if !ruled_out
                 .iter()
                 .all(|(at, _)| analyzes_as_predicate(&predicates[*at], schemas.scan(), &state))
             {
-                return Ok(None);
-            }
-            let provider = &provider;
-            let none_match = self
-                .block_on(op_stats::attached_to_future(
-                    Some(Arc::clone(&ruled_out_prunes)),
-                    try_join_all(
-                        ruled_out
-                            .iter()
-                            .map(|(_, filters)| provider.rules_out_every_superfile(filters)),
-                    ),
-                ))
-                .map_err(QueryError::DataFusion)?;
-            if none_match.contains(&false) {
                 return Ok(None);
             }
             for (at, _) in &ruled_out {

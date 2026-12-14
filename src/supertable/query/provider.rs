@@ -1205,10 +1205,6 @@ impl SupertableProvider {
             .clone()
     }
 
-    // Lower `filters` to prune leaves and select the superfiles that
-    // survive the two-tier prune — per-part aggregates (ManifestPartEntry)
-    // first, then per-superfile stats (SuperfileEntry).
-    //
     /// Whether `filters` rule out every superfile of the snapshot by the
     /// manifest's statistics, so that no row holds them. Reads statistics
     /// only, as [`Self::select_survivors`] does. The prune is metered apart
@@ -1229,6 +1225,10 @@ impl SupertableProvider {
         Ok(true)
     }
 
+    // Lower `filters` to prune leaves and select the superfiles that
+    // survive the two-tier prune — per-part aggregates (ManifestPartEntry)
+    // first, then per-superfile stats (SuperfileEntry).
+    //
     // Pure manifest work: reads stats only, opens no superfile. Returns the
     // survivor entries; `scan` is what opens and reads them.
     async fn select_survivors(&self, filters: &[Expr]) -> DfResult<Vec<Arc<SuperfileEntry>>> {
