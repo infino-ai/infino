@@ -1398,6 +1398,29 @@ impl Supertable {
         Ok(())
     }
 
+    /// Finish the updates and deletes of the writers a fence takeover just
+    /// replaced, best-effort. Their plans are fenced off from here on, so the
+    /// sweep settles them without waiting for their leases to expire: an
+    /// update whose new rows were already published has its old rows
+    /// retired, and a plan that published nothing is dropped. Without this a
+    /// writer killed between an update's two steps leaves the old rows
+    /// beside the new ones until a later open of the table, since an open
+    /// right after the crash finds the dead writer's lease still live.
+    /// Reads the statistics first when this handle opened without them, as
+    /// finishing an update needs them; that read runs the sweep itself.
+    pub(crate) fn finish_replaced_writers_mutations(&self) {
+        if self.inner.options.storage.is_none() {
+            return;
+        }
+        if !self.statistics_loaded() {
+            if let Err(e) = self.load_statistics() {
+                warn!(error = %e, "reading statistics to finish replaced writers' updates failed (best-effort)");
+            }
+            return;
+        }
+        self.block_on_query(self.recover_unfinished());
+    }
+
     /// Finish the updates a crashed writer left, best-effort: a failure leaves them to the next
     /// sweep.
     async fn recover_unfinished(&self) {

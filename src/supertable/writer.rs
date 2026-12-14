@@ -1285,13 +1285,47 @@ impl Supertable {
         token: Option<IdempotencyToken<'_>>,
     ) -> Result<(), InfinoError> {
         let rows = staged.iter().map(StagedAppend::rows).sum();
-        let mut w = self
-            .acquire_writer(SlotKind::Shared)
-            .map_err(|e| InfinoError::from(e).with_context("commit_staged", None))?;
-        w.set_idempotency_token(token, rows)
-            .map_err(|e| InfinoError::from(e).with_context("commit_staged", None))?;
-        w.commit_staged(staged)
-            .map_err(|e| InfinoError::from(e).with_context("commit_staged", None))
+        // A fence of an epoch above the one the table holds for its scope
+        // takes the scope over from the writer before it.
+        let takes_over = token.as_ref().is_some_and(|t| self.takes_fence_over(t));
+        {
+            let mut w = self
+                .acquire_writer(SlotKind::Shared)
+                .map_err(|e| InfinoError::from(e).with_context("commit_staged", None))?;
+            w.set_idempotency_token(token, rows)
+                .map_err(|e| InfinoError::from(e).with_context("commit_staged", None))?;
+            w.commit_staged(staged)
+                .map_err(|e| InfinoError::from(e).with_context("commit_staged", None))?;
+        }
+        if takes_over {
+            // The writer released its slot first: finishing an update takes
+            // a mutation slot of its own.
+            self.finish_replaced_writers_mutations();
+        }
+        Ok(())
+    }
+
+    /// Whether committing `token` takes its fence scope over: it is a fence
+    /// whose epoch is above the epoch this handle's snapshot holds for the
+    /// scope, or the snapshot holds none. A stale snapshot can only make
+    /// this true when the scope was already taken over, which costs one
+    /// sweep that finds nothing to do.
+    fn takes_fence_over(&self, token: &IdempotencyToken<'_>) -> bool {
+        match *token {
+            // `check_fence` refuses when the table holds a later epoch than
+            // the one asked about, so asking about the epoch below this one
+            // passes exactly when the table holds no later or equal epoch.
+            IdempotencyToken::Fence { scope, epoch, .. } => {
+                epoch > 0
+                    && self
+                        .inner()
+                        .manifest
+                        .load()
+                        .check_fence(scope, epoch - 1)
+                        .is_ok()
+            }
+            IdempotencyToken::Key(_) | IdempotencyToken::Sequence { .. } => false,
+        }
     }
 
     /// [`Self::append`], naming the source the rows came from.

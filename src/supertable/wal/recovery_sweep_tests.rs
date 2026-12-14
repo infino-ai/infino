@@ -54,6 +54,16 @@ const NEW_EPOCH: u32 = 2;
 const PLAN_SEQ: u32 = 7;
 const BARRIER_SEQ: u32 = 0;
 const LATER_SEQ: u32 = 8;
+/// The lease owner a killed writer leaves on its plan, and how far ahead its
+/// lease still runs: past the end of the test, as a lease a node held when it
+/// was killed a few seconds ago.
+const DEAD_OWNER: i128 = 0xDEAD_0001;
+const LIVE_LEASE_SECS: i64 = 120;
+/// Prefix of the superfile objects an update's append phase writes: faulting
+/// its puts stops the update before it publishes anything.
+const DATA_PREFIX: &str = "data/";
+/// The title a replaced writer's unpublished update would have written.
+const STALE_TITLE: &str = "stale";
 /// WAL ids of the seeded plans.
 const STALE_WAL_ID: i128 = 0x5EED_0001;
 const LIVE_WAL_ID: i128 = 0x5EED_0002;
@@ -437,6 +447,174 @@ async fn the_sweep_finishes_a_delete_its_own_writer_committed_past() {
         sql_row_count(&st, ALL_ROWS),
         HANDOVER_TITLES.len() - 1,
         "the delete is applied"
+    );
+}
+
+/// A writer killed between an update's two steps leaves its new row appended,
+/// its old row not yet retired, and its lease live. A writer that takes the
+/// scope over at a later epoch finishes that update as its takeover commits,
+/// without waiting for the lease to expire and without a reopen. Before, only
+/// a later open finished it, so both versions of the row stayed visible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_finishes_the_replaced_writers_half_done_update() {
+    let dir = TempDir::new().expect("tempdir");
+    let local: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let faults = FaultStorage::wrap(local);
+    let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+    let opts = || default_supertable_options().with_storage(Arc::clone(&storage));
+    let fence = |epoch, seq| {
+        Some(IdempotencyToken::Fence {
+            scope: HANDOVER_SCOPE,
+            epoch,
+            seq,
+        })
+    };
+
+    let old = Supertable::create(opts()).expect("create");
+    let mut w = old.writer().expect("writer");
+    w.append(&build_title_batch(&SEEDED_TITLES))
+        .expect("append");
+    w.commit().expect("commit appends");
+    drop(w);
+    old.commit_staged_idempotent(&[], fence(OLD_EPOCH, BARRIER_SEQ))
+        .expect("the old writer takes the scope");
+    faults.fail_with(
+        FaultKind::Precondition,
+        FaultOp::PutIfMatch,
+        TOMBSTONES_SUFFIX,
+        SIDECAR_FAULTS,
+    );
+    old.update_idempotent(
+        col("title").eq(lit(SEEDED_TITLES[0])),
+        &build_title_batch(&["gamma"]),
+        fence(OLD_EPOCH, PLAN_SEQ),
+    )
+    .expect_err("a tombstone that never lands fails the update after its append");
+    faults.clear();
+
+    // The writer hands its lease back as the update fails; a killed node
+    // cannot. Put back the live lease of an owner that is gone.
+    let ws = WalStore::new(Arc::clone(&storage));
+    let wal_ids = ws.list_wal_ids().await.expect("list");
+    assert_eq!(wal_ids.len(), 1);
+    let (doc, etag) = ws.read(wal_ids[0]).await.expect("read wal");
+    assert_eq!(doc.state, WalState::Appended);
+    let now = Utc::now();
+    let held = WalStateDoc {
+        lease: Some(Lease {
+            owner: SupertableHandleId(DEAD_OWNER),
+            acquired_at: now,
+            expires_at: now + chrono::Duration::seconds(LIVE_LEASE_SECS),
+        }),
+        ..doc
+    };
+    ws.update_with_etag(wal_ids[0], &etag, &held)
+        .await
+        .expect("a live lease of a dead owner");
+
+    let new = Supertable::open(opts()).expect("open");
+    assert_eq!(
+        sql_row_count(&new, ALL_ROWS),
+        SEEDED_TITLES.len() + 1,
+        "the open's sweep leaves the update to its live lease"
+    );
+    new.commit_staged_idempotent(&[], fence(NEW_EPOCH, BARRIER_SEQ))
+        .expect("the new writer takes the scope over");
+    assert_eq!(
+        sql_row_count(&new, ALL_ROWS),
+        SEEDED_TITLES.len(),
+        "the takeover retired the old row: one version of the updated row"
+    );
+    let (doc, _) = ws.read(wal_ids[0]).await.expect("read wal");
+    assert_eq!(doc.state, WalState::Complete);
+}
+
+/// A writer killed while an update's new rows were still unpublished leaves
+/// its plan in `Intent`, with its payload and a live lease. The writer that
+/// takes the scope over at a later epoch drops that plan at its takeover: it
+/// is never rolled forward, so its stale rows cannot land over what the new
+/// writer writes after. A later open of the table, after any lease would have
+/// expired, does not bring them back either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_drops_the_replaced_writers_unpublished_update() {
+    let dir = TempDir::new().expect("tempdir");
+    let local: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let faults = FaultStorage::wrap(local);
+    let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+    let opts = || default_supertable_options().with_storage(Arc::clone(&storage));
+    let fence = |epoch, seq| {
+        Some(IdempotencyToken::Fence {
+            scope: HANDOVER_SCOPE,
+            epoch,
+            seq,
+        })
+    };
+
+    let old = Supertable::create(opts()).expect("create");
+    let mut w = old.writer().expect("writer");
+    w.append(&build_title_batch(&SEEDED_TITLES))
+        .expect("append");
+    w.commit().expect("commit appends");
+    drop(w);
+    old.commit_staged_idempotent(&[], fence(OLD_EPOCH, BARRIER_SEQ))
+        .expect("the old writer takes the scope");
+    faults.fail(FaultOp::PutAtomic, DATA_PREFIX, SIDECAR_FAULTS);
+    old.update_idempotent(
+        col("title").eq(lit(SEEDED_TITLES[0])),
+        &build_title_batch(&[STALE_TITLE]),
+        fence(OLD_EPOCH, PLAN_SEQ),
+    )
+    .expect_err("a superfile that never lands fails the update before it publishes");
+    faults.clear();
+
+    let ws = WalStore::new(Arc::clone(&storage));
+    let wal_ids = ws.list_wal_ids().await.expect("list");
+    assert_eq!(wal_ids.len(), 1);
+    let (doc, etag) = ws.read(wal_ids[0]).await.expect("read wal");
+    assert_eq!(doc.state, WalState::Intent);
+    let now = Utc::now();
+    let held = WalStateDoc {
+        lease: Some(Lease {
+            owner: SupertableHandleId(DEAD_OWNER),
+            acquired_at: now,
+            expires_at: now + chrono::Duration::seconds(LIVE_LEASE_SECS),
+        }),
+        ..doc
+    };
+    ws.update_with_etag(wal_ids[0], &etag, &held)
+        .await
+        .expect("a live lease of a dead owner");
+
+    let new = Supertable::open(opts()).expect("open");
+    new.commit_staged_idempotent(&[], fence(NEW_EPOCH, BARRIER_SEQ))
+        .expect("the new writer takes the scope over");
+    assert!(
+        ws.read(wal_ids[0]).await.is_err(),
+        "the takeover dropped the replaced writer's unpublished plan"
+    );
+    // The new writer's own later write to the same id.
+    new.delete_idempotent(
+        col("title").eq(lit(SEEDED_TITLES[0])),
+        fence(NEW_EPOCH, LATER_SEQ),
+    )
+    .expect("the new writer deletes the row");
+    drop(new);
+
+    let later = Supertable::open(opts()).expect("a later open, as another node's");
+    assert_eq!(
+        sql_row_count(&later, ALL_ROWS),
+        SEEDED_TITLES.len() - 1,
+        "only the new writer's changes: the deleted row stays deleted"
+    );
+    assert_eq!(
+        sql_row_count(
+            &later,
+            &format!("SELECT title FROM supertable WHERE title = '{STALE_TITLE}'")
+        ),
+        0,
+        "the replaced writer's stale row never lands"
     );
 }
 
