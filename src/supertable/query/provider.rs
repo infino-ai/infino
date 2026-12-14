@@ -103,7 +103,7 @@ use datafusion::{
 };
 use futures::{
     FutureExt,
-    future::{BoxFuture, try_join_all},
+    future::{BoxFuture, join_all, try_join_all},
 };
 use object_store::ObjectStore as OsObjectStore;
 use parquet::{
@@ -2666,17 +2666,52 @@ impl SupertableProvider {
                 "{what} from the postings over a filter the scan does not answer"
             )));
         };
-        let survivors = self.select_survivors(filters).await?;
+        // A file's open depends on neither the selection nor the term index's lookups, while the
+        // selection itself reads the term index. On a table of at most a fan-out's files, every
+        // listed file is opened while the selection runs, and the ones it keeps stay open: on a
+        // cold table that is one round trip to the store instead of two. A file it drops was
+        // opened for nothing, which a table that small can afford; a larger one opens only what
+        // the selection keeps.
+        let in_flight = self.manifest.options.superfiles_in_flight.max(1);
+        let listed: Vec<Arc<SuperfileEntry>> = self
+            .manifest
+            .resident_superfiles()
+            .filter(|all| all.len() <= in_flight)
+            .map(|all| all.to_vec())
+            .unwrap_or_default();
+        let (survivors, mut opened) = tokio::try_join!(
+            self.select_survivors(filters),
+            join_all(listed.iter().map(|entry| async move {
+                // An open that fails here is retried, and reported, when the file is reached.
+                let reader = self.scan_reader(entry).await.ok()?;
+                Some((entry.superfile_id, reader))
+            }))
+            .map(|opened| Ok(opened.into_iter().flatten().collect::<HashMap<_, _>>())),
+        )?;
+        let kept: HashSet<Uuid> = survivors.iter().map(|entry| entry.superfile_id).collect();
+        opened.retain(|id, _| kept.contains(id));
         let now = Instant::now();
-        self.prefetch_tombstones(&survivors, now).await;
         let terms = check.whole_terms();
         let (beside, after): (Vec<_>, Vec<_>) = also
             .into_iter()
             .partition(|(column, _)| !terms.iter().any(|(own, _)| own == column));
         let beside_columns: Vec<String> = beside.iter().map(|(column, _)| column.clone()).collect();
-        let mut locations = self
-            .located_terms(terms.into_iter().chain(beside).collect(), &survivors)
-            .await?;
+        // The files' deletes, the term index's lookups and the opens of the files read first
+        // depend on none of each other: on a cold table each is a round trip to the store, taken
+        // at once rather than one after another. A file's postings follow its open and the
+        // lookups, a round later.
+        let first = survivors
+            .iter()
+            .filter(|entry| !opened.contains_key(&entry.superfile_id))
+            .take(in_flight);
+        let (mut locations, first_opened, ()) = tokio::try_join!(
+            self.located_terms(terms.into_iter().chain(beside).collect(), &survivors),
+            try_join_all(first.map(|entry| async move {
+                Ok::<_, DataFusionError>((entry.superfile_id, self.scan_reader(entry).await?))
+            })),
+            self.prefetch_tombstones(&survivors, now)
+                .map(Ok::<_, DataFusionError>),
+        )?;
         let mut also_locations: PlanLocations = beside_columns
             .iter()
             .filter_map(|column| locations.remove_entry(column))
@@ -2690,6 +2725,7 @@ impl SupertableProvider {
                 survivors,
                 locations,
                 now,
+                opened: opened.into_iter().chain(first_opened).collect(),
             },
             also_locations,
         ))
@@ -2708,7 +2744,10 @@ impl SupertableProvider {
         entry: &Arc<SuperfileEntry>,
         batch_size: usize,
     ) -> DfResult<(Arc<SuperfileReader>, Selected)> {
-        let reader = self.scan_reader(entry).await?;
+        let reader = match plan.opened.get(&entry.superfile_id) {
+            Some(reader) => Arc::clone(reader),
+            None => self.scan_reader(entry).await?,
+        };
         let tombstones = self.deleted_rows(entry.superfile_id, plan.now)?;
         let space = match reader.has_doc_map()
             && tombstones.is_empty()
@@ -4452,6 +4491,9 @@ struct ExactPlan {
     locations: PlanLocations,
     /// The one instant every file's deletes are read at.
     now: Instant,
+    /// The first survivors' readers, opened while the term index was read, by superfile; the
+    /// rest are opened as they are reached.
+    opened: HashMap<Uuid, Arc<SuperfileReader>>,
 }
 
 /// A `WHERE`'s conjuncts as the scan reads them (see
