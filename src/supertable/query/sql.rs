@@ -1628,7 +1628,7 @@ mod tests {
     };
     use arrow_schema::{DataType, Field, IntervalUnit, Schema, SchemaRef};
     use datafusion::{
-        common::ScalarValue,
+        common::{DFSchema, ScalarValue},
         datasource::MemTable,
         prelude::{Expr, SessionContext, cast, col, lit},
     };
@@ -2483,6 +2483,129 @@ mod tests {
                 vec![0],
                 "{predicate}"
             );
+        }
+    }
+
+    /// Superfiles of the differential test's table, one commit each.
+    const DIFFERENTIAL_SUPERFILES: i64 = 4;
+    /// Rows per superfile of the differential test's table; `rating` runs
+    /// over `0..DIFFERENTIAL_SUPERFILES * DIFFERENTIAL_ROWS`.
+    const DIFFERENTIAL_ROWS: i64 = 25;
+
+    /// Predicates whose literals are not yet coerced to the column type, as
+    /// a caller writes them: the statistics prune them before the analyzer
+    /// casts anything, so each must count and select exactly what DataFusion
+    /// does over the same rows, or fail where it fails. Most rule out every
+    /// superfile; the rest keep some, so both paths are compared.
+    const PRE_COERCION_SHAPES: &[&str] = &[
+        // A float literal against an integer column.
+        "rating > 1000.5",
+        "rating > 99.5",
+        "rating >= 99.0",
+        "rating = 5.5",
+        "rating = 5.0",
+        "rating < -0.5",
+        // A string literal against an integer column.
+        "rating = '5'",
+        "rating = '1000'",
+        "rating > '1000'",
+        "rating = 'abc'",
+        "rating > 1000 AND rating = 'abc'",
+        // Mixed and NULL-holding IN lists.
+        "rating IN (5, '7')",
+        "rating IN (1000, '2000')",
+        "rating IN (5.5, 1000)",
+        "rating IN (1000, NULL)",
+        "rating NOT IN (1000, NULL)",
+        "rating NOT IN (1000, 2000)",
+        // OR TRUE, NOT, BETWEEN, IS NULL.
+        "rating > 1000 OR TRUE",
+        "rating > 1000 OR rating < -1",
+        "NOT (rating < 1000)",
+        "rating BETWEEN 1000 AND 2000",
+        "rating BETWEEN 1000.5 AND 2000",
+        "rating IS NULL",
+        "rating > 1000 AND rating IS NOT NULL",
+        // LIKE on a full-text column, alone and beside a ruled-out bound.
+        "title LIKE 'zzz%'",
+        "title LIKE 'row 1%'",
+        "rating > 1000 AND title LIKE 'row%'",
+        "title LIKE 'zzz%' OR rating = 5",
+        // A cast of the column the statistics do not read.
+        "CAST(rating AS VARCHAR) = '5'",
+    ];
+
+    /// The shortcuts for a predicate no superfile holds (the zero count of
+    /// `count_where` and the plan of no rows) agree with DataFusion over the
+    /// same rows in a plain in-memory table, for every pre-coercion shape:
+    /// the same count and rows, or an error on both.
+    #[test]
+    fn ruled_out_shortcuts_match_datafusion_on_pre_coercion_shapes() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("rating", DataType::Int64, false),
+            Field::new("title", DataType::LargeUtf8, false),
+        ]));
+        let options =
+            SupertableOptions::new(Arc::clone(&schema), vec![FtsConfig::new("title")], vec![])
+                .expect("options")
+                .with_writer_pool(one_superfile_per_commit_pool());
+        let table = Supertable::create(options).expect("create");
+        let mut batches = Vec::new();
+        for superfile in 0..DIFFERENTIAL_SUPERFILES {
+            let ratings: Vec<i64> = (superfile * DIFFERENTIAL_ROWS..)
+                .take(DIFFERENTIAL_ROWS as usize)
+                .collect();
+            let titles: Vec<String> = ratings.iter().map(|r| format!("row {r}")).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ratings)),
+                    Arc::new(LargeStringArray::from(titles)),
+                ],
+            )
+            .expect("batch");
+            let mut writer = table.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+            batches.push(batch);
+        }
+        let reader = table.reader().expect("reader");
+        assert_eq!(reader.n_superfiles() as i64, DIFFERENTIAL_SUPERFILES);
+        let oracle = memtable_oracle(Arc::clone(&schema), batches);
+        let df_schema = DFSchema::try_from(schema.as_ref().clone()).expect("df schema");
+        let rt = Runtime::new().expect("runtime");
+        let oracle_rows = |sql: &str| {
+            rt.block_on(async { oracle.sql(sql).await?.collect().await })
+                .map(|batches| rendered_rows(&batches))
+        };
+        for shape in PRE_COERCION_SHAPES {
+            let count_sql = format!("SELECT COUNT(*) FROM supertable WHERE {shape}");
+            let select_sql = format!("SELECT rating, title FROM supertable WHERE {shape}");
+            let predicate = oracle.parse_sql_expr(shape, &df_schema).expect("parse");
+            let counted = reader.count_where(from_ref(&predicate));
+            match oracle_rows(&count_sql) {
+                Ok(expected) => {
+                    let expected: u64 = expected[0].parse().expect("count");
+                    assert_eq!(counted.expect("count_where"), vec![expected], "{shape}");
+                    assert_eq!(
+                        rendered_rows(&reader.query_sql(&count_sql).expect("count")),
+                        vec![expected.to_string()],
+                        "{count_sql}"
+                    );
+                }
+                Err(_) => {
+                    assert!(counted.is_err(), "count_where refuses {shape}");
+                    assert!(reader.query_sql(&count_sql).is_err(), "{count_sql}");
+                }
+            }
+            match oracle_rows(&select_sql) {
+                Ok(expected) => assert_eq!(
+                    rendered_rows(&reader.query_sql(&select_sql).expect("select")),
+                    expected,
+                    "{select_sql}"
+                ),
+                Err(_) => assert!(reader.query_sql(&select_sql).is_err(), "{select_sql}"),
+            }
         }
     }
 
