@@ -2543,4 +2543,284 @@ mod tests {
             bodies_kept(|n| mapped_tag(n) == "red" && (lo..=hi).contains(&(n as i64))),
         );
     }
+
+    /// Rows of the count fixtures: past the reorder threshold once merged.
+    const COUNTED_ROWS: usize = 4_800;
+    /// Rows in each commit of the count fixtures.
+    const COUNTED_PER_COMMIT: usize = 80;
+    /// Rows the count fixtures' deletes remove.
+    const COUNTED_DELETED: [usize; 3] = [7, 1_001, 4_000];
+
+    /// Row `n`'s `body` in the count fixtures: an id word, a word every row holds, two words many
+    /// rows share and, on every seventh row, a line the word patterns read (with words cut by
+    /// the tokenizer, whose rows the patterns leave doubtful). Every eleventh row's is NULL.
+    fn counted_body(n: usize) -> Option<String> {
+        if n % 11 == 10 {
+            return None;
+        }
+        let cut = crate::superfile::fts::tokenize::MAX_TOKEN_CHARS;
+        let lines = [
+            "Charge failed for order".to_owned(),
+            "recharge ok".to_owned(),
+            "send_charge timeout".to_owned(),
+            "CHARGING card".to_owned(),
+            "connection refused".to_owned(),
+            "\u{130}nfo x".to_owned(),
+            format!("{}charge after the cut", "x".repeat(cut)),
+            format!("{}charge across the cut", "x".repeat(cut - 3)),
+            // Cut two characters before its end: only the text shows the word ends in `tion`.
+            format!("{}tion across the cut", "x".repeat(cut - 2)),
+        ];
+        let line = match n % 7 {
+            0 => format!(" {}", lines[(n / 7) % lines.len()]),
+            _ => String::new(),
+        };
+        Some(format!("uq{n} shared t{} t{}{line}", n % 37, n % 53))
+    }
+
+    /// Row `n`'s `svc`: four values, one of them empty, and NULL.
+    fn counted_svc(n: usize) -> Option<&'static str> {
+        [Some("web"), Some("api"), Some(""), Some("db"), None][n % 5]
+    }
+
+    /// Row `n`'s `lvl`: three values, never NULL.
+    fn counted_lvl(n: usize) -> &'static str {
+        ["INFO", "WARN", "ERROR"][n % 3]
+    }
+
+    /// The count fixture: `body` split by non-alphanumerics with positions, `svc` and `lvl`
+    /// keyword-indexed, `n` range-indexed. Merged (`merge`) into one superfile that reorders its
+    /// documents and reopened cold behind a lazily filled disk cache, or left as one row-ordered
+    /// superfile per commit, which no doc-id map numbers apart from its rows.
+    fn counted_table(merge: bool) -> (Supertable, TempDir, TempDir) {
+        use crate::superfile::fts::analysis::Analyzer;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("body", DataType::LargeUtf8, true),
+            Field::new("svc", DataType::LargeUtf8, true),
+            Field::new("lvl", DataType::LargeUtf8, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let storage_dir = TempDir::new().expect("storage tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let options = || {
+            let pool = Arc::new(
+                ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .expect("pool"),
+            );
+            SupertableOptions::new(
+                Arc::clone(&schema),
+                vec![
+                    FtsConfig::new("body")
+                        .analyzer(Analyzer::SplitByNonAlpha)
+                        .positions(true),
+                    FtsConfig::new("svc").analyzer(Analyzer::Keyword),
+                    FtsConfig::new("lvl").analyzer(Analyzer::Keyword),
+                ],
+                vec![],
+            )
+            .expect("valid options")
+            .with_range_indexes(&["n".to_owned()])
+            .with_writer_pool(pool)
+            .with_storage(Arc::clone(&storage))
+        };
+        {
+            let table = Supertable::create(options()).expect("create");
+            for start in (0..COUNTED_ROWS).step_by(COUNTED_PER_COMMIT) {
+                let rows = start..start + COUNTED_PER_COMMIT;
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(LargeStringArray::from(
+                            rows.clone().map(counted_body).collect::<Vec<_>>(),
+                        )),
+                        Arc::new(LargeStringArray::from(
+                            rows.clone().map(counted_svc).collect::<Vec<_>>(),
+                        )),
+                        Arc::new(LargeStringArray::from(
+                            rows.clone().map(counted_lvl).collect::<Vec<_>>(),
+                        )),
+                        Arc::new(Int64Array::from(rows.map(|n| n as i64).collect::<Vec<_>>())),
+                    ],
+                )
+                .expect("batch");
+                let mut w = table.writer().expect("writer");
+                w.append(&batch).expect("append");
+                w.commit().expect("commit");
+            }
+            if merge {
+                table
+                    .optimize(&OptimizeOptions::compact(CompactionSettings {
+                        target_superfile_size_mb: MAPPED_TARGET_MB,
+                        min_fill_percent: 1,
+                        ..CompactionSettings::default()
+                    }))
+                    .expect("optimize");
+            }
+        }
+        let cache_dir = TempDir::new().expect("cache tempdir");
+        let cache = lazy_foreground_disk_cache(Arc::clone(&storage), cache_dir.path());
+        let table = Supertable::open(options().with_disk_cache(cache)).expect("open");
+        (table, storage_dir, cache_dir)
+    }
+
+    /// The count `WHERE`s: terms under `OR` and `AND`, a negated term inside the query and a
+    /// `NOT` beside it, a phrase, word patterns (with doubtful rows), keyword equalities beside
+    /// terms (the empty value among them), a range every row holds and one cutting the file, a
+    /// term no row holds, and a `NOT` beside another column's conjunct, which rows with a NULL
+    /// body pass (`NOT NULL` is unknown) and the row filter answers.
+    const COUNTED_WHERES: [&str; 15] = [
+        "text_match(body, 'shared')",
+        "text_match(body, 't1')",
+        "text_match(body, 't1 t2', 'and')",
+        "text_match(body, 't1 t2')",
+        "text_match(body, 'shared -t1')",
+        "text_match(body, '\"shared t1\"')",
+        "text_match(body, 'shared') AND NOT text_match(body, 't1')",
+        "regexp_like(lower(body), '(^|[^a-z0-9])charg')",
+        "regexp_like(lower(body), 'tion([^a-z0-9]|$)')",
+        "svc = 'web' AND text_match(body, 't1')",
+        "svc = '' AND text_match(body, 'shared')",
+        "text_match(body, 't1') AND n BETWEEN 0 AND 100000000",
+        "text_match(body, 't1') AND n BETWEEN 1000 AND 1999",
+        "text_match(body, 'nosuchword')",
+        "svc = 'web' AND NOT text_match(body, 't1')",
+    ];
+
+    /// How many of the [`COUNTED_WHERES`], from the first, a count answers in blob ids on the
+    /// merged fixture, so with no doc-id map: those before the range cutting the file.
+    const COUNTED_IN_BLOB_IDS: usize = 12;
+
+    /// The rows of `sql`, formatted, for comparing two tables' answers.
+    fn answer_of(reader: &SupertableReader, sql: &str) -> String {
+        let batches = reader.query_sql(sql).expect("sql");
+        arrow::util::pretty::pretty_format_batches(&batches)
+            .expect("format")
+            .to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_count_on_a_reordered_file_counts_postings_without_the_doc_id_map() {
+        // The count fixture merged into one reordered superfile, beside the same rows in
+        // row-ordered superfiles, counted under each of `COUNTED_WHERES`:
+        // - the reordered file's count equals the row-ordered table's, which counts in rows;
+        // - the doubtful rows of the word patterns are checked, and counted only where the text
+        //   holds a match (a word cut before its `tion` is, the cut `charge` words are not);
+        // - every count but the one whose range cuts the file reads no doc-id map;
+        // - after deletes, the counts still agree, the deleted rows left out.
+        // This test pins that counting in blob ids gives the rows' answer and needs no map.
+        let (merged, _merged_storage, _merged_cache) = counted_table(true);
+        let (plain, _plain_storage, _plain_cache) = counted_table(false);
+        let file = the_superfile_reader(&merged).await;
+        let fts = file.fts().expect("fts");
+        assert!(
+            fts.has_doc_map(),
+            "the merge must reorder for this test to mean anything"
+        );
+        let count = |st: &Supertable, filter: &str| -> String {
+            answer_of(
+                &st.reader().expect("reader"),
+                &format!("SELECT count(*) AS n FROM supertable WHERE {filter}"),
+            )
+        };
+        for (at, filter) in COUNTED_WHERES.iter().enumerate() {
+            assert_eq!(count(&merged, filter), count(&plain, filter), "{filter}");
+            if at < COUNTED_IN_BLOB_IDS {
+                assert!(
+                    !fts.doc_map_is_read(),
+                    "the count under {filter} read the doc-id map"
+                );
+            }
+        }
+        // Spot checks against the generator, so both tables are not wrong the same way.
+        let ones = (0..COUNTED_ROWS)
+            .filter(|n| n % 11 != 10 && (n % 37 == 1 || n % 53 == 1))
+            .count();
+        assert!(count(&merged, "text_match(body, 't1')").contains(&ones.to_string()));
+        for st in [&merged, &plain] {
+            for n in COUNTED_DELETED {
+                st.delete(col("body").eq(lit(counted_body(n).expect("a deleted row has a body"))))
+                    .expect("delete");
+            }
+        }
+        for filter in COUNTED_WHERES {
+            assert_eq!(
+                count(&merged, filter),
+                count(&plain, filter),
+                "{filter} after deletes"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_grouped_count_on_a_reordered_file_groups_postings() {
+        // The count fixture, reordered and row-ordered as above, grouped by `svc` (with NULL and
+        // the empty value), by `lvl`, and by both, under each of `COUNTED_WHERES`:
+        // - the groups and their counts equal the row-ordered table's;
+        // - grouped by `lvl` alone, which every row holds a value of, no doc-id map is read for
+        //   a filter answered in blob ids;
+        // - after deletes, the groups still agree, and no group counts zero rows.
+        // This test pins that a grouped count in blob ids gives the rows' answer.
+        let (merged, _merged_storage, _merged_cache) = counted_table(true);
+        let (plain, _plain_storage, _plain_cache) = counted_table(false);
+        let file = the_superfile_reader(&merged).await;
+        let fts = file.fts().expect("fts");
+        assert!(fts.has_doc_map(), "the merge must reorder");
+        let grouped = |st: &Supertable, keys: &str, filter: &str| -> String {
+            answer_of(
+                &st.reader().expect("reader"),
+                &format!(
+                    "SELECT {keys}, count(*) AS c FROM supertable WHERE {filter} \
+                     GROUP BY {keys} ORDER BY {keys} NULLS FIRST"
+                ),
+            )
+        };
+        for filter in &COUNTED_WHERES[..COUNTED_IN_BLOB_IDS] {
+            assert_eq!(
+                grouped(&merged, "lvl", filter),
+                grouped(&plain, "lvl", filter),
+                "{filter}"
+            );
+            assert!(
+                !fts.doc_map_is_read(),
+                "grouping {filter} by lvl read the doc-id map"
+            );
+        }
+        for keys in ["svc", "lvl", "svc, lvl"] {
+            for filter in COUNTED_WHERES {
+                assert_eq!(
+                    grouped(&merged, keys, filter),
+                    grouped(&plain, keys, filter),
+                    "{keys} under {filter}"
+                );
+            }
+        }
+        // After the deletes, `uq7` names only a deleted row: its group must not show as zero.
+        for st in [&merged, &plain] {
+            for n in COUNTED_DELETED {
+                st.delete(col("body").eq(lit(counted_body(n).expect("a deleted row has a body"))))
+                    .expect("delete");
+            }
+        }
+        for keys in ["svc", "svc, lvl"] {
+            for filter in COUNTED_WHERES {
+                let answer = grouped(&merged, keys, filter);
+                assert_eq!(
+                    answer,
+                    grouped(&plain, keys, filter),
+                    "{keys} under {filter}"
+                );
+                assert!(
+                    !answer.contains("| 0 |"),
+                    "a zero group under {filter}: {answer}"
+                );
+            }
+        }
+        assert_eq!(
+            grouped(&merged, "svc", "text_match(body, 'uq7')"),
+            grouped(&plain, "svc", "text_match(body, 'uq7')"),
+        );
+    }
 }

@@ -264,6 +264,23 @@ impl FtsReader {
         prefetched: Option<&FetchedTermMemo>,
         pool: Option<&ThreadPool>,
     ) -> Result<(Vec<RowId>, MatchWork), FtsError> {
+        let (docs, work) = self
+            .atoms_match_blob_ids_prefetched(column, terms, phrases, mode, prefetched, pool)
+            .await?;
+        Ok((self.ids_to_rows_async(docs).await?, work))
+    }
+
+    /// [`Self::atoms_match_ids_prefetched`] in blob ids, ascending, without reading the doc-id
+    /// map.
+    pub(crate) async fn atoms_match_blob_ids_prefetched(
+        &self,
+        column: &str,
+        terms: &[&str],
+        phrases: &[Phrase<String>],
+        mode: BoolMode,
+        prefetched: Option<&FetchedTermMemo>,
+        pool: Option<&ThreadPool>,
+    ) -> Result<(Vec<FtsDocId>, MatchWork), FtsError> {
         let column_id = self.resolve_column_id(column)?;
         // Unranked: built to match, so no global idf and no norms; the
         // column's length array is never read.
@@ -297,8 +314,7 @@ impl FtsReader {
         })
         .await?;
         work.kernel_cpu_ns = walk_ns;
-        let docs = walk?;
-        Ok((self.ids_to_rows_async(docs).await?, work))
+        Ok((walk?, work))
     }
 
     /// Phrase-aware unranked match **count** — the atoms sibling of

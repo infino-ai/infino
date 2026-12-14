@@ -4099,6 +4099,7 @@ mod tests {
             reader::{BoolMode, ContainsRows},
             tokenize::{STANDARD_TOKENIZER, StandardTokenizer},
         },
+        id_space::SetSpace,
     };
 
     /// Byte offset of the blob's version field.
@@ -5905,6 +5906,7 @@ mod tests {
                 &terms,
                 None,
                 &QueryDict::with_budget(&budget),
+                SetSpace::Rows,
             )
             .await
             .expect("terms through a kept dictionary");
@@ -5922,6 +5924,7 @@ mod tests {
                 &terms,
                 None,
                 &QueryDict::default(),
+                SetSpace::Rows,
             )
             .await
             .expect("terms without a kept dictionary");
@@ -6358,7 +6361,7 @@ mod tests {
         assert!(source.map_reads().is_empty(), "the open read the map");
 
         let (rows, _) = r
-            .contains_rows("body", &["zzq"], None, None)
+            .contains_rows("body", &["zzq"], None, None, SetSpace::Rows)
             .await
             .expect("contains");
         assert!(
@@ -6371,7 +6374,7 @@ mod tests {
         );
 
         let (rows, _) = r
-            .contains_rows("body", &[PROBE_TERM], None, None)
+            .contains_rows("body", &[PROBE_TERM], None, None, SetSpace::Rows)
             .await
             .expect("contains");
         assert_eq!(rows[0].proven, RoaringBitmap::from_iter(PROBE_ROWS));

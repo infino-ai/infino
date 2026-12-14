@@ -61,6 +61,17 @@ impl RowId {
     }
 }
 
+/// Which ids a superfile's set of documents is built in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetSpace {
+    /// Parquet rows, usable by any caller.
+    Rows,
+    /// Blob ids, the superfile's own text-index document numbers. Only its own index (its
+    /// postings, its other columns' postings) can be checked against them, but they need no
+    /// doc-id map: a count of them is a count of rows.
+    BlobIds,
+}
+
 /// `rows` as a bitmap of their positions. A match hands its rows back ascending, so they append to
 /// the bitmap's last chunk instead of each being searched for its place in it; rows that are not
 /// strictly ascending (only a corrupt doc-id map, naming a row twice, gives them) are inserted one

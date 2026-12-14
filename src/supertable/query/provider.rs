@@ -138,6 +138,7 @@ use crate::{
             tokenize::{STANDARD_TOKENIZER, Tokenizer, unique_tokens},
             word_pattern::WordPattern,
         },
+        id_space::Admitted,
         range::KeyKind,
         reader::ScanShape,
     },
@@ -153,8 +154,8 @@ use crate::{
             SuperfileHit,
             candidate::{
                 CandidatePlan, ExactContains, ExactFilter, ExactText, LeafKind, PoolFile,
-                RangeColumns, Resolved, SelectionGate, TermMemos, exact_filter, exact_range,
-                like_prune_leaves, negation_covered, range_covers, single_range,
+                RangeColumns, Resolved, SelectionGate, SetSpace, TermMemos, exact_filter,
+                exact_range, like_prune_leaves, negation_covered, range_covers, single_range,
             },
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
@@ -1968,6 +1969,13 @@ impl SupertableProvider {
     /// text directly. That is exact too, and far cheaper than walking the
     /// whole dictionary and unioning every covered term's postings only to
     /// keep the few rows the bound allows.
+    ///
+    /// In [`SetSpace::BlobIds`] the index's documents are never turned into
+    /// rows, so no doc-id map is read: only the doubtful ones are, through
+    /// the pages they fall in, to check them against their text. A caller
+    /// asks for blob ids only with no `bound`, no tombstones and no range
+    /// conjunct the file's statistics leave in doubt (see
+    /// [`Self::exact_file_selection`]), all of which are rows.
     async fn exact_rows(
         &self,
         reader: &Arc<SuperfileReader>,
@@ -1979,16 +1987,22 @@ impl SupertableProvider {
         tombstones: &RoaringBitmap,
         batch_size: usize,
         limit: Option<u64>,
-    ) -> DfResult<(RoaringBitmap, MatchWork)> {
+        space: SetSpace,
+    ) -> DfResult<(Selected, MatchWork)> {
         let pool: &ThreadPool = &self.manifest.options.reader_pool;
         let mut work = MatchWork::default();
+        if space == SetSpace::BlobIds && (bound.is_some() || !tombstones.is_empty()) {
+            return Err(DataFusionError::Internal(
+                "exact rows in blob ids under a bound or beside deleted rows".into(),
+            ));
+        }
         if let Some(bound) = bound.filter(|bound| bound.len() <= gate) {
             let checked = bound - tombstones;
             let verified = check
                 .rows_holding(&self.manifest, reader, &checked, batch_size)
                 .await?;
             self.count_rows_checked(checked.len(), verified.len());
-            return Ok((verified, work));
+            return Ok((Selected::rows(verified), work));
         }
         // text_match looks its terms up one at a time; they share one dictionary read while the
         // budget has room.
@@ -2020,6 +2034,7 @@ impl SupertableProvider {
                         &[leaf.needle.as_str()],
                         memos.get(&leaf.column).map(Arc::as_ref),
                         &dict,
+                        space,
                     )
                     .await;
                 match read {
@@ -2038,19 +2053,21 @@ impl SupertableProvider {
                     Err(e) => return Err(QueryError::from(e).into()),
                 }
                 if rows.len().saturating_sub(rows.intersection_len(tombstones)) >= limit {
-                    return Ok((rows, work));
+                    return Ok((Selected::proven(space, rows), work));
                 }
             }
             // Every term read and still short of the limit: the union is the
             // whole selection.
             if every_leaf_read {
-                return Ok((rows, work));
+                return Ok((Selected::proven(space, rows), work));
             }
         }
         // A `NOT` beside positive conjuncts the index counts at most `gate` rows of here, whose
         // negated terms' postings the memos left out (see `exact_memos`): the positive rows
         // first, then those few checked against their text, so those postings are never read.
-        if bound.is_none()
+        // Only in rows: in blob ids the negated terms' postings are read instead.
+        if space == SetSpace::Rows
+            && bound.is_none()
             && let Some(positives) = check.without_negations()
             && check
                 .positive_bound(&|column, term| memo_df(memos, column, term))
@@ -2058,9 +2075,19 @@ impl SupertableProvider {
             && !negations_held(check, memos)
         {
             let (rows, positive_work) = Box::pin(self.exact_rows(
-                reader, superfile, &positives, memos, None, gate, tombstones, batch_size, None,
+                reader,
+                superfile,
+                &positives,
+                memos,
+                None,
+                gate,
+                tombstones,
+                batch_size,
+                None,
+                SetSpace::Rows,
             ))
             .await?;
+            let rows = rows.into_rows();
             work.merge(positive_work);
             let candidates = &rows - tombstones;
             #[cfg(test)]
@@ -2069,7 +2096,7 @@ impl SupertableProvider {
                 .rows_holding(&self.manifest, reader, &candidates, batch_size)
                 .await?;
             self.count_rows_checked(candidates.len(), verified.len());
-            return Ok((verified, work));
+            return Ok((Selected::rows(verified), work));
         }
         // Each column's distinct needles of each kind, in first-seen order: those that must be an
         // indexed term (`text_match`, first), those an indexed term must contain (`ILIKE`), and the
@@ -2103,6 +2130,7 @@ impl SupertableProvider {
                             &needles,
                             memos.get(column).map(Arc::as_ref),
                             &dict,
+                            space,
                         )
                         .await
                 }
@@ -2110,7 +2138,7 @@ impl SupertableProvider {
                     // The `ILIKE` walk reads its own copy; the shared one is not held through it.
                     dict.give_back();
                     reader
-                        .contains_rows(file_column, &needles, Some(pool), Some(budget))
+                        .contains_rows(file_column, &needles, Some(pool), Some(budget), space)
                         .await
                 }
                 Some(file_column) if kind == LeafKind::Fuzzy => {
@@ -2132,6 +2160,7 @@ impl SupertableProvider {
                             &fuzzy.iter().collect::<Vec<_>>(),
                             Some(pool),
                             Some(budget),
+                            space,
                         )
                         .await
                 }
@@ -2154,6 +2183,7 @@ impl SupertableProvider {
                             &patterns.iter().collect::<Vec<_>>(),
                             Some(pool),
                             Some(budget),
+                            space,
                         )
                         .await
                 }
@@ -2221,6 +2251,7 @@ impl SupertableProvider {
                     text.mode,
                     memos.get(&text.column).map(Arc::as_ref),
                     Some(pool),
+                    space,
                 )
                 .await;
             let rows = match read {
@@ -2244,6 +2275,7 @@ impl SupertableProvider {
                             &terms,
                             memos.get(&text.column).map(Arc::as_ref),
                             &dict,
+                            space,
                         )
                         .await
                         .map_err(QueryError::from)?;
@@ -2327,6 +2359,11 @@ impl SupertableProvider {
         // the interval's. A superfile without the index has its rows
         // checked against their values instead, with the rest below.
         for (field, data_type, lo, hi) in &check.ranges {
+            // In blob ids every range holds every row of this file: the caller checked it
+            // against the file's statistics.
+            if space == SetSpace::BlobIds {
+                continue;
+            }
             if lo > hi {
                 // An empty interval holds no row.
                 rows.proven = RoaringBitmap::new();
@@ -2353,11 +2390,29 @@ impl SupertableProvider {
             rows.doubtful &= bound;
         }
         rows.doubtful -= tombstones;
+        // The doubtful documents become rows to be checked: through the pages of the doc-id map
+        // they fall in, in blob ids. They are few, a share of the map no larger than theirs.
+        let doubtful = match space {
+            SetSpace::Rows => rows.doubtful,
+            SetSpace::BlobIds if rows.doubtful.is_empty() => RoaringBitmap::new(),
+            SetSpace::BlobIds => {
+                let ids = Admitted::BlobIds(Arc::new(rows.doubtful));
+                let rows = reader.admitted_rows(&ids).await.map_err(QueryError::from)?;
+                Arc::unwrap_or_clone(rows)
+            }
+        };
         let verified = check
-            .rows_holding(&self.manifest, reader, &rows.doubtful, batch_size)
+            .rows_holding(&self.manifest, reader, &doubtful, batch_size)
             .await?;
-        self.count_rows_checked(rows.doubtful.len(), verified.len());
-        Ok((rows.proven | verified, work))
+        self.count_rows_checked(doubtful.len(), verified.len());
+        Ok((
+            Selected {
+                space,
+                proven: rows.proven,
+                checked: verified,
+            },
+            work,
+        ))
     }
 
     /// The rows of `survivors` the counted `range` holds (see
@@ -2514,9 +2569,10 @@ impl SupertableProvider {
                 let (plan, key_locations, key_names, key_schema) =
                     (&plan, &key_locations, &key_names, &key_schema);
                 async move {
-                    let (reader, rows) = self.exact_file_rows(plan, &entry, batch_size).await?;
+                    let (reader, selected) =
+                        self.exact_file_selection(plan, &entry, batch_size).await?;
                     let mut counts: HashMap<Vec<Option<String>>, u64> = HashMap::new();
-                    if rows.is_empty() {
+                    if selected.len() == 0 {
                         return Ok::<_, DataFusionError>(counts);
                     }
                     let key_memos = memos_from_plan_locations(
@@ -2525,12 +2581,35 @@ impl SupertableProvider {
                         entry.superfile_id,
                     )
                     .await;
+                    // The proven documents are grouped by the values' postings, in the space they
+                    // were found in; the rows checked against their text, and any document no
+                    // value's postings hold (a NULL, a value the statistics do not list), have
+                    // their keys read.
                     let mut grouped = RoaringBitmap::new();
-                    if let Some(value_rows) = self.key_value_rows(&reader, keys, &key_memos).await?
+                    if let Some(value_rows) = self
+                        .key_value_rows(&reader, keys, &key_memos, selected.space)
+                        .await?
                     {
-                        group_by_postings(keys, &rows, &value_rows, &mut counts, &mut grouped);
+                        group_by_postings(
+                            keys,
+                            &selected.proven,
+                            &value_rows,
+                            &mut counts,
+                            &mut grouped,
+                        );
                     }
-                    let rest = &rows - &grouped;
+                    let ungrouped = &selected.proven - &grouped;
+                    let ungrouped = match selected.space {
+                        SetSpace::Rows => ungrouped,
+                        SetSpace::BlobIds if ungrouped.is_empty() => ungrouped,
+                        SetSpace::BlobIds => Arc::unwrap_or_clone(
+                            reader
+                                .admitted_rows(&Admitted::BlobIds(Arc::new(ungrouped)))
+                                .await
+                                .map_err(QueryError::from)?,
+                        ),
+                    };
+                    let rest = ungrouped | &selected.checked;
                     if !rest.is_empty() {
                         let batch = take_file_columns(
                             &self.manifest,
@@ -2616,15 +2695,29 @@ impl SupertableProvider {
         ))
     }
 
-    /// `entry`'s reader and the live rows of `plan`'s selection in it, from the index.
-    async fn exact_file_rows(
+    /// `entry`'s reader and the live documents of `plan`'s selection in it, from the index.
+    ///
+    /// A file that numbers its text index's documents in an order of its own is read in blob
+    /// ids when nothing needs rows: no deleted rows to leave out, and every range conjunct
+    /// holding every row of the file by its statistics. A count of the selection is then a count
+    /// of the postings, and no doc-id map is read for it. Any other file is read in rows; a file
+    /// stored in row order has the same numbers either way.
+    async fn exact_file_selection(
         &self,
         plan: &ExactPlan,
         entry: &Arc<SuperfileEntry>,
         batch_size: usize,
-    ) -> DfResult<(Arc<SuperfileReader>, RoaringBitmap)> {
+    ) -> DfResult<(Arc<SuperfileReader>, Selected)> {
         let reader = self.scan_reader(entry).await?;
         let tombstones = self.deleted_rows(entry.superfile_id, plan.now)?;
+        let space = match reader.has_doc_map()
+            && tombstones.is_empty()
+            && plan.check.ranges.iter().all(|(field, data_type, lo, hi)| {
+                reader.range_holds_every_row(*field, data_type, *lo, *hi)
+            }) {
+            true => SetSpace::BlobIds,
+            false => SetSpace::Rows,
+        };
         let memos = exact_memos(
             reader.as_ref(),
             &plan.locations,
@@ -2633,7 +2726,7 @@ impl SupertableProvider {
             pushdown_rows(reader.n_docs()),
         )
         .await;
-        let (mut rows, _) = self
+        let (mut selected, _) = self
             .exact_rows(
                 &reader,
                 entry.superfile_id,
@@ -2644,10 +2737,12 @@ impl SupertableProvider {
                 &tombstones,
                 batch_size,
                 None,
+                space,
             )
             .await?;
-        rows -= tombstones.as_ref();
-        Ok((reader, rows))
+        selected.proven -= tombstones.as_ref();
+        selected.checked -= tombstones.as_ref();
+        Ok((reader, selected))
     }
 
     /// `COUNT(*)` of the live rows `filters` hold, every conjunct of which the scan answers
@@ -2670,8 +2765,8 @@ impl SupertableProvider {
             plan.survivors.iter().cloned().map(|entry| {
                 let plan = &plan;
                 async move {
-                    let (_, rows) = self.exact_file_rows(plan, &entry, batch_size).await?;
-                    Ok::<_, DataFusionError>((entry.superfile_id, rows.len()))
+                    let (_, selected) = self.exact_file_selection(plan, &entry, batch_size).await?;
+                    Ok::<_, DataFusionError>((entry.superfile_id, selected.len()))
                 }
             }),
             in_flight,
@@ -2679,7 +2774,7 @@ impl SupertableProvider {
         .await
     }
 
-    /// Each key's values' rows in `reader`'s superfile, from its `keyword`
+    /// Each key's values' documents in `reader`'s superfile, in `space`, from its `keyword`
     /// postings, in the order of `keys` and of each key's values. `None` when a
     /// key's column has no `keyword` postings there: its rows are read instead.
     /// A key whose column the superfile does not hold has no rows for any value.
@@ -2688,6 +2783,7 @@ impl SupertableProvider {
         reader: &Arc<SuperfileReader>,
         keys: &[(String, Vec<String>)],
         memos: &TermMemos,
+        space: SetSpace,
     ) -> DfResult<Option<Vec<Vec<RoaringBitmap>>>> {
         let dict = QueryDict::with_budget(&self.manifest.options.connection_memory_budget);
         let mut out = Vec::with_capacity(keys.len());
@@ -2704,6 +2800,7 @@ impl SupertableProvider {
                     &needles,
                     memos.get(key).map(Arc::as_ref),
                     &dict,
+                    space,
                 )
                 .await;
             match read {
@@ -3347,8 +3444,10 @@ impl SupertableProvider {
                                 &tombstones,
                                 batch_size,
                                 Some(limit),
+                                SetSpace::Rows,
                             )
                             .await?;
+                        let found = found.into_rows();
                         let held = found
                             .len()
                             .saturating_sub(found.intersection_len(&tombstones));
@@ -3451,7 +3550,7 @@ impl SupertableProvider {
                         pushdown_rows(reader.n_docs()),
                     )
                     .await;
-                    let (mut rows, _) = self
+                    let (rows, _) = self
                         .exact_rows(
                             &reader,
                             entry.superfile_id,
@@ -3462,8 +3561,10 @@ impl SupertableProvider {
                             &tombstones,
                             batch_size,
                             None,
+                            SetSpace::Rows,
                         )
                         .await?;
+                    let mut rows = rows.into_rows();
                     rows -= tombstones.as_ref();
                     selected_rows.fetch_add(rows.len(), atomic::Ordering::AcqRel);
                     Ok(Some((entry.superfile_id, reader, rows)))
@@ -4367,6 +4468,50 @@ struct ExactSelection {
 
 /// A scan's conjuncts the index answers or narrows ([`SupertableProvider::exact_filter`]),
 /// compiled once per scan together with the check their doubtful rows get.
+/// One superfile's documents an exact selection holds: those its index proves, in the space they
+/// were found in, and those checked against their text, which are rows. The two are disjoint (a
+/// doubtful document is never proven), so the selection's count is the sum of theirs.
+#[derive(Debug)]
+struct Selected {
+    space: SetSpace,
+    proven: RoaringBitmap,
+    checked: RoaringBitmap,
+}
+
+impl Selected {
+    /// A selection of rows.
+    fn rows(rows: RoaringBitmap) -> Self {
+        Self::proven(SetSpace::Rows, rows)
+    }
+
+    /// A selection the index proves whole, in `space`.
+    fn proven(space: SetSpace, proven: RoaringBitmap) -> Self {
+        Self {
+            space,
+            proven,
+            checked: RoaringBitmap::new(),
+        }
+    }
+
+    /// How many documents the selection holds.
+    fn len(&self) -> u64 {
+        match self.space {
+            SetSpace::Rows => self.proven.union_len(&self.checked),
+            SetSpace::BlobIds => self.proven.len() + self.checked.len(),
+        }
+    }
+
+    /// The selection as rows; only a selection made in rows is.
+    fn into_rows(self) -> RoaringBitmap {
+        debug_assert_eq!(
+            self.space,
+            SetSpace::Rows,
+            "a blob-id selection used as rows"
+        );
+        self.proven | self.checked
+    }
+}
+
 struct ExactCheck {
     /// The conjunction as the dictionary answers it: an `AND` of the
     /// conjuncts.
@@ -5155,9 +5300,10 @@ impl TableProvider for SupertableProvider {
                 &tombstones,
                 batch_size,
                 exact_limit,
+                SetSpace::Rows,
             )
             .await
-            .map(Some)
+            .map(|(rows, work)| Some((rows.into_rows(), work)))
         };
         let early_exact_rows = &early_exact_rows;
         let reserved_bytes = &atomic::AtomicU64::new(0);
@@ -5458,8 +5604,10 @@ impl TableProvider for SupertableProvider {
                                         &tombstones,
                                         batch_size,
                                         exact_limit,
+                                        SetSpace::Rows,
                                     )
                                     .await?;
+                                let rows = rows.into_rows();
                                 predicate_work.merge(exact_work);
                                 Some(exact_limit_rows(rows, &tombstones, exact_limit))
                             }

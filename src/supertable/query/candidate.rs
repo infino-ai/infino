@@ -636,14 +636,7 @@ impl CandidatePlan {
 }
 
 /// Which ids [`CandidatePlan::evaluate_in`] builds a superfile's set in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SetSpace {
-    /// Parquet rows, usable by any caller.
-    Rows,
-    /// Blob ids, the superfile's own text-index document numbers. Only its own search kernels
-    /// can check them, but they need no doc-id map.
-    BlobIds,
-}
+pub(crate) use crate::superfile::id_space::SetSpace;
 
 /// One term leaf's matches in `space`. `column` is the superfile's name for the column, paired
 /// with the memo that serves its terms.
