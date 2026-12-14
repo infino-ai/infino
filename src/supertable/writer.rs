@@ -4888,6 +4888,7 @@ fn build_piece(
         Some(&populated),
     )?;
     let stored = Arc::clone(builder.input_schema());
+    let described = builder.stats_schema();
     let stored_scalars = scalars
         .iter()
         .map(|b| project_to(b, &stored))
@@ -4919,7 +4920,7 @@ fn build_piece(
     // Per-column min/max of the stored columns, from the piece's batches;
     // `from_batches` borrows them. A column the file leaves out has none.
     let stored_refs: Vec<&RecordBatch> = stored_scalars.iter().collect();
-    let scalar_stats = ScalarStatsAgg::from_batches(&stored, &stored_refs);
+    let scalar_stats = ScalarStatsAgg::from_batches(&described, &stored_refs);
     seal_shard(
         builder,
         superfile_id,
@@ -11020,10 +11021,11 @@ fn build_shard_parquet_and_fts(
             .storing_only(&populated),
     )?;
     let stored = Arc::clone(builder.input_schema());
+    let described = builder.stats_schema();
     let scalar = project_to(&scalar, &stored)?;
     builder.add_batch(&scalar, &vector_slices)?;
 
-    let scalar_stats = ScalarStatsAgg::from_batches(&stored, &[&scalar]);
+    let scalar_stats = ScalarStatsAgg::from_batches(&described, &[&scalar]);
 
     let id_col = scalar
         .column(0)

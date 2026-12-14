@@ -28,6 +28,7 @@ use crate::{
         manifest::SuperfileEntry,
         optimize::compact::{CompactionMerge, MergeInputs, SuperfileMerge},
         reindex::Repair,
+        schema::FieldId,
     },
 };
 
@@ -54,20 +55,37 @@ fn carry_body<'a>(
     // The body is copied verbatim, so every column it stores must already
     // be in the table's shape; a file that needs adapting goes through the
     // merge instead. A column it leaves out reads as null from the copy as
-    // from the original, unless it is a full-text column, whose postings a
-    // repair would have to build from text the file does not hold.
+    // from the original, unless it is a full-text column the file's index
+    // does not hold, whose postings a repair would have to build from text
+    // the file does not hold. One the index holds was null in every row
+    // (see `BuilderOptions::storing_only`): its postings carry.
     let fts_columns: HashSet<&str> = inputs
         .builder_options
         .fts_columns
         .iter()
         .map(|c| c.column.as_str())
         .collect();
+    let indexed: Vec<(String, Option<FieldId>)> = input
+        .reader
+        .fts()
+        .map(|fts| {
+            fts.fts_columns_config()
+                .map(|meta| (meta.name.clone(), meta.field_id))
+                .collect()
+        })
+        .unwrap_or_default();
+    let held = |name: &str, id: FieldId| {
+        indexed.iter().any(|(held, held_id)| match held_id {
+            Some(held_id) => *held_id == id,
+            None => held == name,
+        })
+    };
     let same_shape = input.adapter.as_ref().is_none_or(|map| {
         map.is_identity()
             || (map.stores_as_is()
                 && map
                     .absent_columns()
-                    .all(|r| !fts_columns.contains(r.name.as_str())))
+                    .all(|r| !fts_columns.contains(r.name.as_str()) || held(&r.name, r.id)))
     });
     (carries_every_row && same_shape && input.reader.is_fully_resident())
         .then_some((&input.reader, entry))

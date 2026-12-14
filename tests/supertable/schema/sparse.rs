@@ -17,7 +17,8 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::prelude::{col, lit};
 use infino::{
-    CompactionSettings, Connection, IndexSpec, Metric, OptimizeOptions, Supertable, connect,
+    CompactionSettings, Connection, FtsField, IndexSpec, Metric, OptimizeOptions, Supertable,
+    connect,
 };
 use tempfile::TempDir;
 
@@ -248,6 +249,96 @@ fn files_of_disjoint_columns_answer_and_merge_into_their_union() {
     let stored = stored_columns(&t);
     assert_eq!(stored.len(), 1, "the two files merged");
     assert_eq!(stored[0], HashSet::from([a.clone(), b.clone()]));
+    assert_eq!(answers(&db), expected);
+}
+
+/// Columns of the indexed table: every one has a full-text index, as an
+/// OpenSearch mapping gives each keyword field one.
+const INDEXED_WIDTH: usize = 200;
+/// The indexed table's one column under the standard analyzer; the rest take
+/// the keyword analyzer.
+const TEXT_COLUMN: usize = 30;
+
+fn indexed_table(dir: &TempDir) -> (Connection, Supertable) {
+    let db = connect(dir.path().to_str().expect("utf8")).expect("connect");
+    let mut spec = IndexSpec::new();
+    for i in 0..INDEXED_WIDTH {
+        let field = FtsField::new(column(i));
+        spec = spec.fts(match i {
+            TEXT_COLUMN => field,
+            _ => field.analyzer("keyword"),
+        });
+    }
+    let t = db
+        .create_table(TABLE, wide_schema(INDEXED_WIDTH), spec)
+        .expect("create");
+    (db, t)
+}
+
+/// A full-text column a write leaves null in every row is left out of the
+/// file's body like any other, its rows empty documents of the file's index:
+/// equality, `IN`, a search and the null checks answer as before and after a
+/// merge, and the merged file stores the union of what its inputs set.
+#[test]
+fn a_write_leaves_out_the_indexed_columns_its_rows_do_not_fill() {
+    let dir = TempDir::new().expect("tempdir");
+    let (db, t) = indexed_table(&dir);
+    let schema = t.schema();
+    let (a, b, text) = (column(10), column(20), column(TEXT_COLUMN));
+    t.append(&rows_setting(&schema, &[10, TEXT_COLUMN], "a"), None)
+        .expect("append a");
+    t.append(&rows_setting(&schema, &[20], "b"), None)
+        .expect("append b");
+    assert_eq!(
+        stored_columns(&t),
+        vec![
+            HashSet::from([a.clone(), text.clone()]),
+            HashSet::from([b.clone()])
+        ],
+        "each file stores the indexed columns its rows set"
+    );
+
+    let rows = ROWS as i64;
+    let answers = |db: &Connection| {
+        [
+            count(db, &format!("SELECT count(*) FROM {TABLE} WHERE {a} = 'a'")),
+            count(
+                db,
+                &format!("SELECT count(*) FROM {TABLE} WHERE {a} IN ('a', 'b')"),
+            ),
+            count(db, &format!("SELECT count(*) FROM {TABLE} WHERE {b} = 'b'")),
+            count(db, &format!("SELECT count(*) FROM {TABLE} WHERE {b} = 'a'")),
+            count(
+                db,
+                &format!("SELECT count(*) FROM {TABLE} WHERE {a} IS NULL"),
+            ),
+            count(db, &format!("SELECT count({b}) FROM {TABLE}")),
+            count(
+                db,
+                &format!("SELECT count(*) FROM bm25_search('{TABLE}', '{text}', 'a', 1000)"),
+            ),
+            count(
+                db,
+                &format!(
+                    "SELECT count(*) FROM {TABLE} WHERE {} IS NOT NULL",
+                    column(5)
+                ),
+            ),
+        ]
+    };
+    let expected = [rows, rows, rows, 0, rows, rows, rows, 0];
+    assert_eq!(answers(&db), expected);
+
+    t.optimize(&OptimizeOptions::compact(CompactionSettings {
+        target_superfile_size_mb: COMPACT_TARGET_MB,
+        min_fill_percent: COMPACT_MIN_FILL_PERCENT,
+        min_superfiles_for_merge: 2,
+        ..CompactionSettings::default()
+    }))
+    .expect("compact");
+    let stored = stored_columns(&t);
+    assert_eq!(stored.len(), 1, "the two files merged");
+    assert_eq!(stored[0], HashSet::from([a, b, text]));
     assert_eq!(answers(&db), expected);
 }
 

@@ -80,7 +80,7 @@ use std::{
 
 use arrow_array::{
     Array, ArrayRef, Decimal128Array, LargeListArray, LargeStringArray, ListArray, RecordBatch,
-    RecordBatchOptions, RecordBatchReader,
+    RecordBatchOptions, RecordBatchReader, new_null_array,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use parquet::{
@@ -1290,6 +1290,11 @@ pub struct BuilderOptions {
     /// The directory the build's temporary files are created in. `None`
     /// uses `storage.scratch_root`.
     pub(crate) scratch: Option<PathBuf>,
+    /// Stored full-text columns of `schema` null in every row of this file
+    /// ([`Self::storing_only`]): indexed, each row an empty document, and
+    /// left out of the Parquet body, so the file reads them as null as it
+    /// reads any column it does not store.
+    pub(crate) body_omits: HashSet<String>,
 }
 
 /// Default per-column data-page size limit for the id column
@@ -1489,6 +1494,7 @@ impl BuilderOptions {
             range_columns: Vec::new(),
             finish_serial: false,
             scratch: None,
+            body_omits: HashSet::new(),
         }
     }
 
@@ -1777,9 +1783,12 @@ impl BuilderOptions {
     }
 
     /// These options storing only the columns a file must hold and those
-    /// named in `populated`: the id column, every column that may not be
-    /// null, and every full-text column stay; a nullable column outside
-    /// `populated` is left out of the body.
+    /// named in `populated`: the id column and every column that may not be
+    /// null stay; a nullable column outside `populated` is left out of the
+    /// body. A full-text column outside it stays in the file's index, each
+    /// of its rows an empty document, so the file's postings still cover
+    /// every full-text column and a merge carries them as it carries any
+    /// file's ([`Self::body_omits`]).
     ///
     /// A column a file does not store reads as null, by the same rule that
     /// reads a file written before the column existed, so leaving out one
@@ -1789,16 +1798,25 @@ impl BuilderOptions {
     /// footer, and index the pages of every one of them.
     pub(crate) fn storing_only(mut self, populated: &HashSet<String>) -> Self {
         let indexed: HashSet<&str> = self.fts_columns.iter().map(|c| c.column.as_str()).collect();
+        let kept = |f: &Field| {
+            *f.name() == self.id_column || !f.is_nullable() || populated.contains(f.name())
+        };
+        self.body_omits = self
+            .fts_columns
+            .iter()
+            .filter(|c| c.stored)
+            .filter(|c| {
+                self.schema
+                    .field_with_name(&c.column)
+                    .is_ok_and(|f| !kept(f))
+            })
+            .map(|c| c.column.clone())
+            .collect();
         let fields: Vec<Arc<Field>> = self
             .schema
             .fields()
             .iter()
-            .filter(|f| {
-                *f.name() == self.id_column
-                    || !f.is_nullable()
-                    || indexed.contains(f.name().as_str())
-                    || populated.contains(f.name())
-            })
+            .filter(|f| kept(f) || indexed.contains(f.name().as_str()))
             .cloned()
             .collect();
         if fields.len() == self.schema.fields().len() {
@@ -1818,11 +1836,18 @@ impl BuilderOptions {
     /// stays the contract that the text must arrive to be indexed. The
     /// column keeps its id here, so the merged file identifies it exactly
     /// as its inputs did.
+    ///
+    /// A full-text column the body leaves out ([`Self::body_omits`]) leaves
+    /// the merge's rows too: its postings are carried, and a merge that
+    /// re-analyzes its rows records each as an empty document of it.
     pub(crate) fn into_merge_source_shape(mut self) -> Self {
         let index_only: Vec<&FtsConfig> = self
             .fts_columns
             .iter()
-            .filter(|c| !c.stored && self.schema.index_of(&c.column).is_ok())
+            .filter(|c| {
+                (!c.stored || self.body_omits.contains(&c.column))
+                    && self.schema.index_of(&c.column).is_ok()
+            })
             .collect();
         if index_only.is_empty() {
             return self;
@@ -2114,7 +2139,7 @@ impl SuperfileBuilder {
         for fc in &opts.fts_columns {
             let idx = match opts.schema.index_of(&fc.column) {
                 Ok(idx) => idx,
-                Err(_) if !fc.stored => {
+                Err(_) if !fc.stored || opts.body_omits.contains(&fc.column) => {
                     fts_col_idxs.push(None);
                     continue;
                 }
@@ -2131,12 +2156,13 @@ impl SuperfileBuilder {
         }
 
         // The Parquet body keeps every ingest column except unstored FTS
-        // columns; those exist only in the FTS blob.
+        // columns, which exist only in the FTS blob, and the stored ones
+        // null in every row of this file (`body_omits`).
         let dropped: HashSet<usize> = opts
             .fts_columns
             .iter()
             .zip(&fts_col_idxs)
-            .filter(|(fc, _)| !fc.stored)
+            .filter(|(fc, _)| !fc.stored || opts.body_omits.contains(&fc.column))
             .filter_map(|(_, idx)| *idx)
             .collect();
         let (parquet_schema, parquet_projection) = if dropped.is_empty() {
@@ -2238,6 +2264,27 @@ impl SuperfileBuilder {
     /// The scalar columns each batch handed to this builder must have.
     pub(crate) fn input_schema(&self) -> &Arc<Schema> {
         &self.opts.schema
+    }
+
+    /// [`Self::input_schema`] less the full-text columns the body leaves
+    /// out ([`BuilderOptions::body_omits`]): the columns the file's
+    /// statistics describe.
+    pub(crate) fn stats_schema(&self) -> Arc<Schema> {
+        if self.opts.body_omits.is_empty() {
+            return Arc::clone(&self.opts.schema);
+        }
+        let fields: Vec<Arc<Field>> = self
+            .opts
+            .schema
+            .fields()
+            .iter()
+            .filter(|f| !self.opts.body_omits.contains(f.name()))
+            .cloned()
+            .collect();
+        Arc::new(Schema::new_with_metadata(
+            fields,
+            self.opts.schema.metadata().clone(),
+        ))
     }
 
     /// Where each FTS column sits in a batch's schema, for
@@ -2402,7 +2449,14 @@ impl SuperfileBuilder {
             return Ok(());
         };
         debug_assert_eq!(n_rows as usize, batch.num_rows());
-        index_fts_rows(fb, &self.fts_col_idxs, batch, self.next_local_doc_id)
+        index_fts_rows(fb, &self.fts_col_idxs, batch, self.next_local_doc_id)?;
+        index_omitted_as_null(
+            fb,
+            &self.opts,
+            &self.fts_col_idxs,
+            self.next_local_doc_id,
+            n_rows,
+        )
     }
 
     /// Carry an input superfile's existing FTS postings into this builder,
@@ -3953,6 +4007,14 @@ impl SuperfileBuilder {
         if let (Some(fts_here), Some(fb)) = (&feed.fts_here, self.fts_builder.as_mut()) {
             index_fts_rows(fb, fts_here, batch, feed.doc)?;
         }
+        // The pass that counts the rows records them once for the columns no
+        // pass carries.
+        if out.reanalyze
+            && feed.holds_ids
+            && let Some(fb) = self.fts_builder.as_mut()
+        {
+            index_omitted_as_null(fb, &self.opts, &self.fts_col_idxs, feed.doc, rows)?;
+        }
         feed.doc += rows;
         Ok(())
     }
@@ -4404,6 +4466,12 @@ impl SuperfileBuilder {
         // The stats were folded batch by batch, their value tables not yet
         // budgeted: budget the whole, so the merge keeps the tables a fresh
         // build of its rows keeps, however its batches and passes were cut.
+        // A column the body leaves out has none, as on a fresh build.
+        for column in &superfile_builder.opts.body_omits {
+            if let Some(id) = superfile_builder.opts.field_id_of_column(column) {
+                out.stats.scalar_stats.remove(&id);
+            }
+        }
         out.stats.fit_value_tables();
 
         // Every input fully tombstoned → no rows: match `finish_to`'s
@@ -4683,6 +4751,9 @@ impl SuperfileBuilder {
             .map_err(|_| BuildError::BatchReadError)?;
         for batch in batches {
             let batch = batch.map_err(|_| BuildError::BatchReadError)?;
+            // The body leaves out the full-text columns null in every row
+            // (`BuilderOptions::body_omits`); they are indexed as nulls.
+            let batch = shaped_like(&batch, &self.opts.schema)?;
             let n_rows = u32::try_from(batch.num_rows()).map_err(|_| BuildError::BatchReadError)?;
             self.index_fts_batch(&batch, n_rows)?;
             self.next_local_doc_id += n_rows;
@@ -5238,6 +5309,49 @@ pub(crate) fn index_fts_rows(
         }
     }
     Ok(())
+}
+
+/// Record `n_rows` rows from `first_doc` on as empty documents of each
+/// full-text column the rows do not carry because the body leaves it out
+/// ([`BuilderOptions::body_omits`]): it is null in every one of them.
+fn index_omitted_as_null(
+    fb: &mut FtsBuilder,
+    opts: &BuilderOptions,
+    fts_col_idxs: &[Option<usize>],
+    first_doc: u32,
+    n_rows: u32,
+) -> Result<(), BuildError> {
+    if opts.body_omits.is_empty() {
+        return Ok(());
+    }
+    for (col_id, (config, idx)) in opts.fts_columns.iter().zip(fts_col_idxs).enumerate() {
+        if idx.is_none() && opts.body_omits.contains(&config.column) {
+            for row in 0..n_rows {
+                fb.add_null_doc(col_id as u32, first_doc + row)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `batch`'s columns in `schema`'s order, by name; a nullable column it
+/// lacks is null.
+fn shaped_like(batch: &RecordBatch, schema: &Arc<Schema>) -> Result<RecordBatch, BuildError> {
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|f| match batch.column_by_name(f.name()) {
+            Some(column) => Ok(Arc::clone(column)),
+            None if f.is_nullable() => Ok(new_null_array(f.data_type(), batch.num_rows())),
+            None => Err(BuildError::BatchReadError),
+        })
+        .collect::<Result<Vec<ArrayRef>, BuildError>>()?;
+    RecordBatch::try_new_with_options(
+        Arc::clone(schema),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|_| BuildError::BatchReadError)
 }
 
 /// Whether a column of `data_type` can carry the full-text index `config`
