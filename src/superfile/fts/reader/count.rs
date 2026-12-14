@@ -511,6 +511,8 @@ impl FtsReader {
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
     ) -> Result<(Vec<FtsDocId>, MatchWork), FtsError> {
+        // An unknown column is an error even with no tokens to look up.
+        self.resolve_column_id(column)?;
         if tokens.is_empty() {
             return Ok((Vec::new(), MatchWork::default()));
         }
@@ -1390,6 +1392,13 @@ mod tests {
                 .0
                 .is_empty()
         );
+        // An unknown column is an error, with tokens or without.
+        for tokens in [&["rust"][..], &[]] {
+            assert!(matches!(
+                r.token_match("nope", tokens, BoolMode::Or).await,
+                Err(FtsError::UnknownColumn(column)) if column == "nope"
+            ));
+        }
     }
 
     #[tokio::test]

@@ -1949,8 +1949,6 @@ mod tests {
         assert_eq!(opens.count(), 1 + MAX_TRANSIENT_RETRIES as usize);
     }
 
-    /// A body that stops sending is dropped after `BODY_IDLE`, and only its missing bytes are asked
-    /// for again: no second request beside it, no bytes read twice.
     #[test]
     fn a_hedge_delay_follows_the_slowest_twentieth_of_reads_within_bounds() {
         // - Before a recomputation's worth of samples: the prior.
@@ -2020,6 +2018,8 @@ mod tests {
         assert_eq!(latency.taken.load(Ordering::Relaxed), 1);
     }
 
+    /// A body that stops sending is dropped after `BODY_IDLE`, and only its missing bytes are asked
+    /// for again: no second request beside it, no bytes read twice.
     #[tokio::test(start_paused = true)]
     async fn a_stalled_body_is_dropped_and_only_its_tail_asked_for() {
         let hedges = UsageMeter::new();

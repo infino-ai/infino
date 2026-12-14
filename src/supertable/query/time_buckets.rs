@@ -50,6 +50,7 @@ use crate::{
         query::{exec::common::take_file_columns, provider::SupertableProvider},
         schema::FieldId,
     },
+    utils::join::try_join_bounded,
 };
 
 /// Most buckets a superfile may span and still be counted from the index ([`Truncation::spans`]):
@@ -367,8 +368,10 @@ impl TableProvider for TimeBuckets {
             .exact_counts_by_file(&self.filters, state.config().batch_size(), &spanning)
             .await?;
         let mut totals: HashMap<i64, u64> = HashMap::new();
-        // The spanning files are split at once: each split is a read or two of the file's range
-        // index, a round trip to a cold store, and none depends on another.
+        // The spanning files are split concurrently, `superfiles_in_flight` at a time as the
+        // count's own per-file work is: each split is a read or two of the file's range index, a
+        // round trip to a cold store, and none depends on another. A file's own reads are bounded
+        // by `MAX_SPANNED_BUCKETS`.
         let mut spanning = Vec::new();
         for file in per_file {
             if let Some(buckets) = self.spanned.get(&file.superfile) {
@@ -385,13 +388,13 @@ impl TableProvider for TimeBuckets {
                 *totals.entry(*bucket).or_default() += file.count;
             }
         }
+        let in_flight = table.manifest().options.superfiles_in_flight;
         let table = &table;
-        let splits = try_join_all(
-            spanning
-                .iter()
-                .map(|(reader, rows, buckets)| self.split(table, reader, rows, buckets)),
-        )
-        .await?;
+        let splits: Vec<_> = spanning
+            .iter()
+            .map(|(reader, rows, buckets)| self.split(table, reader, rows, buckets))
+            .collect();
+        let splits = try_join_bounded(splits, in_flight).await?;
         for (bucket, rows) in splits.into_iter().flatten() {
             if rows > 0 {
                 *totals.entry(bucket).or_default() += rows;
