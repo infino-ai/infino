@@ -65,4 +65,5 @@ mod upgrade_invariance;
 mod vector_cosine_normalize;
 mod vector_law_serving;
 mod vector_phase_profile;
+mod vector_versions_fixture;
 mod writer_mutations;
