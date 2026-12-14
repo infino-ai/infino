@@ -460,6 +460,9 @@ enum QueryShape {
     /// its own term-level bound, so it reads a stored bound the single
     /// and union paths never touch.
     Phrase(&'static [&'static str]),
+    /// A phrase with a slop (`"a b"~n`): the sloppy walk, scored by its
+    /// sloppy frequency, with the phrase bound summed over its members.
+    SloppyPhrase(&'static [&'static str], u32),
 }
 
 impl QueryShape {
@@ -473,6 +476,7 @@ impl QueryShape {
                 .collect::<Vec<_>>()
                 .join(" "),
             Self::Phrase(terms) => format!("\"{}\"", terms.join(" ")),
+            Self::SloppyPhrase(terms, slop) => format!("\"{}\"~{slop}", terms.join(" ")),
         }
     }
 
@@ -493,13 +497,18 @@ impl QueryShape {
                     .collect();
                 merge_global_top_k(all, k)
             }
-            Self::Phrase(terms) => {
+            Self::Phrase(terms) | Self::SloppyPhrase(terms, _) => {
                 // A bare quoted run is a *should* phrase, matching how
                 // the engine's clause split reads it with no sigil.
                 // Adjacent, which is every phrase on a column with no
                 // analysis chain.
+                let slop = match self {
+                    Self::SloppyPhrase(_, slop) => *slop,
+                    _ => 0,
+                };
                 let phrase =
-                    Phrase::adjacent(terms.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>());
+                    Phrase::adjacent(terms.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>())
+                        .with_slop(slop);
                 let all = oracles
                     .iter()
                     .flat_map(|o| {
@@ -530,7 +539,7 @@ impl QueryShape {
 /// must-query also takes `rust trait dyn impl async`. A phrase kernel
 /// that quietly degraded to an intersection would return that extra
 /// document and fail here.
-const QUERY_SHAPES: [(&str, QueryShape, usize, usize); 5] = [
+const QUERY_SHAPES: [(&str, QueryShape, usize, usize); 7] = [
     (
         "single_rare",
         QueryShape::Or("rare-token-zzz"),
@@ -554,6 +563,20 @@ const QUERY_SHAPES: [(&str, QueryShape, usize, usize); 5] = [
     (
         "phrase",
         QueryShape::Phrase(&["rust", "async"]),
+        ORACLE_TOP_K,
+        ORACLE_TOP_K,
+    ),
+    // At slop 3 the phrase also takes `rust trait dyn impl async`, three
+    // words apart; at slop 2 it does not.
+    (
+        "sloppy_phrase_2",
+        QueryShape::SloppyPhrase(&["rust", "async"], 2),
+        ORACLE_TOP_K,
+        ORACLE_TOP_K,
+    ),
+    (
+        "sloppy_phrase_3",
+        QueryShape::SloppyPhrase(&["rust", "async"], 3),
         ORACLE_TOP_K,
         ORACLE_TOP_K,
     ),

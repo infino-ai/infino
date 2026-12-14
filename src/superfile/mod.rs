@@ -49,6 +49,6 @@ pub use lazy_source::{
     BytesLazyByteSource, CacheBlocks, CacheRoom, LazyByteSource, LazyByteSourceError,
 };
 pub(crate) use lazy_source::{
-    LazySubSource, PrefetchedSource, held_buffer_bytes, held_table_bytes,
+    LazySubSource, PrefetchedSource, RangeHint, held_buffer_bytes, held_table_bytes,
 };
 pub use reader::{OpenOptions, SuperfileReader, VectorSearchOptions};

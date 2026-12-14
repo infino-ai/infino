@@ -253,6 +253,14 @@ pub fn score_with_dl_norm_k1(idf_weight: f32, tf: u32, dl_norm_k1: f32) -> f32 {
     idf_weight * tf / (tf + dl_norm_k1)
 }
 
+/// [`score_with_dl_norm_k1`] at a fractional frequency: a sloppy phrase's,
+/// the summed weights of its matches. At a whole frequency it equals
+/// `score_with_dl_norm_k1` at that tf.
+#[inline]
+pub fn score_freq_with_dl_norm_k1(idf_weight: f32, freq: f32, dl_norm_k1: f32) -> f32 {
+    idf_weight * freq / (freq + dl_norm_k1)
+}
+
 /// Score four cursors at the same doc in one SIMD operation. Pad
 /// unused lanes with `idf_weight = 0` and `tf = 0` (yielding 0
 /// contribution; division by `dl_norm_k1` is finite). Returns the

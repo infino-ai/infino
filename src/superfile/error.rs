@@ -292,6 +292,12 @@ pub enum FtsError {
     #[error("query has only negated terms; at least one positive term is required")]
     NegationOnly,
 
+    /// A fuzzy term (`word~N`) reached a search of one superfile. Its
+    /// expansions and their weights are chosen over the whole table, so only
+    /// a table search serves it.
+    #[error("a fuzzy term (`word~N`) is searched over a table, not one file")]
+    FuzzyNeedsTable,
+
     /// A phrase query needs token positions but the column was built
     /// without them (`FtsConfig::positions` was false). A typed error
     /// — never a silent bag-of-words fallback, which would return

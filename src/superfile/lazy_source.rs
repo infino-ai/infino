@@ -108,6 +108,14 @@ impl CacheBlocks {
 /// (see [`LazyByteSource::cache_room_ahead`]).
 pub type CacheRoom = Box<dyn Send + Sync>;
 
+/// The memory mapping under a reader's in-memory bytes, told which of its pages
+/// the reader touches next.
+pub(crate) trait RangeHint: Send + Sync + fmt::Debug {
+    /// Start reading the pages under each of `ranges` of `base`, a slice of
+    /// this mapping, in the background. A `base` from anywhere else is ignored.
+    fn will_need(&self, base: &[u8], ranges: &[Range<usize>]);
+}
+
 /// Source of byte ranges from an arbitrary backing.
 ///
 /// Async because the non-trivial impls (object-store
@@ -150,6 +158,11 @@ pub trait LazyByteSource: Send + Sync {
     fn try_get_range_sync(&self, _start: u64, _len: u64) -> Option<Bytes> {
         None
     }
+
+    /// Start reading each of `ranges` into memory in the background, for ranges
+    /// the caller reads soon. Only a source over a local file acts on it, and
+    /// only for bytes already on that file; it never downloads.
+    fn will_need(&self, _ranges: &[Range<u64>]) {}
 
     /// Whether `[start, start + len)` can be read without a download (in
     /// memory, mapped, or held by a cache). It's only a question, so a cache
@@ -758,6 +771,15 @@ impl LazyByteSource for LazySubSource {
         self.inner.try_get_range_sync(self.offset + start, len)
     }
 
+    fn will_need(&self, ranges: &[Range<u64>]) {
+        let shifted: Vec<Range<u64>> = ranges
+            .iter()
+            .filter(|r| r.end <= self.len)
+            .map(|r| self.offset + r.start..self.offset + r.end)
+            .collect();
+        self.inner.will_need(&shifted);
+    }
+
     fn is_local(&self, start: u64, len: u64) -> bool {
         start.saturating_add(len) <= self.len && self.inner.is_local(self.offset + start, len)
     }
@@ -871,6 +893,15 @@ impl LazyByteSource for PrefetchedSource {
             return Some(b);
         }
         self.inner.try_get_range_sync(start, len)
+    }
+
+    fn will_need(&self, ranges: &[Range<u64>]) {
+        let unheld: Vec<Range<u64>> = ranges
+            .iter()
+            .filter(|r| self.lookup(r.start, r.end - r.start).is_none())
+            .cloned()
+            .collect();
+        self.inner.will_need(&unheld);
     }
 
     fn is_local(&self, start: u64, len: u64) -> bool {

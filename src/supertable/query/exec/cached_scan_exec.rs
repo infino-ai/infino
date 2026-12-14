@@ -1426,7 +1426,7 @@ fn selected_mask(selected: &RoaringBitmap, rows: &Range<u32>) -> BooleanArray {
 }
 
 /// `array` typed as `target`, the scan schema's type for its column.
-fn as_scan_type(array: &ArrayRef, target: &DataType) -> DfResult<ArrayRef> {
+pub(crate) fn as_scan_type(array: &ArrayRef, target: &DataType) -> DfResult<ArrayRef> {
     Ok(if array.data_type() == target {
         Arc::clone(array)
     } else {

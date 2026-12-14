@@ -266,8 +266,8 @@ vector:
   # For ivf_router = centroid_graph: exact-rerank depth per scanned fine
   # cluster. 0 (default) sizes it from the vector width and k: about 15 rows
   # at 768 dims and k=10, four times that each time the width halves, at most
-  # 500,000 rows per query across all scanned clusters, and never under
-  # k + 40 per cluster. A non-zero value keeps k*rerank_mult rows per cluster
+  # 500,000 rows per query across all scanned clusters, and never under k or
+  # 30 rows per cluster. A non-zero value keeps k*rerank_mult rows per cluster
   # instead. A caller-set rerank_mult wins over both. Scoped to this path only.
   global_fine_rerank_mult: 0
 
