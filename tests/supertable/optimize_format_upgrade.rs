@@ -162,6 +162,22 @@ fn an_optimize_without_the_upgrade_step_rewrites_nothing() {
     assert_eq!(staleness(&table).needing_upgrade, FIXTURE_VERSIONS.len());
 }
 
+/// With the upgrade step off, the status for those options has nothing to
+/// upgrade, as the optimize it describes upgrades nothing.
+#[test]
+fn the_status_without_the_upgrade_step_has_nothing_to_upgrade() {
+    let (_dir, table) = open_fixture();
+    let mut steps = OptimizeSteps::default();
+    steps.upgrade_format = false;
+
+    let status = table
+        .optimize_status(&OptimizeOptions::default().with_steps(steps))
+        .expect("optimize status");
+
+    assert_eq!(status.superfiles, FIXTURE_VERSIONS.len(), "{status:?}");
+    assert!(status.is_current(), "{status:?}");
+}
+
 /// After an optimize, the table cannot be told apart from one the current
 /// writer wrote with the same history.
 #[test]

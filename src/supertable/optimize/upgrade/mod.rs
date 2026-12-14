@@ -388,8 +388,11 @@ impl Supertable {
     /// What the next [`Supertable::optimize`] under `opts` would upgrade,
     /// without upgrading anything.
     ///
-    /// Reads each superfile's footer and index headers; writes nothing and
-    /// takes no writer slot, so it is safe beside a running optimize.
+    /// Reads the footer and index headers the manifest keeps for each
+    /// superfile, fetching them only where it keeps none; writes nothing and
+    /// takes no writer slot, so it is safe beside a running optimize. With
+    /// the upgrade step off in `opts`, nothing is upgraded and the status
+    /// says so.
     ///
     /// # Errors
     ///
@@ -397,15 +400,26 @@ impl Supertable {
     /// failure to read a superfile.
     pub fn optimize_status(&self, opts: &OptimizeOptions) -> Result<OptimizeStatus, OptimizeError> {
         bridge_on_runtime(
-            self.optimize_status_async(opts.reanalyze),
+            self.optimize_status_async(opts),
             &self.inner().query_runtime(),
         )
     }
 
     async fn optimize_status_async(
         &self,
-        reanalyze: bool,
+        opts: &OptimizeOptions,
     ) -> Result<OptimizeStatus, OptimizeError> {
+        if !opts.steps.upgrade_format {
+            let manifest = self.inner().manifest.load_full();
+            if manifest.options.storage.is_none() {
+                return Err(OptimizeError::NoStorage);
+            }
+            return Ok(OptimizeStatus {
+                superfiles: manifest.get_all_superfiles().len(),
+                ..Default::default()
+            });
+        }
+        let reanalyze = opts.reanalyze;
         let Assessment {
             stale,
             inconsistent_footers,
