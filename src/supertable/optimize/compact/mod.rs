@@ -143,9 +143,9 @@ const RETRY_PAUSE_MIN_MS: u64 = 10;
 const RETRY_PAUSE_MAX_MS: u64 = 50;
 
 /// Held for as long as one process is reshaping superfiles, and released
-/// on drop. Compaction and reindex share it: both rewrite superfiles and
-/// commit manifest swaps, so running them together would put two planners
-/// on the same files.
+/// on drop. Compaction and the format upgrade share it: both rewrite
+/// superfiles and commit manifest swaps, so running them together would put
+/// two planners on the same files.
 pub(crate) struct CompactionSlot<'a>(&'a AtomicBool);
 
 impl Drop for CompactionSlot<'_> {
@@ -3638,8 +3638,8 @@ mod tests {
     ///
     /// The runner seals the input's sidecar and holds the bitmap it read
     /// at seal time. The delete path takes a seal over once it is older
-    /// than its own fixed timeout — reachable here because a reindex
-    /// targets the largest superfiles — clears it, and writes its bit.
+    /// than its own fixed timeout (reachable here because an upgrade
+    /// rewrites superfiles of any size), clears it, and writes its bit.
     /// Publishing the seal-time bitmap onto the output then loses that
     /// row, and nothing downstream can tell: the output is live and its
     /// sidecar looks authoritative.

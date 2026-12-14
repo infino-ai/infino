@@ -1610,7 +1610,7 @@ impl BuilderOptions {
     /// an index-only column has no text to re-analyze from — so refusing
     /// would stop compaction outright on such a table, and forever. The
     /// merge proceeds, the output stays honestly marked stale, and a
-    /// reindex that re-analyzes is the only thing that clears it.
+    /// re-analyzing optimize is the only thing that clears it.
     ///
     /// Columns are matched by name; a column the reader does not have is
     /// left alone, since a shape mismatch is the carry compatibility
@@ -5534,7 +5534,30 @@ pub(crate) fn merge_builder_opts(
     for input in inputs {
         opts.lower_analysis_revision_to(&input.reader);
     }
+    keep_stored_rerank_codecs(&mut opts, inputs);
     Ok(opts)
+}
+
+/// Give each vector column the rerank codec every input stores for it, when
+/// they agree and the codec merges without re-encoding: the stored codec is
+/// what scoring reads, and a table written before a default changed keeps
+/// the codec its files hold.
+fn keep_stored_rerank_codecs(opts: &mut BuilderOptions, inputs: &[MergeInput]) {
+    for column in &mut opts.vector_columns {
+        let mut stored = inputs.iter().map(|input| {
+            input.reader.vec().and_then(|v| {
+                v.vector_columns_config()
+                    .find(|c| c.name == column.column)
+                    .map(|c| c.rerank_codec)
+            })
+        });
+        let Some(Some(first)) = stored.next() else {
+            continue;
+        };
+        if first.is_ivf_mergeable() && stored.all(|codec| codec == Some(first)) {
+            column.rerank_codec = first;
+        }
+    }
 }
 
 /// Some of a gathered row group's rows (see
@@ -6888,7 +6911,7 @@ mod tests {
     /// Refusing instead would be the worse failure: an index-only column
     /// cannot be re-analyzed at all, so a table holding one could never
     /// compact again. The output is marked with what it actually holds
-    /// and stays queued for a reindex.
+    /// and stays queued for a re-analyzing optimize.
     #[test]
     fn a_mixed_revision_merge_takes_the_minimum_and_does_not_refuse() {
         let schema = schema_with_fts();

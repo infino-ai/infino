@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
 //! A table written by every released FTS blob version answers as the
-//! current writer does, before and after a reindex brings it current.
+//! current writer does, before and after an optimize brings it current.
 //!
 //! The fixture (`tests/fixtures/fts_versions_table/`) was written by four
 //! releases in turn, each appending to the table the last one left; its
@@ -29,8 +29,8 @@ use std::{
 use bytes::Bytes;
 use datafusion::prelude::{col, lit};
 use infino::{
-    Bm25SearchOptions, BoolMode, CompactionSettings, FtsField, IndexSpec, OptimizeOptions,
-    ReindexOptions, Stemmer, Stopwords, Supertable,
+    Bm25SearchOptions, BoolMode, CompactionSettings, FtsField, IndexSpec, OptimizeOptions, Stemmer,
+    Stopwords, Supertable,
     arrow_array::{Array, Float32Array, LargeStringArray, RecordBatch},
     arrow_schema::{DataType, Field, Schema},
     connect,
@@ -400,9 +400,9 @@ fn the_fixture_holds_one_superfile_of_every_released_version() {
     expected.sort_unstable();
     assert_eq!(data_file_versions(dir.path()), expected);
     let staleness = table
-        .index_staleness(&ReindexOptions::default())
-        .expect("assess");
-    assert_eq!(staleness.needing_rewrite, FIXTURE_VERSIONS.len());
+        .optimize_status(&OptimizeOptions::default())
+        .expect("status");
+    assert_eq!(staleness.needing_upgrade, FIXTURE_VERSIONS.len());
     assert_eq!(staleness.awaiting_reanalysis, 0);
 }
 
@@ -453,33 +453,4 @@ fn every_version_matches_and_scores_as_the_current_writer_does() {
             }
         }
     }
-}
-
-#[test]
-fn a_reindex_brings_every_version_current_and_scores_as_the_current_writer() {
-    let ids = ids_by_body();
-    let (_old_dir, old) = open_fixture();
-    let (_cur_dir, cur) = replay_current();
-
-    let report = old.reindex(&ReindexOptions::default()).expect("reindex");
-    assert_eq!(report.rewritten, FIXTURE_VERSIONS.len());
-    let staleness = old
-        .index_staleness(&ReindexOptions::default())
-        .expect("assess");
-    assert_eq!(staleness.needing_rewrite, 0);
-
-    let (old, cur) = (answers(&old, &ids), answers(&cur, &ids));
-    assert_eq!(old.matched, cur.matched, "match sets");
-    assert_eq!(old.ranked, cur.ranked, "scores");
-}
-
-#[test]
-fn a_second_reindex_rewrites_nothing() {
-    let (_dir, table) = open_fixture();
-    table.reindex(&ReindexOptions::default()).expect("reindex");
-    let again = table
-        .reindex(&ReindexOptions::default())
-        .expect("reindex again");
-    assert_eq!(again.rewritten, 0);
-    assert_eq!(again.already_current, FIXTURE_VERSIONS.len());
 }

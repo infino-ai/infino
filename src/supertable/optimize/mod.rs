@@ -10,6 +10,7 @@
 //! implemented here.
 
 pub(crate) mod compact;
+pub(crate) mod upgrade;
 
 use std::time::Instant;
 
@@ -87,6 +88,14 @@ impl Supertable {
                     secs = __t.elapsed().as_secs_f64(),
                     "[optphase] compact_total"
                 );
+                __t = Instant::now();
+            }
+        }
+
+        if opts.steps.upgrade_format {
+            self.upgrade_format(opts)?;
+            if phase_timers {
+                tracing::info!(secs = __t.elapsed().as_secs_f64(), "[optphase] upgrade");
                 __t = Instant::now();
             }
         }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
-//! Tables a reindex has work to do on, written by this engine.
+//! Tables an optimize has format upgrades to do on, written by this engine.
 //!
 //! A table this engine writes is current, so each fixture is written
 //! normally and then given exactly one kind of staleness on disk:
@@ -15,7 +15,7 @@
 //!   writer's container can carry.
 //!
 //! Both edits leave every blob byte where the writer put it, so the
-//! regions a reindex must carry across are this engine's own bytes.
+//! regions an upgrade must carry across are this engine's own bytes.
 
 use std::{
     collections::BTreeMap,
@@ -32,8 +32,8 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use infino::{
-    Bm25SearchOptions, Connection, FtsField, IndexSpec, Metric, ReindexOptions, Supertable,
-    connect,
+    Bm25SearchOptions, CompactionSettings, Connection, FtsField, IndexSpec, Metric,
+    OptimizeOptions, OptimizeStatus, OptimizeSteps, Supertable, connect,
     superfile::format::{
         footer::{read_kv_metadata, with_forged_footer_kv},
         kv,
@@ -73,12 +73,45 @@ pub(crate) enum Staleness {
     DuplicatedFooter,
 }
 
+/// Optimize options that run the format upgrade alone, re-analyzing
+/// stale terms when `reanalyze` is set.
+pub(crate) fn upgrade_only(reanalyze: bool) -> OptimizeOptions {
+    upgrade_only_with(reanalyze, CompactionSettings::default())
+}
+
+/// [`upgrade_only`] under `compaction`, whose seal timeout the upgrade
+/// honours.
+pub(crate) fn upgrade_only_with(
+    reanalyze: bool,
+    compaction: CompactionSettings,
+) -> OptimizeOptions {
+    let mut steps = OptimizeSteps::default();
+    steps.drain_hidden_cells = false;
+    steps.compact = false;
+    steps.router_cache_warmup = false;
+    steps.refresh_term_index = false;
+    steps.gc = false;
+    steps.gc_sweep_once = false;
+    OptimizeOptions::compact(compaction)
+        .with_steps(steps)
+        .with_reanalysis(reanalyze)
+}
+
 /// The cheapest options that repair `staleness`.
-pub(crate) fn repairing(staleness: Staleness) -> ReindexOptions {
-    match staleness {
-        Staleness::Analysis => ReindexOptions::reanalyzing(),
-        Staleness::DuplicatedFooter => ReindexOptions::rewriting(),
-    }
+pub(crate) fn repairing(staleness: Staleness) -> OptimizeOptions {
+    upgrade_only(staleness == Staleness::Analysis)
+}
+
+/// What the next optimize under `opts` would upgrade.
+pub(crate) fn status(table: &Supertable, opts: &OptimizeOptions) -> OptimizeStatus {
+    table.optimize_status(opts).expect("optimize status")
+}
+
+/// Run an optimize under `opts` and return how many superfiles it upgraded.
+pub(crate) fn upgrade(table: &Supertable, opts: &OptimizeOptions) -> usize {
+    let before = status(table, opts).needing_upgrade;
+    table.optimize(opts).expect("optimize");
+    before - status(table, opts).needing_upgrade
 }
 
 /// The `body` column: `common` in every document, `shared` in three
@@ -212,7 +245,8 @@ pub(crate) fn write_table(root: &Path) {
 }
 
 /// Rewrite every superfile of the fixture table under `root` through
-/// `edit`, and return how many there are.
+/// `edit`, record the edited files' open hints in the manifest as their
+/// writer would have, and return how many there are.
 pub(crate) fn edit_superfiles(root: &Path, edit: impl Fn(&[u8]) -> Vec<u8>) -> usize {
     let paths = superfile_paths(root);
     assert!(
@@ -224,6 +258,13 @@ pub(crate) fn edit_superfiles(root: &Path, edit: impl Fn(&[u8]) -> Vec<u8>) -> u
         let bytes = fs::read(path).expect("read superfile");
         fs::write(path, edit(&bytes)).expect("write the edited superfile");
     }
+    connect(root.to_str().expect("utf-8 path"))
+        .expect("connect")
+        .open_table(TABLE)
+        .expect("open the fixture table")
+        .local_handle()
+        .restamp_open_hints()
+        .expect("restamp the edited superfiles");
     paths.len()
 }
 
@@ -285,7 +326,7 @@ fn lower_recorded_revisions(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// `bytes` with a stale `inf.vec.offset` stored ahead of the real one —
-/// the footer a reindex that carried its input's region keys wrote.
+/// the footer an upgrade that carried its input's region keys once wrote.
 fn duplicate_vector_region_key(bytes: &[u8]) -> Vec<u8> {
     let real: u64 = read_kv_metadata(bytes)
         .expect("read superfile key-value metadata")
@@ -458,7 +499,7 @@ pub(crate) fn vector_hits(table: &Supertable, probe: &[f32]) -> Vec<(i128, f32)>
 ///
 /// Compared by id rather than rank: `common shared` ties across most of
 /// the table, and which tied document comes first falls out of superfile
-/// layout — exactly what a reindex rewrites.
+/// layout, which an upgrade rewrites.
 pub(crate) fn scores_by_id(
     table: &Supertable,
     column: &str,
@@ -487,7 +528,7 @@ pub(crate) fn hits(table: &Supertable, column: &str, query: &str) -> usize {
     hits_k(table, column, query, N_DOCS as usize)
 }
 
-/// Largest relative score change a reindex may produce.
+/// Largest relative score change an upgrade may produce.
 ///
 /// Not slack — the bound on one intended effect. Each superfile scores at
 /// the table's average document length as of its own commit, and a repair

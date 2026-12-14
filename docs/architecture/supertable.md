@@ -480,8 +480,8 @@ superfile, which then saves the index's bytes.
 
 A query that needs a term index the manifest names, and cannot use it,
 fails: with `Unsupported` when the root or a slice is in a layout this
-engine no longer reads (the message says to run `optimize()` or
-`reindex()`, which rebuild it), `Io` when the read failed and may
+engine no longer reads (the message says to run `optimize()`, which
+rebuilds it), `Io` when the read failed and may
 succeed next time, and `Backend` when the object is gone or corrupt.
 Maintenance repairs the first and last kinds by rebuilding from the
 superfiles, and a commit on top of them restarts the index from its own

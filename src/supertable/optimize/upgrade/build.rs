@@ -26,18 +26,21 @@ use crate::{
     supertable::{
         BuildError,
         manifest::SuperfileEntry,
-        optimize::compact::{CompactionMerge, MergeInputs, SuperfileMerge},
-        reindex::Repair,
+        optimize::{
+            compact::{CompactionMerge, MergeInputs, SuperfileMerge},
+            upgrade::Repair,
+        },
     },
 };
 
 /// The single resident input a carrying rewrite needs, or `None` when the
 /// merge path has to run instead.
 ///
-/// Three things have to hold: one input (the migration's job shape), a
+/// Four things have to hold: one input (the migration's job shape), a
 /// reader over whole valid bytes (a lazily-opened one has no body to
-/// copy), and no rows dropped (the carried body would describe rows the
-/// output no longer has).
+/// copy), an FTS index (the carry splices the body in front of it), and no
+/// rows dropped (the carried body would describe rows the output no longer
+/// has).
 ///
 /// A reindex job opens its input with no tombstone bitmap, so the
 /// `deleted` half is true today. It is kept because the cost is one
@@ -69,7 +72,8 @@ fn carry_body<'a>(
                     .absent_columns()
                     .all(|r| !fts_columns.contains(r.name.as_str())))
     });
-    (carries_every_row && same_shape && input.reader.is_fully_resident())
+    let has_fts = input.reader.fts().is_some();
+    (carries_every_row && same_shape && has_fts && input.reader.is_fully_resident())
         .then_some((&input.reader, entry))
 }
 

@@ -20,13 +20,13 @@
 //!   sweep policies + supertable-disk-cache integration.
 //! - **storage/**: the supertable-driven S3 smoke run.
 //!
-//! - **reindex / reindex_invariance**: planning and repairing a
+//! - **format_upgrade / upgrade_invariance**: planning and repairing a
 //!   stale table, and what a repair must carry across untouched,
-//!   over the stale tables `reindex_fixture` writes.
-//! - **reindex_crash**: killing a reindex mid-run and resuming
+//!   over the stale tables `upgrade_fixture` writes.
+//! - **upgrade_crash**: killing an upgrade mid-run and resuming
 //!   it. Spawn-self, but bundled here rather than given its own
 //!   top-level binary like `supertable_commit_crash_localfs.rs`:
-//!   it shares `reindex_fixture` and the invariance helpers, and
+//!   it shares `upgrade_fixture` and the invariance helpers, and
 //!   duplicating them to keep the file at the top level would cost
 //!   more than it buys. `--exact` names the one test the child
 //!   re-enters.
@@ -48,19 +48,20 @@ mod compact_gc;
 mod damaged_id_sidecar;
 mod disk_cache;
 mod drain_tombstones;
+mod format_upgrade;
 mod fts_versions_fixture;
 mod gc_stale_snapshot;
 mod manifest;
+mod optimize_format_upgrade;
 mod query;
 mod range_index;
-mod reindex;
-mod reindex_crash;
-mod reindex_fixture;
-mod reindex_invariance;
 mod schema;
 mod storage;
 mod unreadable_index;
 mod update_crash_property;
+mod upgrade_crash;
+mod upgrade_fixture;
+mod upgrade_invariance;
 mod vector_cosine_normalize;
 mod vector_law_serving;
 mod vector_phase_profile;

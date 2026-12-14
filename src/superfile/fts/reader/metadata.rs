@@ -581,7 +581,7 @@ pub struct ColumnMeta {
     ///
     /// Below what this engine's chain emits, the column's terms and a
     /// query's terms can disagree for the same text, so the column is
-    /// stale and a reindex must re-analyze it. Carried across a rewrite
+    /// stale and only re-analysis repairs it. Carried across a rewrite
     /// unchanged: copying postings does not re-analyze them.
     ///
     /// `None` is not `Some(0)`. A recorded zero is a known-stale carry; an

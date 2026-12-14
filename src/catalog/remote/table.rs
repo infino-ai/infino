@@ -31,8 +31,8 @@ use serde_json::{Value, json};
 use super::{RemoteCatalog, read_arrow, read_json, wire};
 use crate::{
     Bm25FieldsOptions, Bm25SearchOptions, BoolMode, FieldClause, GcError, GcReport,
-    IdempotencyToken, InfinoError, MutationStats, OptimizeError, OptimizeOptions, ReindexError,
-    ReindexOptions, StagedAppend, Supertable, TokenStatus, VectorFilter,
+    IdempotencyToken, InfinoError, MutationStats, OptimizeError, OptimizeOptions, OptimizeStatus,
+    StagedAppend, Supertable, TokenStatus, VectorFilter,
     catalog::table::Table,
     dynamic::rows_to_batch,
     superfile::VectorSearchOptions,
@@ -46,7 +46,6 @@ use crate::{
                 value_count_exprs, value_count_schema,
             },
         },
-        reindex::{PlannedRepair, ReindexReport, StalenessReport},
         schema::{TableSchema, change::SchemaPatch},
     },
 };
@@ -586,25 +585,10 @@ impl Table for RemoteTable {
         ))
     }
 
-    fn reindex(&self, _opts: &ReindexOptions) -> Result<ReindexReport, ReindexError> {
-        // A reindex rewrites committed superfiles in place, which is the
-        // hosted side's job for the same reason compaction is: it needs the
-        // storage backend and the writer slot, neither of which a client
-        // holds. Deliberately not exposed over the remote transport.
-        Err(ReindexError::NoStorage)
-    }
-
-    fn reindex_plan(&self, _opts: &ReindexOptions) -> Result<Vec<PlannedRepair>, ReindexError> {
-        // Planning reads every superfile's index metadata, same as the
-        // staleness report below and for the same reason.
-        Err(ReindexError::NoStorage)
-    }
-
-    fn index_staleness(&self, _opts: &ReindexOptions) -> Result<StalenessReport, ReindexError> {
-        // Reads every superfile's index metadata off the storage backend a
-        // client does not hold. Server-side for the same reason the
-        // reindex it describes is.
-        Err(ReindexError::NoStorage)
+    fn optimize_status(&self, _opts: &OptimizeOptions) -> Result<OptimizeStatus, OptimizeError> {
+        // Reads every superfile's footer off the storage backend a client
+        // does not hold; server-side, like the optimize it describes.
+        Err(OptimizeError::NoStorage)
     }
 
     fn gc(&self, _safety_gap: Duration) -> Result<GcReport, GcError> {

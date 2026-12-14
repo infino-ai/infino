@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
-//! Reindexing a stale table: what it plans, what it repairs, and that
-//! nothing a caller can observe moves.
+//! Upgrading a stale table's format with optimize: what the status
+//! predicts, what the upgrade repairs, and that nothing a caller can
+//! observe moves.
 //!
 //! The inputs are this engine's own tables made stale on one axis each
-//! (see [`crate::reindex_fixture`]): one records an older analysis
+//! (see [`crate::upgrade_fixture`]): one records an older analysis
 //! revision, which re-analysis repairs; one stores a duplicated footer
 //! region key, which a layout rewrite repairs.
 
@@ -14,16 +15,16 @@ use std::{collections::HashMap, fs, time::Duration};
 use bytes::Bytes;
 use futures::executor::block_on;
 use infino::{
-    ReindexMode, ReindexOptions, ReindexTarget, SuperfileIndex, Supertable, connect,
+    OptimizeOptions, Supertable, connect,
     superfile::{SuperfileReader, VectorSearchOptions, format::kv},
     supertable::manifest::SuperfileEntry,
 };
 use tempfile::TempDir;
 
-use crate::reindex_fixture::{
+use crate::upgrade_fixture::{
     N_DOCS, Staleness, TABLE, append_docs, assert_scores_equivalent, create_fixture_table,
     file_revisions, first_region, hits, hits_k, open_stale, probe_embedding, raw_footer_kvs,
-    repairing, scores_by_id, table_dir, vector_hits,
+    repairing, scores_by_id, status, table_dir, upgrade, upgrade_only, vector_hits,
 };
 
 /// Neighbours a footer-only open is probed for, matching the table-level
@@ -33,18 +34,12 @@ const FOOTER_PROBE_NEIGHBOURS: usize = 16;
 /// Documents appended beside the fixture's own to make a mixed table.
 const APPENDED_DOCS: u32 = 2;
 
-/// Asserts `table` has nothing to repair under any mode: staleness reports
-/// it current and every plan is empty.
+/// Asserts `table` has nothing to upgrade, with re-analysis on or off.
 fn assert_nothing_to_repair(table: &Supertable, when: &str) {
-    for options in [
-        ReindexOptions::default(),
-        ReindexOptions::rewriting(),
-        ReindexOptions::reanalyzing(),
-    ] {
-        let staleness = table.index_staleness(&options).expect("assess the table");
-        assert!(staleness.is_current(), "{when}: {staleness:?}");
-        let plan = table.reindex_plan(&options).expect("plan");
-        assert!(plan.is_empty(), "{when}: {plan:?}");
+    for reanalyze in [false, true] {
+        let status = status(table, &upgrade_only(reanalyze));
+        assert!(status.is_current(), "{when}: {status:?}");
+        assert_eq!(status.needing_upgrade, 0, "{when}: {status:?}");
     }
 }
 
@@ -70,7 +65,7 @@ fn a_freshly_written_table_has_nothing_to_repair() {
 
 /// A repair brings every superfile current, changes no answer, and a
 /// second run has nothing to do.
-fn assert_repair_converges(staleness: Staleness, options: ReindexOptions) {
+fn assert_repair_converges(staleness: Staleness, options: OptimizeOptions) {
     let fixture = open_stale(staleness);
     let table = &fixture.table;
     let ranking_before = scores_by_id(table, "body", "common shared", N_DOCS as usize);
@@ -82,22 +77,19 @@ fn assert_repair_converges(staleness: Staleness, options: ReindexOptions) {
         "the fixture's vector index returns nothing"
     );
 
-    let report = table.reindex(&options).expect("repair the stale table");
+    let rewritten = upgrade(table, &options);
     assert_eq!(
-        report.rewritten, fixture.superfiles,
-        "{staleness:?}: every stale superfile is rewritten: {report:?}"
+        rewritten, fixture.superfiles,
+        "{staleness:?}: every stale superfile is rewritten"
     );
-    assert_eq!(report.awaiting_reanalysis, 0, "{report:?}");
-    assert!(report.unrepairable_columns.is_empty(), "{report:?}");
     table.gc(Duration::ZERO).expect("collect superseded bytes");
 
+    let after = status(table, &upgrade_only(false));
     assert!(
-        table
-            .index_staleness(&ReindexOptions::default())
-            .expect("assess the repaired table")
-            .is_current(),
-        "{staleness:?}: the files still say they are behind"
+        after.is_current(),
+        "{staleness:?}: the files still say they are behind: {after:?}"
     );
+    assert!(after.unrepairable_columns.is_empty(), "{after:?}");
     assert_scores_equivalent(
         &scores_by_id(table, "body", "common shared", N_DOCS as usize),
         &ranking_before,
@@ -114,12 +106,12 @@ fn assert_repair_converges(staleness: Staleness, options: ReindexOptions) {
         "{staleness:?}: the repair moved the vector results it carries across"
     );
 
-    // Staleness is read from the files, so a finished run is self-evident
-    // and a second one plans nothing.
-    let again = table.reindex(&options).expect("a second run");
+    // Staleness is read from the files, so a finished upgrade is
+    // self-evident and a second one rewrites nothing.
     assert_eq!(
-        again.rewritten, 0,
-        "{staleness:?}: reindex is not idempotent"
+        upgrade(table, &options),
+        0,
+        "{staleness:?}: the upgrade is not idempotent"
     );
 }
 
@@ -127,25 +119,19 @@ fn assert_repair_converges(staleness: Staleness, options: ReindexOptions) {
 /// so the run terminates.
 #[test]
 fn reanalysis_repairs_a_table_an_older_analysis_wrote() {
-    assert_repair_converges(Staleness::Analysis, ReindexOptions::reanalyzing());
-}
-
-/// The default mode resolves an analysis-stale file to re-analysis.
-#[test]
-fn the_default_mode_repairs_an_analysis_stale_table() {
-    assert_repair_converges(Staleness::Analysis, ReindexOptions::default());
+    assert_repair_converges(Staleness::Analysis, upgrade_only(true));
 }
 
 /// A layout rewrite lays a duplicated footer out afresh.
 #[test]
 fn a_rewrite_repairs_a_duplicated_footer() {
-    assert_repair_converges(Staleness::DuplicatedFooter, ReindexOptions::rewriting());
+    assert_repair_converges(Staleness::DuplicatedFooter, upgrade_only(false));
 }
 
 /// A table holding both repaired and unrepaired superfiles reads as if it
 /// held neither kind.
 ///
-/// This is the state a reindex passes through on every multi-superfile
+/// This is the state an upgrade passes through on every multi-superfile
 /// table, the state an interrupted run leaves, and the one an append
 /// creates beside stale files. The corpus statistics a score is
 /// normalised by fold over superfiles recording different revisions.
@@ -173,16 +159,16 @@ fn a_mixed_table_reads_cleanly_across_revisions() {
     assert!(!ranking_mixed.is_empty(), "a mixed table returned nothing");
 
     // The appended files are current, so the planner skips them.
-    let report = table
-        .reindex(&ReindexOptions::default())
-        .expect("reindex a mixed table");
+    let before = status(table, &upgrade_only(true));
     assert_eq!(
-        report.already_current, appended,
-        "the superfiles this engine just wrote were not recognised as current: {report:?}"
+        before.superfiles - before.needing_upgrade,
+        appended,
+        "the superfiles this engine just wrote were not recognised as current: {before:?}"
     );
     assert_eq!(
-        report.rewritten, fixture.superfiles,
-        "every stale superfile is rewritten, and only those: {report:?}"
+        upgrade(table, &upgrade_only(true)),
+        fixture.superfiles,
+        "every stale superfile is rewritten, and only those"
     );
     assert_eq!(
         hits_k(table, "body", "common", with_appended),
@@ -196,14 +182,12 @@ fn a_mixed_table_reads_cleanly_across_revisions() {
     );
 }
 
-/// The assessment reports what the run then does — the same numbers, not
-/// a parallel estimate of them — and assessing changes nothing.
+/// The status reports what the upgrade then does (the same numbers, not
+/// a parallel estimate of them), and reading it changes nothing.
 fn assert_staleness_predicts_the_run(staleness: Staleness) {
     let fixture = open_stale(staleness);
     let table = &fixture.table;
-    let before = table
-        .index_staleness(&ReindexOptions::default())
-        .expect("assess a stale table");
+    let before = status(table, &upgrade_only(false));
 
     assert!(!before.is_current(), "{staleness:?}: the fixture is behind");
     assert_eq!(before.superfiles, fixture.superfiles, "{before:?}");
@@ -211,49 +195,48 @@ fn assert_staleness_predicts_the_run(staleness: Staleness) {
     assert!(before.unrepairable_columns.is_empty(), "{before:?}");
     match staleness {
         Staleness::Analysis => {
-            assert_eq!(before.needing_rewrite, 0, "{before:?}");
+            assert_eq!(before.needing_upgrade, 0, "{before:?}");
             assert_eq!(before.awaiting_reanalysis, fixture.superfiles, "{before:?}");
             assert_eq!(
-                before.bytes_to_rewrite, 0,
+                before.bytes_to_upgrade, 0,
                 "no file needs the cheap repair: {before:?}"
             );
         }
         Staleness::DuplicatedFooter => {
-            assert_eq!(before.needing_rewrite, fixture.superfiles, "{before:?}");
+            assert_eq!(before.needing_upgrade, fixture.superfiles, "{before:?}");
             assert_eq!(before.awaiting_reanalysis, 0, "{before:?}");
             assert!(
-                before.bytes_to_rewrite > 0,
+                before.bytes_to_upgrade > 0,
                 "a rewrite that moves no bytes is not a rewrite: {before:?}"
             );
         }
     }
 
     assert_eq!(
-        table
-            .index_staleness(&ReindexOptions::default())
-            .expect("assess again"),
+        status(table, &upgrade_only(false)),
         before,
-        "{staleness:?}: assessing the table changed it"
+        "{staleness:?}: reading the status changed the table"
+    );
+    let with_reanalysis = status(table, &upgrade_only(true));
+    assert_eq!(
+        with_reanalysis.needing_upgrade,
+        before.needing_upgrade + before.awaiting_reanalysis,
+        "{staleness:?}: re-analysis takes on exactly what awaited it"
     );
 
-    let report = table
-        .reindex(&ReindexOptions::default())
-        .expect("repair what the assessment described");
     assert_eq!(
-        report.rewritten,
-        before.needing_rewrite + before.awaiting_reanalysis,
-        "{staleness:?}: the run repaired a different number of files than predicted"
-    );
-    assert_eq!(
-        report.unrepairable_columns, before.unrepairable_columns,
-        "{staleness:?}: the run and the assessment name different unrepairable columns"
+        upgrade(table, &upgrade_only(true)),
+        with_reanalysis.needing_upgrade,
+        "{staleness:?}: the upgrade repaired a different number of files than predicted"
     );
 
-    let after = table
-        .index_staleness(&ReindexOptions::default())
-        .expect("assess the repaired table");
+    let after = status(table, &upgrade_only(false));
+    assert_eq!(
+        after.unrepairable_columns, before.unrepairable_columns,
+        "{staleness:?}: the upgrade and the status name different unrepairable columns"
+    );
     assert!(after.is_current(), "{staleness:?}: {after:?}");
-    assert_eq!(after.bytes_to_rewrite, 0, "{after:?}");
+    assert_eq!(after.bytes_to_upgrade, 0, "{after:?}");
     assert_eq!(
         after.superfiles, before.superfiles,
         "{staleness:?}: files appeared or vanished"
@@ -270,103 +253,27 @@ fn staleness_predicts_a_rewrite_run() {
     assert_staleness_predicts_the_run(Staleness::DuplicatedFooter);
 }
 
-/// A plan names each superfile with the repair its mode resolves to, and
-/// running it repairs exactly what it named.
-fn assert_plan_resolves(staleness: Staleness, options: ReindexOptions, expected: ReindexMode) {
-    let fixture = open_stale(staleness);
-    let table = &fixture.table;
-    let plan = table.reindex_plan(&options).expect("plan");
-    assert_eq!(plan.len(), fixture.superfiles, "{staleness:?}: {plan:?}");
-    assert!(
-        plan.iter().all(|p| p.mode == expected),
-        "{staleness:?} under {options:?} planned other than {expected:?}: {plan:?}"
-    );
-    assert_eq!(
-        table.reindex_plan(&options).expect("plan again"),
-        plan,
-        "planning changed the table"
-    );
-
-    let report = table.reindex(&options).expect("run the plan");
-    assert_eq!(report.rewritten, plan.len(), "{report:?}");
-    assert!(
-        table
-            .reindex_plan(&ReindexOptions::default())
-            .expect("plan the repaired table")
-            .is_empty(),
-        "a repaired table has nothing left to plan"
-    );
-}
-
-/// `Auto` gives each file the cheapest repair that makes it current.
-#[test]
-fn auto_plans_the_repair_each_staleness_needs() {
-    assert_plan_resolves(
-        Staleness::Analysis,
-        ReindexOptions::default(),
-        ReindexMode::Reanalyze,
-    );
-    assert_plan_resolves(
-        Staleness::DuplicatedFooter,
-        ReindexOptions::default(),
-        ReindexMode::Rewrite,
-    );
-}
-
-/// `Reanalyze` rebuilds terms even where only the layout is behind, and
-/// naming the FTS target explicitly plans what the default target does.
-#[test]
-fn reanalyze_and_the_fts_target_plan_as_named() {
-    assert_plan_resolves(
-        Staleness::DuplicatedFooter,
-        ReindexOptions::reanalyzing(),
-        ReindexMode::Reanalyze,
-    );
-    assert_plan_resolves(
-        Staleness::Analysis,
-        ReindexOptions::default().with_target(ReindexTarget::Superfile(SuperfileIndex::Fts)),
-        ReindexMode::Reanalyze,
-    );
-}
-
-/// The default mode leaves nothing stale, where a layout rewrite cannot.
+/// Without re-analysis, an analysis-stale table is left as it is and
+/// reported, where re-analysis brings it current.
 ///
-/// A rewrite copies postings, so it cannot clear an analysis revision; it
-/// plans nothing rather than a rewrite that would repeat on every run, and
-/// says what it left.
+/// A rewrite copies postings, so it cannot clear an analysis revision; the
+/// upgrade plans nothing rather than a rewrite that would repeat on every
+/// pass.
 #[test]
-fn the_default_mode_leaves_the_table_current_where_a_rewrite_cannot() {
+fn without_reanalysis_stale_terms_are_reported_not_rewritten() {
     let fixture = open_stale(Staleness::Analysis);
     let table = &fixture.table;
 
-    let rewrite = table
-        .reindex(&ReindexOptions::rewriting())
-        .expect("a rewrite over an analysis-stale table");
+    assert_eq!(upgrade(table, &upgrade_only(false)), 0);
+    let left = status(table, &upgrade_only(false));
     assert_eq!(
-        (rewrite.rewritten, rewrite.awaiting_reanalysis),
-        (0, fixture.superfiles),
-        "a rewrite has to leave the analysis axis behind and say so: {rewrite:?}"
+        left.awaiting_reanalysis, fixture.superfiles,
+        "the stale terms are reported: {left:?}"
     );
-    assert!(
-        !table
-            .index_staleness(&ReindexOptions::default())
-            .expect("assess")
-            .is_current(),
-        "a rewrite left the table looking finished"
-    );
+    assert!(!left.is_current(), "{left:?}");
 
-    let report = table
-        .reindex(&ReindexOptions::default())
-        .expect("the default repairs the table");
-    assert_eq!(report.rewritten, fixture.superfiles, "{report:?}");
-    assert_eq!(report.awaiting_reanalysis, 0, "{report:?}");
-    assert!(
-        table
-            .index_staleness(&ReindexOptions::default())
-            .expect("assess")
-            .is_current(),
-        "the default mode finished with the table still stale"
-    );
+    assert_eq!(upgrade(table, &upgrade_only(true)), fixture.superfiles);
+    assert!(status(table, &upgrade_only(false)).is_current());
 }
 
 /// Vector hits from a superfile opened from its bytes alone, with no
@@ -382,7 +289,7 @@ fn footer_only_vector_hits(bytes: &Bytes, probe: &[f32]) -> Vec<(u32, f32)> {
     .expect("footer-only vector search")
 }
 
-/// A reindex that carries a superfile's vector subsection writes a footer
+/// An upgrade that carries a superfile's vector subsection writes a footer
 /// that describes the file it wrote, not the one it read.
 ///
 /// Re-analysis rebuilds the FTS blob, which can change size and move the
@@ -411,11 +318,8 @@ fn a_carried_vector_subsection_gets_a_footer_that_describes_it() {
         "one vector subsection per input"
     );
 
-    let report = table
-        .reindex(&ReindexOptions::default())
-        .expect("reindex a hybrid table");
     assert_eq!(
-        report.rewritten,
+        upgrade(table, &upgrade_only(true)),
         inputs.len(),
         "every superfile is rewritten"
     );
@@ -492,7 +396,7 @@ fn assert_footer_describes_layout(path: &str, bytes: &Bytes, entry: &SuperfileEn
 }
 
 /// A footer storing a stale vector region key ahead of the real one is
-/// found, and a reindex repairs it.
+/// found, and an upgrade repairs it.
 ///
 /// The engine reads the last copy, so the table searches correctly and
 /// its FTS index is current — only the footer says the file needs work.
@@ -510,11 +414,9 @@ fn a_duplicated_vector_region_key_is_found_and_repaired() {
         "the fixture's vector index returns nothing"
     );
 
-    let before = table
-        .index_staleness(&ReindexOptions::default())
-        .expect("assess");
+    let before = status(table, &upgrade_only(false));
     assert_eq!(
-        before.needing_rewrite, fixture.superfiles,
+        before.needing_upgrade, fixture.superfiles,
         "every duplicated footer needs a rewrite: {before:?}"
     );
     // The copy this engine reads agrees with the manifest, so these are
@@ -524,11 +426,12 @@ fn a_duplicated_vector_region_key_is_found_and_repaired() {
         "a stale duplicate was reported as inconsistent: {before:?}"
     );
 
-    let report = table
-        .reindex(&repairing(Staleness::DuplicatedFooter))
-        .expect("repair the duplicated footers");
-    assert_eq!(report.rewritten, fixture.superfiles, "{report:?}");
-    assert!(report.inconsistent_footers.is_empty(), "{report:?}");
+    assert_eq!(
+        upgrade(table, &repairing(Staleness::DuplicatedFooter)),
+        fixture.superfiles
+    );
+    let after = status(table, &upgrade_only(false));
+    assert!(after.inconsistent_footers.is_empty(), "{after:?}");
     table.gc(Duration::ZERO).expect("collect superseded bytes");
 
     let reader = table.local_handle().reader().expect("reader");

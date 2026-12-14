@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
-//! A reindex repairs the FTS blob and carries every other spliced region
+//! An upgrade repairs the FTS blob and carries every other spliced region
 //! across byte for byte.
 //!
 //! Regions are read from the footer rather than listed here, so one added
@@ -19,14 +19,14 @@ use std::{
 use arrow_array::{Array, Decimal128Array, LargeStringArray};
 use datafusion::prelude::{Expr, col, lit};
 use infino::{
-    Connection, ReindexOptions, Supertable,
+    Connection, Supertable,
     superfile::format::{footer::read_kv_metadata, kv as footer_kv},
     supertable::wal::tombstones_codec::decode_sidecar,
 };
 
-use super::reindex_fixture::{
+use super::upgrade_fixture::{
     StaleTable, Staleness, TABLE, files_with_extension, footer_values, open_stale, probe_embedding,
-    repairing, superfile_paths, vector_hits,
+    repairing, status, superfile_paths, upgrade, upgrade_only, vector_hits,
 };
 
 // Footer keys come from `format::kv`, not from copies: a test that spells
@@ -35,7 +35,7 @@ use super::reindex_fixture::{
 const REGION_OFFSET_SUFFIX: &str = ".offset";
 /// Key suffix holding a region's byte length.
 const REGION_LENGTH_SUFFIX: &str = ".length";
-/// The region a reindex exists to repair.
+/// The region an upgrade exists to repair.
 const FTS_REGION: &str = "fts";
 /// The stable-id sidecar, which a repair re-encodes as a side effect.
 const IDS_REGION: &str = "ids";
@@ -180,13 +180,10 @@ pub(crate) fn rows_by_id(db: &Connection) -> Vec<(i128, String, String, Option<S
 /// pass every byte-identity check below without carrying anything.
 fn repair(fixture: &StaleTable, staleness: Staleness) {
     let table = &fixture.table;
-    let report = table
-        .reindex(&repairing(staleness))
-        .expect("repair the stale table");
     assert_eq!(
-        report.rewritten, fixture.superfiles,
-        "{staleness:?}: the repair skipped superfiles, so nothing below is being tested: \
-         {report:?}"
+        upgrade(table, &repairing(staleness)),
+        fixture.superfiles,
+        "{staleness:?}: the repair skipped superfiles, so nothing below is being tested"
     );
     table.gc(Duration::ZERO).expect("collect superseded bytes");
 }
@@ -428,21 +425,16 @@ fn a_second_run_over_a_table_with_deletions_has_nothing_to_do() {
 
     repair(&fixture, Staleness::Analysis);
 
-    let after = table
-        .index_staleness(&ReindexOptions::default())
-        .expect("assess the repaired table");
+    let after = status(table, &upgrade_only(false));
     assert!(
         after.is_current(),
         "a repaired table still reports work, so the run would repeat it: {after:?}"
     );
 
-    let second = table
-        .reindex(&ReindexOptions::default())
-        .expect("a second run is allowed");
     assert_eq!(
-        second.rewritten, 0,
-        "a second run rewrote superfiles the first had already brought \
-         current: {second:?}"
+        upgrade(table, &upgrade_only(true)),
+        0,
+        "a second run rewrote superfiles the first had already brought current"
     );
 }
 

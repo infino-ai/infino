@@ -21,9 +21,6 @@ const STREAM = "stream";
 const REMOVED_SEARCH_OPTIONS: Record<string, string> = {
   stats: "term search scores with table-wide statistics; prefix search and lazily loaded tables score each segment with its own",
 };
-const REMOVED_REINDEX_OPTIONS: Record<string, string> = {
-  trustWriterAnalysis: "every superfile records its analysis revision",
-};
 
 /** Throws a `TypeError` naming the first removed option `opts` carries. */
 function rejectRemovedOptions(call: string, opts: object | null | undefined, removed: Record<string, string>): void {
@@ -306,71 +303,30 @@ export interface OptimizeOptions {
    * rerank pool lags), `"force"` (always), or `"skip"` (never; storage
    * compaction still runs). Omit for `"auto"`. */
   recalibrate?: "auto" | "force" | "skip";
+  /** Also re-tokenize superfiles whose terms an older analysis produced.
+   * Omit for `false`: those are reported by `optimizeStatus` and left. */
+  reanalyze?: boolean;
 }
 
-/** How much a reindex repairs. `"auto"` gives each superfile the cheapest
- * repair that makes it current; `"rewrite"` brings layouts current and leaves
- * superfiles whose terms are stale (reported); `"reanalyze"` re-tokenizes every
- * stale superfile from its stored text. */
-export type ReindexMode = "auto" | "rewrite" | "reanalyze";
-
-/** Options for `reindex`, `reindexPlan` and `indexStaleness`; all fields
- * optional (omitted ⇒ engine default). Repairs the full-text index. */
-export interface ReindexOptions {
-  /** How much to repair; omit for `"auto"`. */
-  mode?: ReindexMode;
-  /** How old a sealed tombstone sidecar has to be, in milliseconds, before a
-   * rewrite takes it over. Omit to use the table's compaction setting. */
-  staleSealTimeoutMs?: number;
-}
-
-/** What a `reindex` did. */
-export interface ReindexReport {
-  /** Superfiles rewritten into the current format. */
-  rewritten: number;
-  /** Superfiles already current when the run planned. */
-  alreadyCurrent: number;
-  /** Superfiles holding terms from an older analysis that this run's mode
-   * cannot repair (non-zero only under `"rewrite"`). */
-  awaitingReanalysis: number;
-  /** Stale superfiles another run held; run again to finish them. */
-  heldByAnotherRun: number;
-  /** Columns whose text was never stored, so no repair can fix their terms;
-   * only re-ingesting them from source can. */
-  unrepairableColumns: string[];
-  /** Superfiles left untouched because their footer places a blob where
-   * the file or its manifest entry contradicts; they need inspection. */
-  inconsistentFooters: string[];
-}
-
-/** What a `reindex` would do, and what it would cost. */
-export interface StalenessReport {
-  /** Superfiles in the table, stale or not. */
+/** How far a table is from the format this engine writes, as `optimize`
+ * would bring it. */
+export interface OptimizeStatus {
+  /** Superfiles in the table, current or not. */
   superfiles: number;
-  /** Superfiles whose layout is behind — what `"rewrite"` would rewrite. */
-  needingRewrite: number;
-  /** Superfiles holding terms from an older analysis, which only
-   * re-analysis repairs. */
+  /** Superfiles `optimize` with the same options would rewrite. */
+  needingUpgrade: number;
+  /** Live bytes those rewrites read and write again. */
+  bytesToUpgrade: number;
+  /** Superfiles holding terms from an older analysis, left because
+   * `reanalyze` is off. */
   awaitingReanalysis: number;
-  /** Live bytes a `"rewrite"` would read and write again. */
-  bytesToRewrite: number;
-  /** Columns no repair can fix, because their text was never stored. */
+  /** Columns no rewrite can fix, because their text was never stored. */
   unrepairableColumns: string[];
   /** Superfiles whose footer places a blob where the file or its manifest
-   * entry contradicts. A reindex reports these and never rewrites them. */
+   * entry contradicts. Optimize reports these and never rewrites them. */
   inconsistentFooters: string[];
-  /** Whether a reindex would do nothing at all. */
+  /** Whether `optimize` would leave nothing behind. */
   isCurrent: boolean;
-}
-
-/** One superfile a `reindex` would repair, and how. */
-export interface PlannedRepair {
-  /** The superfile the run reads and replaces. */
-  superfileId: string;
-  /** The repair it gets — never `"auto"`, which the plan has resolved. */
-  mode: Exclude<ReindexMode, "auto">;
-  /** Live bytes in the superfile. */
-  liveBytes: number;
 }
 
 export interface Bm25SearchOptions {
@@ -866,14 +822,29 @@ export class Table {
   }
 
   /**
-   * Merge small / underfilled superfiles into larger ones (omit `settings`
-   * for engine defaults).
+   * Merge small / underfilled superfiles into larger ones, and rewrite every
+   * superfile older than the format this engine writes (omit `settings` for
+   * engine defaults). Rows, their order and their `_id`s are unchanged.
+   *
+   * Throws an Error whose message starts with `AlreadyRunningError:` while
+   * another optimize holds the table; retry later.
    *
    * **Local connections only.** On Infino Cloud, compaction is managed for you,
    * so calling this on a hosted (`https://…`) connection throws.
    */
   optimize(settings?: OptimizeOptions): void {
     guard(this.remote, () => this.inner.optimize(settings));
+  }
+
+  /**
+   * What {@link Table.optimize} with the same `settings` would upgrade, and
+   * what it would cost. Writes nothing, so it is safe against a live table.
+   *
+   * **Local durable connections only.** On a `memory://` table this throws
+   * with `code` `"InvalidArg"`; on a hosted connection it throws.
+   */
+  optimizeStatus(settings?: OptimizeOptions): OptimizeStatus {
+    return guard(this.remote, () => this.inner.optimizeStatus(settings));
   }
 
   /**
@@ -886,36 +857,6 @@ export class Table {
    */
   gc(graceSecs: number): GcReport {
     return guard(this.remote, () => this.inner.gc(graceSecs));
-  }
-
-  /**
-   * Repair every superfile whose full-text index is behind what this engine
-   * writes. Rows, their order and their `_id`s are unchanged.
-   *
-   * Throws an Error whose message starts with `AlreadyRunningError:` while an
-   * `optimize` or another reindex holds the table — retry later.
-   *
-   * **Local durable connections only.** A `memory://` table has nothing to
-   * repair and a hosted table's storage is the service's, so on either this —
-   * and `reindexPlan` / `indexStaleness` — throws with `code` `"InvalidArg"`.
-   */
-  reindex(options?: ReindexOptions): ReindexReport {
-    rejectRemovedOptions("reindex", options, REMOVED_REINDEX_OPTIONS);
-    return guard(this.remote, () => this.inner.reindex(options));
-  }
-
-  /** The superfiles {@link Table.reindex} would repair under `options`, and
-   * the repair each gets — without repairing anything. Writes nothing. */
-  reindexPlan(options?: ReindexOptions): PlannedRepair[] {
-    rejectRemovedOptions("reindexPlan", options, REMOVED_REINDEX_OPTIONS);
-    return guard(this.remote, () => this.inner.reindexPlan(options));
-  }
-
-  /** What is behind and what repairing it would cost. Writes nothing, so it is
-   * safe against a live table. */
-  indexStaleness(options?: ReindexOptions): StalenessReport {
-    rejectRemovedOptions("indexStaleness", options, REMOVED_REINDEX_OPTIONS);
-    return guard(this.remote, () => this.inner.indexStaleness(options));
   }
 }
 

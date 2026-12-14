@@ -940,6 +940,27 @@ impl Connection {
         Ok(Supertable::from_local(self.open_table_handle(name)?))
     }
 
+    /// Open table `name` through the storage `wrap` returns for its own,
+    /// with no disk cache and outside the connection's handle cache, so a
+    /// test can meter or fault every read the table makes.
+    #[cfg(feature = "test-helpers")]
+    pub fn open_table_with_storage(
+        &self,
+        name: &str,
+        wrap: impl FnOnce(Arc<dyn StorageProvider>) -> Arc<dyn StorageProvider>,
+    ) -> Result<Supertable, InfinoError> {
+        let CatalogStore::Storage { root, .. } = &self.inner.store else {
+            return Err(InfinoError::Unsupported(
+                "open_table_with_storage needs a storage-backed catalog".to_string(),
+            ));
+        };
+        let resolved = self.resolve_table(root, name, "open_table")?;
+        let options = resolved.options.with_storage(wrap(resolved.storage));
+        let handle = SupertableHandle::open(options)
+            .map_err(|e| InfinoError::from(e).with_context("open_table", Some(name)))?;
+        Ok(Supertable::from_local(handle))
+    }
+
     /// The schema document of table `name`: its live columns with their
     /// ids, types, nullability and indexes, the field cap, and the
     /// `schema_id` a write can compare against. What this returns is also

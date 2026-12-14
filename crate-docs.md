@@ -128,18 +128,16 @@ live on the [`Connection`] and [`Supertable`] pages:
   - **Write** — [`append`](Supertable::append),
     [`update`](Supertable::update), [`delete`](Supertable::delete), and the
     experimental SQL-only bulk load [`hydrate`](Supertable::hydrate).
-  - **Maintain** — [`optimize`](Supertable::optimize),
-    [`gc`](Supertable::gc), and [`schema`](Supertable::schema).
-  - **Repair** — [`reindex`](Supertable::reindex) brings stale superfiles'
-    full-text indexes current; [`reindex_plan`](Supertable::reindex_plan)
-    and [`index_staleness`](Supertable::index_staleness) report what it
-    would do, without writing anything.
+  - **Maintain** — [`optimize`](Supertable::optimize) merges small
+    superfiles and rewrites every superfile older than the format this
+    engine writes; [`optimize_status`](Supertable::optimize_status)
+    reports what it would upgrade, without writing anything. Also
+    [`gc`](Supertable::gc) and [`schema`](Supertable::schema).
 
 Supporting types: [`IndexSpec`], [`Metric`], [`BoolMode`],
 [`VectorFilter`], [`ConnectOptions`], [`MutationStats`],
-[`GcReport`], [`ReindexOptions`], [`ReindexReport`], [`StalenessReport`],
-[`PlannedRepair`], and the [`InfinoError`], [`OptimizeError`], [`GcError`], and
-[`ReindexError`] error enums.
+[`GcReport`], [`OptimizeStatus`], and the [`InfinoError`], [`OptimizeError`]
+and [`GcError`] error enums.
 
 ## Cargo features
 
