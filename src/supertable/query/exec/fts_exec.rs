@@ -2513,10 +2513,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_text_and_range_where_on_a_reordered_file_ranks_exactly_its_rows() {
-        // A reordered superfile under `tag = 'red'` and a range on `n`.
-        // - The scope stays in rows: a range leaf is checked in rows only.
+        // A reordered superfile under `tag = 'red'` and a range on `n` that cuts the file.
+        // - The scope stays in rows: a range leaf cutting a file is checked in rows.
         // - With `k` above the row count, the hits are exactly the rows both keep.
-        // This test pins that a range leaf never goes through blob ids.
+        // This test pins that a range leaf cutting the file never goes through blob ids.
         let (st, _storage_dir, _cache_dir) = mapped_body_tag_table(MAPPED_COMMITS);
         let file = the_superfile_reader(&st).await;
         assert!(
@@ -2541,6 +2541,45 @@ mod tests {
         assert_eq!(
             bodies_of(&reader, &shared_search(MAPPED_EVERY_HIT, &filter)),
             bodies_kept(|n| mapped_tag(n) == "red" && (lo..=hi).contains(&(n as i64))),
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_holding_every_row_keeps_a_ranked_scope_in_blob_ids() {
+        // A reordered superfile under `tag = 'red'` and a range on `n` that every row of the
+        // file lies in, by its statistics.
+        // - The scope is in blob ids: the range bounds nothing there.
+        // - With a small `k`, the hits are rows both keep, and no doc-id map is read.
+        // - With `k` above the row count, the hits are exactly the rows both keep.
+        // This test pins that a range the statistics prove does not force rows.
+        let (st, _storage_dir, _cache_dir) = mapped_body_tag_table(MAPPED_COMMITS);
+        let file = the_superfile_reader(&st).await;
+        let fts = file.fts().expect("fts");
+        assert!(fts.has_doc_map(), "the merge must reorder");
+        let reader = st.reader().expect("reader");
+        let (lo, hi) = (-1_i64, 1_000_000_i64);
+        let filters = vec![
+            col("tag")
+                .eq(lit("red"))
+                .and(col("n").gt_eq(lit(lo)))
+                .and(col("n").lt_eq(lit(hi))),
+        ];
+        let plan = candidate_plan_for_filters(reader.manifest(), &filters);
+        assert!(plan.has_range(), "the plan holds a range leaf");
+        let scope = reader
+            .block_on(reader.rank_scope(&filters, &plan))
+            .expect("scope");
+        assert_in_blob_ids(&scope);
+        let filter = format!("tag = 'red' AND n >= {lo} AND n <= {hi}");
+        let want = bodies_kept(|n| mapped_tag(n) == "red");
+        let few = bodies_of(&reader, &shared_search(MAPPED_FEW_HITS, &filter));
+        assert_eq!(few.len(), MAPPED_FEW_HITS);
+        assert!(few.iter().all(|b| want.binary_search(b).is_ok()), "{few:?}");
+        // Checked before every hit becomes a row below, which reads the map.
+        assert!(!fts.doc_map_is_read(), "the scope read the doc-id map");
+        assert_eq!(
+            bodies_of(&reader, &shared_search(MAPPED_EVERY_HIT, &filter)),
+            want
         );
     }
 
