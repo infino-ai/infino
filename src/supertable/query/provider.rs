@@ -2680,14 +2680,24 @@ impl SupertableProvider {
             .filter(|all| all.len() <= in_flight)
             .map(|all| all.to_vec())
             .unwrap_or_default();
+        // Each open on a task of its own: an open decodes what it reads, and on the selection's
+        // task it would hold the selection's term-index reads back until it was done.
+        let opening: Vec<_> = listed
+            .iter()
+            .map(|entry| {
+                let id = entry.superfile_id;
+                let open = tokio::spawn(self.reader_opening(Arc::clone(entry)));
+                async move {
+                    // An open that fails here is retried, and reported, when the file is reached.
+                    let reader = open.await.ok()?.ok()?;
+                    Some((id, reader))
+                }
+            })
+            .collect();
         let (survivors, mut opened) = tokio::try_join!(
             self.select_survivors(filters),
-            join_all(listed.iter().map(|entry| async move {
-                // An open that fails here is retried, and reported, when the file is reached.
-                let reader = self.scan_reader(entry).await.ok()?;
-                Some((entry.superfile_id, reader))
-            }))
-            .map(|opened| Ok(opened.into_iter().flatten().collect::<HashMap<_, _>>())),
+            join_all(opening)
+                .map(|opened| Ok(opened.into_iter().flatten().collect::<HashMap<_, _>>())),
         )?;
         let kept: HashSet<Uuid> = survivors.iter().map(|entry| entry.superfile_id).collect();
         opened.retain(|id, _| kept.contains(id));
@@ -2707,9 +2717,20 @@ impl SupertableProvider {
             .take(in_flight);
         let (mut locations, first_opened, ()) = tokio::try_join!(
             self.located_terms(terms.into_iter().chain(beside).collect(), &survivors),
-            try_join_all(first.map(|entry| async move {
-                Ok::<_, DataFusionError>((entry.superfile_id, self.scan_reader(entry).await?))
-            })),
+            try_join_all(
+                first
+                    .map(|entry| {
+                        let id = entry.superfile_id;
+                        let open = tokio::spawn(self.reader_opening(Arc::clone(entry)));
+                        async move {
+                            let reader = open
+                                .await
+                                .map_err(|e| DataFusionError::External(Box::new(e)))??;
+                            Ok::<_, DataFusionError>((id, reader))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            ),
             self.prefetch_tombstones(&survivors, now)
                 .map(Ok::<_, DataFusionError>),
         )?;
@@ -3913,30 +3934,43 @@ impl SupertableProvider {
     /// indexes, kept by the same cache, so a later `prepared_scan_file` of the file finds it rather
     /// than opening the file again. A file whose manifest entry carries its open batch opens with
     /// no read.
-    async fn scan_reader(&self, entry: &SuperfileEntry) -> DfResult<Arc<SuperfileReader>> {
-        let storage = self.manifest.options.storage.as_ref();
-        let resident = superfile_reader_in_memory(
-            &self.store,
-            self.disk_cache.as_ref(),
-            storage,
-            &entry.uri,
-            &entry.storage_path(),
-            self.open_intent,
-        );
-        let (reader, _) = match resident {
-            Some(resident) => resident,
-            None => {
-                open_tiered(
-                    &self.store,
-                    self.disk_cache.as_ref(),
-                    storage,
-                    entry,
-                    self.open_intent,
-                )
-                .await?
-            }
-        };
-        Ok(reader)
+    async fn scan_reader(&self, entry: &Arc<SuperfileEntry>) -> DfResult<Arc<SuperfileReader>> {
+        self.reader_opening(Arc::clone(entry)).await
+    }
+
+    /// [`Self::scan_reader`] as a future that owns what it needs, for a task of its own.
+    fn reader_opening(
+        &self,
+        entry: Arc<SuperfileEntry>,
+    ) -> impl Future<Output = DfResult<Arc<SuperfileReader>>> + Send + 'static {
+        let store = Arc::clone(&self.store);
+        let disk_cache = self.disk_cache.clone();
+        let storage = self.manifest.options.storage.clone();
+        let open_intent = self.open_intent;
+        async move {
+            let resident = superfile_reader_in_memory(
+                &store,
+                disk_cache.as_ref(),
+                storage.as_ref(),
+                &entry.uri,
+                &entry.storage_path(),
+                open_intent,
+            );
+            let (reader, _) = match resident {
+                Some(resident) => resident,
+                None => {
+                    open_tiered(
+                        &store,
+                        disk_cache.as_ref(),
+                        storage.as_ref(),
+                        &entry,
+                        open_intent,
+                    )
+                    .await?
+                }
+            };
+            Ok(reader)
+        }
     }
 
     /// `entry` opened for planning as `prepared_scan_file` opens it, but neither registered with
