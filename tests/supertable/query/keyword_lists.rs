@@ -8,7 +8,8 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, LargeStringArray, RecordBatch, builder::ListBuilder, builder::StringBuilder,
+    Array, ArrayRef, LargeStringArray, RecordBatch,
+    builder::{ListBuilder, StringBuilder},
 };
 use arrow_schema::{DataType, Field, Schema};
 use infino::{
@@ -25,8 +26,9 @@ fn tags_type() -> DataType {
 }
 
 /// A table of `k` and its `tags`, one superfile per append. Append `i`
-/// holds `shared` on every row and `only{i}` on its first row; one row of
-/// each append has a null list, one an empty list, one a null value.
+/// holds `shared` on every row and `only{i}` on its first row; the first
+/// append's first row also holds an empty string. One row of each append
+/// has a null list, one an empty list, one a null value.
 fn tagged() -> (TempDir, Connection) {
     let dir = TempDir::new().expect("tempdir");
     let db = connect(dir.path().to_str().expect("utf-8")).expect("connect");
@@ -47,6 +49,9 @@ fn tagged() -> (TempDir, Connection) {
         tags.values().append_value(format!("only{i}"));
         tags.values().append_value("shared");
         tags.values().append_value("two words");
+        if i == 0 {
+            tags.values().append_value("");
+        }
         tags.append(true);
         // A row with the shared tag and a null value.
         tags.values().append_value("shared");
@@ -100,6 +105,10 @@ fn a_membership_test_answers_from_the_postings_as_unnesting_does() {
         let sql = format!("SELECT k FROM t WHERE array_has(tags, '{value}')");
         assert_eq!(keys(&db, &sql), expected, "{sql}");
     }
+    assert_eq!(
+        keys(&db, "SELECT k FROM t WHERE array_has(tags, '')"),
+        vec!["a0r0"]
+    );
     assert_eq!(
         keys(&db, "SELECT k FROM t WHERE array_has(tags, 'only1')"),
         vec!["a1r0"]
