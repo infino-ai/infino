@@ -12,11 +12,14 @@ use std::{
 };
 
 use bytes::Bytes;
-use memmap2::Mmap;
+use memmap2::{Advice, Mmap};
 use tempfile::{NamedTempFile, TempPath};
 use tracing::debug;
 
-use crate::supertable::reader_cache::disk::ScratchCharge;
+use crate::{
+    superfile::{OpenOptions, RangeHint, ReadError, SuperfileReader},
+    supertable::reader_cache::disk::ScratchCharge,
+};
 
 /// Newtype around `Arc<Mmap>` that delegates `AsRef<[u8]>`
 /// to the underlying `Mmap`. Lets the cache's `mmap: Arc<Mmap>`
@@ -60,6 +63,35 @@ fn open_readonly_mmap(path: &Path) -> io::Result<Mmap> {
 /// there may be mapped.
 pub(crate) fn mmap_readonly_bytes(path: &Path) -> io::Result<Bytes> {
     Ok(mmap_readonly_with_handle(path)?.1)
+}
+
+/// The pages of one read-only cache-file mapping, advised ahead of a reader's reads.
+#[derive(Debug)]
+pub(crate) struct MappedPages(Arc<Mmap>);
+
+impl RangeHint for MappedPages {
+    fn will_need(&self, bytes: &[u8]) {
+        let Some(offset) = (bytes.as_ptr() as usize).checked_sub(self.0.as_ptr() as usize) else {
+            return;
+        };
+        if bytes.is_empty() || offset.saturating_add(bytes.len()) > self.0.len() {
+            return;
+        }
+        // A hint that fails leaves the read to the page fault, as without it.
+        let _ = self.0.advise_range(Advice::WillNeed, offset, bytes.len());
+    }
+}
+
+/// Open the superfile in `bytes`, a mapping of a whole cache file, with its vector reads advised
+/// on `mmap` ahead of the scan.
+pub(crate) fn open_mapped_reader(
+    mmap: &Arc<Mmap>,
+    bytes: Bytes,
+    opts: OpenOptions,
+) -> Result<SuperfileReader, ReadError> {
+    let mut reader = SuperfileReader::open_with(bytes, opts)?;
+    reader.set_range_hint(Arc::new(MappedPages(Arc::clone(mmap))));
+    Ok(reader)
 }
 
 /// Read-only mmap `path`, returning both the mapping handle and `Bytes` that own a clone of it.

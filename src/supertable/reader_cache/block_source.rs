@@ -142,7 +142,7 @@ use futures::{
     future::{FutureExt, Shared, WeakShared, join_all},
     stream,
 };
-use memmap2::Mmap;
+use memmap2::{Advice, Mmap};
 use roaring::RoaringBitmap;
 use tokio::{select, sync::oneshot, task::JoinHandle, time::timeout};
 use tracing::{Instrument, warn};
@@ -2185,6 +2185,22 @@ impl BlockCachedSource {
         self.read_mapped(bf, start, len)
     }
 
+    /// The block file's read-only mapping, made on first use. `None` if mapping it failed.
+    fn mapping<'a>(&self, bf: &'a BlockFile) -> Option<&'a Arc<Mmap>> {
+        bf.mmap
+            .get_or_init(|| {
+                // SAFETY: the blocks file is pre-sized at creation
+                // (`file.set_len(size)`) and only ever written through
+                // `write_all_at` within that size, so a mapping of the full
+                // file never outruns it (no SIGBUS); the read-only shared
+                // mapping stays page-cache-coherent with those writes, and
+                // only blocks found filled (`all_filled` or a `Filled`
+                // segment) are read through it.
+                unsafe { Mmap::map(&bf.file) }.ok().map(Arc::new)
+            })
+            .as_ref()
+    }
+
     /// `[start, start+len)` of the sparse file as a slice of its mapping.
     /// `None` on a read error (caller degrades to passthrough).
     fn read_mapped(&self, bf: &BlockFile, start: u64, len: u64) -> Option<Bytes> {
@@ -2196,17 +2212,7 @@ impl BlockCachedSource {
         // the deferred rerank's exact-range gather). Slices keep the
         // mapping alive after eviction, exactly like the promoted
         // parquet/FTS mmaps.
-        let mapped = bf.mmap.get_or_init(|| {
-            // SAFETY: the blocks file is pre-sized at creation
-            // (`file.set_len(size)`) and only ever written through
-            // `write_all_at` within that size, so a mapping of the full
-            // file never outruns it (no SIGBUS); the read-only shared
-            // mapping stays page-cache-coherent with those writes, and
-            // only blocks found filled (`all_filled` or a `Filled`
-            // segment) are read through it.
-            unsafe { Mmap::map(&bf.file) }.ok().map(Arc::new)
-        });
-        if let Some(m) = mapped.as_ref() {
+        if let Some(m) = self.mapping(bf) {
             let s = usize::try_from(start).ok()?;
             let e = s.checked_add(usize::try_from(len).ok()?)?;
             if e <= m.len() {
@@ -2380,6 +2386,28 @@ impl LazyByteSource for BlockCachedSource {
         let bytes = self.read_sync(start, len)?;
         self.note_read(start, len);
         Some(bytes)
+    }
+
+    fn will_need(&self, start: u64, len: u64) {
+        // Only a block file that exists: a hint never creates one.
+        let Some(bf) = self.created_block_file() else {
+            return;
+        };
+        if len == 0 || start.saturating_add(len) > bf.size {
+            return;
+        }
+        let (b0, b1) = Self::block_span(start, len);
+        if !self.all_filled(b0, b1) {
+            return;
+        }
+        if let (Some(m), Ok(offset), Ok(len)) = (
+            self.mapping(bf),
+            usize::try_from(start),
+            usize::try_from(len),
+        ) {
+            // A hint that fails leaves the read to the page fault, as without it.
+            let _ = m.advise_range(Advice::WillNeed, offset, len);
+        }
     }
 
     fn note_read(&self, start: u64, len: u64) {
@@ -2831,6 +2859,35 @@ mod tests {
             std::path::PathBuf::from(idx).exists(),
             "index sidecar persisted alongside the blocks file"
         );
+    }
+
+    /// A read-ahead hint never downloads and never creates the blocks file: it
+    /// only advises pages already on it, and still serves those reads.
+    #[tokio::test]
+    async fn will_need_neither_downloads_nor_creates_the_blocks_file() {
+        const OBJ: usize = 3 * UNIT as usize + 1000;
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let uri = SuperfileUri::new_v4();
+        let path = dir.path().join("t.blocks");
+        let inner = Arc::new(CountingSource::new(OBJ));
+        let src = BlockCachedSource::new(
+            Arc::clone(&inner) as Arc<dyn LazyByteSource>,
+            Arc::downgrade(&store),
+            uri,
+            path.clone(),
+        );
+        store.install_block_entry_for_test(uri, Arc::clone(&src));
+
+        src.will_need(0, UNIT);
+        assert_eq!(inner.calls(), 0, "a hint downloads nothing");
+        assert!(!path.exists(), "a hint creates no blocks file");
+
+        let first = src.range(0, UNIT).await.expect("read");
+        store.block_jobs_settled().await;
+        src.will_need(0, UNIT);
+        assert_eq!(inner.calls(), 1, "only the read downloaded");
+        assert_eq!(src.try_get_range_sync(0, UNIT), Some(first));
     }
 
     /// Reopen/reconnect warm survival: a fresh source adopts a prior
