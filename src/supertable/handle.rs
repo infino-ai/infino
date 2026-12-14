@@ -1409,6 +1409,11 @@ impl Supertable {
         bridge_on_runtime(fut, &self.query_runtime())
     }
 
+    /// Rows this handle's current manifest holds, rows since deleted included.
+    pub(crate) fn rows_now(&self) -> u64 {
+        self.inner.manifest.load().n_docs_total()
+    }
+
     /// Whether this handle's current manifest carries the per-column statistics.
     pub(crate) fn statistics_loaded(&self) -> bool {
         self.inner.manifest.load().statistics_loaded()

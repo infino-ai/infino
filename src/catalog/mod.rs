@@ -1507,6 +1507,21 @@ impl Connection {
             );
         }
 
+        // A statement over small tables plans on one partition: spreading a
+        // few rows over one partition per core costs more than reading them
+        // (see `SMALL_STATEMENT_ROWS`).
+        if !handles.is_empty() {
+            let rows: u64 = handles.iter().map(SupertableHandle::rows_now).sum();
+            if rows <= SMALL_STATEMENT_ROWS {
+                ctx.state_ref()
+                    .write()
+                    .config_mut()
+                    .options_mut()
+                    .execution
+                    .target_partitions = 1;
+            }
+        }
+
         // Search TVFs resolve their leading table-name argument through
         // the catalog at call time (so a table named only inside a TVF —
         // not as a `FROM` relation — still resolves).
@@ -2156,6 +2171,16 @@ fn connective_cap_error(surface: &str) -> InfinoError {
 ///   `AND` does (refuses sooner, never admits more).
 ///
 /// Text that fails to tokenize passes; the parser reports it right after.
+/// The most rows a statement's tables may hold together for it to plan on
+/// one partition rather than one per core: one batch's worth. Over a table
+/// of a few rows, a plan spread over 16 partitions repartitions its rows
+/// twice and runs a task per partition for each stage, which costs far more
+/// than the rows: a `COUNT(*)` over 4 rows took 1.6 ms and a grouped count
+/// over a list column 6.8 ms. A search over many small tables runs many such
+/// statements at once, so that overhead fills every core. Above one batch the
+/// statement plans as before.
+const SMALL_STATEMENT_ROWS: u64 = 8192;
+
 fn ensure_sql_within_connective_cap(sql: &str) -> Result<(), InfinoError> {
     if sql.len() < MIN_BYTES_PER_CONNECTIVE * MAX_PREDICATE_CONNECTIVES {
         return Ok(());
