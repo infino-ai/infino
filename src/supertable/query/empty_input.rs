@@ -26,11 +26,9 @@
 use std::sync::Arc;
 
 use datafusion::{
-    common::tree_node::{Transformed, TreeNode, TreeNodeRecursion},
+    common::tree_node::{Transformed, TreeNode},
     config::ConfigOptions,
     error::Result as DfResult,
-    execution::session_state::SessionState,
-    logical_expr::LogicalPlan,
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
         ExecutionPlan, ExecutionPlanProperties,
@@ -102,30 +100,6 @@ fn returns_no_rows_on_empty_inputs(plan: &dyn ExecutionPlan) -> bool {
         || plan.downcast_ref::<LocalLimitExec>().is_some()
         || plan.downcast_ref::<CooperativeExec>().is_some()
         || plan.downcast_ref::<UnionExec>().is_some()
-}
-
-/// Whether the physical planner can build every expression of `plan`, each
-/// against the columns its node reads, as planning the statement does.
-pub(crate) fn builds_every_expression(plan: &LogicalPlan, state: &SessionState) -> DfResult<bool> {
-    let mut builds = true;
-    plan.apply(|node| {
-        // A selection's nodes read at most one input; a scan's own filters
-        // read the scan's columns.
-        let columns = match node.inputs()[..] {
-            [input] => input.schema(),
-            _ => node.schema(),
-        };
-        builds = node
-            .expressions()
-            .into_iter()
-            .all(|expr| state.create_physical_expr(expr, columns).is_ok());
-        Ok(if builds {
-            TreeNodeRecursion::Continue
-        } else {
-            TreeNodeRecursion::Stop
-        })
-    })?;
-    Ok(builds)
 }
 
 #[cfg(test)]

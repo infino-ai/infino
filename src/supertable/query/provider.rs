@@ -126,7 +126,6 @@ use tracing::{Instrument, debug, warn};
 use uuid::Uuid;
 
 use crate::{
-    runtime_metrics::op_stats::{self, OpStatsCollector},
     storage::StorageProvider,
     superfile::{
         ReadError, SuperfileReader,
@@ -1203,26 +1202,6 @@ impl SupertableProvider {
             .or_insert(merged)
             .value()
             .clone()
-    }
-
-    /// Whether `filters` rule out every superfile of the snapshot by the
-    /// manifest's statistics, so that no row holds them. Reads statistics
-    /// only, as [`Self::select_survivors`] does. The prune is metered apart
-    /// and counted as the query's own only when it rules every superfile
-    /// out: then it stands in for the scan's, and otherwise the scan that
-    /// follows prunes and counts again.
-    pub(crate) async fn rules_out_every_superfile(&self, filters: &[Expr]) -> DfResult<bool> {
-        let apart = Arc::new(OpStatsCollector::default());
-        let survivors =
-            op_stats::attached_to_future(Some(Arc::clone(&apart)), self.select_survivors(filters))
-                .await?;
-        if !survivors.is_empty() {
-            return Ok(false);
-        }
-        if let Some(stats) = op_stats::current() {
-            stats.add_all(&apart);
-        }
-        Ok(true)
     }
 
     // Lower `filters` to prune leaves and select the superfiles that

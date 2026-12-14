@@ -87,13 +87,10 @@ use datafusion::{
     },
     functions_aggregate::{count::count_all, expr_fn::count},
     logical_expr::{
-        Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, LogicalTableSource, TableScan, lit,
+        Expr, ExprFunctionExt, LogicalPlan, LogicalTableSource, TableScan, lit,
         simplify::SimplifyContext, utils::split_conjunction,
     },
-    optimizer::{
-        Optimizer,
-        simplify_expressions::{ExprSimplifier, SimplifyExpressions},
-    },
+    optimizer::simplify_expressions::ExprSimplifier,
 };
 use futures::future::try_join_all;
 use uuid::Uuid;
@@ -114,7 +111,6 @@ use crate::{
                 non_null_count, prepare_aggregate_inputs, term_count_inputs,
                 term_counts_worth_reading, value_counts_from_statistics,
             },
-            empty_input::builds_every_expression,
             exec::{
                 common::{collect_plan_metered, run_within_process_limit},
                 fields_exec::register_bm25_fields,
@@ -981,13 +977,11 @@ impl SupertableReader {
         if predicates.is_empty() {
             return Ok(Vec::new());
         }
-        let schema = Arc::new(
-            DFSchema::try_from(self.sql_schemas().scan().as_ref().clone())
-                .map_err(QueryError::DataFusion)?,
-        );
+        let schema = DFSchema::try_from(self.sql_schemas().scan().as_ref().clone())
+            .map_err(QueryError::DataFusion)?;
         let simplifier = ExprSimplifier::new(
             SimplifyContext::builder()
-                .with_schema(Arc::clone(&schema))
+                .with_schema(Arc::new(schema))
                 .build(),
         );
         // A predicate already one interval on a range-indexed column counts
@@ -1058,12 +1052,11 @@ impl SupertableReader {
     /// and the tombstones alone. A lone `column IS NOT NULL` is the column's
     /// non-null rows, from each superfile's null count when those answer
     /// for every superfile ([`non_null_count`]), else from the range index
-    /// as any other predicate. Any other predicate that rules out every
-    /// superfile by the manifest's statistics counts no row. `None` when a
-    /// predicate is neither answered so nor one interval on one
-    /// range-indexed column nor the literal `true`, or a superfile it keeps
-    /// has no range index over the column. `provider` is the caller's
-    /// [`Self::sql_provider`], so one call builds it once.
+    /// as any other predicate. `None` when a predicate is neither answered
+    /// so nor one interval on one range-indexed column nor the literal
+    /// `true`, or a superfile it keeps has no range index over the column.
+    /// `provider` is the caller's [`Self::sql_provider`], so one call builds
+    /// it once.
     fn count_where_from_index(
         &self,
         provider: &SupertableProvider,
@@ -1095,65 +1088,6 @@ impl SupertableReader {
                 }
                 Ok::<_, QueryError>(())
             })?;
-        }
-        // A predicate the range index cannot count is still counted here when
-        // the manifest's statistics rule out every superfile for it: no row
-        // matches, and a statement would plan and run an aggregate to say so.
-        let mut ruled_out: Vec<(usize, Vec<Expr>)> = Vec::new();
-        for (at, (predicate, count)) in predicates.iter().zip(&known).enumerate() {
-            if count.is_none()
-                && !matches!(
-                    predicate,
-                    Expr::Literal(ScalarValue::Boolean(Some(true)), _)
-                )
-                && provider.counted_range(predicate).is_none()
-            {
-                let filters = split_conjunction(predicate).into_iter().cloned().collect();
-                ruled_out.push((at, filters));
-            }
-        }
-        // Those prunes count as the query's own only once every predicate is
-        // answered here: on a fall back the statement prunes and counts
-        // again, so until then they are counted apart.
-        let ruled_out_prunes = Arc::new(OpStatsCollector::default());
-        if !ruled_out.is_empty() {
-            // One predicate a superfile may hold sends the whole call to the
-            // statement, so the prunes stop at the first such predicate.
-            let provider = &provider;
-            let none_match = self
-                .block_on(op_stats::attached_to_future(
-                    Some(Arc::clone(&ruled_out_prunes)),
-                    async {
-                        for (_, filters) in &ruled_out {
-                            if !provider.rules_out_every_superfile(filters).await? {
-                                return Ok(false);
-                            }
-                        }
-                        Ok::<_, DataFusionError>(true)
-                    },
-                ))
-                .map_err(QueryError::DataFusion)?;
-            if !none_match {
-                return Ok(None);
-            }
-            // The statistics read only the conjuncts that rule superfiles
-            // out, so a conjunct beside them (an unknown column, an operand
-            // of the wrong type) would go unchecked: a predicate the
-            // statement could not plan as a WHERE clause is left to the
-            // statement, which refuses it. Checked only here, once every
-            // predicate is ruled out, so a count that falls back does not
-            // pay for it.
-            let schemas = self.sql_schemas();
-            let state = self.sql_session_context()?.state();
-            if !ruled_out
-                .iter()
-                .all(|(at, _)| analyzes_as_predicate(&predicates[*at], schemas.scan(), &state))
-            {
-                return Ok(None);
-            }
-            for (at, _) in &ruled_out {
-                known[*at] = Some(0);
-            }
         }
         let mut counted = Vec::with_capacity(predicates.len());
         for (predicate, count) in predicates.iter().zip(&known) {
@@ -1197,16 +1131,10 @@ impl SupertableReader {
                 .map_err(QueryError::DataFusion)?,
         }
         .into_iter();
-        let counts: Option<Vec<u64>> = known
+        Ok(known
             .into_iter()
             .map(|count| count.or_else(|| indexed.next().flatten()))
-            .collect();
-        if counts.is_some()
-            && let Some(stats) = op_stats::current()
-        {
-            stats.add_all(&ruled_out_prunes);
-        }
-        Ok(counts)
+            .collect())
     }
 
     /// The pushdown-aware provider over this reader's pinned snapshot,
@@ -1503,37 +1431,6 @@ fn count_where_name(i: usize) -> String {
     format!("count_{i}")
 }
 
-/// Whether a statement could plan `predicate` as the `WHERE` clause of a
-/// scan of a table of `schema`: it builds a filter over such a scan, runs
-/// `state`'s analyzer on it (every column resolves, every operand coerces to
-/// what its operator takes, the whole reads as a truth value), then checks
-/// that the physical planner can build each expression (a cast between types
-/// with no conversion passes the analyzer). In between it runs the
-/// optimizer's expression simplification, the one optimizer rule that can
-/// refuse a statement: coercion turns `rating = 'abc'` into a cast of
-/// `'abc'` to the column type, and only folding that cast finds it invalid.
-/// These are the statement's own checks, short of optimizing it.
-fn analyzes_as_predicate(predicate: &Expr, schema: &SchemaRef, state: &SessionState) -> bool {
-    let source = Arc::new(LogicalTableSource::new(Arc::clone(schema)));
-    LogicalPlanBuilder::scan(TABLE_NAME, source, None)
-        .and_then(|scan| scan.filter(predicate.clone()))
-        .and_then(|filtered| filtered.build())
-        .and_then(|plan| {
-            state
-                .analyzer()
-                .execute_and_check(plan, state.config_options(), |_, _| {})
-        })
-        .and_then(|analyzed| {
-            Optimizer::with_rules(vec![Arc::new(SimplifyExpressions::new())]).optimize(
-                analyzed,
-                state,
-                |_, _| {},
-            )
-        })
-        .and_then(|simplified| builds_every_expression(&simplified, state))
-        .unwrap_or(false)
-}
-
 /// Whether `expr` reads another relation: an `IN`, `EXISTS` or scalar
 /// subquery anywhere in it.
 pub(crate) fn holds_subquery(expr: &Expr) -> bool {
@@ -1626,11 +1523,11 @@ mod tests {
         Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, Int64Array,
         LargeStringArray, RecordBatch, StringArray, StringViewArray,
     };
-    use arrow_schema::{DataType, Field, IntervalUnit, Schema, SchemaRef};
+    use arrow_schema::{DataType, Field, Schema, SchemaRef};
     use datafusion::{
-        common::{DFSchema, ScalarValue},
+        common::DFSchema,
         datasource::MemTable,
-        prelude::{Expr, SessionContext, cast, col, lit},
+        prelude::{SessionContext, col, lit},
     };
     use tokio::runtime::Runtime;
 
@@ -2339,153 +2236,6 @@ mod tests {
         );
     }
 
-    /// A predicate the range index cannot count (an `OR`) is counted as no
-    /// row, with no statement, when the statistics rule out every superfile
-    /// for it, and as its statement counts it when they do not.
-    #[test]
-    fn count_where_counts_a_predicate_no_superfile_holds_as_zero() {
-        let table = rating_table(&[0, 5, 9, 10, 10, 20, 99]);
-        let reader = table.reader().expect("reader");
-        let provider = reader.sql_provider();
-        let outside = col("rating")
-            .gt(lit(100i64))
-            .or(col("rating").lt(lit(-1i64)));
-        let inside = col("rating").eq(lit(5i64)).or(col("rating").eq(lit(20i64)));
-        // The zero comes from the statistics, not from an aggregate that
-        // also counts no row; the predicate they keep a superfile for, alone
-        // or beside the ruled-out one, is left to the statement.
-        assert_eq!(
-            reader
-                .count_where_from_index(&provider, from_ref(&outside))
-                .expect("count_where_from_index"),
-            Some(vec![0])
-        );
-        assert_eq!(
-            reader
-                .count_where_from_index(&provider, from_ref(&inside))
-                .expect("count_where_from_index"),
-            None
-        );
-        assert_eq!(
-            reader
-                .count_where_from_index(&provider, &[outside.clone(), inside.clone()])
-                .expect("count_where_from_index"),
-            None
-        );
-        assert_eq!(
-            reader
-                .count_where(&[outside.clone(), inside.clone()])
-                .expect("count_where"),
-            vec![0, 2]
-        );
-        assert_eq!(
-            reader.count_where(&[outside]).expect("count_where"),
-            vec![0]
-        );
-        assert_eq!(reader.count_where(&[inside]).expect("count_where"), vec![2]);
-        assert_eq!(
-            run_count(
-                &table,
-                "SELECT COUNT(*) FROM supertable WHERE rating > 100 OR rating < -1"
-            ),
-            0
-        );
-    }
-
-    /// A prune that rules out every superfile for one predicate counts as
-    /// the query's own only when the index answers every predicate: when
-    /// another predicate falls back to the statement, which prunes and
-    /// counts again, the superfiles are counted once, as the statement
-    /// alone counts them.
-    #[test]
-    fn count_where_counts_a_ruled_out_prune_once_on_a_fall_back() {
-        let table = rating_table(&[0, 5, 9, 10, 10, 20, 99]);
-        let reader = table.reader().expect("reader");
-        let superfiles = reader.n_superfiles() as u64;
-        let outside = col("rating")
-            .gt(lit(100i64))
-            .or(col("rating").lt(lit(-1i64)));
-        let inside = col("rating").eq(lit(5i64)).or(col("rating").eq(lit(20i64)));
-        let considered = |predicates: &[Expr]| {
-            let (counts, stats) = with_op_stats(|| reader.count_where(predicates));
-            counts.expect("count_where");
-            stats.superfiles_considered
-        };
-        assert_eq!(
-            considered(from_ref(&outside)),
-            superfiles,
-            "answered from the index: the prune stands in for the scan"
-        );
-        let statement_alone = considered(from_ref(&inside));
-        assert_eq!(statement_alone, superfiles, "the statement's own prune");
-        assert_eq!(
-            considered(&[outside, inside]),
-            statement_alone,
-            "the ruled-out prune is not counted beside the statement's"
-        );
-    }
-
-    /// A predicate the statistics rule out for every superfile is still
-    /// refused when the rest of it does not resolve against the table or is
-    /// not a truth value, as its statement refuses it, including under an
-    /// operator that reports a truth value without resolving its operand
-    /// (`LIKE`, a cast, `IS TRUE`); a valid one beside the same ruled-out
-    /// conjunct, under the same operators, is counted as no row.
-    #[test]
-    fn count_where_refuses_an_invalid_predicate_a_ruled_out_conjunct_holds() {
-        let table = rating_table(&[0, 5, 9, 10, 10, 20, 99]);
-        let reader = table.reader().expect("reader");
-        let outside = col("rating").gt(lit(100i64));
-        let invalid = [
-            outside.clone().and(col("absent").eq(lit(1i64))),
-            outside.clone().and(lit(1i64)),
-            outside.clone().and(col("absent").like(lit("x%"))),
-            outside.clone().and(cast(col("absent"), DataType::Boolean)),
-            outside.clone().and(col("rating").is_true()),
-            // A comparison, not `IS NOT NULL`: on a column that holds no null,
-            // simplification folds that to `true` and drops the cast.
-            outside.clone().and(
-                cast(
-                    col("rating"),
-                    DataType::Interval(IntervalUnit::MonthDayNano),
-                )
-                .not_eq(lit(ScalarValue::new_interval_mdn(0, 1, 0))),
-            ),
-            // Coercion casts the string to the column type; that cast of a
-            // literal fails only when simplification folds it.
-            outside.clone().and(col("rating").eq(lit("abc"))),
-        ];
-        let valid = [
-            outside.clone().and(col("rating").not_eq(lit(3i64))),
-            outside
-                .clone()
-                .and(cast(col("rating"), DataType::Utf8).like(lit("x%"))),
-            outside.clone().and(cast(col("rating"), DataType::Boolean)),
-            outside.and(col("rating").gt(lit(3i64)).is_true()),
-        ];
-        for predicate in &invalid {
-            assert!(
-                reader.count_where(from_ref(predicate)).is_err(),
-                "{predicate} alone"
-            );
-            assert!(
-                reader
-                    .count_where(&[valid[0].clone(), predicate.clone()])
-                    .is_err(),
-                "{predicate} beside a valid predicate"
-            );
-        }
-        for predicate in &valid {
-            assert_eq!(
-                reader
-                    .count_where(from_ref(predicate))
-                    .expect("count_where"),
-                vec![0],
-                "{predicate}"
-            );
-        }
-    }
-
     /// Superfiles of the differential test's table, one commit each.
     const DIFFERENTIAL_SUPERFILES: i64 = 4;
     /// Rows per superfile of the differential test's table; `rating` runs
@@ -2493,10 +2243,10 @@ mod tests {
     const DIFFERENTIAL_ROWS: i64 = 25;
 
     /// Predicates whose literals are not yet coerced to the column type, as
-    /// a caller writes them: the statistics prune them before the analyzer
-    /// casts anything, so each must count and select exactly what DataFusion
-    /// does over the same rows, or fail where it fails. Most rule out every
-    /// superfile; the rest keep some, so both paths are compared.
+    /// a caller writes them. Each must count and select exactly what
+    /// DataFusion does over the same rows, or fail where it fails. Most rule
+    /// out every superfile, so the plan folds to no rows; the rest keep
+    /// some, so both paths are compared.
     const PRE_COERCION_SHAPES: &[&str] = &[
         // A float literal against an integer column.
         "rating > 1000.5",
@@ -2535,12 +2285,12 @@ mod tests {
         "CAST(rating AS VARCHAR) = '5'",
     ];
 
-    /// The shortcuts for a predicate no superfile holds (the zero count of
-    /// `count_where` and the plan of no rows) agree with DataFusion over the
-    /// same rows in a plain in-memory table, for every pre-coercion shape:
-    /// the same count and rows, or an error on both.
+    /// `count_where`, and a statement whose scan the statistics leave empty
+    /// (planned as no rows), agree with DataFusion over the same rows in a
+    /// plain in-memory table, for every pre-coercion shape: the same count
+    /// and rows, or an error on both.
     #[test]
-    fn ruled_out_shortcuts_match_datafusion_on_pre_coercion_shapes() {
+    fn count_where_and_empty_plans_match_datafusion_on_pre_coercion_shapes() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("rating", DataType::Int64, false),
             Field::new("title", DataType::LargeUtf8, false),
