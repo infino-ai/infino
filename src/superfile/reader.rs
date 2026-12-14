@@ -74,7 +74,8 @@ use crate::{
     memory::ConnectionMemoryBudget,
     runtime_bridge::run_on_pool_unless_blocking,
     superfile::{
-        BytesLazyByteSource, LazyByteSource, LazyByteSourceError, LazySubSource, ReadError,
+        BytesLazyByteSource, LazyByteSource, LazyByteSourceError, LazySubSource, RangeHint,
+        ReadError,
         error::{FtsError, VectorError},
         format::{self, footer, kv},
         fts::{
@@ -1052,6 +1053,14 @@ impl SuperfileReader {
             resident_hole: None,
             loads: LoadWatch::default(),
         })
+    }
+
+    /// Tell `hint` which ranges of the vector blob a query reads next. Only for
+    /// a reader whose bytes are a slice of the mapping `hint` advises.
+    pub(crate) fn set_range_hint(&mut self, hint: Arc<dyn RangeHint>) {
+        if let Some(vec) = self.vec.as_mut() {
+            vec.set_range_hint(hint);
+        }
     }
 
     /// Open with explicit options. `OpenOptions { verify_crc: false }`
