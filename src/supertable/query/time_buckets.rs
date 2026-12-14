@@ -38,6 +38,7 @@ use datafusion::{
     physical_plan::ExecutionPlan,
     scalar::ScalarValue,
 };
+use futures::future::try_join_all;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
@@ -263,33 +264,39 @@ impl TimeBuckets {
             .map(|&bucket| self.truncation.keys(bucket))
             .collect::<Option<_>>()
             .ok_or_else(|| DataFusionError::Internal("a bucket past the column's range".into()))?;
-        let mut held = Vec::with_capacity(keys.len());
-        for &(lo, hi) in &keys {
-            match reader
-                .range_count(*field, data_type, lo, hi)
-                .await
-                .map_err(QueryError::from)?
-            {
-                Some(rows) => held.push(rows),
-                None => return self.split_by_values(table, reader, rows, name).await,
-            }
-        }
+        // Each bucket's count from the index's directory and the blocks it cuts, all at once.
+        let held = try_join_all(
+            keys.iter()
+                .map(|&(lo, hi)| reader.range_count(*field, data_type, lo, hi)),
+        )
+        .await
+        .map_err(QueryError::from)?;
+        let Some(held) = held.into_iter().collect::<Option<Vec<u64>>>() else {
+            return self.split_by_values(table, reader, rows, name).await;
+        };
         let largest = (0..held.len())
             .max_by_key(|&at| held[at])
             .expect("a spanning file has buckets");
         let pool = &table.manifest().options.reader_pool;
-        let mut counts = vec![0u64; buckets.len()];
-        for (at, &(lo, hi)) in keys.iter().enumerate() {
-            if at == largest {
-                continue;
+        // Every bucket's rows but the largest's, at once too.
+        let in_buckets = try_join_all(keys.iter().enumerate().map(|(at, &(lo, hi))| async move {
+            match at == largest {
+                true => Ok(None),
+                false => reader
+                    .range_rows(*field, data_type, lo, hi, Some(pool))
+                    .await
+                    .map(|rows| Some(rows.ok_or(at))),
             }
-            match reader
-                .range_rows(*field, data_type, lo, hi, Some(pool))
-                .await
-                .map_err(QueryError::from)?
-            {
-                Some(in_bucket) => counts[at] = rows.intersection_len(&in_bucket),
-                None => return self.split_by_values(table, reader, rows, name).await,
+        }))
+        .await
+        .map_err(QueryError::from)?;
+        let mut counts = vec![0u64; buckets.len()];
+        for (at, in_bucket) in in_buckets.into_iter().enumerate() {
+            match in_bucket {
+                None => {}
+                Some(Ok(in_bucket)) => counts[at] = rows.intersection_len(&in_bucket),
+                // The file has no range index over the column after all.
+                Some(Err(_)) => return self.split_by_values(table, reader, rows, name).await,
             }
         }
         let others: u64 = counts.iter().sum();
@@ -360,16 +367,15 @@ impl TableProvider for TimeBuckets {
             .exact_counts_by_file(&self.filters, state.config().batch_size(), &spanning)
             .await?;
         let mut totals: HashMap<i64, u64> = HashMap::new();
+        // The spanning files are split at once: each split is a read or two of the file's range
+        // index, a round trip to a cold store, and none depends on another.
+        let mut spanning = Vec::new();
         for file in per_file {
             if let Some(buckets) = self.spanned.get(&file.superfile) {
                 let (reader, rows) = file.rows.ok_or_else(|| {
                     DataFusionError::Internal("a spanning file's count came without rows".into())
                 })?;
-                for (bucket, rows) in self.split(&table, &reader, &rows, buckets).await? {
-                    if rows > 0 {
-                        *totals.entry(bucket).or_default() += rows;
-                    }
-                }
+                spanning.push((reader, rows, buckets));
                 continue;
             }
             let bucket = self.buckets.get(&file.superfile).ok_or_else(|| {
@@ -377,6 +383,18 @@ impl TableProvider for TimeBuckets {
             })?;
             if file.count > 0 {
                 *totals.entry(*bucket).or_default() += file.count;
+            }
+        }
+        let table = &table;
+        let splits = try_join_all(
+            spanning
+                .iter()
+                .map(|(reader, rows, buckets)| self.split(table, reader, rows, buckets)),
+        )
+        .await?;
+        for (bucket, rows) in splits.into_iter().flatten() {
+            if rows > 0 {
+                *totals.entry(bucket).or_default() += rows;
             }
         }
         let (starts, counts): (Vec<i64>, Vec<u64>) = totals.into_iter().unzip();
