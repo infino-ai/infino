@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Infino Authors
+
 //! A `keyword` index over a list of strings: each of a row's values is one
 //! term of its row, so a membership test is answered from the postings and
 //! skips the superfiles that hold none of its values.
