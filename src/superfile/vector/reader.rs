@@ -148,8 +148,8 @@ pub struct ColumnReader {
     /// docs / column). Materialising here amortizes the parse
     /// across every search call.
     /// Per-doc-norm carrier, shared by the residual family (`Sq8*`) and
-    /// the flat `Sq16` codec. For `Sq16` the `scale`/`offset` arrays are
-    /// empty (fixed grid) and only `per_doc_norms` is populated, so the
+    /// the flat `Sq16` codec. An `Sq16` column is always `Lazy` with every
+    /// offset at its norm table (fixed grid, no scale/offset arrays), so the
     /// reader's `cand.pos` norm indexing is byte-for-byte the residual
     /// family's. `None` for `Fp32` / `RabitqOnly`.
     pub(super) sq8_meta: Option<Sq8ColumnMeta>,
@@ -511,19 +511,25 @@ impl VectorReader {
         })
     }
 
-    /// Test-only accessor: the per-doc dequantized-norm table this
-    /// reader loaded from a column's `codec_meta` region (residual
-    /// family or `Sq16`). Returns `None` for a codec that carries no
-    /// norms, an unknown column, or a lazily-open source that has not
-    /// materialised the norms eagerly. Used by the Sq16 store/read
-    /// localization test to compare the loaded table against the norms
-    /// recomputed from the on-disk `u16` codes.
+    /// Test-only accessor: the per-doc dequantized-norm table of a
+    /// column's `codec_meta` region (residual family or `Sq16`), parsed at
+    /// open or read from the source. Returns `None` for a codec that
+    /// carries no norms, an unknown column, or a source that does not hold
+    /// the table. Used by the Sq16 store/read localization test to compare
+    /// the stored table against the norms recomputed from the on-disk `u16`
+    /// codes.
     #[cfg(test)]
     pub(crate) fn per_doc_norms_for_test(&self, column: &str) -> Option<std::sync::Arc<[f32]>> {
         let col = self.columns.iter().find(|c| c.name == column)?;
         match col.sq8_meta.as_ref()? {
             Sq8ColumnMeta::Eager { per_doc_norms, .. } => per_doc_norms.clone(),
-            Sq8ColumnMeta::Lazy { .. } => None,
+            Sq8ColumnMeta::Lazy { norms_abs_off, .. } => {
+                let start = (*norms_abs_off)?;
+                let bytes = self
+                    .source
+                    .try_get_range_sync(start..start + col.n_docs as usize * 4)?;
+                Some(Arc::from(parse_f32_le_vec(&bytes)))
+            }
         }
     }
 
@@ -1310,27 +1316,8 @@ impl VectorReader {
                     })
                 }
             } else if rerank_codec.is_sq16() && matches!(metric, Metric::L2Sq | Metric::Cosine) {
-                // Sq16 reuses the residual family's `Sq8ColumnMeta` norm
-                // carrier + `cand.pos` indexing verbatim; the only layout
-                // difference is that the per-doc norm table starts at the
-                // codec_meta head (no scale/offset arrays precede it), so
-                // `scale`/`offset` stay empty.
-                let meta_abs_start = subsection_off + codec_meta_off;
-                let norms_end = meta_abs_start + (col_n_docs as usize) * 4;
-                debug_assert_eq!(norms_end - meta_abs_start, actual_codec_meta_size);
-                if let Some(meta_bytes) = source.try_get_range_sync(meta_abs_start..norms_end) {
-                    Some(Sq8ColumnMeta::Eager {
-                        scale: Vec::new(),
-                        offset: Vec::new(),
-                        per_doc_norms: Some(Arc::from(parse_f32_le_vec(&meta_bytes))),
-                    })
-                } else {
-                    Some(Sq8ColumnMeta::Lazy {
-                        scale_abs_off: meta_abs_start,
-                        offset_abs_off: meta_abs_start,
-                        norms_abs_off: Some(meta_abs_start),
-                    })
-                }
+                debug_assert_eq!((col_n_docs as usize) * 4, actual_codec_meta_size);
+                Some(sq16_norms_meta(subsection_off + codec_meta_off))
             } else {
                 None
             };
@@ -1933,24 +1920,7 @@ impl VectorReader {
                 })
             }
         } else if rerank_codec.is_sq16() && matches!(metric, Metric::L2Sq | Metric::Cosine) {
-            // Sq16: per-doc norm table only (no scale/offset), carried in
-            // the shared `Sq8ColumnMeta` so norm indexing matches the
-            // residual family. See the main open path for the rationale.
-            let meta_abs_start = subsection_off + codec_meta_off;
-            let norms_end = meta_abs_start + (col_n_docs as usize) * 4;
-            if let Some(meta_bytes) = source.try_get_range_sync(meta_abs_start..norms_end) {
-                Some(Sq8ColumnMeta::Eager {
-                    scale: Vec::new(),
-                    offset: Vec::new(),
-                    per_doc_norms: Some(Arc::from(parse_f32_le_vec(&meta_bytes))),
-                })
-            } else {
-                Some(Sq8ColumnMeta::Lazy {
-                    scale_abs_off: meta_abs_start,
-                    offset_abs_off: meta_abs_start,
-                    norms_abs_off: Some(meta_abs_start),
-                })
-            }
+            Some(sq16_norms_meta(subsection_off + codec_meta_off))
         } else {
             None
         };
@@ -6557,6 +6527,19 @@ fn checked_dir_bounds(
 const SURVIVOR_RANGE_COALESCE_MAX_GAP: usize = 2 * 1024 * 1024;
 const SURVIVOR_RANGE_COALESCE_MAX_OVERFETCH: usize = 2 * 1024 * 1024;
 
+/// Where an `Sq16` column's per-doc norm table starts: the whole of its
+/// `codec_meta` region, with no scale or offset arrays before it. The table is
+/// never copied at open, whatever the source: each rerank reads its survivors'
+/// 4-byte norms straight from the region's bytes, so a file costs memory and
+/// reads in proportion to the rows a query reranks, not to the rows it holds.
+fn sq16_norms_meta(norms_abs_off: usize) -> Sq8ColumnMeta {
+    Sq8ColumnMeta::Lazy {
+        scale_abs_off: norms_abs_off,
+        offset_abs_off: norms_abs_off,
+        norms_abs_off: Some(norms_abs_off),
+    }
+}
+
 /// The column's whole `codec_meta` region when its quantizer metadata was
 /// left on disk at open: per-cluster scale and offset arrays ahead of the
 /// per-doc norm table for the fitted and residual codecs, the norm table
@@ -10970,6 +10953,46 @@ mod tests {
     // (> 2048 docs across multiple clusters) to drive the parallel arms.
     // Correctness is pinned by a self-query: the planted vector must
     // still come back at top-1, identical to the serial path.
+
+    /// An `Sq16` column opened over bytes already in memory keeps no copy of
+    /// its per-doc norm table: the rerank reads each survivor's norm from the
+    /// file's bytes, so the reader holds memory for its structures, not for
+    /// every row of the file, and a self-query still finds itself.
+    #[tokio::test]
+    async fn sq16_open_in_memory_keeps_no_norm_table() {
+        const DIM: usize = 16;
+        const N_CENT: usize = 4;
+        const N_DOCS: u32 = 4000;
+        const K: usize = 5;
+        const RERANK_MULT: usize = 8;
+        const QUERY_ROW: usize = 42;
+
+        let (blob, json, all) =
+            build_large_corpus(DIM, N_CENT, N_DOCS, RerankCodec::Sq16, Metric::Cosine);
+        let r = VectorReader::open(blob, &json).expect("open");
+        let col = &r.columns[0];
+        assert_eq!(col.rerank_codec, RerankCodec::Sq16);
+        assert!(
+            matches!(col.sq8_meta, Some(Sq8ColumnMeta::Lazy { .. })),
+            "an Sq16 column reads its norms from the file, not from a copy"
+        );
+        let norm_table = N_DOCS as usize * size_of::<f32>();
+        assert!(
+            col.held_bytes() < norm_table,
+            "the column holds {} bytes, as much as its {norm_table}-byte norm table",
+            col.held_bytes()
+        );
+
+        let hits = r
+            .search("v", &all[QUERY_ROW], K, N_CENT, RERANK_MULT)
+            .await
+            .expect("search");
+        assert_eq!(hits[0].0, QUERY_ROW as u32, "a self-query finds itself");
+        assert!(
+            col.held_bytes() < norm_table,
+            "a search parses no norm table into the column"
+        );
+    }
 
     /// Build a corpus large enough (`n_docs` ≥ a few thousand) to push
     /// the per-query scans over `PARALLEL_SCAN_MIN` when every cluster is
