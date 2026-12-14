@@ -2862,4 +2862,35 @@ mod tests {
             grouped(&plain, "svc", "text_match(body, 'uq7')"),
         );
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ranked_search_reads_its_files_page_index_beside_it() {
+        // A reordered superfile opened cold, then a ranked search with no row fetched after it:
+        // - before the search the reader holds no page index;
+        // - the search reads it, beside its own reads, so the take after a search finds it.
+        // This test pins the page index read ahead of the take that needs it.
+        let (st, _storage_dir, _cache_dir) = mapped_body_tag_table(MAPPED_COMMITS);
+        let file = the_superfile_reader(&st).await;
+        assert!(
+            file.loaded_parquet_metadata_with_page_index().is_none(),
+            "a cold reader holds no page index"
+        );
+        let reader = st.reader().expect("reader");
+        let search = reader.bm25_search_scoped_async(
+            "body",
+            "shared",
+            MAPPED_FEW_HITS,
+            Bm25SearchOptions::new(),
+            None,
+        );
+        let hits = reader.block_on(search).expect("search");
+        assert_eq!(hits.len(), MAPPED_FEW_HITS);
+        let read = tokio::time::timeout(Duration::from_secs(10), async {
+            while file.loaded_parquet_metadata_with_page_index().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(read.is_ok(), "the search read the page index");
+    }
 }

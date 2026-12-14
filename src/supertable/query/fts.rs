@@ -2442,10 +2442,22 @@ impl SupertableReader {
             None => HashSet::new(),
         });
         let merge_in_unit = exact_count || ceilings.is_none();
+        // A search returning rows reads its hits' pages through each file's page index, which a
+        // cold reader has not read: after the search, one more round trip. Each opened file reads
+        // it beside the search instead, on a search over few enough files that the ones without a
+        // hit cost little.
+        let page_index_ahead = !exact_count && kept.len() <= PAGE_INDEX_AHEAD_MAX_FILES;
         // What the merge, started at the fan-out below, scores and seeds.
         let merge_idf = global_idf.clone();
         let merge_floor = Arc::clone(&shared);
         let kernel = move |r: Arc<SuperfileReader>, params: UnitParams| {
+            if page_index_ahead && r.loaded_parquet_metadata_with_page_index().is_none() {
+                // A failed read is left to the take that needs it, which reads again and reports.
+                let reader = Arc::clone(&r);
+                tokio::spawn(async move {
+                    let _ = reader.parquet_metadata_with_page_index().await;
+                });
+            }
             let UnitParams {
                 range,
                 superfile_id: suid,
@@ -5282,6 +5294,10 @@ fn build_work_units(
 /// Ties at the k-th score more than this many times the places left for
 /// them are narrowed by `_id` before every tie's `_id` is resolved.
 const TIE_NARROW_MIN_FACTOR: usize = 4;
+/// Most files a ranked search may cover for each to read its page index beside the search: past
+/// this, the files without a hit would read more than the round trip saves.
+const PAGE_INDEX_AHEAD_MAX_FILES: usize = 64;
+
 /// Superfiles of tied candidates whose `_id`s one step resolves together.
 pub(crate) const TIE_NARROW_BATCH: usize = 16;
 
