@@ -89,7 +89,7 @@ pub(crate) const TERM_BLOCK_SIZE: usize = 32;
 /// Trailing footer of a term-block region: `n_terms`, `n_blocks`,
 /// `block_size` (`u32` each) and the offset of the key area (`u64`),
 /// which is also where the blocks end.
-const TERM_BLOCKS_FOOTER_BYTES: usize = 3 * 4 + 8;
+pub(crate) const TERM_BLOCKS_FOOTER_BYTES: usize = 3 * 4 + 8;
 /// One index-table entry: the block's byte offset (`u64`) and the start
 /// of its first key within the key area (`u32`).
 const INDEX_ENTRY_BYTES: usize = 8 + 4;
@@ -434,7 +434,7 @@ impl<'a> BlockIndex<'a> {
     }
 
     /// Block `b`'s first key.
-    fn first_key(&self, b: usize) -> Option<&'a [u8]> {
+    pub(crate) fn first_key(&self, b: usize) -> Option<&'a [u8]> {
         let (_, start) = self.entry(b)?;
         let end = match self.entry(b + 1) {
             Some((_, next)) => next,
@@ -457,6 +457,52 @@ impl<'a> BlockIndex<'a> {
         lo.checked_sub(1)
     }
 
+    /// The first block and the byte range in the dictionary of the blocks that may hold a key
+    /// starting with `prefix`; `None` when no block can. A key holding the prefix sorts below the
+    /// prefix followed by `0xFF`, a byte no UTF-8 key holds, so the last such block is the last
+    /// one starting at or below that.
+    pub(crate) fn prefix_span(&self, prefix: &[u8]) -> Option<(usize, Range<usize>)> {
+        let mut upper = prefix.to_vec();
+        upper.push(u8::MAX);
+        let last = self.block_for(&upper)?;
+        let first = self.block_for(prefix).unwrap_or(0);
+        Some((
+            first,
+            self.block_range(first)?.start..self.block_range(last)?.end,
+        ))
+    }
+
+    /// Visit every `(key, entry)` starting with `prefix` in `span`, the bytes of the blocks from
+    /// `first` on that [`Self::prefix_span`] named, in order, until `visit` returns `false`.
+    pub(crate) fn for_each_prefix_in_span(
+        &self,
+        span: &[u8],
+        first: usize,
+        prefix: &[u8],
+        mut visit: impl FnMut(&[u8], DictEntry) -> bool,
+    ) {
+        let Some(base) = self.block_range(first).map(|range| range.start) else {
+            return;
+        };
+        let mut b = first;
+        while let Some(range) = self.block_range(b) {
+            let Some(bytes) = span.get(range.start - base..range.end - base) else {
+                return;
+            };
+            let mut cur = BlockCursor::new(bytes);
+            while let Some(entry) = cur.next() {
+                let key = cur.key.as_slice();
+                if key < prefix {
+                    continue;
+                }
+                if !key.starts_with(prefix) || !visit(key, entry) {
+                    return;
+                }
+            }
+            b += 1;
+        }
+    }
+
     /// Block `b`'s byte range in the dictionary.
     pub(crate) fn block_range(&self, b: usize) -> Option<Range<usize>> {
         let (start, _) = self.entry(b)?;
@@ -465,6 +511,15 @@ impl<'a> BlockIndex<'a> {
             None => self.blocks_end,
         };
         (start <= end && end <= self.blocks_end).then_some(start..end)
+    }
+}
+
+/// Visit every `(key, entry)` of one block, read from that block's bytes
+/// alone, in order.
+pub(crate) fn for_each_in_block(block: &[u8], mut visit: impl FnMut(&[u8], DictEntry)) {
+    let mut cur = BlockCursor::new(block);
+    while let Some(entry) = cur.next() {
+        visit(cur.key.as_slice(), entry);
     }
 }
 

@@ -2545,7 +2545,7 @@ pub fn infino::SchemaPatch::from(&infino::TableSchema) -> Self
 impl core::fmt::Debug for infino::TableSchema
 pub fn infino::TableSchema::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for infino::TableSchema
-impl core::marker::Freeze for infino::TableSchema
+impl !core::marker::Freeze for infino::TableSchema
 impl core::marker::Send for infino::TableSchema
 impl core::marker::Sync for infino::TableSchema
 impl core::marker::Unpin for infino::TableSchema

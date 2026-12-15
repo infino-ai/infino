@@ -90,7 +90,7 @@ const PARQUET_MIN_FILE_BYTES: usize = PARQUET_MAGIC_LEN + PARQUET_FOOTER_SUFFIX_
 /// The writer's default (20 000 rows) makes a one-row read decode that
 /// many; 4096 cuts it fivefold while keeping the page count, and with it
 /// the header and page-index overhead a full scan pays, low.
-const DATA_PAGE_ROW_LIMIT: usize = 4096;
+pub(crate) const DATA_PAGE_ROW_LIMIT: usize = 4096;
 
 /// Most string and binary bytes one column gets in a single write to the
 /// Parquet writer. The writer checks a page's size only after each run of

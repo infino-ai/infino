@@ -378,6 +378,59 @@ fn inject_drain_test_failure(epoch_id: String, phase: DrainTestFailurePhase, com
     map.insert(epoch_id, DrainTestFailure { phase, completed });
 }
 
+/// Run by a drain after it caches its cells for the index build and before it builds the index,
+/// for the test that registered it under the drain's epoch.
+#[cfg(test)]
+type DrainTestProbe = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static DRAIN_TEST_PROBES: StdMutex<Option<HashMap<String, DrainTestProbe>>> = StdMutex::new(None);
+
+#[cfg(test)]
+fn probe_drain_before_commit(epoch_id: String, probe: DrainTestProbe) {
+    let mut guard = DRAIN_TEST_PROBES.lock().expect("drain test probe lock");
+    guard
+        .get_or_insert_with(HashMap::new)
+        .insert(epoch_id, probe);
+}
+
+#[cfg(test)]
+fn run_drain_probe_for_test(epoch_id: &str) {
+    let probe = DRAIN_TEST_PROBES
+        .lock()
+        .expect("drain test probe lock")
+        .as_mut()
+        .and_then(|probes| probes.remove(epoch_id));
+    if let Some(probe) = probe {
+        probe();
+    }
+}
+
+/// The resident index a drain builds in place of `vector.search_mode`, by epoch: the config is
+/// read once per process, and a test of one index build cannot change it.
+#[cfg(test)]
+static DRAIN_TEST_INDEX_MODES: StdMutex<Option<HashMap<String, config::VectorSearchMode>>> =
+    StdMutex::new(None);
+
+#[cfg(test)]
+fn build_index_in_drain_for_test(epoch_id: String, mode: config::VectorSearchMode) {
+    let mut guard = DRAIN_TEST_INDEX_MODES
+        .lock()
+        .expect("drain test index mode lock");
+    guard
+        .get_or_insert_with(HashMap::new)
+        .insert(epoch_id, mode);
+}
+
+#[cfg(test)]
+fn drain_index_mode_for_test(epoch_id: &str) -> Option<config::VectorSearchMode> {
+    DRAIN_TEST_INDEX_MODES
+        .lock()
+        .expect("drain test index mode lock")
+        .as_mut()
+        .and_then(|modes| modes.remove(epoch_id))
+}
+
 #[cfg(test)]
 fn maybe_fail_drain_for_test(
     epoch_id: &str,
@@ -5815,10 +5868,16 @@ pub(super) fn prepare_superfile_named(
 
     let bytes_for_storage = inner.options.storage.is_some().then(|| shard.bytes.clone());
     let cache_attached = inner.options.disk_cache.is_some() && inner.options.storage.is_some();
-    // `bytes_for_store` (in-memory tier) is gated only on cache attachment —
-    // a cache-attached producer keeps superfile bytes out of the unbounded
-    // in-memory store regardless of whether we pre-populate the disk cache.
-    let bytes_for_store = (!cache_attached).then(|| shard.bytes.clone());
+    // `bytes_for_store` (the in-memory tier) only for a table with no
+    // storage, where it is the superfile's one home. The in-memory store
+    // never evicts, and each superfile in it is its bytes and its parsed
+    // footer, which at thousands of columns is about a kilobyte per column:
+    // a writer that kept every superfile it committed there grew with
+    // commits x columns until it was dropped. A table with storage reads a
+    // superfile it committed as it reads one it did not: through the disk
+    // cache when one is attached, else through the storage tier's kept
+    // readers, which are bounded and charged to the connection's budget.
+    let bytes_for_store = inner.options.storage.is_none().then(|| shard.bytes.clone());
     // Warm-fill the disk cache when attached AND the producer opts in
     // (`prepopulate_cache_on_commit`, default true): commits are durable in
     // object storage first, then mirrored locally so maintenance/compaction
@@ -9441,8 +9500,22 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         // carries whichever it is, and the envelope states its kind, so adding
         // a kind here does not widen the manifest.
         let index_mode = crate::config::global().vector.search_mode;
+        #[cfg(test)]
+        let index_mode =
+            drain_index_mode_for_test(&remote_state.checkpoint.epoch_id).unwrap_or(index_mode);
         let building_graph = index_mode == crate::config::VectorSearchMode::HnswIvf;
         let building_flat = index_mode == crate::config::VectorSearchMode::FlatIvf;
+        // A graph or flat build reads the drained cells through the disk cache before the commit
+        // names them. Held until it does, or fails. Under `ivf`/`gfc` nothing is cached ahead.
+        let cached_ahead = if building_graph || building_flat {
+            hidden_inner
+                .options
+                .disk_cache
+                .as_ref()
+                .map(|cache| cache.cache_ahead_of_commit())
+        } else {
+            None
+        };
         // Warm the DISK CACHE with the just-drained cell bytes — already
         // resident in `pending_cache_inserts` — BEFORE the build, so the graph's
         // full re-read of these same cells is served from the local cache
@@ -9464,6 +9537,8 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             drain_scratch.hand_over_to_cache();
             warm_cache_after_commit(&hidden_inner, cache, mem::take(&mut pending_cache_inserts));
         }
+        #[cfg(test)]
+        run_drain_probe_for_test(&remote_state.checkpoint.epoch_id);
         let graph_ref = if building_graph {
             build_hnsw_graph_ref(storage.as_ref(), &prospective)
                 .instrument(detail_span!("drain.index_build", kind = "hnsw"))
@@ -9493,6 +9568,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         .await
         .map_err(BuildError::from)?;
         hidden_inner.advance_manifest(new_manifest);
+        drop(cached_ahead);
         // Simulate a crash AFTER the membership commit landed but BEFORE settle.
         // With the atomic fix the commit already carries the graph, so the
         // just-drained rows stay visible without the settle; a test asserts
@@ -16788,7 +16864,7 @@ mod tests {
         supertable::{
             SupertableOptions,
             gc::superseded::reclaim,
-            handle::Supertable,
+            handle::{Supertable, probe_open_before_registering},
             manifest::{
                 CellVectorSummary, ClusterCentroids, SUPERFILE_DATA_DIR, SUPERFILE_KEY_SUFFIX,
                 VectorSummary,
@@ -16866,6 +16942,76 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    /// A table with storage and no disk cache keeps nothing whole of what it
+    /// committed once each commit is published, but the open latest part's
+    /// summaries section: no superfile in the in-memory store, which never
+    /// evicts, and no sealed part's section bytes. The latest part's section
+    /// stays resident because the next commit re-encodes it. Everything
+    /// reads back from storage, so every row and every statistic still
+    /// reads.
+    #[test]
+    fn a_writer_with_storage_and_no_cache_keeps_no_committed_bytes() {
+        /// One superfile per part, so each commit seals the part before it.
+        const SUPERFILES_PER_PART: u64 = 1;
+        /// Commits the test makes, one superfile each.
+        const COMMITS: usize = 3;
+
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let mut options = default_supertable_options().with_storage(Arc::clone(&storage));
+        options.target_superfiles_per_part = SUPERFILES_PER_PART;
+        let table = Supertable::create(options).expect("create");
+        let mut writer = table.writer().expect("writer");
+        for title in ["alpha", "beta", "gamma"] {
+            writer.append(&build_title_batch(&[title])).expect("append");
+            writer.commit().expect("commit");
+        }
+        assert_eq!(
+            writer.inner.options.store.resident_bytes(),
+            0,
+            "no committed superfile is kept in memory"
+        );
+        let manifest = writer.inner.manifest.load_full();
+        assert_eq!(
+            manifest.get_all_list_entries().len(),
+            COMMITS,
+            "each commit sealed the part before it"
+        );
+        let superfiles = manifest.get_all_superfiles();
+        assert_eq!(superfiles.len(), COMMITS);
+        for (index, entry) in superfiles.iter().enumerate() {
+            let ScalarStats::Section { section, .. } = &entry.scalar_stats else {
+                panic!("a committed superfile reads its statistics from a section");
+            };
+            if index + 1 == superfiles.len() {
+                assert!(
+                    section.held_bytes().is_some(),
+                    "the open latest part's section stays resident"
+                );
+            } else {
+                assert!(
+                    section.held_bytes().is_none(),
+                    "a sealed part's section is not held whole"
+                );
+            }
+            assert!(entry.scalar_stats.readable(), "its statistics read back");
+            assert!(!entry.scalar_stats.map().is_empty());
+        }
+        let counted = table
+            .reader()
+            .expect("reader")
+            .query_sql("SELECT COUNT(*) AS n FROM supertable")
+            .expect("count");
+        let n = counted[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .expect("a count")
+            .value(0);
+        assert_eq!(n, 3, "every committed row reads");
     }
 
     /// A commit that lands while a stamp builds its successor moves the
@@ -18899,6 +19045,19 @@ mod tests {
         dir: &TempDir,
         disk_budget_bytes: u64,
     ) -> (Supertable, Arc<DiskCacheStore>) {
+        drain_table_of_with_disk_cache(
+            dir,
+            disk_budget_bytes,
+            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM),
+        )
+    }
+
+    /// Like [`drain_table_with_disk_cache`], over a table of `options`.
+    fn drain_table_of_with_disk_cache(
+        dir: &TempDir,
+        disk_budget_bytes: u64,
+        options: SupertableOptions,
+    ) -> (Supertable, Arc<DiskCacheStore>) {
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path().join("store")).expect("provider"));
         let cache = DiskCacheStore::new_unpinned(
@@ -18911,13 +19070,183 @@ mod tests {
         )
         .expect("cache store");
         let table = Supertable::create(
-            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
+            options
                 .with_storage(storage)
                 .with_disk_cache(Arc::clone(&cache))
                 .with_drain_batch_superfiles(1),
         )
         .expect("create");
         (table, cache)
+    }
+
+    /// A graph or flat build reads cells its drain's commit does not name yet, so until that
+    /// commit lands the disk cache takes no file for one no table names. An `ivf` drain caches
+    /// nothing ahead and leaves the order on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_keeps_its_uncommitted_cells_from_counting_as_replaced() {
+        for (mode, order_on_before_commit) in [
+            (config::VectorSearchMode::Ivf, true),
+            (config::VectorSearchMode::HnswIvf, false),
+            (config::VectorSearchMode::FlatIvf, false),
+        ] {
+            replaced_order_during_a_drain(mode, order_on_before_commit).await;
+        }
+    }
+
+    /// A table's vector index registers on the store before the table does, so while the table
+    /// reopens over a full cache its own cached files would look replaced and go first. Until it
+    /// is open, eviction goes by last read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reopening_table_keeps_its_cached_files_from_counting_as_replaced() {
+        let dir = TempDir::new().expect("tempdir");
+        let (table, cache) = drain_table_with_disk_cache(&dir, roomy_disk_budget());
+        commit_axis_vectors(&table, COMMIT_AS_DRAIN_TEST_ROWS);
+        drain_once(&table).await.expect("drain");
+        let user_files = user_superfile_uris(&table).await;
+        assert!(user_files.iter().all(|uri| cache.is_cached(uri)));
+        drop(table);
+
+        let during_open = Arc::new(StdMutex::new(None));
+        let seen = Arc::clone(&during_open);
+        let probed = Arc::clone(&cache);
+        probe_open_before_registering(
+            &cache,
+            Box::new(move || {
+                *seen.lock().expect("probe result") = Some(probed.takes_replaced_files_first());
+            }),
+        );
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path().join("store")).expect("provider"));
+        let reopened = Supertable::open(
+            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
+                .with_storage(storage)
+                .with_disk_cache(Arc::clone(&cache))
+                .with_drain_batch_superfiles(1),
+        )
+        .expect("reopen");
+
+        assert_eq!(
+            *during_open.lock().expect("probe result"),
+            Some(false),
+            "not while the table opens"
+        );
+        assert!(
+            cache.takes_replaced_files_first(),
+            "and again once it is open"
+        );
+        assert!(user_files.iter().all(|uri| cache.is_cached(uri)));
+        drop(reopened);
+    }
+
+    /// Drain one commit building `mode`'s index, and check the cache's order before the drain
+    /// commits and after.
+    async fn replaced_order_during_a_drain(
+        mode: config::VectorSearchMode,
+        order_on_before_commit: bool,
+    ) {
+        let dir = TempDir::new().expect("tempdir");
+        let (table, cache) = drain_table_with_disk_cache(&dir, roomy_disk_budget());
+        commit_axis_vectors(&table, COMMIT_AS_DRAIN_TEST_ROWS);
+        assert!(
+            cache.takes_replaced_files_first(),
+            "every table names its files"
+        );
+        let (_hidden, epoch_id) = current_drain_epoch(&table).await;
+        build_index_in_drain_for_test(epoch_id.clone(), mode);
+        let before_commit = Arc::new(StdMutex::new(None));
+        let seen = Arc::clone(&before_commit);
+        let probed = Arc::clone(&cache);
+        probe_drain_before_commit(
+            epoch_id,
+            Box::new(move || {
+                *seen.lock().expect("probe result") = Some(probed.takes_replaced_files_first());
+            }),
+        );
+
+        drain_once(&table).await.expect("drain");
+
+        assert_eq!(
+            *before_commit.lock().expect("probe result"),
+            Some(order_on_before_commit),
+            "{mode:?}: on only when nothing waits for the drain's commit"
+        );
+        assert!(
+            cache.takes_replaced_files_first(),
+            "and again once it landed"
+        );
+    }
+
+    /// Rows enough for a drain to build its graph over.
+    const GRAPH_DRAIN_TEST_ROWS: usize = 256;
+
+    /// While a drain builds its graph over cells its commit does not name yet, eviction takes
+    /// the least recently used file, a live one older than those cells, and not the cells.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_building_its_graph_keeps_its_uncommitted_cells_from_eviction() {
+        let dir = TempDir::new().expect("tempdir");
+        // Sq16 rows, enough of them: the graph is built over nothing else.
+        let (table, cache) = drain_table_of_with_disk_cache(
+            &dir,
+            roomy_disk_budget(),
+            options_title_emb_sq16(COMMIT_AS_DRAIN_TEST_DIM),
+        );
+        commit_axis_vectors(&table, GRAPH_DRAIN_TEST_ROWS);
+        let older = user_superfile_uris(&table).await;
+        assert!(
+            older.iter().all(|uri| cache.is_cached(uri)),
+            "the commit cached its files"
+        );
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        build_index_in_drain_for_test(epoch_id.clone(), config::VectorSearchMode::HnswIvf);
+        let evicted = Arc::new(StdMutex::new(None));
+        let seen = Arc::clone(&evicted);
+        let probed = Arc::clone(&cache);
+        let runtime = table.query_runtime();
+        let live = older.clone();
+        probe_drain_before_commit(
+            epoch_id,
+            Box::new(move || {
+                bridge_on_runtime(probed.evict_at_least(1), &runtime).expect("evict");
+                *seen.lock().expect("probe result") =
+                    Some(live.iter().filter(|uri| !probed.is_cached(uri)).count());
+            }),
+        );
+
+        drain_once(&table).await.expect("drain");
+
+        assert_eq!(
+            *evicted.lock().expect("probe result"),
+            Some(1),
+            "the least recently used file went, though the table still names it"
+        );
+        let hidden_manifest = hidden.inner().manifest.load_full();
+        assert!(
+            hidden_manifest.resident_vector_index_blob().is_some(),
+            "the drain built its graph"
+        );
+        let cells = hidden_manifest
+            .get_all_superfiles_loaded()
+            .await
+            .expect("hidden superfiles");
+        assert!(!cells.is_empty(), "the drain committed its cells");
+        assert!(
+            cells.iter().all(|cell| cache.is_cached(&cell.uri)),
+            "no cell went before the commit named it"
+        );
+    }
+
+    /// The superfiles `table` names.
+    async fn user_superfile_uris(table: &Supertable) -> Vec<SuperfileUri> {
+        table
+            .inner()
+            .manifest
+            .load_full()
+            .get_all_superfiles_loaded()
+            .await
+            .expect("user superfiles")
+            .iter()
+            .map(|entry| entry.uri)
+            .collect()
     }
 
     /// Commit `rows` rows of axis vectors to `table`.
@@ -20011,11 +20340,7 @@ mod tests {
 
     fn committed_reader(st: &Supertable) -> (Arc<SuperfileEntry>, Arc<SuperfileReader>) {
         let entry = Arc::clone(&st.reader().expect("reader").manifest().superfiles[0]);
-        let reader = st
-            .options()
-            .store
-            .reader(&entry.uri)
-            .expect("committed superfile reader");
+        let reader = st.options().committed_superfile_reader(&entry);
         (entry, reader)
     }
 
@@ -25315,11 +25640,7 @@ supertable:
                 n_scored_docs: 1,
             })
         );
-        let fts = manifest
-            .options
-            .store
-            .reader(&rewritten.uri)
-            .expect("reader");
+        let fts = manifest.options.committed_superfile_reader(&rewritten);
         let declared = fts
             .fts()
             .expect("fts index")

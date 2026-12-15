@@ -130,7 +130,8 @@ use crate::{
             partition::{assign_partition, encode_partition_key},
             rollups::{RollupsAt, RollupsError, RollupsRef, rollups_uri},
             summaries::{
-                SummariesError, SummariesRef, SummariesSection, rows_from_entries, summaries_uri,
+                HEADER_BYTES, SummariesError, SummariesRef, SummariesSection, head_length,
+                rows_from_entries, summaries_uri,
             },
         },
         query::{
@@ -1090,10 +1091,10 @@ impl ManifestSnapshot {
     /// The committed manifest's schema document, from the pointer and the
     /// list alone: no part, summaries section or rollup is read, so a
     /// describe costs the list whatever the table's width and superfile
-    /// count. A load keeps every part's entries and sections resident,
-    /// which at thousands of columns over thousands of superfiles is
-    /// gigabytes per table — far more than a describe of every table in a
-    /// database can hold at once.
+    /// count. A load keeps every part's entries and each summaries
+    /// section's header resident, which grows with the table's superfiles
+    /// and columns — more than a describe of every table in a database can
+    /// hold at once.
     ///
     /// `None` when the list carries no document (written before one was),
     /// for the caller to derive from the creation record as
@@ -1634,7 +1635,7 @@ impl ManifestSnapshot {
         // Step 4: conditional pointer write — the visibility
         // barrier. Until this succeeds, no reader sees the new
         // manifest version.
-        match write_pointer(storage, &pointer, expected_prev_etag)
+        let published = match write_pointer(storage, &pointer, expected_prev_etag)
             .instrument(detail_span!("manifest.write_pointer"))
             .await
         {
@@ -1646,6 +1647,101 @@ impl ManifestSnapshot {
             Err(error) => {
                 let tokened = list_to_write.idempotency.recorded_in(pointer.manifest_id);
                 settle_pointer_write(storage, &pointer, expected_prev_etag, tokened, error).await
+            }
+        };
+        published?;
+        self.release_sealed_sections(parts_to_write).await;
+        Ok(())
+    }
+
+    /// Let every summaries section except the open latest part's go of its
+    /// bytes, now the commit naming it is published: a commit encodes the
+    /// sections it writes and holds each whole until here. The latest part
+    /// is the next commit's append target, so its section stays resident and
+    /// the next commit neither reads its groups back from the metadata disk
+    /// cache nor writes them again. A part is sealed when a later append
+    /// starts a fresh latest part; that commit releases the section of the
+    /// part it sealed. From here on a sealed section's groups are read back
+    /// from the metadata disk cache, or by range from storage, as a loaded
+    /// section's are, so a handle that keeps committing holds each sealed
+    /// section's header, not its bytes.
+    ///
+    /// The commit is published whatever this does: a section it could not
+    /// let go of keeps its bytes, which reads the same, after a warning.
+    async fn release_sealed_sections(&self, parts_to_write: &[(String, Bytes)]) {
+        let Some(loader) = &self.loader else {
+            return;
+        };
+        // List-only churn writes no parts, so it has no section to let go of.
+        if parts_to_write.is_empty() {
+            return;
+        }
+        // The list this commit publishes already names each section by the
+        // hash the encoder computed for it, keyed by the part the section
+        // was written for. Reading the hash from there keeps a section from
+        // being hashed again just to find the object it was written to.
+        let Some(list) = self.list.as_ref() else {
+            return;
+        };
+        let open_part = list.parts.last().map(|entry| entry.part_id);
+        // Entries share their part's section; each is visited once. The
+        // pointers are dropped before the first await, which they would
+        // otherwise keep the future from being sent across.
+        let held: Vec<(Arc<SummariesSection>, Bytes)> = {
+            let mut seen = HashSet::new();
+            self.superfile_list
+                .superfiles
+                .iter()
+                .filter_map(|entry| match &entry.scalar_stats {
+                    ScalarStats::Section { section, .. } if seen.insert(Arc::as_ptr(section)) => {
+                        section
+                            .held_bytes()
+                            .map(|bytes| (Arc::clone(section), bytes))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // Only the parts whose sections are still held need their references
+        // looked up. Usually that is just the open latest part and, on the
+        // commit that seals it, the part it was appended beside.
+        let sealed: HashSet<PartId> = held
+            .iter()
+            .filter_map(|(section, _)| section.part_id())
+            .filter(|id| Some(*id) != open_part)
+            .collect();
+        if sealed.is_empty() {
+            return;
+        }
+        let written: HashMap<PartId, (&str, ContentHash)> = list
+            .parts
+            .iter()
+            .filter(|entry| sealed.contains(&entry.part_id))
+            .filter_map(|entry| {
+                let reference = entry.summaries.as_ref()?;
+                Some((
+                    entry.part_id,
+                    (reference.uri.as_str(), reference.content_hash),
+                ))
+            })
+            .collect();
+        for (section, bytes) in held {
+            let Some((uri, hash)) = section.part_id().and_then(|id| written.get(&id)).copied()
+            else {
+                continue;
+            };
+            if let Err(error) = release_section(
+                section,
+                hash,
+                bytes,
+                uri,
+                &loader.storage,
+                loader.metadata_disk_cache.as_ref(),
+                None,
+            )
+            .await
+            {
+                warn!(%error, %uri, "a sealed summaries section keeps its bytes");
             }
         }
     }
@@ -3424,7 +3520,22 @@ impl RebuiltPart {
     }
 }
 
-/// build one `ManifestPart` from `superfiles` + the
+/// Fail when any of `entries` cannot read every statistic it holds.
+///
+/// A commit folds these statistics into the part's rollup and writes them
+/// into a new section, so an entry read short must not be treated as one
+/// that simply has none. The caller decides which entries it is about to
+/// read; the rest are checked by the section writer.
+fn ensure_statistics_readable(entries: &[Arc<SuperfileEntry>]) -> Result<(), ManifestError> {
+    if let Some(entry) = entries.iter().find(|entry| !entry.scalar_stats.readable()) {
+        return Err(ManifestError::StatisticsUnavailable {
+            superfile_id: entry.superfile_id,
+        });
+    }
+    Ok(())
+}
+
+/// build one `ManifestPart` from `superfiles` +
 /// matching `ManifestPartEntry`. Encodes the part in both wire forms —
 /// full (fp32 + slab) and routing-only (counts + slab) — content-hashes
 /// each, and computes the list-level aggregate skip summaries that
@@ -3456,6 +3567,13 @@ fn rebuild_part_and_entry(
     // (`get_partition_strategy`), never re-derived from raw options: a
     // handle opened with mismatched options must not flip a user part to
     // routing-only wire (fp32 would be dropped durably, with no sibling).
+    // `section_entries` checks readability too, but only after this fold,
+    // and the removal path passes the part's survivors as `new_superfiles`.
+    // A group read from storage can fail for one row and succeed on that
+    // later check, leaving the rollup without the row's bounds and null
+    // count while the section written for it keeps them; the list-level
+    // pruner would then skip the part for a value only that row holds.
+    ensure_statistics_readable(&new_superfiles)?;
     let aggregates = aggregates::compute(&new_superfiles, base_part);
     let superfiles = old_superfiles
         .into_iter()
@@ -3562,11 +3680,7 @@ fn section_entries(
     entries: Vec<Arc<SuperfileEntry>>,
     part_id: PartId,
 ) -> Result<(Vec<Arc<SuperfileEntry>>, Option<(Bytes, ContentHash)>), ManifestError> {
-    if let Some(entry) = entries.iter().find(|entry| !entry.scalar_stats.readable()) {
-        return Err(ManifestError::StatisticsUnavailable {
-            superfile_id: entry.superfile_id,
-        });
-    }
+    ensure_statistics_readable(&entries)?;
     let ids: Vec<Uuid> = entries.iter().map(|entry| entry.superfile_id).collect();
     let bytes = match SummariesSection::encode(part_id, &ids, rows_from_entries(&entries)) {
         Ok(bytes) => Bytes::from(bytes),
@@ -3796,6 +3910,7 @@ impl ManifestPartLoader {
         // older list costs refetches until the next load corrects it.
         if let Some(cache) = &metadata_disk_cache {
             cache.keep_whole(KeptWhole::Manifest, part_bytes);
+            cache.note_listed(list.manifest_id, listed_objects(list));
         }
         Self {
             storage,
@@ -4026,9 +4141,11 @@ impl ManifestPartLoader {
     /// that is not the section (a crash left it torn) is removed and the
     /// section fetched from storage. A section from storage is verified and
     /// parsed whole, off the runtime as a part is, then handed to the cache
-    /// and read from there too; only when the cache cannot take it does the
-    /// section keep its bytes. Either way the section pins its cache file,
-    /// so no other occupant of the cache evicts it while the section lives.
+    /// and read from there too; with no cache, or one that cannot take it,
+    /// the open reads only the section's header and its groups are fetched
+    /// together on first use, so the handle holds none of its bytes either
+    /// way. A section in the cache pins its cache file, so no other occupant
+    /// of the cache evicts it while the section lives.
     async fn load_summaries(
         &self,
         reference: &SummariesRef,
@@ -4039,25 +4156,106 @@ impl ManifestPartLoader {
         {
             return Ok(Arc::new(section));
         }
+        if self.metadata_disk_cache.is_none() {
+            let len = usize::try_from(reference.size_bytes).map_err(|_| {
+                ManifestLoadError::Summaries(SummariesError::Malformed(
+                    "a section is too large for this platform".to_string(),
+                ))
+            })?;
+            let head = read_summaries_head(&self.storage, &reference.uri, len).await?;
+            let (storage, uri, content_hash) = (
+                Arc::clone(&self.storage),
+                reference.uri.clone(),
+                reference.content_hash,
+            );
+            let section = summaries_task(move || {
+                SummariesSection::open_stored(head, len, content_hash, storage, uri)
+                    .map_err(ManifestLoadError::from)
+            })
+            .await?;
+            return Ok(Arc::new(section));
+        }
         let (bytes, _) = self
             .storage
             .get(&reference.uri)
             .await
             .map_err(ManifestLoadError::Storage)?;
-        let mut section =
-            parse_summaries_off_thread(bytes.clone(), Some(reference.content_hash)).await?;
-        if let Some(cache) = &self.metadata_disk_cache
-            && cache.put(reference.content_hash, bytes).await
-            && let Some(pin) = cache.pin(reference.content_hash)
-        {
-            section = summaries_task(move || {
-                section.read_groups_from(pin);
-                Ok(section)
-            })
-            .await?;
-        }
-        Ok(Arc::new(section))
+        let (section, group_hashes) =
+            parse_summaries_off_thread(bytes.clone(), reference.content_hash).await?;
+        let section = Arc::new(section);
+        release_section(
+            Arc::clone(&section),
+            reference.content_hash,
+            bytes,
+            &reference.uri,
+            &self.storage,
+            self.metadata_disk_cache.as_ref(),
+            Some(group_hashes),
+        )
+        .await?;
+        Ok(section)
     }
+}
+
+/// The header of the section at `uri`, `len` bytes long: its fixed header,
+/// superfile ids, directory and group table, and nothing of its groups.
+/// The fixed header is read first to learn the tables' length, then the
+/// rest of the tables in one more range when they reach past it.
+async fn read_summaries_head(
+    storage: &Arc<dyn StorageProvider>,
+    uri: &str,
+    len: usize,
+) -> Result<Bytes, ManifestLoadError> {
+    if len == 0 {
+        return Err(SummariesError::Truncated {
+            what: "header",
+            needed: HEADER_BYTES,
+            had: 0,
+        }
+        .into());
+    }
+    let fixed_len = len.min(HEADER_BYTES);
+    let prefix = storage
+        .get_range(uri, 0..fixed_len as u64)
+        .await
+        .map_err(ManifestLoadError::Storage)?;
+    if prefix.len() != fixed_len {
+        return Err(SummariesError::Truncated {
+            what: "fixed header",
+            needed: fixed_len,
+            had: prefix.len(),
+        }
+        .into());
+    }
+    let tables_end = head_length(&prefix)?;
+    if tables_end > len {
+        return Err(SummariesError::Truncated {
+            what: "tables",
+            needed: tables_end,
+            had: len,
+        }
+        .into());
+    }
+    let mut head = Vec::with_capacity(tables_end);
+    head.extend_from_slice(&prefix);
+    if tables_end > prefix.len() {
+        let rest = storage
+            .get_range(uri, prefix.len() as u64..tables_end as u64)
+            .await
+            .map_err(ManifestLoadError::Storage)?;
+        if rest.len() != tables_end - prefix.len() {
+            return Err(SummariesError::Truncated {
+                what: "tables",
+                needed: tables_end,
+                had: prefix.len() + rest.len(),
+            }
+            .into());
+        }
+        head.extend_from_slice(&rest);
+    } else {
+        head.truncate(tables_end);
+    }
+    Ok(Bytes::from(head))
 }
 
 /// Give a sectioned part's entries their rows of its summaries section,
@@ -4171,27 +4369,34 @@ fn section_matches_part(
     Ok(())
 }
 
-/// Parse a summaries section off the runtime, first checking its bytes
-/// against `expected_hash` when they came from storage rather than the
-/// verified disk cache: blake3 over a section of thousands of columns is
-/// CPU the polling task must not absorb.
+/// Parse `bytes` as a section, off the runtime, and check them against
+/// `expected_hash`, the hash the section was named by: blake3 over a
+/// section of thousands of columns is CPU the polling task must not
+/// absorb. The groups are hashed in the same pass
+/// ([`SummariesSection::parse_hashed`]), and their hashes returned for the
+/// section to check its reads against once it lets go of its bytes. Bytes
+/// that are not the section read as a hash mismatch whether or not they
+/// parse.
 async fn parse_summaries_off_thread(
     bytes: Bytes,
-    expected_hash: Option<ContentHash>,
-) -> Result<SummariesSection, ManifestLoadError> {
-    let verify_then_parse = move || {
-        if let Some(expected) = expected_hash {
-            let actual = ContentHash::of(&bytes);
-            if actual != expected {
-                return Err(ManifestLoadError::ContentHashMismatch {
-                    expected: expected.to_hex(),
-                    actual: actual.to_hex(),
-                });
-            }
-        }
-        SummariesSection::parse(bytes).map_err(ManifestLoadError::from)
+    expected_hash: ContentHash,
+) -> Result<(SummariesSection, Vec<ContentHash>), ManifestLoadError> {
+    let mismatch = move |actual: ContentHash| ManifestLoadError::ContentHashMismatch {
+        expected: expected_hash.to_hex(),
+        actual: actual.to_hex(),
     };
-    summaries_task(verify_then_parse).await
+    let parse_then_verify = move || match SummariesSection::parse_hashed(bytes.clone()) {
+        Ok((_, actual, _)) if actual != expected_hash => Err(mismatch(actual)),
+        Ok((section, _, group_hashes)) => Ok((section, group_hashes)),
+        Err(error) => {
+            let actual = ContentHash::of(&bytes);
+            if actual != expected_hash {
+                return Err(mismatch(actual));
+            }
+            Err(ManifestLoadError::from(error))
+        }
+    };
+    summaries_task(parse_then_verify).await
 }
 
 /// Open the section cached under `hash`, off the runtime: a verifying
@@ -4220,6 +4425,39 @@ where
             format!("section task failed: {join_error}"),
         ))),
     }
+}
+
+/// Let `section`, whose `bytes` hash to `hash` and are stored at `uri` in
+/// `storage`, go of them: handed to the metadata disk cache and read back
+/// from there when one is attached and takes it, else read back by range
+/// from `uri`. Each group's reads are checked against `group_hashes` when
+/// the caller hashed the groups already, else against hashes taken off the
+/// runtime here.
+async fn release_section(
+    section: Arc<SummariesSection>,
+    hash: ContentHash,
+    bytes: Bytes,
+    uri: &str,
+    storage: &Arc<dyn StorageProvider>,
+    cache: Option<&Arc<MetadataDiskCache>>,
+    group_hashes: Option<Vec<ContentHash>>,
+) -> Result<(), ManifestLoadError> {
+    if let Some(cache) = cache
+        && cache.put(hash, bytes).await
+        && let Some(pin) = cache.pin(hash)
+    {
+        return summaries_task(move || {
+            section.read_groups_from(pin, group_hashes);
+            Ok(())
+        })
+        .await;
+    }
+    let (storage, uri) = (Arc::clone(storage), uri.to_owned());
+    summaries_task(move || {
+        section.read_groups_from_storage(storage, uri, group_hashes);
+        Ok(())
+    })
+    .await
 }
 
 /// Read into `list`'s entries the rollups that live in objects of their own
@@ -4287,6 +4525,28 @@ async fn fill_rollups(
         }
     }
     Ok(())
+}
+
+/// The objects of `list` the metadata cache may retire once a newer list
+/// drops them: each part, its routing sibling and rollups, which a reader
+/// fetches again when they are gone. Not a summaries section: a handle reads
+/// it in place for its whole life, pinned, and another cache over the same
+/// folder cannot see that pin.
+fn listed_objects(list: &Manifest) -> HashSet<ContentHash> {
+    list.parts
+        .iter()
+        .flat_map(|entry| {
+            [
+                Some(entry.content_hash),
+                entry.routing.as_ref().map(|routing| routing.content_hash),
+                entry
+                    .rollups
+                    .reference()
+                    .map(|rollups| rollups.content_hash),
+            ]
+        })
+        .flatten()
+        .collect()
 }
 
 /// Fetch, verify and parse one part's rollups object: from the disk cache
@@ -6544,7 +6804,11 @@ mod tests {
             },
             schema::LegacyNames,
         },
-        test_helpers::{build_title_batch, default_supertable_options, default_tokenizer, fid},
+        test_helpers::{
+            build_title_batch, default_supertable_options, default_tokenizer,
+            fault_storage::{FaultOp, FaultStorage},
+            fid,
+        },
     };
 
     /// Deterministic synthetic fp32 centroids for cluster-scoring tests.
@@ -10243,19 +10507,7 @@ mod tests {
     ) {
         let opts = make_opts();
         let (dir, storage) = local_storage();
-        let amount = fid("amount");
-        let mut first = (*make_new_entry(3)).clone();
-        first.scalar_stats =
-            ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(vec![3, 9, 4]))]));
-        let mut second = (*make_new_entry(2)).clone();
-        second.scalar_stats =
-            ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(vec![10, 20]))]));
-        let entries = vec![Arc::new(first), Arc::new(second)];
-        let (committed, parts) = ManifestSnapshot::empty(Arc::clone(&opts))
-            .update(&entries, &[])
-            .await
-            .expect("update");
-        let objects: Vec<(String, Bytes)> = parts.iter().flat_map(|p| p.objects()).collect();
+        let (committed, objects) = sectioned_snapshot(&opts).await;
         committed
             .write(storage.as_ref(), None, &objects)
             .await
@@ -10265,6 +10517,89 @@ mod tests {
             .clone()
             .expect("the list names the section");
         (dir, storage, opts, reference)
+    }
+
+    /// A snapshot of two parts whose statistics go to summaries sections, and
+    /// the objects its commit writes.
+    async fn sectioned_snapshot(
+        opts: &Arc<SupertableOptions>,
+    ) -> (ManifestSnapshot, Vec<(String, Bytes)>) {
+        let amount = fid("amount");
+        let mut first = (*make_new_entry(3)).clone();
+        first.scalar_stats =
+            ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(vec![3, 9, 4]))]));
+        let mut second = (*make_new_entry(2)).clone();
+        second.scalar_stats =
+            ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(vec![10, 20]))]));
+        let entries = vec![Arc::new(first), Arc::new(second)];
+        let (committed, parts) = ManifestSnapshot::empty(Arc::clone(opts))
+            .update(&entries, &[])
+            .await
+            .expect("update");
+        let objects = parts.iter().flat_map(|p| p.objects()).collect();
+        (committed, objects)
+    }
+
+    /// A list offers its parts to the metadata cache to retire, never a
+    /// summaries section, which another cache over the same folder may hold
+    /// pinned.
+    #[tokio::test]
+    async fn a_list_never_offers_a_summaries_section_to_retire() {
+        let (committed, _) = sectioned_snapshot(&make_opts()).await;
+        let list = committed.list.as_ref().expect("a list");
+        let listed = listed_objects(list);
+        for entry in &list.parts {
+            assert!(listed.contains(&entry.content_hash));
+            let section = entry.summaries.as_ref().expect("a section");
+            assert!(!listed.contains(&section.content_hash));
+        }
+    }
+
+    /// A list names each part's routing sibling and rollups object besides the part, so once a
+    /// newer list stops naming them they leave the metadata cache at the next put.
+    #[tokio::test]
+    async fn a_parts_routing_sibling_and_rollups_retire_with_it() {
+        let (committed, _) = sectioned_snapshot(&make_opts()).await;
+        let mut list = committed.list.clone().expect("a list");
+        let routing: &'static [u8] = b"routing sibling";
+        let rollups: &'static [u8] = b"rollups";
+        list.parts[0].routing = Some(RoutingRef {
+            uri: "routing".into(),
+            content_hash: ContentHash::of(routing),
+        });
+        list.parts[0].rollups = RollupsAt::Stored(RollupsRef {
+            uri: "rollups".into(),
+            content_hash: ContentHash::of(rollups),
+            size_bytes: rollups.len() as u64,
+        });
+        let dir = TempDir::new().expect("tempdir");
+        let cache = MetadataDiskCache::new(dir.path().to_path_buf(), 1 << 20, None).expect("cache");
+        for bytes in [routing, rollups] {
+            assert!(
+                cache
+                    .put(ContentHash::of(bytes), Bytes::from_static(bytes))
+                    .await
+            );
+        }
+        cache.note_listed(1, listed_objects(&list));
+
+        let mut newer = list.clone();
+        newer.parts[0].routing = None;
+        newer.parts[0].rollups = RollupsAt::Inline;
+        cache.note_listed(2, listed_objects(&newer));
+        let next: &'static [u8] = b"a later part";
+        assert!(
+            cache
+                .put(ContentHash::of(next), Bytes::from_static(next))
+                .await
+        );
+
+        for (bytes, what) in [(routing, "routing sibling"), (rollups, "rollups")] {
+            assert!(
+                !cache.contains(&ContentHash::of(bytes)),
+                "the replaced {what} went"
+            );
+        }
     }
 
     /// Room for every part and section of the test tables in a metadata
@@ -10292,7 +10627,8 @@ mod tests {
     /// first load fetches the section and hands it to the cache, the next
     /// opens it from the cache's file. Neither holds the section's bytes,
     /// and the second needs the section in storage no more. A handle
-    /// without a cache keeps the bytes.
+    /// without a cache holds no bytes either: it reads the groups back by
+    /// range from storage.
     #[tokio::test]
     async fn a_section_is_read_through_the_metadata_cache_and_not_held() {
         let (dir, storage, opts, reference) = published_sectioned_table().await;
@@ -10306,13 +10642,12 @@ mod tests {
         let without_cache = ManifestSnapshot::load(None, Arc::clone(&storage), Some(opts))
             .await
             .expect("load");
-        for entry in without_cache.get_all_superfiles() {
-            assert!(
-                entry
-                    .scalar_stats
-                    .section()
-                    .expect("a section")
-                    .holds_bytes()
+        for (row, entry) in without_cache.get_all_superfiles().iter().enumerate() {
+            let section = entry.scalar_stats.section().expect("a section");
+            assert!(!section.holds_bytes(), "the groups read back from storage");
+            assert_eq!(
+                entry.scalar_stats.get(amount).as_ref(),
+                Some(&expected[row])
             );
         }
 
@@ -10357,6 +10692,218 @@ mod tests {
         );
     }
 
+    /// With no metadata cache the open reads only the section's header:
+    /// the section object is never read whole, and the groups are read by
+    /// range when a statistic first needs them.
+    #[tokio::test]
+    async fn a_section_open_without_a_cache_reads_only_its_header() {
+        let (_dir, storage, opts, reference) = published_sectioned_table().await;
+        let amount = fid("amount");
+        let expected = [
+            sectioned_stats(vec![3, 9, 4]),
+            sectioned_stats(vec![10, 20]),
+        ];
+        let faults = FaultStorage::wrap(Arc::clone(&storage));
+        let faulty: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        // A whole GET of the section is what the open used to do; make it
+        // fail so a regression cannot hide.
+        faults.fail(FaultOp::Get, &reference.uri, 1);
+        let loaded = ManifestSnapshot::load(None, faulty, Some(opts))
+            .await
+            .expect("load");
+        assert_eq!(faults.fired(), 0, "the section was read whole at open");
+
+        for (row, entry) in loaded.get_all_superfiles().iter().enumerate() {
+            let section = entry.scalar_stats.section().expect("a section");
+            assert!(!section.holds_bytes(), "the groups read back from storage");
+            assert_eq!(
+                entry.scalar_stats.get(amount).as_ref(),
+                Some(&expected[row])
+            );
+        }
+        assert_eq!(faults.fired(), 0, "the groups read by range");
+    }
+
+    /// Publish `entries` on top of `snapshot`, writing the parts the update
+    /// encodes and the pointer that names them.
+    async fn commit_entries(
+        snapshot: ManifestSnapshot,
+        storage: &Arc<dyn StorageProvider>,
+        entries: Vec<Arc<SuperfileEntry>>,
+    ) -> ManifestSnapshot {
+        let (committed, parts) = snapshot.update(&entries, &[]).await.expect("update");
+        let objects: Vec<(String, Bytes)> = parts.iter().flat_map(|p| p.objects()).collect();
+        let etag = read_pointer(storage.as_ref())
+            .await
+            .expect("read pointer")
+            .and_then(|(_, meta)| meta.etag);
+        committed
+            .write(storage.as_ref(), etag.as_deref(), &objects)
+            .await
+            .expect("write");
+        committed
+    }
+
+    /// A commit keeps the open latest part's section resident instead of
+    /// writing it to the metadata cache. The next commit therefore reads its
+    /// statistics from memory, not back from the cache, and a split releases
+    /// the part it sealed while keeping the new latest part's section.
+    #[tokio::test]
+    async fn the_open_latest_part_section_is_kept_until_the_part_is_sealed() {
+        const SUPERFILES_PER_PART: u64 = 2;
+
+        let (dir, storage) = local_storage();
+        let cache = MetadataDiskCache::new(
+            dir.path().join("metadata-cache"),
+            SECTION_TEST_CACHE_BUDGET_BYTES,
+            None,
+        )
+        .expect("cache");
+        let mut opts = SupertableOptions::new(simple_schema(), vec![], vec![])
+            .expect("valid options")
+            .with_storage(Arc::clone(&storage))
+            .with_metadata_disk_cache(Arc::clone(&cache));
+        opts.target_superfiles_per_part = SUPERFILES_PER_PART;
+        let opts = Arc::new(opts);
+        let amount = fid("amount");
+        let entry = |docs: u64, values: Vec<i64>| {
+            let mut entry = (*make_new_entry(docs)).clone();
+            entry.scalar_stats =
+                ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(values))]));
+            Arc::new(entry)
+        };
+
+        let first = commit_entries(
+            ManifestSnapshot::empty(Arc::clone(&opts)),
+            &storage,
+            vec![entry(1, vec![1, 2])],
+        )
+        .await;
+        let first_reference = first.get_all_list_entries()[0]
+            .summaries
+            .clone()
+            .expect("first section ref");
+        let first_section = first.get_all_superfiles()[0]
+            .scalar_stats
+            .section()
+            .expect("first section")
+            .clone();
+        assert!(
+            first_section.holds_bytes(),
+            "the open latest section stays in memory"
+        );
+        assert!(
+            !cache.contains(&first_reference.content_hash),
+            "the open latest section is not written to the cache"
+        );
+
+        // The second commit rewrites the same open part. Its section must be
+        // read from memory, not back from the cache.
+        let before = cache.stats();
+        let second = commit_entries(first, &storage, vec![entry(1, vec![3, 4])]).await;
+        let after = cache.stats();
+        assert_eq!(after.n_hits, before.n_hits, "no cache hit on the rewrite");
+        assert_eq!(
+            after.n_misses, before.n_misses,
+            "no cache miss on the rewrite"
+        );
+        let second_reference = second.get_all_list_entries()[0]
+            .summaries
+            .clone()
+            .expect("second section ref");
+        let second_section = second.get_all_superfiles()[0]
+            .scalar_stats
+            .section()
+            .expect("second section")
+            .clone();
+        assert!(second_section.holds_bytes());
+        assert!(!cache.contains(&second_reference.content_hash));
+
+        // A third entry exceeds the part target, so the second part is sealed
+        // and the new entries start a fresh latest part.
+        let third = commit_entries(second, &storage, vec![entry(1, vec![5, 6])]).await;
+        let listed = third.get_all_list_entries();
+        assert_eq!(listed.len(), 2, "the open part was sealed beside a new one");
+        let sealed_reference = listed[0].summaries.clone().expect("sealed section ref");
+        assert_eq!(
+            sealed_reference.content_hash, second_reference.content_hash,
+            "the sealed part is the one the second commit wrote"
+        );
+        assert!(
+            !second_section.holds_bytes(),
+            "the sealed section is released"
+        );
+        assert!(
+            cache.contains(&sealed_reference.content_hash),
+            "the sealed section is handed to the cache"
+        );
+        let open_section = third
+            .get_all_superfiles()
+            .last()
+            .expect("open entry")
+            .scalar_stats
+            .section()
+            .expect("open section")
+            .clone();
+        let open_reference = listed[1].summaries.clone().expect("open section ref");
+        assert!(
+            open_section.holds_bytes(),
+            "the new open latest section stays in memory"
+        );
+        assert!(!cache.contains(&open_reference.content_hash));
+    }
+
+    /// The same release policy with no metadata cache: the open latest
+    /// section stays in memory and a sealed section reads its groups back by
+    /// range from storage.
+    #[tokio::test]
+    async fn the_open_latest_part_section_is_kept_without_a_metadata_cache() {
+        const SUPERFILES_PER_PART: u64 = 1;
+
+        let (_dir, storage) = local_storage();
+        let mut opts = SupertableOptions::new(simple_schema(), vec![], vec![])
+            .expect("valid options")
+            .with_storage(Arc::clone(&storage));
+        opts.target_superfiles_per_part = SUPERFILES_PER_PART;
+        let opts = Arc::new(opts);
+        let amount = fid("amount");
+        let entry = |docs: u64, values: Vec<i64>| {
+            let mut entry = (*make_new_entry(docs)).clone();
+            entry.scalar_stats =
+                ScalarStats::Inline(HashMap::from([(amount, sectioned_stats(values))]));
+            Arc::new(entry)
+        };
+
+        let first = commit_entries(
+            ManifestSnapshot::empty(Arc::clone(&opts)),
+            &storage,
+            vec![entry(1, vec![1, 2])],
+        )
+        .await;
+        let first_section = first.get_all_superfiles()[0]
+            .scalar_stats
+            .section()
+            .expect("first section")
+            .clone();
+        assert!(first_section.holds_bytes());
+
+        let second = commit_entries(first, &storage, vec![entry(1, vec![3, 4])]).await;
+        assert_eq!(second.get_all_list_entries().len(), 2);
+        assert!(
+            !first_section.holds_bytes(),
+            "the sealed section reads its groups from storage"
+        );
+        let open_section = second
+            .get_all_superfiles()
+            .last()
+            .expect("open entry")
+            .scalar_stats
+            .section()
+            .expect("open section")
+            .clone();
+        assert!(open_section.holds_bytes());
+    }
+
     /// A cache file that is not the section it is named for, as a crash
     /// that renamed a write ahead of its data could leave, is not read as
     /// the section: the loader fetches the section from storage again and
@@ -10398,6 +10945,42 @@ mod tests {
             length,
             "the section, not the torn bytes"
         );
+    }
+
+    /// A removal rebuilds the part's rollup from the survivors before the
+    /// section writer checks that their statistics can be read. A group
+    /// read that fails for one row and succeeds on that later check would
+    /// leave the rollup without the row's bounds and null count, and the
+    /// list-level pruner would skip the part for a value only that row
+    /// holds. The rebuild is refused instead.
+    #[tokio::test]
+    async fn a_rebuild_refuses_a_rollup_folded_from_a_group_that_could_not_be_read() {
+        let (_dir, storage, opts, reference) = published_sectioned_table().await;
+        let amount = fid("amount");
+        let faults = FaultStorage::wrap(Arc::clone(&storage));
+        let faulty_storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let loaded = ManifestSnapshot::load(None, faulty_storage, Some(opts))
+            .await
+            .expect("load");
+        let entries = loaded.get_all_superfiles();
+        faults.fail(FaultOp::GetRange, &reference.uri, 1);
+
+        assert!(matches!(
+            rebuild_part_and_entry(vec![], entries.to_vec(), None, false),
+            Err(ManifestError::StatisticsUnavailable { .. })
+        ));
+        assert_eq!(faults.fired(), 1);
+
+        // The failure is not kept: once the group reads, the same rebuild
+        // folds both rows' statistics.
+        faults.clear();
+        let (entry, _) =
+            rebuild_part_and_entry(vec![], entries.to_vec(), None, false).expect("rebuild");
+        let stats = entry.scalar_stats_agg.get(&amount).expect("amount rollup");
+        let scalar = |a: &ArrayRef| ScalarValue::try_from_array(a, 0).expect("decode");
+        assert_eq!(scalar(&stats.min), ScalarValue::Int64(Some(3)));
+        assert_eq!(scalar(&stats.max), ScalarValue::Int64(Some(20)));
+        assert_eq!(stats.null_count, Some(0));
     }
 
     /// A query path loads the groups of the columns it will read before

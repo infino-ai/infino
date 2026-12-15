@@ -16,7 +16,7 @@
 //! then it's a borrowed view).
 
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
@@ -24,7 +24,10 @@ use std::{
     num::NonZeroUsize,
     ops::Range,
     ptr,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::available_parallelism,
 };
 
@@ -683,6 +686,28 @@ impl Reclaim for KeptDict {
     }
 }
 
+/// One column's gate around reading its length array into its norms ([`FtsReader::ensure_norms`]):
+/// the lock a read holds, how many reads have failed, and the last failure.
+#[derive(Debug, Default)]
+pub(super) struct NormsGate {
+    lock: tokio::sync::Mutex<()>,
+    failures: AtomicU64,
+    last_error: Mutex<Option<FtsError>>,
+}
+
+/// `error`, a failed read of a length array, again for a caller that waited on the read: a
+/// failed fetch with its storage error's class and object, so a refused credential still reads
+/// as one, and an array that read malformed as malformed.
+fn norms_failure_again(error: &FtsError) -> FtsError {
+    match error {
+        FtsError::RangeFetch { what, source } => FtsError::RangeFetch {
+            what,
+            source: source.duplicate(),
+        },
+        other => FtsError::Read(ReadError::Malformed(other.to_string())),
+    }
+}
+
 /// FTS blob reader. Self-contained — owns its `Bytes` (which the storage
 /// layer assembled from mmap / range-fetch / full-read).
 #[derive(Debug, Clone)]
@@ -691,6 +716,20 @@ pub struct FtsReader {
     pub(super) n_docs: u32,
     pub(super) n_terms_total: u32,
     pub(super) dict_range: Range<usize>,
+    /// Where the side dictionary's body lies (CRC stripped), on a blob that has one (see
+    /// [`format::fts::VERSION_V12`]).
+    pub(super) side_dict_range: Option<Range<usize>>,
+    /// Where the term dictionary's key area starts, so its index reads without its blocks; the
+    /// dictionary's end on a blob without a side dictionary.
+    pub(super) dict_keys_at: usize,
+    /// The term dictionary's index, footer and CRC and the side dictionary, read once by the
+    /// first word pattern that needs them. Shared by every view cloned from this reader.
+    pub(super) word_index: Arc<OnceCell<Bytes>>,
+    /// One gate per column around reading its length array into its norms: concurrent scored
+    /// queries (or one query's cursors) on a cold column wait on the read in flight, not issue
+    /// their own. Held across the read's `await`, never across a thread: a waiter parks a task.
+    /// Shared by every view cloned from this reader.
+    pub(super) norms_reads: Arc<[NormsGate]>,
     pub(super) postings_range: Range<usize>,
     /// Byte range of the positions region (CRC stripped). Phrase queries
     /// fetch per-term group ranges out of it via
@@ -882,13 +921,15 @@ impl FtsReader {
     }
 
     /// Heap bytes reads have loaded into this reader since it opened: the doc-id map or its kept
-    /// pages, each column's norms and long terms' block tables.
+    /// pages, the word patterns' dictionary index and side dictionary, each column's norms and
+    /// long terms' block tables.
     pub(crate) fn held_bytes(&self) -> usize {
         let doc_map = match self.doc_map.get() {
             Some(DocMap::Permuted(map)) => map.len(),
             _ => self.kept_pages.held_bytes(),
         };
         doc_map
+            + self.word_index.get().map_or(0, Bytes::len)
             + self.block_tables.held_bytes()
             + self
                 .columns
@@ -1106,6 +1147,9 @@ impl FtsReader {
         // being a different version. Reading it costs nothing: the lazy open
         // fetches the directory anyway and starts its span at the trailer.
         let trailer = format::fts::doc_map_len_trailer(version);
+        // From `V12` the trailer also says where the side dictionary and the term dictionary's key
+        // area start, ahead of the map's length.
+        let mut side_at: Option<(usize, usize)> = None;
         let doc_map_len = match trailer {
             0 => match version == format::fts::VERSION_V8 {
                 true => derived_map_len,
@@ -1120,7 +1164,13 @@ impl FtsReader {
                 }
                 let at = doc_lengths_table_offset - n;
                 let bytes = fetch_source_range(&source, at..at + n, "fts/doc-map len")?;
-                let stored = read_u64_le(&bytes);
+                let stored = read_u64_le(&bytes[n - format::fts::DOC_MAP_LEN_TRAILER_BYTES..]);
+                if format::fts::has_side_dictionary(version) {
+                    side_at = Some((
+                        read_u64_le(&bytes[..U64_BYTES]) as usize,
+                        read_u64_le(&bytes[U64_BYTES..2 * U64_BYTES]) as usize,
+                    ));
+                }
                 // The trailer sits between the map's CRC and the directory's,
                 // covered by neither, so it is held to the document count
                 // instead: a map is one id per document plus its CRC, or
@@ -1180,15 +1230,41 @@ impl FtsReader {
         // with its CRC32C). Compute from the surrounding offsets —
         // postings end where the positions region begins, positions end
         // where the doc-id map or the doc-lengths directory begins.
-        let dict_range = dict_offset..postings_offset.saturating_sub(4); // strip CRC
-        let postings_range = postings_offset..postings_end.saturating_sub(4); // strip CRC
-        let positions_range = positions_offset..regions_end.saturating_sub(4); // strip CRC
+        // On a blob with a side dictionary the term dictionary ends where it starts, and the
+        // trailer's two offsets must fall inside the regions they name: the key area inside the
+        // term dictionary, the side dictionary between it and the postings. A side dictionary
+        // that starts where the postings do was not written (its terms passed the builder's
+        // cap): it has no bytes, not even a CRC, and the blob is read as one without.
+        let dict_end = match side_at {
+            Some((side_offset, keys_at)) => {
+                let written = side_offset != postings_offset;
+                if side_offset < dict_offset + format::CRC_BYTES
+                    || (written && postings_offset < side_offset + format::CRC_BYTES)
+                    || keys_at < dict_offset
+                    || keys_at > side_offset - format::CRC_BYTES
+                {
+                    return Err(FtsError::Read(ReadError::Malformed(format!(
+                        "fts side dictionary at {side_offset} or key area at {keys_at} lies \
+                         outside the dictionaries between {dict_offset} and {postings_offset}"
+                    ))));
+                }
+                side_offset
+            }
+            None => postings_offset,
+        };
+        let dict_range = dict_offset..dict_end.saturating_sub(format::CRC_BYTES); // strip CRC
+        let side_dict_range = side_at
+            .filter(|&(side_offset, _)| side_offset != postings_offset)
+            .map(|(side_offset, _)| side_offset..postings_offset - format::CRC_BYTES);
+        let dict_keys_at = side_at.map_or(dict_range.end, |(_, keys_at)| keys_at);
+        let postings_range = postings_offset..postings_end.saturating_sub(format::CRC_BYTES); // strip CRC
+        let positions_range = positions_offset..regions_end.saturating_sub(format::CRC_BYTES); // strip CRC
 
         // Verify dictionary CRC32C (4 bytes after the dictionary body).
         if opts.verify_crc {
             let dict_crc_bytes = fetch_source_range(
                 &source,
-                postings_offset.saturating_sub(4)..postings_offset,
+                dict_end.saturating_sub(format::CRC_BYTES)..dict_end,
                 "fts/dict crc",
             )?;
             let dict_crc_expected = read_u32_le(&dict_crc_bytes);
@@ -1202,9 +1278,24 @@ impl FtsReader {
             }
         }
 
+        // Verify the side dictionary's CRC32C, which trails it.
+        if opts.verify_crc
+            && let Some(side) = &side_dict_range
+        {
+            let crc_bytes =
+                fetch_source_range(&source, side.end..postings_offset, "fts/side dict crc")?;
+            let side_bytes = fetch_source_range(&source, side.clone(), "fts/side dict")?;
+            if read_u32_le(&crc_bytes) != crc32c(&side_bytes) {
+                return Err(FtsError::Read(ReadError::ChecksumMismatch {
+                    section: "fts/side dict",
+                    column: String::new(),
+                }));
+            }
+        }
+
         // Verify postings region CRC32C.
         if opts.verify_crc {
-            let postings_crc_pos = postings_end.saturating_sub(4);
+            let postings_crc_pos = postings_end.saturating_sub(format::CRC_BYTES);
             let postings_crc_bytes =
                 fetch_source_range(&source, postings_crc_pos..postings_end, "fts/postings crc")?;
             let postings_crc_expected = read_u32_le(&postings_crc_bytes);
@@ -1224,7 +1315,7 @@ impl FtsReader {
             // The positions region's CRC trails the region, which is the
             // doc-lengths directory only on a blob with no doc-id map;
             // with one, the map sits between them.
-            let crc_pos = regions_end.saturating_sub(4);
+            let crc_pos = regions_end.saturating_sub(format::CRC_BYTES);
             let crc_bytes = fetch_source_range(&source, crc_pos..regions_end, "fts/positions crc")?;
             let crc_expected = read_u32_le(&crc_bytes);
             let pos_bytes = fetch_source_range(&source, positions_range.clone(), "fts/positions")?;
@@ -1448,6 +1539,10 @@ impl FtsReader {
             n_docs,
             n_terms_total,
             dict_range,
+            side_dict_range,
+            dict_keys_at,
+            word_index: Arc::default(),
+            norms_reads: columns.iter().map(|_| NormsGate::default()).collect(),
             postings_range,
             positions_range,
             version,
@@ -1813,24 +1908,54 @@ impl FtsReader {
     /// cursors; the synchronous fallback inside [`ColumnMeta::norms`] then
     /// never has to read on a lazy source. A match-only query skips it, and
     /// never touches the array at all.
+    ///
+    /// One read per column at a time: a caller arriving while another's read is in flight waits
+    /// for it and finds the norms built. A failed read builds nothing: the callers that waited on
+    /// it fail with it rather than each read again in turn, which against a store that keeps
+    /// failing would hold the last of them for one failing read per caller before it. A caller
+    /// arriving after the failure reads again.
     pub(super) async fn ensure_norms(&self, column_id: u32) -> Result<(), FtsError> {
         let col = &self.columns[column_id as usize];
         if col.norms_loaded() {
             return Ok(());
         }
+        let gate = &self.norms_reads[column_id as usize];
+        let failed_before = gate.failures.load(Ordering::SeqCst);
+        let _reading = gate.lock.lock().await;
+        if col.norms_loaded() {
+            return Ok(());
+        }
+        if gate.failures.load(Ordering::SeqCst) != failed_before {
+            let failed = gate.last_error.lock().expect("norms error lock");
+            return Err(failed.as_ref().map_or_else(
+                || {
+                    FtsError::Read(ReadError::Malformed(
+                        "a length array read failed".to_owned(),
+                    ))
+                },
+                norms_failure_again,
+            ));
+        }
         // The array plus its CRC, checked when verification is on. The
         // range is the open path's, bounded against the blob there; a source
         // that answers short errors (`ShortRead`) rather than handing up a
         // truncated buffer, so the slice below is within what came back.
-        let array = self
-            .source
-            .range_async(col.norms_fetch_range())
-            .await
-            .map_err(|e| FtsError::RangeFetch {
-                what: LENGTH_ARRAY,
-                source: e,
-            })?;
-        col.install_fetched_norms(&array)?;
+        let read = async {
+            let array = self
+                .source
+                .range_async(col.norms_fetch_range())
+                .await
+                .map_err(|e| FtsError::RangeFetch {
+                    what: LENGTH_ARRAY,
+                    source: e,
+                })?;
+            col.install_fetched_norms(&array)
+        };
+        if let Err(error) = read.await {
+            *gate.last_error.lock().expect("norms error lock") = Some(norms_failure_again(&error));
+            gate.failures.fetch_add(1, Ordering::SeqCst);
+            return Err(error);
+        }
         self.loads.loaded();
         Ok(())
     }
@@ -2383,9 +2508,9 @@ impl FtsReader {
             }
             // Building the cursor seeks its first verified match, which can
             // decode many position runs, so it runs on the pool.
-            let offsets = phrase.offsets().to_vec();
+            let (offsets, slop) = (phrase.offsets().to_vec(), phrase.slop);
             let cursor = on_pool_or_here(pool, "phrase cursor", move || {
-                PhraseCursor::new(cursors, positions, positional, member_at, offsets)
+                PhraseCursor::new(cursors, positions, positional, member_at, offsets, slop)
             })
             .await??;
             out.push(Some(AnyCursor::Phrase(cursor)));
@@ -3738,7 +3863,8 @@ fn check_version(version: u32) -> Result<(), FtsError> {
         | format::fts::VERSION_V8
         | format::fts::VERSION_V9
         | format::fts::VERSION_V10
-        | format::fts::VERSION_V11 => Ok(()),
+        | format::fts::VERSION_V11
+        | format::fts::VERSION_V12 => Ok(()),
         v if v < VERSION_MIN => Err(FtsError::IndexTooOld { version: v }),
         v => Err(FtsError::Read(ReadError::UnsupportedVersion(format!(
             "fts section version {v}"
@@ -4026,13 +4152,17 @@ mod tests {
     };
 
     use super::{super::test_util::*, *};
-    use crate::superfile::{
-        BytesLazyByteSource, LazyByteSourceError,
-        fts::{
-            bm25,
-            builder::FtsBuilder,
-            reader::{BoolMode, ContainsRows},
-            tokenize::{STANDARD_TOKENIZER, StandardTokenizer},
+    use crate::{
+        storage::{StorageError, permission_denied_in_chain},
+        superfile::{
+            BytesLazyByteSource, LazyByteSourceError,
+            fts::{
+                bm25,
+                builder::FtsBuilder,
+                reader::{BoolMode, ContainsRows},
+                tokenize::{STANDARD_TOKENIZER, StandardTokenizer},
+            },
+            id_space::SetSpace,
         },
     };
 
@@ -4085,7 +4215,7 @@ mod tests {
         assert!(matches!(err, FtsError::IndexTooOld { .. }), "{err:?}");
 
         let err =
-            FtsReader::open(stamp(format::fts::VERSION_V11 + 1), json).expect_err("a future blob");
+            FtsReader::open(stamp(format::fts::VERSION_V12 + 1), json).expect_err("a future blob");
         assert!(
             matches!(err, FtsError::Read(ReadError::UnsupportedVersion(_))),
             "{err:?}"
@@ -5840,6 +5970,7 @@ mod tests {
                 &terms,
                 None,
                 &QueryDict::with_budget(&budget),
+                SetSpace::Rows,
             )
             .await
             .expect("terms through a kept dictionary");
@@ -5857,6 +5988,7 @@ mod tests {
                 &terms,
                 None,
                 &QueryDict::default(),
+                SetSpace::Rows,
             )
             .await
             .expect("terms without a kept dictionary");
@@ -6293,7 +6425,7 @@ mod tests {
         assert!(source.map_reads().is_empty(), "the open read the map");
 
         let (rows, _) = r
-            .contains_rows("body", &["zzq"], None, None)
+            .contains_rows("body", &["zzq"], None, None, SetSpace::Rows)
             .await
             .expect("contains");
         assert!(
@@ -6306,7 +6438,7 @@ mod tests {
         );
 
         let (rows, _) = r
-            .contains_rows("body", &[PROBE_TERM], None, None)
+            .contains_rows("body", &[PROBE_TERM], None, None, SetSpace::Rows)
             .await
             .expect("contains");
         assert_eq!(rows[0].proven, RoaringBitmap::from_iter(PROBE_ROWS));
@@ -6729,15 +6861,21 @@ mod tests {
     /// Poll cadence while waiting for a paused read to be reached.
     const PAUSE_POLL: Duration = Duration::from_millis(5);
 
+    /// The object a parked read refuses with `fail_parked` set.
+    const PARKED_URI: &str = "s3://bucket/parked";
+
     /// A whole-blob source that serves bytes only asynchronously, the way
     /// an object store does, and parks the first read touching `region`
-    /// until told to go on.
+    /// until told to go on. Counts the reads touching `region`.
     struct PausingSource {
         inner: BytesLazyByteSource,
         region: Range<usize>,
         armed: AtomicBool,
         paused: AtomicBool,
         resume: Notify,
+        touched: AtomicUsize,
+        /// Whether the parked read fails once it goes on, rather than answering.
+        fail_parked: AtomicBool,
     }
 
     #[async_trait]
@@ -6749,9 +6887,19 @@ mod tests {
         async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
             let touches =
                 (start as usize) < self.region.end && (start + len) as usize > self.region.start;
+            if touches {
+                self.touched.fetch_add(1, Ordering::SeqCst);
+            }
             if touches && self.armed.swap(false, Ordering::SeqCst) {
                 self.paused.store(true, Ordering::SeqCst);
                 self.resume.notified().await;
+                if self.fail_parked.load(Ordering::SeqCst) {
+                    return Err(LazyByteSourceError::Storage(
+                        StorageError::PermissionDenied {
+                            uri: PARKED_URI.to_owned(),
+                        },
+                    ));
+                }
             }
             self.inner.range(start, len).await
         }
@@ -6774,6 +6922,8 @@ mod tests {
             armed: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             resume: Notify::new(),
+            touched: AtomicUsize::new(0),
+            fail_parked: AtomicBool::new(false),
         });
         let src: Arc<dyn LazyByteSource> = source.clone();
         let reader = Arc::new(
@@ -6785,18 +6935,18 @@ mod tests {
         (source, reader)
     }
 
-    /// Two scored single-term searches racing on a cold column: the second
-    /// completes while the first is still waiting for the length array.
+    /// Two scored single-term searches racing on a cold column share one read
+    /// of its length array: the second waits on the first's read rather than
+    /// issue its own, as a parked task, never a parked thread.
     ///
     /// The single-term path used to reach the norms through the synchronous
     /// fallback, whose initializer held the norms cell's lock across the
-    /// read, so the second search parked on that lock — a thread, and on an
-    /// `infino-io` worker the core the read needed — for as long as the
-    /// read took. Two workers, so a parked one is visible. This pins the
-    /// prewarm on the single-term path; the fallback's own lock behaviour
-    /// is pinned below.
+    /// read, so the second search parked a thread — on an `infino-io` worker
+    /// the core the read needed — for as long as the read took. The wait is
+    /// now an `await` on the column's read gate. Two workers, so a parked
+    /// thread would be visible: another task runs while both searches wait.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_cold_scored_search_does_not_hold_a_racing_one_on_the_norms() {
+    async fn racing_cold_searches_share_one_read_of_the_norms() {
         let (source, reader) = reader_pausing_on_the_length_array().await;
 
         let first = {
@@ -6816,22 +6966,78 @@ mod tests {
             let reader = Arc::clone(&reader);
             spawn(async move { reader.search("body", &["rust"], 10, BoolMode::Or).await })
         };
-        let second_done = timeout(RACING_SEARCH_DEADLINE, second).await;
-        // Release the first read before asserting, so a failure leaves no
-        // thread parked behind it.
+        // Both searches wait on the one read; neither holds a worker.
+        let other = timeout(RACING_SEARCH_DEADLINE, spawn(async { 7 })).await;
+        sleep(PAUSE_POLL * 4).await;
+        let second_waited = !second.is_finished();
+        // Release the read before asserting, so a failure leaves nothing parked behind it.
         source.resume.notify_one();
         let first_hits = first
             .await
             .expect("first search task")
             .expect("first search");
-        let second_hits = second_done
-            .expect("the second search must not wait on the first search's read")
+        let second_hits = timeout(RACING_SEARCH_DEADLINE, second)
+            .await
+            .expect("the second search ends once the read does")
             .expect("second search task")
             .expect("second search");
+        assert_eq!(other.expect("a worker stays free").expect("other task"), 7);
+        assert!(second_waited, "the second search waits on the first's read");
+        assert_eq!(
+            source.touched.load(Ordering::SeqCst),
+            1,
+            "one read of the length array for both searches"
+        );
         let first_ids: HashSet<u32> = first_hits.iter().map(|(d, _)| d.get()).collect();
         let second_ids: HashSet<u32> = second_hits.iter().map(|(d, _)| d.get()).collect();
         assert_eq!(first_ids, second_ids);
         assert!(first_ids.contains(&0) && first_ids.contains(&1));
+    }
+
+    /// Two scored searches racing on a cold column whose length-array read is refused: the one
+    /// that waited on the read fails with the same error, a refused credential on its object,
+    /// rather than read again, and a search after reads again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn searches_waiting_on_a_failed_norms_read_fail_with_it() {
+        let (source, reader) = reader_pausing_on_the_length_array().await;
+        source.fail_parked.store(true, Ordering::SeqCst);
+        let search = |reader: &Arc<FtsReader>| {
+            let reader = Arc::clone(reader);
+            spawn(async move { reader.search("body", &["rust"], 10, BoolMode::Or).await })
+        };
+        let first = search(&reader);
+        timeout(RACING_SEARCH_DEADLINE, async {
+            while !source.paused.load(Ordering::SeqCst) {
+                sleep(PAUSE_POLL).await;
+            }
+        })
+        .await
+        .expect("the first scored search must read the length array");
+        let second = search(&reader);
+        sleep(PAUSE_POLL * 4).await;
+        source.resume.notify_one();
+        let first = first.await.expect("first search task");
+        let second = timeout(RACING_SEARCH_DEADLINE, second)
+            .await
+            .expect("the waiting search ends with the failed read")
+            .expect("second search task");
+        // Both with the read's own error: a refused credential, on its object.
+        for (search, result) in [("first", first), ("waiting", second)] {
+            let error = result.expect_err("the failed read fails every search on it");
+            assert!(
+                permission_denied_in_chain(&error),
+                "the {search} search reads a refused credential: {error}"
+            );
+            assert!(error.to_string().contains(PARKED_URI), "{search}: {error}");
+        }
+        assert_eq!(
+            source.touched.load(Ordering::SeqCst),
+            1,
+            "the waiting search did not read again"
+        );
+        let third = search(&reader).await.expect("third search task");
+        assert!(third.is_ok(), "a search after the failure reads again");
+        assert_eq!(source.touched.load(Ordering::SeqCst), 2);
     }
 
     /// Two threads reaching a cold column's norms through the synchronous
@@ -7249,6 +7455,7 @@ mod tests {
         let phrase = [Phrase {
             terms: vec!["the".to_string(), "alpha".to_string()],
             offsets: vec![0, 1],
+            slop: 0,
         }];
         let lists = |name: &str| match name {
             "or" => ClauseLists {

@@ -47,12 +47,14 @@
 //! the whole object was verified ([`MetadataDiskCache::read_range_verified`]).
 
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
+    mem,
     path::PathBuf,
     process,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
@@ -119,6 +121,12 @@ struct CacheEntry {
     last_access_us: AtomicU64,
 }
 
+/// The objects one manifest list names ([`MetadataDiskCache::note_listed`]).
+struct Listed {
+    manifest_id: u64,
+    hashes: HashSet<ContentHash>,
+}
+
 /// Snapshot of the metadata cache's load. Surfaced via
 /// [`MetadataDiskCache::stats`] for tests and observability.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -158,6 +166,11 @@ pub struct MetadataDiskCache {
     /// reads in place, which eviction passes over. Kept apart from
     /// `entries`, so a pin outlives its entry being removed and put again.
     pins: DashMap<ContentHash, usize>,
+    /// The newest manifest list a loader over this cache was built from.
+    listed: Mutex<Option<Listed>>,
+    /// Objects an older list named and the newest does not. No load of the
+    /// newest list reads them, so the next put removes them first.
+    unlisted: Mutex<HashSet<ContentHash>>,
     current_bytes: AtomicU64,
     /// The table's disk cache, whose budget what this cache holds is charged
     /// to: growing evicts cache files there, least recently used first.
@@ -201,6 +214,8 @@ impl MetadataDiskCache {
             started_at: Instant::now(),
             entries: DashMap::new(),
             pins: DashMap::new(),
+            listed: Mutex::new(None),
+            unlisted: Mutex::default(),
             current_bytes: AtomicU64::new(0),
             table_cache,
             n_hits: AtomicU64::new(0),
@@ -380,10 +395,14 @@ impl MetadataDiskCache {
         // table's disk budget before that is charged: a cache that is full
         // swaps old metadata for new and costs the table's cache files
         // nothing.
+        // What no manifest list names any more goes first.
         let cache = Arc::clone(&self);
-        if !spawn_blocking(move || cache.reserve(size))
-            .await
-            .unwrap_or(false)
+        if !spawn_blocking(move || {
+            cache.remove_unlisted();
+            cache.reserve(size)
+        })
+        .await
+        .unwrap_or(false)
         {
             return false;
         }
@@ -458,7 +477,7 @@ impl MetadataDiskCache {
     /// is of no use to its readers.
     pub(crate) fn pin(self: &Arc<Self>, hash: ContentHash) -> Option<CachePin> {
         // The pin is counted before the entry is looked up, and eviction
-        // checks it under the entry's lock (see `evict_at_least`), so an
+        // checks it under the entry's lock (see `evict_unpinned`), so an
         // object is either pinned before eviction looks or gone when the
         // lookup runs, never evicted pinned.
         *self.pins.entry(hash).or_insert(0) += 1;
@@ -691,44 +710,83 @@ impl MetadataDiskCache {
         )
     )]
     fn evict_at_least(&self, bytes_needed: u64) -> bool {
-        let mut candidates: Vec<(ContentHash, u64, u64)> = self
+        let mut candidates: Vec<(ContentHash, u64)> = self
             .entries
             .iter()
             .filter(|e| !self.is_pinned(e.key()))
-            .map(|e| {
-                (
-                    *e.key(),
-                    e.value().size_bytes,
-                    e.value().last_access_us.load(Ordering::Acquire),
-                )
-            })
+            .map(|e| (*e.key(), e.value().last_access_us.load(Ordering::Acquire)))
             .collect();
         // Oldest-access first.
-        candidates.sort_by_key(|(_, _, last)| *last);
+        candidates.sort_by_key(|(_, last)| *last);
 
         let mut freed = 0u64;
-        for (hash, size, _) in candidates {
+        for (hash, _) in candidates {
             if freed >= bytes_needed {
                 break;
             }
-            // Atomic gate: only the caller that wins the remove runs
-            // the unlink + decrement, so concurrent evictions of the
-            // same victim can't double-count. The pin is checked under the
-            // entry's lock, which `pin` takes after counting its pin, so a
-            // pin taken since the candidates were listed is seen.
-            if self
-                .entries
-                .remove_if(&hash, |hash, _| !self.is_pinned(hash))
-                .is_some()
-            {
-                let _ = fs::remove_file(self.cache_path(&hash));
-                self.give_back(size);
-                self.n_evictions.fetch_add(1, Ordering::AcqRel);
+            if let Some(size) = self.evict_unpinned(&hash) {
                 freed = freed.saturating_add(size);
             }
         }
         record("freed", freed);
         freed >= bytes_needed
+    }
+
+    /// Evict `hash` unless a pin holds it, and return its size when it went.
+    /// Only the caller that wins the remove unlinks the file and gives back
+    /// its bytes, so concurrent evictions never count one twice. The pin is
+    /// checked under the entry's lock, which `pin` takes after counting its
+    /// pin, so a pin taken since the caller listed `hash` is seen. Blocking:
+    /// it unlinks the file.
+    fn evict_unpinned(&self, hash: &ContentHash) -> Option<u64> {
+        let (_, entry) = self
+            .entries
+            .remove_if(hash, |hash, _| !self.is_pinned(hash))?;
+        let _ = fs::remove_file(self.cache_path(hash));
+        self.give_back(entry.size_bytes);
+        self.n_evictions.fetch_add(1, Ordering::AcqRel);
+        Some(entry.size_bytes)
+    }
+
+    /// Note the objects manifest list `manifest_id` names that a reader
+    /// fetches again when they are gone: its parts, their routing siblings
+    /// and rollups. A list at least as
+    /// new as the last one noted retires what that one named, this one does
+    /// not and the cache holds, for the next put to remove first. One with the
+    /// same id replaces a list whose commit lost its race. An older list
+    /// changes nothing.
+    pub(crate) fn note_listed(&self, manifest_id: u64, hashes: HashSet<ContentHash>) {
+        let mut listed = self.listed.lock().expect("listed objects poisoned");
+        if listed
+            .as_ref()
+            .is_some_and(|last| last.manifest_id > manifest_id)
+        {
+            return;
+        }
+        let mut unlisted = self.unlisted.lock().expect("unlisted objects poisoned");
+        unlisted.retain(|hash| !hashes.contains(hash));
+        if let Some(last) = listed.take() {
+            unlisted.extend(
+                last.hashes
+                    .difference(&hashes)
+                    .filter(|hash| self.entries.contains_key(hash)),
+            );
+        }
+        *listed = Some(Listed {
+            manifest_id,
+            hashes,
+        });
+    }
+
+    /// Evict the objects no list names any more. One a pin holds stays, for eviction by size:
+    /// handles pin only summaries sections, which no list offers to retire. The unlinks run
+    /// without the lock, so a loader noting its list never waits on them. Blocking: it unlinks
+    /// their files.
+    fn remove_unlisted(&self) {
+        let retired = mem::take(&mut *self.unlisted.lock().expect("unlisted objects poisoned"));
+        for hash in &retired {
+            self.evict_unpinned(hash);
+        }
     }
 
     /// Remove the entry for `hash` and its file. Blocking: it unlinks the file.
@@ -769,8 +827,8 @@ impl MetadataDiskCache {
     /// Keep `what`, now `bytes` long, whole: the budget covers it plus
     /// headroom. Replaces what was held for `what` before, so when the
     /// object shrinks the budget shrinks with it, and the next write evicts
-    /// what is no longer read, least recently used first (the parts and
-    /// sections of older versions, which no load touches any more).
+    /// what is no longer read: the parts no list names first
+    /// ([`Self::note_listed`]), then by last use.
     pub(crate) fn keep_whole(&self, what: KeptWhole, bytes: u64) {
         let with_headroom = bytes.saturating_add(bytes / KEPT_WHOLE_HEADROOM_DIVISOR);
         let room = match what {
@@ -1200,6 +1258,114 @@ mod tests {
             .any(|e| e.file_name().to_string_lossy().ends_with(CACHE_TMP_SUFFIX));
         assert!(!leftover_tmp, "no temp file is left behind");
         assert_eq!(cache.get(&h).await.expect("hit"), bytes);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Put `bytes` into `cache` and return their hash.
+    async fn put_object(cache: &Arc<MetadataDiskCache>, bytes: &'static [u8]) -> ContentHash {
+        let hash = hash_of(bytes);
+        assert!(cache.put(hash, Bytes::from_static(bytes)).await);
+        hash
+    }
+
+    /// An object an older list named and the newest does not goes at the next
+    /// put, and only then. One no list ever named (a term-index slice) stays.
+    #[tokio::test]
+    async fn an_object_no_list_names_goes_at_the_next_put() {
+        let root = tmp_root("unlisted");
+        let _ = fs::remove_dir_all(&root);
+        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
+        let replaced = put_object(&cache, b"part replaced by a commit").await;
+        let kept = put_object(&cache, b"part both lists name").await;
+        let slice = put_object(&cache, b"term index slice").await;
+
+        cache.note_listed(1, HashSet::from([replaced, kept]));
+        cache.note_listed(2, HashSet::from([kept]));
+        assert!(
+            cache.contains(&replaced),
+            "removed by a put, not by the list"
+        );
+
+        let added = put_object(&cache, b"part the commit wrote").await;
+        assert!(!cache.contains(&replaced));
+        assert!(!cache.cache_path(&replaced).exists());
+        for hash in [kept, slice, added] {
+            assert!(cache.contains(&hash));
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.n_evictions, 1);
+        assert_eq!(
+            stats.current_bytes,
+            [kept, slice, added]
+                .iter()
+                .filter_map(|hash| cache.size_of(hash))
+                .sum::<u64>()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A pinned object no list names stays while the pin lives. No list offers the objects
+    /// handles pin today (summaries sections) to retire, so this guards the sweep should one be.
+    #[tokio::test]
+    async fn a_pinned_object_no_list_names_stays_while_pinned() {
+        let root = tmp_root("unlisted-pinned");
+        let _ = fs::remove_dir_all(&root);
+        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
+        let part = put_object(&cache, b"part a handle has pinned").await;
+        cache.note_listed(1, HashSet::from([part]));
+        let pin = cache.pin(part).expect("cached");
+        cache.note_listed(2, HashSet::new());
+
+        put_object(&cache, b"first part after").await;
+        assert!(cache.contains(&part), "pinned");
+        drop(pin);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A list older than the last one noted retires nothing, and a newer list
+    /// that names an object again keeps it.
+    #[tokio::test]
+    async fn only_a_newer_list_retires_and_a_list_naming_it_again_keeps_it() {
+        let root = tmp_root("unlisted-order");
+        let _ = fs::remove_dir_all(&root);
+        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
+        let part = put_object(&cache, b"part").await;
+
+        cache.note_listed(2, HashSet::from([part]));
+        cache.note_listed(1, HashSet::new());
+        put_object(&cache, b"after an older list").await;
+        assert!(cache.contains(&part), "an older list is behind");
+
+        cache.note_listed(3, HashSet::new());
+        cache.note_listed(4, HashSet::from([part]));
+        put_object(&cache, b"after it is named again").await;
+        assert!(cache.contains(&part), "named again");
+
+        // A commit noted its list and lost the race; the list that won, at
+        // the same id, still names the part.
+        cache.note_listed(5, HashSet::new());
+        cache.note_listed(5, HashSet::from([part]));
+        put_object(&cache, b"after the list that won").await;
+        assert!(cache.contains(&part), "the list that won names it");
+
+        cache.note_listed(6, HashSet::new());
+        put_object(&cache, b"after a list without it").await;
+        assert!(!cache.contains(&part), "a newer list retires");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Only what the cache holds is retired, so a process that notes every
+    /// commit and puts nothing (a writer) keeps no list of what it never
+    /// cached.
+    #[tokio::test]
+    async fn only_cached_objects_are_retired() {
+        let root = tmp_root("unlisted-uncached");
+        let _ = fs::remove_dir_all(&root);
+        let cache = MetadataDiskCache::new(root.clone(), 1 << 20, None).expect("cache");
+        for commit in 0..3u8 {
+            cache.note_listed(u64::from(commit), HashSet::from([hash_of(&[commit])]));
+        }
+        assert!(cache.unlisted.lock().expect("unlisted").is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }

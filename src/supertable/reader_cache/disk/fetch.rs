@@ -9,6 +9,7 @@ use std::{
     fs,
     io::{ErrorKind, SeekFrom},
     mem,
+    ops::Range,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
@@ -54,7 +55,7 @@ use crate::{
             config::ColdFetchMode,
             disk::{
                 fill_wait::{FillWait, FillWaiters, PromotionDefer},
-                sources::mmap_readonly_with_handle,
+                sources::{mmap_readonly_with_handle, open_mapped_reader},
                 *,
             },
         },
@@ -132,7 +133,7 @@ impl DiskCacheStore {
         verify_crc: bool,
     ) -> Result<Arc<CachedEntry>, DiskCacheError> {
         let (mmap, bytes) = mmap_readonly_with_handle(path).map_err(DiskCacheError::Io)?;
-        let reader = SuperfileReader::open_with(bytes, OpenOptions { verify_crc })?;
+        let reader = open_mapped_reader(&mmap, bytes, OpenOptions { verify_crc })?;
         Ok(self.build_mmap_entry(Arc::new(reader), mmap, size, None))
     }
 
@@ -316,12 +317,39 @@ impl DiskCacheStore {
         removable: impl Fn(&CachedEntry) -> bool,
     ) -> Option<Arc<CachedEntry>> {
         let slot = self.cached.entry(*uri);
-        if let Some((_, fill)) = self.fills.remove(uri) {
-            fill.cancelled.store(true, Ordering::Release);
-        }
+        self.cancel_fill(uri);
         match slot {
             Entry::Occupied(entry) if removable(entry.get()) => Some(entry.remove()),
             Entry::Occupied(_) | Entry::Vacant(_) => None,
+        }
+    }
+
+    /// Remove `uri`'s entry and cancel its download, under the entry's lock as
+    /// [`Self::remove_entry_cancelling_fill`] does, unless a query holds it then: both stay. A
+    /// query may still take it just after, as it may any entry eviction removes. With no entry,
+    /// the download is cancelled all the same.
+    pub(super) fn remove_unheld_entry_cancelling_fill(
+        &self,
+        uri: &SuperfileUri,
+    ) -> Option<Arc<CachedEntry>> {
+        match self.cached.entry(*uri) {
+            Entry::Occupied(entry) if !entry.get().held_by_query() => {
+                self.cancel_fill(uri);
+                Some(entry.remove())
+            }
+            Entry::Occupied(_) => None,
+            // The idle cap may have dropped it: nothing holds its download now.
+            Entry::Vacant(_) => {
+                self.cancel_fill(uri);
+                None
+            }
+        }
+    }
+
+    /// Unregister `uri`'s download and tell it to stop at its next check.
+    fn cancel_fill(&self, uri: &SuperfileUri) {
+        if let Some((_, fill)) = self.fills.remove(uri) {
+            fill.cancelled.store(true, Ordering::Release);
         }
     }
 
@@ -990,7 +1018,8 @@ impl DiskCacheStore {
         // their tempfile for the same reason; the mmap survives the rename,
         // since it is the same inode under a new name.
         let (mmap, bytes) = mmap_readonly_with_handle(&tmp).map_err(DiskCacheError::Io)?;
-        let reader = match SuperfileReader::open_with(
+        let reader = match open_mapped_reader(
+            &mmap,
             bytes,
             OpenOptions {
                 verify_crc: self.config.crc_verification.verifies_on_landing(),
@@ -1128,7 +1157,8 @@ async fn finalize_to_mmap(
         drop(file);
         // A landing: the finalizer has just completed the file on disk.
         let (mmap, bytes) = mmap_readonly_with_handle(&tmp_path)?;
-        let reader = SuperfileReader::open_with(
+        let reader = open_mapped_reader(
+            &mmap,
             bytes,
             OpenOptions {
                 verify_crc: store.config.crc_verification.verifies_on_landing(),
@@ -1781,7 +1811,8 @@ async fn lazy_background_fill(
                 .await?
         }
         None => {
-            let reader = SuperfileReader::open_with(
+            let reader = open_mapped_reader(
+                &mmap_arc,
                 mapped,
                 OpenOptions {
                     verify_crc: store.config.crc_verification.verifies_on_landing(),
@@ -1977,6 +2008,20 @@ impl LazyByteSource for HoleFallbackSource {
         }
         // Spanning sync reads are rare; force the async path.
         None
+    }
+
+    fn will_need(&self, ranges: &[Range<u64>]) {
+        let (mut local, mut fallback) = (Vec::new(), Vec::new());
+        for r in ranges {
+            let len = r.end - r.start;
+            if !self.overlaps_hole(r.start, len) {
+                local.push(r.clone());
+            } else if self.fully_in_hole(r.start, len) {
+                fallback.push(r.clone());
+            }
+        }
+        self.local.will_need(&local);
+        self.fallback.will_need(&fallback);
     }
 }
 
@@ -4425,6 +4470,41 @@ mod tests {
             "nothing stays charged"
         );
         assert!(store.is_cached(&uri), "and evicted nothing");
+    }
+
+    /// Eviction passes over a held entry without cancelling its download, and takes it, download
+    /// and all, once the query lets go. A download whose entry is gone is cancelled.
+    #[tokio::test]
+    async fn a_held_entry_keeps_its_download_until_the_query_lets_go() {
+        let (_dir, store, uri, query) = store_with_held_file();
+        let fill: Arc<BackgroundFill> = Arc::default();
+        store.fills.insert(uri, Arc::clone(&fill));
+
+        assert!(store.remove_unheld_entry_cancelling_fill(&uri).is_none());
+        assert!(store.is_cached(&uri));
+        assert!(
+            !fill.cancelled.load(Ordering::Acquire),
+            "its download goes on"
+        );
+        assert!(store.fills.contains_key(&uri));
+
+        drop(query);
+        assert!(store.remove_unheld_entry_cancelling_fill(&uri).is_some());
+        assert!(!store.is_cached(&uri));
+        assert!(fill.cancelled.load(Ordering::Acquire));
+        assert!(!store.fills.contains_key(&uri));
+
+        let orphan: Arc<BackgroundFill> = Arc::default();
+        store.fills.insert(uri, Arc::clone(&orphan));
+        assert!(store.remove_unheld_entry_cancelling_fill(&uri).is_none());
+        assert!(
+            orphan.cancelled.load(Ordering::Acquire),
+            "no entry, no reason to download"
+        );
+        assert!(
+            !store.fills.contains_key(&uri),
+            "so the next read can start one"
+        );
     }
 
     /// A fill waiting to download holds only a weak reference to its store, so dropping the store

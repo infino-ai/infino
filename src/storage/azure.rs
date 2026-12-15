@@ -37,6 +37,10 @@ pub struct AzureStorageProvider {
     /// How a delete is issued when the credentials are a SAS; `None` deletes through `store`.
     sas_delete: Option<SasDelete>,
     meter: Arc<UsageMeter>,
+    /// How long this store's reads wait for their headers, which sets when a slow one is hedged
+    /// (see [`retry::HeaderLatency`]). One per store: a fast and a slow store in one process each
+    /// hedge at their own pace.
+    read_latency: Arc<retry::HeaderLatency>,
 }
 
 /// Written by hand to leave `store` out: its own `Debug` prints the credentials it was built
@@ -89,6 +93,7 @@ impl AzureStorageProvider {
             store: Arc::new(store),
             sas_delete,
             meter: UsageMeter::process_default(),
+            read_latency: Arc::new(retry::HeaderLatency::new()),
         })
     }
 
@@ -114,6 +119,7 @@ impl AzureStorageProvider {
             store: Arc::new(store),
             sas_delete: None,
             meter: UsageMeter::process_default(),
+            read_latency: Arc::new(retry::HeaderLatency::new()),
         })
     }
 
@@ -126,6 +132,7 @@ impl AzureStorageProvider {
             store: Arc::new(store),
             sas_delete: None,
             meter: UsageMeter::process_default(),
+            read_latency: Arc::new(retry::HeaderLatency::new()),
         }
     }
 
@@ -426,10 +433,14 @@ impl StorageProvider for AzureStorageProvider {
         let tl = io_counters::timeline_start();
         // etag and bytes are atomically paired in the same response, so
         // no follow-up HEAD is needed.
-        let out = retry::read_body(uri, retry::Hedging::reads(&self.meter), || async {
-            let result = self.store.get(&path).await.map_err(|e| translate(uri, e))?;
-            Ok(retry::Response::new(result, move |e| translate(uri, e)))
-        })
+        let out = retry::read_body(
+            uri,
+            retry::Hedging::reads(&self.meter, &self.read_latency),
+            || async {
+                let result = self.store.get(&path).await.map_err(|e| translate(uri, e))?;
+                Ok(retry::Response::new(result, move |e| translate(uri, e)))
+            },
+        )
         .await
         .map(|(bytes, meta)| (bytes, etag_meta(meta)));
         if let Ok((b, _)) = &out {
@@ -456,19 +467,23 @@ impl StorageProvider for AzureStorageProvider {
         // Native `If-None-Match`: an unchanged blob comes back as a
         // bodyless 304 instead of a full read. Both arms are still a
         // billable GET (0 body bytes on 304).
-        let out = retry::read_whole(uri, retry::Hedging::reads(&self.meter), || async {
-            let options = GetOptions {
-                if_none_match: Some(etag.to_string()),
-                ..GetOptions::default()
-            };
-            match self.store.get_opts(&path, options).await {
-                Ok(result) => Ok(Some(retry::Response::new(result, move |e| {
-                    translate(uri, e)
-                }))),
-                Err(ObjError::NotModified { .. }) => Ok(None),
-                Err(e) => Err(translate(uri, e)),
-            }
-        })
+        let out = retry::read_whole(
+            uri,
+            retry::Hedging::reads(&self.meter, &self.read_latency),
+            || async {
+                let options = GetOptions {
+                    if_none_match: Some(etag.to_string()),
+                    ..GetOptions::default()
+                };
+                match self.store.get_opts(&path, options).await {
+                    Ok(result) => Ok(Some(retry::Response::new(result, move |e| {
+                        translate(uri, e)
+                    }))),
+                    Err(ObjError::NotModified { .. }) => Ok(None),
+                    Err(e) => Err(translate(uri, e)),
+                }
+            },
+        )
         .await
         .map(|read| read.map(|(bytes, meta)| (bytes, etag_meta(meta))));
         match &out {
@@ -497,14 +512,19 @@ impl StorageProvider for AzureStorageProvider {
         let requested = (range.start, range.end);
         let off = range.start;
         let tl = io_counters::timeline_start();
-        let out = retry::read_range(uri, range, retry::Hedging::reads(&self.meter), |r| async {
-            let result = self
-                .store
-                .get_opts(&path, GetOptions::new().with_range(Some(r)))
-                .await
-                .map_err(|e| translate(uri, e))?;
-            Ok(retry::Response::new(result, move |e| translate(uri, e)))
-        })
+        let out = retry::read_range(
+            uri,
+            range,
+            retry::Hedging::reads(&self.meter, &self.read_latency),
+            |r| async {
+                let result = self
+                    .store
+                    .get_opts(&path, GetOptions::new().with_range(Some(r)))
+                    .await
+                    .map_err(|e| translate(uri, e))?;
+                Ok(retry::Response::new(result, move |e| translate(uri, e)))
+            },
+        )
         .await;
         if let Ok(b) = &out {
             self.meter.record_get(uri, Some(requested), b.len() as u64);

@@ -30,6 +30,7 @@ pub mod superfile;
 pub mod supertable;
 
 pub mod analyzers;
+pub mod commit_latency;
 pub mod concurrent;
 pub mod diag_common;
 /// Linux-only relies on `/proc/self/io` and `posix_fadvise`

@@ -648,6 +648,7 @@ impl PushedPredicate {
 }
 
 /// A [`PushedPredicate`] bound to the schema of the batches it checks.
+#[derive(Clone)]
 pub(crate) struct BoundPredicate(Arc<dyn PhysicalExpr>);
 
 impl BoundPredicate {
@@ -1923,8 +1924,11 @@ impl ChunkReader for PrefetchedChunks {
 /// Most bytes a take fetches ahead for one superfile; past this it streams
 /// row group by row group as before.
 const TAKE_PREFETCH_MAX_BYTES: u64 = 64 * 1024 * 1024;
-/// Spans of one superfile's take prefetch in flight at once.
-const TAKE_PREFETCH_CONCURRENCY: usize = 16;
+/// Spans of one superfile's take prefetch in flight at once. A top-k whose hits sit in one file
+/// reads a page or two per hit, a hundred and more spans: under a cap of 16 they went out in seven
+/// waves, each a round trip to the store, most of a cold top-k's row fetch. At this cap such a take
+/// is one wave; the process-wide [`TAKE_PREFETCH_READS_IN_FLIGHT`] still bounds every take at once.
+const TAKE_PREFETCH_CONCURRENCY: usize = 128;
 /// Take prefetch reads in flight at once across the process, shared by every
 /// query. On 100B rows a 4M-row take ran as fast under 1024 as with no cap,
 /// and 1.7x slower under 256; eight takes at once under 1024 saw no timeouts.
@@ -2954,7 +2958,11 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Mutex, thread::sleep, time::Duration};
+    use std::{
+        sync::{Mutex, atomic::AtomicUsize},
+        thread::sleep,
+        time::Duration,
+    };
 
     use arrow_array::{Array, FixedSizeListArray, Int64Array, LargeStringArray, StructArray};
     use arrow_schema::Field;
@@ -4291,6 +4299,92 @@ mod tests {
         assert!(
             take_prefetch_fallbacks() > before,
             "the fallback is counted"
+        );
+    }
+
+    /// A source that holds each read for a moment and counts the reads in flight at once.
+    struct HeldReadsSource {
+        blob: Bytes,
+        in_flight: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LazyByteSource for HeldReadsSource {
+        fn size(&self) -> u64 {
+            self.blob.len() as u64
+        }
+
+        async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(self.blob.slice(start as usize..(start + len) as usize))
+        }
+
+        fn try_get_range_sync(&self, _start: u64, _len: u64) -> Option<Bytes> {
+            None
+        }
+    }
+
+    /// Spans the one-wave take test splits its prefetch into: more than the old cap of 16.
+    const ONE_WAVE_SPANS: usize = 100;
+
+    /// A take whose prefetch is many spans sends them all at once: one round trip to the store,
+    /// not one per handful.
+    #[tokio::test]
+    async fn a_take_sends_its_prefetch_spans_in_one_wave() {
+        // The titled superfile's take of rows 3 and 0, its prefetch cut into ONE_WAVE_SPANS
+        // pieces over a source that holds each read:
+        // - every piece is in flight at once;
+        // - the rows are the take's, whether or not its decode found them in the pieces.
+        // This test pins a take's prefetch to one wave.
+        let bytes = titled_superfile_bytes();
+        let source = Arc::new(HeldReadsSource {
+            blob: bytes,
+            in_flight: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+        });
+        let reader = SuperfileReader::open_lazy(Arc::clone(&source) as Arc<dyn LazyByteSource>)
+            .await
+            .expect("open lazy");
+        let metadata = reader
+            .parquet_metadata_with_page_index()
+            .await
+            .expect("metadata");
+        let root = reader.schema().index_of("title").expect("title");
+        let mut prefetch =
+            take_prefetch_spans(&metadata, &[0, 3], &[root], u64::MAX, 0).expect("spans");
+        let (start, end) = (
+            prefetch.spans.first().expect("a span").start,
+            prefetch.spans.last().expect("a span").end,
+        );
+        let piece = (end - start).div_ceil(ONE_WAVE_SPANS as u64).max(1);
+        prefetch.spans = (start..end)
+            .step_by(piece as usize)
+            .map(|at| at..(at + piece).min(end))
+            .collect();
+        assert!(prefetch.spans.len() > 16, "more spans than the old cap");
+        source.most.store(0, Ordering::SeqCst);
+        let batch = take_prefetched(
+            &reader,
+            Source::Lazy(reader.byte_source()),
+            Arc::clone(&metadata),
+            Some(prefetch.clone()),
+            &[3, 0],
+            &["title"],
+            None,
+            None,
+        )
+        .await
+        .expect("take");
+        assert_eq!(titles_of(&batch), vec!["delta", "alpha"]);
+        assert!(
+            source.most.load(Ordering::SeqCst) >= prefetch.spans.len(),
+            "{} of {} spans in flight at once",
+            source.most.load(Ordering::SeqCst),
+            prefetch.spans.len()
         );
     }
 

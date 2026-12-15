@@ -136,6 +136,9 @@ const TIE_BROKEN_TOP_K_SCAN_MIN_ROWS: f64 = 500.0;
 /// Where an analyzed plan names the scan, and how it counts what it read.
 const SCAN_OPERATOR: &str = "DataSourceExec";
 const OUTPUT_ROWS: &str = "output_rows=";
+/// How a scan of the rows a top-k handed it says how many it read: `reads 3 handed rows`.
+const HANDED_READ: &str = "reads ";
+const HANDED_ROWS: &str = " handed rows";
 
 /// A bucketed range aggregation in one statement, its buckets overlapping
 /// as a range aggregation's may.
@@ -299,8 +302,17 @@ fn counts(db: &Connection, query: &str, table: &str) -> Vec<i64> {
 }
 
 /// The rows the scan of an analyzed plan read (its `output_rows`, which
-/// DataFusion prints as `24` or `1.00 K`).
+/// DataFusion prints as `24` or `1.00 K`). Rows a top-k handed the scan are
+/// read at once, which the scan's line says instead.
 fn scan_rows(plan: &str) -> f64 {
+    if let Some(handed) = plan
+        .split(HANDED_READ)
+        .nth(1)
+        .filter(|rest| rest.contains(HANDED_ROWS))
+    {
+        let number: String = handed.chars().take_while(char::is_ascii_digit).collect();
+        return number.parse::<f64>().expect("a handed row count");
+    }
     let scan = &plan[plan.find(SCAN_OPERATOR).expect("the plan has a scan")..];
     let count =
         &scan[scan.find(OUTPUT_ROWS).expect("the scan counts its rows") + OUTPUT_ROWS.len()..];

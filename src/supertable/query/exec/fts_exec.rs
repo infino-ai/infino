@@ -78,7 +78,7 @@ use crate::{
             SuperfileHit,
             candidate::RankScope,
             exec::common::{
-                Arity, PushedPredicate, RowCheck, arg_to_string, arg_to_usize,
+                Arity, PushedPredicate, RowCheck, SCORE_COLUMN, arg_to_string, arg_to_usize,
                 candidate_plan_for_filters, fill_ceiling, fill_top_k_within, live_reader,
                 output_schema_with_score, scope_to_call, top_k_statistics, traced_tvf,
                 widening_ended_short,
@@ -433,9 +433,15 @@ impl ExecutionPlan for Bm25Exec {
             // Prefix search has no scoped kernel (its term set is only known per
             // superfile), so it fills its `k` under the exact predicate alone.
             let scope = match &query {
-                Bm25Query::Terms { .. } if !filters.is_empty() => {
+                Bm25Query::Terms { query: text, mode } if !filters.is_empty() => {
                     let plan = candidate_plan_for_filters(reader.manifest(), &filters);
-                    Some(reader.rank_scope(&filters, &plan).await?)
+                    // The search's terms are looked up in the term index while the `WHERE`
+                    // resolves, which reads other terms: the two rounds of lookups overlap.
+                    let (scope, ()) = tokio::join!(
+                        reader.rank_scope(&filters, &plan),
+                        reader.prefetch_term_runs(&column, text, *mode),
+                    );
+                    Some(scope?)
                 }
                 Bm25Query::Terms { .. } | Bm25Query::Prefix { .. } => None,
             };
@@ -520,6 +526,22 @@ struct RankedCall<'a> {
 }
 
 impl RankedCall<'_> {
+    /// Whether the call returns columns beyond the id and the score, which its hits' rows are
+    /// read for after the search.
+    fn reads_rows(&self) -> bool {
+        let fields = self.output_schema.fields();
+        let id = self.reader.options().id_column.as_str();
+        let beyond = |at: usize| {
+            fields
+                .get(at)
+                .is_some_and(|field| field.name() != id && field.name() != SCORE_COLUMN)
+        };
+        match self.projection {
+            Some(projection) => projection.iter().any(|&at| beyond(at)),
+            None => (0..fields.len()).any(beyond),
+        }
+    }
+
     /// The kernel's `want` best hits within `scope` (`None` searches the
     /// whole table; the prefix kernel has no scoped form and ignores it).
     async fn hits(
@@ -534,7 +556,9 @@ impl RankedCall<'_> {
                         self.column,
                         query,
                         want,
-                        Bm25SearchOptions::new().with_mode(*mode),
+                        Bm25SearchOptions::new()
+                            .with_mode(*mode)
+                            .reading_rows(self.reads_rows()),
                         scope,
                     )
                     .await
@@ -570,7 +594,9 @@ impl RankedCall<'_> {
                     self.column,
                     text,
                     want,
-                    Bm25SearchOptions::new().with_mode(mode),
+                    Bm25SearchOptions::new()
+                        .with_mode(mode)
+                        .reading_rows(self.reads_rows()),
                     scope,
                     Arc::clone(&check),
                 )
@@ -617,7 +643,10 @@ pub(crate) fn arg_to_bool_mode(expr: &Expr) -> DfResult<BoolMode> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::{
+        collections::HashSet,
+        time::{Duration, Instant},
+    };
 
     use arrow_array::{Array, Float32Array, Int64Array, LargeStringArray, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
@@ -631,9 +660,12 @@ mod tests {
         FieldPatch, SchemaPatch,
         config::{CompactionSettings, OptimizeOptions},
         storage::{LocalFsStorageProvider, StorageProvider},
-        superfile::{SuperfileReader, builder::FtsConfig, id_space::Admitted},
+        superfile::{
+            SuperfileReader, builder::FtsConfig, fts::tokenize::MAX_TOKEN_CHARS, id_space::Admitted,
+        },
         supertable::{
             Supertable, SupertableOptions,
+            handle::PausePoint,
             query::{
                 candidate::CandidatePlan, dispatch::open_reader,
                 exec::common::OVER_FETCH_MIN_CEILING,
@@ -1979,6 +2011,125 @@ mod tests {
         MAPPED_TAGS[n % MAPPED_TAGS.len()]
     }
 
+    /// Commits of the overlapped-lookups test's table, each a superfile and a term index layer,
+    /// and rows in each.
+    const OVERLAP_COMMITS: usize = 3;
+    const OVERLAP_ROWS: usize = 60;
+    /// Every this-many rows holds the searched word.
+    const OVERLAP_NEEDLE_EVERY: usize = 7;
+    /// Every this-many rows holds the `WHERE`'s tag.
+    const OVERLAP_TAG_EVERY: usize = 3;
+    /// How long the test waits, at most, for the search's runs to be read while the `WHERE`
+    /// is held.
+    const OVERLAP_WAIT: Duration = Duration::from_secs(10);
+    /// How often it looks.
+    const OVERLAP_POLL: Duration = Duration::from_millis(5);
+
+    /// A `bm25_search` under a `WHERE` looks its own terms up in the term index while the
+    /// `WHERE` resolves, not after.
+    #[test]
+    fn a_search_under_a_where_looks_its_terms_up_beside_the_where() {
+        // OVERLAP_COMMITS commits of OVERLAP_ROWS rows, `body` holding `needle` every
+        // OVERLAP_NEEDLE_EVERY rows and `tag` holding `tagx` every OVERLAP_TAG_EVERY rows, both
+        // text-indexed; the `WHERE`'s resolution held before it returns.
+        //  - while it is held, the search's term runs come to be resident: their lookup does
+        //    not wait for the `WHERE`;
+        //  - the search's hits are the rows a search with the `WHERE` checked row by row ranks.
+        // This test pins the search's lookups started beside the `WHERE`'s resolution.
+        let storage_dir = TempDir::new().expect("storage tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("body", DataType::LargeUtf8, false),
+            Field::new("tag", DataType::LargeUtf8, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let table = Supertable::create(
+            SupertableOptions::new(
+                Arc::clone(&schema),
+                vec![FtsConfig::new("body"), FtsConfig::new("tag")],
+                vec![],
+            )
+            .expect("valid options")
+            .with_storage(storage),
+        )
+        .expect("create");
+        for commit in 0..OVERLAP_COMMITS {
+            let rows = commit * OVERLAP_ROWS..(commit + 1) * OVERLAP_ROWS;
+            let bodies: Vec<String> = rows
+                .clone()
+                .map(|i| match i % OVERLAP_NEEDLE_EVERY {
+                    0 => format!("row{i} needle"),
+                    _ => format!("row{i}"),
+                })
+                .collect();
+            let tags: Vec<&str> = rows
+                .clone()
+                .map(|i| match i % OVERLAP_TAG_EVERY {
+                    0 => "tagx",
+                    _ => "tagy",
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(bodies)),
+                    Arc::new(LargeStringArray::from(tags)),
+                    Arc::new(Int64Array::from_iter_values(rows.map(|i| i as i64))),
+                ],
+            )
+            .expect("batch");
+            let mut writer = table.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        }
+        let hits = |reader: &SupertableReader, filter: &str| -> Vec<i64> {
+            let mut n: Vec<i64> = reader
+                .query_sql(&format!(
+                    "SELECT n FROM bm25_search('body', 'needle', {OVERLAP_ROWS}) WHERE {filter}"
+                ))
+                .expect("sql")
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("n")
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            n.sort_unstable();
+            n
+        };
+        let reader = table.reader().expect("reader");
+        let index = table
+            .block_on_query(reader.manifest().term_index())
+            .expect("term index")
+            .expect("the table has a term index");
+        let body = reader.manifest().field_id("body").expect("body's id");
+        assert!(!index.run_resident(body, "needle"), "nothing read yet");
+        let (resolved, resume) = table.inner().arm_pause(PausePoint::ScopeResolved);
+        let query = {
+            let reader = table.reader().expect("reader");
+            std::thread::spawn(move || hits(&reader, "text_match(tag, 'tagx')"))
+        };
+        resolved.recv().expect("the `WHERE` resolved");
+        let deadline = Instant::now() + OVERLAP_WAIT;
+        while !index.run_resident(body, "needle") && Instant::now() < deadline {
+            std::thread::sleep(OVERLAP_POLL);
+        }
+        let looked_up = index.run_resident(body, "needle");
+        resume.notify_one();
+        let got = query.join().expect("join the query");
+        assert!(
+            looked_up,
+            "the search's term was looked up while its `WHERE` resolved"
+        );
+        assert!(!got.is_empty(), "the search finds rows");
+        assert_eq!(got, hits(&reader, "lower(tag) = 'tagx'"));
+    }
+
     fn body_tag_schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![
             Field::new("body", DataType::LargeUtf8, false),
@@ -2384,10 +2535,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_text_and_range_where_on_a_reordered_file_ranks_exactly_its_rows() {
-        // A reordered superfile under `tag = 'red'` and a range on `n`.
-        // - The scope stays in rows: a range leaf is checked in rows only.
+        // A reordered superfile under `tag = 'red'` and a range on `n` that cuts the file.
+        // - The scope stays in rows: a range leaf cutting a file is checked in rows.
         // - With `k` above the row count, the hits are exactly the rows both keep.
-        // This test pins that a range leaf never goes through blob ids.
+        // This test pins that a range leaf cutting the file never goes through blob ids.
         let (st, _storage_dir, _cache_dir) = mapped_body_tag_table(MAPPED_COMMITS);
         let file = the_superfile_reader(&st).await;
         assert!(
@@ -2413,5 +2564,367 @@ mod tests {
             bodies_of(&reader, &shared_search(MAPPED_EVERY_HIT, &filter)),
             bodies_kept(|n| mapped_tag(n) == "red" && (lo..=hi).contains(&(n as i64))),
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_holding_every_row_keeps_a_ranked_scope_in_blob_ids() {
+        // A reordered superfile under `tag = 'red'` and a range on `n` that every row of the
+        // file lies in, by its statistics.
+        // - The scope is in blob ids: the range bounds nothing there.
+        // - With a small `k`, the hits are rows both keep, and no doc-id map is read.
+        // - With `k` above the row count, the hits are exactly the rows both keep.
+        // This test pins that a range the statistics prove does not force rows.
+        let (st, _storage_dir, _cache_dir) = mapped_body_tag_table(MAPPED_COMMITS);
+        let file = the_superfile_reader(&st).await;
+        let fts = file.fts().expect("fts");
+        assert!(fts.has_doc_map(), "the merge must reorder");
+        let reader = st.reader().expect("reader");
+        let (lo, hi) = (-1_i64, 1_000_000_i64);
+        let filters = vec![
+            col("tag")
+                .eq(lit("red"))
+                .and(col("n").gt_eq(lit(lo)))
+                .and(col("n").lt_eq(lit(hi))),
+        ];
+        let plan = candidate_plan_for_filters(reader.manifest(), &filters);
+        assert!(plan.has_range(), "the plan holds a range leaf");
+        let scope = reader
+            .block_on(reader.rank_scope(&filters, &plan))
+            .expect("scope");
+        assert_in_blob_ids(&scope);
+        let filter = format!("tag = 'red' AND n >= {lo} AND n <= {hi}");
+        let want = bodies_kept(|n| mapped_tag(n) == "red");
+        let few = bodies_of(&reader, &shared_search(MAPPED_FEW_HITS, &filter));
+        assert_eq!(few.len(), MAPPED_FEW_HITS);
+        assert!(few.iter().all(|b| want.binary_search(b).is_ok()), "{few:?}");
+        // Checked before every hit becomes a row below, which reads the map.
+        assert!(!fts.doc_map_is_read(), "the scope read the doc-id map");
+        assert_eq!(
+            bodies_of(&reader, &shared_search(MAPPED_EVERY_HIT, &filter)),
+            want
+        );
+    }
+
+    /// Rows of the count fixtures: past the reorder threshold once merged.
+    const COUNTED_ROWS: usize = 4_800;
+    /// Rows in each commit of the count fixtures.
+    const COUNTED_PER_COMMIT: usize = 80;
+    /// Rows the count fixtures' deletes remove.
+    const COUNTED_DELETED: [usize; 3] = [7, 1_001, 4_000];
+
+    /// Row `n`'s `body` in the count fixtures: an id word, a word every row holds, two words many
+    /// rows share and, on every seventh row, a line the word patterns read (with words cut by
+    /// the tokenizer, whose rows the patterns leave doubtful). Every eleventh row's is NULL.
+    fn counted_body(n: usize) -> Option<String> {
+        if n % 11 == 10 {
+            return None;
+        }
+        let cut = MAX_TOKEN_CHARS;
+        let lines = [
+            "Charge failed for order".to_owned(),
+            "recharge ok".to_owned(),
+            "send_charge timeout".to_owned(),
+            "CHARGING card".to_owned(),
+            "connection refused".to_owned(),
+            "\u{130}nfo x".to_owned(),
+            format!("{}charge after the cut", "x".repeat(cut)),
+            format!("{}charge across the cut", "x".repeat(cut - 3)),
+            // Cut two characters before its end: only the text shows the word ends in `tion`.
+            format!("{}tion across the cut", "x".repeat(cut - 2)),
+        ];
+        let line = match n % 7 {
+            0 => format!(" {}", lines[(n / 7) % lines.len()]),
+            _ => String::new(),
+        };
+        Some(format!("uq{n} shared t{} t{}{line}", n % 37, n % 53))
+    }
+
+    /// Row `n`'s `svc`: four values, one of them empty, and NULL.
+    fn counted_svc(n: usize) -> Option<&'static str> {
+        [Some("web"), Some("api"), Some(""), Some("db"), None][n % 5]
+    }
+
+    /// Row `n`'s `lvl`: three values, never NULL.
+    fn counted_lvl(n: usize) -> &'static str {
+        ["INFO", "WARN", "ERROR"][n % 3]
+    }
+
+    /// The count fixture: `body` split by non-alphanumerics with positions, `svc` and `lvl`
+    /// keyword-indexed, `n` range-indexed. Merged (`merge`) into one superfile that reorders its
+    /// documents and reopened cold behind a lazily filled disk cache, or left as one row-ordered
+    /// superfile per commit, which no doc-id map numbers apart from its rows.
+    fn counted_table(merge: bool) -> (Supertable, TempDir, TempDir) {
+        use crate::superfile::fts::analysis::Analyzer;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("body", DataType::LargeUtf8, true),
+            Field::new("svc", DataType::LargeUtf8, true),
+            Field::new("lvl", DataType::LargeUtf8, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let storage_dir = TempDir::new().expect("storage tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let options = || {
+            let pool = Arc::new(
+                ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .expect("pool"),
+            );
+            SupertableOptions::new(
+                Arc::clone(&schema),
+                vec![
+                    FtsConfig::new("body")
+                        .analyzer(Analyzer::SplitByNonAlpha)
+                        .positions(true),
+                    FtsConfig::new("svc").analyzer(Analyzer::Keyword),
+                    FtsConfig::new("lvl").analyzer(Analyzer::Keyword),
+                ],
+                vec![],
+            )
+            .expect("valid options")
+            .with_range_indexes(&["n".to_owned()])
+            .with_writer_pool(pool)
+            .with_storage(Arc::clone(&storage))
+        };
+        {
+            let table = Supertable::create(options()).expect("create");
+            for start in (0..COUNTED_ROWS).step_by(COUNTED_PER_COMMIT) {
+                let rows = start..start + COUNTED_PER_COMMIT;
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(LargeStringArray::from(
+                            rows.clone().map(counted_body).collect::<Vec<_>>(),
+                        )),
+                        Arc::new(LargeStringArray::from(
+                            rows.clone().map(counted_svc).collect::<Vec<_>>(),
+                        )),
+                        Arc::new(LargeStringArray::from(
+                            rows.clone().map(counted_lvl).collect::<Vec<_>>(),
+                        )),
+                        Arc::new(Int64Array::from(rows.map(|n| n as i64).collect::<Vec<_>>())),
+                    ],
+                )
+                .expect("batch");
+                let mut w = table.writer().expect("writer");
+                w.append(&batch).expect("append");
+                w.commit().expect("commit");
+            }
+            if merge {
+                table
+                    .optimize(&OptimizeOptions::compact(CompactionSettings {
+                        target_superfile_size_mb: MAPPED_TARGET_MB,
+                        min_fill_percent: 1,
+                        ..CompactionSettings::default()
+                    }))
+                    .expect("optimize");
+            }
+        }
+        let cache_dir = TempDir::new().expect("cache tempdir");
+        let cache = lazy_foreground_disk_cache(Arc::clone(&storage), cache_dir.path());
+        let table = Supertable::open(options().with_disk_cache(cache)).expect("open");
+        (table, storage_dir, cache_dir)
+    }
+
+    /// The count `WHERE`s: terms under `OR` and `AND`, a negated term inside the query and a
+    /// `NOT` beside it, a phrase, word patterns (with doubtful rows), keyword equalities beside
+    /// terms (the empty value among them), a range every row holds and one cutting the file, a
+    /// term no row holds, and a `NOT` beside another column's conjunct, which rows with a NULL
+    /// body pass (`NOT NULL` is unknown) and the row filter answers.
+    const COUNTED_WHERES: [&str; 15] = [
+        "text_match(body, 'shared')",
+        "text_match(body, 't1')",
+        "text_match(body, 't1 t2', 'and')",
+        "text_match(body, 't1 t2')",
+        "text_match(body, 'shared -t1')",
+        "text_match(body, '\"shared t1\"')",
+        "text_match(body, 'shared') AND NOT text_match(body, 't1')",
+        "regexp_like(lower(body), '(^|[^a-z0-9])charg')",
+        "regexp_like(lower(body), 'tion([^a-z0-9]|$)')",
+        "svc = 'web' AND text_match(body, 't1')",
+        "svc = '' AND text_match(body, 'shared')",
+        "text_match(body, 't1') AND n BETWEEN 0 AND 100000000",
+        "text_match(body, 't1') AND n BETWEEN 1000 AND 1999",
+        "text_match(body, 'nosuchword')",
+        "svc = 'web' AND NOT text_match(body, 't1')",
+    ];
+
+    /// How many of the [`COUNTED_WHERES`], from the first, a count answers in blob ids on the
+    /// merged fixture, so with no doc-id map: those before the range cutting the file.
+    const COUNTED_IN_BLOB_IDS: usize = 12;
+
+    /// The rows of `sql`, formatted, for comparing two tables' answers.
+    fn answer_of(reader: &SupertableReader, sql: &str) -> String {
+        let batches = reader.query_sql(sql).expect("sql");
+        arrow::util::pretty::pretty_format_batches(&batches)
+            .expect("format")
+            .to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_count_on_a_reordered_file_counts_postings_without_the_doc_id_map() {
+        // The count fixture merged into one reordered superfile, beside the same rows in
+        // row-ordered superfiles, counted under each of `COUNTED_WHERES`:
+        // - the reordered file's count equals the row-ordered table's, which counts in rows;
+        // - the doubtful rows of the word patterns are checked, and counted only where the text
+        //   holds a match (a word cut before its `tion` is, the cut `charge` words are not);
+        // - every count but the one whose range cuts the file reads no doc-id map;
+        // - after deletes, the counts still agree, the deleted rows left out.
+        // This test pins that counting in blob ids gives the rows' answer and needs no map.
+        let (merged, _merged_storage, _merged_cache) = counted_table(true);
+        let (plain, _plain_storage, _plain_cache) = counted_table(false);
+        let file = the_superfile_reader(&merged).await;
+        let fts = file.fts().expect("fts");
+        assert!(
+            fts.has_doc_map(),
+            "the merge must reorder for this test to mean anything"
+        );
+        let count = |st: &Supertable, filter: &str| -> String {
+            answer_of(
+                &st.reader().expect("reader"),
+                &format!("SELECT count(*) AS n FROM supertable WHERE {filter}"),
+            )
+        };
+        for (at, filter) in COUNTED_WHERES.iter().enumerate() {
+            assert_eq!(count(&merged, filter), count(&plain, filter), "{filter}");
+            if at < COUNTED_IN_BLOB_IDS {
+                assert!(
+                    !fts.doc_map_is_read(),
+                    "the count under {filter} read the doc-id map"
+                );
+            }
+        }
+        // Spot checks against the generator, so both tables are not wrong the same way.
+        let ones = (0..COUNTED_ROWS)
+            .filter(|n| n % 11 != 10 && (n % 37 == 1 || n % 53 == 1))
+            .count();
+        assert!(count(&merged, "text_match(body, 't1')").contains(&ones.to_string()));
+        for st in [&merged, &plain] {
+            for n in COUNTED_DELETED {
+                st.delete(col("body").eq(lit(counted_body(n).expect("a deleted row has a body"))))
+                    .expect("delete");
+            }
+        }
+        for filter in COUNTED_WHERES {
+            assert_eq!(
+                count(&merged, filter),
+                count(&plain, filter),
+                "{filter} after deletes"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_grouped_count_on_a_reordered_file_groups_postings() {
+        // The count fixture, reordered and row-ordered as above, grouped by `svc` (with NULL and
+        // the empty value), by `lvl`, and by both, under each of `COUNTED_WHERES`:
+        // - the groups and their counts equal the row-ordered table's;
+        // - grouped by `lvl` alone, which every row holds a value of, no doc-id map is read for
+        //   a filter answered in blob ids;
+        // - after deletes, the groups still agree, and no group counts zero rows.
+        // This test pins that a grouped count in blob ids gives the rows' answer.
+        let (merged, _merged_storage, _merged_cache) = counted_table(true);
+        let (plain, _plain_storage, _plain_cache) = counted_table(false);
+        let file = the_superfile_reader(&merged).await;
+        let fts = file.fts().expect("fts");
+        assert!(fts.has_doc_map(), "the merge must reorder");
+        let grouped = |st: &Supertable, keys: &str, filter: &str| -> String {
+            answer_of(
+                &st.reader().expect("reader"),
+                &format!(
+                    "SELECT {keys}, count(*) AS c FROM supertable WHERE {filter} \
+                     GROUP BY {keys} ORDER BY {keys} NULLS FIRST"
+                ),
+            )
+        };
+        for filter in &COUNTED_WHERES[..COUNTED_IN_BLOB_IDS] {
+            assert_eq!(
+                grouped(&merged, "lvl", filter),
+                grouped(&plain, "lvl", filter),
+                "{filter}"
+            );
+            assert!(
+                !fts.doc_map_is_read(),
+                "grouping {filter} by lvl read the doc-id map"
+            );
+        }
+        for keys in ["svc", "lvl", "svc, lvl"] {
+            for filter in COUNTED_WHERES {
+                assert_eq!(
+                    grouped(&merged, keys, filter),
+                    grouped(&plain, keys, filter),
+                    "{keys} under {filter}"
+                );
+            }
+        }
+        // After the deletes, `uq7` names only a deleted row: its group must not show as zero.
+        for st in [&merged, &plain] {
+            for n in COUNTED_DELETED {
+                st.delete(col("body").eq(lit(counted_body(n).expect("a deleted row has a body"))))
+                    .expect("delete");
+            }
+        }
+        for keys in ["svc", "svc, lvl"] {
+            for filter in COUNTED_WHERES {
+                let answer = grouped(&merged, keys, filter);
+                assert_eq!(
+                    answer,
+                    grouped(&plain, keys, filter),
+                    "{keys} under {filter}"
+                );
+                assert!(
+                    !answer.contains("| 0 |"),
+                    "a zero group under {filter}: {answer}"
+                );
+            }
+        }
+        assert_eq!(
+            grouped(&merged, "svc", "text_match(body, 'uq7')"),
+            grouped(&plain, "svc", "text_match(body, 'uq7')"),
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ranked_search_reads_its_files_page_index_beside_it() {
+        // A reordered superfile opened cold, then ranked searches with no row fetched after them:
+        // - before them the reader holds no page index;
+        // - a search for ids and scores alone reads none: its caller takes no rows;
+        // - a search whose caller reads rows reads it, beside its own reads, so the take after it
+        //   finds it.
+        // This test pins the page index read ahead of the take that needs it, and only then.
+        let (st, _storage_dir, _cache_dir) = mapped_body_tag_table(MAPPED_COMMITS);
+        let file = the_superfile_reader(&st).await;
+        assert!(
+            file.loaded_parquet_metadata_with_page_index().is_none(),
+            "a cold reader holds no page index"
+        );
+        let reader = st.reader().expect("reader");
+        let search = |opts: Bm25SearchOptions| {
+            reader
+                .block_on(reader.bm25_search_scoped_async(
+                    "body",
+                    "shared",
+                    MAPPED_FEW_HITS,
+                    opts,
+                    None,
+                ))
+                .expect("search")
+        };
+        assert_eq!(search(Bm25SearchOptions::new()).len(), MAPPED_FEW_HITS);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            file.loaded_parquet_metadata_with_page_index().is_none(),
+            "a search for ids and scores reads no page index"
+        );
+        let hits = search(Bm25SearchOptions::new().reading_rows(true));
+        assert_eq!(hits.len(), MAPPED_FEW_HITS);
+        let read = tokio::time::timeout(Duration::from_secs(10), async {
+            while file.loaded_parquet_metadata_with_page_index().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(read.is_ok(), "the search read the page index");
     }
 }
