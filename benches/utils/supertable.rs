@@ -5205,6 +5205,7 @@ pub mod sql {
 
     use super::*;
     use crate::{
+        catalog_sql,
         executors::{sql as exec_sql, sql::SqlRead},
         harness::sample_query_csv,
     };
@@ -5335,6 +5336,12 @@ pub mod sql {
                 )
             };
             exec_sql::emit_query(&mut report, anchor, title, note, sets, cold_pre.as_ref());
+        }
+
+        // Statements through the catalog, which plans over the columns
+        // they name, on a narrow table and a wide one.
+        if phases.warm {
+            catalog_sql::run(&mut report);
         }
 
         let mut compaction_stats = None;

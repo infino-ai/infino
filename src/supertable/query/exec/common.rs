@@ -468,7 +468,7 @@ pub(crate) async fn resolve_hits_named(
     // Stored shape: an index-only FTS column has no Parquet data to
     // project, so its name is rejected up front like any unknown column.
     let scalar_schema = reader.manifest().stored_schema();
-    let output_schema = output_schema_with_score(&scalar_schema);
+    let output_schema = reader.manifest().scored_schema();
     // `None` is the engine-native result: `_id` + `score` only.
     // `_id` decodes from its own dedicated id pages (cheap by
     // design) and `score` is synthesized from the hits, so the
@@ -554,7 +554,7 @@ impl SupertableReader {
     /// is the same one [`resolve_hits_named`] checks at output materialization,
     /// so the two share one source of truth and the error message is identical.
     pub(crate) fn check_projection(&self, projection: Option<&[&str]>) -> Result<(), QueryError> {
-        let output_schema = output_schema_with_score(&self.manifest().stored_schema());
+        let output_schema = self.manifest().scored_schema();
         validate_projection(
             projection,
             self.options().id_column.as_str(),

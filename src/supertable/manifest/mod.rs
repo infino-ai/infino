@@ -733,6 +733,13 @@ impl ManifestSnapshot {
             .stored_schema(&self.superfile_list.options.id_column)
     }
 
+    /// [`Self::stored_schema`] with a search's trailing `score`: what a
+    /// search's projection names columns of.
+    pub(crate) fn scored_schema(&self) -> Arc<Schema> {
+        self.table_schema()
+            .scored_schema(&self.superfile_list.options.id_column)
+    }
+
     /// The full-text index configs of this snapshot's schema.
     pub(crate) fn fts_configs(&self) -> Vec<FtsConfig> {
         self.table_schema().fts_configs()
@@ -2543,6 +2550,36 @@ impl ManifestSnapshot {
             return;
         };
         list.tombstone_seqs.insert(id, list.manifest_id);
+    }
+
+    /// Stamp `seq` as the tombstone seq of each of `listed`, for a commit that
+    /// publishes the stamps beside other work: the commit path gives the list
+    /// its generation. `listed` is the caller-resolved membership: a lazily
+    /// opened manifest's resident flat view can be partial, so the commit
+    /// path resolves it through `get_all_superfiles_loaded`. A superfile a
+    /// compaction removed since its bits landed is not in that set, so it is
+    /// not stamped: its rows left with it, and the map names only listed
+    /// superfiles.
+    pub(crate) fn with_tombstone_seqs_stamped(&self, listed: &BTreeSet<Uuid>, seq: u64) -> Self {
+        let new_list = self.list.as_ref().map(|list| {
+            let mut list = list.clone();
+            for id in listed {
+                list.tombstone_seqs.insert(*id, seq);
+            }
+            list
+        });
+        Self {
+            superfile_list: self.superfile_list.clone(),
+            list: new_list.or_else(|| self.list.clone()),
+            parts: self.parts.clone(),
+            loader: self.loader.clone(),
+            stamped_partition_strategy: self.stamped_partition_strategy.clone(),
+            stamped_global_vector_index: self.stamped_global_vector_index.clone(),
+            stamped_drained_ranges: self.stamped_drained_ranges.clone(),
+            stamped_schema: self.stamped_schema.clone(),
+            derived_length_totals: Arc::clone(&self.derived_length_totals),
+            inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+        }
     }
 
     /// Build a successor manifest identical to `self` except that every

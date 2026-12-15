@@ -7,12 +7,15 @@
 //! budget does not count that memory. So:
 //! - each counted cache entry holds a [`HeapReservation`], which gives its bytes back when it drops;
 //! - past the budget, and only while the rest of the process leaves the metadata less room than the
-//!   budget, the files read lazily or held whole in memory that no query holds leave the cache,
-//!   oldest first, until they fit what queries leave of the budget (never under a quarter of it),
-//!   keeping their downloaded blocks on disk; when held files fill it, tables' cached SQL sessions
-//!   go too. A file mapped whole from local disk is not counted, and this budget never drops it;
+//!   budget, the files no query holds leave the cache, oldest first, until they fit what queries
+//!   leave of the budget (never under a quarter of it). A file read lazily keeps its downloaded
+//!   blocks on disk, and a file mapped from local disk keeps its copy there, still charged, for
+//!   the next read to open with no read of storage. When held files fill the budget, tables'
+//!   cached SQL sessions go too;
 //! - doc-id maps a query can do without take at most half of it; when a new one would not fit, the
 //!   files keeping the least recently used ones that no query holds leave the cache to make room;
+//! - kept doc-id map pages have a total of their own, within what kept maps leave of the budget:
+//!   a page is refused when memory is short or that total is full, never for file metadata;
 //! - decoded statistics groups are not counted in it: a section keeps every group it decodes
 //!   until the process's memory passes the line short of memory starts at, and none past it. Past
 //!   it, copies of the runs read out of them are kept instead, within a quarter of the budget.
@@ -169,16 +172,45 @@ fn unheld_target(share: u64, held: u64) -> u64 {
 /// Unheld files a pass may let go, longest idle first: (idle time, cache, file, bytes).
 type Oldest = Vec<(Reverse<u64>, usize, SuperfileUri, u64)>;
 
-/// The unheld files in `caches` for which `bytes_of` counts something, longest idle first. Each
-/// cache stamps accesses on its own clock, started when it was, so files are ranked by how long
-/// each has been idle, not by their stamps.
-fn oldest_unheld(caches: &[Arc<DiskCacheStore>], bytes_of: impl Fn(&CachedEntry) -> u64) -> Oldest {
+/// Which unheld files a pass may let go.
+#[derive(Clone, Copy)]
+enum Releasable {
+    /// Files read lazily: with memory to spare, a mapped copy keeps its reader.
+    Lazy,
+    /// Files read lazily and copies mapped from local disk: short of memory.
+    LazyOrMapped,
+}
+
+impl Releasable {
+    fn allows(self, cache: &DiskCacheStore, uri: &SuperfileUri, entry: &CachedEntry) -> bool {
+        match self {
+            Self::Lazy => cache.reclaimable_lazy_entry(uri, entry),
+            Self::LazyOrMapped => cache.reclaimable_entry(uri, entry),
+        }
+    }
+
+    fn release(self, cache: &DiskCacheStore, uri: &SuperfileUri) -> Option<Arc<SuperfileReader>> {
+        match self {
+            Self::Lazy => cache.release_lazy_entry(uri),
+            Self::LazyOrMapped => cache.release_entry(uri),
+        }
+    }
+}
+
+/// The unheld files in `caches` that `releasable` allows and for which `bytes_of` counts
+/// something, longest idle first. Each cache stamps accesses on its own clock, started when it
+/// was, so files are ranked by how long each has been idle, not by their stamps.
+fn oldest_unheld(
+    caches: &[Arc<DiskCacheStore>],
+    releasable: Releasable,
+    bytes_of: impl Fn(&CachedEntry) -> u64,
+) -> Oldest {
     let mut oldest = Vec::new();
     for (at, cache) in caches.iter().enumerate() {
         let now_us = cache.now_us();
         for entry in cache.cached.iter() {
             let bytes = bytes_of(entry.value());
-            if bytes > 0 && cache.reclaimable_lazy_entry(entry.key(), entry.value()) {
+            if bytes > 0 && releasable.allows(cache, entry.key(), entry.value()) {
                 let last = entry.value().last_access_us.load(Ordering::Acquire);
                 oldest.push((
                     Reverse(now_us.saturating_sub(last)),
@@ -198,6 +230,7 @@ fn oldest_unheld(caches: &[Arc<DiskCacheStore>], bytes_of: impl Fn(&CachedEntry)
 fn release_oldest(
     caches: &[Arc<DiskCacheStore>],
     oldest: Oldest,
+    releasable: Releasable,
     mut more: impl FnMut(u64) -> bool,
 ) -> (Vec<Arc<SuperfileReader>>, u64) {
     let mut freed = 0;
@@ -206,7 +239,7 @@ fn release_oldest(
         if !more(freed) {
             break;
         }
-        if let Some(reader) = caches[at].release_lazy_entry(&uri) {
+        if let Some(reader) = releasable.release(&caches[at], &uri) {
             released.push(reader);
             freed += bytes;
         }
@@ -235,8 +268,8 @@ pub(crate) trait CachedSessions: Send + Sync {
 pub(crate) struct HeapReservation {
     budget: &'static HeapBudget,
     bytes: AtomicU64,
-    /// Whether it pays for a doc-id map, and so is also counted in the budget's maps total.
-    map: bool,
+    /// The maps or pages total this reservation also counts in: a doc-id map's or a page's.
+    total: Option<&'static AtomicU64>,
 }
 
 impl HeapReservation {
@@ -250,9 +283,13 @@ impl HeapReservation {
         ptr::eq(self.budget, budget)
     }
 
-    /// Count `more` bytes in this reservation, kept until it drops. A doc-id map's is never grown.
+    /// Count `more` bytes in this reservation, kept until it drops. A doc-id map's or a page's is
+    /// never grown.
     pub(crate) fn add(&self, more: u64) {
-        debug_assert!(!self.map, "a doc-id map's reservation is sized once");
+        debug_assert!(
+            self.total.is_none(),
+            "a map's or page's reservation is sized once"
+        );
         self.budget.charged.fetch_add(more, Ordering::AcqRel);
         self.bytes.fetch_add(more, Ordering::AcqRel);
     }
@@ -267,13 +304,10 @@ impl Drop for HeapReservation {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |charged| {
                 Some(charged.saturating_sub(self.bytes.load(Ordering::Acquire)))
             });
-        if self.map {
-            let _ = self
-                .budget
-                .maps
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |maps| {
-                    Some(maps.saturating_sub(self.bytes.load(Ordering::Acquire)))
-                });
+        if let Some(total) = self.total {
+            let _ = total.fetch_update(Ordering::AcqRel, Ordering::Acquire, |total| {
+                Some(total.saturating_sub(self.bytes.load(Ordering::Acquire)))
+            });
         }
     }
 }
@@ -306,6 +340,8 @@ pub(crate) struct HeapBudget {
     /// The part of `charged` that is full-text doc-id maps. Counted apart because SQL metadata may
     /// sit above the budget while memory is to spare, so the shared total can't bound map keeps.
     maps: AtomicU64,
+    /// The part of `charged` that is kept doc-id map pages, counted apart for the same reason.
+    pages: AtomicU64,
     /// The caches whose files this budget may drop; dead ones are pruned when the list is touched.
     caches: Mutex<Vec<Weak<DiskCacheStore>>>,
     /// The tables whose cached sessions hold files between statements; pruned like `caches`.
@@ -384,6 +420,7 @@ impl HeapBudget {
         Self {
             charged: AtomicU64::new(0),
             maps: AtomicU64::new(0),
+            pages: AtomicU64::new(0),
             caches: Mutex::new(Vec::new()),
             sessions: Mutex::new(Vec::new()),
             pass: Mutex::new(()),
@@ -695,23 +732,26 @@ impl HeapBudget {
     }
 
     /// Reserve `bytes` a reader keeps only to save a later read, such as a doc-id map page. `None`
-    /// if the process is short of memory or the budget has no room; it never drops anything to
-    /// make room. The bytes count with file metadata, not in the maps' share, so the over-budget
-    /// pass frees them with their file.
+    /// if the process is short of memory or kept pages would pass what kept maps leave of the
+    /// budget; it never drops anything to make room. The bytes count with file metadata, not in
+    /// the maps' share, so the over-budget pass frees them with their file.
     pub(crate) fn try_reserve_page(&'static self, bytes: u64) -> Option<HeapReservation> {
         if self.short_of_memory() {
             return None;
         }
-        let budget = self.budget().unwrap_or(u64::MAX);
-        self.charged
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |charged| {
-                charged.checked_add(bytes).filter(|&total| total <= budget)
+        let room = self
+            .budget()
+            .map_or(u64::MAX, |budget| self.sql_share(budget));
+        self.pages
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pages| {
+                pages.checked_add(bytes).filter(|&total| total <= room)
             })
             .ok()?;
+        self.charged.fetch_add(bytes, Ordering::AcqRel);
         Some(HeapReservation {
             budget: self,
             bytes: AtomicU64::new(bytes),
-            map: false,
+            total: Some(&self.pages),
         })
     }
 
@@ -722,7 +762,7 @@ impl HeapBudget {
         HeapReservation {
             budget: self,
             bytes: AtomicU64::new(bytes),
-            map: false,
+            total: None,
         }
     }
 
@@ -761,7 +801,7 @@ impl HeapBudget {
         Some(HeapReservation {
             budget: self,
             bytes: AtomicU64::new(bytes),
-            map: true,
+            total: Some(&self.maps),
         })
     }
 
@@ -773,7 +813,7 @@ impl HeapBudget {
         HeapReservation {
             budget: self,
             bytes: AtomicU64::new(bytes),
-            map: true,
+            total: Some(&self.maps),
         }
     }
 
@@ -862,7 +902,7 @@ impl HeapBudget {
         }
         let caches = self.live_caches();
         let idle_maps = || {
-            let oldest = oldest_unheld(&caches, |entry| {
+            let oldest = oldest_unheld(&caches, Releasable::Lazy, |entry| {
                 entry.reader.fts().map_or(0, |fts| fts.kept_map_bytes(self))
             });
             let unheld: u64 = oldest.iter().map(|&(_, _, _, bytes)| bytes).sum();
@@ -882,7 +922,8 @@ impl HeapBudget {
             return;
         }
         let Some(_pass) = self.try_pass() else { return };
-        let (released, freed) = release_oldest(&caches, oldest, |freed| freed < need);
+        let (released, freed) =
+            release_oldest(&caches, oldest, Releasable::Lazy, |freed| freed < need);
         drop(released);
         debug!(
             target: "infino::cache",
@@ -927,7 +968,9 @@ impl HeapBudget {
         }
         let target = unheld_target(share, scan.held);
         let (mut released, _) =
-            release_oldest(&caches, scan.oldest, |freed| scan.unheld - freed > target);
+            release_oldest(&caches, scan.oldest, Releasable::LazyOrMapped, |freed| {
+                scan.unheld - freed > target
+            });
         // The lazy files past the cap would otherwise go at the next query's first open, which
         // would pay for freeing them.
         for cache in &caches {
@@ -938,7 +981,7 @@ impl HeapBudget {
 
     /// The unheld files counted here, oldest first, with the bytes held and unheld.
     fn scan(&self, caches: &[Arc<DiskCacheStore>]) -> Scan {
-        let oldest = oldest_unheld(caches, |entry| {
+        let oldest = oldest_unheld(caches, Releasable::LazyOrMapped, |entry| {
             let metadata = entry
                 .heap
                 .get()
@@ -1027,8 +1070,7 @@ impl DiskCacheStore {
 
     /// Count `bytes` more of what `reader` keeps decoded against the budget, until `uri`'s file
     /// leaves the cache. Counted only while the cache still holds that reader for `uri`, so an
-    /// evicted file's reader never counts against its replacement. A file mapped whole from local
-    /// disk is not counted: this budget never drops it.
+    /// evicted file's reader never counts against its replacement.
     pub(crate) fn charge_heap(
         &self,
         uri: &SuperfileUri,
@@ -1038,7 +1080,7 @@ impl DiskCacheStore {
         let Some(entry) = self.cached.get(uri).map(|entry| Arc::clone(entry.value())) else {
             return;
         };
-        if entry.mmap().is_some() || !Arc::ptr_eq(&entry.reader, reader) {
+        if !Arc::ptr_eq(&entry.reader, reader) {
             return;
         }
         entry
@@ -1046,20 +1088,12 @@ impl DiskCacheStore {
             .get_or_init(|| self.heap_budget().reserve(0))
             .add(bytes);
     }
-
-    /// Whether `reader` is `uri`'s cached reader over a file mapped whole from local disk, which
-    /// stays cached, footer and all, whether a statement holds it or not.
-    pub(crate) fn holds_mapped(&self, uri: &SuperfileUri, reader: &Arc<SuperfileReader>) -> bool {
-        self.cached
-            .get(uri)
-            .is_some_and(|entry| entry.mmap().is_some() && Arc::ptr_eq(&entry.reader, reader))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        mem,
+        fs, mem,
         sync::{
             Arc, Barrier, Mutex, Weak,
             atomic::{AtomicU64, Ordering},
@@ -1087,6 +1121,7 @@ mod tests {
                     HeapBudget, HeapReservation, RunCharge, UNHELD_FLOOR_DIVISOR,
                     leaves_too_little_room,
                 },
+                sources,
                 test_support::*,
             },
         },
@@ -1310,6 +1345,41 @@ mod tests {
         assert!(store.is_cached(&recent), "the more recent one stayed");
         assert_eq!(budget.charged(), 2 * map, "the idle map's bytes came back");
         drop(kept);
+    }
+
+    #[tokio::test]
+    async fn a_map_that_does_not_fit_leaves_a_mapped_copy_alone_with_memory_to_spare() {
+        // Setup: a file mapped from local disk, no query holding it, keeps a map filling the
+        // maps' share; memory to spare.
+        //  - A second map does not fit and is refused.
+        //  - The mapped file keeps its reader.
+        // This test pins that only memory pressure lets a mapped copy go, so warm files are not
+        // reopened to make room for maps.
+        let (_dir, store, superfile, map) = store_with_room_for(1).await;
+        let budget = store.heap_budget();
+        let reader = reader_keeping_a_map(&superfile, budget).await;
+        assert_eq!(budget.charged(), map, "its map kept and charged");
+        let uri = SuperfileUri::new_v4();
+        let path = store.cache_path(&uri);
+        fs::write(&path, superfile.as_ref()).expect("its local copy");
+        let (mmap, _) = sources::mmap_readonly_with_handle(&path).expect("map the copy");
+        let residency = Residency::Mapped {
+            mmap,
+            vector_source: None,
+        };
+        let size = Arc::new(AtomicU64::new(0));
+        cache_entry(
+            &store,
+            uri,
+            Arc::new(reader),
+            residency,
+            size,
+            EntryAccounting::Eager,
+            1,
+        );
+
+        assert!(budget.try_reserve_map(map).is_none(), "no room is made");
+        assert!(store.is_cached(&uri), "the mapped file stays");
     }
 
     #[tokio::test]
@@ -1767,11 +1837,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mapped_file_is_not_counted_or_dropped() {
+    async fn a_mapped_file_is_counted_and_its_copy_stays_on_disk_when_it_goes() {
         // A whole file mapped from local disk, over a budget of 0, the process short of memory.
-        //  - counting it counts nothing;
-        //  - the pass keeps it, and the disk budget still matches what is on disk.
-        // This test pins that the budget covers only files that can leave.
+        //  - counting it counts it;
+        //  - the pass lets its reader go, and its copy stays on disk, charged as before;
+        //  - the next read opens that copy, with no read of storage.
+        // This test pins that a cache of whole files keeps their metadata to the budget: on a
+        // table whose files all fit the disk, every file's footer would otherwise stay.
         let (_dir, store) = store_with_budget(Some(0));
         let uri = SuperfileUri::new_v4();
         put_superfile(&store, &uri, tiny_superfile_bytes()).await;
@@ -1784,11 +1856,161 @@ mod tests {
             store.cached.get(&uri).is_some_and(|e| e.mmap().is_some()),
             "mapped"
         );
+        let fetches = store.stats().n_cold_fetches;
         store.charge_heap(&uri, &cached_reader(&store, &uri), ENTRY_BYTES);
-        assert_eq!(store.heap_budget().charged(), 0, "not counted");
+        assert_eq!(store.heap_budget().charged(), ENTRY_BYTES, "counted");
         store.heap_budget().release_over_budget();
-        assert!(store.is_cached(&uri), "kept");
+        assert!(!store.is_cached(&uri), "its reader went");
+        assert_eq!(store.heap_budget().charged(), 0, "and its count with it");
+        assert!(store.cache_path(&uri).exists(), "its copy stayed");
         store.assert_budget_consistent();
+        let (key, storage) = (uri.storage_path(), Arc::clone(&store.storage));
+        store
+            .reader_synchronous_with_storage(&uri, &key, storage)
+            .await
+            .expect("reopen");
+        assert!(
+            store.cached.get(&uri).is_some_and(|e| e.mmap().is_some()),
+            "mapped again"
+        );
+        assert_eq!(store.stats().n_cold_fetches, fetches, "from its copy");
+        store.assert_budget_consistent();
+    }
+
+    /// Two whole files put and mapped from local disk, the second read after the first.
+    async fn two_mapped_in_turn(store: &Arc<DiskCacheStore>) -> [SuperfileUri; 2] {
+        let uris = [SuperfileUri::new_v4(), SuperfileUri::new_v4()];
+        for uri in &uris {
+            put_superfile(store, uri, tiny_superfile_bytes()).await;
+            let (key, storage) = (uri.storage_path(), Arc::clone(&store.storage));
+            store
+                .reader_synchronous_with_storage(uri, &key, storage)
+                .await
+                .expect("load");
+            sleep(CLOCK_STEP).await;
+        }
+        uris
+    }
+
+    /// Count `uri`'s metadata and let the pass, short of memory, let its reader go.
+    fn release_for_metadata(store: &DiskCacheStore, uri: &SuperfileUri) {
+        store.charge_heap(uri, &cached_reader(store, uri), ENTRY_BYTES);
+        store.heap_budget().set_short_of_memory(true);
+        store.heap_budget().release_over_budget();
+        assert!(!store.is_cached(uri), "its reader went");
+        assert!(store.cache_path(uri).exists(), "its copy stayed");
+    }
+
+    #[tokio::test]
+    async fn a_released_copy_is_evicted_by_its_last_use_not_first() {
+        // Two whole files mapped from local disk: one read earlier and still cached, one read later
+        // and let go by the metadata budget, its copy left on disk.
+        //  - disk pressure for one file evicts the file read earlier, not the released copy;
+        //  - the disk budget still matches what is on disk.
+        // This test pins that a copy let go for its metadata keeps the rank its use earned: it was
+        // in use, and deleting it first would download it again.
+        let (_dir, store) = store_with_budget(Some(0));
+        let [earlier, later] = two_mapped_in_turn(&store).await;
+        release_for_metadata(&store, &later);
+
+        store.evict_at_least(1).await.expect("evict");
+        assert!(!store.is_cached(&earlier), "the file read earlier goes");
+        assert!(store.cache_path(&later).exists(), "the released copy stays");
+        store.assert_budget_consistent();
+    }
+
+    #[tokio::test]
+    async fn a_released_copy_used_before_an_opened_file_is_evicted_first() {
+        // Two whole files mapped from local disk: one read earlier and let go by the metadata
+        // budget, one read later and still cached.
+        //  - disk pressure for one file deletes the released copy;
+        //  - the file read later stays, and the disk budget still matches what is on disk.
+        // This test pins that the policy takes a released copy by its last use, like an entry.
+        let (_dir, store) = store_with_budget(Some(0));
+        let [earlier, later] = two_mapped_in_turn(&store).await;
+        release_for_metadata(&store, &earlier);
+
+        store.evict_at_least(1).await.expect("evict");
+        assert!(
+            !store.cache_path(&earlier).exists(),
+            "the released copy goes"
+        );
+        assert!(store.is_cached(&later), "the file read later stays");
+        store.assert_budget_consistent();
+    }
+
+    #[tokio::test]
+    async fn a_trim_over_the_disk_budget_takes_released_copies_too() {
+        // A released copy on disk and a cached file, then the disk budget below what is on disk, as
+        // an adoption with no reservation leaves it.
+        //  - the trim deletes the released copy and leaves the cached file to reservations;
+        //  - the disk budget still matches what is on disk.
+        // This test pins that a table that only reads still gets back under its disk budget.
+        let (_dir, store) = store_with_budget(Some(0));
+        let [earlier, later] = two_mapped_in_turn(&store).await;
+        release_for_metadata(&store, &earlier);
+        let on_disk = store.stats().current_bytes;
+        store.budget_bytes.store(on_disk - 1, Ordering::Release);
+
+        store.trim_cold_to_budget();
+        assert!(
+            !store.cache_path(&earlier).exists(),
+            "the released copy goes"
+        );
+        assert!(store.is_cached(&later), "the cached file stays");
+        store.assert_budget_consistent();
+    }
+
+    #[tokio::test]
+    async fn a_page_is_kept_beside_metadata_over_the_budget_while_memory_is_to_spare() {
+        // A whole file mapped from local disk, its metadata counted past a budget of two entries,
+        // the process with memory to spare.
+        //  - a doc-id map page that fits the budget is still kept;
+        //  - pages past the budget are refused.
+        // This test pins that file metadata, which only memory pressure lets go, never starves the
+        // page keeps: pages have a total of their own, as maps do.
+        let (_dir, store) = store_with_budget(Some(2 * ENTRY_BYTES));
+        let budget = store.heap_budget();
+        budget.set_short_of_memory(false);
+        let uri = SuperfileUri::new_v4();
+        put_superfile(&store, &uri, tiny_superfile_bytes()).await;
+        let (key, storage) = (uri.storage_path(), Arc::clone(&store.storage));
+        store
+            .reader_synchronous_with_storage(&uri, &key, storage)
+            .await
+            .expect("load");
+        store.charge_heap(&uri, &cached_reader(&store, &uri), 3 * ENTRY_BYTES);
+
+        let page = budget
+            .try_reserve_page(ENTRY_BYTES)
+            .expect("kept beside the metadata");
+        assert!(
+            budget.try_reserve_page(2 * ENTRY_BYTES).is_none(),
+            "pages past the budget are refused"
+        );
+        drop(page);
+        assert_eq!(
+            budget.charged(),
+            3 * ENTRY_BYTES,
+            "the page's bytes came back"
+        );
+        assert_eq!(
+            budget.pages.load(Ordering::Acquire),
+            0,
+            "and left the pages total"
+        );
+
+        // Kept maps take from the pages' room.
+        let kept_map = budget
+            .try_reserve_map(ENTRY_BYTES / 2)
+            .expect("a map within its share");
+        let room = 2 * ENTRY_BYTES - ENTRY_BYTES / 2;
+        assert!(
+            budget.try_reserve_page(room + 1).is_none(),
+            "pages fit only what kept maps leave"
+        );
+        let page = budget.try_reserve_page(room).expect("what kept maps leave");
+        drop((page, kept_map));
     }
 
     /// Budget, in entries, for the cases below: a small stand-in for a large table's budget.

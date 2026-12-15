@@ -77,7 +77,8 @@ use crate::{
         },
         schema::{FieldId, PhysicalSchema, TableSchema, map::FileSchemaMap},
         wal::{
-            Etag, SealRecord, TombstonesSidecar, WalStore, WalStoreError,
+            Etag, OpKind, SealRecord, TombstoneOutcome, TombstonesSidecar, WalId, WalState,
+            WalStateDoc, WalStore, WalStoreError,
             tombstones_admin::{self, TombstonesAdminError},
         },
         writer::{
@@ -1288,6 +1289,24 @@ impl Supertable {
             max_retries,
         )
         .await?;
+
+        // Under the seal no update can start landing in an input, but one
+        // may already have landed there and not yet published its
+        // replacement rows; merging now would drop the rows it replaces.
+        let held = match input_held_by_unpublished_update(&wal_store, &inputs).await {
+            Ok(held) => held,
+            Err(e) => {
+                unseal_all(&wal_store, sealed).await;
+                return Err(e);
+            }
+        };
+        if let Some((superfile_id, wal_id)) = held {
+            unseal_all(&wal_store, sealed).await;
+            return Err(CompactionError::UnpublishedUpdate {
+                superfile_id,
+                wal_id: wal_id.to_hex(),
+            });
+        }
 
         // The bitmaps `seal` GETs are the authoritative ones: read from
         // storage, under the seal, so nothing can land behind them.
@@ -2625,6 +2644,13 @@ fn collect_merge(
             dropped.record_skipped(&e, "had no room for its temp files");
             return false;
         }
+        // An update has retired rows of an input and not yet published
+        // their replacements. The job is dropped for this pass with its
+        // seals cleared; by the next pass the update has published.
+        Ok((_, Err(e @ CompactionError::UnpublishedUpdate { .. }))) => {
+            dropped.record_skipped(&e, "left its input to an unpublished update");
+            return false;
+        }
         Ok((_, Err(e))) => e,
         Err(e) => CompactionError::Build(format!("merge task failed: {e}")),
     };
@@ -3126,6 +3152,81 @@ fn resolve_entries_to_remove(
                 .ok_or(*id)
         })
         .collect()
+}
+
+/// Open mutation WALs a job reads at a time when it checks its inputs for
+/// unpublished updates. A WAL is deleted once its mutation completes, so
+/// few are open at once; each is one small GET.
+const MAX_CONCURRENT_WAL_READS: usize = 32;
+
+/// The first of `inputs` holding rows an update has retired, or may be
+/// retiring, without having published their replacements yet, with that
+/// update's WAL id.
+///
+/// An update lands the bits that retire its old rows before the commit that
+/// publishes their replacements, and readers keep seeing the old rows until
+/// that commit. A merge applies every bit in its inputs' sidecars, so a
+/// merge of such an input would drop rows whose replacements are not in the
+/// table yet, and drop them for good if the update never publishes. This
+/// reads the open WALs from storage, so it sees updates driven by any
+/// process.
+///
+/// Run once the inputs are sealed: an update that starts landing after
+/// that finds the seal and re-resolves its targets against the merged
+/// output instead. A target already landed names its superfile; a target
+/// still pending may be landing right now, so it holds every input whose
+/// `_id` range could contain it.
+async fn input_held_by_unpublished_update(
+    wal_store: &WalStore,
+    inputs: &[Arc<SuperfileEntry>],
+) -> Result<Option<(Uuid, WalId)>, CompactionError> {
+    let wal_ids = wal_store
+        .list_wal_ids()
+        .await
+        .map_err(|e| CompactionError::WalRead(e.to_string()))?;
+    let mut docs = stream::iter(wal_ids)
+        .map(|wal_id| async move {
+            match wal_store.read(wal_id).await {
+                Ok((doc, _)) => Ok(Some(doc)),
+                // Completed and deleted since the listing.
+                Err(WalStoreError::NotFound { .. }) => Ok(None),
+                Err(e) => Err(CompactionError::WalRead(e.to_string())),
+            }
+        })
+        .buffer_unordered(MAX_CONCURRENT_WAL_READS);
+    while let Some(doc) = docs.next().await {
+        let Some(doc) = doc? else {
+            continue;
+        };
+        if let Some(superfile_id) = input_an_update_holds(&doc, inputs) {
+            return Ok(Some((superfile_id, doc.wal_id)));
+        }
+    }
+    Ok(None)
+}
+
+/// The first of `inputs` holding rows `wal` retires before publishing their
+/// replacements: `wal` must be an update short of its append (see
+/// [`input_held_by_unpublished_update`]).
+fn input_an_update_holds(wal: &WalStateDoc, inputs: &[Arc<SuperfileEntry>]) -> Option<Uuid> {
+    if wal.op_kind != OpKind::Update || wal.state != WalState::Intent {
+        return None;
+    }
+    wal.tombstone_progress
+        .iter()
+        .find_map(|target| match target.outcome {
+            TombstoneOutcome::Tombstoned => target
+                .tombstoned_in_superfile
+                .filter(|landed| inputs.iter().any(|input| input.superfile_id == *landed)),
+            TombstoneOutcome::Pending => inputs
+                .iter()
+                .find(|input| {
+                    let (id, id_min, id_max) = (target.target_id.0, input.id_min, input.id_max);
+                    (id_min..=id_max).contains(&id)
+                })
+                .map(|input| input.superfile_id),
+            TombstoneOutcome::NotFound => None,
+        })
 }
 
 /// Seal every input, up to [`MAX_CONCURRENT_SEAL_WRITES`] at a time. On any
