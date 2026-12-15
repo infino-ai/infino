@@ -53,6 +53,7 @@ use crate::{
         },
         vector::{builder::VectorConfig, distance::Metric, rerank_codec::RerankCodec},
     },
+    supertable::query::exec::common::output_schema_with_score,
     utils::terms::{KEY_SEPARATOR, make_key},
 };
 
@@ -274,13 +275,14 @@ pub struct TableSchema {
     /// ends with: a construction, an `apply`, and the single-purpose edits
     /// ([`TableSchema::with_range_indexes`], `with_conversions_cleared`).
     by_name: HashMap<String, usize>,
-    /// The Arrow schemas [`TableSchema::scalar_schema`] and
-    /// [`TableSchema::stored_schema`] build from `fields`, kept once built.
-    /// Every statement asks for them, several times over, and each build
-    /// makes every field anew with its own metadata map: on a table of a
-    /// thousand columns that was a large share of planning a statement.
-    /// Reset with [`TableSchema::by_name`], as both derive from `fields`.
-    arrow: ArrowSchemas,
+    /// What [`TableSchema::scalar_schema`], [`TableSchema::stored_schema`]
+    /// and [`TableSchema::range_column_types`] build from `fields`, kept
+    /// once built. Every statement asks for them, several times over (the
+    /// range columns once per filter DataFusion offers for pushdown), and
+    /// each build walks every field anew: on a table of a thousand columns
+    /// that was a large share of planning a statement. Reset with
+    /// [`TableSchema::by_name`], as all derive from `fields`.
+    built: Built,
     /// Ids retired by a drop. Never reused.
     tombstoned: Vec<FieldId>,
     /// The highest id ever minted, live or tombstoned.
@@ -294,10 +296,10 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
-    /// Rebuild [`TableSchema::by_name`] from `fields`, and drop the Arrow
-    /// schemas built from the fields before.
+    /// Rebuild [`TableSchema::by_name`] from `fields`, and drop what was
+    /// built from the fields before.
     pub(crate) fn reindex(&mut self) {
-        self.arrow = ArrowSchemas::default();
+        self.built = Built::default();
         self.by_name = self
             .fields
             .iter()
@@ -340,7 +342,7 @@ impl TableSchema {
         let mut schema = Self {
             fields,
             by_name: HashMap::new(),
-            arrow: ArrowSchemas::default(),
+            built: Built::default(),
             tombstoned: Vec::new(),
             last_field_id,
             schema_id: 1,
@@ -370,20 +372,26 @@ impl TableSchema {
     /// an open table, from the document alone, so a caller that has the
     /// document from [`Connection::schema`](crate::Connection::schema)
     /// gets the Arrow view without opening the table.
+    ///
+    /// Built once and kept: a lookup by id asks for it on every call, and
+    /// over a table of a thousand columns building it cost more than the
+    /// lookup's own read.
     pub fn user_schema(&self) -> Arc<Schema> {
-        Arc::new(Schema::new(
-            self.fields
-                .iter()
-                .map(|f| {
-                    let field = Field::new(&f.name, f.data_type.clone(), f.nullable);
-                    Arc::new(if f.metadata.is_empty() {
-                        field
-                    } else {
-                        field.with_metadata(f.metadata.clone().into_iter().collect())
+        Arc::clone(self.built.user.get_or_init(|| {
+            Arc::new(Schema::new(
+                self.fields
+                    .iter()
+                    .map(|f| {
+                        let field = Field::new(&f.name, f.data_type.clone(), f.nullable);
+                        Arc::new(if f.metadata.is_empty() {
+                            field
+                        } else {
+                            field.with_metadata(f.metadata.clone().into_iter().collect())
+                        })
                     })
-                })
-                .collect::<Vec<_>>(),
-        ))
+                    .collect::<Vec<_>>(),
+            ))
+        }))
     }
 
     /// The id column's field, which every stored schema starts with.
@@ -406,7 +414,7 @@ impl TableSchema {
     /// hold, stamped with ids. A vector-indexed column lives in the vector
     /// blob, never in Parquet.
     pub(crate) fn scalar_schema(&self, id_column: &str) -> Arc<Schema> {
-        built_once(&self.arrow.scalar, id_column, || {
+        built_once(&self.built.scalar, id_column, || {
             self.stored_fields(id_column, |f| {
                 !matches!(f.index, Some(ColumnIndex::Vector { .. }))
             })
@@ -416,12 +424,22 @@ impl TableSchema {
     /// [`Self::scalar_schema`] without the index-only full-text columns:
     /// exactly the columns a superfile's Parquet body holds.
     pub(crate) fn stored_schema(&self, id_column: &str) -> Arc<Schema> {
-        built_once(&self.arrow.stored, id_column, || {
+        built_once(&self.built.stored, id_column, || {
             self.stored_fields(id_column, |f| match &f.index {
                 Some(ColumnIndex::Vector { .. }) => false,
                 Some(ColumnIndex::Fts { stored, .. }) => *stored,
                 Some(ColumnIndex::Range) | None => true,
             })
+        })
+    }
+
+    /// [`Self::stored_schema`] with the trailing `score` a search returns:
+    /// the columns a search's projection may name. Every search by a
+    /// table's handle checks its projection against it and resolves its
+    /// hits through it, a lookup by id included, so it is built once.
+    pub(crate) fn scored_schema(&self, id_column: &str) -> Arc<Schema> {
+        built_once(&self.built.scored, id_column, || {
+            output_schema_with_score(&self.stored_schema(id_column))
         })
     }
 
@@ -498,13 +516,17 @@ impl TableSchema {
 
     /// Each range-indexed column's id and type, by name: what a query lowers
     /// a range predicate against. A superfile's range index holds the
-    /// column under the id.
-    pub(crate) fn range_column_types(&self) -> HashMap<String, (FieldId, DataType)> {
-        self.fields
-            .iter()
-            .filter(|f| matches!(f.index, Some(ColumnIndex::Range)))
-            .map(|f| (f.name.clone(), (f.id, f.data_type.clone())))
-            .collect()
+    /// column under the id. Built once per schema and kept.
+    pub(crate) fn range_column_types(&self) -> Arc<HashMap<String, (FieldId, DataType)>> {
+        Arc::clone(self.built.range.get_or_init(|| {
+            Arc::new(
+                self.fields
+                    .iter()
+                    .filter(|f| matches!(f.index, Some(ColumnIndex::Range)))
+                    .map(|f| (f.name.clone(), (f.id, f.data_type.clone())))
+                    .collect(),
+            )
+        }))
     }
 
     /// The analyzer of the full-text column named `column`, or `None` when
@@ -636,7 +658,7 @@ impl TableSchema {
         let mut schema = Self {
             fields,
             by_name: HashMap::new(),
-            arrow: ArrowSchemas::default(),
+            built: Built::default(),
             tombstoned,
             last_field_id,
             schema_id,
@@ -726,16 +748,20 @@ impl TableSchema {
     }
 }
 
-/// The Arrow schemas a [`TableSchema`] builds from its fields, each kept
-/// with the id column it was built for. Derived state: two schemas with the
-/// same fields are equal whatever each has built.
+/// What a [`TableSchema`] builds from its fields: the Arrow schemas, each
+/// but the user schema kept with the id column it was built for, and the
+/// range-indexed columns. Derived state: two schemas with the same fields
+/// are equal whatever each has built.
 #[derive(Debug, Clone, Default)]
-struct ArrowSchemas {
+struct Built {
+    user: OnceLock<Arc<Schema>>,
     scalar: OnceLock<(String, Arc<Schema>)>,
     stored: OnceLock<(String, Arc<Schema>)>,
+    scored: OnceLock<(String, Arc<Schema>)>,
+    range: OnceLock<Arc<HashMap<String, (FieldId, DataType)>>>,
 }
 
-impl PartialEq for ArrowSchemas {
+impl PartialEq for Built {
     fn eq(&self, _: &Self) -> bool {
         true
     }
@@ -1112,6 +1138,10 @@ mod tests {
             &base.scalar_schema("_id"),
             &base.scalar_schema("_id")
         ));
+        assert!(Arc::ptr_eq(&base.user_schema(), &base.user_schema()));
+        let scored = base.scored_schema("_id");
+        assert!(Arc::ptr_eq(&scored, &base.scored_schema("_id")));
+        assert_eq!(scored, output_schema_with_score(&stored));
         // Another id column is built for, never answered with the kept one.
         assert_eq!(base.stored_schema("rowid").field(0).name(), "rowid");
         assert_eq!(base.stored_schema("_id").field(0).name(), "_id");
@@ -1124,6 +1154,11 @@ mod tests {
             grown.scalar_schema("_id").fields().len(),
             after.fields().len()
         );
+        assert_eq!(
+            grown.user_schema().fields().len(),
+            base.user_schema().fields().len() + 1
+        );
+        assert_eq!(grown.scored_schema("_id"), output_schema_with_score(&after));
         // What a schema has built leaves it equal to one that has built nothing.
         assert_eq!(base, TableSchema::from_user_schema(&user()));
     }
@@ -1264,6 +1299,21 @@ mod tests {
         let vector = VectorConfig::new("emb".to_string(), 4, 77, Metric::L2Sq)
             .with_rerank_codec(RerankCodec::Fp32);
         (user, vec![fts], vec![vector])
+    }
+
+    #[test]
+    fn range_columns_are_built_once_and_follow_a_change_to_the_fields() {
+        let ts = TableSchema::from_user_schema(&user()).with_range_indexes(&["score".to_string()]);
+        let first = ts.range_column_types();
+        assert!(Arc::ptr_eq(&first, &ts.range_column_types()));
+        assert_eq!(first.keys().collect::<Vec<_>>(), ["score"]);
+        assert_eq!(first["score"].1, DataType::Int64);
+
+        let added = with_added(&ts, "region").with_range_indexes(&["region".to_string()]);
+        let mut names: Vec<_> = added.range_column_types().keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["region", "score"]);
+        assert_eq!(ts.range_column_types().len(), 1);
     }
 
     #[test]
