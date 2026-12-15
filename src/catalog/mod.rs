@@ -1433,8 +1433,10 @@ impl Connection {
         // kept plan names the catalog tables to register, and what the parse
         // found about them (see `StatementPlans`).
         let kept = self.inner.statement_plans.get(sql);
-        let (statement, refs, tables) = match &kept {
-            Some((tables, _)) => (None, Vec::new(), tables.clone()),
+        // Whether the statement calls a table function: a kept plan never
+        // does (see `StatementPlans`).
+        let (statement, refs, tables, calls_functions) = match &kept {
+            Some((tables, _)) => (None, Vec::new(), tables.clone(), false),
             None => {
                 let statement = read_only_statement(&state, sql)
                     .map_err(|e| e.with_context("query_sql", None))?;
@@ -1477,7 +1479,8 @@ impl Connection {
                         named_columns(&statement, normalize).map(Arc::new)
                     },
                 };
-                (Some(statement), refs, tables)
+                let calls_functions = !calls.is_empty();
+                (Some(statement), refs, tables, calls_functions)
             }
         };
 
@@ -1539,6 +1542,24 @@ impl Connection {
                 self.open_and_register_all(&ctx, &names, cancel, registration)
                     .map_err(|e| e.with_context("query_sql", None))?,
             );
+        }
+
+        // A statement over small tables plans on fewer partitions (see
+        // [`partitions_for_rows`]), counted from the tables registered above.
+        // Only when those are all it reads: a search or graph function finds
+        // its table when it is called, and an introspection statement reads
+        // no table rows.
+        if !calls_functions && !tables.declared_types && !handles.is_empty() {
+            let rows: u64 = handles.iter().map(SupertableHandle::committed_rows).sum();
+            let state = ctx.state_ref();
+            let mut session = state.write();
+            let config = session.config();
+            let partitions = partitions_for_rows(rows, config.target_partitions());
+            session
+                .config_mut()
+                .options_mut()
+                .execution
+                .target_partitions = partitions;
         }
 
         // Search TVFs resolve their leading table-name argument through
@@ -2454,6 +2475,23 @@ fn describes_table(statement: &DFStatement) -> bool {
 /// Schema name DataFusion exposes its introspection views under.
 const INFORMATION_SCHEMA: &str = "information_schema";
 
+/// The rows a statement's plan gives each partition: below this many per
+/// partition, splitting a scan further costs more in repartitioning and
+/// per-partition operators than the rows it spreads. Measured on a 16-core
+/// host over tables of 100,000, 1,000,000 and 4,000,000 rows of five
+/// columns, with aggregates over all rows and over a time range: one
+/// partition was fastest at 100,000 rows, eight at 1,000,000, and the
+/// host's sixteen at 4,000,000.
+const ROWS_PER_PARTITION: u64 = 131_072;
+
+/// The partitions a statement whose tables hold `rows` rows is planned on:
+/// one per [`ROWS_PER_PARTITION`] rows, at least one, and never more than
+/// the session's `configured` count.
+fn partitions_for_rows(rows: u64, configured: usize) -> usize {
+    let wanted = usize::try_from(rows.div_ceil(ROWS_PER_PARTITION)).unwrap_or(usize::MAX);
+    wanted.clamp(1, configured.max(1))
+}
+
 /// The relations `statement` only ever calls as table functions: named with
 /// arguments (`FROM bm25_search('t', ...)`) and nowhere without them. A name
 /// it also reads bare is left out, so a catalog table that shares a function's
@@ -3112,7 +3150,7 @@ mod tests {
     use datafusion::{
         error::DataFusionError,
         logical_expr::LogicalPlan,
-        prelude::{SessionContext, col, lit},
+        prelude::{SessionConfig, SessionContext, col, lit},
     };
     use figment::{
         Figment,
@@ -14636,6 +14674,95 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Rows in the small table of the partition tests: well under one partition's.
+    const SMALL_TABLE_ROWS: usize = 100;
+    /// Distinct titles in the partition tests' table: the groups the aggregate returns.
+    const PARTITION_TEST_TITLES: usize = 10;
+
+    #[test]
+    fn partitions_for_rows_gives_each_partition_its_rows() {
+        let configured = 16;
+        // An empty table, or one of a partition's rows or fewer, plans on one.
+        assert_eq!(partitions_for_rows(0, configured), 1);
+        assert_eq!(partitions_for_rows(42, configured), 1);
+        assert_eq!(partitions_for_rows(100_000, configured), 1);
+        assert_eq!(partitions_for_rows(ROWS_PER_PARTITION, configured), 1);
+        // One row more is a second partition.
+        assert_eq!(partitions_for_rows(ROWS_PER_PARTITION + 1, configured), 2);
+        assert_eq!(partitions_for_rows(1_000_000, configured), 8);
+        // Never more than the session's own count.
+        assert_eq!(partitions_for_rows(4_000_000, configured), configured);
+        assert_eq!(partitions_for_rows(u64::MAX, configured), configured);
+        // A session of one partition, or none, still plans on one.
+        assert_eq!(partitions_for_rows(1_000_000, 1), 1);
+        assert_eq!(partitions_for_rows(1_000_000, 0), 1);
+    }
+
+    #[test]
+    fn a_statement_over_a_small_table_plans_on_one_partition_until_it_grows() {
+        let conn = connect("memory://").expect("connect");
+        let t = conn
+            .create_table("t", schema_id_title(), IndexSpec::new())
+            .expect("create t");
+        let titles: Vec<String> = (0..SMALL_TABLE_ROWS)
+            .map(|i| format!("title {}", i % PARTITION_TEST_TITLES))
+            .collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        t.append(&build_title_batch(&refs), None).expect("append");
+
+        let sql = "SELECT title, COUNT(*) AS n FROM t GROUP BY title ORDER BY title";
+        let physical = |conn: &Connection| -> String {
+            let explain = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            let text = pretty_format_batches(&explain)
+                .expect("format explain")
+                .to_string();
+            text[text.find("physical_plan").expect("physical plan row")..].to_owned()
+        };
+        let counts = |conn: &Connection| -> usize {
+            conn.query_sql(sql)
+                .expect("aggregate")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum()
+        };
+
+        // Twice: the second run plans from the statement's kept plan.
+        for run in 0..2 {
+            let plan = physical(&conn);
+            assert!(
+                !plan.contains("RepartitionExec"),
+                "run {run}: a {SMALL_TABLE_ROWS}-row table is split across partitions:\n{plan}"
+            );
+            assert_eq!(
+                counts(&conn),
+                PARTITION_TEST_TITLES,
+                "run {run}: one group per title"
+            );
+        }
+
+        // Grown past a partition's rows, the same statement is split again. The
+        // session's own count bounds it: on a one-core host there is nothing to split.
+        let defaults = SessionConfig::new();
+        let grown_rows = usize::try_from(ROWS_PER_PARTITION).expect("fits") + 1;
+        let grown: Vec<String> = (0..grown_rows)
+            .map(|i| format!("title {}", i % PARTITION_TEST_TITLES))
+            .collect();
+        let refs: Vec<&str> = grown.iter().map(String::as_str).collect();
+        t.append(&build_title_batch(&refs), None).expect("append");
+        if defaults.target_partitions() > 1 {
+            let plan = physical(&conn);
+            assert!(
+                plan.contains("RepartitionExec"),
+                "a table past {ROWS_PER_PARTITION} rows is not split:\n{plan}"
+            );
+        }
+        assert_eq!(
+            counts(&conn),
+            PARTITION_TEST_TITLES,
+            "one group per title after the append"
+        );
     }
 
     /// Exhaustive over `LogicalPlan`, so a DataFusion upgrade that adds a variant fails to compile

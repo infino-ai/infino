@@ -1266,6 +1266,12 @@ impl Supertable {
         self.inner.refresh().await
     }
 
+    /// Rows in the superfiles the current manifest lists, deleted rows
+    /// included: the most a statement planned now reads from this table.
+    pub(crate) fn committed_rows(&self) -> u64 {
+        self.inner.manifest.load().n_docs_total()
+    }
+
     /// Current manifest's id, without pinning a reader. Useful for
     /// observability + tests that want to assert "a commit
     /// happened" without holding a snapshot.
