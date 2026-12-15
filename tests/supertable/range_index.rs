@@ -302,6 +302,21 @@ fn assert_same_counts(db: &Connection, when: &str) {
         assert_eq!(counts, expected, "{when}: count_where on {table}");
     }
 
+    // Buckets on two range-indexed columns: they are counted one bucket at
+    // a time, each through its own column's index, not both through the
+    // first bucket's.
+    let two_columns = [col("qty").gt(lit(100)), col("seq").lt(lit(1000i64))];
+    let counted: Vec<Vec<u64>> = ["ranged", "plain"]
+        .iter()
+        .map(|table| {
+            db.open_table(table)
+                .expect("open")
+                .count_where(&two_columns)
+                .unwrap_or_else(|e| panic!("{when}: two-column buckets on {table}: {e}"))
+        })
+        .collect();
+    assert_eq!(counted[0], counted[1], "{when}: two-column buckets");
+
     // A histogram's buckets, sharing their bounds: the range-indexed table
     // counts them in one pass over each superfile, and agrees with the
     // plain table's aggregate.
