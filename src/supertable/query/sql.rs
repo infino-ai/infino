@@ -977,13 +977,7 @@ impl SupertableReader {
         if predicates.is_empty() {
             return Ok(Vec::new());
         }
-        let schema = DFSchema::try_from(self.sql_schemas().scan().as_ref().clone())
-            .map_err(QueryError::DataFusion)?;
-        let simplifier = ExprSimplifier::new(
-            SimplifyContext::builder()
-                .with_schema(Arc::new(schema))
-                .build(),
-        );
+        let (_, simplifier) = self.scan_simplifier()?;
         // A predicate already one interval on a range-indexed column counts
         // as it is: simplifying it, a pass of the optimizer's rules each,
         // would cost a histogram of thousands of buckets more than counting.
@@ -1036,15 +1030,7 @@ impl SupertableReader {
     /// superfile's range that it does not hold, still count as possible.
     pub(crate) fn may_match(&self, predicate: &Expr) -> Result<bool, QueryError> {
         let _foreground = ForegroundQueryGuard::enter();
-        let schema = Arc::new(
-            DFSchema::try_from(self.sql_schemas().scan().as_ref().clone())
-                .map_err(QueryError::DataFusion)?,
-        );
-        let simplifier = ExprSimplifier::new(
-            SimplifyContext::builder()
-                .with_schema(Arc::clone(&schema))
-                .build(),
-        );
+        let (schema, simplifier) = self.scan_simplifier()?;
         let predicate = simplifier
             .coerce(predicate.clone(), &schema)
             .and_then(|coerced| simplifier.simplify(coerced))
@@ -1055,6 +1041,22 @@ impl SupertableReader {
             .block_on(provider.select_survivors(&filters))
             .map_err(QueryError::DataFusion)?;
         Ok(!survivors.is_empty())
+    }
+
+    /// The scan's schema, and a simplifier over it: what [`Self::count_where`]
+    /// and [`Self::may_match`] simplify a predicate against, as a
+    /// statement's `WHERE` is.
+    fn scan_simplifier(&self) -> Result<(Arc<DFSchema>, ExprSimplifier), QueryError> {
+        let schema = Arc::new(
+            DFSchema::try_from(self.sql_schemas().scan().as_ref().clone())
+                .map_err(QueryError::DataFusion)?,
+        );
+        let simplifier = ExprSimplifier::new(
+            SimplifyContext::builder()
+                .with_schema(Arc::clone(&schema))
+                .build(),
+        );
+        Ok((schema, simplifier))
     }
 
     /// `aggregates` over the table's live rows, over those `filter` holds

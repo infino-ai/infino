@@ -470,15 +470,15 @@ impl Table for RemoteTable {
         Ok(conform_value_counts(&batches, &schema)?)
     }
 
-    /// The wire has no predicate-count call, so the counts travel as SQL
-    /// aggregates ([`count_where_statements`]) and the hosted side answers
-    /// them.
     /// The hosted side holds the statistics and the wire has no call that
     /// reads them, so every row stays possible.
     fn may_match(&self, _predicate: &Expr) -> Result<bool, InfinoError> {
         Ok(true)
     }
 
+    /// The wire has no predicate-count call, so the counts travel as SQL
+    /// aggregates ([`count_where_statements`]) and the hosted side answers
+    /// them.
     fn count_where(&self, predicates: &[Expr]) -> Result<Vec<u64>, InfinoError> {
         let mut counts = Vec::with_capacity(predicates.len());
         for (sql, n) in count_where_statements(&self.table_name, &self.schema, predicates)? {
