@@ -723,10 +723,18 @@ async fn append_replacement_rows(
             ..CommitListMetadata::empty()
         },
         term_contribution.into_iter().collect(),
+        // Before the new manifest is this process's: a read at a seq the
+        // commit stamped keeps the update's bits from the moment it can be
+        // asked for.
+        |manifest| {
+            if let Some(cache) = inner.tombstone_cache.as_ref() {
+                cache.published(wal_id.0, manifest);
+            }
+        },
     )
     .map_err(|e| AppendPhaseError::ManifestCommit(Box::new(e)))?;
-    release_held_bits(inner, wal_id);
     capture_stamped(inner, stamps.iter().copied()).await;
+    release_held_bits(inner, wal_id);
     Ok((uri, bytes))
 }
 
@@ -999,30 +1007,6 @@ impl TombstonePhaseError {
     }
 }
 
-/// Drive one WAL through the tombstone phase to `Complete`.
-///
-/// **Pre-conditions** (caller responsibility):
-/// - `wal_doc.op_kind == Update` AND `wal_doc.state == Appended`, OR
-/// - `wal_doc.op_kind == Delete` AND `wal_doc.state == Intent`, OR
-/// - `wal_doc.state == Complete` (re-running on a finished WAL is
-///   the idempotent no-op path; the orchestrator just reports the
-///   existing counts).
-///
-/// **Post-conditions** on `Ok`:
-/// - For `Applied`: `wal_doc.state == Complete` durably; every
-///   `tombstone_progress` entry is non-`Pending`; per-superfile
-///   sidecars reflect the union of all tombstoned `doc_id`s.
-/// - For `AlreadyComplete`: nothing was touched; counts reflect
-///   the state-doc's existing `tombstone_progress`.
-///
-/// **What happens on intermediate failure:** the WAL stays at
-/// whatever state was durable when the failure occurred. The
-/// `tombstone_progress` outcomes are the recovery cursor — a fresh
-/// process re-runs this function and re-resolves whichever entries
-/// are still `Pending`, which may be a whole batch's worth if the
-/// failure landed before the next state write. The sidecar bitmap
-/// union is a set so re-issuing is bit-identical; each state CAS is
-/// one atomic write that either landed or didn't.
 /// Land the tombstone bits of an UPDATE WAL still in `Intent`, before its
 /// replacement rows are appended, and persist the settled targets. The bits
 /// are durable but unstamped, so a reader following the manifest still sees
@@ -1106,6 +1090,30 @@ fn landed_in(wal_doc: &WalStateDoc) -> BTreeSet<Uuid> {
         .collect()
 }
 
+/// Drive one WAL through the tombstone phase to `Complete`.
+///
+/// **Pre-conditions** (caller responsibility):
+/// - `wal_doc.op_kind == Update` AND `wal_doc.state == Appended`, OR
+/// - `wal_doc.op_kind == Delete` AND `wal_doc.state == Intent`, OR
+/// - `wal_doc.state == Complete` (re-running on a finished WAL is
+///   the idempotent no-op path; the orchestrator just reports the
+///   existing counts).
+///
+/// **Post-conditions** on `Ok`:
+/// - For `Applied`: `wal_doc.state == Complete` durably; every
+///   `tombstone_progress` entry is non-`Pending`; per-superfile
+///   sidecars reflect the union of all tombstoned `doc_id`s.
+/// - For `AlreadyComplete`: nothing was touched; counts reflect
+///   the state-doc's existing `tombstone_progress`.
+///
+/// **What happens on intermediate failure:** the WAL stays at
+/// whatever state was durable when the failure occurred. The
+/// `tombstone_progress` outcomes are the recovery cursor — a fresh
+/// process re-runs this function and re-resolves whichever entries
+/// are still `Pending`, which may be a whole batch's worth if the
+/// failure landed before the next state write. The sidecar bitmap
+/// union is a set so re-issuing is bit-identical; each state CAS is
+/// one atomic write that either landed or didn't.
 pub async fn run_tombstone_phase(
     supertable: &Supertable,
     wal_store: &WalStore,
@@ -1585,10 +1593,12 @@ async fn settle_targets(
             // An update's bits must not read as deletes before the commit
             // that publishes its replacement rows: the cache takes them out
             // of every read until then.
+            // An update an older binary appended before landing its bits
+            // has its replacement published already: nothing to hold.
             let unpublished = inner
                 .tombstone_cache
                 .as_ref()
-                .filter(|_| wal_cur.op_kind == OpKind::Update);
+                .filter(|_| wal_cur.op_kind == OpKind::Update && wal_cur.state == WalState::Intent);
             if let Some(cache) = unpublished {
                 cache.landing(wal_cur.wal_id.0, superfile_id, &doc_ids);
             }
@@ -1708,14 +1718,18 @@ async fn finish_retired(
         ids.dedup();
         ids
     };
-    // An update's stamps rode the commit that published its replacement
-    // rows ([`land_update_tombstones`]), so readers saw both together; only
-    // a delete has its own to make.
-    if !touched.is_empty() && doc.op_kind == OpKind::Delete {
-        stamp_tombstone_seqs(inner, &touched)
+    // An update's stamps ride the commit that publishes its replacement
+    // rows ([`land_update_tombstones`]), so readers see both together; a
+    // delete has its own to make, and so does an update appended without them.
+    let owed = match doc.op_kind {
+        OpKind::Delete => touched,
+        OpKind::Update => update_stamps_owed(inner, &doc, &touched),
+    };
+    if !owed.is_empty() {
+        stamp_tombstone_seqs(inner, &owed)
             .await
             .map_err(|e| TombstonePhaseError::ManifestStamp(Box::new(e)))?;
-        capture_stamped(inner, touched.iter().copied()).await;
+        capture_stamped(inner, owed.iter().copied()).await;
     }
 
     if let Some(hidden) = inner.vector_index_table.as_ref() {
@@ -1730,6 +1744,39 @@ async fn finish_retired(
     renew_lease(&mut doc, lease_span, Utc::now());
     etag = wal_store.update_with_etag(doc.wal_id, &etag, &doc).await?;
     Ok((doc, etag))
+}
+
+/// Of `touched`, the superfiles an update's finish still has to stamp.
+///
+/// This binary's append carries the stamps ([`land_update_tombstones`]),
+/// which puts each superfile at a seq no older than the replacement's
+/// birth, the commit that published it. An update appended by an older
+/// binary, which landed its bits only after its append, published none: its
+/// old rows read as live beside their replacements until they are stamped
+/// here. A replacement no longer listed under its id (a compaction merged
+/// it) leaves nothing to compare with, so all of `touched` is stamped: one
+/// extra seq bump at worst.
+fn update_stamps_owed(inner: &SupertableInner, wal: &WalStateDoc, touched: &[Uuid]) -> Vec<Uuid> {
+    let manifest = inner.manifest.load_full();
+    let born = wal.preallocated_superfile_id.and_then(|id| {
+        manifest
+            .get_all_superfiles()
+            .iter()
+            .find(|e| e.superfile_id == id)
+            .map(|e| e.birth_version)
+    });
+    let Some(born) = born else {
+        return touched.to_vec();
+    };
+    let seqs = manifest.get_tombstone_seqs();
+    touched
+        .iter()
+        .copied()
+        .filter(|id| {
+            seqs.and_then(|seqs| seqs.get(id))
+                .is_none_or(|&seq| seq < born)
+        })
+        .collect()
 }
 
 /// Resolve every `target_id` of one mutation against the current
@@ -2177,7 +2224,9 @@ mod tests {
         storage::{LocalFsStorageProvider, StorageProvider},
         supertable::{
             Supertable, SupertableReader,
+            error::CompactionError,
             manifest::ManifestSnapshot,
+            optimize::compact::CompactionJob,
             wal::{
                 state_doc::{
                     Lease, OpKind, RowId, SCHEMA_VERSION, SealRecord, SupertableHandleId,
@@ -3453,6 +3502,181 @@ mod tests {
         run_tombstone_phase(&st, &ws, &wal, &etag)
             .await
             .expect("finish");
+    }
+
+    /// A merge leaves an input alone while an update has retired rows in it
+    /// and not yet published their replacements: the merge applies every bit
+    /// in its inputs' sidecars, so it would drop the old rows for good while
+    /// readers still have no replacement. It holds off both for a target that
+    /// has landed and for one still pending, which may be landing right now,
+    /// and clears its seals so the update can still land.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_leaves_an_input_an_unpublished_update_retires_rows_of() {
+        let (_dir, st, ws, sf, first, last) = published_superfile_fixture(&["a", "b"], 9_000).await;
+        let extra =
+            publish_extra_superfile(&st, &ws, &["c"], 202, 9_400, Uuid::from_u128(0x9B01)).await;
+        let job = || CompactionJob {
+            partition_key: Vec::new(),
+            inputs: vec![sf, extra],
+            ..CompactionJob::default()
+        };
+        let stale_seal_timeout = Duration::from_millis(DEFAULT_STALE_SEAL_TIMEOUT_MS);
+        let refused_for = |result: Result<_, CompactionError>| match result {
+            Err(CompactionError::UnpublishedUpdate { superfile_id, .. }) => superfile_id,
+            Err(e) => panic!("refused for another reason: {e}"),
+            Ok(_) => panic!("merged an input an unpublished update holds"),
+        };
+
+        // Pending: the update may be landing its bit now.
+        let (pending, pending_etag) =
+            seed_landing_update(&ws, last, "b2", 9_150, 9_550, Uuid::from_u128(0x9A05)).await;
+        assert_eq!(
+            refused_for(st.prepare_compaction_job(job(), stale_seal_timeout).await),
+            sf
+        );
+        ws.update_with_etag(
+            pending.wal_id,
+            &pending_etag,
+            &WalStateDoc {
+                state: WalState::Complete,
+                ..pending
+            },
+        )
+        .await
+        .expect("retire the pending update");
+
+        // Landed: the bit is in the sidecar, the replacement unpublished.
+        let (wal, etag) =
+            land_update(&st, &ws, first, "a2", 9_100, 9_500, Uuid::from_u128(0x9A01)).await;
+        assert_eq!(
+            refused_for(st.prepare_compaction_job(job(), stale_seal_timeout).await),
+            sf
+        );
+        for input in [sf, extra] {
+            let seal = ws
+                .get_tombstones(input)
+                .await
+                .expect("read sidecar")
+                .and_then(|(sidecar, _)| sidecar.seal);
+            assert!(
+                seal.is_none(),
+                "{input} left sealed: the update could not land"
+            );
+        }
+        assert_eq!(visible_titles(&st), ["a", "b", "c"], "nothing retired yet");
+
+        let (_, wal, etag) = run_append_phase(&st, &ws, &wal, &etag, None)
+            .await
+            .expect("append");
+        run_tombstone_phase(&st, &ws, &wal, &etag)
+            .await
+            .expect("finish");
+        st.prepare_compaction_job(job(), stale_seal_timeout)
+            .await
+            .expect("the update is published: the merge goes ahead");
+    }
+
+    /// A read at the seq an update's commit stamps keeps the update's bits,
+    /// and is cached that way, even when it runs before the process releases
+    /// them. Before, a read in that window took the bits out and cached the
+    /// result under the new seq, and the old row read as live beside its
+    /// replacement until something else stamped the superfile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_before_the_release_keeps_a_published_updates_bits() {
+        let (_dir, st, ws, sf, first, last) = published_superfile_fixture(&["a", "b"], 9_000).await;
+        // The superfile has a stamped delete, so its lookups read the sidecar.
+        update_row(&st, &ws, first, "a2", 9_100, 9_500, Uuid::from_u128(0x9A01)).await;
+        let cache = st.inner().tombstone_cache.clone().expect("cache");
+        let before = st.inner().manifest.load_full();
+        let (wal, etag) =
+            land_update(&st, &ws, last, "b2", 9_200, 9_600, Uuid::from_u128(0x9A02)).await;
+        let held = wal.tombstone_progress[0]
+            .tombstoned_in_superfile
+            .expect("landed");
+        assert_eq!(held, sf);
+        let (_, wal, etag) = run_append_phase(&st, &ws, &wal, &etag, None)
+            .await
+            .expect("append");
+        let after = st.inner().manifest.load_full();
+
+        // The window: the commit is current, the bits are held again as they
+        // were before the release, and nothing is cached for the new seq.
+        cache.clear();
+        let locals: Vec<u32> = read_sidecar_bitmap(&ws, sf).await.iter().collect();
+        cache.landing(wal.wal_id.0, sf, &locals);
+        cache.published(wal.wal_id.0, &after);
+        let published = cache.pinned_to(Arc::clone(&after));
+        let at_publish = published
+            .bitmap_for(sf, Instant::now())
+            .expect("read at the new seq");
+        let old = cache.pinned_to(Arc::clone(&before));
+        let at_old = old
+            .bitmap_for(sf, Instant::now())
+            .expect("read at the old seq");
+        assert!(
+            at_publish.len() > at_old.len(),
+            "the new seq reads the update's bits, the old one does not"
+        );
+        cache.released(wal.wal_id.0);
+        assert_eq!(
+            published.bitmap_for(sf, Instant::now()).expect("cached"),
+            at_publish,
+            "what was cached for the new seq keeps the bits"
+        );
+        assert_eq!(visible_titles(&st), ["a2", "b2"]);
+        run_tombstone_phase(&st, &ws, &wal, &etag)
+            .await
+            .expect("finish");
+    }
+
+    /// An update an older binary appended before landing its bits reaches
+    /// the tombstone phase with its targets pending and no stamp: finishing
+    /// it lands and stamps them, so the old row stops reading beside its
+    /// replacement, and holds nothing in this process, since the replacement
+    /// is already published.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn finishing_an_update_an_older_binary_appended_retires_its_rows() {
+        let (_dir, st, ws, _sf, first, _last) =
+            published_superfile_fixture(&["a", "b"], 9_000).await;
+        // What an older binary left: the replacement appended, the target
+        // still pending, so the append carried no stamp.
+        let (mut wal, etag) =
+            seed_landing_update(&ws, first, "a2", 9_100, 9_500, Uuid::from_u128(0x9A01)).await;
+        let pending = std::mem::take(&mut wal.tombstone_progress);
+        let (_, mut wal, etag) = run_append_phase(&st, &ws, &wal, &etag, None)
+            .await
+            .expect("append without targets");
+        wal.tombstone_progress = pending;
+        let etag = ws
+            .update_with_etag(wal.wal_id, &etag, &wal)
+            .await
+            .expect("restore the pending target");
+        assert_eq!(wal.state, WalState::Appended);
+        assert_eq!(
+            visible_titles(&st),
+            ["a", "a2", "b"],
+            "old and new both read"
+        );
+
+        let (outcome, wal, _) = run_tombstone_phase(&st, &ws, &wal, &etag)
+            .await
+            .expect("finish");
+        assert_eq!(
+            outcome,
+            TombstonePhaseOutcome::Applied {
+                n_tombstoned: 1,
+                n_not_found: 0,
+            }
+        );
+        assert_eq!(wal.state, WalState::Complete);
+        assert_eq!(visible_titles(&st), ["a2", "b"]);
+        let cache = st.inner().tombstone_cache.clone().expect("cache");
+        cache.clear();
+        assert_eq!(
+            visible_titles(&st),
+            ["a2", "b"],
+            "read cold: nothing held the bit back"
+        );
     }
 
     /// An update that fails after landing its bits stops holding them out of

@@ -15551,6 +15551,11 @@ async fn published_by_earlier_attempt(
     Ok(Some(refreshed))
 }
 
+/// Persist a commit and make it this process's current manifest. `published`
+/// gets the committed manifest once it is durable and before this process
+/// reads it as current: what readers of the new manifest must find in place
+/// is set up there.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::supertable) fn persist_commit(
     inner: &SupertableInner,
     storage: Arc<dyn StorageProvider>,
@@ -15560,6 +15565,7 @@ pub(in crate::supertable) fn persist_commit(
     pending_storage_replaces: Vec<(String, Bytes)>,
     list_metadata: CommitListMetadata,
     term_contributions: Vec<TermContribution>,
+    published: impl FnOnce(&ManifestSnapshot),
 ) -> Result<(), SupertableCommitError> {
     let drive = persist_commit_async(
         inner,
@@ -15572,6 +15578,7 @@ pub(in crate::supertable) fn persist_commit(
         term_contributions,
     );
     let new_manifest = bridge_on_runtime(drive, &inner.query_runtime())?;
+    published(&new_manifest);
     inner.advance_manifest(new_manifest);
     inner.reconcile_tombstone_seqs();
     Ok(())
