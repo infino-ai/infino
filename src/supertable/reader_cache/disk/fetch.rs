@@ -381,8 +381,8 @@ impl DiskCacheStore {
 
     /// Rename an installed fill's tempfile to the cache name, after the shard lock is released.
     /// An eviction in between leaves the slot empty, and the renamed file would then belong to no
-    /// entry and no budget, so it is deleted. If the rename fails, the tempfile is deleted; the
-    /// entry keeps serving from its mmap.
+    /// entry and no budget, so it is deleted; a release in between leaves it recorded, and kept.
+    /// If the rename fails, the tempfile is deleted; the entry keeps serving from its mmap.
     fn move_into_cache(&self, uri: SuperfileUri, tmp_path: &Path, final_path: &Path) {
         if let Err(error) = fs::rename(tmp_path, final_path) {
             tracing::warn!(target: "infino::cache", uri = %uri.0, %error, "fill: rename into the cache failed");
@@ -390,8 +390,9 @@ impl DiskCacheStore {
             return;
         }
         // Delete only when the slot is empty: any entry in it may be serving this file, since
-        // tier 2 adopts whatever sits under the cache name.
-        if !self.cached.contains_key(&uri) {
+        // tier 2 adopts whatever sits under the cache name. A copy the metadata budget let go
+        // since the install is recorded and charged, so it stays too.
+        if !self.cached.contains_key(&uri) && !self.is_released(&uri) {
             let _ = fs::remove_file(final_path);
         }
     }
@@ -1849,7 +1850,7 @@ async fn lazy_background_fill(
 }
 
 /// Absolute `(offset, length)` of the vector blob from Parquet KV metadata.
-fn vector_blob_range(reader: &SuperfileReader) -> Option<(u64, u64)> {
+pub(crate) fn vector_blob_range(reader: &SuperfileReader) -> Option<(u64, u64)> {
     vector_blob_range_in(&footer::extract_kv_map(&reader.parquet_metadata()).ok()?)
 }
 
@@ -2070,7 +2071,7 @@ mod tests {
                 },
                 config::{ColdFetchMode, DiskCacheConfig},
                 disk::{
-                    CachedEntry, EntryAccounting, Residency, fetch::*,
+                    CachedEntry, EntryAccounting, HeapBudget, Residency, fetch::*,
                     sources::mmap_readonly_with_handle, test_support::*,
                 },
             },
@@ -2083,6 +2084,9 @@ mod tests {
 
     /// Fills parked behind one held reader in the polling test.
     const PARKED_FILLS: usize = 64;
+
+    /// What the holed-copy release test counts of its reader's decoded metadata.
+    const COUNTED_METADATA_BYTES: u64 = 100;
 
     /// How long the short-lived runtime in the runtime-shutdown test lives.
     const SHORT_RUNTIME_LIFE: Duration = Duration::from_millis(50);
@@ -3843,6 +3847,40 @@ mod tests {
         );
     }
 
+    /// A release that lands between the install and the rename leaves the copy recorded and
+    /// charged, so the rename keeps the file and the next read reopens it from disk.
+    #[tokio::test]
+    async fn a_copy_released_between_install_and_rename_is_kept() {
+        let (_dir, store) = test_store();
+        let uri = SuperfileUri::new_v4();
+        let bytes = tiny_superfile_bytes();
+        let size = bytes.len() as u64;
+        put_superfile(&store, &uri, bytes.clone()).await;
+        store
+            .reserve_manual(size)
+            .await
+            .expect("the fill's own reservation");
+        let (tmp, entry) = finished_fill(&store, &uri, &bytes, size);
+        // Installed, as the fill does under the shard lock, and not yet renamed.
+        store.cached.insert(uri, entry);
+        drop(store.release_entry(&uri).expect("let go at rest"));
+
+        let final_path = store.cache_path(&uri);
+        store.move_into_cache(uri, &tmp, &final_path);
+        assert!(final_path.exists(), "the released copy stayed");
+        store.assert_budget_consistent();
+
+        let before = store.stats();
+        store
+            .open_for_query(&uri, &uri.storage_path(), None, None, ReadIntent::Stream)
+            .await
+            .expect("reopen");
+        let after = store.stats();
+        assert_eq!(after.n_cold_fetches, before.n_cold_fetches, "no refetch");
+        assert_eq!(after.n_disk_reuses - before.n_disk_reuses, 1, "copy reused");
+        store.assert_budget_consistent();
+    }
+
     /// A rename that fails leaves the installed entry serving from its mmap and deletes the
     /// tempfile, which would otherwise sit uncharged until a restart reclaims it.
     #[tokio::test]
@@ -4952,6 +4990,185 @@ mod tests {
         assert_eq!(after.n_disk_reuses - before.n_disk_reuses, 1, "copy reused");
         assert!(restarted.hole_path(&uri).exists(), "copy still on disk");
         restarted.assert_budget_consistent();
+    }
+
+    /// Assert `store` charges what `uri`'s released holed copy and its blocks hold on disk: the
+    /// copy's length less `hole`, and the blocks its block file's record counts.
+    fn assert_charged_as_on_disk(store: &DiskCacheStore, uri: &SuperfileUri, hole: u64) {
+        let length = std::fs::metadata(store.hole_path(uri))
+            .expect("the copy")
+            .len();
+        let blocks = store.block_files.get(uri).map_or(0, |file| file.size_bytes);
+        assert_eq!(
+            store.stats().current_bytes,
+            length - hole + blocks,
+            "charged what is on disk"
+        );
+    }
+
+    /// Short of memory, the metadata budget lets a holed copy's reader go like any other file's,
+    /// and the next read reopens the copy from disk.
+    #[tokio::test]
+    async fn a_holed_copy_leaves_under_memory_pressure_and_is_reopened_from_disk() {
+        // A promoted copy with a hole, its reader counted against a budget of 0, the process short
+        // of memory.
+        //  - the pass lets its reader go, and its count with it;
+        //  - its copy stays on disk, and the disk budget matches what is there;
+        //  - the next read reopens the copy, with no read of the whole file.
+        // This test pins that a copy of a file with a vector index counts against the budget and
+        // leaves under pressure. Uncounted, every copy a run of scans mapped kept its footer.
+        let (_dir, store, storage) = recording_store_with(None, |cfg| {
+            cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
+        });
+        let budget = HeapBudget::with_budget(Some(0));
+        budget.set_short_of_memory(true);
+        store.use_heap_budget(budget);
+        let uri = SuperfileUri::new_v4();
+        put_superfile(&store, &uri, tiny_vector_superfile_bytes()).await;
+        drop(
+            store
+                .open_for_query(&uri, &uri.storage_path(), None, None, ReadIntent::Warm)
+                .await
+                .expect("warm open"),
+        );
+        store
+            .wait_until_mmap_promoted(&uri, PROMOTE_TIMEOUT)
+            .await
+            .expect("promote");
+        assert!(store.hole_path(&uri).exists(), "promoted with a hole");
+        let reader = store
+            .cached
+            .get(&uri)
+            .map(|entry| Arc::clone(&entry.reader))
+            .expect("cached");
+        let (_, hole) = vector_blob_range(&reader).expect("a vector blob");
+        store.charge_heap(&uri, &reader, COUNTED_METADATA_BYTES);
+        drop(reader);
+        assert_eq!(budget.charged(), COUNTED_METADATA_BYTES, "counted");
+        // Let go only at rest: once the open's vector block writes land.
+        store.block_jobs_settled().await;
+
+        budget.release_over_budget();
+        assert!(!store.is_cached(&uri), "its reader went");
+        assert_eq!(budget.charged(), 0, "and its count with it");
+        assert!(store.hole_path(&uri).exists(), "its copy stayed");
+        assert_charged_as_on_disk(&store, &uri, hole);
+        store.assert_budget_consistent();
+
+        let before = store.stats();
+        let (ranges, gets) = (storage.n_ranges(), storage.gets().len());
+        store
+            .open_for_query(&uri, &uri.storage_path(), None, None, ReadIntent::Stream)
+            .await
+            .expect("reopen");
+        let after = store.stats();
+        assert_eq!(after.n_cold_fetches, before.n_cold_fetches, "no refetch");
+        assert_eq!(after.n_disk_reuses - before.n_disk_reuses, 1, "copy reused");
+        assert_eq!(
+            (storage.n_ranges(), storage.gets().len()),
+            (ranges, gets),
+            "no read of storage"
+        );
+        store.assert_budget_consistent();
+    }
+
+    /// A holed copy stays while its vector blocks are written: let go before, its block file would
+    /// not list them, and the next read would fetch them again. Let go after, it and its blocks
+    /// are charged what they hold on disk, and eviction takes both.
+    #[tokio::test]
+    async fn a_holed_copy_stays_while_its_vector_blocks_are_written() {
+        // A promoted copy with a hole, counted against a budget of 0, the process short of memory.
+        // Promoted from a Warm open, its vector source rides on the copy's charge; reopened from
+        // disk, it charges its own blocks.
+        //  - promoted and let go, it is charged what is on disk;
+        //  - reopened with its block file gone, a vector read fetches a block, and while that
+        //    block's write is stalled the pass keeps the copy;
+        //  - once the write lands, the pass lets it go, charged what is on disk the other way too;
+        //  - eviction takes the copy and its blocks, and their charge.
+        let (_dir, store) = test_store_with(|cfg| {
+            cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
+        });
+        let budget = HeapBudget::with_budget(Some(0));
+        budget.set_short_of_memory(true);
+        store.use_heap_budget(budget);
+        let uri = SuperfileUri::new_v4();
+        put_superfile(&store, &uri, tiny_vector_superfile_bytes()).await;
+        drop(
+            store
+                .open_for_query(&uri, &uri.storage_path(), None, None, ReadIntent::Warm)
+                .await
+                .expect("warm open"),
+        );
+        store
+            .wait_until_mmap_promoted(&uri, PROMOTE_TIMEOUT)
+            .await
+            .expect("promote");
+        let cached = |store: &DiskCacheStore| {
+            store
+                .cached
+                .get(&uri)
+                .map(|entry| {
+                    let source = entry.block_source().cloned().expect("its vector source");
+                    (Arc::clone(&entry.reader), source)
+                })
+                .expect("cached")
+        };
+        let (reader, source) = cached(&store);
+        assert!(
+            !source.owns_accounting(),
+            "promoted: blocks ride on the copy"
+        );
+        let (hole_start, hole) = vector_blob_range(&reader).expect("a vector blob");
+        store.charge_heap(&uri, &reader, COUNTED_METADATA_BYTES);
+        drop(reader);
+        store.block_jobs_settled().await;
+        drop(source);
+        budget.release_over_budget();
+        assert!(!store.is_cached(&uri), "it goes");
+        assert!(
+            store.blocks_path(&uri).exists(),
+            "its blocks stay beside it"
+        );
+        assert_charged_as_on_disk(&store, &uri, hole);
+        store.assert_budget_consistent();
+
+        // With its block file gone, the reopened copy has no vector block on disk.
+        store.drop_block_file(&uri);
+        store.assert_budget_consistent();
+        drop(
+            store
+                .open_for_query(&uri, &uri.storage_path(), None, None, ReadIntent::Stream)
+                .await
+                .expect("reopen"),
+        );
+        let (reader, source) = cached(&store);
+        assert!(
+            source.owns_accounting(),
+            "reopened: blocks charge themselves"
+        );
+        store.charge_heap(&uri, &reader, COUNTED_METADATA_BYTES);
+        drop(reader);
+        let stall = source.stall_writes();
+        source.range(hole_start, 1).await.expect("vector read");
+        assert!(source.has_unfinished_writes(), "the read's write is held");
+        budget.release_over_budget();
+        assert!(store.is_cached(&uri), "the copy waits for its write");
+
+        drop(stall);
+        store.block_jobs_settled().await;
+        drop(source);
+        budget.release_over_budget();
+        assert!(!store.is_cached(&uri), "then it goes");
+        assert_charged_as_on_disk(&store, &uri, hole);
+        store.assert_budget_consistent();
+
+        store.evict_at_least(1).await.expect("evict");
+        assert!(
+            !store.hole_path(&uri).exists() && !store.blocks_path(&uri).exists(),
+            "eviction takes the copy and its blocks"
+        );
+        assert_eq!(store.stats().current_bytes, 0, "and their charge");
+        store.assert_budget_consistent();
     }
 
     /// Evicting a promoted copy with a hole deletes it under its own name, together with the

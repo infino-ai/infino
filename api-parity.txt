@@ -59,6 +59,7 @@ Supertable::apply_schema	exempt	the bindings change a named table's schema throu
 Supertable::commit_staged	exempt	Rust-embedder API for loaders that stage batches on many workers and publish them together; the StagedAppend handles it takes stay in the embedding process, and the bindings' append keeps one call per batch
 Supertable::companion	exempt	companion tables are declared through the Rust IndexSpec for embedders that keep their own state beside a table; the bindings create no companions, so there is none to reach
 Supertable::hydrate	exempt	experimental SQL-only bulk-load; engine-only, not yet wrapped in bindings
+Supertable::may_match	exempt	Rust-embedder API for a caller that fans one WHERE over many tables and plans a statement only where the statistics leave a row possible; the bindings run one statement per query, so there is no fan-out for it to cut
 Supertable::stage	exempt	Rust-embedder API: builds and writes a batch without publishing it, for commit_staged to publish with others; the bindings' append keeps one call per batch
 Supertable::tokenize	exempt	How the index reads a text; Rust-embedder API for a caller judging its own texts against a column's terms, not a data operation the bindings wrap.
 Supertable::update_rows	exempt	the bindings' update(predicate, rows) routes record input through it; their public shape is the one update

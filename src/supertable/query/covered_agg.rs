@@ -109,7 +109,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::{
-    superfile::{builder::is_string_list, fts::analysis::Analyzer},
+    superfile::fts::analysis::Analyzer,
     supertable::{
         error::QueryError,
         manifest::{
@@ -130,7 +130,7 @@ use crate::{
             time_buckets::{TIME_BUCKET, TIME_BUCKET_COUNT, TimeBuckets, Truncation},
             value_count_carry::{counts_of, counts_without, take_off},
         },
-        schema::{ColumnIndex, DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldDef, FieldId},
+        schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
     },
 };
 
@@ -483,39 +483,23 @@ async fn term_counts_wanted(provider: &SupertableProvider, column: &str) -> bool
         && term_counts_worth_reading(provider.manifest(), column).await
 }
 
-/// Whether `column` holds each row's whole value as its one term (see
-/// [`one_term_per_row`]).
+/// Whether `column` is indexed by the `keyword` analyzer, which holds each
+/// whole value as one term. Read from the column's analyzer, as
+/// [`keyword_columns`] reads every column's.
 pub(crate) fn is_keyword_column(manifest: &ManifestSnapshot, column: &str) -> bool {
-    manifest
-        .table_schema()
-        .field_named(column)
-        .is_some_and(one_term_per_row)
+    manifest.table_schema().fts_analyzer_for(column) == Some(Analyzer::Keyword)
 }
 
-/// The columns of `manifest`'s table that hold each row's whole value as its
-/// one term, in one pass: this runs on every statement, and looking each
+/// The `keyword` columns of `manifest`'s table, read from each column's
+/// analyzer in one pass: this runs on every statement, and looking each
 /// column up by name costs time in the square of a wide table's columns.
 fn keyword_columns(manifest: &ManifestSnapshot) -> Vec<String> {
     manifest
-        .table_schema()
-        .fields()
-        .iter()
-        .filter(|field| one_term_per_row(field))
-        .map(|field| field.name.clone())
+        .fts_configs()
+        .into_iter()
+        .filter(|config| config.analyzer == Analyzer::Keyword)
+        .map(|config| config.column)
         .collect()
-}
-
-/// Whether `field`'s index holds each row's whole value as its one term: a
-/// `keyword` index over a string. A list's row holds several terms or none,
-/// so its terms do not partition rows, and a group key is the whole list.
-fn one_term_per_row(field: &FieldDef) -> bool {
-    matches!(
-        field.index,
-        Some(ColumnIndex::Fts {
-            analyzer: Analyzer::Keyword,
-            ..
-        })
-    ) && !is_string_list(&field.data_type)
 }
 
 /// The one column `node` groups by, as the statement is written, before
