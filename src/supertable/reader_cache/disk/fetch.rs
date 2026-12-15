@@ -5091,7 +5091,9 @@ mod tests {
         budget.set_short_of_memory(true);
         store.use_heap_budget(budget);
         let uri = SuperfileUri::new_v4();
-        put_superfile(&store, &uri, tiny_vector_superfile_bytes()).await;
+        // A vector blob several blocks long, so a read at its end needs a block the open never
+        // read.
+        put_superfile(&store, &uri, multi_block_vector_superfile_bytes()).await;
         drop(
             store
                 .open_for_query(&uri, &uri.storage_path(), None, None, ReadIntent::Warm)
@@ -5118,11 +5120,21 @@ mod tests {
             "promoted: blocks ride on the copy"
         );
         let (hole_start, hole) = vector_blob_range(&reader).expect("a vector blob");
+        assert!(
+            hole > CACHE_BLOCK_BYTES,
+            "the blob's end is past its header's block"
+        );
         store.charge_heap(&uri, &reader, COUNTED_METADATA_BYTES);
         drop(reader);
+        // The open's own block writes land first, so the only write left is the stalled one.
+        store.block_jobs_settled().await;
 
         let stall = source.stall_writes();
-        source.range(hole_start, 1).await.expect("vector read");
+        source
+            .range(hole_start + hole - 1, 1)
+            .await
+            .expect("vector read");
+        assert!(source.has_unfinished_writes(), "the read's write is held");
         budget.release_over_budget();
         assert!(store.is_cached(&uri), "the copy waits for its write");
 

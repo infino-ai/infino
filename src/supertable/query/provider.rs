@@ -12375,16 +12375,19 @@ pub(crate) mod tests {
         assert_eq!(charged, parsed_bytes(&prepared), "the parsed footer alone");
     }
 
-    /// A file mapped whole from local disk is not counted at its scan: this budget never drops it.
+    /// A file mapped whole from local disk is counted at its scan: memory pressure can let its
+    /// metadata go, keeping its copy on disk.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_file_mapped_whole_is_not_counted_at_its_scan() {
+    async fn a_file_mapped_whole_is_counted_at_its_scan() {
         // Three files loaded whole, so mapped from local disk, then one scan that finds them.
-        // This test pins that only files that can leave count against the budget.
+        // This test pins that the files that can leave count against the budget, mapped ones
+        // included.
         let budget = HeapBudget::with_budget(None);
         let (_storage, _cache_dir, cache, table, storage) = table_charged_to(budget);
         let reader = table.reader().expect("reader");
+        let mut files = Vec::new();
         for entry in &reader.manifest().superfiles {
-            cache
+            let file = cache
                 .reader_synchronous_with_storage(
                     &entry.uri,
                     &entry.storage_path(),
@@ -12392,9 +12395,15 @@ pub(crate) mod tests {
                 )
                 .await
                 .expect("load whole");
+            files.push(file);
         }
+        assert_eq!(budget.charged(), 0, "nothing counted before SQL");
         let _done = scan_all(statement_over(&table, &reader)).await;
-        assert_eq!(budget.charged(), 0, "nothing counted");
+        let footers: u64 = files
+            .iter()
+            .map(|file| file.parquet_metadata().memory_size() as u64)
+            .sum();
+        assert_eq!(budget.charged(), footers, "counted at the scan");
     }
 
     /// A file held whole in memory, found resident by its first scan, is counted then: it can leave.
