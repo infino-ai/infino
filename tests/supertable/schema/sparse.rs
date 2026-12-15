@@ -34,6 +34,8 @@ const WIDTH: usize = 2_000;
 const FILLED: usize = 50;
 /// Rows of one write.
 const ROWS: usize = 100;
+/// Hits a BM25 search asks for: more than the rows of any test table.
+const BM25_K: usize = 1_000;
 /// Small enough that the test's superfiles merge.
 const COMPACT_TARGET_MB: u64 = 1;
 const COMPACT_MIN_FILL_PERCENT: u8 = 1;
@@ -116,6 +118,28 @@ fn stored_columns(t: &Supertable) -> Vec<HashSet<String>> {
                 .collect()
         })
         .collect()
+}
+
+/// [`stored_columns`] as sorted name lists, in sorted order: the files' shapes, whatever
+/// order the manifest lists them in.
+fn stored_shapes(t: &Supertable) -> Vec<Vec<String>> {
+    let mut shapes: Vec<Vec<String>> = stored_columns(t)
+        .into_iter()
+        .map(|stored| {
+            let mut names: Vec<String> = stored.into_iter().collect();
+            names.sort();
+            names
+        })
+        .collect();
+    shapes.sort();
+    shapes
+}
+
+/// Sorted owned copies of `names`, as one entry of [`stored_shapes`].
+fn shape(names: &[&String]) -> Vec<String> {
+    let mut shape: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+    shape.sort();
+    shape
 }
 
 /// Stats each live superfile records, by column count.
@@ -376,7 +400,50 @@ fn a_write_leaves_out_the_indexed_columns_its_rows_do_not_fill() {
 
 /// The `_id`s of every row in `batches`, as text, sorted.
 fn ids_of(batches: &[RecordBatch]) -> Vec<String> {
-    let mut ids: Vec<String> = batches
+    let mut ids = ids_in_order(batches);
+    ids.sort();
+    ids
+}
+
+/// The `_id`s `sql` selects, sorted.
+fn ids(db: &Connection, sql: &str) -> Vec<String> {
+    ids_of(&db.query_sql(sql).expect("query"))
+}
+
+/// Each row `bm25_search` returns for `query` over `column`, as its `_id`
+/// and score, sorted by `_id`: the scores as well as the rows.
+fn scored(t: &Supertable, column: &str, query: &str) -> Vec<(String, f32)> {
+    let batches = t
+        .bm25_search(
+            column,
+            query,
+            BM25_K,
+            Bm25SearchOptions::new(),
+            Some(&["_id", "score"][..]),
+        )
+        .expect("bm25_search");
+    let ids = ids_in_order(&batches);
+    let scores = batches.iter().flat_map(|batch| {
+        let score = cast(
+            batch.column_by_name("score").expect("a score column"),
+            &DataType::Float32,
+        )
+        .expect("score as f32");
+        score
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .expect("f32 scores")
+            .values()
+            .to_vec()
+    });
+    let mut rows: Vec<(String, f32)> = ids.into_iter().zip(scores).collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+/// The `_id`s of every row in `batches`, as text, in the order returned.
+fn ids_in_order(batches: &[RecordBatch]) -> Vec<String> {
+    batches
         .iter()
         .flat_map(|batch| {
             let id = batch.column_by_name("_id").expect("an _id column");
@@ -386,14 +453,7 @@ fn ids_of(batches: &[RecordBatch]) -> Vec<String> {
                 .map(|id| id.expect("an _id").to_string())
                 .collect::<Vec<_>>()
         })
-        .collect();
-    ids.sort();
-    ids
-}
-
-/// The `_id`s `sql` selects, sorted.
-fn ids(db: &Connection, sql: &str) -> Vec<String> {
-    ids_of(&db.query_sql(sql).expect("query"))
+        .collect()
 }
 
 /// Compacts `t`'s files into one.
@@ -422,6 +482,11 @@ fn a_merge_of_a_storing_and_an_omitting_file_keeps_each_rows_matches() {
         .expect("append a");
     t.append(&rows_setting(&schema, &[20], "b"), None)
         .expect("append b");
+    assert_eq!(
+        stored_shapes(&t),
+        vec![shape(&[&a, &text]), shape(&[&b])],
+        "each file stores only the indexed columns its rows set"
+    );
 
     let answers = |db: &Connection, t: &Supertable| -> Vec<Vec<String>> {
         let only_id = Some(&["_id"][..]);
@@ -454,6 +519,11 @@ fn a_merge_of_a_storing_and_an_omitting_file_keeps_each_rows_matches() {
         ]
     };
     let before = answers(&db, &t);
+    let scores_before = [scored(&t, &text, "a"), scored(&t, &b, "b")];
+    assert_eq!(
+        scores_before.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![ROWS, ROWS]
+    );
     let (in_a, in_b) = (&before[0], &before[1]);
     assert_eq!((in_a.len(), in_b.len()), (ROWS, ROWS));
     assert!(
@@ -477,7 +547,13 @@ fn a_merge_of_a_storing_and_an_omitting_file_keeps_each_rows_matches() {
     );
 
     compact(&t);
+    assert_eq!(stored_shapes(&t), vec![shape(&[&a, &b, &text])]);
     assert_eq!(answers(&db, &t), before);
+    assert_eq!(
+        [scored(&t, &text, "a"), scored(&t, &b, "b")],
+        scores_before,
+        "each row scores as it did before the merge"
+    );
 }
 
 /// An update that sets a full-text column the updated rows' file leaves
@@ -500,6 +576,11 @@ fn an_update_that_sets_an_omitted_indexed_column_is_found_by_it() {
         )
         .expect("update");
     assert_eq!(stats.matched(), ROWS);
+    assert_eq!(
+        stored_shapes(&t),
+        vec![shape(&[&a]), shape(&[&a, &b]), shape(&[&b])],
+        "the replacement rows store both columns they set, the others theirs"
+    );
 
     let answers = |db: &Connection| {
         [
@@ -515,6 +596,7 @@ fn an_update_that_sets_an_omitted_indexed_column_is_found_by_it() {
     let rows = ROWS as i64;
     assert_eq!(answers(&db), [rows, rows, 0, 0]);
     compact(&t);
+    assert_eq!(stored_shapes(&t), vec![shape(&[&a, &b])]);
     assert_eq!(answers(&db), [rows, rows, 0, 0]);
 }
 
@@ -948,6 +1030,11 @@ fn aggregates_over_a_left_out_column_skip_deleted_rows() {
         .expect("append c");
     let deleted = t.delete(col(a.as_str()).eq(lit("b"))).expect("delete");
     assert_eq!(deleted.matched(), ROWS);
+    assert_eq!(
+        stored_shapes(&t),
+        vec![shape(&[&a]), shape(&[&a, &b]), shape(&[&b])],
+        "each file stores only the indexed columns its rows set"
+    );
 
     let rows = ROWS.to_string();
     let answers = |db: &Connection| {
@@ -986,6 +1073,7 @@ fn aggregates_over_a_left_out_column_skip_deleted_rows() {
     ];
     assert_eq!(answers(&db), expected);
     compact(&t);
+    assert_eq!(stored_shapes(&t), vec![shape(&[&a, &b])]);
     assert_eq!(answers(&db), expected);
 }
 
@@ -1018,6 +1106,14 @@ fn a_layout_reindex_keeps_the_columns_a_file_leaves_out() {
             .expect("append");
     }
     let files = stored_columns(&t);
+    assert!(files.len() >= REINDEX_WRITES, "the fixture wrote {files:?}");
+    for stored in &files {
+        assert_eq!(
+            stored,
+            &HashSet::from([filled.clone(), text.clone()]),
+            "each file leaves the indexed columns its rows do not set out"
+        );
+    }
 
     edit_superfiles(dir.path(), duplicate_vector_region_key);
     let t = db.open_table(REINDEX_TABLE).expect("reopen");

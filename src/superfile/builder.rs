@@ -10380,6 +10380,13 @@ mod tests {
     /// stored, ids from `first_id`, that sets `title` in every row and
     /// leaves `notes`, null in every row, out of its body.
     fn omitting_input(first_id: u64) -> Arc<SuperfileReader> {
+        notes_input(first_id, true)
+    }
+
+    /// [`omitting_input`]'s rows, the body leaving `notes` out
+    /// (`leaves_out`) or storing it null in every row, the shape a file
+    /// written before full-text columns were left out has.
+    fn notes_input(first_id: u64, leaves_out: bool) -> Arc<SuperfileReader> {
         let ids = || decimal128_ids(first_id..first_id + OMITTING_ROWS);
         let schema = Arc::new(Schema::new(vec![
             Field::new("doc_id", ids().data_type().clone(), false),
@@ -10391,8 +10398,11 @@ mod tests {
             "doc_id",
             vec![FtsConfig::new("title"), FtsConfig::new("notes")],
             vec![],
-        )
-        .storing_only(&HashSet::from(["title".to_string()]));
+        );
+        let opts = match leaves_out {
+            true => opts.storing_only(&HashSet::from(["title".to_string()])),
+            false => opts,
+        };
         let rows = OMITTING_ROWS as usize;
         let titles: Vec<String> = (0..rows).map(|r| format!("hello t{}", r % 7)).collect();
         let batch = RecordBatch::try_new(
@@ -10440,6 +10450,123 @@ mod tests {
         );
     }
 
+    /// Options for a merge of files shaped like `input` that re-analyzes
+    /// them: the output indexes a column its inputs do not, `late`, and its
+    /// body leaves that column out too, null in every row.
+    fn reanalyzing_options(input: &SuperfileReader) -> BuilderOptions {
+        let mut base = BuilderOptions::new_from_reader(input);
+        let mut fields: Vec<Arc<Field>> = base.schema.fields().iter().cloned().collect();
+        fields.push(Arc::new(Field::new("late", DataType::LargeUtf8, true)));
+        base.schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            base.schema.metadata().clone(),
+        ));
+        base.fts_columns.push(FtsConfig::new("late"));
+        base.body_omits.insert("late".to_string());
+        base
+    }
+
+    /// The BM25 scores of `query` over `column` in `file`, every row it
+    /// matches, highest first.
+    async fn scores(file: &SuperfileReader, column: &str, query: &str) -> Vec<f32> {
+        let rows = file.n_docs() as usize;
+        let mut scores: Vec<f32> = file
+            .fts()
+            .expect("fts reader")
+            .search(column, &[query], rows, BoolMode::Or)
+            .await
+            .expect("search")
+            .into_iter()
+            .map(|(_, score)| score)
+            .collect();
+        scores.sort_by(|a, b| b.total_cmp(a));
+        scores
+    }
+
+    /// Whether `file` reads `column` as null in every row: it leaves the
+    /// column out, or stores it null throughout.
+    fn reads_null_throughout(file: &SuperfileReader, column: &str) -> bool {
+        file.schema().field_with_name(column).is_err()
+            || file
+                .record_batches_of(None, None)
+                .expect("read the body")
+                .map(|batch| batch.expect("a batch"))
+                .all(|batch| {
+                    let values = batch.column_by_name(column).expect("the stored column");
+                    values.null_count() == values.len()
+                })
+    }
+
+    /// Files that leave `notes` out merge and score as their dense twin,
+    /// the same rows in files that store `notes` null in every row (the
+    /// shape a file written before full-text columns were left out has):
+    /// `notes` reads null in every row, each of its rows an empty document,
+    /// and `title` scores every row the same, file by file and merged.
+    #[tokio::test]
+    async fn files_that_leave_a_column_out_score_as_their_dense_twin() {
+        let (old, new) = (notes_input(0, false), notes_input(0, true));
+        assert!(old.schema().field_with_name("notes").is_ok(), "old shape");
+        assert!(new.schema().field_with_name("notes").is_err(), "new shape");
+        assert_eq!(
+            scores(&new, "title", "hello").await,
+            scores(&old, "title", "hello").await,
+            "one file of each shape scores alike"
+        );
+
+        // Each pair merges twice: carrying its postings, and re-analyzing
+        // its rows, which is where a body that leaves `notes` out reaches
+        // the index with no `notes` values at all.
+        let carried = |inputs: [Arc<SuperfileReader>; 2]| {
+            let (bytes, _) =
+                SuperfileBuilder::build_from_readers(&inputs.map(|input| (input, None)))
+                    .expect("merge");
+            SuperfileReader::open(Bytes::from(bytes)).expect("open merged")
+        };
+        let reanalyzed = |inputs: [Arc<SuperfileReader>; 2]| {
+            let base = reanalyzing_options(&inputs[0]);
+            assert_eq!(
+                base.fts_carry_of(&inputs[0]).expect("carry"),
+                FtsCarry::Reanalyze
+            );
+            let inputs = inputs.map(|input| (input, None));
+            let (bytes, _) = fts_merge(&inputs, Some(base), WINDOW_ROW_GROUP_ROWS[0]);
+            SuperfileReader::open(Bytes::from(bytes)).expect("open merged")
+        };
+        let rows = 2 * OMITTING_ROWS as usize;
+        let mut merges = Vec::new();
+        for (label, merge) in [
+            ("carried", &carried as &dyn Fn(_) -> SuperfileReader),
+            ("re-analyzed", &reanalyzed),
+        ] {
+            merges.push((
+                label,
+                merge([notes_input(0, true), notes_input(OMITTING_ROWS, true)]),
+                merge([notes_input(0, false), notes_input(OMITTING_ROWS, false)]),
+            ));
+        }
+        for (label, merged, twin) in merges {
+            assert_eq!(merged.n_docs(), rows as u64, "{label}");
+            assert!(reads_null_throughout(&merged, "notes"), "{label}");
+            let fts = merged.fts().expect("fts reader");
+            assert_eq!(
+                fts.read_doc_lengths(1).expect("notes lengths"),
+                vec![0; rows],
+                "{label}: every row of notes is an empty document"
+            );
+            for query in ["hello", "t3"] {
+                assert_eq!(
+                    scores(&merged, "title", query).await,
+                    scores(&twin, "title", query).await,
+                    "{label} {query}: BM25 scores as the dense twin"
+                );
+            }
+            assert!(
+                scores(&merged, "notes", "hello").await.is_empty(),
+                "{label}"
+            );
+        }
+    }
+
     /// A re-analyzing merge written a field at a time records each row of a
     /// column its inputs leave out as one empty document, as the merge
     /// writing every field at once does: the empty documents come with the
@@ -10450,17 +10577,7 @@ mod tests {
             (omitting_input(0), None),
             (omitting_input(OMITTING_ROWS), None),
         ];
-        // The output indexes a column its inputs do not, so it re-analyzes;
-        // its body leaves that column out too, null in every row.
-        let mut base = BuilderOptions::new_from_reader(&inputs[0].0);
-        let mut fields: Vec<Arc<Field>> = base.schema.fields().iter().cloned().collect();
-        fields.push(Arc::new(Field::new("late", DataType::LargeUtf8, true)));
-        base.schema = Arc::new(Schema::new_with_metadata(
-            fields,
-            base.schema.metadata().clone(),
-        ));
-        base.fts_columns.push(FtsConfig::new("late"));
-        base.body_omits.insert("late".to_string());
+        let base = reanalyzing_options(&inputs[0].0);
         assert_eq!(
             base.fts_carry_of(&inputs[0].0).expect("carry"),
             FtsCarry::Reanalyze

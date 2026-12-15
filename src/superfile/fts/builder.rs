@@ -2414,11 +2414,16 @@ impl FtsBuilder {
             return Err(failed_builder());
         }
         let col = &mut self.columns[col_idx];
-        debug_assert_eq!(
-            first_doc as usize,
-            col.doc_lengths.len(),
-            "FtsBuilder::add_null_docs: doc ids must continue this column's"
-        );
+        // A first id behind the column's would shrink its lengths and drop
+        // documents already indexed; one ahead would leave a gap no
+        // document fills. Either is a caller bug the blob must not keep.
+        if first_doc as usize != col.doc_lengths.len() {
+            return Err(BuildError::Io(Error::other(format!(
+                "null documents of column {column_id} start at {first_doc}, \
+                 but the column holds {} documents",
+                col.doc_lengths.len()
+            ))));
+        }
         let docs_now = first_doc.saturating_add(n_docs);
         col.doc_lengths
             .resize(docs_now as usize, stored_doc_length(0));
@@ -5721,6 +5726,26 @@ mod tests {
             b.finish().expect("finish")
         };
         assert_eq!(built(true), built(false));
+    }
+
+    /// Null documents that would not continue a column's ids are refused,
+    /// in a release build too: starting behind would drop documents
+    /// already indexed, and starting ahead would leave a gap.
+    #[test]
+    fn null_docs_that_do_not_continue_the_column_are_refused() {
+        const TEXT_DOCS: u32 = 3;
+        let mut b = two_column_builder();
+        for d in 0..TEXT_DOCS {
+            b.add_doc(0, d, &format!("alpha t{d}")).expect("add");
+        }
+        for first in [TEXT_DOCS - 1, TEXT_DOCS + 1] {
+            assert!(
+                b.add_null_docs(0, first, TEXT_DOCS).is_err(),
+                "null documents from {first} after {TEXT_DOCS} indexed"
+            );
+        }
+        b.add_null_docs(0, TEXT_DOCS, TEXT_DOCS)
+            .expect("null documents that continue the column");
     }
 
     /// A lane with no budget to ask that outgrows its threshold fails the

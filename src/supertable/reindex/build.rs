@@ -272,10 +272,14 @@ mod tests {
     use crate::{
         superfile::{
             builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
+            fts::reader::BoolMode,
             reader::SuperfileReader,
             vector::layout::VectorLayout,
         },
-        supertable::manifest::{ScalarStats, SuperfileUri},
+        supertable::{
+            manifest::{ScalarStats, SuperfileUri},
+            schema::{LegacyNames, PhysicalSchema, TableSchema, map::FileSchemaMap},
+        },
         test_helpers::{
             decimal128_id_field, decimal128_ids, default_vector_config, distinct_unit_vectors,
         },
@@ -296,6 +300,14 @@ mod tests {
     /// the reindex job's: the table's columns, with only the column holding
     /// a value populated.
     fn all_null_fts_source(stored_in_body: bool) -> (Arc<SuperfileReader>, BuilderOptions) {
+        all_null_fts_source_from(0, stored_in_body)
+    }
+
+    /// [`all_null_fts_source`] with ids from `first_id`.
+    fn all_null_fts_source_from(
+        first_id: u64,
+        stored_in_body: bool,
+    ) -> (Arc<SuperfileReader>, BuilderOptions) {
         let schema = Arc::new(Schema::new(vec![
             decimal128_id_field("doc_id"),
             Field::new("title", DataType::LargeUtf8, false),
@@ -314,7 +326,7 @@ mod tests {
             Arc::clone(&schema),
             vec![
                 Arc::new(decimal128_ids(
-                    (0..NULL_COLUMN_ROWS as u64).collect::<Vec<_>>(),
+                    (first_id..first_id + NULL_COLUMN_ROWS as u64).collect::<Vec<_>>(),
                 )),
                 Arc::new(LargeStringArray::from(vec!["hello"; NULL_COLUMN_ROWS])),
                 Arc::new(LargeStringArray::from(vec![None::<&str>; NULL_COLUMN_ROWS])),
@@ -380,6 +392,213 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A source like [`all_null_fts_source`]'s left-out shape, but written
+    /// when `empty` had no full-text index: its body leaves the column out
+    /// and its index holds no postings for it.
+    fn unindexed_null_source() -> Arc<SuperfileReader> {
+        let schema = Arc::new(Schema::new(vec![
+            decimal128_id_field("doc_id"),
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("empty", DataType::LargeUtf8, true),
+        ]));
+        let opts = BuilderOptions::new(
+            Arc::clone(&schema),
+            "doc_id",
+            vec![FtsConfig::new("title")],
+            vec![],
+        )
+        .storing_only(&HashSet::from([String::from("title")]));
+        // `empty` has no index and no value, so the builder takes the rows
+        // without it.
+        let stored = Arc::clone(&opts.schema);
+        let mut builder = SuperfileBuilder::new(opts).expect("source builder");
+        let batch = RecordBatch::try_new(
+            stored,
+            vec![
+                Arc::new(decimal128_ids(
+                    (0..NULL_COLUMN_ROWS as u64).collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(vec!["hello"; NULL_COLUMN_ROWS])),
+            ],
+        )
+        .expect("batch matches the schema");
+        builder.add_batch(&batch, &[]).expect("add");
+        Arc::new(
+            SuperfileReader::open(Bytes::from(builder.finish().expect("finish")))
+                .expect("open the source"),
+        )
+    }
+
+    /// Whether a reindex of `source` into a table `base` describes takes
+    /// the carrying build rather than the merge: the decision a job makes,
+    /// with the input read through its map to the table's columns.
+    fn carries(source: &Arc<SuperfileReader>, base: BuilderOptions) -> bool {
+        let (inputs, legacy) = table_inputs(&[source], &base);
+        let entries = [entry_for(source)];
+        let superseded = [BTreeSet::new()];
+        let merge = MergeInputs {
+            inputs: &inputs,
+            entries: &entries,
+            term_heads: None,
+            superseded: &superseded,
+            builder_options: base,
+            legacy: &legacy,
+        };
+        carry_body(&merge).is_some()
+    }
+
+    /// `sources` as a table compaction opens them, each read through its own
+    /// map to the columns of the table `base` describes, with the resolver
+    /// the maps were built with.
+    fn table_inputs(
+        sources: &[&Arc<SuperfileReader>],
+        base: &BuilderOptions,
+    ) -> (Vec<MergeInput>, LegacyNames) {
+        let user = Schema::new(
+            base.schema
+                .fields()
+                .iter()
+                .filter(|f| f.name() != "doc_id")
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        let table = TableSchema::from_options(&user, &base.fts_columns, &[]);
+        let legacy = LegacyNames::new(Arc::new(table.clone()), "doc_id");
+        let inputs = sources
+            .iter()
+            .map(|source| MergeInput {
+                reader: Arc::clone(source),
+                deleted: None,
+                adapter: Some(FileSchemaMap::new(
+                    &table,
+                    "doc_id",
+                    &PhysicalSchema::of_reader(source, &legacy),
+                )),
+            })
+            .collect();
+        (inputs, legacy)
+    }
+
+    /// The BM25 scores of `query` over `column` in `file`, every row it
+    /// matches, highest first.
+    async fn scores(file: &SuperfileReader, column: &str, query: &str) -> Vec<f32> {
+        let rows = file.n_docs() as usize;
+        let mut scores: Vec<f32> = file
+            .fts()
+            .expect("fts reader")
+            .search(column, &[query], rows, BoolMode::Or)
+            .await
+            .expect("search")
+            .into_iter()
+            .map(|(_, score)| score)
+            .collect();
+        scores.sort_by(|a, b| b.total_cmp(a));
+        scores
+    }
+
+    /// A table compaction of a file that stores `empty` null in every row
+    /// (written before full-text columns were left out) with one that
+    /// leaves it out, in either order, answers as the compaction of two
+    /// files of the old shape (its dense twin): every row reads `empty`
+    /// null and is an empty document of it, and `title` scores alike.
+    #[tokio::test]
+    async fn a_compaction_of_old_and_new_shape_files_answers_as_its_dense_twin() {
+        let rows = 2 * NULL_COLUMN_ROWS;
+        let first = NULL_COLUMN_ROWS as u64;
+        let (old, base) = all_null_fts_source_from(0, true);
+        let (new, _) = all_null_fts_source_from(first, false);
+        let (old_later, _) = all_null_fts_source_from(first, true);
+        let (new_earlier, _) = all_null_fts_source_from(0, false);
+        let table = BuilderOptions::new(
+            Arc::clone(&base.schema),
+            "doc_id",
+            base.fts_columns.clone(),
+            vec![],
+        );
+        let compact = |sources: [&Arc<SuperfileReader>; 2]| {
+            let (inputs, legacy) = table_inputs(&sources, &table);
+            let entries = sources.map(|source| entry_for(source));
+            let superseded = [BTreeSet::new(), BTreeSet::new()];
+            let mut out = Vec::new();
+            CompactionMerge
+                .build(
+                    MergeInputs {
+                        inputs: &inputs,
+                        entries: &entries,
+                        term_heads: None,
+                        superseded: &superseded,
+                        builder_options: table.clone(),
+                        legacy: &legacy,
+                    },
+                    &mut out,
+                )
+                .expect("compact");
+            SuperfileReader::open(Bytes::from(out)).expect("open the compacted file")
+        };
+        let twin = compact([&old, &old_later]);
+        let twin_scores = scores(&twin, "title", "hello").await;
+        assert_eq!(twin_scores.len(), rows, "every row says hello");
+
+        for (label, sources) in [
+            ("old then new", [&old, &new]),
+            ("new then old", [&new_earlier, &old_later]),
+        ] {
+            let merged = compact(sources);
+            assert_eq!(merged.n_docs(), rows as u64, "{label}");
+            let fts = merged.fts().expect("the compacted full-text index");
+            assert_eq!(
+                fts.column_doc_lengths("empty")
+                    .expect("empty stays indexed"),
+                vec![0; rows],
+                "{label}: every row of empty is an empty document"
+            );
+            assert_eq!(
+                scores(&merged, "title", "hello").await,
+                twin_scores,
+                "{label}: BM25 scores as the dense twin"
+            );
+            let empty_values = merged
+                .record_batches_of(None, None)
+                .expect("read the body")
+                .map(|batch| batch.expect("a batch"))
+                .filter_map(|batch| batch.column_by_name("empty").cloned())
+                .map(|values| values.len() - values.null_count())
+                .sum::<usize>();
+            assert_eq!(empty_values, 0, "{label}: empty reads null in every row");
+        }
+    }
+
+    /// A body that leaves out a full-text column its index holds carries:
+    /// the column was null in every row, and its postings carry with the
+    /// rest. One whose index does not hold the column goes through the
+    /// merge, which builds the column's postings; a body that stores the
+    /// column carries as it always did.
+    #[test]
+    fn a_repair_carries_a_body_only_when_its_index_holds_what_it_leaves_out() {
+        let (left_out, base) = all_null_fts_source(false);
+        assert!(
+            left_out.schema().field_with_name("empty").is_err(),
+            "the body leaves empty out"
+        );
+        assert!(
+            carries(&left_out, base.clone()),
+            "the index holds empty, so the body carries"
+        );
+
+        let (stored, _) = all_null_fts_source(true);
+        assert!(carries(&stored, base.clone()), "a stored column carries");
+
+        let unindexed = unindexed_null_source();
+        assert!(
+            unindexed.schema().field_with_name("empty").is_err(),
+            "the body leaves empty out"
+        );
+        assert!(
+            !carries(&unindexed, base),
+            "the index holds no postings for empty, so the merge builds them"
+        );
     }
 
     /// A carrying build reports the manifest's row count as its own, so
