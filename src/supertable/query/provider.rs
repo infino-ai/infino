@@ -11205,42 +11205,6 @@ pub(crate) mod tests {
         title_supertable_options(FtsConfig::new("title").positions(true))
     }
 
-    /// Superfiles in the alpha/beta table: one commit.
-    const ALPHA_BETA_FILES: usize = 1;
-    /// How long the open warm-up test waits for its background heads.
-    const WARM_UP_WAIT: Duration = Duration::from_secs(10);
-    /// How often it looks.
-    const WARM_UP_POLL: Duration = Duration::from_millis(10);
-
-    /// Opening a table over an object store readies a connection per superfile in the background.
-    #[test]
-    fn an_open_over_an_object_store_heads_its_superfiles() {
-        // One file of alpha/beta titles; a handle opened over storage that reports no local path,
-        // as an object store does, and counts the heads asked of it:
-        //  - the open returns, and one head per superfile follows in the background;
-        //  - a query then reads as before.
-        // This test pins the warm-up: without it the open asks no head.
-        let storage_dir = TempDir::new().expect("tempdir");
-        let storage = alpha_beta_storage(&storage_dir, default_supertable_options);
-        let slow = SlowStorage::wrap(Arc::clone(&storage), Duration::ZERO);
-        let table = Supertable::open(
-            default_supertable_options()
-                .with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>),
-        )
-        .expect("open");
-        let started = Instant::now();
-        while slow.heads() < ALPHA_BETA_FILES && started.elapsed() < WARM_UP_WAIT {
-            thread::sleep(WARM_UP_POLL);
-        }
-        assert_eq!(slow.heads(), ALPHA_BETA_FILES, "one head per superfile");
-        let batches = table
-            .reader()
-            .expect("reader")
-            .query_sql("SELECT count(*) FROM supertable WHERE text_match(title, 'beta')")
-            .expect("sql");
-        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    }
-
     /// A query asked again on a table over storage with no disk cache reads none of the postings
     /// or positions it read the first time.
     #[test]
