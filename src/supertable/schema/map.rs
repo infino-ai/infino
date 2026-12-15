@@ -14,7 +14,7 @@
 //! the table's by name and type takes the identity path, which is how
 //! every file reads today.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{ArrowError, DataType, SchemaRef};
@@ -75,7 +75,18 @@ impl FileSchemaMap {
     /// ([`PhysicalSchema::resolved`]), so by the time a file is read here
     /// every column it holds is named by id.
     pub fn new(table: &TableSchema, id_column: &str, physical: &PhysicalSchema) -> Self {
-        let find = |id: FieldId| -> Option<PhysicalColumn> { physical.column_by_id(id).cloned() };
+        // One pass over the file's columns, so matching each table column
+        // is a lookup: a scan per column is time in the square of a wide
+        // table's width, paid on every file a statement opens. The first
+        // column with an id wins, as a scan would find it.
+        let mut by_id: HashMap<FieldId, &PhysicalColumn> =
+            HashMap::with_capacity(physical.columns().len());
+        for column in physical.columns() {
+            if let Some(id) = column.id {
+                by_id.entry(id).or_insert(column);
+            }
+        }
+        let find = |id: FieldId| -> Option<PhysicalColumn> { by_id.get(&id).map(|c| (*c).clone()) };
         let id_field = TableSchema::id_field(id_column);
         let mut columns = vec![Resolution {
             id: FieldId::ID_COLUMN,

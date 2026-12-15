@@ -90,7 +90,7 @@ use crate::{
             word_pattern::WordPattern,
         },
         held_buffer_bytes, held_table_bytes,
-        id_space::{Admitted, FtsDocId, RowId, row_bitmap},
+        id_space::{Admitted, FtsDocId, RowId, SetSpace, row_bitmap},
         ids::{self, PackedIds},
         load_watch::{LoadListener, LoadWatch},
         range::{BLOCK_VALUES, KeyKind, RangeDirectory, same_keys, signed_key},
@@ -1967,7 +1967,7 @@ impl SuperfileReader {
     /// by its signed value (integers, dates, timestamps) is judged, whose
     /// statistics compare as its keys do; `false` for any other, and whenever
     /// a row group's statistics are missing or carry no null count.
-    fn range_holds_every_row(
+    pub(crate) fn range_holds_every_row(
         &self,
         field: FieldId,
         data_type: &DataType,
@@ -3127,6 +3127,12 @@ impl SuperfileReader {
             .await?)
     }
 
+    /// Whether this superfile's text index numbers its documents in an order of its own, so a set
+    /// of its blob ids is not a set of its rows. `false` with no text index.
+    pub(crate) fn has_doc_map(&self) -> bool {
+        self.fts().is_some_and(FtsReader::has_doc_map)
+    }
+
     /// `set` as rows. A blob-id set goes through this superfile's doc-id map; a blob stored in
     /// row order has no map to read.
     pub(crate) async fn admitted_rows(
@@ -3260,11 +3266,14 @@ impl SuperfileReader {
         needles: &[&str],
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
+        space: SetSpace,
     ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts.contains_rows(column, needles, pool, budget).await?)
+        Ok(fts
+            .contains_rows(column, needles, pool, budget, space)
+            .await?)
     }
 
     /// For each of `patterns`, the rows of `column` holding a term the word
@@ -3276,11 +3285,12 @@ impl SuperfileReader {
         patterns: &[&WordPattern],
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
+        space: SetSpace,
     ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts.word_rows(column, patterns, pool, budget).await?)
+        Ok(fts.word_rows(column, patterns, pool, budget, space).await?)
     }
 
     /// For each of `fuzzy`, the rows of `column` holding a term with a word within its edits of
@@ -3292,11 +3302,12 @@ impl SuperfileReader {
         fuzzy: &[&FuzzyWord],
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
+        space: SetSpace,
     ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts.fuzzy_rows(column, fuzzy, pool, budget).await?)
+        Ok(fts.fuzzy_rows(column, fuzzy, pool, budget, space).await?)
     }
 
     /// For each of `terms`, the rows of `column` that hold the term as one
@@ -3309,16 +3320,18 @@ impl SuperfileReader {
         terms: &[&str],
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
+        space: SetSpace,
     ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts
-            .term_rows(column, analyzer, terms, prefetched, dict)
+            .term_rows(column, analyzer, terms, prefetched, dict, space)
             .await?)
     }
 
     /// See [`FtsReader::text_rows`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn text_rows(
         &self,
         column: &str,
@@ -3328,12 +3341,15 @@ impl SuperfileReader {
         mode: BoolMode,
         prefetched: Option<&FetchedTermMemo>,
         pool: Option<&ThreadPool>,
+        space: SetSpace,
     ) -> Result<(ContainsRows, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts
-            .text_rows(column, analyzer, words, phrases, mode, prefetched, pool)
+            .text_rows(
+                column, analyzer, words, phrases, mode, prefetched, pool, space,
+            )
             .await?)
     }
 

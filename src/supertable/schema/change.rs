@@ -22,7 +22,11 @@ use super::{
     error::SchemaError,
     types::{data_type_from_keys, type_keys},
 };
-use crate::superfile::{fts::analysis::check_chain, range::KeyKind};
+use crate::superfile::{
+    builder::{index_fits_a_string_list, is_string_list},
+    fts::analysis::check_chain,
+    range::KeyKind,
+};
 
 /// One change to the schema. Not public API: the write is the patch.
 #[derive(Debug, Clone, PartialEq)]
@@ -584,8 +588,8 @@ impl TableSchema {
                 let name = self.field_mut(*id)?.name.clone();
                 check_type_buildable(&name, to)?;
                 let field = self.field_mut(*id)?;
+                field.index = index_after_retype(field.index.take(), &field.data_type, to);
                 field.data_type = to.clone();
-                field.index = index_after_retype(field.index.take(), to);
             }
             SchemaChange::RewriteColumn { id, to } => {
                 let name = self.field_mut(*id)?.name.clone();
@@ -596,10 +600,10 @@ impl TableSchema {
                         column: field.name.clone(),
                     });
                 }
+                field.index = index_after_retype(field.index.take(), &field.data_type, to);
                 field.converting_from = Some(field.data_type.clone());
                 field.data_type = to.clone();
                 field.nullable = true;
-                field.index = index_after_retype(field.index.take(), to);
             }
             SchemaChange::SetNonNullable { id } => self.field_mut(*id)?.nullable = false,
             SchemaChange::SetNullable { id } => self.field_mut(*id)?.nullable = true,
@@ -635,6 +639,7 @@ impl TableSchema {
             return None;
         }
         next.schema_id += 1;
+        next.reindex();
         Some(next)
     }
 
@@ -712,17 +717,38 @@ fn check_index_fits(
     data_type: &DataType,
 ) -> Result<(), SchemaError> {
     match index {
-        ColumnIndex::Fts { .. }
-            if !matches!(
-                data_type,
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-            ) =>
+        ColumnIndex::Fts {
+            analyzer,
+            positions,
+            stored,
+            ..
+        } if is_string_list(data_type)
+            && !index_fits_a_string_list(*analyzer, *positions, *stored) =>
         {
             Err(SchemaError::InvalidIndex {
                 column: column.to_owned(),
-                reason: format!("a full-text index needs a string column, not `{data_type}`"),
+                reason: "a full-text index over a list of strings takes the keyword \
+                         analyzer, stored and without positions"
+                    .to_owned(),
             })
         }
+        ColumnIndex::Fts { .. }
+            if !is_string_list(data_type)
+                && !matches!(
+                    data_type,
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) =>
+        {
+            Err(SchemaError::InvalidIndex {
+                column: column.to_owned(),
+                reason: format!(
+                    "a full-text index needs a string column or a list of strings, not \
+                     `{data_type}`"
+                ),
+            })
+        }
+        // A list's index runs the same analysis chain a string's does, so
+        // it is checked the same way: `keyword` takes no stopwords or stemmer.
         ColumnIndex::Fts {
             analyzer,
             stopwords,
@@ -748,22 +774,38 @@ fn check_index_fits(
     }
 }
 
-/// The index a column keeps after its type changes to `to`: a full-text
-/// index survives a string-to-string change, a range index a change to
-/// another type it keys, nothing else does. A superfile written under the
-/// old type keeps the region it was built with; a range over it is served
-/// from that region only where the region keys values the way the new type
-/// does, and scans otherwise.
-fn index_after_retype(index: Option<ColumnIndex>, to: &DataType) -> Option<ColumnIndex> {
+/// The index a column keeps after its type changes from `from` to `to`: a
+/// full-text index across strings, a list's index into a list of strings, a
+/// range index into another type it keys. Old superfiles keep the region
+/// they were built with; a range scans where it keys values differently.
+///
+/// A string's `keyword` index follows it into a list: an old string reads
+/// as a one-element list, so its whole-string term is the row's one value.
+/// A list into a string loses its index: the string reads the whole list,
+/// which no single term equals.
+fn index_after_retype(
+    index: Option<ColumnIndex>,
+    from: &DataType,
+    to: &DataType,
+) -> Option<ColumnIndex> {
     match index {
         Some(ColumnIndex::Fts { .. })
-            if matches!(
-                to,
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-            ) =>
+            if !is_string_list(from)
+                && matches!(
+                    to,
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) =>
         {
             index
         }
+        // A list keeps its index only as a list of strings: an index a
+        // string column held may take positions or another analyzer.
+        Some(ColumnIndex::Fts {
+            analyzer,
+            positions,
+            stored,
+            ..
+        }) if is_string_list(to) && index_fits_a_string_list(analyzer, positions, stored) => index,
         Some(ColumnIndex::Range) if KeyKind::of(to).is_some() => index,
         _ => None,
     }
@@ -771,10 +813,15 @@ fn index_after_retype(index: Option<ColumnIndex>, to: &DataType) -> Option<Colum
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use arrow_schema::{Field, Schema, TimeUnit};
 
     use super::*;
-    use crate::superfile::{builder::FtsConfig, fts::analysis::Stopwords};
+    use crate::superfile::{
+        builder::FtsConfig,
+        fts::analysis::{Analyzer, Stopwords},
+    };
 
     /// The name index follows every change that moves a name, or a lookup
     /// answers for a column that is no longer there. It is derived state,
@@ -1200,6 +1247,113 @@ mod tests {
             .expect("apply");
         assert_eq!(widened.fields()[1].data_type, DataType::Float64);
         assert!(widened.fields()[1].converting_from.is_none());
+    }
+
+    /// A string column's `keyword` index, stored and without positions,
+    /// holds each value as one term, as a list of strings holds each of its
+    /// values: it follows the column into a list. An index under another
+    /// analyzer, or with positions, does not fit a list and is dropped, and
+    /// is refused on a list column added with it. A list retyped back to a
+    /// string loses its index: its files hold each value as its own term.
+    #[test]
+    fn a_keyword_index_follows_a_string_into_a_list_and_not_back() {
+        let list = DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
+        let t = TableSchema::from_options(
+            &Schema::new(vec![
+                Field::new("tags", DataType::Utf8, true),
+                Field::new("text", DataType::Utf8, true),
+                Field::new("phrases", DataType::Utf8, true),
+            ]),
+            &[
+                FtsConfig::new("tags").analyzer(Analyzer::Keyword),
+                FtsConfig::new("text"),
+                FtsConfig::new("phrases")
+                    .analyzer(Analyzer::Keyword)
+                    .positions(true),
+            ],
+            &[],
+        );
+        let retyped = |t: &TableSchema, name: &str, to: &DataType| -> TableSchema {
+            let patch = SchemaPatch {
+                fields: vec![add(name, to.clone())],
+                max_fields: None,
+                max_depth: None,
+            };
+            t.apply(&merge(t, &patch, ctx(false)).expect("merge"))
+                .expect("apply")
+        };
+        let index_of = |t: &TableSchema, name: &str| {
+            t.field_named(name)
+                .expect("the column is there")
+                .index
+                .clone()
+        };
+
+        let listed = retyped(&t, "tags", &list);
+        assert_eq!(
+            index_of(&listed, "tags"),
+            index_of(&t, "tags"),
+            "a keyword index, stored and without positions, fits a list"
+        );
+        let list_table = TableSchema::from_options(
+            &Schema::new(vec![Field::new("tags", list.clone(), true)]),
+            &[FtsConfig::new("tags").analyzer(Analyzer::Keyword)],
+            &[],
+        );
+        let view_list = DataType::List(Arc::new(Field::new("item", DataType::Utf8View, true)));
+        assert_eq!(
+            index_of(&retyped(&list_table, "tags", &view_list), "tags"),
+            index_of(&list_table, "tags"),
+            "a keyword index, stored and without positions, survives a list-to-list change"
+        );
+        for name in ["text", "phrases"] {
+            assert!(
+                index_of(&t, name).is_some(),
+                "{name}: indexed to begin with"
+            );
+            assert!(
+                index_of(&retyped(&t, name, &list), name).is_none(),
+                "{name}: the index does not fit a list"
+            );
+        }
+
+        let back = retyped(&listed, "tags", &DataType::Utf8);
+        assert_eq!(
+            back.field_named("tags").expect("tags").data_type,
+            DataType::Utf8
+        );
+        assert!(
+            index_of(&back, "tags").is_none(),
+            "a list retyped to a string loses its index"
+        );
+
+        let standard_list = t.apply(&[SchemaChange::AddColumn {
+            name: "labels".into(),
+            data_type: list.clone(),
+            nullable: true,
+            index: index_of(&t, "text"),
+            metadata: BTreeMap::new(),
+        }]);
+        assert!(
+            matches!(standard_list, Err(SchemaError::InvalidIndex { column, .. }) if column == "labels"),
+            "a list column takes no standard index"
+        );
+
+        let mut stopped = index_of(&t, "tags");
+        if let Some(ColumnIndex::Fts { stopwords, .. }) = &mut stopped {
+            *stopwords = Stopwords::English;
+        }
+        let stopped_list = t.apply(&[SchemaChange::AddColumn {
+            name: "labels".into(),
+            data_type: list.clone(),
+            nullable: true,
+            index: stopped,
+            metadata: BTreeMap::new(),
+        }]);
+        assert!(
+            matches!(stopped_list, Err(SchemaError::InvalidIndex { column, .. }) if column == "labels"),
+            "a list's keyword index takes no stopwords, as a string's does not"
+        );
     }
 
     #[test]

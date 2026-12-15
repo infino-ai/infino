@@ -49,11 +49,26 @@
 //! the writer reads each sidecar it stamps right after the commit that
 //! stamped it ([`SidecarCache::capture`]). An update lands its bits before
 //! the commit that publishes its replacement rows; until that commit every
-//! read takes them out ([`SidecarStore::landing`]).
+//! read takes them out ([`SidecarStore::landing`]), and after it a read of
+//! an older seq still does ([`SidecarStore::released`]).
 //!
 //! Both hold within one process. A process that did not land an update
 //! reads its bits from storage like any other, and a process restarted
 //! between an update's landing and its publish no longer knows the bits.
+//! Such a read misses the old rows until the commit that publishes their
+//! replacements: zero hits for them, not two. That window is the update's
+//! own land-to-append time, or, when the writer crashed in it, until a
+//! recovery sweep publishes the update (a handle runs one when it first
+//! loads the table's statistics, and takes a WAL over once its writer's
+//! lease has lapsed).
+//!
+//! A reader pinned to a seq the cache no longer keeps (more than
+//! [`VERSIONS_KEPT`] stamps ago, or one whose post-commit read failed)
+//! reads the newest sidecar from storage, as an unpinned read does. The
+//! bits of the last [`VERSIONS_KEPT`] updates this process published in the
+//! superfile are still taken out; past those, or for an update another
+//! process drove, it can miss a row whose replacement its snapshot does not
+//! hold.
 //!
 //! ## Seal freshness
 //!
@@ -179,13 +194,15 @@ pub struct SidecarStore {
     wal_store: WalStore,
     /// Sidecar reads a [`SidecarCache::prefetch`] keeps in flight.
     prefetch_limit: usize,
-    /// Bits an update in this process has landed and not yet published,
-    /// per superfile, by the update's WAL id. A sidecar read from storage
-    /// is the newest, so it holds these bits before the commit that
-    /// publishes the update's replacement rows; the cache takes them out
-    /// of every read until that commit, so no reader loses a row whose
-    /// replacement it cannot see yet.
-    unpublished: DashMap<Uuid, Vec<(i128, RoaringBitmap)>>,
+    /// Bits updates in this process have landed, per superfile. A sidecar
+    /// read from storage is the newest, so it holds these bits before the
+    /// commit that publishes an update's replacement rows, and still holds
+    /// them for a reader pinned to a manifest older than that commit; the
+    /// cache takes them out of every read of a seq older than that
+    /// commit's, so no reader loses a row whose replacement it cannot see.
+    /// A published update's bits stay after its release, at most
+    /// [`VERSIONS_KEPT`] updates per superfile, like the bitmap versions.
+    update_bits: DashMap<Uuid, Vec<HeldBits>>,
 }
 
 /// One cached entry. `etag` is the storage-layer etag returned
@@ -214,6 +231,19 @@ struct CachedSidecar {
     /// The bitmap as of each recent seq, oldest first, at most
     /// [`VERSIONS_KEPT`]: what a reader pinned to an older manifest reads.
     versions: Vec<(u64, Arc<RoaringBitmap>)>,
+}
+
+/// One update's landed bits in one superfile (see
+/// [`SidecarStore::update_bits`]).
+#[derive(Debug)]
+struct HeldBits {
+    /// The update's WAL id.
+    op: i128,
+    bits: RoaringBitmap,
+    /// The superfile's tombstone seq in the commit that published the
+    /// update, once that commit is in: a read of this seq or a later one
+    /// keeps the bits, an older one takes them out. `None` until then.
+    published_at: Option<u64>,
 }
 
 impl CachedSidecar {
@@ -249,46 +279,102 @@ impl SidecarStore {
     /// knows to take them out.
     pub fn landing(&self, op: i128, superfile_id: Uuid, locals: &[u32]) {
         let bits: RoaringBitmap = locals.iter().copied().collect();
-        let mut held = self.unpublished.entry(superfile_id).or_default();
-        match held.iter_mut().find(|(o, _)| *o == op) {
-            Some((_, have)) => *have |= bits,
-            None => held.push((op, bits)),
+        let mut held = self.update_bits.entry(superfile_id).or_default();
+        match held.iter_mut().find(|h| h.op == op) {
+            Some(have) => have.bits |= bits,
+            None => held.push(HeldBits {
+                op,
+                bits,
+                published_at: None,
+            }),
         }
     }
 
     /// The write [`Self::landing`] announced for `op` in `superfile_id`
     /// did not land (the sidecar was sealed): stop taking its bits out.
     pub fn not_landed(&self, op: i128, superfile_id: Uuid) {
-        if let Some(mut held) = self.unpublished.get_mut(&superfile_id) {
-            held.retain(|(o, _)| *o != op);
+        if let Some(mut held) = self.update_bits.get_mut(&superfile_id) {
+            held.retain(|h| h.op != op);
         }
-        self.unpublished
+        self.update_bits
             .remove_if(&superfile_id, |_, held| held.is_empty());
     }
 
-    /// Stop taking update `op`'s bits out of reads. Either the commit
-    /// publishing its replacement rows and tombstone stamps is in the
-    /// manifest, so its bits read as deletes now; or this process stopped
-    /// driving it (a step failed), and whoever finishes it (a retry or a
-    /// recovery sweep, here or in another process) publishes it later. Held
-    /// past that point, the bits would hide every later delete of those rows
-    /// here for as long as the process lives, since only a publish in this
-    /// process would clear them; released, this process reads the update's
-    /// rows as any other process does until it is published.
+    /// This process is done driving update `op`. If the commit publishing
+    /// its replacement rows and tombstone stamps is in ([`Self::published`]),
+    /// its bits read as deletes at that commit's seq and later, and are
+    /// still taken out of a read of an older seq: a reader pinned before
+    /// the commit that first reads the superfile now reads it from storage,
+    /// bits and all, and would otherwise lose the row. Otherwise this
+    /// process stopped driving it (a step failed), whoever finishes it (a
+    /// retry or a recovery sweep, here or in another process) publishes it
+    /// later, and its bits stop being taken out: held, they would hide every
+    /// later delete of those rows here for as long as the process lives,
+    /// since only a publish in this process would clear them.
     pub fn released(&self, op: i128) {
-        for mut held in self.unpublished.iter_mut() {
-            held.retain(|(o, _)| *o != op);
+        for mut held in self.update_bits.iter_mut() {
+            held.retain(|h| h.op != op || h.published_at.is_some());
         }
-        self.unpublished.retain(|_, held| !held.is_empty());
+        self.update_bits.retain(|_, held| !held.is_empty());
     }
 
-    /// `bitmap` read from storage for `superfile_id`, less the bits
-    /// updates have landed there and not yet published.
-    fn without_unpublished(&self, superfile_id: Uuid, bitmap: RoaringBitmap) -> RoaringBitmap {
-        match self.unpublished.get(&superfile_id) {
-            Some(held) => held.iter().fold(bitmap, |b, (_, bits)| b - bits),
-            None => bitmap,
+    /// The commit publishing update `op` is in `manifest`: from here on a
+    /// read of each superfile it stamped, at that stamp's seq or later,
+    /// keeps the update's bits, while a reader pinned to an older manifest
+    /// still has them taken out. Called before `manifest` becomes this
+    /// process's current one, so no read at the new seq caches a bitmap
+    /// missing the bits. A superfile the commit did not stamp has left the
+    /// table with its rows, so its bits stop being held.
+    pub fn published(&self, op: i128, manifest: &ManifestSnapshot) {
+        let seqs = manifest.get_tombstone_seqs();
+        for mut held in self.update_bits.iter_mut() {
+            let seq = seqs.and_then(|seqs| seqs.get(held.key()).copied());
+            match seq {
+                Some(seq) => held
+                    .iter_mut()
+                    .filter(|h| h.op == op)
+                    .for_each(|h| h.published_at = Some(seq)),
+                None => held.retain(|h| h.op != op),
+            }
+            // Keep the newest published updates, like the bitmap versions:
+            // a reader pinned further back reads newer tombstones once.
+            let published = held.iter().filter(|h| h.published_at.is_some()).count();
+            if published > VERSIONS_KEPT {
+                let mut ats: Vec<u64> = held.iter().filter_map(|h| h.published_at).collect();
+                ats.sort_unstable();
+                let floor = ats[published - VERSIONS_KEPT];
+                held.retain(|h| h.published_at.is_none_or(|at| at >= floor));
+            }
         }
+        self.update_bits.retain(|_, held| !held.is_empty());
+    }
+
+    /// `bitmap` read from storage for `superfile_id`, as of `seq`: less the
+    /// bits of each update in this process whose publishing commit is not
+    /// in a manifest naming `seq`, released or not. The flag says whether the result may be
+    /// cached as the bitmap of `seq`: not while an update holding bits here
+    /// is unpublished, since a refresh can make its commit current before
+    /// [`Self::published`] runs, and the bitmap would then stand for that
+    /// commit's seq without the bits.
+    fn without_update_bits(
+        &self,
+        superfile_id: Uuid,
+        seq: Option<u64>,
+        bitmap: RoaringBitmap,
+    ) -> (RoaringBitmap, bool) {
+        let Some(held) = self.update_bits.get(&superfile_id) else {
+            return (bitmap, true);
+        };
+        let mut cacheable = true;
+        let bitmap = held.iter().fold(bitmap, |b, h| match h.published_at {
+            Some(at) if seq.is_some_and(|seq| seq >= at) => b,
+            Some(_) => b - &h.bits,
+            None => {
+                cacheable = false;
+                b - &h.bits
+            }
+        });
+        (bitmap, cacheable)
     }
 }
 
@@ -322,7 +408,7 @@ impl SidecarCache {
                 empty_bitmap: Arc::new(RoaringBitmap::new()),
                 wal_store,
                 prefetch_limit: prefetch_limit.max(1),
-                unpublished: DashMap::new(),
+                update_bits: DashMap::new(),
             }),
             pinned: None,
         }
@@ -593,11 +679,14 @@ impl SidecarCache {
             .await;
         for (id, expected, result) in results {
             let (bitmap, seal, etag) = match result {
-                Ok(Some((sidecar, etag))) => (
-                    Arc::new(self.without_unpublished(id, sidecar.bitmap)),
-                    sidecar.seal,
-                    Some(etag),
-                ),
+                Ok(Some((sidecar, etag))) => {
+                    let (bitmap, cacheable) =
+                        self.without_update_bits(id, expected, sidecar.bitmap);
+                    if !cacheable {
+                        continue;
+                    }
+                    (Arc::new(bitmap), sidecar.seal, Some(etag))
+                }
                 Ok(None) => {
                     self.record_absent(id, expected, now);
                     continue;
@@ -737,11 +826,15 @@ impl SidecarCache {
             bridge_sync_to_async(async move { wal_store.get_tombstones(superfile_id).await });
 
         let (bitmap, seal, etag) = match result {
-            Ok(Some((sidecar, etag))) => (
-                Arc::new(self.without_unpublished(superfile_id, sidecar.bitmap)),
-                sidecar.seal,
-                Some(etag),
-            ),
+            Ok(Some((sidecar, etag))) => {
+                let (bitmap, cacheable) =
+                    self.without_update_bits(superfile_id, expected_seq, sidecar.bitmap);
+                let bitmap = Arc::new(bitmap);
+                if !cacheable {
+                    return Ok((bitmap, sidecar.seal));
+                }
+                (bitmap, sidecar.seal, Some(etag))
+            }
             Ok(None) => (Arc::clone(&self.empty_bitmap), None, None),
             Err(e) => {
                 return Err(SidecarCacheError::RefreshFailed {

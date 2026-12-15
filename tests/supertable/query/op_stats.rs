@@ -1738,7 +1738,11 @@ fn a_rejected_projection_does_no_search_work() {
 /// Measured as a DELTA against a warmed native query, because the
 /// transposed-code cache legitimately pins bytes for its reader's
 /// lifetime (`TransposedCluster::_reservation`) — this asserts only that
-/// building the placement memo adds nothing permanent on top.
+/// building the placement memo adds nothing permanent on top. The table
+/// has storage and no disk cache, so it keeps the readers its queries open
+/// and charges them by what the queries loaded into them, which the budget
+/// can take back; the projection loads more into them, so the delta is
+/// taken apart from what the kept readers hold.
 #[test]
 fn placement_memo_releases_its_budget_bytes() {
     let dir = TempDir::new().expect("tempdir");
@@ -1763,7 +1767,8 @@ fn placement_memo_releases_its_budget_bytes() {
     // so the only new resident state below is the placement memo.
     search(None);
     search(None);
-    let warmed = budget.used_bytes();
+    let kept = || st.options().kept_reader_bytes();
+    let warmed = budget.used_bytes() - kept();
     assert!(
         budget.peak() > 0,
         "the query must have exercised the budget at all"
@@ -1773,12 +1778,13 @@ fn placement_memo_releases_its_budget_bytes() {
     // drained (gapped) superfiles — this is what builds the memo.
     search(Some(&["title"]));
 
+    let used = budget.used_bytes();
     assert_eq!(
-        budget.used_bytes(),
+        used - kept(),
         warmed,
         "building the placement memo must leave no reserved bytes behind; \
-         {} held beyond the warmed baseline",
-        budget.used_bytes().saturating_sub(warmed)
+         {used} used, {} of it in kept readers, against {warmed} before",
+        kept()
     );
 
     // Liveness: mandatory work still reserves after the memo is warm.

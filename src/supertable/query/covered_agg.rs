@@ -109,7 +109,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::{
-    superfile::fts::tokenize::KEYWORD_TOKENIZER,
+    superfile::{builder::is_string_list, fts::analysis::Analyzer},
     supertable::{
         error::QueryError,
         manifest::{
@@ -130,7 +130,7 @@ use crate::{
             time_buckets::{TIME_BUCKET, TIME_BUCKET_COUNT, TimeBuckets, Truncation},
             value_count_carry::{counts_of, counts_without, take_off},
         },
-        schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
+        schema::{ColumnIndex, DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldDef, FieldId},
     },
 };
 
@@ -483,22 +483,39 @@ async fn term_counts_wanted(provider: &SupertableProvider, column: &str) -> bool
         && term_counts_worth_reading(provider.manifest(), column).await
 }
 
-/// Whether `column` is indexed by the `keyword` analyzer, which holds each
-/// whole value as one term.
+/// Whether `column` holds each row's whole value as its one term (see
+/// [`one_term_per_row`]).
 pub(crate) fn is_keyword_column(manifest: &ManifestSnapshot, column: &str) -> bool {
     manifest
-        .try_fts_tokenizer_for(column)
-        .is_some_and(|tokenizer| tokenizer.name() == KEYWORD_TOKENIZER)
+        .table_schema()
+        .field_named(column)
+        .is_some_and(one_term_per_row)
 }
 
-/// The `keyword` columns of `manifest`'s table.
+/// The columns of `manifest`'s table that hold each row's whole value as its
+/// one term, in one pass: this runs on every statement, and looking each
+/// column up by name costs time in the square of a wide table's columns.
 fn keyword_columns(manifest: &ManifestSnapshot) -> Vec<String> {
     manifest
-        .fts_configs()
+        .table_schema()
+        .fields()
         .iter()
-        .filter(|config| is_keyword_column(manifest, &config.column))
-        .map(|config| config.column.clone())
+        .filter(|field| one_term_per_row(field))
+        .map(|field| field.name.clone())
         .collect()
+}
+
+/// Whether `field`'s index holds each row's whole value as its one term: a
+/// `keyword` index over a string. A list's row holds several terms or none,
+/// so its terms do not partition rows, and a group key is the whole list.
+fn one_term_per_row(field: &FieldDef) -> bool {
+    matches!(
+        field.index,
+        Some(ColumnIndex::Fts {
+            analyzer: Analyzer::Keyword,
+            ..
+        })
+    ) && !is_string_list(&field.data_type)
 }
 
 /// The one column `node` groups by, as the statement is written, before
@@ -2046,31 +2063,43 @@ fn rewrite_time_bucket_count(aggregate: &Aggregate) -> DfResult<Option<LogicalPl
     let Some(files) = manifest.complete_flat_superfiles() else {
         return Ok(None);
     };
+    // A file spanning buckets is split by the column's range index, when the table keeps one.
+    let range_indexed = manifest
+        .table_schema()
+        .range_column_types()
+        .get(&column.name)
+        .is_some_and(|(id, data_type)| *id == field_id && data_type == field.data_type());
     let mut counted: HashMap<Uuid, i64> = HashMap::new();
+    let mut spanned: HashMap<Uuid, Vec<i64>> = HashMap::new();
     let mut scanned: HashSet<Uuid> = HashSet::new();
     for entry in files {
-        match truncation.single_bucket(entry, field_id) {
-            Some(bucket) => {
-                counted.insert(entry.superfile_id, bucket);
-            }
-            None => {
-                scanned.insert(entry.superfile_id);
-            }
+        if let Some(bucket) = truncation.single_bucket(entry, field_id) {
+            counted.insert(entry.superfile_id, bucket);
+        } else if let Some(buckets) = range_indexed
+            .then(|| truncation.spans(entry, field_id))
+            .flatten()
+        {
+            spanned.insert(entry.superfile_id, buckets);
+        } else {
+            scanned.insert(entry.superfile_id);
         }
     }
-    if counted.is_empty() {
+    if counted.is_empty() && spanned.is_empty() {
         return Ok(None);
     }
     debug!(
         counted = counted.len(),
+        spanned = spanned.len(),
         scanned = scanned.len(),
         "time buckets counted from the index"
     );
     let bucket_type = aggregate.schema.field(0).data_type().clone();
-    let counted_ids: HashSet<Uuid> = counted.keys().copied().collect();
+    let counted_ids: HashSet<Uuid> = counted.keys().chain(spanned.keys()).copied().collect();
     let table = TimeBuckets::new(
         provider.restricted_to(counted_ids),
         counted,
+        spanned,
+        (column.name.clone(), field_id, field.data_type().clone()),
         truncation,
         scan.filters.clone(),
         bucket_type,

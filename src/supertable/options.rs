@@ -34,7 +34,8 @@
 //! from the schema + config:
 //!
 //! - `id_column` exists in schema and is `UInt64`.
-//! - Each FTS column exists in schema and is `LargeUtf8`.
+//! - Each FTS column exists in schema and fits its index: `LargeUtf8`, or
+//!   a list of strings under a stored `keyword` index without positions.
 //! - Each vector column exists in schema as
 //!   `FixedSizeList<Float32, dim>` with `list_size == dim`.
 //! - `dim` is in [16, 4096] (mirrors the superfile vector range).
@@ -83,7 +84,7 @@ use crate::{
     },
     superfile::{
         OpenOptions,
-        builder::{BuilderOptions, FtsConfig, VectorConfig},
+        builder::{BuilderOptions, FtsConfig, VectorConfig, fts_column_type_fits},
         vector::layout::VectorLayout,
     },
     supertable::{
@@ -98,6 +99,11 @@ use crate::{
         slow_vector_state::{CentroidSection, ResidentVectorIndex},
         wal::pipeline::DEFAULT_MAX_SEALED_RETRIES,
     },
+};
+#[cfg(test)]
+use crate::{
+    runtime_bridge::bridge_sync_to_async_send, superfile::SuperfileReader,
+    supertable::manifest::SuperfileEntry,
 };
 
 /// Sorted reverse index for one gapped user superfile (#556): `ids` ascending
@@ -400,7 +406,7 @@ impl Default for Consistency {
 /// shard workers all see the same instances without copying.
 pub struct SupertableOptions {
     /// User-declared Arrow schema. Contains every
-    /// `fts_columns[i].column` (LargeUtf8) and every
+    /// `fts_columns[i].column` (LargeUtf8, or a list of strings) and every
     /// `vector_columns[i].column` (FixedSizeList<Float32, dim>).
     /// Must NOT contain a field named [`Self::id_column`] — the
     /// supertable injects that column at append time.
@@ -868,7 +874,8 @@ impl SupertableOptions {
             return Err(BuildError::IdColumnReserved(id_column.clone()));
         }
 
-        // 2. Each FTS column must exist in schema and be LargeUtf8.
+        // 2. Each FTS column must exist in schema and fit its index
+        //    (see `fts_column_type_fits`).
         for fc in &fts_columns {
             check_user_column_name(&fc.column)?;
             let idx = schema
@@ -877,8 +884,8 @@ impl SupertableOptions {
                     column: fc.column.clone(),
                 })?;
             let f = schema.field(idx);
-            if f.data_type() != &DataType::LargeUtf8 {
-                return Err(BuildError::FtsColumnMustBeLargeUtf8 {
+            if !fts_column_type_fits(f.data_type(), fc) {
+                return Err(BuildError::FtsColumnTypeUnfit {
                     column: fc.column.clone(),
                     actual: format!("{:?}", f.data_type()),
                 });
@@ -1454,6 +1461,17 @@ impl SupertableOptions {
     }
 
     test_visible! {
+        /// The bytes this table's kept lazy readers hold against the
+        /// connection's budget: a table with storage and no disk cache keeps
+        /// the readers its queries open, weighed by what the queries loaded
+        /// into them. For tests that tell a query's other charges apart.
+        #[cfg(any(test, feature = "test-helpers"))]
+        fn kept_reader_bytes(&self) -> usize {
+            self.store.kept_lazy_bytes()
+        }
+    }
+
+    test_visible! {
         /// The connection memory budget these options carry. Exposed for
         /// integration tests that assert budget accounting (peak / denials)
         /// after a query, confirming the budget was wired to the query path.
@@ -1730,6 +1748,33 @@ fn check_user_column_name(name: &str) -> Result<(), BuildError> {
     Ok(())
 }
 
+/// A committed superfile's reader, for tests that inspect a file a table
+/// wrote: from the in-memory store when the file lives there (a table with
+/// no storage), else opened over the whole object read from storage.
+#[cfg(test)]
+impl SupertableOptions {
+    pub(crate) fn committed_superfile_reader(
+        &self,
+        entry: &SuperfileEntry,
+    ) -> Arc<SuperfileReader> {
+        if let Ok(reader) = self.store.reader(&entry.uri) {
+            return reader;
+        }
+        let storage = Arc::clone(
+            self.storage
+                .as_ref()
+                .expect("a file not in memory is in storage"),
+        );
+        let key = entry.storage_path();
+        let (bytes, _) = bridge_sync_to_async_send(async move { storage.get(&key).await })
+            .expect("read the superfile from storage");
+        Arc::new(
+            SuperfileReader::open_with(bytes, self.superfile_open_options())
+                .expect("open the superfile"),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{env, fs, sync::Arc};
@@ -1837,9 +1882,7 @@ mod tests {
         // `body` is Utf8 not LargeUtf8 — must reject.
         let s = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, false)]));
         let err = SupertableOptions::new(s, vec![fc("body")], vec![]).expect_err("expected error");
-        assert!(
-            matches!(err, BuildError::FtsColumnMustBeLargeUtf8 { column, .. } if column == "body")
-        );
+        assert!(matches!(err, BuildError::FtsColumnTypeUnfit { column, .. } if column == "body"));
     }
 
     /// A declared pair outside its valid ranges is refused before

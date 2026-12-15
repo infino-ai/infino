@@ -407,7 +407,8 @@ impl IndexSpec {
         Self::default()
     }
 
-    /// Mark `column` (a UTF-8 string column) as full-text indexed,
+    /// Mark `column` (a UTF-8 string column, or a list of strings under
+    /// `"keyword"`, stored and without positions) as full-text indexed,
     /// tokenized by `analyzer`: `"standard"` (the default), the
     /// Unicode-aware UAX #29 word tokenizer; `"keyword"`, which keeps
     /// each value as one whole term; `"pattern"`, which splits at every

@@ -5701,10 +5701,16 @@ pub(super) fn prepare_superfile_named(
 
     let bytes_for_storage = inner.options.storage.is_some().then(|| shard.bytes.clone());
     let cache_attached = inner.options.disk_cache.is_some() && inner.options.storage.is_some();
-    // `bytes_for_store` (in-memory tier) is gated only on cache attachment —
-    // a cache-attached producer keeps superfile bytes out of the unbounded
-    // in-memory store regardless of whether we pre-populate the disk cache.
-    let bytes_for_store = (!cache_attached).then(|| shard.bytes.clone());
+    // `bytes_for_store` (the in-memory tier) only for a table with no
+    // storage, where it is the superfile's one home. The in-memory store
+    // never evicts, and each superfile in it is its bytes and its parsed
+    // footer, which at thousands of columns is about a kilobyte per column:
+    // a writer that kept every superfile it committed there grew with
+    // commits x columns until it was dropped. A table with storage reads a
+    // superfile it committed as it reads one it did not: through the disk
+    // cache when one is attached, else through the storage tier's kept
+    // readers, which are bounded and charged to the connection's budget.
+    let bytes_for_store = inner.options.storage.is_none().then(|| shard.bytes.clone());
     // Warm-fill the disk cache when attached AND the producer opts in
     // (`prepopulate_cache_on_commit`, default true): commits are durable in
     // object storage first, then mirrored locally so maintenance/compaction
@@ -15224,7 +15230,44 @@ impl CommitListMetadata {
     /// Overlay stamped fields onto `base`. `ManifestSnapshot` is not
     /// `Clone`; start from an identity stamp (`with_drained_ranges` of the
     /// current ranges) then layer call-site fields.
+    ///
+    /// `tombstone_stamps` needs the complete persisted membership to filter
+    /// against, so it is applied by [`Self::apply_listed`] on the commit path;
+    /// this synchronous form is for metadata that carries none.
     pub(crate) fn apply(&self, base: &ManifestSnapshot) -> ManifestSnapshot {
+        debug_assert!(
+            self.tombstone_stamps.is_none(),
+            "tombstone stamps require loaded membership; use apply_listed"
+        );
+        self.apply_with_tombstone_listed(base, &BTreeSet::new())
+    }
+
+    /// [`Self::apply`] for a commit attempt whose base may be lazily opened.
+    /// The resident flat view of such a manifest can omit superfiles that
+    /// only its persisted parts list, so tombstone stamps are filtered against
+    /// the complete loaded membership instead. All other commit metadata is
+    /// applied exactly as [`Self::apply`] applies it.
+    pub(crate) async fn apply_listed(
+        &self,
+        base: &ManifestSnapshot,
+    ) -> Result<ManifestSnapshot, SupertableCommitError> {
+        let Some(stamps) = &self.tombstone_stamps else {
+            return Ok(self.apply_with_tombstone_listed(base, &BTreeSet::new()));
+        };
+        let listed: BTreeSet<Uuid> = base
+            .listed_of(stamps.iter().copied().collect())
+            .await
+            .map_err(|e| SupertableCommitError::ManifestError(ManifestError::ManifestLoadError(e)))?
+            .into_iter()
+            .collect();
+        Ok(self.apply_with_tombstone_listed(base, &listed))
+    }
+
+    fn apply_with_tombstone_listed(
+        &self,
+        base: &ManifestSnapshot,
+        listed: &BTreeSet<Uuid>,
+    ) -> ManifestSnapshot {
         let mut out = base.with_drained_ranges(base.get_drained_ranges());
         if let Some(strategy) = self.partition_strategy.clone() {
             out = out.with_partition_strategy(strategy);
@@ -15238,8 +15281,8 @@ impl CommitListMetadata {
         if let Some(additions) = &self.superseded_cells_additions {
             out = out.with_superseded_cells_added(additions);
         }
-        if let Some(stamps) = &self.tombstone_stamps {
-            out = out.with_tombstone_seqs_stamped(stamps, base.get_next_manifest_id());
+        if self.tombstone_stamps.is_some() {
+            out = out.with_tombstone_seqs_stamped(listed, base.get_next_manifest_id());
         }
         if let Some(additions) = &self.split_checks_additions {
             out = out.with_split_checks_added(additions);
@@ -15357,7 +15400,7 @@ async fn persist_commit_with_layer_async(
             let base = if list_metadata.is_empty() {
                 old
             } else {
-                Arc::new(list_metadata.apply(&old))
+                Arc::new(list_metadata.apply_listed(&old).await?)
             };
             let attempted_id = base.get_next_manifest_id();
             attempted_ids.push(attempted_id);
@@ -15514,6 +15557,11 @@ async fn published_by_earlier_attempt(
     Ok(Some(refreshed))
 }
 
+/// Persist a commit and make it this process's current manifest. `published`
+/// gets the committed manifest once it is durable and before this process
+/// reads it as current: what readers of the new manifest must find in place
+/// is set up there.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::supertable) fn persist_commit(
     inner: &SupertableInner,
     storage: Arc<dyn StorageProvider>,
@@ -15523,6 +15571,7 @@ pub(in crate::supertable) fn persist_commit(
     pending_storage_replaces: Vec<(String, Bytes)>,
     list_metadata: CommitListMetadata,
     term_contributions: Vec<TermContribution>,
+    published: impl FnOnce(&ManifestSnapshot),
 ) -> Result<(), SupertableCommitError> {
     let drive = persist_commit_async(
         inner,
@@ -15535,6 +15584,7 @@ pub(in crate::supertable) fn persist_commit(
         term_contributions,
     );
     let new_manifest = bridge_on_runtime(drive, &inner.query_runtime())?;
+    published(&new_manifest);
     inner.advance_manifest(new_manifest);
     inner.reconcile_tombstone_seqs();
     Ok(())
@@ -16275,12 +16325,16 @@ pub(in crate::supertable) async fn orphaned_id_floor(
 /// the list + pointer. OCC discipline matches [`persist_commit`]:
 /// reload on contention, jittered backoff, bounded by
 /// `max_commit_retries`.
+///
+/// Returns the seq the commit gave each superfile it stamped: the commit's
+/// own, which a later commit may already have moved past by the time the
+/// caller reads the current manifest.
 pub(in crate::supertable) async fn stamp_tombstone_seqs(
     inner: &SupertableInner,
     touched: &[Uuid],
-) -> Result<(), SupertableCommitError> {
+) -> Result<Vec<(Uuid, u64)>, SupertableCommitError> {
     let Some(storage) = inner.options.storage.clone() else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let max_retries = inner.options.max_commit_retries.max(1);
     let mut next_id_floor: u64 = 0;
@@ -16295,7 +16349,7 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
         };
         let Some(new_manifest) = old.with_tombstone_seqs_bumped(touched) else {
             // No persisted list ⇒ in-process-only ⇒ nothing to stamp.
-            return Ok(());
+            return Ok(Vec::new());
         };
         let attempted_id = new_manifest.get_manifest_id();
         let prev_etag = match get_current_manifest_etag(&storage, Arc::clone(&old)).await {
@@ -16316,10 +16370,11 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
             .await
         {
             Ok(()) => {
+                let stamped = stamped_seqs(&new_manifest, touched.iter().copied());
                 inner.note_superseded(&old, &new_manifest, &[]);
                 inner.advance_manifest(Arc::new(new_manifest));
                 inner.reconcile_tombstone_seqs();
-                return Ok(());
+                return Ok(stamped);
             }
             Err(SupertableCommitError::WriteContentionExhausted) if attempt + 1 < max_retries => {
                 next_id_floor = next_id_floor
@@ -16330,6 +16385,20 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
         }
     }
     Err(SupertableCommitError::WriteContentionExhausted)
+}
+
+/// The seq `manifest` names for each of `superfile_ids` that has one.
+pub(in crate::supertable) fn stamped_seqs(
+    manifest: &ManifestSnapshot,
+    superfile_ids: impl IntoIterator<Item = Uuid>,
+) -> Vec<(Uuid, u64)> {
+    let Some(seqs) = manifest.get_tombstone_seqs() else {
+        return Vec::new();
+    };
+    superfile_ids
+        .into_iter()
+        .filter_map(|id| seqs.get(&id).map(|&seq| (id, seq)))
+        .collect()
 }
 
 /// Storage path for a superfile's bytes. Lives under `data/`
@@ -16755,6 +16824,76 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    /// A table with storage and no disk cache keeps nothing whole of what it
+    /// committed once each commit is published, but the open latest part's
+    /// summaries section: no superfile in the in-memory store, which never
+    /// evicts, and no sealed part's section bytes. The latest part's section
+    /// stays resident because the next commit re-encodes it. Everything
+    /// reads back from storage, so every row and every statistic still
+    /// reads.
+    #[test]
+    fn a_writer_with_storage_and_no_cache_keeps_no_committed_bytes() {
+        /// One superfile per part, so each commit seals the part before it.
+        const SUPERFILES_PER_PART: u64 = 1;
+        /// Commits the test makes, one superfile each.
+        const COMMITS: usize = 3;
+
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let mut options = default_supertable_options().with_storage(Arc::clone(&storage));
+        options.target_superfiles_per_part = SUPERFILES_PER_PART;
+        let table = Supertable::create(options).expect("create");
+        let mut writer = table.writer().expect("writer");
+        for title in ["alpha", "beta", "gamma"] {
+            writer.append(&build_title_batch(&[title])).expect("append");
+            writer.commit().expect("commit");
+        }
+        assert_eq!(
+            writer.inner.options.store.resident_bytes(),
+            0,
+            "no committed superfile is kept in memory"
+        );
+        let manifest = writer.inner.manifest.load_full();
+        assert_eq!(
+            manifest.get_all_list_entries().len(),
+            COMMITS,
+            "each commit sealed the part before it"
+        );
+        let superfiles = manifest.get_all_superfiles();
+        assert_eq!(superfiles.len(), COMMITS);
+        for (index, entry) in superfiles.iter().enumerate() {
+            let ScalarStats::Section { section, .. } = &entry.scalar_stats else {
+                panic!("a committed superfile reads its statistics from a section");
+            };
+            if index + 1 == superfiles.len() {
+                assert!(
+                    section.held_bytes().is_some(),
+                    "the open latest part's section stays resident"
+                );
+            } else {
+                assert!(
+                    section.held_bytes().is_none(),
+                    "a sealed part's section is not held whole"
+                );
+            }
+            assert!(entry.scalar_stats.readable(), "its statistics read back");
+            assert!(!entry.scalar_stats.map().is_empty());
+        }
+        let counted = table
+            .reader()
+            .expect("reader")
+            .query_sql("SELECT COUNT(*) AS n FROM supertable")
+            .expect("count");
+        let n = counted[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .expect("a count")
+            .value(0);
+        assert_eq!(n, 3, "every committed row reads");
     }
 
     /// A commit that lands while a stamp builds its successor moves the
@@ -20083,11 +20222,7 @@ mod tests {
 
     fn committed_reader(st: &Supertable) -> (Arc<SuperfileEntry>, Arc<SuperfileReader>) {
         let entry = Arc::clone(&st.reader().expect("reader").manifest().superfiles[0]);
-        let reader = st
-            .options()
-            .store
-            .reader(&entry.uri)
-            .expect("committed superfile reader");
+        let reader = st.options().committed_superfile_reader(&entry);
         (entry, reader)
     }
 
@@ -25387,11 +25522,7 @@ supertable:
                 n_scored_docs: 1,
             })
         );
-        let fts = manifest
-            .options
-            .store
-            .reader(&rewritten.uri)
-            .expect("reader");
+        let fts = manifest.options.committed_superfile_reader(&rewritten);
         let declared = fts
             .fts()
             .expect("fts index")
