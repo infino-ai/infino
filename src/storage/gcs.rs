@@ -110,6 +110,10 @@ pub struct GcsStorageProvider {
     store: Arc<GoogleCloudStorage>,
     credential: Option<Arc<SwappableGcpCredential>>,
     meter: Arc<UsageMeter>,
+    /// How long this store's reads wait for their headers, which sets when a slow one is hedged
+    /// (see [`retry::HeaderLatency`]). One per store: a fast and a slow store in one process each
+    /// hedge at their own pace.
+    read_latency: Arc<retry::HeaderLatency>,
 }
 
 impl fmt::Debug for GcsStorageProvider {
@@ -184,6 +188,7 @@ impl GcsStorageProvider {
             store: Arc::new(store),
             credential,
             meter: UsageMeter::process_default(),
+            read_latency: Arc::new(retry::HeaderLatency::new()),
         })
     }
 
@@ -196,6 +201,7 @@ impl GcsStorageProvider {
             store: Arc::new(store),
             credential: None,
             meter: UsageMeter::process_default(),
+            read_latency: Arc::new(retry::HeaderLatency::new()),
         }
     }
 
@@ -316,10 +322,14 @@ impl StorageProvider for GcsStorageProvider {
     async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
         let path = self.path(uri)?;
         let tl = io_counters::timeline_start();
-        let out = retry::read_body(uri, retry::Hedging::reads(&self.meter), || async {
-            let result = self.store.get(&path).await.map_err(|e| translate(uri, e))?;
-            Ok(retry::Response::new(result, move |e| translate(uri, e)))
-        })
+        let out = retry::read_body(
+            uri,
+            retry::Hedging::reads(&self.meter, &self.read_latency),
+            || async {
+                let result = self.store.get(&path).await.map_err(|e| translate(uri, e))?;
+                Ok(retry::Response::new(result, move |e| translate(uri, e)))
+            },
+        )
         .await
         .map(|(bytes, meta)| (bytes, object_meta(meta)));
         if let Ok((b, _)) = &out {
@@ -342,14 +352,19 @@ impl StorageProvider for GcsStorageProvider {
         let requested = (range.start, range.end);
         let off = range.start;
         let tl = io_counters::timeline_start();
-        let out = retry::read_range(uri, range, retry::Hedging::reads(&self.meter), |r| async {
-            let result = self
-                .store
-                .get_opts(&path, GetOptions::new().with_range(Some(r)))
-                .await
-                .map_err(|e| translate(uri, e))?;
-            Ok(retry::Response::new(result, move |e| translate(uri, e)))
-        })
+        let out = retry::read_range(
+            uri,
+            range,
+            retry::Hedging::reads(&self.meter, &self.read_latency),
+            |r| async {
+                let result = self
+                    .store
+                    .get_opts(&path, GetOptions::new().with_range(Some(r)))
+                    .await
+                    .map_err(|e| translate(uri, e))?;
+                Ok(retry::Response::new(result, move |e| translate(uri, e)))
+            },
+        )
         .await;
         if let Ok(b) = &out {
             self.meter.record_get(uri, Some(requested), b.len() as u64);
@@ -371,18 +386,22 @@ impl StorageProvider for GcsStorageProvider {
         }
         let path = self.path(uri)?;
         let tl = io_counters::timeline_start();
-        let out = retry::read_body(uri, retry::Hedging::reads(&self.meter), || async {
-            let opts = GetOptions {
-                range: Some(GetRange::Suffix(len)),
-                ..Default::default()
-            };
-            let result = self
-                .store
-                .get_opts(&path, opts)
-                .await
-                .map_err(|e| translate(uri, e))?;
-            Ok(retry::Response::new(result, move |e| translate(uri, e)))
-        })
+        let out = retry::read_body(
+            uri,
+            retry::Hedging::reads(&self.meter, &self.read_latency),
+            || async {
+                let opts = GetOptions {
+                    range: Some(GetRange::Suffix(len)),
+                    ..Default::default()
+                };
+                let result = self
+                    .store
+                    .get_opts(&path, opts)
+                    .await
+                    .map_err(|e| translate(uri, e))?;
+                Ok(retry::Response::new(result, move |e| translate(uri, e)))
+            },
+        )
         .await
         .map(|(bytes, meta)| (bytes, meta.size));
         if let Ok((b, size)) = &out {

@@ -6358,6 +6358,237 @@ mod tests {
         );
     }
 
+    /// Rows in each file of the spanning time-bucket test.
+    const SPANNING_ROWS: i64 = 60;
+
+    /// A count by time bucket over a range-indexed timestamp splits a file whose rows span a few
+    /// buckets by the range index, and scans one with a NULL or too many buckets.
+    #[test]
+    fn a_count_by_time_bucket_splits_a_spanning_file_by_its_range_index() {
+        // One table, `ts` a range-indexed timestamp and `body` full-text, of files of
+        // SPANNING_ROWS rows evenly apart, `error` every third row:
+        //  - within minute 0; across minutes 1–2; across 3–5; across 6–7 with one NULL `ts`;
+        //    across 0–20;
+        //  - across 9–24 (MAX_SPANNED_BUCKETS) from a nanosecond before minute 10, its `error`
+        //    rows on buckets' last values; across 30–44 from minute 30, on buckets' first values;
+        //    across 50–66, one bucket too many;
+        //  - the last two minutes a timestamp holds, ending at `i64::MAX`.
+        // One `error` row is deleted in each of the two- and three-minute files.
+        //  - per minute and per hour, the counts equal the scan's over `ts + 0 seconds`;
+        //  - the plan counts from the index, scanning only the NULL file and the 21- and
+        //    17-minute ones.
+        // This test pins the split of a spanning file to the rows' own buckets, at their edges,
+        // deletes left out, and the most buckets a file may span.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs_spanning",
+                Arc::clone(&schema),
+                IndexSpec::new().fts("body").range("ts"),
+            )
+            .expect("create");
+        let files: [(i64, i64, Option<i64>); 9] = [
+            (0, SECOND_NANOS, None),
+            (MINUTE_NANOS + 50 * SECOND_NANOS, SECOND_NANOS, None),
+            (3 * MINUTE_NANOS + 40 * SECOND_NANOS, 2 * SECOND_NANOS, None),
+            (6 * MINUTE_NANOS + 30 * SECOND_NANOS, SECOND_NANOS, Some(4)),
+            (0, 20 * SECOND_NANOS, None),
+            (10 * MINUTE_NANOS - 1, 15 * SECOND_NANOS, None),
+            (30 * MINUTE_NANOS, 15 * SECOND_NANOS, None),
+            (50 * MINUTE_NANOS, 17 * SECOND_NANOS, None),
+            (
+                i64::MAX - (SPANNING_ROWS - 1) * SECOND_NANOS,
+                SECOND_NANOS,
+                None,
+            ),
+        ];
+        for (file, (start, step, null_at)) in files.into_iter().enumerate() {
+            let ts: Vec<Option<i64>> = (0..SPANNING_ROWS)
+                .map(|row| (Some(row) != null_at).then_some(start + row * step))
+                .collect();
+            let bodies: Vec<String> = (0..SPANNING_ROWS)
+                .map(|row| match row % 3 == 0 {
+                    true => format!("error f{file} r{row}"),
+                    false => format!("ok f{file} r{row}"),
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(TimestampNanosecondArray::from(ts)),
+                    Arc::new(LargeStringArray::from(
+                        bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        for deleted in ["error f1 r3", "error f1 r30", "error f2 r57"] {
+            table.delete(col("body").eq(lit(deleted))).expect("delete");
+        }
+        let rows = |sql: &str| -> Vec<String> {
+            conn.query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    let buckets = cast(batch.column(0), &DataType::Int64).expect("cast");
+                    let buckets = buckets.as_primitive::<Int64Type>().clone();
+                    let cnt = batch.column(1).as_primitive::<Int64Type>().clone();
+                    (0..batch.num_rows())
+                        .map(|i| format!("{}:{}", buckets.value(i), cnt.value(i)))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        for unit in ["minute", "hour"] {
+            let query = |ts: &str| {
+                format!(
+                    "SELECT date_trunc('{unit}', {ts}) AS bucket, count(*) AS cnt FROM \
+                     logs_spanning WHERE text_match(body, 'error') GROUP BY bucket ORDER BY bucket"
+                )
+            };
+            let sql = query("ts");
+            let want = rows(&query("ts + INTERVAL '0' SECOND"));
+            assert!(!want.is_empty(), "{sql}");
+            assert_eq!(rows(&sql), want, "{sql}");
+            let plan: String = conn
+                .query_sql(&format!("EXPLAIN {sql}"))
+                .expect("explain")
+                .iter()
+                .flat_map(|batch| {
+                    let lines = batch.column(1).as_string::<i32>();
+                    (0..lines.len())
+                        .map(|i| lines.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(plan.contains("__time_buckets"), "{sql}: {plan}");
+            if unit == "minute" {
+                assert!(
+                    plan.contains("scans 3 superfiles whose rows span buckets"),
+                    "{sql}: {plan}"
+                );
+            }
+        }
+    }
+
+    /// Files merged into the reordered spanning file, rows in each (together past the 4,096
+    /// documents a merge reorders above), and the time between rows.
+    const MERGED_SPANNING_FILES: i64 = 4;
+    const MERGED_SPANNING_ROWS: i64 = 1_100;
+    const MERGED_SPANNING_STEP_NANOS: i64 = SECOND_NANOS / 32;
+
+    /// A count by time bucket splits a merged file, whose documents are stored out of row order,
+    /// by the rows its range index holds in each bucket.
+    #[test]
+    fn a_count_by_time_bucket_splits_a_merged_file_in_rows() {
+        // One table, `ts` a range-indexed timestamp and `body` full-text, of
+        // MERGED_SPANNING_FILES appends of MERGED_SPANNING_ROWS rows, interleaved
+        // MERGED_SPANNING_STEP_NANOS apart, `error` on rows of differing lengths, then merged into one
+        // file across minutes 0–2 with nothing deleted.
+        //  - per minute, the counts equal the scan's over `ts + 0 seconds`;
+        //  - the plan splits the file from its index, scanning none.
+        // This test pins the split of a spanning file to its rows, not its blob ids.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs_merged",
+                Arc::clone(&schema),
+                IndexSpec::new().fts("body").range("ts"),
+            )
+            .expect("create");
+        for file in 0..MERGED_SPANNING_FILES {
+            let steps: Vec<i64> = (0..MERGED_SPANNING_ROWS)
+                .map(|row| row * MERGED_SPANNING_FILES + file)
+                .collect();
+            let ts: Vec<i64> = steps
+                .iter()
+                .map(|s| s * MERGED_SPANNING_STEP_NANOS)
+                .collect();
+            let bodies: Vec<String> = steps
+                .iter()
+                .map(|s| match (s % 5, s % 7) {
+                    (0, _) => format!("error s{s}"),
+                    (_, 0) => format!("error error and a longer line s{s}"),
+                    _ => format!("ok s{s}"),
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(TimestampNanosecondArray::from(ts)),
+                    Arc::new(LargeStringArray::from(
+                        bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        table
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        let files = conn
+            .open_table("logs_merged")
+            .expect("open")
+            .local_handle()
+            .reader()
+            .expect("reader")
+            .n_superfiles();
+        assert_eq!(files, 1, "the compaction merged every file");
+        let rows = |sql: &str| -> Vec<String> {
+            conn.query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    let buckets = cast(batch.column(0), &DataType::Int64).expect("cast");
+                    let buckets = buckets.as_primitive::<Int64Type>().clone();
+                    let cnt = batch.column(1).as_primitive::<Int64Type>().clone();
+                    (0..batch.num_rows())
+                        .map(|i| format!("{}:{}", buckets.value(i), cnt.value(i)))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let query = |ts: &str| {
+            format!(
+                "SELECT date_trunc('minute', {ts}) AS bucket, count(*) AS cnt FROM logs_merged \
+                 WHERE text_match(body, 'error') GROUP BY bucket ORDER BY bucket"
+            )
+        };
+        let sql = query("ts");
+        let want = rows(&query("ts + INTERVAL '0' SECOND"));
+        assert_eq!(want.len(), 3, "{sql}: {want:?}");
+        assert_eq!(rows(&sql), want, "{sql}");
+        let plan: String = conn
+            .query_sql(&format!("EXPLAIN {sql}"))
+            .expect("explain")
+            .iter()
+            .flat_map(|batch| {
+                let lines = batch.column(1).as_string::<i32>();
+                (0..lines.len())
+                    .map(|i| lines.value(i).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(plan.contains("__time_buckets"), "{sql}: {plan}");
+        assert!(!plan.contains("whose rows span buckets"), "{sql}: {plan}");
+    }
+
     /// Files in the every-row range test's tables, and rows in each.
     const EVERY_ROW_FILES: i64 = 3;
     const EVERY_ROW_ROWS: i64 = 50;
