@@ -13620,4 +13620,261 @@ pub(crate) mod tests {
         );
         assert!(even.iter().all(|s| s % 2 == 0), "{even:?}");
     }
+
+    /// Commits of the keyword table, a file each.
+    const KEYWORD_FILES: usize = 3;
+    /// Rows in each file of the keyword table.
+    const KEYWORD_FILE_ROWS: usize = 12;
+    /// The keyword column's values, a row each in turn, but for [`KEYWORD_ASKED_ROW`].
+    const KEYWORD_VALUES: [&str; 3] = ["info", "warn", "error"];
+    /// The value the keyword equality asks for: rare, so that without the column's value counts
+    /// the equality is answered exactly from the postings ([`POSTINGS_MAX_ROW_SHARE`]).
+    const KEYWORD_ASKED: &str = "rare";
+    /// The one row holding [`KEYWORD_ASKED`].
+    const KEYWORD_ASKED_ROW: i64 = 7;
+
+    /// The keyword table's options over `storage`: `kw` a keyword column.
+    fn keyword_options(storage: Arc<dyn StorageProvider>) -> SupertableOptions {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("kw", DataType::LargeUtf8, false),
+        ]));
+        SupertableOptions::new(
+            schema,
+            vec![FtsConfig::new("kw").analyzer(Analyzer::Keyword)],
+            vec![],
+        )
+        .expect("options")
+        .with_storage(storage)
+    }
+
+    /// Write the keyword table to `storage`, a part per file, and return the `n` of the rows
+    /// whose `kw` is [`KEYWORD_ASKED`], in order.
+    fn write_keyword_table(storage: &Arc<dyn StorageProvider>) -> Vec<i64> {
+        let table = Supertable::create(keyword_options(Arc::clone(storage))).expect("create");
+        let schema = table.schema();
+        let mut expected = Vec::new();
+        for file in 0..KEYWORD_FILES {
+            let first = (file * KEYWORD_FILE_ROWS) as i64;
+            let rows: Vec<i64> = (first..first + KEYWORD_FILE_ROWS as i64).collect();
+            let values: Vec<&str> = rows
+                .iter()
+                .map(|&n| match n {
+                    KEYWORD_ASKED_ROW => KEYWORD_ASKED,
+                    n => KEYWORD_VALUES[n as usize % KEYWORD_VALUES.len()],
+                })
+                .collect();
+            expected.extend(
+                rows.iter()
+                    .zip(&values)
+                    .filter(|&(_, &value)| value == KEYWORD_ASKED)
+                    .map(|(&n, _)| n),
+            );
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(rows)),
+                    Arc::new(LargeStringArray::from(values)),
+                ],
+            )
+            .expect("batch");
+            let mut writer = table.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        }
+        expected
+    }
+
+    /// The pushdown and the scan judge a keyword equality alike when its value counts cannot be
+    /// read at the pushdown and can again by the scan. Whether the equality is exact turns on
+    /// those counts: if the scan judged it apart, the pushdown would drop the filter as exact
+    /// while the scan leaves it to a filter that is not there. The provider keeps the pushdown's
+    /// answer, so the scan reuses it rather than read the counts again.
+    #[test]
+    fn pushdown_and_scan_agree_on_a_keyword_equality_whose_counts_read_failed() {
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let expected = write_keyword_table(&local);
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let table = Supertable::open(keyword_options(
+            Arc::clone(&faults) as Arc<dyn StorageProvider>
+        ))
+        .expect("open");
+        let rt = query_runtime();
+        let provider = provider_of(&table);
+        let entries = rt
+            .block_on(provider.manifest().get_all_superfiles_loaded())
+            .expect("entries");
+        let filter = col("kw").eq(lit(KEYWORD_ASKED));
+
+        // Pushed down while no statistics group reads.
+        faults.fail(FaultOp::Get, MANIFEST_SUMMARIES_DIR, usize::MAX);
+        faults.fail(FaultOp::GetRange, MANIFEST_SUMMARIES_DIR, usize::MAX);
+        let pushed = rt
+            .block_on(async { provider.supports_filters_pushdown(&[&filter]) })
+            .expect("pushdown");
+        assert!(faults.fired() > 0, "the counts' read failed");
+        assert!(
+            provider.scalar_value_counts.contains_key("kw"),
+            "the pushdown's answer is kept for the scan"
+        );
+        // Scanned once they read again, as after the retry wait.
+        faults.clear();
+        assert!(
+            entries.iter().all(|entry| entry.scalar_stats.readable()),
+            "storage serves them again"
+        );
+        let ctx = SessionContext::new();
+        let n = provider.schema().index_of("n").expect("n");
+        let mut got: Vec<i64> = rt.block_on(async {
+            let plan = provider
+                .scan(&ctx.state(), Some(&vec![n]), from_ref(&filter), None)
+                .await
+                .expect("scan");
+            // What the pushdown left inexact, the plan filters above the scan.
+            let rows = collect(plan, ctx.task_ctx()).await.expect("rows");
+            let exact = matches!(pushed[0], TableProviderFilterPushDown::Exact);
+            rows.iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("n")
+                        .values()
+                        .to_vec()
+                })
+                .filter(|n| exact || expected.contains(n))
+                .collect()
+        });
+        got.sort_unstable();
+        assert_eq!(got, expected, "pushdown {:?}", pushed[0]);
+        assert!(
+            provider
+                .scalar_value_counts
+                .get("kw")
+                .is_some_and(|counts| counts.is_none()),
+            "the scan reused the pushdown's answer"
+        );
+        assert!(
+            matches!(pushed[0], TableProviderFilterPushDown::Exact),
+            "a rare value with no counts is pushed down exact"
+        );
+    }
+
+    /// A scan footer derived while a statistics group read from storage failed is not kept on
+    /// the superfile's reader: once the group reads again, the next provider derives the footer
+    /// from the bounds and keeps that one, rather than share the footer derived without them.
+    #[test]
+    fn a_scan_footer_derived_over_an_unreadable_group_is_not_kept() {
+        let dir = TempDir::new().expect("tempdir");
+        drop(nan_table(&dir));
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let faults = FaultStorage::wrap(local);
+        let st = Supertable::open(nan_options(Arc::clone(&faults) as Arc<dyn StorageProvider>))
+            .expect("open");
+        let rt = query_runtime();
+        let nan_superfile = |provider: &SupertableProvider| {
+            provider
+                .manifest()
+                .superfiles
+                .iter()
+                .find(|entry| entry.n_docs == NAN_FILE_ROWS as u64)
+                .cloned()
+                .expect("the NaN superfile")
+        };
+        let failed = provider_of(&st);
+        let entry = nan_superfile(&failed);
+        assert!(!entry.scalar_stats.is_unavailable(), "nothing read yet");
+        faults.fail(FaultOp::GetRange, MANIFEST_SUMMARIES_DIR, usize::MAX);
+        faults.fail(FaultOp::Get, MANIFEST_SUMMARIES_DIR, usize::MAX);
+        let first = rt
+            .block_on(failed.prepared_scan_file(Arc::clone(&entry)))
+            .expect("prepare");
+        assert!(faults.fired() > 0, "the bounds' group read failed");
+        assert!(entry.scalar_stats.is_unavailable());
+        faults.clear();
+        assert!(entry.scalar_stats.readable(), "storage serves it again");
+
+        let second = rt
+            .block_on(provider_of(&st).prepared_scan_file(Arc::clone(&entry)))
+            .expect("prepare");
+        assert!(Arc::ptr_eq(&first.reader, &second.reader), "one reader");
+        assert!(
+            !Arc::ptr_eq(&first.footer, &second.footer),
+            "the footer derived without the bounds was kept"
+        );
+        let third = rt
+            .block_on(provider_of(&st).prepared_scan_file(entry))
+            .expect("prepare");
+        assert!(
+            Arc::ptr_eq(&second.footer, &third.footer),
+            "this one is kept"
+        );
+    }
+
+    /// Storage latency of the single-flight test's table: slow enough that every statement asks
+    /// while the first still reads.
+    const SLOW_READ: Duration = Duration::from_millis(20);
+    /// Statements per runtime worker the single-flight test runs at once.
+    const STATEMENTS_PER_WORKER: usize = 2;
+    /// Longest those statements may take, all together.
+    const STATEMENTS_FINISH_WITHIN: Duration = Duration::from_secs(30);
+
+    /// Twice as many cold statements as the runtime has workers ask at once for one keyword
+    /// column's value counts, over slow storage the handle reads its statistics from: one sum is
+    /// read while the rest wait for it, and the waits must not hold every worker the read needs.
+    /// All finish, with the same counts.
+    #[test]
+    fn concurrent_cold_value_counts_of_one_column_all_finish() {
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        write_keyword_table(&local);
+        let slow = SlowStorage::wrap(local, SLOW_READ);
+        let table =
+            Supertable::open(keyword_options(slow as Arc<dyn StorageProvider>)).expect("open");
+        let provider = provider_of(&table);
+        // Past the group line, so the warm-up keeps nothing and the sum reads each group from
+        // storage in place, while the others wait for it.
+        let budget = HeapBudget::with_budget(None);
+        budget.set_past_run_line(true);
+        let entries = query_runtime()
+            .block_on(provider.manifest().get_all_superfiles_loaded())
+            .expect("entries");
+        for section in entries
+            .iter()
+            .filter_map(|entry| entry.scalar_stats.section())
+        {
+            section.count_groups_against(budget);
+        }
+        let workers = thread::available_parallelism().map_or(1, |n| n.get());
+        let (sent, finished) = channel();
+        thread::spawn(move || {
+            let rt = runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let statements: Vec<_> = (0..STATEMENTS_PER_WORKER * workers)
+                .map(|_| {
+                    let provider = provider.share();
+                    rt.spawn(async move { provider.exact_value_counts("kw") })
+                })
+                .collect();
+            let _ = sent.send(rt.block_on(try_join_all(statements)).expect("a statement"));
+        });
+        let counts = finished
+            .recv_timeout(STATEMENTS_FINISH_WITHIN)
+            .expect("every statement finishes");
+        let first = counts[0].clone().expect("exact counts");
+        assert!(
+            counts
+                .iter()
+                .all(|c| c.as_ref().is_some_and(|c| c.entries() == first.entries())),
+            "every statement has the same counts"
+        );
+    }
 }

@@ -384,16 +384,56 @@ impl RouteMemo {
                 .or_default(),
         );
         route
-            .get_or_try_init(|| async { Ok(index.route_leaf(leaf, manifest).await?.map(Arc::new)) })
+            .get_or_try_init(|| async {
+                #[cfg(test)]
+                route_lookups::note(index);
+                Ok(index.route_leaf(leaf, manifest).await?.map(Arc::new))
+            })
             .await
             .cloned()
+    }
+}
+
+/// How many routes each term index looked up, for tests that a streamed prune looks each leaf's
+/// up once across its runs. Keyed by the index's address, so tests running side by side count
+/// apart.
+#[cfg(test)]
+pub(super) mod route_lookups {
+    use std::{
+        ptr,
+        sync::{Mutex, PoisonError},
+    };
+
+    use crate::supertable::manifest::term_index::TermIndex;
+
+    static LOOKUPS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+    /// Count one route looked up through `index`.
+    pub(super) fn note(index: &TermIndex) {
+        let at = ptr::from_ref(index) as usize;
+        let mut lookups = LOOKUPS.lock().unwrap_or_else(PoisonError::into_inner);
+        match lookups.iter_mut().find(|(key, _)| *key == at) {
+            Some((_, count)) => *count += 1,
+            None => lookups.push((at, 1)),
+        }
+    }
+
+    /// The routes looked up through `index` so far.
+    pub(crate) fn of(index: &TermIndex) -> usize {
+        let at = ptr::from_ref(index) as usize;
+        LOOKUPS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find_map(|(key, count)| (*key == at).then_some(*count))
+            .unwrap_or(0)
     }
 }
 
 /// The statistics groups one part of a streamed prune decodes and holds
 /// at most, unless a single section's are more: small sections are tested
 /// together, a large one alone.
-const PRUNE_CHUNK_GROUP_BYTES: usize = 32 << 20;
+pub(super) const PRUNE_CHUNK_GROUP_BYTES: usize = 32 << 20;
 
 /// [`keep_mask`] over `superfiles`, with the groups of `columns` the leaves
 /// read decoded and held a part at a time rather than all at once, so a
@@ -783,7 +823,7 @@ mod tests {
     use tempfile::TempDir;
     use uuid::Uuid;
 
-    use super::*;
+    use super::{route_lookups, *};
     use crate::{
         storage::{LocalFsStorageProvider, StorageProvider},
         superfile::{
@@ -801,14 +841,16 @@ mod tests {
                 part::{ContentHash, PartId},
                 summaries::{
                     SummariesSection,
-                    test_support::{budgeted_cache, open_through, reading, section_bytes},
+                    test_support::{
+                        BudgetedCache, budgeted_cache, open_through, reading, section_bytes,
+                    },
                 },
             },
             query::{provider::exprs_to_value_set_leaves, skip::ScalarOp},
             reader_cache::disk::HeapBudget,
         },
         test_helpers::{
-            default_tokenizer,
+            default_disk_cache, default_tokenizer,
             fault_storage::{FaultOp, FaultStorage},
         },
     };
@@ -1846,35 +1888,58 @@ mod tests {
         ]
     }
 
-    /// Assert the streaming prune keeps exactly what the whole-table prune keeps on `manifest`, for
-    /// every equivalence predicate, with its own chunks and with a section a chunk, and that the
-    /// predicates between them both keep and drop.
-    async fn assert_streaming_matches_whole_table(manifest: &ManifestSnapshot, how: &str) {
-        let mut kept_some = false;
-        let mut dropped_some = false;
-        for (name, leaves) in equivalence_predicates() {
-            let expected = whole_table_survivors(manifest, &leaves).await;
-            assert_eq!(ids(manifest, &leaves).await, expected, "{how}: {name}");
-            let chunked = streamed_survivors(manifest, &leaves, ONE_SECTION_CHUNKS)
-                .await
-                .expect("the streaming prune");
-            assert_eq!(chunked, expected, "{how}, a section a chunk: {name}");
-            kept_some |= !expected.is_empty();
-            dropped_some |= expected.len() < EQUIVALENCE_SUPERFILES;
-        }
-        assert!(
-            kept_some && dropped_some,
-            "{how}: the predicates exercise both ways"
-        );
+    /// The mixed table's `plain` superfiles in sections read cold through a metadata cache whose
+    /// budget reads the process as `memory`, with the cache.
+    async fn cold_mixed(
+        plain: &[Arc<SuperfileEntry>],
+        memory: Memory,
+    ) -> (ManifestSnapshot, BudgetedCache) {
+        let cache = budgeted_cache(cold_budget(memory));
+        let entries = in_sections(plain, Some(&cache.cache)).await;
+        let manifest = ManifestSnapshot::empty(opts_mixed()).with_appended(entries);
+        (manifest, cache)
     }
 
-    /// Sections parsed whole, on a test budget with memory to spare: nothing leaves
-    /// between sections.
+    /// Over `plain` read cold, with memory to spare and past the group line, the streaming prune,
+    /// with a section a run and as the query runs it, keeps what the whole-table prune keeps for
+    /// every equivalence predicate: each on sections nothing has read yet, so it streams rather
+    /// than taking the path for groups decoded already. Whether some predicate kept a superfile,
+    /// and whether some dropped one.
+    async fn assert_streaming_matches_whole_table(
+        plain: &[Arc<SuperfileEntry>],
+        how: &str,
+    ) -> (bool, bool) {
+        let (mut kept_some, mut dropped_some) = (false, false);
+        for memory in [Memory::Spare, Memory::PastTheLine] {
+            for (name, leaves) in equivalence_predicates() {
+                let how = format!("{how}, {memory:?}: {name}");
+                let (chunked_on, _chunked_cache) = cold_mixed(plain, memory).await;
+                assert_cold(&chunked_on, &how).await;
+                let chunked = streamed_survivors(&chunked_on, &leaves, ONE_SECTION_CHUNKS)
+                    .await
+                    .expect("the streaming prune");
+                let (selected_on, _selected_cache) = cold_mixed(plain, memory).await;
+                assert_cold(&selected_on, &how).await;
+                let selected = ids(&selected_on, &leaves).await;
+                let expected = whole_table_survivors(&chunked_on, &leaves).await;
+                assert_eq!(chunked, expected, "{how}, a section a run");
+                assert_eq!(selected, expected, "{how}");
+                kept_some |= !expected.is_empty();
+                dropped_some |= expected.len() < plain.len();
+            }
+        }
+        (kept_some, dropped_some)
+    }
+
+    /// Over the mixed table read cold, the streaming prune keeps what the whole-table prune keeps.
     #[tokio::test]
     async fn the_streaming_prune_keeps_what_the_whole_table_prune_keeps() {
-        let entries = in_sections(&mixed_superfiles(), None).await;
-        let manifest = ManifestSnapshot::empty(opts_mixed()).with_appended(entries);
-        assert_streaming_matches_whole_table(&manifest, "sections parsed whole").await;
+        let (kept_some, dropped_some) =
+            assert_streaming_matches_whole_table(&mixed_superfiles(), "the mixed table").await;
+        assert!(
+            kept_some && dropped_some,
+            "the predicates exercise both ways"
+        );
     }
 
     /// Every column of the mixed table.
@@ -2001,20 +2066,7 @@ mod tests {
             .into_iter()
             .take(SUPERFILES_PER_SECTION)
             .collect();
-        let manifest =
-            ManifestSnapshot::empty(opts_mixed()).with_appended(in_sections(&one, None).await);
-        for (name, leaves) in equivalence_predicates() {
-            let expected = whole_table_survivors(&manifest, &leaves).await;
-            assert_eq!(
-                ids(&manifest, &leaves).await,
-                expected,
-                "one section: {name}"
-            );
-            let chunked = streamed_survivors(&manifest, &leaves, ONE_SECTION_CHUNKS)
-                .await
-                .expect("the streaming prune");
-            assert_eq!(chunked, expected, "one section, a section a chunk: {name}");
-        }
+        assert_streaming_matches_whole_table(&one, "one section").await;
     }
 
     // ---- The streaming prune routes through a term index as the whole-table prune does ----
@@ -2034,24 +2086,32 @@ mod tests {
         table: Supertable,
     }
 
+    /// The indexed table's columns: `n`, and `title` under full-text search.
+    fn indexed_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("title", DataType::LargeUtf8, false),
+        ]))
+    }
+
+    /// The indexed table's options over `faults`: a term index, one superfile a part.
+    fn indexed_options(faults: &Arc<FaultStorage>) -> SupertableOptions {
+        let _tk = default_tokenizer();
+        SupertableOptions::new(indexed_schema(), vec![FtsConfig::new("title")], vec![])
+            .expect("options")
+            .with_storage(Arc::clone(faults) as Arc<dyn StorageProvider>)
+            .with_term_index(true)
+            .with_target_superfiles_per_part(1)
+    }
+
     /// [`INDEXED_COMMITS`] commits of two rows each: `n` from disjoint ranges, `title` one word.
     fn indexed_table() -> IndexedTable {
         let dir = TempDir::new().expect("tempdir");
         let local: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
         let faults = FaultStorage::wrap(local);
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("n", DataType::Int64, false),
-            Field::new("title", DataType::LargeUtf8, false),
-        ]));
-        let _tk = default_tokenizer();
-        let options =
-            SupertableOptions::new(Arc::clone(&schema), vec![FtsConfig::new("title")], vec![])
-                .expect("options")
-                .with_storage(Arc::clone(&faults) as Arc<dyn StorageProvider>)
-                .with_term_index(true)
-                .with_target_superfiles_per_part(1);
-        let table = Supertable::create(options).expect("create");
+        let schema = indexed_schema();
+        let table = Supertable::create(indexed_options(&faults)).expect("create");
         for commit in 0..INDEXED_COMMITS {
             let base = (commit * 10) as i64;
             let titles = [
@@ -2118,39 +2178,6 @@ mod tests {
         sections
     }
 
-    /// On a table whose term index routes its term and prefix leaves, the streaming prune keeps
-    /// what the whole-table prune keeps.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_streaming_prune_routes_as_the_whole_table_prune() {
-        let indexed = indexed_table();
-        let manifest = indexed.table.manifest_snapshot();
-        assert!(
-            manifest.term_index().await.expect("loads").is_some(),
-            "the table keeps a term index"
-        );
-        assert_eq!(sections_of(&manifest).await.len(), INDEXED_COMMITS);
-        let mut kept_some = false;
-        let mut dropped_some = false;
-        assert!(
-            chunks_for(&manifest, &routed_predicates()[2].1, ONE_SECTION_CHUNKS).await
-                >= MIN_CHUNKS
-        );
-        for (name, leaves) in routed_predicates() {
-            let expected = whole_table_survivors(&manifest, &leaves).await;
-            assert_eq!(ids(&manifest, &leaves).await, expected, "{name}");
-            let chunked = streamed_survivors(&manifest, &leaves, ONE_SECTION_CHUNKS)
-                .await
-                .expect("the streaming prune");
-            assert_eq!(chunked, expected, "a section a chunk: {name}");
-            kept_some |= !expected.is_empty();
-            dropped_some |= expected.len() < INDEXED_COMMITS;
-        }
-        assert!(
-            kept_some && dropped_some,
-            "the predicates exercise both ways"
-        );
-    }
-
     /// A term-index read that fails while the streaming prune routes fails the prune, as it fails
     /// the whole-table prune, rather than keeping a partial answer, and the prune holds no group
     /// after it.
@@ -2196,5 +2223,222 @@ mod tests {
             indexed.faults.fired() > 0,
             "the routes read the failed objects"
         );
+    }
+
+    // ---- The streaming prune over cold sections whose groups a budget charges ----
+
+    /// The budget the cold handles' statistics are charged to.
+    const COLD_BUDGET_BYTES: u64 = 1 << 30;
+    /// The process memory limit the cold handles' budget reads itself against: its group line
+    /// is this less [`COLD_BUDGET_BYTES`].
+    const COLD_PROCESS_LIMIT: u64 = 4 << 30;
+    /// The cold handles' metadata cache: room for every section.
+    const COLD_METADATA_CACHE_BYTES: u64 = 64 << 20;
+
+    /// The process memory a test runs a cold handle's statements in, read against the group line
+    /// through the production line math.
+    #[derive(Clone, Copy, Debug)]
+    enum Memory {
+        /// Well under the line: every group read is kept, as on main.
+        Spare,
+        /// Over the line before anything is read: every group read is let go.
+        PastTheLine,
+    }
+
+    /// A budget of [`COLD_BUDGET_BYTES`] reading the process as `memory`.
+    fn cold_budget(memory: Memory) -> &'static HeapBudget {
+        let budget = HeapBudget::with_budget(Some(COLD_BUDGET_BYTES));
+        budget.set_short_of_memory(false);
+        let base = match memory {
+            Memory::Spare => 0,
+            Memory::PastTheLine => COLD_PROCESS_LIMIT,
+        };
+        budget.set_memory_reading(COLD_PROCESS_LIMIT, base);
+        budget
+    }
+
+    /// A fresh handle on an indexed table, with its caches: it reads each section through a
+    /// metadata cache that charges the groups it decodes to a budget, and has decoded none yet.
+    struct ColdHandle {
+        table: Supertable,
+        _dirs: (TempDir, TempDir),
+    }
+
+    /// Open `indexed`'s table cold, its statistics charged to `budget`.
+    fn cold_handle(indexed: &IndexedTable, budget: &'static HeapBudget) -> ColdHandle {
+        let cache_dir = TempDir::new().expect("cache dir");
+        let metadata_dir = TempDir::new().expect("metadata dir");
+        let store = default_disk_cache(
+            Arc::clone(&indexed.faults) as Arc<dyn StorageProvider>,
+            cache_dir.path(),
+        );
+        store.use_heap_budget(budget);
+        let metadata = MetadataDiskCache::new(
+            metadata_dir.path().to_path_buf(),
+            COLD_METADATA_CACHE_BYTES,
+            Some(Arc::clone(&store)),
+        )
+        .expect("metadata cache");
+        let table = Supertable::open(
+            indexed_options(&indexed.faults)
+                .with_disk_cache(store)
+                .with_metadata_disk_cache(metadata),
+        )
+        .expect("open");
+        ColdHandle {
+            table,
+            _dirs: (cache_dir, metadata_dir),
+        }
+    }
+
+    /// The runs the streaming prune cuts `manifest`'s superfiles into for `leaves` with runs of
+    /// at most `chunk_bytes`, as [`streamed_survivors`] runs it, after asserting no section keeps
+    /// a group: so the prune streams rather than taking the path for groups decoded already.
+    async fn cold_runs(
+        manifest: &ManifestSnapshot,
+        leaves: &[PruneLeaf],
+        chunk_bytes: usize,
+        how: &str,
+    ) -> usize {
+        let superfiles = manifest
+            .get_pruned_superfiles(leaves)
+            .await
+            .expect("tier A");
+        let columns = filter_columns(manifest, leaves);
+        assert_cold(manifest, how).await;
+        if columns.is_empty() {
+            return 0;
+        }
+        let unread = unkept_sections(&superfiles, &columns);
+        section_chunks(&superfiles, &columns, &unread, chunk_bytes, STREAMED_TASKS).len()
+    }
+
+    /// Assert no section of `manifest` keeps a group yet.
+    async fn assert_cold(manifest: &ManifestSnapshot, how: &str) {
+        for section in sections_of(manifest).await {
+            assert_eq!(section.kept_groups(), 0, "{how}: read cold");
+        }
+    }
+
+    /// The groups the sections hold now, and keep.
+    fn held_and_kept(sections: &[Arc<SummariesSection>]) -> (usize, usize) {
+        sections.iter().fold((0, 0), |(held, kept), section| {
+            (held + section.held_groups(), kept + section.kept_groups())
+        })
+    }
+
+    /// Over cold sections a budget charges, the streaming prune reads them a run at a time, with
+    /// runs of a section each and runs that split the table between sections, and keeps what the
+    /// whole-table prune keeps for every routed predicate. With memory to spare it keeps the
+    /// groups it read, as main does; past the line it keeps none; either way it holds none after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn over_cold_budgeted_sections_the_streaming_prune_reads_runs_and_keeps_what_the_whole_table_prune_keeps()
+     {
+        let indexed = indexed_table();
+        let whole = indexed.table.manifest_snapshot();
+        let mut streamed_some = false;
+        for memory in [Memory::Spare, Memory::PastTheLine] {
+            for chunk_bytes in [ONE_SECTION_CHUNKS, usize::MAX] {
+                for (name, leaves) in routed_predicates() {
+                    let how = format!("{memory:?}, runs of {chunk_bytes} bytes: {name}");
+                    let budget = cold_budget(memory);
+                    let cold = cold_handle(&indexed, budget);
+                    let manifest = cold.table.manifest_snapshot();
+                    let sections = sections_of(&manifest).await;
+                    assert_eq!(sections.len(), INDEXED_COMMITS, "{how}");
+                    let runs = cold_runs(&manifest, &leaves, chunk_bytes, &how).await;
+                    streamed_some |= runs >= MIN_CHUNKS;
+                    let expected = whole_table_survivors(&whole, &leaves).await;
+                    let streamed = streamed_survivors(&manifest, &leaves, chunk_bytes)
+                        .await
+                        .expect("the streaming prune");
+                    assert_eq!(streamed, expected, "{how}");
+                    let (held, kept) = held_and_kept(&sections);
+                    assert_eq!(held, 0, "{how}: nothing held after");
+                    match memory {
+                        Memory::Spare if runs > 0 => {
+                            assert!(
+                                kept > 0,
+                                "{how}: with memory to spare it keeps what it read"
+                            )
+                        }
+                        Memory::Spare => {}
+                        Memory::PastTheLine => {
+                            assert_eq!(kept, 0, "{how}: past the line it keeps nothing");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(streamed_some, "some predicate streams over several runs");
+    }
+
+    /// The runs of a streamed prune share each leaf's term-index route: over a run per section
+    /// it looks up no more routes than one mask over the whole table does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_streamed_prune_looks_up_each_route_once_across_its_runs() {
+        let indexed = indexed_table();
+        let cold = cold_handle(&indexed, cold_budget(Memory::PastTheLine));
+        let manifest = cold.table.manifest_snapshot();
+        let index = manifest
+            .term_index()
+            .await
+            .expect("loads")
+            .expect("the table keeps a term index");
+        for (name, leaves) in routed_predicates() {
+            let runs = cold_runs(&manifest, &leaves, ONE_SECTION_CHUNKS, name).await;
+            let before = route_lookups::of(&index);
+            whole_table_survivors(&manifest, &leaves).await;
+            let whole = route_lookups::of(&index) - before;
+            streamed_survivors(&manifest, &leaves, ONE_SECTION_CHUNKS)
+                .await
+                .expect("the streaming prune");
+            let streamed = route_lookups::of(&index) - before - whole;
+            assert!(
+                streamed <= whole,
+                "{name}: {streamed} routes over {runs} runs, {whole} for the whole table"
+            );
+        }
+    }
+
+    /// A term-index read that fails in a run after the first fails the whole streamed prune over
+    /// cold budgeted sections, with memory to spare and past the line, and the prune holds nothing
+    /// after it. The newest superfiles match the statistics branch of the `OR`, so the first run
+    /// needs no route and only later runs read the index.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_term_index_read_failing_in_a_later_run_fails_the_streamed_prune_and_holds_nothing() {
+        let indexed = indexed_table();
+        let (name, leaves) = routed_predicates()
+            .into_iter()
+            .find(|(name, _)| *name == "term or statistics")
+            .expect("the predicate");
+        for memory in [Memory::Spare, Memory::PastTheLine] {
+            let how = format!("{memory:?}: {name}");
+            let budget = cold_budget(memory);
+            let cold = cold_handle(&indexed, budget);
+            let manifest = cold.table.manifest_snapshot();
+            let index = manifest.term_index().await.expect("the root loads");
+            assert!(index.is_some(), "{how}: the table keeps a term index");
+            let sections = sections_of(&manifest).await;
+            let runs = cold_runs(&manifest, &leaves, ONE_SECTION_CHUNKS, &how).await;
+            assert!(runs >= MIN_CHUNKS, "{how}: {runs} runs");
+            let fired = indexed.faults.fired();
+            for fragment in TERM_INDEX_READS {
+                indexed.faults.fail(FaultOp::Get, fragment, usize::MAX);
+                indexed.faults.fail(FaultOp::GetRange, fragment, usize::MAX);
+            }
+            let result = streamed_survivors(&manifest, &leaves, ONE_SECTION_CHUNKS).await;
+            indexed.faults.clear();
+            assert!(result.is_err(), "{how}: the streamed prune fails");
+            assert!(
+                indexed.faults.fired() > fired,
+                "{how}: a run read the failed index"
+            );
+            let (held, kept) = held_and_kept(&sections);
+            assert_eq!(held, 0, "{how}: nothing held after");
+            if let Memory::PastTheLine = memory {
+                assert_eq!(kept, 0, "{how}: and nothing kept");
+            }
+        }
     }
 }

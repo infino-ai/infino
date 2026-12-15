@@ -399,16 +399,20 @@ mod tests {
 
     use arrow_array::{ArrayRef, Int64Array};
     use bytes::Bytes;
+    use tempfile::TempDir;
+    use tokio::runtime::Runtime;
 
     use super::*;
     use crate::{
+        storage::{LocalFsStorageProvider, StorageProvider},
         superfile::vector::layout::VectorLayout,
         supertable::{
             manifest::{
                 ScalarStatsAgg, SuperfileUri,
                 list::FtsSummaryAgg,
+                part::ContentHash,
                 summaries::{
-                    SummariesSection,
+                    MANIFEST_SUMMARIES_DIR, SummariesSection, head_length, summaries_uri,
                     test_support::{
                         BudgetedCache, budgeted_cache, reading, section_bytes, sectioned_through,
                     },
@@ -416,7 +420,10 @@ mod tests {
             },
             reader_cache::disk::HeapBudget,
         },
-        test_helpers::fid,
+        test_helpers::{
+            fault_storage::{FaultOp, FaultStorage},
+            fid,
+        },
     };
 
     /// A superfile whose column `n` holds `values`, its statistics decoded.
@@ -627,5 +634,99 @@ mod tests {
             ValueCountCarry::default().sum(fid("n"), &DataType::Int64, &part.entries)
         });
         assert_eq!(sum, Some(total));
+    }
+
+    /// `entries` reading one section on `storage` that they open by its header and read their
+    /// groups of from storage, as a handle with no metadata cache does.
+    fn stored(
+        entries: &[Arc<SuperfileEntry>],
+        storage: Arc<dyn StorageProvider>,
+    ) -> Vec<Arc<SuperfileEntry>> {
+        let bytes = section_bytes(entries);
+        let hash = ContentHash::of(&bytes);
+        let uri = summaries_uri(&hash);
+        Runtime::new()
+            .expect("runtime")
+            .block_on(storage.put_overwrite(&uri, Bytes::from(bytes.clone())))
+            .expect("store");
+        let head = Bytes::from(bytes[..head_length(&bytes).expect("head")].to_vec());
+        let section =
+            SummariesSection::open_stored(head, bytes.len(), hash, storage, uri).expect("open");
+        reading(entries, &Arc::new(section))
+    }
+
+    /// Superfiles in the stopping test: many, so a sum that read past its unknown point would
+    /// decode far more than it stops at.
+    const STOPPING_SUPERFILES: usize = 200;
+    /// Distinct values in each of the stopping test's superfiles, none shared: two of them hold
+    /// more than [`MAX_TABLE_VALUE_COUNTS`] together.
+    const STOPPING_FILE_VALUES: usize = MAX_TABLE_VALUE_COUNTS / 2 + 1;
+    /// The superfiles a cold sum reads before its counts pass the table limit.
+    const UNKNOWN_AFTER: usize = 2;
+
+    /// A cold sum stops reading a column's value tables once the counts it has read pass the
+    /// table limit: the sum is unknown then whatever the rest hold, so the superfiles after it
+    /// are not decoded at all.
+    #[test]
+    fn a_cold_sum_stops_reading_once_it_is_unknown() {
+        let sectioned: Vec<(Arc<SuperfileEntry>, Arc<SummariesSection>)> = (0..STOPPING_SUPERFILES)
+            .map(|file| {
+                let first = (file * STOPPING_FILE_VALUES) as i64;
+                let values = (first..first + STOPPING_FILE_VALUES as i64).collect();
+                let (mut entries, section) = sectioned(&[superfile(values)]);
+                (entries.remove(0), section)
+            })
+            .collect();
+        let entries: Vec<Arc<SuperfileEntry>> = sectioned
+            .iter()
+            .map(|(entry, _)| Arc::clone(entry))
+            .collect();
+        let decodes = || -> usize {
+            sectioned
+                .iter()
+                .map(|(_, section)| section.group_decodes())
+                .sum()
+        };
+        assert_eq!(decodes(), 0, "cold");
+
+        let carry = ValueCountCarry::default();
+        assert!(
+            carry.sum(fid("n"), &DataType::Int64, &entries).is_none(),
+            "past the table limit the sum is unknown"
+        );
+        assert!(
+            decodes() <= UNKNOWN_AFTER,
+            "decoded {} superfiles' groups, not the {UNKNOWN_AFTER} it needed",
+            decodes()
+        );
+    }
+
+    /// A superfile whose statistics group could not be read from storage gives no counts, and
+    /// the carry keeps nothing of it: once storage serves the group again, the next sum reads it
+    /// and is exact, rather than kept unknown as a superfile that recorded no counts.
+    #[test]
+    fn an_unreadable_group_is_read_again_by_the_next_sum() {
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let faults = FaultStorage::wrap(local);
+        let entries = stored(
+            &[superfile(vec![1, 2, 2]), superfile(vec![2, 3])],
+            Arc::clone(&faults) as Arc<dyn StorageProvider>,
+        );
+        let carry = ValueCountCarry::default();
+        faults.fail(FaultOp::GetRange, MANIFEST_SUMMARIES_DIR, usize::MAX);
+        faults.fail(FaultOp::Get, MANIFEST_SUMMARIES_DIR, usize::MAX);
+        assert!(
+            carry.sum(fid("n"), &DataType::Int64, &entries).is_none(),
+            "an unreadable group gives no counts"
+        );
+        assert!(faults.fired() > 0, "the group read failed");
+        faults.clear();
+        assert!(
+            entries[0].scalar_stats.readable(),
+            "storage serves it again"
+        );
+        assert_eq!(counts(&carry, &entries), vec![(1, 1), (2, 3), (3, 1)]);
     }
 }

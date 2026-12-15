@@ -5125,8 +5125,103 @@ fn hold_sections(
                 }
             }
         }
+        #[cfg(test)]
+        section_gate::after_read(section);
     }
     held
+}
+
+/// Parks a load after it reads a section, so a test can act while the load is mid-way.
+#[cfg(test)]
+pub(crate) mod section_gate {
+    use std::sync::{
+        Arc, Condvar, Mutex, PoisonError, Weak,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::SummariesSection;
+
+    /// Each gated section's address, and its gate.
+    static GATES: Mutex<Vec<(usize, Weak<Gate>)>> = Mutex::new(Vec::new());
+
+    /// A gate the loads of its sections wait at once they read one, until it opens.
+    #[derive(Default)]
+    pub(crate) struct Gate {
+        /// Sections read so far, and whether the gate is open.
+        state: Mutex<(usize, bool)>,
+        changed: Condvar,
+        /// Loads waiting at the gate now.
+        inside: AtomicUsize,
+    }
+
+    impl Gate {
+        /// A closed gate over `sections`.
+        pub(crate) fn over(sections: &[Arc<SummariesSection>]) -> Arc<Self> {
+            Self::register(sections, Self::default())
+        }
+
+        fn register(sections: &[Arc<SummariesSection>], gate: Self) -> Arc<Self> {
+            let gate = Arc::new(gate);
+            let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
+            gates.retain(|(_, gate)| gate.strong_count() > 0);
+            gates.extend(
+                sections
+                    .iter()
+                    .map(|section| (Arc::as_ptr(section) as usize, Arc::downgrade(&gate))),
+            );
+            gate
+        }
+
+        /// Wait until the loads have read a section.
+        pub(crate) fn wait_for_a_read(&self) {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            drop(
+                self.changed
+                    .wait_while(state, |(read, _)| *read == 0)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
+
+        /// Let every load waiting here, and every later one, go on.
+        pub(crate) fn open(&self) {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+            self.changed.notify_all();
+        }
+
+        /// Whether no load is at the gate now.
+        pub(crate) fn idle(&self) -> bool {
+            self.inside.load(Ordering::Acquire) == 0
+        }
+
+        /// The sections the loads read so far.
+        pub(crate) fn reads(&self) -> usize {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner).0
+        }
+    }
+
+    /// Count a read of `section` at its gate, if it has one, and wait there until it opens.
+    pub(super) fn after_read(section: &SummariesSection) {
+        let address = section as *const SummariesSection as usize;
+        let gate = GATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(at, _)| *at == address)
+            .and_then(|(_, gate)| gate.upgrade());
+        let Some(gate) = gate else {
+            return;
+        };
+        gate.inside.fetch_add(1, Ordering::AcqRel);
+        gate.state.lock().unwrap_or_else(PoisonError::into_inner).0 += 1;
+        gate.changed.notify_all();
+        let state = gate.state.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(
+            gate.changed
+                .wait_while(state, |(_, open)| !*open)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        gate.inside.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Raises its flag when it drops: blocking tasks a future started check the
@@ -7031,9 +7126,13 @@ mod tests {
     use dashmap::DashMap;
     use datafusion::scalar::ScalarValue;
     use tempfile::TempDir;
-    use tokio::{runtime::Runtime, sync::OnceCell};
+    use tokio::{
+        runtime::{Builder, Runtime},
+        select,
+        sync::OnceCell,
+    };
 
-    use super::*;
+    use super::{section_gate::Gate, *};
     use crate::{
         IndexSpec, connect,
         runtime_metrics::{io::UsageMeter, rss::purge_allocator},
@@ -11292,6 +11391,92 @@ mod tests {
             })
             .collect();
         sectioned_through(cache, &plain).await.1
+    }
+
+    /// [`amount_section`], with its entries reading it.
+    async fn amount_part(
+        cache: &Arc<MetadataDiskCache>,
+        first: i64,
+    ) -> (Vec<Arc<SuperfileEntry>>, Arc<SummariesSection>) {
+        let amount = fid("amount");
+        let plain: Vec<Arc<SuperfileEntry>> = (first..first + REBUILT_SUPERFILES)
+            .map(|i| {
+                let mut entry = (*make_new_entry(2)).clone();
+                entry.scalar_stats = ScalarStats::Inline(HashMap::from([(
+                    amount,
+                    sectioned_stats(vec![i, i + REBUILT_SUPERFILES]),
+                )]));
+                Arc::new(entry)
+            })
+            .collect();
+        sectioned_through(cache, &plain).await
+    }
+
+    /// Parts a dropped load is over: two per thread a warm-up reads on, so each of its tasks has
+    /// a section after the one it is reading.
+    const DROPPED_LOAD_PARTS_PER_THREAD: usize = 2;
+
+    /// A real warm-up, or a part's load, dropped while its blocking tasks read: each task finishes
+    /// the section it is on and reads no further one, and nothing stays held.
+    #[test]
+    fn a_load_dropped_mid_read_reads_no_further_section() {
+        let amount = fid("amount");
+        let threads = available_parallelism().map_or(1, NonZeroUsize::get);
+        let count = DROPPED_LOAD_PARTS_PER_THREAD * threads;
+        for one_part in [false, true] {
+            let runtime = Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let budget = HeapBudget::with_budget(None);
+            let cache = budgeted_cache(budget);
+            let (entries, sections) = runtime.block_on(async {
+                let mut entries = Vec::new();
+                let mut sections = Vec::new();
+                for part in 0..count {
+                    let first = part as i64 * REBUILT_SUPERFILES;
+                    let (part_entries, section) = amount_part(&cache.cache, first).await;
+                    entries.extend(part_entries);
+                    sections.push(section);
+                }
+                (entries, sections)
+            });
+            let gate = Gate::over(&sections);
+            runtime.block_on(async {
+                let load = async {
+                    match one_part {
+                        true => drop(load_part_groups(&entries, &[amount]).await),
+                        false => warm_section_groups(&entries, &[amount]).await,
+                    }
+                };
+                let waiting = Arc::clone(&gate);
+                let parked = spawn_blocking(move || waiting.wait_for_a_read());
+                select! {
+                    () = load => panic!("one_part {one_part}: the load ended while parked"),
+                    parked = parked => parked.expect("the wait"),
+                }
+            });
+            // The load is dropped, so its stop is raised before any task leaves the gate.
+            gate.open();
+            // Dropping the runtime waits for its blocking tasks.
+            drop(runtime);
+            let read = sections
+                .iter()
+                .filter(|section| section.group_decodes() > 0)
+                .count();
+            // A load visits the gate after a section it found already read, too.
+            assert!(read <= gate.reads(), "one_part {one_part}");
+            match one_part {
+                true => assert_eq!(read, 1, "the part's one task stopped after one section"),
+                false => assert!(
+                    read <= count / DROPPED_LOAD_PARTS_PER_THREAD,
+                    "each task stopped after one section: {read} of {count}"
+                ),
+            }
+            for section in &sections {
+                assert_eq!(section.held_groups(), 0, "one_part {one_part}");
+            }
+        }
     }
 
     /// A load's blocking task checks its stop before each section, whose

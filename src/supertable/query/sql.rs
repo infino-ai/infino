@@ -1626,7 +1626,12 @@ fn extract_id_column(batches: &[RecordBatch]) -> Result<Vec<i128>, QueryError> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, sync::Arc};
+    use std::{
+        collections::HashSet,
+        sync::{Arc, mpsc},
+        thread::{available_parallelism, sleep, spawn},
+        time::{Duration, Instant},
+    };
 
     use arrow::util::display::array_value_to_string;
     use arrow_array::{
@@ -1642,7 +1647,7 @@ mod tests {
     use tokio::runtime::Runtime;
 
     use crate::{
-        InfinoError,
+        InfinoError, QueryCancel, connect,
         memory::ConnectionMemoryBudget,
         runtime_metrics::op_stats::with_op_stats,
         storage::{LocalFsStorageProvider, StorageProvider},
@@ -1655,10 +1660,11 @@ mod tests {
             Supertable, SupertableOptions,
             manifest::{
                 ManifestSnapshot, ScalarStats, disk_cache::MetadataDiskCache,
-                list::VALUE_TABLES_BUDGET_BYTES, summaries::SummariesSection,
+                list::VALUE_TABLES_BUDGET_BYTES, section_gate::Gate, summaries::SummariesSection,
             },
             query::{
                 candidate::LIKE_MAX_TERMS,
+                prune::PRUNE_CHUNK_GROUP_BYTES,
                 sql::{
                     VALUE_COUNT_COLUMN, build_sql_schemas, conform_value_counts, value_count_schema,
                 },
@@ -4473,12 +4479,27 @@ mod tests {
     /// A plan of a filter on one text column of the wide table, which reads the statistics of
     /// every section.
     const WIDE_TEXT_FILTER: &str = "EXPLAIN SELECT t0 FROM supertable WHERE t7 = 'c7-v5'";
+    /// The same filter over the integer columns, whose statistics are another group per section.
+    const WIDE_INT_FILTER: &str = "EXPLAIN SELECT i0 FROM supertable WHERE i7 = 5";
+    /// A filter on another text column, whose statistics share the text group with `t7`'s.
+    const WIDE_OTHER_TEXT_FILTER: &str = "EXPLAIN SELECT t0 FROM supertable WHERE t3 = 'c3-v2'";
+    /// A count of the rows equal to one value of a text column: the covered aggregate answers it
+    /// from the value counts of every section, read table-wide while it is planned.
+    const WIDE_TEXT_COUNT: &str = "SELECT COUNT(*) FROM supertable WHERE t7 = 'c7-v5'";
+    /// The rows [`WIDE_TEXT_COUNT`] counts: each row's values are its own.
+    const WIDE_TEXT_COUNT_ROWS: i64 = 1;
+    /// Parts' worth of groups a cold statement may keep before it reaches the test's group line.
+    const PARTS_UNDER_THE_LINE: u64 = 2;
+    /// Parts the crossing tests' table holds past the line per thread a load reads on: more than
+    /// the loads in flight can hold, so the bound on them is not met by the table's size alone.
+    const CROSSING_PARTS_PER_THREAD: usize = 3;
 
     /// A wide table on local storage whose decoded statistics count against its budget, with its
     /// directories.
     struct WideTable {
         table: Supertable,
         budget: &'static HeapBudget,
+        storage: Arc<dyn StorageProvider>,
         _dirs: (TempDir, TempDir, TempDir),
     }
 
@@ -4486,6 +4507,11 @@ mod tests {
     /// values of its own per commit, its statistics counted against a budget of `budget` bytes in a
     /// process with memory to spare.
     fn wide_table(budget: u64) -> WideTable {
+        wide_table_of(budget, WIDE_SECTIONS)
+    }
+
+    /// [`wide_table`] of `sections` sections.
+    fn wide_table_of(budget: u64, sections: usize) -> WideTable {
         let budget = HeapBudget::with_budget(Some(budget));
         budget.set_short_of_memory(false);
         let dir = TempDir::new().expect("tempdir");
@@ -4501,22 +4527,12 @@ mod tests {
             Some(Arc::clone(&store)),
         )
         .expect("metadata cache");
-        let mut fields = vec![Field::new("k", DataType::Int64, false)];
-        fields.extend(
-            (0..WIDE_TEXT_COLUMNS).map(|c| Field::new(format!("t{c}"), DataType::LargeUtf8, true)),
-        );
-        fields.extend(
-            (0..WIDE_INT_COLUMNS).map(|c| Field::new(format!("i{c}"), DataType::Int64, true)),
-        );
-        let schema = Arc::new(Schema::new(fields));
-        let options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
-            .expect("options")
-            .with_storage(storage)
+        let schema = wide_schema();
+        let options = wide_options(Arc::clone(&storage))
             .with_disk_cache(store)
-            .with_metadata_disk_cache(metadata)
-            .with_target_superfiles_per_part(WIDE_SUPERFILES_PER_PART);
+            .with_metadata_disk_cache(metadata);
         let table = Supertable::create(options).expect("create");
-        for commit in 0..WIDE_SECTIONS {
+        for commit in 0..sections {
             let first = (commit * WIDE_ROWS_PER_COMMIT) as i64;
             let keys: Vec<i64> = (first..first + WIDE_ROWS_PER_COMMIT as i64).collect();
             let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(keys.clone()))];
@@ -4540,8 +4556,30 @@ mod tests {
         WideTable {
             table,
             budget,
+            storage,
             _dirs: (dir, cache_dir, metadata_dir),
         }
+    }
+
+    /// The wide table's columns: a key, [`WIDE_TEXT_COLUMNS`] text and [`WIDE_INT_COLUMNS`]
+    /// integer columns.
+    fn wide_schema() -> SchemaRef {
+        let mut fields = vec![Field::new("k", DataType::Int64, false)];
+        fields.extend(
+            (0..WIDE_TEXT_COLUMNS).map(|c| Field::new(format!("t{c}"), DataType::LargeUtf8, true)),
+        );
+        fields.extend(
+            (0..WIDE_INT_COLUMNS).map(|c| Field::new(format!("i{c}"), DataType::Int64, true)),
+        );
+        Arc::new(Schema::new(fields))
+    }
+
+    /// The wide table's options on `storage`, with no cache.
+    fn wide_options(storage: Arc<dyn StorageProvider>) -> SupertableOptions {
+        SupertableOptions::new(wide_schema(), vec![], vec![])
+            .expect("options")
+            .with_storage(storage)
+            .with_target_superfiles_per_part(WIDE_SUPERFILES_PER_PART)
     }
 
     /// Every summaries section the table's superfiles read through its caches, once each: not
@@ -4612,7 +4650,7 @@ mod tests {
         let schema = Arc::new(Schema::new(fields));
         let options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
             .expect("options")
-            .with_storage(storage)
+            .with_storage(Arc::clone(&storage))
             .with_disk_cache(store)
             .with_metadata_disk_cache(metadata)
             .with_target_superfiles_per_part(PART_FILES as u64);
@@ -4636,6 +4674,7 @@ mod tests {
         WideTable {
             table,
             budget,
+            storage,
             _dirs: (dir, cache_dir, metadata_dir),
         }
     }
@@ -4796,5 +4835,288 @@ mod tests {
         wide.budget.set_past_group_line(false);
         reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
         assert_eq!(decodes(&sections), before, "nor under the line");
+    }
+    /// With memory to spare, a handle decodes each part's group once, as main does: statements
+    /// on other columns of a group already read decode nothing, and repeating any decodes nothing.
+    #[test]
+    fn with_memory_to_spare_each_parts_group_is_decoded_once() {
+        let wide = wide_table(WIDE_TINY_BUDGET_BYTES);
+        assert_each_parts_group_is_decoded_once(&wide.table);
+    }
+
+    /// The same on a handle with no metadata cache, which reads each section from storage by its
+    /// header: its groups count against the process, which has memory to spare.
+    #[test]
+    fn with_memory_to_spare_a_handle_with_no_metadata_cache_decodes_each_parts_group_once() {
+        let wide = wide_table(WIDE_ROOMY_BUDGET_BYTES);
+        let table = Supertable::open(wide_options(Arc::clone(&wide.storage))).expect("open");
+        assert_each_parts_group_is_decoded_once(&table);
+    }
+
+    /// [`with_memory_to_spare_each_parts_group_is_decoded_once`] on `table`.
+    fn assert_each_parts_group_is_decoded_once(table: &Supertable) {
+        let reader = table.reader().expect("reader");
+        let sections = sections_of(table);
+        assert!(!sections.is_empty(), "the sections are read cold");
+        reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
+        let text = decodes(&sections);
+        assert!(text > 0, "the text group is read");
+        reader.query_sql(WIDE_OTHER_TEXT_FILTER).expect("plans");
+        assert_eq!(
+            decodes(&sections),
+            text,
+            "another text column: its group is decoded"
+        );
+        reader.query_sql(WIDE_INT_FILTER).expect("plans");
+        let both = decodes(&sections);
+        assert!(both > text, "the integer group is read");
+        assert_eq!(run_count(table, WIDE_TEXT_COUNT), WIDE_TEXT_COUNT_ROWS);
+        for sql in [WIDE_TEXT_FILTER, WIDE_OTHER_TEXT_FILTER, WIDE_INT_FILTER] {
+            reader.query_sql(sql).expect("plans");
+        }
+        let again = decodes(&sections);
+        assert_eq!(
+            again - both,
+            0,
+            "nothing is decoded twice, the count's groups included"
+        );
+        for section in &sections {
+            assert!(section.group_decodes() > 0);
+            assert_eq!(
+                section.group_decodes(),
+                section.kept_groups(),
+                "each group of a part decoded once, and kept"
+            );
+        }
+        assert_eq!(kept_and_held(&sections).1, 0, "and nothing is held after");
+    }
+
+    /// The bytes of one part's groups `sql` reads on a fresh wide table, and of all of them: kept
+    /// with room for all, so the most decoded at once is every group.
+    fn one_parts_groups(sql: &str) -> (u64, u64) {
+        let probe = wide_table(WIDE_ROOMY_BUDGET_BYTES);
+        probe.budget.reset_peak_decoded_bytes();
+        probe
+            .table
+            .reader()
+            .expect("reader")
+            .query_sql(sql)
+            .expect("runs");
+        let parts = sections_of(&probe.table).len() as u64;
+        let all = probe.budget.peak_decoded_bytes();
+        (all.div_ceil(parts), all)
+    }
+
+    /// The most a statement past the group line `line` may hold decoded at once, over parts of
+    /// `part` bytes read on `threads` threads: the line; the warm-up's tasks, a section each; one
+    /// part for the statement's walk; and when it prunes, the streamed prune's runs, each at most
+    /// [`PRUNE_CHUNK_GROUP_BYTES`] or one section.
+    fn held_past_the_line(line: u64, part: u64, threads: u64, prunes: bool) -> u64 {
+        let prune = match prunes {
+            true => threads * (PRUNE_CHUNK_GROUP_BYTES as u64).max(part),
+            false => 0,
+        };
+        line + prune + threads * part + part
+    }
+
+    /// A cold wide table for `sql`, of more parts than the loads in flight can hold, whose process
+    /// reaches the group line [`PARTS_UNDER_THE_LINE`] parts in, read through the production line
+    /// math; with the line, and the most `sql` may hold at once past it ([`held_past_the_line`]).
+    fn crossing_table(sql: &str, prunes: bool) -> (WideTable, u64, u64) {
+        let threads = available_parallelism().map_or(1, |n| n.get());
+        let (part, _) = one_parts_groups(sql);
+        let line = PARTS_UNDER_THE_LINE * part;
+        let parts = PARTS_UNDER_THE_LINE as usize + CROSSING_PARTS_PER_THREAD * (threads + 1);
+        let bound = held_past_the_line(line, part, threads as u64, prunes);
+        let all = part * parts as u64;
+        assert!(
+            prunes || bound < all,
+            "{sql}: the bound {bound} is under all {all}"
+        );
+        let wide = wide_table_of(WIDE_ROOMY_BUDGET_BYTES, parts);
+        // The line is the limit less the budget; nothing else resident.
+        wide.budget
+            .set_memory_reading(WIDE_ROOMY_BUDGET_BYTES + line, 0);
+        (wide, line, bound)
+    }
+
+    /// A cold `sql` crossing the group line ([`crossing_table`]): it keeps groups until the line
+    /// and none past it, the most it decodes at once stays within [`held_past_the_line`], a
+    /// second run keeps nothing more, and it holds nothing after. Its rows.
+    fn assert_crossing_the_group_line_keeps_nothing_past_it(
+        sql: &str,
+        prunes: bool,
+    ) -> Vec<RecordBatch> {
+        let (wide, line, bound) = crossing_table(sql, prunes);
+        let sections = sections_of(&wide.table);
+        let reader = wide.table.reader().expect("reader");
+        wide.budget.reset_peak_decoded_bytes();
+        let rows = reader.query_sql(sql).expect("runs");
+        let peak = wide.budget.peak_decoded_bytes();
+        assert!(
+            peak <= bound,
+            "{sql}: decoded {peak} at once, past the line {line} by more than the loads in flight: {bound}"
+        );
+        let (kept, held) = kept_and_held(&sections);
+        assert_eq!(held, 0, "{sql}: nothing held after");
+        assert!(kept > 0, "{sql}: groups are kept up to the line");
+        let decoded = decodes(&sections);
+        assert!(kept < decoded, "{sql}: and none past it");
+        reader.query_sql(sql).expect("runs again");
+        assert_eq!(
+            kept_and_held(&sections),
+            (kept, 0),
+            "{sql}: past the line, a second run keeps nothing more"
+        );
+        rows
+    }
+
+    /// The covered count over every section's value counts, read table-wide while it is planned.
+    #[test]
+    fn a_count_crossing_the_group_line_keeps_nothing_past_it() {
+        let rows = assert_crossing_the_group_line_keeps_nothing_past_it(WIDE_TEXT_COUNT, false);
+        let count = rows[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count column is Int64")
+            .value(0);
+        assert_eq!(count, WIDE_TEXT_COUNT_ROWS);
+    }
+
+    /// A filter's plan, through the streamed prune.
+    #[test]
+    fn a_filter_plan_crossing_the_group_line_keeps_nothing_past_it() {
+        assert_crossing_the_group_line_keeps_nothing_past_it(WIDE_TEXT_FILTER, true);
+    }
+
+    /// Sections a cancelled statement's table is written as, per thread a load reads on: more
+    /// than one per task, so a load that read on past the cancel would show it.
+    const CANCEL_SECTIONS_PER_THREAD: usize = 4;
+    /// Longest a cancelled statement may take to return.
+    const CANCEL_RETURNS_WITHIN: Duration = Duration::from_secs(10);
+    /// How long the loads must go without a decode, once released, to count as ended.
+    const LEFT_RUNNING_QUIET: Duration = Duration::from_millis(200);
+    /// Longest the test waits for them to end.
+    const LEFT_RUNNING_ENDS_WITHIN: Duration = Duration::from_secs(10);
+    /// How often that wait looks.
+    const LEFT_RUNNING_POLL: Duration = Duration::from_millis(1);
+    /// The name the in-memory catalog gives a cancelled statement's table.
+    const CANCELLED_TABLE: &str = "wide";
+
+    /// `sql` run on `wide` through a connection and cancelled once its loads have read a section,
+    /// in a process with no memory limit. With `returns_while_parked`, the call must return
+    /// cancelled while the loads are still held at the gate; otherwise they are released at the
+    /// cancel. Returns the call's result, once the loads it left running have ended, and the
+    /// sections decoded when it was cancelled.
+    fn cancelled_mid_load(
+        wide: &WideTable,
+        sections: &[Arc<SummariesSection>],
+        sql: &str,
+        returns_while_parked: bool,
+    ) -> (Result<Vec<RecordBatch>, InfinoError>, usize) {
+        let gate = Gate::over(sections);
+        let db = connect("memory://").expect("connect");
+        db.register_for_test(CANCELLED_TABLE, wide.table.clone());
+        let cancel = QueryCancel::new();
+        let (sent, returned) = mpsc::channel();
+        let (running, cancelling) = (db.clone(), cancel.clone());
+        let sql = sql.replace("supertable", CANCELLED_TABLE);
+        let worker = spawn(move || {
+            let _ = sent.send(running.query_sql_cancellable(&sql, &cancelling));
+        });
+        gate.wait_for_a_read();
+        let at_cancel = decodes(sections);
+        cancel.cancel();
+        if !returns_while_parked {
+            gate.open();
+        }
+        let result = returned.recv_timeout(CANCEL_RETURNS_WITHIN);
+        gate.open();
+        worker.join().expect("the query thread");
+        wait_for_left_running_work(sections, &gate);
+        (result.expect("the cancelled statement returns"), at_cancel)
+    }
+
+    /// A cold filter's plan cancelled while its streamed prune loads a part's groups: its loads
+    /// run as tasks of the statement, so the call returns while they read, and each finishes the
+    /// section it is on and reads no other, holding nothing after.
+    #[test]
+    fn a_filter_plan_cancelled_mid_load_reads_no_further_section() {
+        let threads = available_parallelism().map_or(1, |n| n.get());
+        let wide = wide_table_of(
+            WIDE_ROOMY_BUDGET_BYTES,
+            CANCEL_SECTIONS_PER_THREAD * threads,
+        );
+        let sections = sections_of(&wide.table);
+        let (result, at_cancel) = cancelled_mid_load(&wide, &sections, WIDE_TEXT_FILTER, true);
+        assert!(
+            matches!(result, Err(InfinoError::Cancelled(_))),
+            "got {result:?}"
+        );
+        // Each load under way at the cancel finishes at most the section it is on.
+        let read = decodes(&sections);
+        assert!(
+            read <= at_cancel + threads,
+            "{read} of {} sections read, {at_cancel} at the cancel: a load read on past it",
+            sections.len()
+        );
+        assert_eq!(kept_and_held(&sections).1, 0, "nothing held after");
+    }
+
+    /// A cold count cancelled while it warms the value counts it is answered from: that warm-up
+    /// blocks inside planning and runs to its end, as on main, but past the group line it keeps
+    /// nothing more, so the most decoded at once stays within [`held_past_the_line`]. It holds
+    /// nothing after, and the count asked again is right.
+    #[test]
+    fn a_count_cancelled_mid_load_stays_within_the_group_line() {
+        let (wide, line, bound) = crossing_table(WIDE_TEXT_COUNT, false);
+        let sections = sections_of(&wide.table);
+        wide.budget.reset_peak_decoded_bytes();
+        let (result, _) = cancelled_mid_load(&wide, &sections, WIDE_TEXT_COUNT, false);
+        assert!(
+            matches!(result, Err(InfinoError::Cancelled(_))),
+            "got {result:?}"
+        );
+        let peak = wide.budget.peak_decoded_bytes();
+        assert!(
+            peak <= bound,
+            "decoded {peak} at once, past the line {line} by more than the loads in flight: {bound}"
+        );
+        assert_eq!(kept_and_held(&sections).1, 0, "nothing held after");
+        let rows = wide
+            .table
+            .reader()
+            .expect("reader")
+            .query_sql(WIDE_TEXT_COUNT)
+            .expect("the count");
+        let count = rows[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count column is Int64")
+            .value(0);
+        assert_eq!(count, WIDE_TEXT_COUNT_ROWS);
+    }
+
+    /// Wait for the loads a cancelled statement left running to end: none at `gate`, no group
+    /// held in `sections`, and no decode for [`LEFT_RUNNING_QUIET`]; at most
+    /// [`LEFT_RUNNING_ENDS_WITHIN`].
+    fn wait_for_left_running_work(sections: &[Arc<SummariesSection>], gate: &Gate) {
+        let deadline = Instant::now() + LEFT_RUNNING_ENDS_WITHIN;
+        let mut last = (decodes(sections), Instant::now());
+        while Instant::now() < deadline {
+            let now = decodes(sections);
+            if now != last.0 {
+                last = (now, Instant::now());
+            }
+            if gate.idle()
+                && kept_and_held(sections).1 == 0
+                && last.1.elapsed() >= LEFT_RUNNING_QUIET
+            {
+                return;
+            }
+            sleep(LEFT_RUNNING_POLL);
+        }
     }
 }

@@ -2997,8 +2997,10 @@ mod tests {
 
     use super::*;
     use crate::{
+        storage::LocalFsStorageProvider,
         supertable::{
             manifest::summaries::test_support::{BudgetedCache, budgeted_cache, open_through},
+            query::provider::DistinctFold,
             reader_cache::disk::HeapBudget,
         },
         test_helpers::fault_storage::{FaultOp, FaultStorage},
@@ -4554,5 +4556,115 @@ mod tests {
     fn run_slots_cost_a_pointer_until_used() {
         assert!(size_of::<OnceLock<Box<RunSlots>>>() <= 16);
         assert!(size_of::<OnceLock<Box<KeptRun>>>() <= 16);
+    }
+
+    /// A distinct-count fold that met a superfile without the column has no estimate to give, so
+    /// it takes no further table's sketch: tables large enough to keep theirs keep none.
+    #[test]
+    fn a_distinct_fold_past_an_unknown_superfile_takes_no_tables_sketch() {
+        let table = |step: i64| -> Vec<(i64, u64)> {
+            (0..SKETCH_KEPT_ENTRIES as i64)
+                .map(|at| (at * step, 1))
+                .collect()
+        };
+        let tables = [table(3), table(5)];
+        let group = Arc::new(group_with_tables(
+            &tables.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        ));
+        let mut fold = DistinctFold::default();
+        fold.add(None);
+        for index in 0..tables.len() {
+            let row = ColumnRow {
+                group: GroupRef::Passing(Arc::clone(&group)),
+                index,
+            };
+            fold.add(Some(&ColumnStats::Section(row)));
+        }
+        assert_eq!(
+            fold.finish(),
+            None,
+            "a superfile without the column: no estimate"
+        );
+        assert!(
+            group
+                .values_sketches
+                .lock()
+                .expect("not poisoned")
+                .is_empty(),
+            "no table's sketch was taken"
+        );
+    }
+
+    /// `n` of the test columns whose statistics are each in groups of their own, so a read of one
+    /// decodes none of another's.
+    fn columns_in_separate_groups(section: &SummariesSection, n: usize) -> Vec<FieldId> {
+        let mut picked: Vec<(FieldId, Vec<usize>)> = Vec::new();
+        for column in [AMOUNT, KIND, FLAG, RATIO, EMPTY, ONLY_SECOND] {
+            let groups: Vec<usize> = section.groups_of(&[column]).collect();
+            if !groups.is_empty()
+                && picked
+                    .iter()
+                    .all(|(_, seen)| seen.iter().all(|group| !groups.contains(group)))
+            {
+                picked.push((column, groups));
+            }
+        }
+        assert!(picked.len() >= n, "{n} columns in separate groups");
+        picked
+            .into_iter()
+            .take(n)
+            .map(|(column, _)| column)
+            .collect()
+    }
+
+    /// A section a table with no metadata cache reads from storage by its header counts the groups
+    /// it keeps against a budget, as a cached section does: with memory to spare it keeps what it
+    /// reads, as main does; past the group line it keeps nothing more, and reads as written.
+    #[tokio::test]
+    async fn a_stored_section_keeps_what_it_reads_until_the_group_line() {
+        let (ids, owned) = two_superfiles();
+        let real = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
+        let whole = SummariesSection::parse(Bytes::from(real.clone())).expect("parse");
+        let [first, second] = columns_in_separate_groups(&whole, 2)[..] else {
+            unreachable!("two columns");
+        };
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let uri = summaries_uri(&ContentHash::of(&real));
+        storage
+            .put_overwrite(&uri, Bytes::from(real.clone()))
+            .await
+            .expect("store");
+        let tables_end = head_length(&real).expect("head");
+        let stored = SummariesSection::open_stored(
+            Bytes::from(real[..tables_end].to_vec()),
+            real.len(),
+            ContentHash::of(&real),
+            storage,
+            uri,
+        )
+        .expect("open");
+        let budget = test_budget(every_group_bytes(&whole));
+        stored.count_groups_against(budget);
+
+        assert_eq!(stored.stat(0, first), whole.stat(0, first));
+        let kept = stored.kept_groups();
+        assert!(kept > 0, "with memory to spare it keeps what it read");
+
+        budget.set_past_run_line(true);
+        assert_eq!(stored.stat(0, second), whole.stat(0, second));
+        assert_eq!(
+            stored.kept_groups(),
+            kept,
+            "past the line it keeps nothing more"
+        );
+        let decodes = stored.group_decodes();
+        assert_eq!(stored.stat(0, second), whole.stat(0, second));
+        assert!(
+            stored.group_decodes() > decodes,
+            "so a second read decodes again"
+        );
+        assert_eq!(stored.held_groups(), 0, "and holds nothing after");
     }
 }
