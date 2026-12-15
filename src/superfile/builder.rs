@@ -1610,7 +1610,7 @@ impl BuilderOptions {
     /// an index-only column has no text to re-analyze from — so refusing
     /// would stop compaction outright on such a table, and forever. The
     /// merge proceeds, the output stays honestly marked stale, and a
-    /// reindex that re-analyzes is the only thing that clears it.
+    /// re-analyzing optimize is the only thing that clears it.
     ///
     /// Columns are matched by name; a column the reader does not have is
     /// left alone, since a shape mismatch is the carry compatibility
@@ -4755,8 +4755,9 @@ impl SuperfileBuilder {
         // it is carried too — re-packed when the source predates the packed
         // layout, which is the upgrade a rewrite is expected to perform.
         // Opening the source checked only a packed sidecar's header, so its
-        // blocks are checked here. One with a bad block is rebuilt from the
-        // `_id` column instead, so a rewrite repairs it rather than failing.
+        // blocks are checked here. One with a bad block, or a source that
+        // predates the sidecar, gets one built from the `_id` column, so a
+        // rewrite leaves no superfile without a packed sidecar.
         let raw_ids = region(kv::IDS_OFFSET, kv::IDS_LENGTH)?.map(|r| bytes.slice(r));
         let ids_bytes: Vec<u8> = match (&raw_ids, source.id_sidecar_is_packed()) {
             (Some(ids), true) => match ids::PackedIds::open(ids, source.n_docs() as usize)
@@ -4769,7 +4770,7 @@ impl SuperfileBuilder {
                 }
             },
             (Some(ids), false) => ids::encode_packed(ids),
-            (None, _) => Vec::new(),
+            (None, _) => rebuild_id_sidecar(source)?,
         };
 
         let n_docs = self.next_local_doc_id as u64;
@@ -5534,7 +5535,30 @@ pub(crate) fn merge_builder_opts(
     for input in inputs {
         opts.lower_analysis_revision_to(&input.reader);
     }
+    keep_stored_rerank_codecs(&mut opts, inputs);
     Ok(opts)
+}
+
+/// Give each vector column the rerank codec every input stores for it, when
+/// they agree and the codec merges without re-encoding: the stored codec is
+/// what scoring reads, and a table written before a default changed keeps
+/// the codec its files hold.
+fn keep_stored_rerank_codecs(opts: &mut BuilderOptions, inputs: &[MergeInput]) {
+    for column in &mut opts.vector_columns {
+        let mut stored = inputs.iter().map(|input| {
+            input.reader.vec().and_then(|v| {
+                v.vector_columns_config()
+                    .find(|c| c.name == column.column)
+                    .map(|c| c.rerank_codec)
+            })
+        });
+        let Some(Some(first)) = stored.next() else {
+            continue;
+        };
+        if first.is_ivf_mergeable() && stored.all(|codec| codec == Some(first)) {
+            column.rerank_codec = first;
+        }
+    }
 }
 
 /// Some of a gathered row group's rows (see
@@ -6269,7 +6293,9 @@ mod tests {
             },
         },
         supertable::manifest::ScalarStatsAgg,
-        test_helpers::{decimal128_ids, default_vector_config},
+        test_helpers::{
+            decimal128_id_field, decimal128_ids, default_vector_config, distinct_unit_vectors,
+        },
         utils::terms::DictEntry,
     };
 
@@ -6888,7 +6914,7 @@ mod tests {
     /// Refusing instead would be the worse failure: an index-only column
     /// cannot be re-analyzed at all, so a table holding one could never
     /// compact again. The output is marked with what it actually holds
-    /// and stays queued for a reindex.
+    /// and stays queued for a re-analyzing optimize.
     #[test]
     fn a_mixed_revision_merge_takes_the_minimum_and_does_not_refuse() {
         let schema = schema_with_fts();
@@ -10961,7 +10987,7 @@ mod tests {
         (opts, batch, bytes)
     }
 
-    /// Rewrite `source` the way a reindex does: keep its body and FTS index,
+    /// Rewrite `source` the way an upgrade does: keep its body and FTS index,
     /// and write the new file.
     fn carry_rewrite(
         opts: BuilderOptions,
@@ -11012,6 +11038,107 @@ mod tests {
         )
         .expect("splice the raw sidecar");
         Bytes::from(out)
+    }
+
+    /// `bytes` re-spliced with no stable-id sidecar and none of its footer
+    /// keys, the form a writer that predates the sidecar left.
+    fn without_id_sidecar(bytes: &Bytes) -> Bytes {
+        let source = SuperfileReader::open(bytes.clone()).expect("open packed superfile");
+        let src_kv = extract_kv_map(&source.parquet_metadata()).expect("footer kvs");
+        let at = |key: &str| -> usize { src_kv[key].parse().expect("numeric region key") };
+        let fts = at(kv::FTS_OFFSET)..at(kv::FTS_OFFSET) + at(kv::FTS_LENGTH);
+        let sidecar_keys = [kv::IDS_LAYOUT, kv::IDS_OFFSET, kv::IDS_LENGTH];
+        let kvs: Vec<(String, String)> = src_kv
+            .iter()
+            .filter(|(k, _)| !sidecar_keys.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut out = Vec::new();
+        splice_carried_body_to(
+            &bytes[..fts.start],
+            fts.start as u64,
+            &source.parquet_metadata(),
+            &bytes[fts.clone()],
+            fts.len() as u64,
+            empty(),
+            0,
+            empty(),
+            0,
+            RangeStream::none(),
+            &kvs,
+            &mut out,
+        )
+        .expect("splice without a sidecar");
+        Bytes::from(out)
+    }
+
+    /// A merge keeps the rerank codec its inputs store only when they all
+    /// store the same one and it merges without re-encoding; otherwise the
+    /// output has the codec the table asks for.
+    #[test]
+    fn a_merge_keeps_a_stored_rerank_codec_every_input_shares() {
+        const ROWS: usize = 4;
+        const ASKED_FOR: RerankCodec = RerankCodec::Sq16Adaptive;
+        let schema = Arc::new(Schema::new(vec![decimal128_id_field("doc_id")]));
+        let options = |codec| {
+            BuilderOptions::new(
+                Arc::clone(&schema),
+                "doc_id",
+                vec![],
+                vec![default_vector_config("emb", 7).with_rerank_codec(codec)],
+            )
+        };
+        let input = |codec| {
+            let opts = options(codec);
+            let vectors = distinct_unit_vectors(ROWS, opts.vector_columns[0].dim, 7);
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(decimal128_ids(0..ROWS as u64))],
+            )
+            .expect("batch");
+            let mut b = SuperfileBuilder::new(opts).expect("new builder");
+            b.add_batch(&batch, &[vectors.as_slice()]).expect("add");
+            let bytes = Bytes::from(b.finish().expect("finish"));
+            MergeInput::same_shape(Arc::new(SuperfileReader::open(bytes).expect("open")), None)
+        };
+        let (residual, sq16) = (RerankCodec::Sq8Residual, RerankCodec::Sq16);
+        for (stored, want) in [
+            (&[residual, residual][..], residual),
+            (&[residual, sq16][..], ASKED_FOR),
+            (&[RerankCodec::Fp32][..], ASKED_FOR),
+        ] {
+            let inputs: Vec<MergeInput> = stored.iter().map(|&codec| input(codec)).collect();
+            let merged = merge_builder_opts(&inputs, options(ASKED_FOR)).expect("options");
+            assert_eq!(merged.vector_columns[0].rerank_codec, want, "{stored:?}");
+        }
+    }
+
+    /// A carried rewrite of a superfile with no id sidecar builds a packed
+    /// one, so an upgrade leaves it current instead of rewriting it again.
+    #[test]
+    fn a_missing_id_sidecar_is_built_on_carry() {
+        let (opts, _batch, packed) = sidecar_fixture();
+        let locals: Vec<u32> = (0..SIDECAR_ROWS as u32).collect();
+        let expected = SuperfileReader::open(packed.clone())
+            .expect("open packed superfile")
+            .take_by_local_doc_ids(&locals, &["doc_id"])
+            .expect("ids via the packed sidecar");
+
+        let bare = SuperfileReader::open(without_id_sidecar(&packed)).expect("open bare superfile");
+        assert!(!bare.id_sidecar_is_packed(), "the fixture has no sidecar");
+
+        let out = carry_rewrite(opts, &bare).expect("carry the body");
+        let rewritten = SuperfileReader::open(Bytes::from(out)).expect("open the rewrite");
+        assert!(
+            rewritten.id_sidecar_is_packed(),
+            "the carry builds the sidecar"
+        );
+        assert_eq!(
+            rewritten
+                .take_by_local_doc_ids(&locals, &["doc_id"])
+                .expect("ids via the built sidecar"),
+            expected
+        );
     }
 
     /// A superfile whose id sidecar is in the raw layout resolves `_id`

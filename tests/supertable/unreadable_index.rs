@@ -14,7 +14,7 @@
 
 use infino::{
     Bm25SearchOptions, ColdFetchMode, ConnectOptions, Connection, InfinoError, OptimizeError,
-    OptimizeOptions, ReindexError, ReindexOptions, Supertable, connect_with,
+    OptimizeOptions, Supertable, connect_with,
     superfile::format::{
         footer::read_kv_metadata,
         fts::{U32_BYTES, VERSION_MIN, hdr::VERSION_OFF},
@@ -23,7 +23,7 @@ use infino::{
 };
 use tempfile::TempDir;
 
-use crate::reindex_fixture::{N_DOCS, TABLE, edit_superfiles, probe_embedding, write_table};
+use crate::upgrade_fixture::{N_DOCS, TABLE, edit_superfiles, probe_embedding, write_table};
 
 /// Neighbours the vector search asks for.
 const PROBE_NEIGHBOURS: usize = 16;
@@ -126,15 +126,15 @@ fn assert_queries_unsupported(tier: Tier, too_old: &TooOldTable) {
     assert_unsupported(tier, "query_sql", &sql);
 }
 
-/// Reindex and optimize of `too_old` are refused as `Unsupported`.
+/// The status and an optimize of `too_old` are refused as `Unsupported`.
 fn assert_maintenance_unsupported(tier: Tier, too_old: &TooOldTable) {
     let table = &too_old.table;
-    let reindex = table
-        .reindex(&ReindexOptions::rewriting())
-        .expect_err("reindex of an index too old to read");
+    let status = table
+        .optimize_status(&OptimizeOptions::default())
+        .expect_err("status of an index too old to read");
     assert!(
-        matches!(reindex, ReindexError::Unsupported(_)) && reindex.to_string().contains(FIX),
-        "{tier:?} reindex: {reindex:?}"
+        matches!(status, OptimizeError::Unsupported(_)) && status.to_string().contains(FIX),
+        "{tier:?} status: {status:?}"
     );
     let optimize = table
         .optimize(&OptimizeOptions::default())

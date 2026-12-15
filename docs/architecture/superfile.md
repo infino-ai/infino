@@ -100,7 +100,7 @@ Nested columns keep the default.
 
 The choice is made wherever rows are encoded: a fresh build, a
 compaction merge (from the merged rows, so a compacted superfile is
-decided on its own data), and a bulk load. A reindex that rebuilds
+decided on its own data), and a bulk load. A format upgrade that rebuilds
 only the search indexes carries the column data over unchanged. Each
 column chunk records its own encoding, so superfiles written either way
 read the same, in infino and in any Parquet reader.

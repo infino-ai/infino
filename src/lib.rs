@@ -188,7 +188,7 @@ pub use catalog::{
 };
 pub use config::{
     CompactionSettings, CompactionSteps, GcSettings, OptimizeOptions, OptimizeSteps,
-    RecalibratePolicy, ReindexMode, ReindexOptions, ReindexTarget, SuperfileIndex,
+    RecalibratePolicy,
 };
 /// Rows as JSON documents, mapped to one Arrow batch under a table's schema
 /// — what [`Supertable::append_rows`] does before it appends. For a server
@@ -215,14 +215,14 @@ pub use superfile::{
     vector::{distance::Metric, rerank_codec::RerankCodec},
 };
 pub use supertable::{
-    Consistency, GcError, GcReport, MutationStats, OptimizeError, ReindexError,
+    Consistency, GcError, GcReport, MutationStats, OptimizeError,
     idempotency::{IdempotencyToken, TokenStatus},
+    optimize::upgrade::OptimizeStatus,
     query::{
         column_cache::set_decoded_column_cache_bytes,
         multi_field::{Bm25FieldsOptions, FieldClause},
         vector::VectorFilter,
     },
-    reindex::{PlannedRepair, ReindexReport, StalenessReport},
     schema::{
         ColumnIndex, FieldDef, FieldId, TableSchema,
         change::{FieldPatch, SchemaPatch},

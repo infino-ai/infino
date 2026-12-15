@@ -480,8 +480,8 @@ superfile, which then saves the index's bytes.
 
 A query that needs a term index the manifest names, and cannot use it,
 fails: with `Unsupported` when the root or a slice is in a layout this
-engine no longer reads (the message says to run `optimize()` or
-`reindex()`, which rebuild it), `Io` when the read failed and may
+engine no longer reads (the message says to run `optimize()`, which
+rebuilds it), `Io` when the read failed and may
 succeed next time, and `Backend` when the object is gone or corrupt.
 Maintenance repairs the first and last kinds by rebuilding from the
 superfiles, and a commit on top of them restarts the index from its own
@@ -516,13 +516,12 @@ A superfile's indexes can fall behind what the engine writes today on two
 independent axes, and they need different repairs:
 
 - **The layout** — the index blob's version, or a footer that stores a
-region key more than once. A blob below the current version, or with a
-duplicated key, is rewritten by copying its postings into a current blob;
-the terms themselves are fine. Every blob version the engine reads is
-current, so a stale version arises only once the current version moves
-past one the engine still reads. A blob older than the oldest version the
-engine reads is not repaired: it fails to open, with an error that names
-the release to reindex it with.
+region key more than once, or an `_id` sidecar that is missing or not
+packed. The superfile is rewritten by copying its postings into a current
+blob; the terms themselves are fine. The engine reads several blob versions
+older than the one it writes, and each of those is stale. A blob older than
+the oldest version the engine reads is not repaired: it fails to open, with
+an error that names the release to reindex it with.
 - **The analysis** — which revision of a named analysis chain produced the
 terms. Copying postings cannot fix this, so only re-analyzing the stored
 text does, and a column whose text was never stored cannot be repaired at
@@ -541,9 +540,15 @@ table's layout exactly as it found it. Reshaping is compaction's job.
 - **Rows and ids are unchanged**, tombstoned rows included. Dropping dead
 rows would renumber the survivors, so every doc id in the vector blob and
 the id sidecar would have to be rewritten.
-- **Only the index is rebuilt.** The Parquet body and the vector blob are
-copied as raw byte ranges, so a repair never re-encodes a row or decodes
-a vector.
+- **Only the index is rebuilt** where the superfile indexes the text
+columns the table does: the Parquet body and the vector blob are copied as
+raw byte ranges. A superfile with no full-text index, or whose columns no
+longer match the table's (one was dropped, say), goes through compaction's
+merge instead. That writes its rows again and keeps quantized vectors as stored,
+but decodes full-precision ones and indexes them afresh.
+- **A drain keeps its sources.** A superfile that an unfinished drain into
+the hidden vector index reads is left for a later run, because the drain
+finds it again by id and a repair changes the id.
 - **Deletions survive.** The input's tombstones are carried onto the
 output and registered in the same manifest that publishes it — either
 step later would leave the file live with its deletions invisible.

@@ -21,15 +21,14 @@ use serde_json::Value;
 
 use crate::{
     Bm25FieldsOptions, Bm25SearchOptions, BoolMode, FieldClause, GcError, GcReport,
-    IdempotencyToken, InfinoError, MutationStats, OptimizeError, OptimizeOptions, ReindexError,
-    ReindexOptions, TokenStatus, VectorFilter,
+    IdempotencyToken, InfinoError, MutationStats, OptimizeError, OptimizeOptions, OptimizeStatus,
+    TokenStatus, VectorFilter,
     catalog::ensure_expr_within_connective_cap,
     superfile::VectorSearchOptions,
     supertable::{
         Supertable as SupertableHandle,
         companion::check_purpose,
         hydrate::hydrate_from_reader,
-        reindex::{PlannedRepair, ReindexReport, StalenessReport},
         schema::{TableSchema, change::SchemaPatch},
         writer::StagedAppend,
     },
@@ -144,9 +143,7 @@ pub(crate) trait Table: Send + Sync {
         batches: &mut dyn RecordBatchReader,
         target_rows: usize,
     ) -> Result<usize, InfinoError>;
-    fn reindex(&self, opts: &ReindexOptions) -> Result<ReindexReport, ReindexError>;
-    fn index_staleness(&self, opts: &ReindexOptions) -> Result<StalenessReport, ReindexError>;
-    fn reindex_plan(&self, opts: &ReindexOptions) -> Result<Vec<PlannedRepair>, ReindexError>;
+    fn optimize_status(&self, opts: &OptimizeOptions) -> Result<OptimizeStatus, OptimizeError>;
     fn gc(&self, safety_gap: Duration) -> Result<GcReport, GcError>;
     fn companion(&self, purpose: &str) -> Result<Option<Supertable>, InfinoError>;
     fn apply_schema(
@@ -330,14 +327,8 @@ impl Table for SupertableHandle {
     ) -> Result<usize, InfinoError> {
         Ok(hydrate_from_reader(self, batches, target_rows)?)
     }
-    fn reindex(&self, opts: &ReindexOptions) -> Result<ReindexReport, ReindexError> {
-        SupertableHandle::reindex(self, opts)
-    }
-    fn index_staleness(&self, opts: &ReindexOptions) -> Result<StalenessReport, ReindexError> {
-        SupertableHandle::index_staleness(self, opts)
-    }
-    fn reindex_plan(&self, opts: &ReindexOptions) -> Result<Vec<PlannedRepair>, ReindexError> {
-        SupertableHandle::reindex_plan(self, opts)
+    fn optimize_status(&self, opts: &OptimizeOptions) -> Result<OptimizeStatus, OptimizeError> {
+        SupertableHandle::optimize_status(self, opts)
     }
     fn gc(&self, safety_gap: Duration) -> Result<GcReport, GcError> {
         SupertableHandle::gc(self, safety_gap)
@@ -939,9 +930,22 @@ impl Supertable {
         }
     }
 
-    /// Optimize (compact) the table.
+    /// Optimize the table: compact small superfiles, and rewrite every
+    /// superfile whose format is behind what this engine writes, leaving
+    /// rows, ids and ranking unchanged.
+    ///
+    /// Each rewrite is committed on its own, so a query sees either the
+    /// old file or its replacement, and an interrupted pass keeps the ones
+    /// it finished. A second pass over a current table rewrites nothing.
     pub fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
         self.inner.optimize(opts)
+    }
+
+    /// What the next [`Self::optimize`] under `opts` would upgrade, without
+    /// upgrading anything. Takes no writer slot, so it is safe beside a
+    /// running optimize.
+    pub fn optimize_status(&self, opts: &OptimizeOptions) -> Result<OptimizeStatus, OptimizeError> {
+        self.inner.optimize_status(opts)
     }
 
     /// Bulk-load `batches` into this table as a few big superfiles, for data
@@ -976,47 +980,6 @@ impl Supertable {
         target_rows: usize,
     ) -> Result<usize, InfinoError> {
         self.inner.hydrate(&mut batches, target_rows)
-    }
-
-    /// Rewrite every superfile whose full-text index is behind the format
-    /// this engine writes, leaving rows, ids and ranking unchanged.
-    ///
-    /// Each superfile is rewritten and committed on its own, so a query
-    /// sees either the old file or its replacement. Interrupting a run
-    /// keeps the rewrites it finished; running again resumes, because what
-    /// is left is read from the files rather than tracked in a journal.
-    /// Idempotent — a second run over a migrated table does nothing.
-    ///
-    /// A run killed mid-rewrite leaves its tombstone-sidecar seal behind
-    /// on the one superfile it held. The next run honours that seal rather
-    /// than assuming the owner is dead — it cannot tell a crashed writer
-    /// from a slow one — so it migrates everything else and counts that
-    /// file in [`ReindexReport::held_by_another_run`]. The seal is taken
-    /// over once it is older than
-    /// [`ReindexOptions::stale_seal_timeout_ms`], which is the knob to
-    /// lower when a crash is known rather than suspected.
-    pub fn reindex(&self, opts: &ReindexOptions) -> Result<ReindexReport, ReindexError> {
-        self.inner.reindex(opts)
-    }
-
-    /// What a [`Self::reindex`] would do, without doing it.
-    ///
-    /// The migration is on demand by design, which leaves an operator
-    /// needing an answer to "is anything behind, and what would repairing
-    /// it cost" before they rewrite committed data. This reads that answer
-    /// off the files and writes nothing.
-    ///
-    /// Takes no writer slot, so it is safe against a live table and safe
-    /// while a reindex or compaction is running — the numbers are then a
-    /// snapshot of something already in motion.
-    pub fn index_staleness(&self, opts: &ReindexOptions) -> Result<StalenessReport, ReindexError> {
-        self.inner.index_staleness(opts)
-    }
-
-    /// The superfiles [`Self::reindex`] would repair under `opts`, and the
-    /// repair each gets, without repairing anything.
-    pub fn reindex_plan(&self, opts: &ReindexOptions) -> Result<Vec<PlannedRepair>, ReindexError> {
-        self.inner.reindex_plan(opts)
     }
 
     /// Garbage-collect orphaned superfiles older than `safety_gap`.

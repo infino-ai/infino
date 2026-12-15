@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
-//! Planning which superfiles a migration has to rewrite.
+//! Bringing every superfile to the format this engine writes.
 //!
-//! A reindex job is a **one-input** compaction job: the same seal, merge
+//! An upgrade job is a **one-input** compaction job: the same seal, merge
 //! and manifest swap a merge already performs, with a single superfile
 //! going in and its rewritten replacement coming out. Reusing that path is
 //! what makes a migration atomic per superfile and safe across processes
@@ -17,16 +17,21 @@
 //! the files it must reach are exactly the large, already-compacted ones
 //! compaction skips — so the selection rule is different, and lives here.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use futures::future::join_all;
+use parquet::file::metadata::ParquetMetaData;
 use tracing::warn;
 use uuid::Uuid;
 
 mod build;
 
+#[cfg(any(test, feature = "test-helpers"))]
+use crate::supertable::writer::{
+    CommitListMetadata, build_subsection_offsets, persist_commit_async,
+};
 use crate::{
-    config::{self, ReindexMode, ReindexOptions, ReindexTarget, SuperfileIndex},
+    config::{self, OptimizeOptions},
     runtime_bridge::bridge_on_runtime,
     superfile::{
         format::footer::{BlobRegion, has_duplicated_region_key, resolved_regions},
@@ -35,10 +40,12 @@ use crate::{
     },
     supertable::{
         Supertable,
-        error::{CompactionError, ReindexError},
+        error::{CompactionError, OptimizeError},
         manifest::SubsectionOffsets,
         optimize::compact::{CompactionJob, JobOutcome, SuperfileMerge, max_merge_input_bytes},
-        query::dispatch::open_whole_superfile,
+        query::dispatch::open_reader,
+        reader_cache::ReadIntent,
+        writer::pending_drain_sources,
     },
 };
 
@@ -51,12 +58,9 @@ const REWRITES_PER_TERM_INDEX_REFRESH: usize = 16;
 
 /// Superfiles opened at once while deciding which are stale.
 ///
-/// Opening one materializes its bytes — there is no ranged read that
-/// fetches a header alone — so a fan-out over the whole manifest would
-/// hold the entire table resident just to read a version field. Assessing
-/// in batches keeps the peak at this many superfiles regardless of table
-/// size, while still overlapping enough fetches to hide latency on object
-/// storage, where this scan is one round trip per file.
+/// Each open reads a file's footer and index headers, not its body, so the
+/// bound is on requests in flight rather than on memory: enough to hide
+/// object-storage latency without a burst of opens per table.
 const SUPERFILES_ASSESSED_AT_ONCE: usize = 8;
 
 /// One superfile that is behind, with what a job needs to rewrite it.
@@ -73,6 +77,9 @@ pub(crate) struct StaleSuperfile {
     /// engine reads is sound, and a rewrite lays the footer out afresh
     /// from it, so it repairs this whatever the FTS index's state.
     pub(crate) has_duplicated_region_keys: bool,
+    /// The file has rows but no packed `_id` sidecar: none at all, or the
+    /// raw `i128` layout, which readers never serve hits from.
+    pub(crate) id_sidecar_unpacked: bool,
 }
 
 /// Where a superfile's footer says its blobs sit, judged against the file
@@ -93,7 +100,7 @@ pub(crate) enum FooterState {
     Inconsistent,
 }
 
-/// What one scan found: the superfiles a reindex can repair, the ones it
+/// What one scan found: the superfiles an upgrade can repair, the ones it
 /// must leave for a person, and how many the snapshot held.
 pub(crate) struct Assessment {
     pub(crate) stale: Vec<StaleSuperfile>,
@@ -104,13 +111,12 @@ pub(crate) struct Assessment {
 impl StaleSuperfile {
     /// Assess one superfile against what this engine writes today.
     ///
-    /// A superfile with no FTS index is never stale here — this migration
-    /// is about the FTS blob, and a file without one has nothing to say
-    /// about it.
+    /// A superfile with no FTS index has no FTS axis to be behind on.
     pub(crate) fn assess(
         superfile_id: Uuid,
         partition_key: Vec<u8>,
         live_bytes: u64,
+        n_docs: u64,
         reader: &SuperfileReader,
         has_duplicated_region_keys: bool,
     ) -> Self {
@@ -121,18 +127,21 @@ impl StaleSuperfile {
             live_bytes,
             fts,
             has_duplicated_region_keys,
+            // A supertable's `_id` is always Decimal128, so only a file with
+            // no rows has no sidecar once a rewrite has run.
+            id_sidecar_unpacked: n_docs > 0 && !reader.id_sidecar_is_packed(),
         }
     }
 
-    /// Whether a rewrite would change anything: the container is behind,
-    /// or the footer stores a stale duplicate.
+    /// Whether a rewrite would change anything: the FTS container or the
+    /// `_id` sidecar is behind, or the footer stores a stale duplicate.
     pub(crate) fn needs_rewrite(&self) -> bool {
-        self.fts.needs_rewrite() || self.has_duplicated_region_keys
+        self.fts.needs_rewrite() || self.has_duplicated_region_keys || self.id_sidecar_unpacked
     }
 
-    /// Whether this file is behind on anything a reindex repairs.
+    /// Whether this file is behind on anything an upgrade repairs.
     pub(crate) fn is_current(&self) -> bool {
-        self.fts.is_current() && !self.has_duplicated_region_keys
+        self.fts.is_current() && !self.has_duplicated_region_keys && !self.id_sidecar_unpacked
     }
 
     /// Columns a rewrite cannot repair, because their text was never
@@ -153,11 +162,20 @@ impl StaleSuperfile {
 /// that is what queries are served from; a stale earlier copy only misleads
 /// a reader that keeps the first.
 fn footer_state(reader: &SuperfileReader, offsets: Option<&SubsectionOffsets>) -> FooterState {
-    let metadata = reader.parquet_metadata();
-    // A reindex input is always opened whole; one that is not cannot be
-    // checked against its bytes, so it is left alone like any other doubt.
-    let (Some(resolved), Some(bytes)) = (resolved_regions(&metadata), reader.whole_file_bytes())
-    else {
+    footer_state_in(
+        &reader.parquet_metadata(),
+        reader.byte_source().size(),
+        offsets,
+    )
+}
+
+/// [`footer_state`] of the footer `metadata` in a file of `file_len` bytes.
+fn footer_state_in(
+    metadata: &ParquetMetaData,
+    file_len: u64,
+    offsets: Option<&SubsectionOffsets>,
+) -> FooterState {
+    let Some(resolved) = resolved_regions(metadata) else {
         return FooterState::Inconsistent;
     };
     // An older manifest may record no region; only a recorded one can
@@ -165,12 +183,12 @@ fn footer_state(reader: &SuperfileReader, offsets: Option<&SubsectionOffsets>) -
     let agrees = |manifest: Option<BlobRegion>, footer: Option<BlobRegion>| {
         manifest.is_none_or(|m| Some(m) == footer)
     };
-    let in_file = resolved.fit_within(bytes.len() as u64);
+    let in_file = resolved.fit_within(file_len);
     let matches_manifest =
         offsets.is_none_or(|o| agrees(o.fts, resolved.fts) && agrees(o.vec, resolved.vec));
     match (
         in_file && matches_manifest,
-        has_duplicated_region_key(&metadata),
+        has_duplicated_region_key(metadata),
     ) {
         (false, _) => FooterState::Inconsistent,
         (true, true) => FooterState::DuplicatedKeys,
@@ -178,141 +196,46 @@ fn footer_state(reader: &SuperfileReader, offsets: Option<&SubsectionOffsets>) -
     }
 }
 
-/// What a reindex *would* do, without doing any of it.
+/// What `optimize` would upgrade, without upgrading it.
 ///
-/// Every field here is derived from the same scan
-/// [`crate::Supertable::reindex`] plans from, so a number in this report
-/// is the number that run will act on — not an estimate of it.
-///
-/// It exists because the migration is deliberately on demand, and an
-/// operation nobody is told to run is one nobody runs. Every input to the
-/// decision — whether anything is behind, which axis, how many bytes move,
-/// which columns nothing can repair — was already being computed and then
-/// discarded inside `reindex`.
+/// Counted from the same scan the upgrade plans from, so each number is the
+/// one that pass acts on, except that the pass leaves the superfiles of an
+/// unfinished vector drain for a later one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct StalenessReport {
-    /// Superfiles in the table, stale or not — the denominator for
-    /// everything below.
+pub struct OptimizeStatus {
+    /// Superfiles in the table, current or not.
     pub superfiles: usize,
-    /// Superfiles whose container is behind or whose footer misplaces a
-    /// blob, which is exactly what [`crate::ReindexMode::Rewrite`] would
-    /// rewrite.
-    pub needing_rewrite: usize,
-    /// Superfiles holding terms an older analysis produced, which only
-    /// [`crate::ReindexMode::Reanalyze`] can repair.
+    /// Superfiles behind what this engine writes that the next optimize
+    /// rewrites under the options given.
+    pub needing_upgrade: usize,
+    /// Live bytes in those superfiles, which the upgrade reads and writes
+    /// again.
+    pub bytes_to_upgrade: u64,
+    /// Superfiles holding terms an older analyzer produced, left as they
+    /// are because re-analysis is off.
     ///
-    /// Counts only files with at least one stale column whose text is
-    /// stored. A file whose stale columns are all index-only cannot be
-    /// repaired and is named through [`Self::unrepairable_columns`]
-    /// instead, because re-analyzing it would rewrite the corpus and
-    /// change nothing.
+    /// Counts only files with a stale column whose text is stored; an
+    /// index-only column is named in [`Self::unrepairable_columns`].
     pub awaiting_reanalysis: usize,
-    /// Live bytes in the superfiles a [`crate::ReindexMode::Rewrite`]
-    /// would read and write again.
-    ///
-    /// The cost of the cheap mode, for sizing a run. Re-analysis touches
-    /// these *and* the files in [`Self::awaiting_reanalysis`], and costs
-    /// far more per byte besides, so this does not bound it.
-    pub bytes_to_rewrite: u64,
-    /// Columns no rewrite and no re-analysis can repair, because their
-    /// text was never stored.
-    ///
-    /// Non-empty means a fully migrated table will still hold terms from
-    /// an older analysis in these columns, and the only remaining repair
-    /// is re-ingesting them from their source.
+    /// Columns no upgrade can bring to the current analyzer, because their
+    /// text was never stored. Re-ingesting them from their source is the
+    /// only repair.
     pub unrepairable_columns: Vec<String>,
-    /// Superfiles whose footer places a blob somewhere the file or its
-    /// manifest entry contradicts, which a reindex reports and never
-    /// rewrites.
-    ///
-    /// Nothing in the file says whether the footer or the manifest is
-    /// right, so a rewrite could carry the wrong bytes and leave a file
-    /// that only looks consistent. Non-empty means a superfile needs a
-    /// person, not a migration; these are counted nowhere else.
+    /// Superfiles whose footer places a blob where the file or its manifest
+    /// entry contradicts. Nothing says which side is right, so optimize
+    /// never rewrites them; they need a person.
     pub inconsistent_footers: Vec<Uuid>,
 }
 
-impl StalenessReport {
-    /// Whether a reindex would do anything at all.
-    ///
-    /// A table can be current and still hold
-    /// [`Self::inconsistent_footers`], which no reindex acts on.
+impl OptimizeStatus {
+    /// Whether every superfile is in the current format, with its terms
+    /// from the current analyzer wherever an upgrade can re-analyze them. A
+    /// current table can still hold [`Self::unrepairable_columns`] and
+    /// [`Self::inconsistent_footers`].
     pub fn is_current(&self) -> bool {
-        self.needing_rewrite == 0 && self.awaiting_reanalysis == 0
+        self.needing_upgrade == 0 && self.awaiting_reanalysis == 0
     }
-}
-
-/// One superfile a reindex would repair, and how.
-///
-/// What [`StalenessReport`] counts, this names. A caller reviewing a
-/// migration before running it needs the list rather than the totals —
-/// which files move, and which of them pay for a re-analysis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct PlannedRepair {
-    /// The superfile this job reads and replaces.
-    pub superfile_id: Uuid,
-    /// The repair it gets. Never [`ReindexMode::Auto`]: that is the
-    /// question a plan answers, so it is already resolved here.
-    pub mode: ReindexMode,
-    /// Live bytes in the superfile, so a caller can size the run.
-    pub live_bytes: u64,
-}
-
-/// What a reindex did.
-///
-/// Counted against the snapshot the run planned from, which is one moment
-/// and not a lock. A concurrent compaction can merge a superfile this run
-/// planned to repair; the job then finds it gone and does nothing, while
-/// the merged output — no newer than its oldest input, so stale in the
-/// same way — was not in the plan and is not repaired here. A run that
-/// reports nothing left can therefore be followed by one that finds work,
-/// which is the price of not holding the table still for a migration.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ReindexReport {
-    /// Superfiles rewritten into the current format.
-    pub rewritten: usize,
-    /// Superfiles already in the current format when the run planned.
-    pub already_current: usize,
-    /// Superfiles holding terms from an older analysis, which a rewrite
-    /// cannot repair.
-    ///
-    /// A rewrite copies postings, so it moves the container and leaves the
-    /// terms alone. Clearing these needs re-analysis from the stored text,
-    /// a separate and far more expensive operation — so they are counted
-    /// here rather than rewritten pointlessly on every run.
-    pub awaiting_reanalysis: usize,
-    /// Stale superfiles this run could not take, because another run holds
-    /// their tombstone sidecar, took it over, or kept it moving.
-    ///
-    /// The sidecar seal is the cross-process guard that keeps two writers
-    /// off one superfile, and it is held by superfile rather than by
-    /// table — so a concurrent compaction, or a *crashed* run whose seal
-    /// outlives it, blocks that file and nothing else. Skipping it and
-    /// carrying on is what lets a resume make progress on the rest of the
-    /// table; failing the run would let one abandoned seal hold a whole
-    /// migration for as long as the seal takes to go stale.
-    ///
-    /// Non-zero means the table is not fully migrated and the work is
-    /// still there to do. Run again: a live owner will have finished, and
-    /// an abandoned seal is taken over once it is older than
-    /// [`crate::ReindexOptions::stale_seal_timeout_ms`].
-    pub held_by_another_run: usize,
-    /// Columns carried forward still stale, because their text was never
-    /// stored and nothing in the file can regenerate their terms.
-    ///
-    /// Non-empty means the migration is as complete as this engine can
-    /// make it and the table still holds terms from an older analysis.
-    /// The only remaining repair is re-ingesting those columns from their
-    /// source, which is outside the engine — so this is reported rather
-    /// than swallowed.
-    pub unrepairable_columns: Vec<String>,
-    /// Superfiles left untouched because their footer places a blob
-    /// somewhere the file or its manifest entry contradicts; see
-    /// [`StalenessReport::inconsistent_footers`].
-    pub inconsistent_footers: Vec<Uuid>,
 }
 
 /// One rewrite job per stale superfile.
@@ -329,47 +252,25 @@ pub struct ReindexReport {
 /// an interrupted migration resume by simply re-planning: the superfiles
 /// already rewritten are no longer stale and drop out.
 ///
-/// Under [`ReindexMode::Rewrite`] this selects on
-/// [`StaleSuperfile::needs_rewrite`] rather than on staleness in general,
-/// and the difference is what makes a migration terminate. A rewrite
-/// carries postings across, so it moves a file's container to the current
-/// one and leaves its analysis revision exactly where it was — planning a
-/// rewrite for a file that is only analysis-stale would emit the same job
-/// on every run, each producing a file as stale as the last. Those files
-/// need re-analysis, and under that mode they are reported rather than
-/// rewritten.
-pub(crate) fn plan_jobs(
-    stale: &[StaleSuperfile],
-    mode: ReindexMode,
-) -> Vec<(CompactionJob, Repair)> {
+/// Without `reanalyze` this selects on [`StaleSuperfile::needs_rewrite`]
+/// rather than on staleness in general, and the difference is what makes
+/// the upgrade terminate. A rewrite carries postings across, so it leaves a
+/// file's analysis revision where it was; planning one for a file that is
+/// only analysis-stale would emit the same job on every pass.
+pub(crate) fn plan_jobs(stale: &[StaleSuperfile], reanalyze: bool) -> Vec<(CompactionJob, Repair)> {
     let mut stale: Vec<&StaleSuperfile> = stale
         .iter()
-        .filter(|s| match mode {
-            // A rewrite copies postings, so it cannot clear an analysis
-            // revision — planning one for a file that is only
-            // analysis-stale would emit the same job forever.
-            ReindexMode::Rewrite => s.needs_rewrite(),
-            // Re-analysis produces new terms and a current container, so
-            // it repairs either axis.
-            ReindexMode::Auto | ReindexMode::Reanalyze => {
-                s.needs_rewrite() || s.fts.needs_reanalysis()
-            }
-        })
+        .filter(|s| s.needs_rewrite() || (reanalyze && s.fts.needs_reanalysis()))
         .collect();
     stale.sort_by_key(|s| s.superfile_id);
     stale
         .into_iter()
         .map(|s| {
-            let repair = match mode {
-                ReindexMode::Rewrite => Repair::Layout,
-                ReindexMode::Reanalyze => Repair::Terms,
-                // The cheapest repair that makes *this* file current:
-                // copying postings cannot clear a stale revision, so only
-                // a file whose terms are current can take the cheap one.
-                ReindexMode::Auto => match s.fts.needs_reanalysis() {
-                    true => Repair::Terms,
-                    false => Repair::Layout,
-                },
+            // The cheapest repair that makes this file current: copying
+            // postings cannot clear a stale revision.
+            let repair = match reanalyze && s.fts.needs_reanalysis() {
+                true => Repair::Terms,
+                false => Repair::Layout,
             };
             let job = CompactionJob {
                 partition_key: s.partition_key.clone(),
@@ -391,8 +292,8 @@ pub(crate) fn plan_jobs(
 
 /// The distinct columns no repair can fix, in first-seen order.
 ///
-/// Both reports name these, and the docs promise the two agree — so they
-/// read it from here rather than each folding the same list themselves.
+/// The upgrade's warning and the status both name these columns from here,
+/// so the two agree.
 fn unrepairable_column_names(stale: &[StaleSuperfile]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for file in stale {
@@ -405,8 +306,19 @@ fn unrepairable_column_names(stale: &[StaleSuperfile]) -> Vec<String> {
     names
 }
 
-/// The repair one superfile gets, after [`ReindexMode::Auto`] has been
-/// resolved against what that file is actually behind on.
+/// What [`Supertable::run_repairs`] did.
+#[derive(Debug, Default)]
+pub(crate) struct RepairsRun {
+    /// Superfiles rewritten and committed.
+    pub(crate) rewritten: usize,
+    /// Superfiles skipped because another run held them.
+    pub(crate) held_by_another_run: usize,
+    /// The first rewrite that failed for any other reason, by superfile.
+    pub(crate) first_failure: Option<(Uuid, CompactionError)>,
+}
+
+/// The repair one superfile gets, resolved against what that file is
+/// behind on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Repair {
     /// Copy the postings into the current layout.
@@ -417,18 +329,14 @@ pub(crate) enum Repair {
 
 impl Supertable {
     /// Every superfile in the current snapshot that is behind what this
-    /// engine writes, assessed by opening each one.
+    /// engine writes, assessed from each one's footer and index headers.
     ///
     /// The manifest records no format version, so staleness is read from
     /// the files themselves, which keeps the manifest free of a field
-    /// needing its own backward-compatible decode path forever.
-    ///
-    /// Reading it costs a full open per superfile — the reader has no
-    /// header-only path — so the scan runs in batches of
-    /// [`SUPERFILES_ASSESSED_AT_ONCE`] and drops each batch's readers
-    /// before taking the next. Peak memory is then a function of that
-    /// constant rather than of how large the table is. Readers that the
-    /// cache already holds cost nothing extra.
+    /// needing its own backward-compatible decode path forever. An open reads
+    /// the footer and index headers the manifest entry inlines, so it costs
+    /// no request for most files and a few ranged reads for the rest; it
+    /// never reads a body.
     ///
     /// Returns what it found against one snapshot, so a caller reports
     /// every count against the same point in time.
@@ -436,7 +344,9 @@ impl Supertable {
         let manifest = self.inner().manifest.load_full();
         let store = manifest.options.store.clone();
         let disk_cache = manifest.options.disk_cache.clone();
-        let storage = manifest.options.storage.clone();
+        let Some(storage) = manifest.options.storage.clone() else {
+            return Err(CompactionError::NoStorage);
+        };
 
         let entries = manifest.get_all_superfiles();
         let mut stale = Vec::new();
@@ -445,11 +355,16 @@ impl Supertable {
             let opens = batch.iter().map(|entry| {
                 let entry = entry.clone();
                 let (store, disk_cache, storage) =
-                    (store.clone(), disk_cache.clone(), storage.clone());
+                    (store.clone(), disk_cache.clone(), Arc::clone(&storage));
                 async move {
-                    let reader =
-                        open_whole_superfile(&store, disk_cache.as_ref(), storage.as_ref(), &entry)
-                            .await;
+                    let reader = open_reader(
+                        &store,
+                        disk_cache.as_ref(),
+                        Some(&storage),
+                        &entry,
+                        ReadIntent::Stream,
+                    )
+                    .await;
                     (entry, reader)
                 }
             });
@@ -470,6 +385,7 @@ impl Supertable {
                     entry.superfile_id,
                     entry.partition_key.clone(),
                     offsets.map_or(0, |o| o.total_size),
+                    entry.n_docs,
                     &reader,
                     has_duplicated_region_keys,
                 );
@@ -477,8 +393,6 @@ impl Supertable {
                     stale.push(assessed);
                 }
             }
-            // Readers from this batch go out of scope here, so the next
-            // batch's opens do not stack on top of them.
         }
         inconsistent_footers.sort_unstable();
         Ok(Assessment {
@@ -490,220 +404,234 @@ impl Supertable {
 }
 
 impl Supertable {
-    /// The superfiles [`Supertable::reindex`] would repair under `opts`,
-    /// and the repair each one gets — without repairing anything.
+    /// What the next [`Supertable::optimize`] under `opts` would upgrade,
+    /// without upgrading anything.
     ///
-    /// Planned off one snapshot, so it predicts the run that starts now;
-    /// see [`ReindexReport`] for what a concurrent writer does to that.
-    /// Writes nothing and takes no writer slot.
-    ///
-    /// # Errors
-    ///
-    /// [`ReindexError::NoStorage`] without a durable backend, and
-    /// [`ReindexError::Assess`] if a superfile cannot be opened.
-    pub fn reindex_plan(&self, opts: &ReindexOptions) -> Result<Vec<PlannedRepair>, ReindexError> {
-        bridge_on_runtime(self.reindex_plan_async(opts), &self.inner().query_runtime())
-    }
-
-    async fn reindex_plan_async(
-        &self,
-        opts: &ReindexOptions,
-    ) -> Result<Vec<PlannedRepair>, ReindexError> {
-        let ReindexTarget::Superfile(SuperfileIndex::Fts) = opts.target;
-        if self.inner().manifest.load_full().options.storage.is_none() {
-            return Err(ReindexError::NoStorage);
-        }
-        let assessment = self
-            .stale_superfiles()
-            .await
-            .map_err(ReindexError::assess)?;
-        // The same planner the run drives, so the two cannot disagree.
-        Ok(plan_jobs(&assessment.stale, opts.mode)
-            .into_iter()
-            .map(|(job, repair)| PlannedRepair {
-                superfile_id: job.inputs[0],
-                mode: match repair {
-                    Repair::Layout => ReindexMode::Rewrite,
-                    Repair::Terms => ReindexMode::Reanalyze,
-                },
-                live_bytes: job.estimated_output_bytes,
-            })
-            .collect())
-    }
-
-    /// What a reindex would do, without doing it.
-    ///
-    /// Reads every superfile's index metadata and reports what is behind
-    /// and what repairing it would cost. Writes nothing and takes no
-    /// writer slot, so it is safe to run against a live table and safe to
-    /// run while a reindex or a compaction is in flight — the numbers are
-    /// then a snapshot that run is already changing.
+    /// Reads the footer and index headers the manifest keeps for each
+    /// superfile, fetching them only where it keeps none; writes nothing and
+    /// takes no writer slot, so it is safe beside a running optimize. With
+    /// the upgrade step off in `opts`, nothing is upgraded and the status
+    /// says so.
     ///
     /// # Errors
     ///
-    /// [`ReindexError::NoStorage`] without a durable backend, and
-    /// [`ReindexError::Assess`] if a superfile cannot be opened.
-    pub fn index_staleness(&self, opts: &ReindexOptions) -> Result<StalenessReport, ReindexError> {
+    /// [`OptimizeError::NoStorage`] without a durable backend, or the
+    /// failure to read a superfile.
+    pub fn optimize_status(&self, opts: &OptimizeOptions) -> Result<OptimizeStatus, OptimizeError> {
         bridge_on_runtime(
-            self.index_staleness_async(opts),
+            self.optimize_status_async(opts),
             &self.inner().query_runtime(),
         )
     }
 
-    async fn index_staleness_async(
+    async fn optimize_status_async(
         &self,
-        opts: &ReindexOptions,
-    ) -> Result<StalenessReport, ReindexError> {
-        // Matched here as well as in the two entry points that act, so a
-        // second target cannot report against the full-text index while a
-        // run repairs something else.
-        let ReindexTarget::Superfile(SuperfileIndex::Fts) = opts.target;
-        if self.inner().manifest.load_full().options.storage.is_none() {
-            return Err(ReindexError::NoStorage);
+        opts: &OptimizeOptions,
+    ) -> Result<OptimizeStatus, OptimizeError> {
+        if !opts.steps.upgrade_format {
+            let manifest = self.inner().manifest.load_full();
+            if manifest.options.storage.is_none() {
+                return Err(OptimizeError::NoStorage);
+            }
+            return Ok(OptimizeStatus {
+                superfiles: manifest.get_all_superfiles().len(),
+                ..Default::default()
+            });
         }
-        // No writer slot: this reads and reports. Taking one would make an
-        // assessment fail while a migration it is meant to describe is
-        // running, which is precisely when someone asks.
+        let reanalyze = opts.reanalyze;
         let Assessment {
             stale,
             inconsistent_footers,
             superfiles,
-        } = self
-            .stale_superfiles()
-            .await
-            .map_err(ReindexError::assess)?;
-
-        let mut report = StalenessReport {
+        } = self.stale_superfiles().await?;
+        let mut status = OptimizeStatus {
             superfiles,
             inconsistent_footers,
+            unrepairable_columns: unrepairable_column_names(&stale),
             ..Default::default()
         };
-        for file in &stale {
-            // Same predicates the planner filters on, so a count here is
-            // the count that run acts on rather than an estimate of it.
-            if file.needs_rewrite() {
-                report.needing_rewrite += 1;
-                report.bytes_to_rewrite += file.live_bytes;
-            }
-            if file.fts.needs_reanalysis() {
-                report.awaiting_reanalysis += 1;
-            }
+        // The planner's own selection, so a count here is what the pass does.
+        for (job, _) in plan_jobs(&stale, reanalyze) {
+            status.needing_upgrade += 1;
+            status.bytes_to_upgrade += job.estimated_output_bytes;
         }
-        report.unrepairable_columns = unrepairable_column_names(&stale);
-        Ok(report)
+        if !reanalyze {
+            status.awaiting_reanalysis = stale.iter().filter(|s| s.fts.needs_reanalysis()).count();
+        }
+        Ok(status)
     }
 
-    /// Repair the index named by [`ReindexOptions::target`] in every
-    /// superfile this table holds that is behind what this engine writes.
+    /// Rewrite every superfile behind what this engine writes, one at a
+    /// time and whatever its size.
     ///
-    /// Scope, because a table is more than its superfiles:
-    ///
-    /// - **Rebuilt** — the full-text index inside each stale superfile.
-    /// - **Copied byte for byte** — the Parquet body and the vector blob,
-    ///   so a repair never re-encodes a row or decodes a vector.
-    /// - **Never opened** — the hidden vector index.
-    /// - **Written to publish the result, not migrated** — one manifest
-    ///   commit per superfile, each output's tombstone sidecar, and the
-    ///   table's term index. These follow from replacing a file; their own
-    ///   formats are untouched.
-    ///
-    /// Superfiles are brought to the index layout this engine writes. One
-    /// already at or above it is left alone, because a newer release may
-    /// write a layout this one does not produce.
-    ///
-    /// Rows, their order and their `_id`s are identical across a repair,
-    /// deleted rows included — dropping them would renumber the
-    /// survivors.
-    ///
-    /// # Errors
-    ///
-    /// [`ReindexError::NoStorage`] when the table has none,
-    /// [`ReindexError::AlreadyRunning`] when a compaction or another
-    /// reindex holds the slot, and [`ReindexError::Rewrite`] when a
-    /// superfile fails to rewrite. Superfiles another run has sealed are
-    /// counted in [`ReindexReport::held_by_another_run`] rather than
-    /// failing the run.
-    pub fn reindex(&self, opts: &ReindexOptions) -> Result<ReindexReport, ReindexError> {
-        bridge_on_runtime(self.reindex_async(opts), &self.inner().query_runtime())
+    /// Rows, their order and their `_id`s are identical across a rewrite,
+    /// deleted rows included. A superfile at or above the current format is
+    /// left alone, since a newer release may write one this one does not.
+    /// Returns how many superfiles it rewrote.
+    pub(crate) fn upgrade_format(&self, opts: &OptimizeOptions) -> Result<usize, OptimizeError> {
+        bridge_on_runtime(
+            self.upgrade_format_async(opts),
+            &self.inner().query_runtime(),
+        )
     }
 
-    async fn reindex_async(&self, opts: &ReindexOptions) -> Result<ReindexReport, ReindexError> {
-        // Everything below assesses and repairs the full-text index. The
-        // match is what makes a second target a decision here rather than
-        // a field this function quietly ignores.
-        let ReindexTarget::Superfile(SuperfileIndex::Fts) = opts.target;
-
-        let manifest = self.inner().manifest.load_full();
-        if manifest.options.storage.is_none() {
-            return Err(ReindexError::NoStorage);
+    async fn upgrade_format_async(&self, opts: &OptimizeOptions) -> Result<usize, OptimizeError> {
+        if self.inner().manifest.load_full().options.storage.is_none() {
+            return Ok(0);
         }
-        // Unset means the table's own compaction setting: the seal is the
-        // same guard, so a table that tuned it meant it for this too.
-        let stale_seal_timeout = Duration::from_millis(
-            opts.stale_seal_timeout_ms
-                .unwrap_or_else(|| config::global().compaction.stale_seal_timeout_ms),
-        );
-
-        // Share compaction's slot rather than adding a second one: both
-        // rewrite superfiles and commit manifest swaps, so letting them
-        // run together would have two planners racing over the same files
-        // and losing each other's commits to the retry loop.
+        // Compaction's slot: both rewrite superfiles and swap the manifest,
+        // and two planners over the same files would lose each other's
+        // commits to the retry loop.
         let _slot = self
             .try_hold_compaction_slot()
-            .ok_or(ReindexError::AlreadyRunning)?;
-
-        // Both counts come from the scan's own snapshot. Taking `total`
-        // from the manifest loaded above and `all` from inside the scan
-        // would mix two points in time, so a commit landing between them
-        // would skew the report by however many superfiles it added.
+            .ok_or(CompactionError::AlreadyCompacting)?;
         let Assessment {
-            stale: all,
+            mut stale,
             inconsistent_footers,
-            superfiles: total,
-        } = self
-            .stale_superfiles()
-            .await
-            .map_err(ReindexError::assess)?;
+            ..
+        } = self.stale_superfiles().await?;
         if !inconsistent_footers.is_empty() {
             warn!(
-                "[supertable reindex] {} superfile(s) have a footer that places a \
-                 blob where the file or its manifest entry contradicts; left \
-                 untouched for inspection: {:?}",
+                "[supertable optimize] {} superfile(s) have a footer that places a blob \
+                 where the file or its manifest entry contradicts; left untouched: {:?}",
                 inconsistent_footers.len(),
                 inconsistent_footers,
             );
         }
-
-        let mut report = ReindexReport {
-            already_current: total.saturating_sub(all.len() + inconsistent_footers.len()),
-            awaiting_reanalysis: match opts.mode {
-                // Re-analysis is what clears this axis, so a run that
-                // performs it leaves nothing waiting — except the columns
-                // it could not repair, which are named separately. `Auto`
-                // re-analyzes exactly the files on this axis, so it clears
-                // it too.
-                ReindexMode::Auto | ReindexMode::Reanalyze => 0,
-                ReindexMode::Rewrite => all.iter().filter(|s| s.fts.needs_reanalysis()).count(),
-            },
-            inconsistent_footers,
-            ..Default::default()
-        };
-        report.unrepairable_columns = unrepairable_column_names(&all);
-        if !report.unrepairable_columns.is_empty() {
+        let unrepairable = unrepairable_column_names(&stale);
+        if !unrepairable.is_empty() {
             warn!(
-                "[supertable reindex] {} column(s) hold terms from an older \
-                 analysis and are index-only, so no rewrite can repair them: {}",
-                report.unrepairable_columns.len(),
-                report.unrepairable_columns.join(", "),
+                "[supertable optimize] column(s) hold terms from an older analyzer and \
+                 are index-only, so no upgrade can repair them: {}",
+                unrepairable.join(", "),
             );
         }
+        let held_by_drain = self.superfiles_held_by_drain().await;
+        stale.retain(|s| !held_by_drain.contains(&s.superfile_id));
+        let jobs = plan_jobs(&stale, opts.reanalyze);
+        if jobs.is_empty() {
+            return Ok(0);
+        }
+        let stale_seal_timeout = Duration::from_millis(opts.compaction.stale_seal_timeout_ms);
+        let ran = self.run_repairs(jobs, stale_seal_timeout).await;
+        if let Some((superfile_id, e)) = ran.first_failure {
+            return Err(naming_superfile(superfile_id, OptimizeError::from(e)));
+        }
+        if ran.held_by_another_run > 0 {
+            warn!(
+                "[supertable optimize] {} superfile(s) to upgrade are sealed by another \
+                 run; a later optimize takes them",
+                ran.held_by_another_run,
+            );
+        }
+        Ok(ran.rewritten)
+    }
 
+    /// The superfiles a drain in progress reads, which no rewrite may take:
+    /// the drain looks each one up by id when it resumes, and a rewrite
+    /// changes the id. When the drain cannot be read, every undrained
+    /// superfile, since any of them may be one.
+    async fn superfiles_held_by_drain(&self) -> HashSet<Uuid> {
+        let Some(hidden) = self.inner().vector_index_table.as_ref() else {
+            return HashSet::new();
+        };
+        match pending_drain_sources(hidden.inner()).await {
+            Ok(pending) => pending,
+            Err(e) => {
+                warn!(
+                    "[supertable optimize] the drain in progress could not be read ({e}); \
+                     upgrading only drained superfiles this pass"
+                );
+                let drained = hidden.inner().manifest.load_full().get_drained_ranges();
+                self.inner()
+                    .manifest
+                    .load_full()
+                    .get_all_superfiles()
+                    .iter()
+                    .filter(|entry| !drained.contains(entry.birth_version))
+                    .map(|entry| entry.superfile_id)
+                    .collect()
+            }
+        }
+    }
+
+    /// Record every superfile's open hints afresh from its bytes in storage,
+    /// so a test that edits committed superfiles in place leaves a manifest
+    /// that describes them, as the engine that wrote them would have.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn restamp_open_hints(&self) -> Result<(), OptimizeError> {
+        bridge_on_runtime(
+            self.restamp_open_hints_async(),
+            &self.inner().query_runtime(),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    async fn restamp_open_hints_async(&self) -> Result<(), OptimizeError> {
+        let manifest = self.inner().manifest.load_full();
+        let storage = manifest
+            .options
+            .storage
+            .clone()
+            .ok_or(OptimizeError::NoStorage)?;
+        let entries = manifest
+            .get_all_superfiles_loaded()
+            .await
+            .map_err(|e| OptimizeError::Refresh(e.to_string()))?;
+        let mut restamped = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let (bytes, _) = storage
+                .get(&entry.storage_path())
+                .await
+                .map_err(|e| OptimizeError::Refresh(e.to_string()))?;
+            let mut entry = (**entry).clone();
+            entry.subsection_offsets = build_subsection_offsets(&bytes);
+            // A new entry arrives unpartitioned; the commit assigns its key.
+            entry.partition_key = Vec::new();
+            restamped.push(Arc::new(entry));
+        }
+        // A commit cannot list one superfile id on both sides, so the
+        // entries leave in one commit and return in the next.
+        for (add, remove) in [(Vec::new(), entries.as_slice()), (restamped, &[][..])] {
+            persist_commit_async(
+                self.inner(),
+                Arc::clone(&storage),
+                add,
+                remove,
+                Vec::new(),
+                Vec::new(),
+                CommitListMetadata::empty(),
+                Vec::new(),
+            )
+            .await
+            .map_err(|e| OptimizeError::Commit(e.to_string()))?;
+            self.refresh()
+                .await
+                .map_err(|e| OptimizeError::Refresh(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Run `jobs`, one superfile each, in order, and refresh the term index
+    /// over what they rewrote.
+    ///
+    /// A superfile another run holds is counted and skipped, and one another
+    /// writer already replaced is skipped silently: either way the work is
+    /// still there, or gone, for the next run. Any other failure is logged
+    /// with the superfile it was rewriting and the run goes on, so one file
+    /// that cannot be rewritten holds back no other.
+    pub(crate) async fn run_repairs(
+        &self,
+        jobs: Vec<(CompactionJob, Repair)>,
+        stale_seal_timeout: Duration,
+    ) -> RepairsRun {
         // `Layout` is compaction's build with deletions off; `Terms` is
         // this tool's own. Both carry the row set. Built once and shared,
         // because the plan picks between them per superfile.
         let layout: Arc<dyn SuperfileMerge> = Arc::new(build::RepairMerge(Repair::Layout));
         let terms: Arc<dyn SuperfileMerge> = Arc::new(build::RepairMerge(Repair::Terms));
-        for (done, (job, repair)) in plan_jobs(&all, opts.mode).into_iter().enumerate() {
+        let mut ran = RepairsRun::default();
+        for (done, (job, repair)) in jobs.into_iter().enumerate() {
             let merge = match repair {
                 Repair::Layout => &layout,
                 Repair::Terms => &terms,
@@ -714,43 +642,33 @@ impl Supertable {
                 .await
             {
                 Ok(outcome) => outcome,
-                // Someone else holds this superfile. That is the seal
-                // doing its job, not a failure: the owner may be a live
-                // compaction, or a run that died still holding it. Either
-                // way this file is untouchable right now and every other
-                // stale file is not, so the run continues and says what it
-                // had to leave.
                 // Contention on one superfile's sidecar: another run holds
                 // the seal, took ours, or is landing tombstones faster than
                 // we can freeze them. The work is still there for a later
-                // run, and one contended file must not end a migration.
+                // run, and one contended file must not end the run.
                 Err(
                     CompactionError::SidecarConflict { .. }
                     | CompactionError::SidecarChangedUnderSeal { .. }
                     | CompactionError::SealRetriesExhausted { .. }
                     | CompactionError::UnpublishedUpdate { .. },
                 ) => {
-                    report.held_by_another_run += 1;
+                    ran.held_by_another_run += 1;
                     continue;
                 }
                 // Another writer replaced this superfile between the plan
-                // and the job. Its staleness went with it, so there is
-                // nothing here to repair and nothing to report.
+                // and the job. Its staleness went with it.
                 Err(CompactionError::SuperfileNotFound(_)) => continue,
-                Err(CompactionError::Unsupported(m)) => return Err(ReindexError::Unsupported(m)),
                 Err(e) => {
-                    return Err(ReindexError::Rewrite {
-                        superfile_id,
-                        cause: e.to_string(),
-                    });
+                    warn!(%superfile_id, "[supertable optimize] upgrade of a superfile failed: {e}");
+                    ran.first_failure.get_or_insert((superfile_id, e));
+                    continue;
                 }
             };
-            // A job whose inputs another writer had already replaced did
-            // no work. Counting it would report more rewrites than the
-            // table received, which matters because this count is how a
-            // caller decides a migration is done.
+            // A job whose inputs another writer had already replaced did no
+            // work; counting it would report more rewrites than the table
+            // received, and this count is how a caller decides it is done.
             if outcome == JobOutcome::Committed {
-                report.rewritten += 1;
+                ran.rewritten += 1;
             }
 
             // See REWRITES_PER_TERM_INDEX_REFRESH.
@@ -758,10 +676,10 @@ impl Supertable {
                 self.refresh_term_index_best_effort();
             }
         }
-        if report.rewritten > 0 {
+        if ran.rewritten > 0 {
             self.refresh_term_index_best_effort();
         }
-        Ok(report)
+        ran
     }
 
     /// Index the superfiles the term index does not list, logging rather
@@ -771,8 +689,20 @@ impl Supertable {
     fn refresh_term_index_best_effort(&self) {
         let fold_max_bytes = max_merge_input_bytes(&config::global().compaction);
         if let Err(e) = self.refresh_term_index_sync(fold_max_bytes) {
-            warn!("[supertable reindex] term-index refresh failed: {e}");
+            warn!("[supertable optimize] term-index refresh failed: {e}");
         }
+    }
+}
+
+/// `e` with the superfile whose rewrite failed named in its message.
+fn naming_superfile(superfile_id: Uuid, e: OptimizeError) -> OptimizeError {
+    let name = |s: String| format!("superfile {superfile_id}: {s}");
+    match e {
+        OptimizeError::Build(s) => OptimizeError::Build(name(s)),
+        OptimizeError::Seal(s) => OptimizeError::Seal(name(s)),
+        OptimizeError::Commit(s) => OptimizeError::Commit(name(s)),
+        OptimizeError::Unsupported(s) => OptimizeError::Unsupported(name(s)),
+        other => other,
     }
 }
 
@@ -785,6 +715,19 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::config::{GcSettings, OptimizeSteps};
+
+    /// Upgrade with re-analysis on, the repair that leaves a table current.
+    fn reanalyzing() -> OptimizeOptions {
+        OptimizeOptions::default().with_reanalysis(true)
+    }
+
+    /// Status with re-analysis off, which counts what awaits it.
+    fn status(table: &Supertable) -> OptimizeStatus {
+        table
+            .optimize_status(&OptimizeOptions::default())
+            .expect("status")
+    }
     use crate::{
         Bm25SearchOptions,
         storage::StorageProvider,
@@ -794,6 +737,8 @@ mod tests {
         },
         supertable::{
             Supertable,
+            manifest::{SUPERFILE_DATA_DIR, SuperfileUri},
+            schema::change::{FieldPatch, SchemaPatch},
             writer::{CommitListMetadata, build_subsection_offsets, persist_commit_async},
         },
         test_helpers::{copy_dir_recursive, old_format_fts_fixture, open_old_format_fts_fixture},
@@ -846,10 +791,10 @@ mod tests {
             .expect("drop all but one superfile");
         table.block_on_query(table.refresh()).expect("refresh");
 
-        let report = table
-            .reindex(&ReindexOptions::default())
-            .expect("reindex the remaining superfile");
-        assert_eq!(report.rewritten, 1, "{report:?}");
+        let rewritten = table
+            .upgrade_format(&reanalyzing())
+            .expect("upgrade the remaining superfile");
+        assert_eq!(rewritten, 1);
 
         let manifest = table.reader().expect("reader").manifest().clone();
         assert!(
@@ -865,7 +810,7 @@ mod tests {
     /// A re-analysis that repairs a table with a delete already on it.
     ///
     /// Runs on the committed fixture rather than the generated corpus, so
-    /// it exercises the reindex path — the carried body, the re-analysis
+    /// it exercises the upgrade path — the carried body, the re-analysis
     /// and the tombstone carry — wherever the corpus is absent. The
     /// corpus-backed tests cover the older formats this one cannot.
     #[test]
@@ -877,9 +822,7 @@ mod tests {
         copy_dir_recursive(&old_format_fts_fixture(), dir.path());
         let (_storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
 
-        let before = table
-            .index_staleness(&ReindexOptions::default())
-            .expect("assess");
+        let before = status(&table);
         assert!(
             before.awaiting_reanalysis > 0,
             "the fixture must be analysis-stale for this to prove anything: {before:?}"
@@ -891,20 +834,18 @@ mod tests {
         assert_eq!(hits(&table, "s0d00"), 0, "the row is gone before the run");
         let survivors = hits(&table, "shared");
 
-        let report = table
-            .reindex(&ReindexOptions::default())
-            .expect("reindex the fixture");
+        let rewritten = table
+            .upgrade_format(&reanalyzing())
+            .expect("upgrade the fixture");
         assert!(
-            report.rewritten > 0,
-            "nothing was rewritten, so nothing was tested: {report:?}"
+            rewritten > 0,
+            "nothing was rewritten, so nothing was tested"
         );
 
-        let after = table
-            .index_staleness(&ReindexOptions::default())
-            .expect("assess again");
+        let after = status(&table);
         assert!(
             after.is_current(),
-            "a default reindex must leave the table current: {after:?}"
+            "the upgrade must leave the table current: {after:?}"
         );
 
         assert_eq!(
@@ -920,115 +861,186 @@ mod tests {
         assert_eq!(hits(&table, SURVIVOR), 1, "a survivor is still findable");
     }
 
-    /// `Reanalyze` forces every stale superfile through a re-analysis,
-    /// including ones a delete has already touched.
-    ///
-    /// `Auto` picks the repair per file; this mode does not, so it is the
-    /// one that can pair the expensive rebuild with a carried tombstone on
-    /// the same superfile.
+    /// An upgrade refuses to start while a compaction holds the table, and
+    /// an optimize reports it as already running without sweeping files that
+    /// compaction may be using.
     #[test]
-    fn a_forced_reanalysis_keeps_the_deletes_it_rebuilds_over() {
-        const DELETED: &str = "alpha shared s0d00";
-
+    fn an_upgrade_beside_a_running_compaction_is_already_running() {
         let dir = TempDir::new().expect("tempdir");
         copy_dir_recursive(&old_format_fts_fixture(), dir.path());
         let (_storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
+        let files = || {
+            fs::read_dir(dir.path().join(SUPERFILE_DATA_DIR))
+                .expect("data directory")
+                .count()
+        };
+        // An unlisted file, which a sweep with no safety gap removes.
+        let listed = files();
+        let orphan = SuperfileUri(Uuid::from_u128(1)).storage_path();
+        fs::write(dir.path().join(orphan), b"orphan").expect("plant an orphan");
+        let held = table.try_hold_compaction_slot().expect("the slot is free");
+
+        assert!(matches!(
+            table.upgrade_format(&reanalyzing()),
+            Err(OptimizeError::AlreadyRunning)
+        ));
+        let steps = OptimizeSteps {
+            drain_hidden_cells: false,
+            compact: false,
+            ..OptimizeSteps::default()
+        };
+        let opts = OptimizeOptions::default()
+            .with_steps(steps)
+            .with_gc(GcSettings::default().with_safety_gap(Duration::ZERO));
+        assert!(matches!(
+            table.optimize(&opts),
+            Err(OptimizeError::AlreadyRunning)
+        ));
+        assert_eq!(files(), listed + 1, "the refused optimize swept files");
+
+        drop(held);
+        table.optimize(&opts).expect("the slot is free again");
+        assert_eq!(files(), listed, "an optimize that runs sweeps the orphan");
+    }
+
+    /// A superfile whose manifest entry contradicts its footer is reported
+    /// and left as it is, however old its format.
+    #[test]
+    fn an_old_superfile_with_an_inconsistent_footer_is_never_rewritten() {
+        let dir = TempDir::new().expect("tempdir");
+        copy_dir_recursive(&old_format_fts_fixture(), dir.path());
+        let (storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
+        let needing = status(&table).needing_upgrade;
+        let entries = || {
+            table
+                .inner()
+                .manifest
+                .load_full()
+                .get_all_superfiles()
+                .to_vec()
+        };
+        let mut entry = (*entries()[0]).clone();
+        let contradicted = entry.superfile_id;
+        // The file holds no vector index, so any region recorded for one is
+        // wrong.
+        let offsets = entry.subsection_offsets.as_mut().expect("offsets");
+        assert_eq!(offsets.vec, None);
+        offsets.vec = Some((0, 1));
+        entry.partition_key = Vec::new();
+        for (add, remove) in [
+            (Vec::new(), &entries()[..1]),
+            (vec![Arc::new(entry)], &[][..]),
+        ] {
+            table
+                .block_on_query(persist_commit_async(
+                    table.inner(),
+                    Arc::clone(&storage),
+                    add,
+                    remove,
+                    Vec::new(),
+                    Vec::new(),
+                    CommitListMetadata::empty(),
+                    Vec::new(),
+                ))
+                .expect("replace the entry");
+            table.block_on_query(table.refresh()).expect("refresh");
+        }
+
+        let before = status(&table);
+        assert_eq!(before.inconsistent_footers, vec![contradicted]);
+        assert_eq!(before.needing_upgrade, needing - 1, "{before:?}");
+        assert_eq!(
+            table
+                .upgrade_format(&OptimizeOptions::default())
+                .expect("upgrade"),
+            needing - 1
+        );
+        assert!(entries().iter().any(|e| e.superfile_id == contradicted));
+    }
+
+    /// An optimize upgrades old superfiles whose only indexed text column the
+    /// table has since dropped.
+    #[test]
+    fn an_optimize_upgrades_superfiles_that_index_a_dropped_column() {
+        let dir = TempDir::new().expect("tempdir");
+        copy_dir_recursive(&old_format_fts_fixture(), dir.path());
+        let (_storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
+        assert!(status(&table).needing_upgrade > 0, "the fixture is stale");
+        table
+            .apply_schema(
+                &SchemaPatch::new(vec![FieldPatch::named("title").dropped()]),
+                None,
+            )
+            .expect("drop title");
 
         table
-            .delete(col("title").eq(lit(DELETED)))
-            .expect("delete one row");
-        let survivors = hits(&table, "shared");
+            .optimize(&OptimizeOptions::default())
+            .expect("optimize");
 
-        let report = table
-            .reindex(&ReindexOptions::reanalyzing())
-            .expect("force a re-analysis");
-        assert!(report.rewritten > 0, "nothing was re-analyzed: {report:?}");
-
-        assert_eq!(
-            hits(&table, "s0d00"),
-            0,
-            "the deleted row survived a forced re-analysis"
-        );
-        assert_eq!(
-            hits(&table, "shared"),
-            survivors,
-            "the re-analysis changed which rows a corpus-wide term matches"
-        );
-        assert!(
-            table
-                .index_staleness(&ReindexOptions::default())
-                .expect("assess")
-                .is_current(),
-            "a forced re-analysis must leave the table current"
-        );
+        assert_eq!(status(&table).needing_upgrade, 0);
     }
 
-    /// A dry run names exactly the superfiles a real run then repairs,
-    /// and how each one is repaired.
-    ///
-    /// The point of it is reviewability: counts say how much work there
-    /// is, this says what the work is. So it is held to matching the run
-    /// it predicts, not merely to being non-empty.
+    /// The status counts exactly the superfiles the upgrade then rewrites,
+    /// and reading it changes nothing.
     #[test]
-    fn a_planned_run_names_what_the_real_run_repairs() {
+    fn the_status_counts_what_the_upgrade_rewrites() {
         let dir = TempDir::new().expect("tempdir");
         copy_dir_recursive(&old_format_fts_fixture(), dir.path());
         let (_storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
 
-        let planned = table
-            .reindex_plan(&ReindexOptions::default())
-            .expect("plan a default run");
+        let planned = table.optimize_status(&reanalyzing()).expect("status");
         assert!(
-            !planned.is_empty(),
-            "the fixture is stale, so there is a plan"
+            planned.needing_upgrade > 0,
+            "the fixture is stale: {planned:?}"
         );
-        assert!(
-            planned.iter().all(|p| p.mode == ReindexMode::Reanalyze),
-            "the fixture's terms are behind, so Auto resolves to re-analysis: {planned:?}"
-        );
-
-        // Planning writes nothing, so planning twice must say the same.
         assert_eq!(
-            table
-                .reindex_plan(&ReindexOptions::default())
-                .expect("plan again"),
+            planned.awaiting_reanalysis, 0,
+            "re-analysis is on: {planned:?}"
+        );
+        let bytes: u64 = table
+            .inner()
+            .manifest
+            .load_full()
+            .get_all_superfiles()
+            .iter()
+            .map(|e| e.subsection_offsets.as_ref().expect("offsets").total_size)
+            .sum();
+        assert_eq!(planned.needing_upgrade, planned.superfiles);
+        assert_eq!(planned.bytes_to_upgrade, bytes, "every file's bytes");
+        assert_eq!(
+            table.optimize_status(&reanalyzing()).expect("status again"),
             planned,
-            "planning changed the table"
+            "reading the status changed the table"
         );
 
-        let report = table
-            .reindex(&ReindexOptions::default())
-            .expect("run what was planned");
-        assert_eq!(
-            report.rewritten,
-            planned.len(),
-            "the run repaired a different number of superfiles than it planned"
-        );
+        let rewritten = table.upgrade_format(&reanalyzing()).expect("upgrade");
+        assert_eq!(rewritten, planned.needing_upgrade);
         assert!(
             table
-                .reindex_plan(&ReindexOptions::default())
-                .expect("plan a third time")
-                .is_empty(),
-            "a migrated table has nothing left to plan"
+                .optimize_status(&reanalyzing())
+                .expect("status")
+                .is_current()
         );
     }
 
-    /// `rewriting()` cannot clear an analysis revision, so on a table
-    /// whose terms are behind it plans nothing rather than planning a
-    /// rewrite that would repeat forever.
+    /// Without re-analysis, a table whose terms alone are behind has nothing
+    /// to upgrade, rather than a rewrite that would repeat forever.
     #[test]
-    fn a_planned_rewrite_declines_a_table_only_its_terms_are_behind_on() {
+    fn without_reanalysis_terms_alone_earn_no_upgrade() {
         let dir = TempDir::new().expect("tempdir");
         copy_dir_recursive(&old_format_fts_fixture(), dir.path());
         let (_storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
 
-        let planned = table
-            .reindex_plan(&ReindexOptions::rewriting())
-            .expect("plan a rewrite");
-        assert!(
-            planned.iter().all(|p| p.mode == ReindexMode::Rewrite),
-            "a rewrite plans only rewrites: {planned:?}"
+        let before = status(&table);
+        assert!(before.awaiting_reanalysis > 0, "{before:?}");
+        let rewritten = table
+            .upgrade_format(&OptimizeOptions::default())
+            .expect("upgrade");
+        assert_eq!(
+            status(&table).awaiting_reanalysis,
+            before.awaiting_reanalysis
         );
+        assert_eq!(rewritten, before.needing_upgrade);
     }
 
     /// The committed fixture records no analysis revision, so every
@@ -1039,9 +1051,7 @@ mod tests {
         copy_dir_recursive(&old_format_fts_fixture(), dir.path());
         let (_storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
 
-        let report = table
-            .index_staleness(&ReindexOptions::default())
-            .expect("staleness");
+        let report = status(&table);
         assert_eq!(
             report.awaiting_reanalysis, report.superfiles,
             "recording no revision, every superfile is stale: {report:?}"
@@ -1055,6 +1065,7 @@ mod tests {
             live_bytes: 1_024,
             fts,
             has_duplicated_region_keys: false,
+            id_sidecar_unpacked: false,
         }
     }
 
@@ -1105,12 +1116,43 @@ mod tests {
         assert_eq!(footer_state(&reader, None), FooterState::Sound);
 
         let (at, len) = offsets.fts.expect("the fixture has an FTS region");
-        let elsewhere = SubsectionOffsets {
+        let fts_elsewhere = SubsectionOffsets {
             fts: Some((at + 1, len)),
+            ..offsets.clone()
+        };
+        let vec_elsewhere = SubsectionOffsets {
+            vec: Some((at, len)),
             ..offsets
         };
+        for elsewhere in [fts_elsewhere, vec_elsewhere] {
+            assert_eq!(
+                footer_state(&reader, Some(&elsewhere)),
+                FooterState::Inconsistent,
+                "{elsewhere:?}"
+            );
+        }
+    }
+
+    /// A footer whose region runs past the end of its file is inconsistent,
+    /// even where the manifest has nothing to compare it with.
+    #[test]
+    fn a_region_past_the_end_of_the_file_is_inconsistent() {
+        let dir = TempDir::new().expect("tempdir");
+        copy_dir_recursive(&old_format_fts_fixture(), dir.path());
+        let (storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
+        let bytes = first_fixture_superfile(&table, &storage);
+        let file_len = bytes.len() as u64;
+        let offsets = build_subsection_offsets(&bytes).expect("subsection offsets");
+        let (at, len) = offsets.fts.expect("the fixture has an FTS region");
+        let reader = SuperfileReader::open(bytes).expect("open superfile");
+        let metadata = reader.parquet_metadata();
+
         assert_eq!(
-            footer_state(&reader, Some(&elsewhere)),
+            footer_state_in(&metadata, file_len, None),
+            FooterState::Sound
+        );
+        assert_eq!(
+            footer_state_in(&metadata, at + len - 1, None),
             FooterState::Inconsistent
         );
     }
@@ -1140,12 +1182,12 @@ mod tests {
     /// found and repaired: the footer is the only reason the file is
     /// rewritten, and the rewrite stores each key once.
     #[test]
-    fn a_reindex_repairs_a_duplicated_region_key() {
+    fn an_upgrade_repairs_a_duplicated_region_key() {
         let dir = TempDir::new().expect("tempdir");
         copy_dir_recursive(&old_format_fts_fixture(), dir.path());
         let (_storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
         table
-            .reindex(&ReindexOptions::default())
+            .upgrade_format(&reanalyzing())
             .expect("bring the fixture current");
         let survivors = hits(&table, "shared");
 
@@ -1166,18 +1208,17 @@ mod tests {
         .expect("write forged superfile");
         drop(table);
         let (storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
+        table.restamp_open_hints().expect("restamp the forged file");
 
-        let before = table
-            .index_staleness(&ReindexOptions::default())
-            .expect("assess");
-        assert_eq!(before.needing_rewrite, 1, "{before:?}");
+        let before = status(&table);
+        assert_eq!(before.needing_upgrade, 1, "{before:?}");
         assert_eq!(before.awaiting_reanalysis, 0, "{before:?}");
         assert!(before.inconsistent_footers.is_empty(), "{before:?}");
 
-        let report = table
-            .reindex(&ReindexOptions::default())
+        let rewritten = table
+            .upgrade_format(&reanalyzing())
             .expect("repair the footer");
-        assert_eq!(report.rewritten, 1, "{report:?}");
+        assert_eq!(rewritten, 1);
         for entry in table
             .block_on_query(
                 table
@@ -1199,31 +1240,29 @@ mod tests {
             );
         }
         assert_eq!(hits(&table, "shared"), survivors, "the repair moved rows");
-        assert!(
-            table
-                .index_staleness(&ReindexOptions::default())
-                .expect("assess the repaired table")
-                .is_current()
-        );
+        assert!(status(&table).is_current());
     }
 
-    /// A footer storing a stale duplicate earns a rewrite under every
-    /// mode, even with a current FTS index: the rewrite is what lays the
-    /// footer out afresh.
+    /// A footer storing a stale duplicate, or an unpacked `_id` sidecar,
+    /// earns a layout rewrite with or without re-analysis, even with a
+    /// current FTS index.
     #[test]
-    fn a_duplicated_region_key_earns_a_rewrite_under_every_mode() {
+    fn a_layout_only_problem_earns_a_rewrite_either_way() {
         let duplicated = StaleSuperfile {
             has_duplicated_region_keys: true,
             ..entry(1, FtsStaleness::default())
         };
-        for (mode, repair) in [
-            (ReindexMode::Rewrite, Repair::Layout),
-            (ReindexMode::Auto, Repair::Layout),
-            (ReindexMode::Reanalyze, Repair::Terms),
-        ] {
-            let jobs = plan_jobs(slice::from_ref(&duplicated), mode);
-            assert_eq!(jobs.len(), 1, "{mode:?}");
-            assert_eq!(jobs[0].1, repair, "{mode:?}");
+        let unpacked = StaleSuperfile {
+            id_sidecar_unpacked: true,
+            ..entry(3, FtsStaleness::default())
+        };
+        for file in [&duplicated, &unpacked] {
+            for reanalyze in [false, true] {
+                let jobs = plan_jobs(slice::from_ref(file), reanalyze);
+                assert_eq!(jobs.len(), 1, "{reanalyze}");
+                assert_eq!(jobs[0].1, Repair::Layout, "{reanalyze}");
+            }
+            assert!(!file.is_current());
         }
         assert!(!duplicated.is_current());
         assert!(entry(2, FtsStaleness::default()).is_current());
@@ -1238,7 +1277,7 @@ mod tests {
                 entry(1, behind_container()),
                 entry(2, FtsStaleness::default()),
             ],
-            ReindexMode::Rewrite,
+            false,
         );
         assert_eq!(jobs.len(), 1, "{jobs:?}");
         assert_eq!(jobs[0].0.inputs, vec![Uuid::from_u128(1)]);
@@ -1254,7 +1293,7 @@ mod tests {
     /// corpus. Re-analysis is the operation that clears these.
     #[test]
     fn an_only_analysis_stale_superfile_earns_no_rewrite() {
-        let jobs = plan_jobs(&[entry(3, behind_analysis())], ReindexMode::Rewrite);
+        let jobs = plan_jobs(&[entry(3, behind_analysis())], false);
         assert!(
             jobs.is_empty(),
             "a rewrite cannot clear an analysis revision, so planning one \
@@ -1270,18 +1309,14 @@ mod tests {
             container: Some(4),
             analysis: behind_analysis().analysis,
         };
-        assert_eq!(plan_jobs(&[entry(5, both)], ReindexMode::Rewrite).len(), 1);
+        assert_eq!(plan_jobs(&[entry(5, both)], false).len(), 1);
     }
 
-    /// `Auto` gives each superfile the cheapest repair that makes *it*
-    /// current, rather than charging the whole run the most expensive one
-    /// any file needs.
-    ///
-    /// This is the distinction the mode exists for: under `Reanalyze` a
-    /// file that is only behind on its container is tokenized again for
-    /// nothing, which costs far more than copying its postings.
+    /// With re-analysis on, each superfile gets the cheapest repair that
+    /// makes it current: a file only behind on its container keeps its
+    /// postings rather than being tokenized again.
     #[test]
-    fn auto_repairs_each_superfile_by_what_that_file_is_behind_on() {
+    fn reanalysis_repairs_each_superfile_by_what_that_file_is_behind_on() {
         let both = FtsStaleness {
             container: Some(4),
             analysis: behind_analysis().analysis,
@@ -1292,7 +1327,7 @@ mod tests {
                 entry(2, behind_analysis()),
                 entry(3, both),
             ],
-            ReindexMode::Auto,
+            true,
         );
         let repairs: Vec<Repair> = plan.iter().map(|(_, r)| *r).collect();
         assert_eq!(
@@ -1302,24 +1337,13 @@ mod tests {
         );
     }
 
-    /// `Reanalyze` re-analyzes even a file whose terms are current, which
-    /// is the only thing it offers over `Auto`.
+    /// With re-analysis on, the plan covers both axes; without it, only
+    /// the layout.
     #[test]
-    fn reanalyze_rebuilds_terms_even_where_only_the_container_is_behind() {
-        let plan = plan_jobs(&[entry(1, behind_container())], ReindexMode::Reanalyze);
-        assert_eq!(
-            plan.iter().map(|(_, r)| *r).collect::<Vec<_>>(),
-            vec![Repair::Terms]
-        );
-    }
-
-    /// `Auto` leaves nothing stale: it plans both axes, where `Rewrite`
-    /// plans only one.
-    #[test]
-    fn auto_plans_every_stale_superfile() {
+    fn reanalysis_plans_every_stale_superfile() {
         let stale = [entry(1, behind_container()), entry(2, behind_analysis())];
-        assert_eq!(plan_jobs(&stale, ReindexMode::Auto).len(), 2);
-        assert_eq!(plan_jobs(&stale, ReindexMode::Rewrite).len(), 1);
+        assert_eq!(plan_jobs(&stale, true).len(), 2);
+        assert_eq!(plan_jobs(&stale, false).len(), 1);
     }
 
     /// Every job takes exactly one input, so a rewrite never merges rows
@@ -1328,7 +1352,7 @@ mod tests {
     fn every_job_is_one_in_one_out() {
         let jobs = plan_jobs(
             &[entry(9, behind_container()), entry(4, behind_analysis())],
-            ReindexMode::Rewrite,
+            false,
         );
         assert!(jobs.iter().all(|(j, _)| j.inputs.len() == 1), "{jobs:?}");
         assert_eq!(jobs[0].0.partition_key, vec![7], "partition is carried");
@@ -1340,11 +1364,11 @@ mod tests {
     fn a_plan_is_ordered_independently_of_input_order() {
         let forward = plan_jobs(
             &[entry(2, behind_container()), entry(1, behind_container())],
-            ReindexMode::Rewrite,
+            false,
         );
         let reversed = plan_jobs(
             &[entry(1, behind_container()), entry(2, behind_container())],
-            ReindexMode::Rewrite,
+            false,
         );
         assert_eq!(forward, reversed);
     }
@@ -1353,6 +1377,6 @@ mod tests {
     /// converges to, and the check a caller polls.
     #[test]
     fn a_current_table_plans_no_work() {
-        assert!(plan_jobs(&[entry(1, FtsStaleness::default())], ReindexMode::Rewrite).is_empty());
+        assert!(plan_jobs(&[entry(1, FtsStaleness::default())], false).is_empty());
     }
 }

@@ -10,6 +10,7 @@
 //! implemented here.
 
 pub(crate) mod compact;
+pub(crate) mod upgrade;
 
 use std::time::Instant;
 
@@ -27,11 +28,13 @@ use crate::{
 };
 
 impl Supertable {
-    /// Merge small or underfilled superfiles into larger ones, then run a
+    /// Merge small or underfilled superfiles into larger ones, rewrite every
+    /// superfile in an older format into the current one, then run a
     /// best-effort gc sweep (orphaned superfiles/manifests + dead tombstone
     /// sidecars) and a best-effort WAL sweep (completed mutation state and
-    /// arrow sidecars). Pass [`OptimizeOptions::default`] for engine
-    /// defaults. Requires durable storage.
+    /// arrow sidecars). A superfile that cannot be rewritten fails the call
+    /// once the other steps have run. Pass [`OptimizeOptions::default`] for
+    /// engine defaults. Requires durable storage.
     #[doc(alias = "compact")]
     // Shares every step below with the detached background sweeps, so the
     // span tags it `optimize`: same code, but a caller is blocked on it and
@@ -91,6 +94,22 @@ impl Supertable {
             }
         }
 
+        // A superfile the upgrade cannot rewrite is reported once the steps
+        // below have run: the table is as readable as before, and gc and the
+        // WAL sweep must not wait on a file that may never be rewritten.
+        let mut upgrade_failure = None;
+        if opts.steps.upgrade_format {
+            match self.upgrade_format(opts) {
+                Ok(_) => {}
+                Err(OptimizeError::AlreadyRunning) => return Err(OptimizeError::AlreadyRunning),
+                Err(e) => upgrade_failure = Some(e),
+            }
+            if phase_timers {
+                tracing::info!(secs = __t.elapsed().as_secs_f64(), "[optphase] upgrade");
+                __t = Instant::now();
+            }
+        }
+
         if opts.steps.router_cache_warmup {
             // Centroids have settled at the final generation (drain + compaction);
             // pre-build the centroid-router graph so the next centroid-graph query
@@ -143,6 +162,6 @@ impl Supertable {
                 Err(e) => return Err(OptimizeError::WalGc(e)),
             }
         }
-        Ok(())
+        upgrade_failure.map_or(Ok(()), Err)
     }
 }

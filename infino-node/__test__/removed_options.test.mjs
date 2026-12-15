@@ -6,21 +6,11 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 import { connect, IndexSpec } from "../infino/index.js";
 import { Schema, Field, LargeUtf8 } from "apache-arrow";
 
 const titleSchema = () => new Schema([new Field("title", new LargeUtf8(), false)]);
-
-const durableTable = () =>
-  connect(mkdtempSync(join(tmpdir(), "infino-node-removed-"))).createTable(
-    "docs",
-    titleSchema(),
-    new IndexSpec().fts("title"),
-  );
 
 test("createTable accepts only the standard analyzer", () => {
   const db = connect("memory://");
@@ -62,14 +52,3 @@ test("bm25Search refuses `stats`", () => {
     return true;
   });
 });
-
-for (const call of ["reindex", "reindexPlan", "indexStaleness"]) {
-  test(`${call} refuses \`trustWriterAnalysis\``, () => {
-    const docs = durableTable();
-    assert.throws(() => docs[call]({ trustWriterAnalysis: true }), (e) => {
-      assert.ok(e instanceof TypeError);
-      assert.match(e.message, new RegExp(`${call}: option \`trustWriterAnalysis\` is not supported`));
-      return true;
-    });
-  });
-}

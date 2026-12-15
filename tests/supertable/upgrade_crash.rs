@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
-//! Killing a reindex mid-run keeps the rewrites it finished, and the next
-//! run resumes.
+//! Killing an optimize mid-upgrade keeps the rewrites it finished, and the
+//! next optimize resumes.
 //!
-//! That sentence is in `Supertable::reindex`'s own doc comment and
-//! nothing executed it. It is also the claim the whole design rests on:
+//! That sentence is in `Supertable::optimize`'s own doc comment. It is also the claim the whole design rests on:
 //! staleness is read from the files rather than tracked in a journal
 //! precisely so an interrupted run needs no recovery step, and a migration
 //! an operator dare not interrupt is not one they will run on a live
@@ -38,20 +37,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use infino::{ReindexOptions, connect, test_helpers::copy_dir_recursive};
+use infino::{CompactionSettings, connect, test_helpers::copy_dir_recursive};
 use tempfile::TempDir;
 
 use crate::{
-    reindex_fixture::{
+    upgrade_fixture::{
         N_DOCS, Staleness, TABLE, assert_scores_equivalent, file_revisions, hits, scores_by_id,
-        superfile_paths, write_stale_table,
+        status, superfile_paths, upgrade, upgrade_only, upgrade_only_with, write_stale_table,
     },
-    reindex_invariance::{DELETED_DOCS, delete_leading_rows, rows_by_id},
+    upgrade_invariance::{DELETED_DOCS, delete_leading_rows, rows_by_id},
 };
 
-/// Directory the child reindexes. Set by the parent; its presence is what
+/// Directory the child upgrades. Set by the parent; its presence is what
 /// makes the child a child.
-const ENV_DIR: &str = "INFINO_REINDEX_CRASH_DIR";
+const ENV_DIR: &str = "INFINO_UPGRADE_CRASH_DIR";
 
 /// The staleness this runs against. The fixture holds several superfiles,
 /// so a run has jobs left to resume after the kill: a single-superfile
@@ -71,19 +70,19 @@ const WATCH_POLL: Duration = Duration::from_millis(5);
 
 /// How long the child waits for its abort condition before giving up.
 ///
-/// Exceeding it means the reindex finished without the watcher ever seeing
+/// Exceeding it means the upgrade finished without the watcher ever seeing
 /// the threshold, which is a test that proved nothing — so the child exits
 /// zero and the parent fails on the clean exit rather than reporting a
 /// pass.
 const WATCH_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The child: reindex, and abort once the run is demonstrably underway.
+/// The child: upgrade, and abort once the run is demonstrably underway.
 ///
 /// The superseded bytes stay on disk until they are collected, so each
 /// rewrite *adds* a file rather than replacing one — which is what makes a
 /// plain file count a usable progress signal without reaching into the
 /// manifest.
-fn run_reindex_crash_child(dir: PathBuf) -> ! {
+fn run_upgrade_crash_child(dir: PathBuf) -> ! {
     let watch_root = dir.clone();
     let target = superfile_paths(&watch_root).len() + ABORT_AFTER_REWRITES;
     thread::spawn(move || {
@@ -101,7 +100,7 @@ fn run_reindex_crash_child(dir: PathBuf) -> ! {
 
     let db = connect(dir.to_str().expect("utf-8 path")).expect("child connects");
     let table = db.open_table(TABLE).expect("child opens the fixture table");
-    let _ = table.reindex(&ReindexOptions::default());
+    let _ = table.optimize(&upgrade_only(true));
 
     // Reaching here means the whole run landed before the watcher fired.
     // Exiting zero makes the parent fail loudly rather than pass on a
@@ -112,13 +111,13 @@ fn run_reindex_crash_child(dir: PathBuf) -> ! {
 /// Become the child when the parent set the directory.
 fn dispatch_child_if_set() -> Option<()> {
     if let Ok(dir) = env::var(ENV_DIR) {
-        run_reindex_crash_child(PathBuf::from(dir));
+        run_upgrade_crash_child(PathBuf::from(dir));
     }
     None
 }
 
 #[test]
-fn an_interrupted_reindex_keeps_its_finished_rewrites_and_resumes() {
+fn an_interrupted_upgrade_keeps_its_finished_rewrites_and_resumes() {
     if dispatch_child_if_set().is_some() {
         return;
     }
@@ -143,11 +142,11 @@ fn an_interrupted_reindex_keeps_its_finished_rewrites_and_resumes() {
     copy_dir_recursive(pristine.path(), &victim);
 
     let exe = env::current_exe().expect("current_exe");
-    let status = Command::new(&exe)
+    let exit = Command::new(&exe)
         .args([
             "--exact",
             "--test-threads=1",
-            "reindex_crash::an_interrupted_reindex_keeps_its_finished_rewrites_and_resumes",
+            "upgrade_crash::an_interrupted_upgrade_keeps_its_finished_rewrites_and_resumes",
         ])
         .env(ENV_DIR, &victim)
         .stdout(Stdio::null())
@@ -155,9 +154,9 @@ fn an_interrupted_reindex_keeps_its_finished_rewrites_and_resumes() {
         .status()
         .expect("spawn child");
     assert!(
-        !status.success(),
-        "the child exited cleanly, so the reindex finished before the kill and \
-         this asserted nothing about an interrupted one: {status:?}"
+        !exit.success(),
+        "the child exited cleanly, so the upgrade finished before the kill and \
+         this asserted nothing about an interrupted one: {exit:?}"
     );
 
     // The table opens at all. A crash between a superfile's bytes and the
@@ -212,41 +211,44 @@ fn an_interrupted_reindex_keeps_its_finished_rewrites_and_resumes() {
     // rewriting, and the seal is what keeps two writers off one file — a
     // live owner and a dead one look identical from here. So the resume
     // honours it, migrates everything else, and says what it had to leave.
-    let report = table
-        .reindex(&ReindexOptions::default())
-        .expect("a resume makes progress rather than failing on the dead run's seal");
+    let before = status(&table, &upgrade_only(true));
     // The rewrites the dead run finished are not redone: the resume
     // touches exactly the files still behind.
     assert_eq!(
-        report.already_current, migrated,
-        "the resume did not recognise the dead run's finished rewrites: {report:?}"
+        before.superfiles - before.needing_upgrade,
+        migrated,
+        "the resume did not recognise the dead run's finished rewrites: {before:?}"
     );
+    let rewritten = upgrade(&table, &upgrade_only(true));
+    let held = status(&table, &upgrade_only(true)).needing_upgrade;
     assert_eq!(
-        report.rewritten + report.held_by_another_run,
+        rewritten + held,
         superfiles - migrated,
-        "the resume did not account for everything the crash left behind: {report:?}"
+        "the resume did not account for everything the crash left behind"
     );
     assert!(
-        report.held_by_another_run <= 1,
-        "one dead process can hold at most the superfile it was rewriting,          got {}",
-        report.held_by_another_run
+        held <= 1,
+        "one dead process can hold at most the superfile it was rewriting, got {held}"
     );
 
     // And the seal is abandoned, not permanent. Lowering the timeout is
     // what an operator does when the crash is known rather than suspected;
     // zero is that knob taken to its limit, and the run then takes the
     // file over and finishes the table.
-    let takeover = ReindexOptions::default().with_stale_seal_timeout_ms(0);
+    let takeover = upgrade_only_with(
+        true,
+        CompactionSettings {
+            stale_seal_timeout_ms: 0,
+            ..CompactionSettings::default()
+        },
+    );
     table
-        .reindex(&takeover)
+        .optimize(&takeover)
         .expect("an abandoned seal is taken over once it is stale");
 
     table.gc(Duration::ZERO).expect("collect superseded bytes");
     assert!(
-        table
-            .index_staleness(&ReindexOptions::default())
-            .expect("assess the resumed table")
-            .is_current(),
+        status(&table, &upgrade_only(false)).is_current(),
         "the table is not fully repaired after the resume: {:?}",
         file_revisions(&victim)
     );
@@ -262,12 +264,12 @@ fn an_interrupted_reindex_keeps_its_finished_rewrites_and_resumes() {
     );
 }
 
-/// Killing a reindex on a table with deletions does not resurrect a row.
+/// Killing an upgrade on a table with deletions does not resurrect a row.
 ///
 /// The sidecar write and the manifest swap are two durable steps; a kill
 /// between them must not publish the output with its tombstones absent.
 #[test]
-fn an_interrupted_reindex_never_resurrects_a_deleted_row() {
+fn an_interrupted_upgrade_never_resurrects_a_deleted_row() {
     if dispatch_child_if_set().is_some() {
         return;
     }
@@ -291,11 +293,11 @@ fn an_interrupted_reindex_never_resurrects_a_deleted_row() {
     );
 
     let exe = env::current_exe().expect("current_exe");
-    let status = Command::new(&exe)
+    let exit = Command::new(&exe)
         .args([
             "--exact",
             "--test-threads=1",
-            "reindex_crash::an_interrupted_reindex_never_resurrects_a_deleted_row",
+            "upgrade_crash::an_interrupted_upgrade_never_resurrects_a_deleted_row",
         ])
         .env(ENV_DIR, &victim)
         .stdout(Stdio::null())
@@ -303,9 +305,9 @@ fn an_interrupted_reindex_never_resurrects_a_deleted_row() {
         .status()
         .expect("spawn child");
     assert!(
-        !status.success(),
-        "the child exited cleanly, so the reindex finished before the kill and \
-         this asserted nothing about an interrupted one: {status:?}"
+        !exit.success(),
+        "the child exited cleanly, so the upgrade finished before the kill and \
+         this asserted nothing about an interrupted one: {exit:?}"
     );
 
     // The claim, at whatever point in the window the kill landed.
@@ -338,17 +340,20 @@ fn an_interrupted_reindex_never_resurrects_a_deleted_row() {
          window this test is about was never open: {after_crash_revisions:?}"
     );
 
-    let takeover = ReindexOptions::default().with_stale_seal_timeout_ms(0);
+    let takeover = upgrade_only_with(
+        true,
+        CompactionSettings {
+            stale_seal_timeout_ms: 0,
+            ..CompactionSettings::default()
+        },
+    );
     table
-        .reindex(&takeover)
+        .optimize(&takeover)
         .expect("a resume finishes a table with deletions");
     table.gc(Duration::ZERO).expect("collect superseded bytes");
 
     assert!(
-        table
-            .index_staleness(&ReindexOptions::default())
-            .expect("assess the resumed table")
-            .is_current(),
+        status(&table, &upgrade_only(false)).is_current(),
         "the table is not fully repaired after the resume: {:?}",
         file_revisions(&victim)
     );

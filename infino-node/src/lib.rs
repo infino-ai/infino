@@ -50,7 +50,9 @@ use infino::hosted::{
     FindOptions, LoadRequest, PromptCardsOptions, SubAgentOptions, TableCardOptions,
 };
 use infino::{
-    Bm25FieldsOptions, Bm25SearchOptions, BoolMode, ColdFetchMode, CompactionSettings, GcError, IdempotencyToken, InfinoError, Metric, OptimizeError, OptimizeOptions as InfinoOptimizeOptions, RecalibratePolicy, ReindexError, ReindexMode, ReindexOptions as InfinoReindexOptions, SchemaPatch, Stemmer, Stopwords, TokenStatus,
+    Bm25FieldsOptions, Bm25SearchOptions, BoolMode, ColdFetchMode, CompactionSettings, GcError,
+    IdempotencyToken, InfinoError, Metric, OptimizeError, OptimizeOptions as InfinoOptimizeOptions,
+    RecalibratePolicy, SchemaPatch, Stemmer, Stopwords, TokenStatus,
 };
 
 // ---------------------------------------------------------------------------
@@ -132,6 +134,12 @@ fn optimize_err(e: OptimizeError) -> Error {
         OptimizeError::Unsupported(m) => {
             Error::new(Status::GenericFailure, format!("Unsupported: {m}"))
         }
+        // Another optimize holds the table: retryable, and prefixed with the
+        // name Python raises so a caller can tell it from a failed run.
+        OptimizeError::AlreadyRunning => Error::new(
+            Status::GenericFailure,
+            format!("AlreadyRunningError: {}", OptimizeError::AlreadyRunning),
+        ),
         other => Error::new(Status::GenericFailure, other.to_string()),
     }
 }
@@ -146,77 +154,43 @@ fn gc_err(e: GcError) -> Error {
     }
 }
 
-/// A table without its own storage backend — `memory://`, or a hosted table
-/// whose storage the service holds — has nothing a reindex could read or
-/// rewrite, so every reindex call refuses it as a bad target rather than
-/// reporting an empty, misleadingly current, result.
-fn reindex_err(e: ReindexError) -> Error {
-    match e {
-        ReindexError::NoStorage => Error::new(
-            Status::InvalidArg,
-            "reindex requires durable storage (not memory:// or a hosted table)",
-        ),
-        // Another compaction or reindex holds the table's slot. Retryable, and
-        // prefixed with the same name Python raises (`AlreadyRunningError`) so
-        // a caller can tell it apart from a failed repair and try again later.
-        ReindexError::AlreadyRunning => Error::new(
-            Status::GenericFailure,
-            format!("AlreadyRunningError: {}", ReindexError::AlreadyRunning),
-        ),
-        // An index this engine cannot read: the caller's to fix, prefixed as
-        // `InfinoError::Unsupported` is so one check covers every surface.
-        ReindexError::Unsupported(m) => {
-            Error::new(Status::GenericFailure, format!("Unsupported: {m}"))
-        }
-        other => Error::new(Status::GenericFailure, other.to_string()),
-    }
-}
-
-/// Parse a reindex mode name (`"auto"` / `"rewrite"` / `"reanalyze"`).
-fn reindex_mode_from_str(s: &str) -> Result<ReindexMode> {
-    match s.to_ascii_lowercase().as_str() {
-        "auto" => Ok(ReindexMode::Auto),
-        "rewrite" => Ok(ReindexMode::Rewrite),
-        "reanalyze" => Ok(ReindexMode::Reanalyze),
-        other => Err(Error::new(
-            Status::InvalidArg,
-            format!("unknown reindex mode {other:?}; use 'auto', 'rewrite', or 'reanalyze'"),
-        )),
-    }
-}
-
-/// The name `reindex_mode_from_str` parses back to the same mode.
-fn reindex_mode_name(mode: ReindexMode) -> String {
-    match mode {
-        ReindexMode::Auto => "auto".into(),
-        ReindexMode::Rewrite => "rewrite".into(),
-        ReindexMode::Reanalyze => "reanalyze".into(),
-        // `ReindexMode` is `#[non_exhaustive]`: a newer mode keeps its own
-        // name rather than masquerading as one of the three above.
-        other => format!("{other:?}").to_ascii_lowercase(),
-    }
-}
-
-/// Lower the binding's reindex options onto the engine's, through its
-/// builder so every field left unset keeps the engine's default.
-fn reindex_options(opts: Option<ReindexOptions>) -> Result<InfinoReindexOptions> {
-    let mut out = InfinoReindexOptions::default();
-    let Some(o) = opts else {
-        return Ok(out);
+/// Lower the binding's optimize options onto the engine's, keeping the
+/// engine default for every field left unset.
+fn optimize_options(settings: Option<OptimizeOptions>) -> Result<InfinoOptimizeOptions> {
+    let mut s = CompactionSettings::default();
+    let Some(o) = settings else {
+        return Ok(InfinoOptimizeOptions::compact(s));
     };
-    if let Some(mode) = o.mode.as_deref() {
-        out = out.with_mode(reindex_mode_from_str(mode)?);
+    if let Some(v) = o.max_merge_input_mb.or(o.max_memory_mb) {
+        s.max_merge_input_mb = v as u64;
+    }
+    if let Some(v) = o.min_fill_percent {
+        s.min_fill_percent = v as u8;
+    }
+    if let Some(v) = o.target_superfile_size_mb {
+        s.target_superfile_size_mb = v as u64;
     }
     if let Some(ms) = o.stale_seal_timeout_ms {
-        let ms = u64::try_from(ms).map_err(|_| {
+        s.stale_seal_timeout_ms = u64::try_from(ms).map_err(|_| {
             Error::new(
                 Status::InvalidArg,
                 format!("staleSealTimeoutMs must not be negative, got {ms}"),
             )
         })?;
-        out = out.with_stale_seal_timeout_ms(ms);
     }
-    Ok(out)
+    if let Some(v) = o.recalibrate.as_deref() {
+        s.steps.recalibrate = match v.to_ascii_lowercase().as_str() {
+            "auto" => RecalibratePolicy::Auto,
+            "force" => RecalibratePolicy::Force,
+            "skip" => RecalibratePolicy::Skip,
+            _ => {
+                return Err(Error::from_reason(format!(
+                    "invalid recalibrate policy {v:?}: expected \"auto\", \"force\", or \"skip\""
+                )));
+            }
+        };
+    }
+    Ok(InfinoOptimizeOptions::compact(s).with_reanalysis(o.reanalyze.unwrap_or(false)))
 }
 
 /// Parse a metric name (`"cosine"` / `"l2sq"` / `"negdot"`).
@@ -590,12 +564,17 @@ pub struct OptimizeOptions {
     pub target_superfile_size_mb: Option<u32>,
     /// How old a sealed tombstone sidecar has to be, in milliseconds,
     /// before compaction treats its owner as dead and takes over.
-    pub stale_seal_timeout_ms: Option<u32>,
+    // `i64`, not `u32`: a JS number carries any timeout up to 2^53 ms, and a
+    // `u32` would wrap the ones past ~49 days instead of passing them on.
+    pub stale_seal_timeout_ms: Option<i64>,
     /// When to recalibrate the vector probe laws (the O(N) query-serving
     /// calibration): `"auto"` (default — only when membership changed or the
     /// rerank pool lags), `"force"` (always), or `"skip"` (never; storage
     /// compaction still runs). Omit for `"auto"`.
     pub recalibrate: Option<String>,
+    /// Also re-tokenize superfiles whose terms an older analysis produced.
+    /// Omit for `false`: those are reported by `optimizeStatus` and left.
+    pub reanalyze: Option<bool>,
 }
 
 /// One clause of `bm25SearchFields`: a query text and the full-text columns
@@ -753,85 +732,36 @@ impl From<infino::GcReport> for GcReport {
     }
 }
 
-/// Options for `reindex`, `reindexPlan` and `indexStaleness`; all fields
-/// optional (omitted ⇒ engine default). Repairs the full-text index, the only
-/// index with a repair today.
+/// How far a table is from the format this engine writes, as `optimize`
+/// would bring it.
 #[napi(object)]
-pub struct ReindexOptions {
-    /// How much to repair: `"auto"` (default — the cheapest repair that makes
-    /// each superfile current), `"rewrite"` (layout only; superfiles whose
-    /// terms are stale are left and reported), or `"reanalyze"` (re-tokenize
-    /// every stale superfile from its stored text).
-    pub mode: Option<String>,
-    /// How old a sealed tombstone sidecar has to be, in milliseconds, before a
-    /// rewrite takes it over. Omit to use the table's compaction setting.
-    // `i64`, not `u32`: a JS number carries any timeout up to 2^53 ms, and a
-    // `u32` would wrap the ones past ~49 days instead of passing them on.
-    pub stale_seal_timeout_ms: Option<i64>,
-}
-
-/// What a `reindex` did.
-#[napi(object)]
-pub struct ReindexReport {
-    /// Superfiles rewritten into the current format.
-    pub rewritten: i64,
-    /// Superfiles already current when the run planned.
-    pub already_current: i64,
-    /// Superfiles holding terms from an older analysis that this run's mode
-    /// cannot repair (non-zero only under `"rewrite"`).
-    pub awaiting_reanalysis: i64,
-    /// Stale superfiles another run held; run again to finish them.
-    pub held_by_another_run: i64,
-    /// Columns whose text was never stored, so no repair can fix their terms;
-    /// only re-ingesting them from source can.
-    pub unrepairable_columns: Vec<String>,
-    /// Superfiles left untouched because their footer places a blob where
-    /// the file or its manifest entry contradicts; they need inspection.
-    pub inconsistent_footers: Vec<String>,
-}
-
-impl From<infino::ReindexReport> for ReindexReport {
-    fn from(r: infino::ReindexReport) -> Self {
-        Self {
-            rewritten: r.rewritten as i64,
-            already_current: r.already_current as i64,
-            awaiting_reanalysis: r.awaiting_reanalysis as i64,
-            held_by_another_run: r.held_by_another_run as i64,
-            unrepairable_columns: r.unrepairable_columns,
-            inconsistent_footers: ids_to_strings(&r.inconsistent_footers),
-        }
-    }
-}
-
-/// What a `reindex` would do, and what it would cost.
-#[napi(object)]
-pub struct StalenessReport {
-    /// Superfiles in the table, stale or not.
+pub struct OptimizeStatus {
+    /// Superfiles in the table, current or not.
     pub superfiles: i64,
-    /// Superfiles whose layout is behind — what `"rewrite"` would rewrite.
-    pub needing_rewrite: i64,
-    /// Superfiles holding terms from an older analysis, which only
-    /// re-analysis repairs.
+    /// Superfiles `optimize` with the same options would rewrite.
+    pub needing_upgrade: i64,
+    /// Live bytes those rewrites read and write again.
+    pub bytes_to_upgrade: i64,
+    /// Superfiles holding terms from an older analysis, left because
+    /// `reanalyze` is off.
     pub awaiting_reanalysis: i64,
-    /// Live bytes a `"rewrite"` would read and write again.
-    pub bytes_to_rewrite: i64,
-    /// Columns no repair can fix, because their text was never stored.
+    /// Columns no rewrite can fix, because their text was never stored.
     pub unrepairable_columns: Vec<String>,
     /// Superfiles whose footer places a blob where the file or its manifest
-    /// entry contradicts. A reindex reports these and never rewrites them.
+    /// entry contradicts. Optimize reports these and never rewrites them.
     pub inconsistent_footers: Vec<String>,
-    /// Whether a reindex would do nothing at all.
+    /// Whether `optimize` would leave nothing behind.
     pub is_current: bool,
 }
 
-impl From<infino::StalenessReport> for StalenessReport {
-    fn from(r: infino::StalenessReport) -> Self {
+impl From<infino::OptimizeStatus> for OptimizeStatus {
+    fn from(r: infino::OptimizeStatus) -> Self {
         Self {
             is_current: r.is_current(),
             superfiles: r.superfiles as i64,
-            needing_rewrite: r.needing_rewrite as i64,
+            needing_upgrade: r.needing_upgrade as i64,
+            bytes_to_upgrade: r.bytes_to_upgrade as i64,
             awaiting_reanalysis: r.awaiting_reanalysis as i64,
-            bytes_to_rewrite: r.bytes_to_rewrite as i64,
             unrepairable_columns: r.unrepairable_columns,
             inconsistent_footers: ids_to_strings(&r.inconsistent_footers),
         }
@@ -841,27 +771,6 @@ impl From<infino::StalenessReport> for StalenessReport {
 /// Superfile ids as the strings the binding exposes them as.
 fn ids_to_strings(ids: &[impl ToString]) -> Vec<String> {
     ids.iter().map(ToString::to_string).collect()
-}
-
-/// One superfile a `reindex` would repair, and how.
-#[napi(object)]
-pub struct PlannedRepair {
-    /// The superfile the run reads and replaces.
-    pub superfile_id: String,
-    /// The repair it gets: `"rewrite"` or `"reanalyze"`, never `"auto"`.
-    pub mode: String,
-    /// Live bytes in the superfile.
-    pub live_bytes: i64,
-}
-
-impl From<infino::PlannedRepair> for PlannedRepair {
-    fn from(p: infino::PlannedRepair) -> Self {
-        Self {
-            superfile_id: p.superfile_id.to_string(),
-            mode: reindex_mode_name(p.mode),
-            live_bytes: p.live_bytes as i64,
-        }
-    }
 }
 
 /// Text-predicate filter for `vectorSearch` — a pushdown pre-filter, not a
@@ -1825,40 +1734,24 @@ impl Table {
         Ok(self.inner.update(expr, &aligned).map_err(map_err)?.into())
     }
 
-    /// Merge small / underfilled superfiles into larger ones. `settings` tunes
-    /// the memory budget, fill threshold, and target size (omit for engine
-    /// defaults).
+    /// Merge small / underfilled superfiles into larger ones, and rewrite
+    /// every superfile older than the format this engine writes. `settings`
+    /// tunes both (omit for engine defaults).
     #[napi]
     pub fn optimize(&self, settings: Option<OptimizeOptions>) -> Result<()> {
-        let mut s = CompactionSettings::default();
-        if let Some(o) = settings {
-            if let Some(v) = o.max_merge_input_mb.or(o.max_memory_mb) {
-                s.max_merge_input_mb = v as u64;
-            }
-            if let Some(v) = o.min_fill_percent {
-                s.min_fill_percent = v as u8;
-            }
-            if let Some(v) = o.target_superfile_size_mb {
-                s.target_superfile_size_mb = v as u64;
-            }
-            if let Some(v) = o.stale_seal_timeout_ms {
-                s.stale_seal_timeout_ms = v as u64;
-            }
-            if let Some(v) = o.recalibrate.as_deref() {
-                s.steps.recalibrate = match v.to_ascii_lowercase().as_str() {
-                    "auto" => RecalibratePolicy::Auto,
-                    "force" => RecalibratePolicy::Force,
-                    "skip" => RecalibratePolicy::Skip,
-                    _ => {
-                        return Err(Error::from_reason(format!(
-                            "invalid recalibrate policy {v:?}: expected \"auto\", \"force\", or \"skip\""
-                        )));
-                    }
-                };
-            }
-        }
-        let opts = InfinoOptimizeOptions::compact(s);
+        let opts = optimize_options(settings)?;
         self.inner.optimize(&opts).map_err(optimize_err)
+    }
+
+    /// What `optimize` with the same `settings` would upgrade, and what it
+    /// would cost. Writes nothing.
+    #[napi]
+    pub fn optimize_status(&self, settings: Option<OptimizeOptions>) -> Result<OptimizeStatus> {
+        let opts = optimize_options(settings)?;
+        self.inner
+            .optimize_status(&opts)
+            .map(OptimizeStatus::from)
+            .map_err(optimize_err)
     }
 
     /// Delete orphaned storage objects left by compaction or interrupted
@@ -1868,39 +1761,6 @@ impl Table {
     pub fn gc(&self, grace_secs: f64) -> Result<GcReport> {
         let grace = Duration::from_secs_f64(grace_secs.max(0.0));
         self.inner.gc(grace).map(GcReport::from).map_err(gc_err)
-    }
-
-    /// Repair every superfile whose full-text index is behind what this engine
-    /// writes. Rows, their order and their `_id`s are unchanged. Requires
-    /// durable storage and takes the table's compaction slot.
-    #[napi]
-    pub fn reindex(&self, options: Option<ReindexOptions>) -> Result<ReindexReport> {
-        let opts = reindex_options(options)?;
-        self.inner
-            .reindex(&opts)
-            .map(ReindexReport::from)
-            .map_err(reindex_err)
-    }
-
-    /// The superfiles `reindex` would repair under `options`, and the repair
-    /// each gets — without repairing anything. Writes nothing.
-    #[napi]
-    pub fn reindex_plan(&self, options: Option<ReindexOptions>) -> Result<Vec<PlannedRepair>> {
-        let opts = reindex_options(options)?;
-        self.inner
-            .reindex_plan(&opts)
-            .map(|plan| plan.into_iter().map(PlannedRepair::from).collect())
-            .map_err(reindex_err)
-    }
-
-    /// What is behind and what repairing it would cost. Writes nothing.
-    #[napi]
-    pub fn index_staleness(&self, options: Option<ReindexOptions>) -> Result<StalenessReport> {
-        let opts = reindex_options(options)?;
-        self.inner
-            .index_staleness(&opts)
-            .map(StalenessReport::from)
-            .map_err(reindex_err)
     }
 
     /// The user-facing Arrow schema, as an Arrow IPC `Buffer` (an empty

@@ -242,7 +242,7 @@ pub mod fts {
     /// Not the newest version: the reordered versions sit above it and are
     /// written only where a compaction chooses an order, so deriving this
     /// from the highest known version would mark every plain file stale and
-    /// have a reindex re-emit the same version forever. It is the version a
+    /// have every optimize re-emit the same version forever. It is the version a
     /// plain build writes, which is what the builder's own test asserts.
     pub const VERSION_CURRENT: u32 = VERSION_V12;
 
