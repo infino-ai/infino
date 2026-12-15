@@ -158,7 +158,7 @@ use crate::{
                 exact_range, like_prune_leaves, list_membership, negation_covered, range_covers,
                 single_range,
             },
-            covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
+            covered_agg::{LiveTermCounts, holds_whole_values, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
             df_object_store::{StreamedSource, SuperfileObjectStore},
             dispatch::tag_hits,
@@ -651,9 +651,10 @@ const WORD_WALK_MIN_TOKENS_PER_TERM: u64 = 18;
 /// scan, about one round trip, whatever the tokens per term.
 const WORD_WALK_GATED_MIN_TERMS: u64 = 1 << 16;
 
-/// A `keyword` equality or `IN` list is read from the postings only while
-/// its values hold at most one row in this many, as the term index counts
-/// them; past that it stays a row filter. Turning a value's postings into
+/// A `keyword` equality or `IN` list, or a membership test on a `keyword`
+/// list, is read from the postings only while its values hold at most one
+/// row in this many, as the term index counts them; past that it stays a
+/// row filter. Turning a value's postings into
 /// rows costs per row it holds, while the filter costs about one pass over
 /// the column whatever it keeps. Measured on 16 warm superfiles of 1M rows,
 /// counting a value held by 90% of rows: 97 ms from the postings against
@@ -1360,12 +1361,14 @@ impl SupertableProvider {
     /// `keyword` equality, the snapshot's value counts; a cached plan is
     /// kept only for the snapshot it was planned on, so it stays valid.
     ///
-    /// An equality or `IN` on a `keyword` column is not exact here, and
-    /// stays a row filter, in two cases:
+    /// An equality or `IN` on a `keyword` column, or a membership test on a
+    /// `keyword` list, is not exact here, and stays a row filter, in two
+    /// cases:
     ///
-    ///   * the statistics hold the column's exact table-wide value counts
-    ///     (see [`Self::exact_value_counts`]): a count under it is then
-    ///     answered from those counts with no scan;
+    ///   * the statistics hold the string column's exact table-wide value
+    ///     counts (see [`Self::exact_value_counts`]): a count under it is
+    ///     then answered from those counts with no scan. A list's counts
+    ///     are of whole lists, not of the values a membership test names;
     ///   * its values hold more than one row in [`POSTINGS_MAX_ROW_SHARE`]
     ///     (see [`Self::read_value_frequencies`]): their postings then cost
     ///     more to turn into rows than the filter costs.
@@ -1397,15 +1400,15 @@ impl SupertableProvider {
         let keyword: Vec<_> = exact
             .leaves()
             .into_iter()
-            .filter(|leaf| leaf.whole() && is_keyword_column(manifest, &leaf.column))
+            .filter(|leaf| leaf.whole() && holds_whole_values(manifest, &leaf.column))
             .collect();
         if keyword.is_empty() {
             return Some(exact);
         }
-        if keyword
-            .iter()
-            .any(|leaf| self.exact_value_counts(&leaf.column).is_some())
-        {
+        if keyword.iter().any(|leaf| {
+            is_keyword_column(manifest, &leaf.column)
+                && self.exact_value_counts(&leaf.column).is_some()
+        }) {
             return None;
         }
         let mut rows: u64 = 0;
@@ -1932,7 +1935,7 @@ impl SupertableProvider {
         for leaf in exact.iter().flat_map(ExactFilter::leaves) {
             let key = (leaf.column.clone(), leaf.needle.clone());
             if !leaf.whole()
-                || !is_keyword_column(manifest, &leaf.column)
+                || !holds_whole_values(manifest, &leaf.column)
                 || self.value_frequencies.contains_key(&key)
             {
                 continue;

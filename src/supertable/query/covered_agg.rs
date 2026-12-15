@@ -394,7 +394,7 @@ pub(crate) async fn prepare_aggregate_inputs(
 }
 
 /// For each table `plan` reads, how many rows hold the `keyword` values its
-/// filters compare to, read from the term index before the plan is
+/// filters compare to or test a list for, read from the term index before the plan is
 /// optimized: the pushdown decides by them whether an equality is read from
 /// the postings (see [`SupertableProvider::read_value_frequencies`]).
 async fn read_value_frequencies(plan: &LogicalPlan) -> Result<(), QueryError> {
@@ -408,7 +408,7 @@ async fn read_value_frequencies(plan: &LogicalPlan) -> Result<(), QueryError> {
             LogicalPlan::TableScan(scan) => {
                 filters.extend(scan.filters.iter().cloned());
                 if let Some(provider) = supertable_provider(&scan.source)
-                    && !keyword_columns(provider.manifest()).is_empty()
+                    && indexes_whole_values(provider.manifest())
                 {
                     providers.push(provider.share());
                 }
@@ -505,17 +505,39 @@ fn keyword_columns(manifest: &ManifestSnapshot) -> Vec<String> {
         .collect()
 }
 
-/// Whether `field`'s index holds each row's whole value as its one term: a
-/// `keyword` index over a string. A list's row holds several terms or none,
-/// so its terms do not partition rows, and a group key is the whole list.
-fn one_term_per_row(field: &FieldDef) -> bool {
+/// Whether `column`'s index holds whole values as its terms (see
+/// [`keyword_indexed`]), so a term's document count is the rows holding
+/// that value: a string's or a list item's.
+pub(crate) fn holds_whole_values(manifest: &ManifestSnapshot, column: &str) -> bool {
+    manifest
+        .table_schema()
+        .field_named(column)
+        .is_some_and(keyword_indexed)
+}
+
+/// Whether any column of `manifest`'s table is indexed by `keyword` (see
+/// [`keyword_indexed`]), in one pass over its fields.
+fn indexes_whole_values(manifest: &ManifestSnapshot) -> bool {
+    manifest.table_schema().fields().iter().any(keyword_indexed)
+}
+
+/// Whether `field`'s index is `keyword`: each of its terms is a whole value,
+/// a string's or one item of a list's.
+fn keyword_indexed(field: &FieldDef) -> bool {
     matches!(
         field.index,
         Some(ColumnIndex::Fts {
             analyzer: Analyzer::Keyword,
             ..
         })
-    ) && !is_string_list(&field.data_type)
+    )
+}
+
+/// Whether `field`'s index holds each row's whole value as its one term: a
+/// `keyword` index over a string. A list's row holds several terms or none,
+/// so its terms do not partition rows, and a group key is the whole list.
+fn one_term_per_row(field: &FieldDef) -> bool {
+    keyword_indexed(field) && !is_string_list(&field.data_type)
 }
 
 /// The one column `node` groups by, as the statement is written, before

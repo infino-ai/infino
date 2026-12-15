@@ -35,6 +35,17 @@ const OVER_KEYWORD_LIMIT: usize = 32_767;
 const SLICE_OFFSET: usize = 2;
 /// Rows the slice keeps.
 const SLICE_LEN: usize = 2;
+/// Appends `skewed` makes, and rows in each.
+const SKEWED_APPENDS: usize = 4;
+const SKEWED_ROWS: usize = 256;
+/// One row in this many of `skewed` holds `common`: more than one in 16,
+/// past the share whose postings are read.
+const COMMON_EVERY: usize = 4;
+/// Rows each of `skewed`'s rare values is held by: one each.
+const RARE_ROWS: [usize; 2] = [5, 700];
+/// Rows of filler `a_list_with_an_element_item_answers_from_the_postings`
+/// adds, so its values are rare enough for the postings to be read.
+const FILLER_ROWS: usize = 40;
 
 fn tags_type() -> DataType {
     DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
@@ -169,6 +180,128 @@ fn unnested(db: &Connection, value: &str) -> Vec<String> {
         db,
         &format!("SELECT DISTINCT k FROM (SELECT k, unnest(tags) AS v FROM t) WHERE v = '{value}'"),
     )
+}
+
+/// A table `t` of `k` (`r{n}`) and `tags`, [`SKEWED_APPENDS`] appends of
+/// [`SKEWED_ROWS`] rows. Row `n` holds `v{n}`, `common` when `n` is a
+/// multiple of [`COMMON_EVERY`], and `rare0` / `rare1` on the rows of
+/// [`RARE_ROWS`].
+fn skewed() -> (TempDir, Connection) {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8")).expect("connect");
+    let table = db
+        .create_table(
+            "t",
+            Arc::new(Schema::new(vec![
+                Field::new("k", DataType::LargeUtf8, false),
+                Field::new("tags", tags_type(), true),
+            ])),
+            IndexSpec::new().fts(FtsField::new("tags").analyzer("keyword")),
+        )
+        .expect("create");
+    for append in 0..SKEWED_APPENDS {
+        let rows = append * SKEWED_ROWS..(append + 1) * SKEWED_ROWS;
+        let mut tags = ListBuilder::new(StringBuilder::new());
+        for n in rows.clone() {
+            tags.values().append_value(format!("v{n}"));
+            if n % COMMON_EVERY == 0 {
+                tags.values().append_value("common");
+            }
+            if let Some(at) = RARE_ROWS.iter().position(|&rare| rare == n) {
+                tags.values().append_value(format!("rare{at}"));
+            }
+            tags.append(true);
+        }
+        let keys: Vec<String> = rows.map(|n| format!("r{n}")).collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let batch = tags_batch(&keys, Arc::new(tags.finish()));
+        table.append(&batch, None).expect("append");
+    }
+    (dir, db)
+}
+
+/// Whether `sql`'s plan checks each row with a filter.
+fn filters_rows(db: &Connection, sql: &str) -> bool {
+    let batches = db
+        .query_sql(&format!("EXPLAIN {sql}"))
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let plan = pretty_format_batches(&batches).expect("format").to_string();
+    plan.contains("FilterExec")
+}
+
+/// A value held by more than one row in 16 is tested row by row, as a
+/// `keyword` equality on such a value is: turning its postings into rows
+/// costs more than the filter, and a filter stops at a `LIMIT`. Its rows
+/// are the same either way.
+#[test]
+fn a_membership_test_on_a_common_value_keeps_its_row_filter() {
+    let (_dir, db) = skewed();
+    for sql in [
+        "SELECT k FROM t WHERE array_has(tags, 'common')",
+        "SELECT k FROM t WHERE array_has_any(tags, make_array('common', 'rare0'))",
+    ] {
+        assert!(filters_rows(&db, sql), "{sql}");
+    }
+    let common = unnested(&db, "common");
+    assert_eq!(common.len(), SKEWED_APPENDS * SKEWED_ROWS / COMMON_EVERY);
+    assert_eq!(
+        keys(&db, "SELECT k FROM t WHERE array_has(tags, 'common')"),
+        common
+    );
+    let mut either = common.clone();
+    either.extend(unnested(&db, "rare0"));
+    either.sort();
+    assert_eq!(
+        keys(
+            &db,
+            "SELECT k FROM t WHERE array_has_any(tags, make_array('common', 'rare0'))"
+        ),
+        either
+    );
+    let (limited, stats) = with_op_stats(|| {
+        keys(
+            &db,
+            "SELECT k FROM t WHERE array_has(tags, 'common') LIMIT 10",
+        )
+    });
+    assert_eq!(limited.len(), 10);
+    assert!(limited.iter().all(|k| common.contains(k)), "{limited:?}");
+    // The filter stops once it has its rows: it reads fewer than the whole
+    // table, which the same test without a limit reads.
+    let all = (SKEWED_APPENDS * SKEWED_ROWS) as u64;
+    assert!(stats.rows_materialized < all, "{stats:?}");
+    let (_, unlimited) =
+        with_op_stats(|| keys(&db, "SELECT k FROM t WHERE array_has(tags, 'common')"));
+    assert_eq!(unlimited.rows_materialized, all, "{unlimited:?}");
+}
+
+/// A value held by few rows, or a few such values, is still answered from
+/// the postings, with no row check.
+#[test]
+fn a_membership_test_on_rare_values_answers_from_the_postings() {
+    let (_dir, db) = skewed();
+    for sql in [
+        "SELECT k FROM t WHERE array_has(tags, 'rare0')",
+        "SELECT k FROM t WHERE array_has_any(tags, make_array('rare0', 'rare1'))",
+    ] {
+        assert!(!filters_rows(&db, sql), "{sql}");
+    }
+    let (rows, stats) =
+        with_op_stats(|| keys(&db, "SELECT k FROM t WHERE array_has(tags, 'rare1')"));
+    assert_eq!(rows, unnested(&db, "rare1"));
+    assert_eq!(rows, vec![format!("r{}", RARE_ROWS[1])]);
+    assert_eq!(stats.presence_pruning_survived, 1, "{stats:?}");
+    assert_eq!(stats.rows_materialized, 1, "only its row: {stats:?}");
+    let mut both = unnested(&db, "rare0");
+    both.extend(unnested(&db, "rare1"));
+    both.sort();
+    assert_eq!(
+        keys(
+            &db,
+            "SELECT k FROM t WHERE array_has_any(tags, make_array('rare0', 'rare1'))"
+        ),
+        both
+    );
 }
 
 #[test]
@@ -765,6 +898,12 @@ fn a_list_with_an_element_item_answers_from_the_postings() {
         for value in row {
             tags.values().append_value(value);
         }
+        tags.append(true);
+    }
+    // Rows of their own values, so `a`, `b` and `c` are rare enough for
+    // their postings to be read.
+    for filler in 0..FILLER_ROWS {
+        tags.values().append_value(format!("filler{filler}"));
         tags.append(true);
     }
     let (_dir, db) = one_append(Arc::new(tags.finish()));
