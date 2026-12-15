@@ -224,8 +224,10 @@ impl AppendPhaseError {
 
     /// True when the append phase's commit was refused because another
     /// attempt of the same update already published its rows under the
-    /// update's token (see `OwnedToken::for_update_rows`). Nothing was
-    /// published: the WAL is to be dropped ([`drop_unpublished_wal`]).
+    /// update's token (see `OwnedToken::for_update_rows`). Nothing of this
+    /// WAL was published: [`run_append_phase`] returns it only after finding
+    /// the WAL's own superfile absent from the table, so the WAL is to be
+    /// dropped ([`drop_unpublished_wal`]).
     pub(crate) fn is_superseded(&self) -> bool {
         matches!(self, AppendPhaseError::ManifestCommit(e) if e.is_superseded())
     }
@@ -318,7 +320,7 @@ pub(crate) async fn run_append_phase(
     //
     // Built incrementally in `do_apply` so failure modes funnel
     // through one return path with consistent error mapping.
-    let (new_wal, new_etag) = do_apply(
+    match do_apply(
         supertable,
         wal_store,
         wal_doc,
@@ -326,8 +328,28 @@ pub(crate) async fn run_append_phase(
         preallocated_superfile_id,
         op_stats,
     )
-    .await?;
-    Ok((AppendPhaseOutcome::Applied, new_wal, new_etag))
+    .await
+    {
+        Ok((new_wal, new_etag)) => Ok((AppendPhaseOutcome::Applied, new_wal, new_etag)),
+        // The table records the update's token from a commit none of this
+        // call's attempts made. When that commit published this same WAL's
+        // superfile, it was another driver of this WAL (a sweep on a stale
+        // snapshot, or a lease taken again by the same owner) and the rows
+        // are this WAL's own: the WAL goes on to retire the old rows. Only a
+        // token held by another attempt of the update, under a different
+        // WAL, means these rows must not land. The refusal was decided
+        // against the handle's current manifest, so the commit that recorded
+        // the token, and the superfile it published, are in it.
+        Err(refused)
+            if refused.is_superseded()
+                && manifest_contains(&inner.manifest.load_full(), preallocated_superfile_id) =>
+        {
+            let (new_wal, new_etag) =
+                advance_to_appended_if_needed(wal_store, wal_doc, wal_etag).await?;
+            Ok((AppendPhaseOutcome::AlreadyApplied, new_wal, new_etag))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Step 1 helper: scan the manifest's superfile list for a
@@ -1052,7 +1074,10 @@ pub async fn run_tombstone_phase(
 /// backoff. It cannot close the gap: a delete paused after this check and
 /// before its sidecar writes still lands its bits after the takeover.
 /// Closing it needs sidecar writes ordered by the manifest, such as
-/// versioned sidecars the manifest names.
+/// versioned sidecars the manifest names. What it can do is check once more
+/// after the last round, and settle and refuse when fenced (see
+/// [`refuse_fenced_delete`]): such bits are then stamped, and the writer is
+/// told it was cut off rather than that its delete succeeded.
 ///
 /// An update needs no such check here: it runs this phase only once its
 /// replacement rows are published, and its old rows must then be retired
@@ -1077,6 +1102,26 @@ async fn check_delete_fence(
         .load()
         .check_fence(scope, epoch)
         .map_err(|fenced| TombstonePhaseError::Fenced(fenced.to_string()))
+}
+
+/// [`check_delete_fence`], settling the bits the delete has landed before
+/// it is refused (see [`settle_landed_tombstones`]). The sweep that settles
+/// a fenced-off delete reads what its WAL records, and may have run before
+/// these bits landed, or dropped the WAL already: the delete itself is then
+/// the only one that knows of them. Settled before the refusal, so a reader
+/// and the hidden vector index see the rows the delete retired as retired.
+async fn refuse_fenced_delete(
+    supertable: &Supertable,
+    wal_store: &WalStore,
+    wal_doc: &WalStateDoc,
+) -> Result<(), TombstonePhaseError> {
+    if let Err(fenced) = check_delete_fence(supertable, wal_doc).await {
+        if fenced.is_fenced() {
+            settle_landed_tombstones(supertable, wal_store, wal_doc).await?;
+        }
+        return Err(fenced);
+    }
+    Ok(())
 }
 
 /// Delete a WAL whose changes were never published, so nothing replays
@@ -1442,7 +1487,7 @@ async fn do_tombstone_apply(
     let mut listed_at_last_attempt = listed_superfile_ids(inner);
     while !pending.is_empty() {
         if wal_cur.op_kind == OpKind::Delete {
-            check_delete_fence(supertable, &wal_cur).await?;
+            refuse_fenced_delete(supertable, wal_store, &wal_cur).await?;
         }
         let pending_ids: Vec<RowId> = pending.iter().map(|(_, target_id)| *target_id).collect();
 
@@ -1537,6 +1582,14 @@ async fn do_tombstone_apply(
         sleep(Duration::from_millis(ms)).await;
         // Loop back and re-resolve against a fresh manifest.
         pending = sealed;
+    }
+
+    // Checked again after the last round of writes: a takeover that
+    // committed between the round's check and its writes may have dropped
+    // this WAL already, its sweep finding none of these bits yet, so
+    // nothing else would ever stamp them.
+    if wal_cur.op_kind == OpKind::Delete {
+        refuse_fenced_delete(supertable, wal_store, &wal_cur).await?;
     }
 
     // Every target is settled and every bit it landed is durable: the rows

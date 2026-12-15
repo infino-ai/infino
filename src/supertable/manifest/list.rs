@@ -123,20 +123,26 @@ pub const FORMAT_VERSION: &str = "4.0";
 pub const FORMAT_VERSION_TOKENS: &str = "5.0";
 
 /// Wire format version for a list that holds fence tokens
-/// ([`Idempotency::fences`]).
+/// ([`Idempotency::fences`]), or whose table has had an update or delete
+/// planned under a token ([`Idempotency::mutation_tokens`]).
 ///
 /// A reader of major 5 decodes such a list and ignores the fences it does
 /// not know, but writing, it rewrites the list without them. The writer a
 /// fence replaced then commits again, and a retry of a fenced write that
-/// had committed commits its rows a second time. So a major 5 engine must
-/// refuse a list holding fences, which this major makes it do. A list
-/// holding no fence stays at major 5 (or 4), so tables whose writers pass
-/// no fence stay readable by engines without fences.
+/// had committed commits its rows a second time. Nor does it know the
+/// token a mutation's WAL carries, so its recovery sweep replays an update
+/// plan another attempt of the update superseded, and the rows land twice.
+/// So a major 5 engine must refuse such a list, which this major makes it
+/// do. A list holding no fence, on a table never mutated under a token,
+/// stays at major 5 (or 4), so tables whose writers pass neither stay
+/// readable by engines without them.
 ///
-/// A fence entry past epoch zero never expires, so once a scope is taken
-/// over the table stays at this major. Every reader and writer of a table
-/// must run an engine that knows it before any caller passes a fence. The
-/// next incompatible change to the list takes major 7.
+/// A fence entry above epoch zero never expires, and the mutation flag is
+/// never cleared, so once a fence above epoch zero commits, or a mutation
+/// is planned under a token, the table stays at this major. Every reader
+/// and writer of a table must run an engine that knows it before any
+/// caller passes a fence, or a token to an update or delete. The next
+/// incompatible change to the list takes major 7.
 pub const FORMAT_VERSION_FENCES: &str = "6.0";
 
 /// The major before rollups objects: every part's rollups inline in the
@@ -2814,7 +2820,7 @@ fn list_to_dto(l: &Manifest) -> Result<ManifestDto, ListEncodeError> {
         // forward would label new content with the old major, and the next
         // decode would resolve id keys as column names and silently drop
         // every aggregate. Mirrors `part::encode_with_mode`.
-        format_version: if l.idempotency.holds_fences() {
+        format_version: if l.idempotency.needs_fences_major() {
             FORMAT_VERSION_FENCES
         } else if l.idempotency.holds_tokens() {
             FORMAT_VERSION_TOKENS
@@ -5713,6 +5719,20 @@ mod tests {
         );
         assert_eq!(decoded.idempotency, list.idempotency);
         assert!(decoded.idempotency.holds_fences());
+    }
+
+    /// A list whose table has had a mutation planned under a token is written
+    /// at the fences major, holding no fence and no token: an engine that
+    /// does not know WAL tokens must not open it. The flag decodes back.
+    #[test]
+    fn a_list_marked_for_mutation_tokens_is_written_at_the_fences_major() {
+        let mut list = empty_list();
+        list.idempotency.mutation_tokens = true;
+        let bytes = encode(&list).expect("encode");
+        let decoded = decode(&bytes, &LegacyNames::none()).expect("decode");
+        assert_eq!(decoded.format_version, FORMAT_VERSION_FENCES);
+        assert!(decoded.idempotency.mutation_tokens);
+        assert!(!decoded.idempotency.holds_tokens());
     }
 
     /// A list with no tokens is encoded as it was before tokens existed: the

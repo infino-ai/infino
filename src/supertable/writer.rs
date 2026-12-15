@@ -238,6 +238,7 @@ use crate::{
             Lease, WalStore,
             lease::{self, DEFAULT_LEASE_DURATION},
             pipeline::{self, TombstonePhaseError, TombstonePhaseOutcome},
+            recovery::finish_token_wals,
             state_doc::{
                 IdSpan, OpKind, RowId, SCHEMA_VERSION, SupertableHandleId, TombstoneEntry,
                 TombstoneOutcome, WalId, WalState, WalStateDoc, WalToken,
@@ -1340,7 +1341,12 @@ impl Supertable {
         let rows = staged.iter().map(StagedAppend::rows).sum();
         // A fence of an epoch above the one the table holds for its scope
         // takes the scope over from the writer before it.
-        let takes_over = token.as_ref().is_some_and(|t| self.takes_fence_over(t));
+        let takeover_scope = match &token {
+            Some(t @ IdempotencyToken::Fence { scope, .. }) if self.takes_fence_over(t) => {
+                Some(*scope)
+            }
+            _ => None,
+        };
         {
             let mut w = self
                 .acquire_writer(SlotKind::Shared)
@@ -1350,10 +1356,10 @@ impl Supertable {
             w.commit_staged(staged)
                 .map_err(|e| InfinoError::from(e).with_context("commit_staged", None))?;
         }
-        if takes_over {
+        if let Some(scope) = takeover_scope {
             // The writer released its slot first: finishing an update takes
             // a mutation slot of its own.
-            self.finish_replaced_writers_mutations();
+            self.finish_replaced_writers_mutations(scope);
         }
         Ok(())
     }
@@ -2411,7 +2417,9 @@ impl SupertableWriter {
         if let Some(token) = &self.idempotency_token
             && self.mutation_token_held(token)?
         {
+            let token = WalToken::of(token.as_token());
             self.idempotency_token = None;
+            self.finish_earlier_attempts(&token)?;
             return Ok(PendingUpdate { matched: 0 });
         }
         let matched = target_ids.len();
@@ -2702,7 +2710,11 @@ impl SupertableWriter {
         if let Some(token) = &entry.token
             && self.mutation_token_held(token)?
         {
+            self.finish_earlier_attempts(&WalToken::of(token.as_token()))?;
             return Ok(MutationStats::empty());
+        }
+        if entry.token.is_some() {
+            self.mark_mutation_tokens()?;
         }
 
         let wal_doc = self.update_wal_doc(entry, Utc::now());
@@ -2821,6 +2833,75 @@ impl SupertableWriter {
         })
     }
 
+    /// Record in the table's list that it takes updates and deletes under a
+    /// token, before the first such plan is written (see
+    /// `Idempotency::mutation_tokens`). Such a plan's WAL carries the token,
+    /// which an engine that does not know WAL tokens ignores: its recovery
+    /// would replay an update plan another attempt superseded, landing the
+    /// rows twice. The record keeps the list at the major those engines
+    /// refuse, so none of them opens the table from the first such plan on.
+    /// One commit, once per table; a no-op on every later call.
+    fn mark_mutation_tokens(&self) -> Result<(), MutationError> {
+        if self.inner.manifest.load().mutation_tokens_marked() {
+            return Ok(());
+        }
+        let storage = self
+            .inner
+            .options
+            .storage
+            .clone()
+            .ok_or(MutationError::NoStorageAttached)?;
+        persist_commit(
+            &self.inner,
+            storage,
+            Vec::new(),
+            &[],
+            Vec::new(),
+            Vec::new(),
+            CommitListMetadata {
+                mark_mutation_tokens: true,
+                ..CommitListMetadata::empty()
+            },
+            Vec::new(),
+        )
+        .map_err(|e| MutationError::MarkTokens(Box::new(e)))
+    }
+
+    /// Finish the earlier attempts of an update whose token the table
+    /// already records, before its retry returns as done. The attempt that
+    /// committed the token published the replacement rows, but its process
+    /// may have died before retiring the rows they replace, and its plan may
+    /// sit under another handle's lease, out of this handle's own list. So
+    /// every stored plan carrying `token` is driven to `Complete` here, and
+    /// one that cannot be (its writer's lease is still live, or finishing it
+    /// failed) fails the retry as a conflict rather than letting it report
+    /// success with the old rows live.
+    fn finish_earlier_attempts(&self, token: &WalToken) -> Result<(), MutationError> {
+        let Some(storage) = self.inner.options.storage.clone() else {
+            return Ok(());
+        };
+        let supertable = Supertable::from_inner(Arc::clone(&self.inner));
+        let token = token.clone();
+        let unfinished = bridge_on_runtime(
+            async move {
+                finish_unfinished(&supertable).await;
+                finish_token_wals(
+                    &supertable,
+                    &WalStore::new(storage),
+                    &token,
+                    supertable.inner().handle_id,
+                    DEFAULT_LEASE_DURATION,
+                )
+                .await
+            },
+            &self.inner.query_runtime(),
+        )?;
+        if unfinished > 0 {
+            return Err(MutationError::EarlierAttemptUnfinished(unfinished));
+        }
+        Ok(())
+    }
+
     /// Finish any mutation this handle left short of `Complete`, so a reader
     /// stops seeing its retired rows without waiting for the background
     /// retry. Best-effort: what stays unfinished is retried.
@@ -2903,6 +2984,7 @@ impl SupertableWriter {
         // again on the rows left.
         if let Some(token) = &entry.token {
             self.mutation_token_held(&token.clone().for_mutation_step())?;
+            self.mark_mutation_tokens()?;
         }
 
         let wal_doc = self.delete_wal_doc(entry, Utc::now());
@@ -3220,6 +3302,7 @@ impl SupertableWriter {
             built_schema: Some(built_under),
             bootstrap_grid: false,
             idempotency_token: self.idempotency_token.clone(),
+            mark_mutation_tokens: false,
         };
         let scalar_schema = manifest.scalar_schema();
         let stats = self.op_stats.clone();
@@ -3642,6 +3725,7 @@ impl SupertableWriter {
             built_schema: Some(built_under),
             bootstrap_grid: pending_gvi.is_some(),
             idempotency_token: self.idempotency_token.clone(),
+            mark_mutation_tokens: false,
         };
 
         // Vector commit: same row-shard fanout as the legacy path. Each writer
@@ -9471,6 +9555,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             built_schema: None,
             bootstrap_grid: false,
             idempotency_token: None,
+            mark_mutation_tokens: false,
         };
         let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
         // Build the resident `hnsw` graph NOW, against a PROSPECTIVE manifest
@@ -12105,6 +12190,7 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
         built_schema: None,
         bootstrap_grid: false,
         idempotency_token: None,
+        mark_mutation_tokens: false,
     };
     let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
     let new_manifest = match persist_commit_async(
@@ -12669,6 +12755,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
         built_schema: None,
         bootstrap_grid: false,
         idempotency_token: None,
+        mark_mutation_tokens: false,
     };
     let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
     let new_manifest = match persist_commit_async(
@@ -13684,6 +13771,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             built_schema: None,
             bootstrap_grid: false,
             idempotency_token: None,
+            mark_mutation_tokens: false,
         };
         let base = Arc::new(list_metadata.apply(&manifest));
         let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
@@ -15272,6 +15360,10 @@ pub(crate) struct CommitListMetadata {
     /// nothing: the rows it names are committed. Never grouped with another
     /// publish, so the token marks exactly the rows its caller sent.
     pub(crate) idempotency_token: Option<OwnedToken>,
+    /// Record in the list that a mutation is planned under a token, which
+    /// keeps the table at the major engines unaware of WAL tokens refuse
+    /// (see `Idempotency::mutation_tokens`).
+    pub(crate) mark_mutation_tokens: bool,
 }
 
 impl CommitListMetadata {
@@ -15297,6 +15389,7 @@ impl CommitListMetadata {
             && self.graph_ref.is_none()
             && self.schema.is_none()
             && self.idempotency_token.is_none()
+            && !self.mark_mutation_tokens
     }
 
     /// Whether `base` records this commit's idempotency token, so the rows
@@ -15306,6 +15399,27 @@ impl CommitListMetadata {
         match &self.idempotency_token {
             Some(token) => Ok(base.holds_idempotency_token(token)?),
             None => Ok(false),
+        }
+    }
+
+    /// [`Self::token_committed_in`], as a commit error. For an update's
+    /// replacement rows (see `OwnedToken::for_update_rows`), a token held
+    /// for a write of another row count is refused as
+    /// [`SupertableCommitError::Superseded`]: another attempt of the update
+    /// recorded it, so these rows must not land, exactly as when it carried
+    /// the same count. Its WAL is then dropped, rather than replayed by every
+    /// sweep and refused each time.
+    fn token_held_in(&self, base: &ManifestSnapshot) -> Result<bool, SupertableCommitError> {
+        match self.token_committed_in(base) {
+            Err(BuildError::IdempotencyTokenReused(reused))
+                if self
+                    .idempotency_token
+                    .as_ref()
+                    .is_some_and(OwnedToken::refused_when_held) =>
+            {
+                Err(SupertableCommitError::Superseded(reused))
+            }
+            held => held.map_err(SupertableCommitError::Build),
         }
     }
 
@@ -15435,6 +15549,9 @@ impl CommitListMetadata {
         if let Some(schema) = &self.schema {
             out = out.with_schema(Arc::clone(schema));
         }
+        if self.mark_mutation_tokens {
+            out = out.with_mutation_tokens_marked();
+        }
         out
     }
 }
@@ -15525,10 +15642,7 @@ async fn persist_commit_with_layer_async(
             // A token the base already records means these rows are
             // committed. Checked before the schema, whose move a retry of a
             // committed write would otherwise be refused for.
-            if list_metadata
-                .token_committed_in(&old)
-                .map_err(SupertableCommitError::Build)?
-            {
+            if list_metadata.token_held_in(&old)? {
                 return list_metadata.settle_held_token(old, &attempted_ids);
             }
             list_metadata.check_base(&old)?;
@@ -15600,7 +15714,7 @@ async fn persist_commit_with_layer_async(
                     // A refreshed list that records the token settles it: an
                     // earlier attempt, or an earlier call, published these rows.
                     let refreshed = inner.manifest.load_full();
-                    match list_metadata.token_committed_in(&refreshed) {
+                    match list_metadata.token_held_in(&refreshed) {
                         Ok(true) => {
                             warn!(
                                 manifest_id = refreshed.get_manifest_id(),
@@ -15613,7 +15727,7 @@ async fn persist_commit_with_layer_async(
                         // Refused now, perhaps by a fence raised after one of
                         // this call's attempts landed and lost its answer:
                         // that attempt published, so it is reported as such.
-                        Err(refused) => {
+                        Err(SupertableCommitError::Build(refused)) => {
                             return match published_by_earlier_attempt(inner, &new_entries).await {
                                 Ok(Some(published)) => Ok(CommitLanding::Published(published)),
                                 Ok(None) => Err(SupertableCommitError::Build(refused)),
@@ -15623,6 +15737,7 @@ async fn persist_commit_with_layer_async(
                                 }
                             };
                         }
+                        Err(superseded) => return Err(superseded),
                     }
                     // Nothing is recorded for the deferred sweep here: the attempt that landed was
                     // an earlier one, whose base this loop no longer holds, and `published` may be

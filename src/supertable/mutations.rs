@@ -45,7 +45,7 @@ use crate::{
     storage::StorageError,
     supertable::{
         QueryError,
-        error::BuildError,
+        error::{BuildError, CommitError as ManifestCommitError},
         manifest::ManifestLoadError,
         wal::{
             persistence::WalStoreError,
@@ -218,6 +218,23 @@ pub enum MutationError {
     /// held for a write of another row count.
     #[error("{0}")]
     TokenReused(String),
+
+    /// The table records the update's token, so an earlier attempt of it
+    /// committed, but that attempt's plan is not finished: its writer may
+    /// still hold it, or finishing it failed. The rows it replaces may still
+    /// be live, so the retry is not reported done. Retry later: once the
+    /// writer's lease expires, a retry finishes the plan.
+    #[error(
+        "an earlier attempt of this update committed under the same token, but {0} of its plans \
+         are not finished yet; retry once the writer that ran it is gone"
+    )]
+    EarlierAttemptUnfinished(usize),
+
+    /// The commit that records, before the first update or delete under a
+    /// token is planned, that the table has such plans failed (see
+    /// `Idempotency::mutation_tokens`). Nothing of the mutation was written.
+    #[error("recording that this table takes mutations under a token failed: {0}")]
+    MarkTokens(#[source] Box<ManifestCommitError>),
 }
 
 impl MutationError {
@@ -226,6 +243,7 @@ impl MutationError {
     pub(crate) fn is_fenced(&self) -> bool {
         match self {
             MutationError::Fenced(_) => true,
+            MutationError::MarkTokens(e) => e.is_fenced(),
             MutationError::AppendPhase(e) => e.is_fenced(),
             MutationError::TombstonePhase(e) => e.is_fenced(),
             _ => false,
@@ -253,6 +271,8 @@ impl MutationError {
             MutationError::WalStore(e) => e.is_conflict(),
             MutationError::AppendPhase(e) => e.is_conflict(),
             MutationError::TombstonePhase(e) => e.is_conflict(),
+            MutationError::EarlierAttemptUnfinished(_) => true,
+            MutationError::MarkTokens(e) => e.is_conflict(),
             _ => false,
         }
     }
@@ -266,6 +286,7 @@ impl MutationError {
             MutationError::TombstonePhase(e) => e.is_permission_denied(),
             MutationError::PredicateEval(q) => q.is_permission_denied(),
             MutationError::TargetResolve(e) => e.is_permission_denied(),
+            MutationError::MarkTokens(e) => e.is_permission_denied(),
             _ => false,
         }
     }

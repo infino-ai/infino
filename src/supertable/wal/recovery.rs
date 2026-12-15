@@ -49,20 +49,18 @@ use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
 use thiserror::Error;
+use tracing::warn;
 
-use crate::{
-    storage::StorageError,
-    supertable::{
-        handle::Supertable,
-        wal::{
-            lease::{self, LeaseError},
-            persistence::{Etag, WalStore, WalStoreError},
-            pipeline::{
-                self, AppendPhaseError, AppendPhaseOutcome, TombstonePhaseError,
-                TombstonePhaseOutcome,
-            },
-            state_doc::{OpKind, SupertableHandleId, WalId, WalState, WalStateDoc},
+use crate::supertable::{
+    handle::Supertable,
+    idempotency::IdempotencyToken,
+    wal::{
+        lease::{self, LeaseError},
+        persistence::{Etag, WalStore, WalStoreError},
+        pipeline::{
+            self, AppendPhaseError, AppendPhaseOutcome, TombstonePhaseError, TombstonePhaseOutcome,
         },
+        state_doc::{OpKind, SupertableHandleId, WalId, WalState, WalStateDoc, WalToken},
     },
 };
 
@@ -108,6 +106,9 @@ pub struct RecoveryReport {
     /// Update WALs whose rows never landed, dropped because the table
     /// already records their token from another attempt of the update.
     pub n_superseded_dropped: usize,
+    /// WALs this engine cannot read, written by a newer engine at a WAL
+    /// schema it does not know. Left untouched for an engine that knows it.
+    pub n_unreadable: usize,
 }
 
 /// Typed sweep failures. Per-WAL errors aren't terminal — the
@@ -161,21 +162,112 @@ pub async fn scan_and_recover(
             Ok(outcome) => {
                 outcome.fold_into(&mut report);
             }
-            Err(SweepStep::Vanished) => {
-                report.n_vanished_during_scan += 1;
-            }
-            Err(SweepStep::HeldByPeer) => {
-                report.n_held_by_peer += 1;
-            }
-            Err(SweepStep::CasLost) => {
-                report.n_cas_lost += 1;
-            }
-            Err(SweepStep::FinishDeferred) => {
-                report.n_finish_deferred += 1;
-            }
+            Err(step) => step.fold_into(&mut report),
         }
     }
     Ok(report)
+}
+
+/// Settle the updates and deletes of the writers a takeover of fence scope
+/// `scope` just replaced: the WALs whose token is a fence of `scope` that
+/// the table has passed (see [`settle_fenced_off`]). Every other WAL is
+/// left to the sweeps that run as a table opens: a takeover is a commit,
+/// and making it wait on other writers' expired updates, or take this
+/// handle's own mutations in flight off it, would only slow it down. A WAL
+/// leased to `owner` is skipped for that reason, whatever its token.
+pub(crate) async fn settle_scope_fenced_off(
+    supertable: &Supertable,
+    scope: &str,
+    owner: SupertableHandleId,
+    lease_duration: Duration,
+) -> Result<RecoveryReport, RecoveryError> {
+    let storage = supertable
+        .inner()
+        .options
+        .storage
+        .clone()
+        .ok_or(RecoveryError::NoStorageAttached)?;
+    let wal_store = WalStore::new(storage);
+    let mut report = RecoveryReport::default();
+    for wal_id in wal_store.list_wal_ids().await? {
+        report.n_scanned += 1;
+        let doc = match read_doc(&wal_store, wal_id).await {
+            Ok(doc) => doc,
+            Err(step) => {
+                step.fold_into(&mut report);
+                continue;
+            }
+        };
+        if doc.state == WalState::Complete {
+            report.n_already_complete += 1;
+            continue;
+        }
+        let in_scope = doc.idempotency_token.as_ref().is_some_and(|token| {
+            let token = token.as_token();
+            matches!(token, IdempotencyToken::Fence { scope: s, .. } if s == scope)
+                && supertable
+                    .inner()
+                    .manifest
+                    .load()
+                    .idempotency_fenced_off(token)
+        });
+        let own = doc.lease.as_ref().is_some_and(|l| l.owner == owner);
+        if !in_scope || own {
+            continue;
+        }
+        match settle_fenced_off(supertable, &wal_store, doc, owner, lease_duration).await {
+            Ok(outcome) => outcome.fold_into(&mut report),
+            Err(step) => step.fold_into(&mut report),
+        }
+    }
+    Ok(report)
+}
+
+/// Drive every WAL that carries `token` to `Complete` the way a sweep would,
+/// `owner` taking each lease, as [`finish_one`] does for one. For a retry
+/// of an update the table already records `token` for: the earlier attempt
+/// that committed it may have died before retiring the rows it replaced,
+/// and the retry must not report the update done while they are live.
+/// Returns how many such WALs are left unfinished: held by another live
+/// lease, a race lost, or a finish that failed again. A WAL this engine
+/// cannot read, or one gone since the listing, is not counted.
+pub(crate) async fn finish_token_wals(
+    supertable: &Supertable,
+    wal_store: &WalStore,
+    token: &WalToken,
+    owner: SupertableHandleId,
+    lease_duration: Duration,
+) -> Result<usize, WalStoreError> {
+    let mut unfinished = 0;
+    for wal_id in wal_store.list_wal_ids().await? {
+        let Ok(doc) = read_doc(wal_store, wal_id).await else {
+            continue;
+        };
+        if doc.state == WalState::Complete || doc.idempotency_token.as_ref() != Some(token) {
+            continue;
+        }
+        if !finish_one(supertable, wal_store, wal_id, owner, lease_duration).await {
+            unfinished += 1;
+        }
+    }
+    Ok(unfinished)
+}
+
+/// Read WAL `wal_id`'s state doc for a sweep.
+async fn read_doc(wal_store: &WalStore, wal_id: WalId) -> Result<WalStateDoc, SweepStep> {
+    match wal_store.read(wal_id).await {
+        Ok((doc, _etag)) => Ok(doc),
+        Err(WalStoreError::NewerSchema { .. }) => {
+            warn!(
+                ?wal_id,
+                "a newer engine wrote this WAL; it is left for an engine that can read it"
+            );
+            Err(SweepStep::Unreadable)
+        }
+        // NotFound, most likely: a peer deleted it between the LIST and
+        // this read, as post-`Complete` cleanup does.
+        Err(_) => Err(SweepStep::Vanished),
+    }
 }
 
 /// Outcome of driving one WAL through the recovery state machine.
@@ -241,6 +333,20 @@ enum SweepStep {
     /// The WAL's rows are retired, but a step finishing it failed; the
     /// WAL is still short of `Complete` and its lease handed back.
     FinishDeferred,
+    /// A newer engine wrote the state doc, at a schema this one cannot read.
+    Unreadable,
+}
+
+impl SweepStep {
+    fn fold_into(self, report: &mut RecoveryReport) {
+        match self {
+            SweepStep::Vanished => report.n_vanished_during_scan += 1,
+            SweepStep::HeldByPeer => report.n_held_by_peer += 1,
+            SweepStep::CasLost => report.n_cas_lost += 1,
+            SweepStep::FinishDeferred => report.n_finish_deferred += 1,
+            SweepStep::Unreadable => report.n_unreadable += 1,
+        }
+    }
 }
 
 /// Drive one WAL to `Complete` the way a sweep would — `owner` takes its
@@ -257,7 +363,12 @@ pub(crate) async fn finish_one(
 ) -> bool {
     match recover_one(supertable, wal_store, wal_id, owner, lease_duration).await {
         Ok(_) | Err(SweepStep::Vanished) => true,
-        Err(SweepStep::HeldByPeer | SweepStep::CasLost | SweepStep::FinishDeferred) => false,
+        Err(
+            SweepStep::HeldByPeer
+            | SweepStep::CasLost
+            | SweepStep::FinishDeferred
+            | SweepStep::Unreadable,
+        ) => false,
     }
 }
 
@@ -268,16 +379,7 @@ async fn recover_one(
     owner: SupertableHandleId,
     lease_duration: Duration,
 ) -> Result<OneWalOutcome, SweepStep> {
-    // Read the state doc up front. If it vanished between our
-    // LIST and this read, classify as `Vanished`.
-    let doc = match wal_store.read(wal_id).await {
-        Ok((d, _etag)) => d,
-        Err(WalStoreError::Storage {
-            source: StorageError::NotFound { .. },
-            ..
-        }) => return Err(SweepStep::Vanished),
-        Err(_) => return Err(SweepStep::Vanished),
-    };
+    let doc = read_doc(wal_store, wal_id).await?;
 
     // Complete WALs need no work.
     if doc.state == WalState::Complete {
@@ -347,8 +449,11 @@ async fn recover_one(
 /// from a round that passed that check before the later writer's first
 /// commit. They name only rows committed before that first commit. A round
 /// paused between its check and its writes may still land bits after this
-/// settles them; they retire their rows but no reader is told until the
-/// next stamp of that superfile.
+/// settles them. The delete checks its fence once more after its writes,
+/// and then settles those bits itself and fails as fenced (see
+/// `pipeline::refuse_fenced_delete`). Only a writer that dies between its
+/// writes and that check leaves bits no reader is told of until the next
+/// stamp of that superfile.
 async fn settle_fenced_off(
     supertable: &Supertable,
     wal_store: &WalStore,

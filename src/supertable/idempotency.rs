@@ -432,12 +432,35 @@ pub struct Idempotency {
     /// `None` while no token is held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_ms: Option<u64>,
+    /// An update or delete has been planned on this table under a token.
+    /// Set before the first such plan is written, and never cleared: its
+    /// WAL carries the token, and an engine that does not know WAL tokens
+    /// would replay a plan another attempt of the update superseded,
+    /// landing its rows twice. So a list that sets it is written at the
+    /// major such engines refuse, as a list holding fences is.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mutation_tokens: bool,
+}
+
+/// For `skip_serializing_if`: a flag that is not set is not written.
+fn is_false(flag: &bool) -> bool {
+    !flag
 }
 
 impl Idempotency {
     /// Nothing recorded and nothing expired: the list carries no field.
     pub fn is_empty(&self) -> bool {
-        !self.holds_tokens() && self.expired_through_ms.is_none() && self.ttl_ms.is_none()
+        !self.holds_tokens()
+            && self.expired_through_ms.is_none()
+            && self.ttl_ms.is_none()
+            && !self.mutation_tokens
+    }
+
+    /// Whether the list must be written at the major engines unaware of
+    /// fences and WAL tokens refuse: it holds a fence, or a mutation has
+    /// been planned under a token (see [`Self::mutation_tokens`]).
+    pub fn needs_fences_major(&self) -> bool {
+        self.holds_fences() || self.mutation_tokens
     }
 
     /// Whether any token is held. A list holding one is written at the

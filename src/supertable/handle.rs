@@ -88,7 +88,7 @@ use crate::{
         wal::{
             WalStore, gc,
             lease::DEFAULT_LEASE_DURATION,
-            recovery::{RecoveryError, RecoveryReport, scan_and_recover},
+            recovery::{RecoveryError, RecoveryReport, scan_and_recover, settle_scope_fenced_off},
             unfinished::UnfinishedWals,
         },
         writer::{AppendQueue, WriterSlot, builder_options_of},
@@ -1455,17 +1455,19 @@ impl Supertable {
         Ok(())
     }
 
-    /// Finish the updates and deletes of the writers a fence takeover just
-    /// replaced, best-effort. Their plans are fenced off from here on, so the
-    /// sweep settles them without waiting for their leases to expire: an
-    /// update whose new rows were already published has its old rows
-    /// retired, and a plan that published nothing is dropped. Without this a
-    /// writer killed between an update's two steps leaves the old rows
+    /// Finish the updates and deletes of the writers a takeover of fence
+    /// scope `scope` just replaced, best-effort. Their plans are fenced off
+    /// from here on, so they are settled without waiting for their leases to
+    /// expire: an update whose new rows were already published has its old
+    /// rows retired, and a plan that published nothing is dropped. Without
+    /// this a writer killed between an update's two steps leaves the old rows
     /// beside the new ones until a later open of the table, since an open
-    /// right after the crash finds the dead writer's lease still live.
+    /// right after the crash finds the dead writer's lease still live. Only
+    /// those plans are touched (see `recovery::settle_scope_fenced_off`).
     /// Reads the statistics first when this handle opened without them, as
-    /// finishing an update needs them; that read runs the sweep itself.
-    pub(crate) fn finish_replaced_writers_mutations(&self) {
+    /// finishing an update needs them; that read runs the sweep an open
+    /// deferred, which settles them too.
+    pub(crate) fn finish_replaced_writers_mutations(&self, scope: &str) {
         if self.inner.options.storage.is_none() {
             return;
         }
@@ -1475,7 +1477,15 @@ impl Supertable {
             }
             return;
         }
-        self.block_on_query(self.recover_unfinished());
+        let settled = self.block_on_query(settle_scope_fenced_off(
+            self,
+            scope,
+            self.inner.handle_id,
+            DEFAULT_LEASE_DURATION,
+        ));
+        if let Err(e) = settled {
+            warn!(error = %e, "settling replaced writers' updates failed (best-effort)");
+        }
     }
 
     /// Finish the updates a crashed writer left, best-effort: a failure leaves them to the next
@@ -7493,6 +7503,7 @@ mod tests {
             built_schema: None,
             bootstrap_grid: false,
             idempotency_token: None,
+            mark_mutation_tokens: false,
         };
         let no_removals = Vec::new();
         // The hidden table's own scoped provider — its pointer file, not the
@@ -7699,6 +7710,7 @@ mod tests {
             built_schema: None,
             bootstrap_grid: false,
             idempotency_token: None,
+            mark_mutation_tokens: false,
         };
         let no_removals = Vec::new();
         let hidden_storage = hidden
@@ -7782,6 +7794,7 @@ mod tests {
             built_schema: None,
             bootstrap_grid: false,
             idempotency_token: None,
+            mark_mutation_tokens: false,
         };
         let zero_manifest = hidden
             .block_on_query(persist_commit_async(
@@ -7990,6 +8003,7 @@ mod tests {
             built_schema: None,
             bootstrap_grid: false,
             idempotency_token: None,
+            mark_mutation_tokens: false,
         };
         let no_removals = Vec::new();
         let hidden_storage = hidden
@@ -8177,6 +8191,7 @@ mod tests {
             built_schema: None,
             bootstrap_grid: false,
             idempotency_token: None,
+            mark_mutation_tokens: false,
         };
         let hidden_storage = hidden
             .inner()

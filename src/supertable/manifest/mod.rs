@@ -2097,6 +2097,21 @@ impl ManifestSnapshot {
         }
     }
 
+    /// Whether this snapshot's list records that a mutation was planned on
+    /// the table under a token (see [`idempotency::Idempotency::mutation_tokens`]).
+    /// A snapshot with no list keeps no tokens, so it needs no such record.
+    pub(crate) fn mutation_tokens_marked(&self) -> bool {
+        self.list
+            .as_ref()
+            .is_none_or(|list| list.idempotency.mutation_tokens)
+    }
+
+    /// This snapshot with its list recording that a mutation was planned
+    /// under a token, id unchanged; unchanged when it has no list.
+    pub(crate) fn with_mutation_tokens_marked(&self) -> Self {
+        self.with_list_edited(false, |list| list.idempotency.mutation_tokens = true)
+    }
+
     /// Whether `token` is a fence whose writer this snapshot's list records
     /// as replaced (see [`idempotency::Idempotency::fenced_off`]).
     pub(crate) fn idempotency_fenced_off(&self, token: IdempotencyToken<'_>) -> bool {

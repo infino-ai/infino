@@ -8,7 +8,7 @@
 //! lease ownership directly — internal state that is not part of the
 //! public API — so they live in-crate rather than under `tests/`.
 
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc, thread};
 
 use chrono::Utc;
 use datafusion::prelude::{col, lit};
@@ -456,6 +456,60 @@ async fn the_sweep_finishes_a_delete_its_own_writer_committed_past() {
     );
 }
 
+/// A takeover settles only the plans it fenced off: those of its scope's
+/// replaced writer. A plan under another token, and a plan the taking
+/// handle holds itself, are left alone, to the sweeps that run as a table
+/// opens and to the handle driving it. The takeover used to run the whole
+/// sweep, which applied the first plan and dropped the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_settles_only_the_plans_it_fenced_off() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let opts = || default_supertable_options().with_storage(Arc::clone(&storage));
+    let first_id = seed_rows_and_commit_token(opts(), OLD_EPOCH, BARRIER_SEQ);
+    let new = Supertable::open(opts()).expect("open");
+    let ws = WalStore::new(Arc::clone(&storage));
+    let stale = fenced_delete_plan(first_id, STALE_WAL_ID, OLD_EPOCH, PLAN_SEQ);
+    let other_token = WalStateDoc {
+        idempotency_token: Some(WalToken::Key {
+            key: UPDATE_KEY.into(),
+        }),
+        ..seed_intent_delete_wal(first_id + 1, LIVE_WAL_ID)
+    };
+    let now = Utc::now();
+    let own = WalStateDoc {
+        lease: Some(Lease {
+            owner: new.inner().handle_id,
+            acquired_at: now,
+            expires_at: now + chrono::Duration::seconds(LIVE_LEASE_SECS),
+        }),
+        ..fenced_delete_plan(first_id + 2, OWN_WAL_ID, OLD_EPOCH, PLAN_SEQ)
+    };
+    for plan in [&stale, &other_token, &own] {
+        ws.create(plan).await.expect("seed plan");
+    }
+
+    new.commit_staged_idempotent(
+        &[],
+        Some(IdempotencyToken::Fence {
+            scope: HANDOVER_SCOPE,
+            epoch: NEW_EPOCH,
+            seq: BARRIER_SEQ,
+        }),
+    )
+    .expect("the takeover");
+    assert!(
+        ws.read(stale.wal_id).await.is_err(),
+        "the replaced writer's plan is dropped"
+    );
+    let (left, _) = ws.read(other_token.wal_id).await.expect("other plan kept");
+    assert_eq!(left.state, WalState::Intent, "and not applied");
+    let (left, _) = ws.read(own.wal_id).await.expect("own plan kept");
+    assert_eq!(left.state, WalState::Intent);
+    assert_eq!(sql_row_count(&new, ALL_ROWS), HANDOVER_TITLES.len());
+}
+
 /// A writer killed between an update's two steps leaves its new row appended,
 /// its old row not yet retired, and its lease live. A writer that takes the
 /// scope over at a later epoch finishes that update as its takeover commits,
@@ -719,6 +773,279 @@ async fn a_skipped_retry_finishes_the_update_its_first_try_left() {
         "one version of the updated row"
     );
     assert_eq!(updated_rows(&st), 1);
+}
+
+/// An update whose rows landed but whose old row was not retired, by a
+/// process that died holding the plan's lease. A client restarts and retries
+/// under the same token from a new handle while that lease is still live.
+/// The retry cannot finish the plan, so it fails as a conflict instead of
+/// reporting the update done with both versions of the row live; it used to
+/// return `matched 0`. Once the lease expires, the retry finishes the plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_fails_while_the_plan_it_skips_is_held_elsewhere() {
+    let dir = TempDir::new().expect("tempdir");
+    let local: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let faults = FaultStorage::wrap(local);
+    let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+    let opts = || default_supertable_options().with_storage(Arc::clone(&storage));
+    let st = seeded_table(&storage);
+    st.inner().unfinished_wals.hold_background_retry();
+    faults.fail_with(
+        FaultKind::Precondition,
+        FaultOp::PutIfMatch,
+        TOMBSTONES_SUFFIX,
+        SIDECAR_FAULTS,
+    );
+    update_under_key(&st).expect_err("a tombstone that never lands fails the first try");
+    faults.clear();
+    drop(st);
+
+    let ws = WalStore::new(Arc::clone(&storage));
+    let wal_ids = ws.list_wal_ids().await.expect("list");
+    assert_eq!(wal_ids.len(), 1);
+    let (doc, etag) = ws.read(wal_ids[0]).await.expect("read wal");
+    let now = Utc::now();
+    let held = WalStateDoc {
+        lease: Some(Lease {
+            owner: SupertableHandleId(DEAD_OWNER),
+            acquired_at: now,
+            expires_at: now + chrono::Duration::seconds(LIVE_LEASE_SECS),
+        }),
+        ..doc
+    };
+    let etag = ws
+        .update_with_etag(wal_ids[0], &etag, &held)
+        .await
+        .expect("a live lease of a dead owner");
+
+    let restarted = Supertable::open(opts()).expect("open");
+    let err = update_under_key(&restarted).expect_err("the plan it skips is held elsewhere");
+    assert!(matches!(err, InfinoError::Conflict(_)), "{err:?}");
+
+    let expired = WalStateDoc {
+        lease: Some(Lease {
+            owner: SupertableHandleId(DEAD_OWNER),
+            acquired_at: now - chrono::Duration::seconds(LIVE_LEASE_SECS),
+            expires_at: now - chrono::Duration::seconds(1),
+        }),
+        ..held
+    };
+    ws.update_with_etag(wal_ids[0], &etag, &expired)
+        .await
+        .expect("the lease runs out");
+    let retried = update_under_key(&restarted).expect("the retry");
+    assert_eq!(
+        retried.matched(),
+        0,
+        "the token is held: the retry is skipped"
+    );
+    assert_eq!(
+        sql_row_count(&restarted, ALL_ROWS),
+        SEEDED_TITLES.len(),
+        "one version of the updated row"
+    );
+    assert_eq!(updated_rows(&restarted), 1);
+}
+
+/// An update whose rows landed, with its WAL still in `Intent`: its writer
+/// died between publishing the rows and recording that it had. A handle
+/// opened before the update, which does not see those rows, sweeps the WAL
+/// and commits the rows again; the table already records the update's token
+/// from a commit that is not one of the sweep's. That commit published this
+/// same WAL's superfile, so the sweep goes on and retires the old row. It
+/// used to drop the WAL as superseded, leaving both versions of the row
+/// live, and nothing left to finish the update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_sweep_finishes_an_update_whose_rows_landed() {
+    let dir = TempDir::new().expect("tempdir");
+    let local: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let faults = FaultStorage::wrap(local);
+    let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+    let opts = || default_supertable_options().with_storage(Arc::clone(&storage));
+    let st = seeded_table(&storage);
+    st.inner().unfinished_wals.hold_background_retry();
+    let stale = Supertable::open(opts()).expect("a handle that will not see the update");
+    // One more commit before the update, so the stale handle's commit of the
+    // rows tries a manifest id other than the one that recorded the token.
+    let mut w = st.writer().expect("writer");
+    w.append(&build_title_batch(&[STALE_TITLE]))
+        .expect("append");
+    w.commit().expect("commit append");
+    drop(w);
+    faults.fail_with(
+        FaultKind::Precondition,
+        FaultOp::PutIfMatch,
+        TOMBSTONES_SUFFIX,
+        SIDECAR_FAULTS,
+    );
+    update_under_key(&st).expect_err("a tombstone that never lands fails the update");
+    faults.clear();
+    drop(st);
+
+    // Put the WAL back where a writer killed right after publishing the rows
+    // leaves it: in `Intent`, unowned.
+    let ws = WalStore::new(Arc::clone(&storage));
+    let wal_ids = ws.list_wal_ids().await.expect("list");
+    assert_eq!(wal_ids.len(), 1);
+    let (doc, etag) = ws.read(wal_ids[0]).await.expect("read wal");
+    assert_eq!(doc.state, WalState::Appended);
+    let in_intent = WalStateDoc {
+        state: WalState::Intent,
+        lease: None,
+        ..doc
+    };
+    ws.update_with_etag(wal_ids[0], &etag, &in_intent)
+        .await
+        .expect("back to intent");
+
+    let report = stale.run_recovery_sweep_once().await.expect("sweep");
+    assert_eq!(report.n_superseded_dropped, 0, "{report:?}");
+    assert_eq!(report.n_full_pipeline_completed, 1, "{report:?}");
+    let later = Supertable::open(opts()).expect("open");
+    assert_eq!(updated_rows(&later), 1, "one copy of the updated row");
+    assert_eq!(
+        sql_row_count(&later, ALL_ROWS),
+        SEEDED_TITLES.len() + 1,
+        "the old version of the updated row is retired"
+    );
+}
+
+/// An update whose rows never landed leaves its plan in `Intent`; the caller
+/// then sends a write of another row count under the same token, which the
+/// table records. The plan's rows must not land under a token another write
+/// holds, so the sweep drops the plan. It used to be refused as a reused
+/// token, counted as a lost race, and rebuilt by every later sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_drops_a_plan_whose_token_holds_another_row_count() {
+    let dir = TempDir::new().expect("tempdir");
+    let local: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let faults = FaultStorage::wrap(local);
+    let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+    let st = seeded_table(&storage);
+    faults.fail(FaultOp::PutAtomic, DATA_PREFIX, SIDECAR_FAULTS);
+    update_under_key(&st).expect_err("a superfile that never lands fails the update");
+    faults.clear();
+    st.commit_staged_idempotent(&[], Some(IdempotencyToken::Key(UPDATE_KEY)))
+        .expect("a write of no rows under the same token");
+
+    let report = st.run_recovery_sweep_once().await.expect("sweep");
+    assert_eq!(report.n_superseded_dropped, 1, "{report:?}");
+    assert!(
+        WalStore::new(Arc::clone(&storage))
+            .list_wal_ids()
+            .await
+            .expect("list")
+            .is_empty(),
+        "the plan is dropped"
+    );
+    assert_eq!(sql_row_count(&st, ALL_ROWS), SEEDED_TITLES.len());
+    assert_eq!(updated_rows(&st), 0);
+}
+
+/// An update or a delete under a token records in the table's list, before
+/// its plan is written, that the table takes such plans: that keeps the list
+/// at the major engines unaware of WAL tokens refuse, so none replays a plan
+/// another attempt superseded. A mutation with no token records nothing, and
+/// the table stays open to those engines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mutation_under_a_token_marks_the_table() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let opts = || default_supertable_options().with_storage(Arc::clone(&storage));
+    let marked = || {
+        Supertable::open(opts())
+            .expect("open")
+            .inner()
+            .manifest
+            .load()
+            .mutation_tokens_marked()
+    };
+    let st = seeded_table(&storage);
+    st.delete(col("title").eq(lit(SEEDED_TITLES[1])))
+        .expect("a delete with no token");
+    assert!(!marked(), "no token, no mark");
+    update_under_key(&st).expect("an update under a key");
+    assert!(marked(), "the update under a key marked the table");
+
+    let other_dir = TempDir::new().expect("tempdir");
+    let other_storage: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(other_dir.path()).expect("provider"));
+    let other = seeded_table(&other_storage);
+    other
+        .delete_idempotent(
+            col("title").eq(lit(SEEDED_TITLES[0])),
+            Some(IdempotencyToken::Key(UPDATE_KEY)),
+        )
+        .expect("a delete under a key");
+    assert!(
+        other.inner().manifest.load().mutation_tokens_marked(),
+        "the delete under a key marked its table"
+    );
+}
+
+/// A delete whose round of tombstone writes passed its fence check, with a
+/// takeover committing before the writes land. The takeover's sweep drops the
+/// delete's plan, finding none of its bits yet. The delete checks its fence
+/// again after the writes: it stamps the bits it landed, so readers learn of
+/// them, and fails as fenced. It used to report success, with its bits never
+/// stamped and its writer never told it had been cut off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_cut_off_during_its_writes_settles_them_and_fails() {
+    let dir = TempDir::new().expect("tempdir");
+    let local: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let faults = FaultStorage::wrap(local);
+    let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+    let opts = || default_supertable_options().with_storage(Arc::clone(&storage));
+    let fence = |epoch, seq| {
+        Some(IdempotencyToken::Fence {
+            scope: HANDOVER_SCOPE,
+            epoch,
+            seq,
+        })
+    };
+    let old = seeded_table(&storage);
+    old.commit_staged_idempotent(&[], fence(OLD_EPOCH, BARRIER_SEQ))
+        .expect("the old writer takes the scope");
+    let new = Supertable::open(opts()).expect("open");
+    faults.before(FaultOp::PutIfMatch, TOMBSTONES_SUFFIX, move || {
+        thread::spawn(move || {
+            new.commit_staged_idempotent(
+                &[],
+                Some(IdempotencyToken::Fence {
+                    scope: HANDOVER_SCOPE,
+                    epoch: NEW_EPOCH,
+                    seq: BARRIER_SEQ,
+                }),
+            )
+        })
+        .join()
+        .expect("takeover thread")
+        .expect("the new writer takes the scope over");
+    });
+
+    let err = old
+        .delete_idempotent(
+            col("title").eq(lit(SEEDED_TITLES[0])),
+            fence(OLD_EPOCH, PLAN_SEQ),
+        )
+        .expect_err("the delete was cut off");
+    assert!(matches!(err, InfinoError::Fenced(_)), "{err:?}");
+    let ws = WalStore::new(Arc::clone(&storage));
+    assert!(
+        ws.list_wal_ids().await.expect("list").is_empty(),
+        "the takeover dropped the plan"
+    );
+    let later = Supertable::open(opts()).expect("open");
+    assert_eq!(
+        sql_row_count(&later, ALL_ROWS),
+        SEEDED_TITLES.len() - 1,
+        "the row whose bit landed reads as deleted"
+    );
 }
 
 /// Create a table holding [`HANDOVER_TITLES`], then commit fence
