@@ -2129,8 +2129,17 @@ impl SupertableReader {
         // call as tiers: on a table whose opens are cheap — warm, or few
         // superfiles — reading a level per term and layer can cost more
         // than the opens it saves, and only the measured walls say which.
-        let merge_now =
-            tiers_serve && (forced || !learned || self.tier_policy().merge(policy_class));
+        // Opens that read nothing: every kept superfile's manifest entry
+        // carries the bytes its open reads. A cold first query then gains no
+        // open round from the merge, and the class measures without it first.
+        let opens_free = kept.iter().all(|entry| {
+            entry
+                .subsection_offsets
+                .as_ref()
+                .is_some_and(|offsets| !offsets.open_blob.is_empty())
+        });
+        let merge_now = tiers_serve
+            && (forced || !learned || self.tier_policy().merge(policy_class, opens_free));
         // A term index with level heads for every term the query scores
         // serves a merge from them. A query whose scope admits only some
         // rows keeps the ceilings' path, as it does without heads: the k-th

@@ -257,14 +257,23 @@ impl TierPolicy {
     /// without first: the reads multiply, the candidates are the documents of
     /// every term, and the few that carry every required term seldom reach
     /// `k`, so the merge mostly delays opens it does not save.
-    fn merges_first(class: usize) -> bool {
+    ///
+    /// Not when `opens_free`: every superfile the query keeps opens from the
+    /// bytes its manifest entry carries, with no read. Then the merge spares
+    /// no open's round, only the postings of the superfiles it rules out,
+    /// which the fan-out reads in the same wave as the rest; its own reads are
+    /// a round before that wave, which a cold first query pays in full.
+    fn merges_first(class: usize, opens_free: bool) -> bool {
         let terms_bucket = (class / Self::RARITY_BUCKETS) % Self::TERM_BUCKETS;
         let k_bucket = (class / (Self::RARITY_BUCKETS * Self::TERM_BUCKETS)) % Self::K_BUCKETS;
-        terms_bucket == 0 || k_bucket == 0
+        !opens_free && (terms_bucket == 0 || k_bucket == 0)
     }
 
-    /// Whether a query of `class` merges its tiers this time.
-    pub(crate) fn merge(&self, class: usize) -> bool {
+    /// Whether a query of `class` merges its tiers this time. `opens_free`
+    /// says the superfiles it keeps open with no read (see
+    /// [`Self::merges_first`]); it decides only before the class has measured
+    /// both ways.
+    pub(crate) fn merge(&self, class: usize, opens_free: bool) -> bool {
         let trial = self.trials[class].fetch_add(1, Ordering::Relaxed);
         let explore = trial.is_multiple_of(Self::EXPLORE_EVERY);
         // A class whose merges keep finding nothing to prune does not merge,
@@ -281,7 +290,7 @@ impl TierPolicy {
             return match n_with.cmp(&n_without) {
                 CmpOrdering::Less => true,
                 CmpOrdering::Greater => false,
-                CmpOrdering::Equal => Self::merges_first(class),
+                CmpOrdering::Equal => Self::merges_first(class, opens_free),
             };
         }
         let without = self.walls[class][0].load(Ordering::Relaxed);
@@ -1910,7 +1919,7 @@ mod tests {
         let class = TierPolicy::class(true, false, 100, 2, 5.0);
         let mut ways = Vec::new();
         for _ in 0..(2 * TierPolicy::MIN_SAMPLES) {
-            let with = policy.merge(class);
+            let with = policy.merge(class, false);
             ways.push(with);
             // Merging costs twice what not merging costs, and prunes.
             policy.note(
@@ -1928,7 +1937,7 @@ mod tests {
             "the two ways alternate, the unmeasured one first, without on a tie"
         );
         let later: Vec<bool> = (0..2 * TierPolicy::EXPLORE_EVERY)
-            .map(|_| policy.merge(class))
+            .map(|_| policy.merge(class, false))
             .collect();
         let explored = later.iter().filter(|w| **w).count();
         assert_eq!(explored, 2, "one query in sixteen tries the dearer way");
@@ -1938,26 +1947,36 @@ mod tests {
         );
         let other = TierPolicy::class(false, true, 100, 2, 5.0);
         assert!(
-            !policy.merge(other),
+            !policy.merge(other, false),
             "another class starts its own measurement, without"
         );
         let wider = TierPolicy::class(false, true, 1000, 2, 5.0);
         assert!(
-            !policy.merge(wider),
+            !policy.merge(wider, false),
             "a class of several terms past a top-10 starts without the merge"
         );
         let top_ten = TierPolicy::class(false, true, 10, 2, 5.0);
         assert!(
-            policy.merge(top_ten),
+            policy.merge(top_ten, false),
             "a top-10 of several terms starts its measurement with the merge"
         );
         let one_term = TierPolicy::class(true, false, 100, 1, 5.0);
         assert!(
-            policy.merge(one_term),
+            policy.merge(one_term, false),
             "a class of one term starts its measurement with the merge"
         );
         policy.note(one_term, true, Some(true), 1_000);
-        assert!(!policy.merge(one_term), "then measures without it");
+        assert!(!policy.merge(one_term, false), "then measures without it");
+        let one_term_free = TierPolicy::class(true, false, 10, 1, 5.0);
+        assert!(
+            !policy.merge(one_term_free, true),
+            "a class of one term whose opens read nothing starts without the merge"
+        );
+        policy.note(one_term_free, false, None, 1_000);
+        assert!(
+            policy.merge(one_term_free, true),
+            "then measures with it: free opens decide only the first way"
+        );
     }
 
     /// Two merges in a row that prune nothing stop a class merging, whatever
@@ -1968,15 +1987,15 @@ mod tests {
         let policy = TierPolicy::new();
         let class = TierPolicy::class(true, false, 100, 2, 3.0);
         // Merging is cheap here, so the walls alone would keep it.
-        assert!(!policy.merge(class));
+        assert!(!policy.merge(class, false));
         policy.note(class, false, None, 10_000);
-        assert!(policy.merge(class));
+        assert!(policy.merge(class, false));
         policy.note(class, true, Some(false), 1_000);
-        assert!(!policy.merge(class));
+        assert!(!policy.merge(class, false));
         policy.note(class, false, None, 10_000);
-        assert!(policy.merge(class));
+        assert!(policy.merge(class, false));
         policy.note(class, true, Some(false), 1_000);
-        let next: Vec<bool> = (0..3).map(|_| policy.merge(class)).collect();
+        let next: Vec<bool> = (0..3).map(|_| policy.merge(class, false)).collect();
         assert_eq!(next, vec![false, false, false], "fruitless twice: off");
         for _ in 0..3 {
             policy.note(class, false, None, 10_000);
@@ -1984,22 +2003,22 @@ mod tests {
         // Trials so far: 7; the sixteenth asks again.
         let until_explore: Vec<bool> = (7..TierPolicy::EXPLORE_EVERY)
             .map(|_| {
-                let m = policy.merge(class);
+                let m = policy.merge(class, false);
                 policy.note(class, m, None, 10_000);
                 m
             })
             .collect();
         assert!(until_explore.iter().all(|m| !m));
-        assert!(policy.merge(class), "the explore tick merges");
+        assert!(policy.merge(class, false), "the explore tick merges");
         policy.note(class, true, Some(true), 1_000);
         assert!(
-            policy.merge(class),
+            policy.merge(class, false),
             "a merge that pruned starts the count over"
         );
         policy.note(class, true, None, 1_000);
         policy.note(class, true, Some(false), 1_000);
         assert!(
-            policy.merge(class),
+            policy.merge(class, false),
             "an unreported merge is neutral, and one fruitless merge does not stop the class"
         );
     }
@@ -2016,9 +2035,9 @@ mod tests {
             let policy = TierPolicy::new();
             let class = TierPolicy::class(true, false, 10, 2, 9.0);
             for _ in 0..TierPolicy::MIN_SAMPLES {
-                let m = policy.merge(class);
+                let m = policy.merge(class, false);
                 policy.note(class, m, Some(true), if m { with_ns } else { without_ns });
-                let m = policy.merge(class);
+                let m = policy.merge(class, false);
                 policy.note(class, m, Some(true), if m { with_ns } else { without_ns });
             }
             let trials_so_far = 2 * TierPolicy::MIN_SAMPLES;
@@ -2027,12 +2046,12 @@ mod tests {
             let skip =
                 TierPolicy::EXPLORE_EVERY_CLEAR - trials_so_far % TierPolicy::EXPLORE_EVERY_CLEAR;
             for _ in 0..skip {
-                let m = policy.merge(class);
+                let m = policy.merge(class, false);
                 policy.note(class, m, Some(true), if m { with_ns } else { without_ns });
             }
             (0..TRIALS)
                 .filter(|_| {
-                    let m = policy.merge(class);
+                    let m = policy.merge(class, false);
                     policy.note(class, m, Some(true), if m { with_ns } else { without_ns });
                     !m
                 })
