@@ -185,7 +185,7 @@ use crate::{
             schema_adapter::TableExprAdapterFactory,
             skip::{ColumnTypeGuard, ScalarOp, ScalarPredicate},
             sorted::by_key_then_id,
-            sql::StatementStores,
+            sql::{NamedColumns, StatementStores},
             superfile_reader::{
                 OpenTierCounts, superfile_reader_in_memory, superfile_reader_tiered,
             },
@@ -870,6 +870,34 @@ impl SupertableProvider {
             deleted_stats: Arc::default(),
             term_counts: Arc::default(),
         }
+    }
+
+    /// This provider planning over only the columns a statement may name
+    /// (`columns`), in the order the schema holds them, and the id column,
+    /// whose statistics it reports for every statement (see `statistics`). A
+    /// statement that names a few of a wide table's columns plans over
+    /// those: every plan holds the schema of each table it scans, and
+    /// checking, copying and merging a schema of a thousand columns is most
+    /// of planning a small statement. The scan reads columns by name, so a
+    /// narrower schema reads the same values for the columns it keeps.
+    pub(crate) fn narrowed(mut self, columns: &NamedColumns) -> Self {
+        let id_column = self.manifest.options.id_column.as_str();
+        let kept: Vec<usize> = self
+            .schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| field.name() == id_column || columns.may_name(field.name()))
+            .map(|(index, _)| index)
+            .collect();
+        if kept.len() < self.schema.fields().len() {
+            self.schema = Arc::new(
+                self.schema
+                    .project(&kept)
+                    .expect("invariant: the indices are the schema's own"),
+            );
+        }
+        self
     }
 
     /// This provider merging value counts through the table's `carry`, so
