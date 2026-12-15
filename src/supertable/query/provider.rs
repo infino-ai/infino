@@ -155,7 +155,8 @@ use crate::{
             candidate::{
                 CandidatePlan, ExactContains, ExactFilter, ExactText, LeafKind, PoolFile,
                 RangeColumns, Resolved, SelectionGate, SetSpace, TermMemos, exact_filter,
-                exact_range, like_prune_leaves, negation_covered, range_covers, single_range,
+                exact_range, like_prune_leaves, list_membership, negation_covered, range_covers,
+                single_range,
             },
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
@@ -6777,8 +6778,9 @@ pub(crate) fn exprs_to_value_set_leaves(
     out
 }
 
-/// Walk one filter expression, lowering any `IN` or same-column
-/// `OR`-of-equalities to leaves. Descends `AND` (the predicate can sit on
+/// Walk one filter expression, lowering any `IN`, same-column
+/// `OR`-of-equalities, or list membership test (`array_has`,
+/// `array_has_any`) to leaves. Descends `AND` (the predicate can sit on
 /// either side) and aliases; anything else yields nothing.
 fn collect_value_set_leaves(
     expr: &Expr,
@@ -6824,7 +6826,19 @@ fn collect_value_set_leaves(
                 emit_value_set_leaves(c.name.clone(), values, fts_cols, resolve, out);
             }
         }
-        _ => {}
+        // A list membership test on a list column whose index holds each
+        // value as a term: a superfile holding none of the values holds no
+        // matching row. A list has no min/max, so there is no value-set leaf.
+        _ => {
+            if let Some((column, values)) = list_membership(expr)
+                && fts_cols.contains(column)
+                && let Some(tok) = resolve(column)
+                && let Some(leaf) =
+                    value_set_term_leaf(column, tok.as_ref(), values.iter().map(String::as_str))
+            {
+                out.push(leaf);
+            }
+        }
     }
 }
 

@@ -76,7 +76,11 @@ impl FtsField {
     /// Declare `column` as full-text indexed with the defaults: the
     /// `standard` analyzer (Unicode UAX #29 word segmentation, full
     /// Unicode lowercasing) and the raw text stored. The column must be
-    /// a UTF-8 string column in the table schema.
+    /// a UTF-8 string column in the table schema, or a list of strings
+    /// indexed by the `keyword` [`analyzer`](FtsField::analyzer), stored
+    /// and without [`positions`](FtsField::positions): each of a row's
+    /// values is then one term of the row, which `array_has` and
+    /// `array_has_any` test.
     pub fn new(column: impl Into<String>) -> Self {
         Self {
             column: column.into(),
