@@ -881,13 +881,13 @@ impl Supertable {
         // asks for it ([`Self::companion`]) to see the error.
         //
         // The term index's root is read meanwhile, and then its slices' block
-        // indexes, within a budget of one round of reads (see
+        // indexes, within a budget of a few rounds of reads (see
         // `TermIndex::preload_block_indexes`): every text query routed by it
         // reads the root first, and a lookup the block index of each slice it
         // reads, so a query right after the open would otherwise wait for each
-        // in turn. The open waits for them, at most one round trip after the
-        // root, so none is still reading once it returns: read in the
-        // background, they would land in the first query, beside its own reads.
+        // in turn. The open waits for them, a few round trips after the root,
+        // so none is still reading once it returns: read in the background,
+        // they would land in the first query, beside its own reads.
         // A root or index that fails to load is left to the query, which reads
         // it again and reports the error.
         let term_index_manifest = Arc::clone(&manifest);

@@ -1178,9 +1178,9 @@ mod tests {
         assert_eq!(table.inner().manifest.load().get_all_superfiles().len(), 6);
     }
 
-    /// On a storage-backed table, hydrate doesn't fill the in-memory reader cache.
-    ///  - hydrate: the cache stays empty, and queries read from storage.
-    ///  - `append` on the same setup does fill it, so the check means something.
+    /// On a storage-backed table, neither hydrate nor `append` fills the
+    /// in-memory reader cache, which never evicts: the cache stays empty and
+    /// queries read the committed rows from storage.
     #[test]
     fn hydrate_skips_the_memory_cache_with_storage() {
         let (_dir, db, table) = table_with(user_schema());
@@ -1191,11 +1191,12 @@ mod tests {
         assert_eq!(options.store.resident_bytes(), 0);
         assert_eq!(query(&db, "SELECT COUNT(*) FROM t"), vec!["1000"]);
 
-        let (_dir2, _db2, appended) = table_with(user_schema());
+        let (_dir2, db2, appended) = table_with(user_schema());
         let mut writer = appended.writer().expect("writer");
         writer.append(&rows_batch(1, 1_000)).expect("append");
         writer.commit().expect("commit");
-        assert!(appended.inner().options.store.resident_bytes() > 0);
+        assert_eq!(appended.inner().options.store.resident_bytes(), 0);
+        assert_eq!(query(&db2, "SELECT COUNT(*) FROM t"), vec!["1000"]);
     }
 
     /// Hydrate records the same per-op stats `append` does, so a load shows up as

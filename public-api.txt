@@ -2493,6 +2493,7 @@ pub fn infino::Supertable::hybrid_search(&self, &str, &str, infino::BoolMode, &s
 pub fn infino::Supertable::hydrate(&self, impl arrow_array::record_batch::RecordBatchReader, usize) -> core::result::Result<usize, infino::InfinoError>
 pub fn infino::Supertable::idempotency_token_status(&self, infino::IdempotencyToken<'_>, u64) -> core::result::Result<infino::TokenStatus, infino::InfinoError>
 pub fn infino::Supertable::index_staleness(&self, &infino::ReindexOptions) -> core::result::Result<infino::StalenessReport, infino::ReindexError>
+pub fn infino::Supertable::may_match(&self, &datafusion_expr::expr::Expr) -> core::result::Result<bool, infino::InfinoError>
 pub fn infino::Supertable::optimize(&self, &infino::OptimizeOptions) -> core::result::Result<(), infino::OptimizeError>
 pub fn infino::Supertable::reindex(&self, &infino::ReindexOptions) -> core::result::Result<infino::ReindexReport, infino::ReindexError>
 pub fn infino::Supertable::reindex_plan(&self, &infino::ReindexOptions) -> core::result::Result<alloc::vec::Vec<infino::PlannedRepair>, infino::ReindexError>
@@ -2537,7 +2538,7 @@ pub fn infino::SchemaPatch::from(&infino::TableSchema) -> Self
 impl core::fmt::Debug for infino::TableSchema
 pub fn infino::TableSchema::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for infino::TableSchema
-impl core::marker::Freeze for infino::TableSchema
+impl !core::marker::Freeze for infino::TableSchema
 impl core::marker::Send for infino::TableSchema
 impl core::marker::Sync for infino::TableSchema
 impl core::marker::Unpin for infino::TableSchema

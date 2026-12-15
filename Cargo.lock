@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "infino"
-version = "0.13.7"
+version = "0.13.9"
 dependencies = [
  "apache-avro",
  "arc-swap",
