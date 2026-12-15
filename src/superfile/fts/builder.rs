@@ -2387,11 +2387,10 @@ impl FtsBuilder {
         self.add_row(column_id, local_doc_id, &[text])
     }
 
-    /// Index each of `values` for `(column_id, local_doc_id)`, all one
-    /// document's: a list column's values for one row. The document's
-    /// length is the tokens of every value together. No value is a document
-    /// with no tokens, as [`Self::add_null_doc`] records. A list column is
-    /// indexed without positions, so no position spans two values.
+    /// Index each of `values` for `(column_id, local_doc_id)` as one
+    /// document: a list column's row. Its length is the tokens of every
+    /// value together; no values is a document with no tokens. A list index
+    /// takes no positions, which would run across values.
     pub fn add_doc_values(
         &mut self,
         column_id: u32,

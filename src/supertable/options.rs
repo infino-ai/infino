@@ -34,7 +34,8 @@
 //! from the schema + config:
 //!
 //! - `id_column` exists in schema and is `UInt64`.
-//! - Each FTS column exists in schema and is `LargeUtf8`.
+//! - Each FTS column exists in schema and fits its index: `LargeUtf8`, or
+//!   a list of strings under a stored `keyword` index without positions.
 //! - Each vector column exists in schema as
 //!   `FixedSizeList<Float32, dim>` with `list_size == dim`.
 //! - `dim` is in [16, 4096] (mirrors the superfile vector range).
@@ -400,7 +401,7 @@ impl Default for Consistency {
 /// shard workers all see the same instances without copying.
 pub struct SupertableOptions {
     /// User-declared Arrow schema. Contains every
-    /// `fts_columns[i].column` (LargeUtf8) and every
+    /// `fts_columns[i].column` (LargeUtf8, or a list of strings) and every
     /// `vector_columns[i].column` (FixedSizeList<Float32, dim>).
     /// Must NOT contain a field named [`Self::id_column`] — the
     /// supertable injects that column at append time.
@@ -868,7 +869,8 @@ impl SupertableOptions {
             return Err(BuildError::IdColumnReserved(id_column.clone()));
         }
 
-        // 2. Each FTS column must exist in schema and be LargeUtf8.
+        // 2. Each FTS column must exist in schema and fit its index
+        //    (see `fts_column_type_fits`).
         for fc in &fts_columns {
             check_user_column_name(&fc.column)?;
             let idx = schema

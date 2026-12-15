@@ -109,7 +109,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::{
-    superfile::fts::analysis::Analyzer,
+    superfile::{builder::is_string_list, fts::analysis::Analyzer},
     supertable::{
         error::QueryError,
         manifest::{
@@ -130,7 +130,7 @@ use crate::{
             time_buckets::{TIME_BUCKET, TIME_BUCKET_COUNT, TimeBuckets, Truncation},
             value_count_carry::{counts_of, counts_without, take_off},
         },
-        schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
+        schema::{ColumnIndex, DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldDef, FieldId},
     },
 };
 
@@ -483,36 +483,39 @@ async fn term_counts_wanted(provider: &SupertableProvider, column: &str) -> bool
         && term_counts_worth_reading(provider.manifest(), column).await
 }
 
-/// Whether `column` is indexed by the `keyword` analyzer, which holds each
-/// whole value as one term. Read from the column's analyzer, as
-/// [`keyword_columns`] reads every column's.
-/// A list column's index holds each of a row's values, so its terms count
-/// values, not rows: it is never one here.
+/// Whether `column` holds each row's whole value as its one term (see
+/// [`one_term_per_row`]).
 pub(crate) fn is_keyword_column(manifest: &ManifestSnapshot, column: &str) -> bool {
-    manifest.table_schema().fts_analyzer_for(column) == Some(Analyzer::Keyword)
-        && !is_list_column(manifest, column)
-}
-
-/// Whether `column` of `manifest`'s table is a list.
-fn is_list_column(manifest: &ManifestSnapshot, column: &str) -> bool {
     manifest
         .table_schema()
         .field_named(column)
-        .is_some_and(|field| matches!(field.data_type, DataType::List(_) | DataType::LargeList(_)))
+        .is_some_and(one_term_per_row)
 }
 
-/// The `keyword` columns of `manifest`'s table, read from each column's
-/// analyzer in one pass: this runs on every statement, and looking each
+/// The columns of `manifest`'s table that hold each row's whole value as its
+/// one term, in one pass: this runs on every statement, and looking each
 /// column up by name costs time in the square of a wide table's columns.
 fn keyword_columns(manifest: &ManifestSnapshot) -> Vec<String> {
     manifest
-        .fts_configs()
-        .into_iter()
-        .filter(|config| {
-            config.analyzer == Analyzer::Keyword && !is_list_column(manifest, &config.column)
-        })
-        .map(|config| config.column)
+        .table_schema()
+        .fields()
+        .iter()
+        .filter(|field| one_term_per_row(field))
+        .map(|field| field.name.clone())
         .collect()
+}
+
+/// Whether `field`'s index holds each row's whole value as its one term: a
+/// `keyword` index over a string. A list's row holds several terms or none,
+/// so its terms do not partition rows, and a group key is the whole list.
+fn one_term_per_row(field: &FieldDef) -> bool {
+    matches!(
+        field.index,
+        Some(ColumnIndex::Fts {
+            analyzer: Analyzer::Keyword,
+            ..
+        })
+    ) && !is_string_list(&field.data_type)
 }
 
 /// The one column `node` groups by, as the statement is written, before

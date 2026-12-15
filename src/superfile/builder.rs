@@ -80,7 +80,7 @@ use std::{
 
 use arrow_array::{
     Array, ArrayRef, Decimal128Array, GenericListArray, LargeStringArray, OffsetSizeTrait,
-    RecordBatch, RecordBatchOptions, RecordBatchReader, StringArrayType, cast::AsArray,
+    RecordBatch, RecordBatchOptions, RecordBatchReader, cast::AsArray,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use parquet::{
@@ -148,6 +148,7 @@ use crate::{
     supertable::schema::{FieldId, PhysicalKind, field_id_of, map::FileSchemaMap, with_field_id},
     utils::{
         nulls::{null_row_bytes, share_null_columns},
+        strings::Strings,
         terms::validate_column_name,
         trace::{detail_span, record},
     },
@@ -1023,7 +1024,7 @@ pub(crate) enum FtsCarry {
 }
 
 /// Per-column FTS configuration. The `column` must exist in
-/// `BuilderOptions.schema` and be `LargeUtf8` (an unstored column may
+/// `BuilderOptions.schema` and fit it (`fts_column_type_fits`; an unstored column may
 /// be absent — the merge-source shape).
 ///
 /// Built with [`FtsConfig::new`] plus the chained setters; this is the
@@ -1174,7 +1175,7 @@ impl FtsConfig {
 pub struct BuilderOptions {
     /// Arrow schema. Must contain `id_column` (typed
     /// `Decimal128(38, 0)`) and every FTS column listed in
-    /// `fts_columns` (typed `LargeUtf8`).
+    /// `fts_columns` (typed `LargeUtf8`, or a list of strings).
     ///
     /// **Layering note.** When `SuperfileBuilder` is driven
     /// from the supertable, the schema passed here is the
@@ -2103,7 +2104,8 @@ impl SuperfileBuilder {
             ));
         }
 
-        // 2. Each FTS column present in the schema must be LargeUtf8. A
+        // 2. Each FTS column present in the schema must fit its index
+        //    (`fts_column_type_fits`). A
         //    stored column must be present (its text both feeds the index
         //    and ships in Parquet). An unstored column may be absent —
         //    that's the merge-source shape, where the stored schema never
@@ -5200,7 +5202,7 @@ pub(crate) fn index_fts_rows(
             }
             continue;
         }
-        // A list of strings (see [`fts_column_type_fits`]): each row is one
+        // A list of strings (see `fts_column_type_fits`): each row is one
         // document of its values.
         let invalid = || BuildError::FtsColumnTypeInvalid {
             column: batch.schema().field(schema_idx).name().clone(),
@@ -5217,41 +5219,30 @@ pub(crate) fn index_fts_rows(
     Ok(())
 }
 
-/// Index each row of `list` as one document of its values, read through
-/// the string array they are. `None` when the values are not strings.
+/// Index each row of `list` as one document of its values. `None` when
+/// the values are not strings.
 fn index_list_column<O: OffsetSizeTrait>(
     fb: &mut FtsBuilder,
     column_id: u32,
     first_doc: u32,
     list: &GenericListArray<O>,
 ) -> Option<Result<(), BuildError>> {
-    let values = list.values();
-    Some(match values.data_type() {
-        DataType::Utf8 => {
-            index_list_rows(fb, column_id, first_doc, list, values.as_string::<i32>())
-        }
-        DataType::LargeUtf8 => {
-            index_list_rows(fb, column_id, first_doc, list, values.as_string::<i64>())
-        }
-        DataType::Utf8View => {
-            index_list_rows(fb, column_id, first_doc, list, values.as_string_view())
-        }
-        _ => return None,
-    })
+    let strings = Strings::of(list.values().as_ref())?;
+    Some(index_list_rows(fb, column_id, first_doc, list, strings))
 }
 
 /// Index each row of `list`, whose values are `strings`, as one document
 /// of the values its offsets name: a null row is a null document, and a
 /// null value adds no term.
-fn index_list_rows<'a, O: OffsetSizeTrait, S: StringArrayType<'a>>(
+fn index_list_rows<O: OffsetSizeTrait>(
     fb: &mut FtsBuilder,
     column_id: u32,
     first_doc: u32,
     list: &GenericListArray<O>,
-    strings: S,
+    strings: Strings<'_>,
 ) -> Result<(), BuildError> {
     let offsets = list.value_offsets();
-    let mut row_values: Vec<&'a str> = Vec::new();
+    let mut row_values: Vec<&str> = Vec::new();
     for row in 0..list.len() {
         let local_doc_id = first_doc + row as u32;
         if list.is_null(row) {
@@ -5260,9 +5251,7 @@ fn index_list_rows<'a, O: OffsetSizeTrait, S: StringArrayType<'a>>(
         }
         row_values.clear();
         row_values.extend(
-            (offsets[row].as_usize()..offsets[row + 1].as_usize())
-                .filter(|&at| strings.is_valid(at))
-                .map(|at| strings.value(at)),
+            (offsets[row].as_usize()..offsets[row + 1].as_usize()).filter_map(|at| strings.get(at)),
         );
         fb.add_doc_values(column_id, local_doc_id, &row_values)?;
     }
@@ -5270,18 +5259,23 @@ fn index_list_rows<'a, O: OffsetSizeTrait, S: StringArrayType<'a>>(
 }
 
 /// Whether a column of `data_type` can carry the full-text index `config`
-/// describes: a `LargeUtf8` column under any analyzer, or a stored list of
-/// strings under the `keyword` analyzer without positions, each value of a
-/// row one term of its document (a field a document gives several values).
-/// The list is stored: its values check a row the index leaves in doubt.
+/// describes: a `LargeUtf8` column under any analyzer, or a list of strings
+/// under the index [`index_fits_a_string_list`] allows.
 pub(crate) fn fts_column_type_fits(data_type: &DataType, config: &FtsConfig) -> bool {
     match data_type {
         DataType::LargeUtf8 => true,
         list if is_string_list(list) => {
-            config.analyzer == Analyzer::Keyword && !config.positions && config.stored
+            index_fits_a_string_list(config.analyzer, config.positions, config.stored)
         }
         _ => false,
     }
+}
+
+/// Whether a full-text index of this shape fits a list of strings: `keyword`
+/// (each value one term), stored (values check a row the index leaves in
+/// doubt), and without positions, which would run across values.
+pub(crate) fn index_fits_a_string_list(analyzer: Analyzer, positions: bool, stored: bool) -> bool {
+    analyzer == Analyzer::Keyword && !positions && stored
 }
 
 /// Whether `data_type` is a list (or large list) of strings.

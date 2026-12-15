@@ -7,20 +7,28 @@
 
 use std::sync::Arc;
 
+use arrow::{compute::cast, util::pretty::pretty_format_batches};
 use arrow_array::{
     Array, ArrayRef, LargeStringArray, RecordBatch,
     builder::{LargeListBuilder, ListBuilder, StringBuilder, StringViewBuilder},
 };
 use arrow_schema::{DataType, Field, Schema};
+use datafusion::prelude::{col, lit};
 use infino::{
-    CompactionSettings, Connection, FieldPatch, FtsField, IndexSpec, InfinoError, OptimizeOptions,
-    SchemaPatch, connect,
+    Analyzer, ColumnIndex, CompactionSettings, Connection, FieldPatch, FtsField, IndexSpec,
+    InfinoError, OptimizeOptions, SchemaError, SchemaPatch, Stemmer, Stopwords, connect,
     runtime_metrics::op_stats::{OpStats, with_op_stats},
 };
 use tempfile::TempDir;
 
-/// Rows per append; each append is one superfile.
+/// Appends `tagged` makes; each is one superfile.
 const APPENDS: usize = 4;
+/// Rows each append of `tagged` writes.
+const ROWS_PER_APPEND: usize = 4;
+/// Rows of each append of `tagged` whose list holds `shared`.
+const SHARED_PER_APPEND: usize = 2;
+/// Rows of each append of `tagged` whose list is not null.
+const LISTS_PER_APPEND: usize = 3;
 /// One byte past the longest value a `keyword` index takes.
 const OVER_KEYWORD_LIMIT: usize = 32_767;
 /// Rows of the sliced batch ahead of the slice.
@@ -30,6 +38,22 @@ const SLICE_LEN: usize = 2;
 
 fn tags_type() -> DataType {
     DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
+}
+
+/// A batch of `k` and `tags`, in the table's own schema.
+fn tags_batch(keys: &[&str], tags: ArrayRef) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::LargeUtf8, false),
+        Field::new("tags", tags_type(), true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(LargeStringArray::from(keys.to_vec())) as ArrayRef,
+            tags,
+        ],
+    )
+    .expect("batch")
 }
 
 /// A table of `k` and its `tags`, one superfile per append. Append `i`
@@ -127,7 +151,7 @@ fn keys(db: &Connection, sql: &str) -> Vec<String> {
     let batches = db.query_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     let mut out = Vec::new();
     for batch in &batches {
-        let column = arrow::compute::cast(batch.column(0), &DataType::LargeUtf8).expect("cast");
+        let column = cast(batch.column(0), &DataType::LargeUtf8).expect("cast");
         let column = column
             .as_any()
             .downcast_ref::<LargeStringArray>()
@@ -163,7 +187,7 @@ fn a_membership_test_answers_from_the_postings_as_unnesting_does() {
         keys(&db, "SELECT k FROM t WHERE array_has(tags, 'only1')"),
         vec!["a1r0"]
     );
-    assert_eq!(unnested(&db, "shared").len(), 2 * APPENDS);
+    assert_eq!(unnested(&db, "shared").len(), SHARED_PER_APPEND * APPENDS);
 
     let any = "SELECT k FROM t WHERE array_has_any(tags, make_array('only0', 'only3', 'absent'))";
     assert_eq!(keys(&db, any), vec!["a0r0", "a3r0"]);
@@ -183,14 +207,12 @@ fn a_membership_test_answers_from_the_postings_as_unnesting_does() {
         ),
         vec!["a1r0", "a3r3"]
     );
-    // A negation is checked row by row and still answers as SQL does.
+    // A negation is checked row by row: only the empty lists lack the
+    // value; a null list answers neither way.
+    let empty: Vec<String> = (0..APPENDS).map(|i| format!("a{i}r2")).collect();
     assert_eq!(
         keys(&db, "SELECT k FROM t WHERE NOT array_has(tags, 'shared')"),
-        keys(
-            &db,
-            "SELECT k FROM t WHERE tags IS NOT NULL AND k NOT IN \
-             (SELECT k FROM (SELECT k, unnest(tags) AS v FROM t) WHERE v = 'shared')"
-        )
+        empty
     );
 }
 
@@ -200,9 +222,7 @@ fn a_membership_test_needs_no_row_check() {
     let batches = db
         .query_sql("EXPLAIN SELECT k FROM t WHERE array_has(tags, 'only1')")
         .expect("explain");
-    let plan = arrow::util::pretty::pretty_format_batches(&batches)
-        .expect("format")
-        .to_string();
+    let plan = pretty_format_batches(&batches).expect("format").to_string();
     assert!(
         !plan.contains("FilterExec"),
         "the postings answer the test exactly:\n{plan}"
@@ -243,6 +263,18 @@ fn a_list_index_takes_only_the_keyword_analyzer_stored_without_positions() {
             "unstored",
             FtsField::new("tags").analyzer("keyword").stored(false),
         ),
+        (
+            "stopwords",
+            FtsField::new("tags")
+                .analyzer("keyword")
+                .stopwords(Stopwords::English),
+        ),
+        (
+            "stemmer",
+            FtsField::new("tags")
+                .analyzer("keyword")
+                .stemmer(Stemmer::English),
+        ),
     ] {
         assert!(
             db.create_table(name, schema.clone(), IndexSpec::new().fts(field))
@@ -260,13 +292,10 @@ fn a_null_value_matches_the_null_items_the_index_does_not_hold() {
     let mut expected: Vec<String> = (0..APPENDS).map(|i| format!("a{i}r1")).collect();
     expected.push("a0r0".to_owned());
     expected.sort();
-    assert_eq!(
-        keys(
-            &db,
-            "SELECT k FROM t WHERE array_has_any(tags, make_array('only0', NULL))"
-        ),
-        expected
-    );
+    for needles in ["make_array('only0', NULL)", "['only0', NULL]"] {
+        let sql = format!("SELECT k FROM t WHERE array_has_any(tags, {needles})");
+        assert_eq!(keys(&db, &sql), expected, "{sql}");
+    }
 }
 
 /// A list column's terms count values, not rows: a count or a grouping
@@ -276,23 +305,23 @@ fn a_count_or_grouping_on_a_list_column_reads_the_rows() {
     let (_dir, db) = tagged();
     assert_eq!(
         keys(&db, "SELECT COUNT(*) FROM t"),
-        vec![(4 * APPENDS).to_string()]
+        vec![(ROWS_PER_APPEND * APPENDS).to_string()]
     );
     assert_eq!(
         keys(
             &db,
             "SELECT COUNT(*) FROM t WHERE array_has(tags, 'shared')"
         ),
-        vec![(2 * APPENDS).to_string()]
+        vec![(SHARED_PER_APPEND * APPENDS).to_string()]
     );
     assert_eq!(
         keys(&db, "SELECT COUNT(tags) FROM t"),
-        vec![(3 * APPENDS).to_string()]
+        vec![(LISTS_PER_APPEND * APPENDS).to_string()]
     );
     // Each append's first list is its own; its list of `shared` and a
     // null, its empty list and its null list each repeat once an append.
     let mut groups = vec!["1".to_owned(); APPENDS];
-    groups.extend(vec![APPENDS.to_string(); 3]);
+    groups.extend(vec![APPENDS.to_string(); ROWS_PER_APPEND - 1]);
     assert_eq!(
         keys(&db, "SELECT COUNT(*) AS n FROM t GROUP BY tags"),
         groups
@@ -467,5 +496,292 @@ fn exact_match_refuses_a_list_column() {
     assert!(
         matches!(&err, InfinoError::Query(message) if message.contains("list column 'tags'")),
         "{err}"
+    );
+}
+
+/// `text_match` reads one string, and a list's index holds each value as
+/// one term: a list column is refused in every query shape, by the test to
+/// use instead.
+#[test]
+fn text_match_refuses_a_list_column_in_every_shape() {
+    let (_dir, db) = tagged();
+    for sql in [
+        "SELECT k FROM t WHERE text_match(tags, 'only1')",
+        "SELECT k FROM t WHERE text_match(tags, 'only1') OR k = 'a3r3'",
+        "SELECT k, text_match(tags, 'only1') FROM t",
+        "SELECT k FROM t WHERE text_match(tags, '\"two words\"')",
+    ] {
+        let err = db.query_sql(sql).expect_err(sql);
+        assert!(
+            matches!(&err, InfinoError::Query(message) if message.contains("array_has(column")),
+            "{sql}: {err}"
+        );
+    }
+}
+
+/// A value too long for the `keyword` index is refused when a row holds
+/// it, as it is in a string column, and nothing of its batch is written.
+#[test]
+fn a_value_too_long_for_the_index_is_refused() {
+    let (_dir, db) = tagged();
+    let long = "x".repeat(OVER_KEYWORD_LIMIT);
+    let mut tags = ListBuilder::new(StringBuilder::new());
+    tags.values().append_value("short");
+    tags.values().append_value(&long);
+    tags.append(true);
+    let batch = tags_batch(&["long"], Arc::new(tags.finish()));
+    let err = db
+        .open_table("t")
+        .expect("open")
+        .append(&batch, None)
+        .expect_err("a value past the keyword limit is refused");
+    assert!(
+        matches!(
+            &err,
+            InfinoError::Schema(SchemaError::KeywordTooLong { column, len, .. })
+                if column == "tags" && *len == OVER_KEYWORD_LIMIT
+        ),
+        "{err}"
+    );
+    assert!(
+        unnested(&db, "short").is_empty(),
+        "the batch is not written"
+    );
+}
+
+/// A string column retyped to a list keeps its `keyword` index: a
+/// superfile written as a string reads each value as a one-element list,
+/// so its whole-value term is exactly the value the row holds, and a null
+/// string reads as a list of one null item. Membership tests answer from
+/// the postings over the string superfiles beside a list one, before a
+/// merge and after it, where the string inputs carry their postings across.
+#[test]
+fn a_string_retyped_to_a_list_answers_from_its_index() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8")).expect("connect");
+    let strings = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::LargeUtf8, false),
+        Field::new("tags", DataType::LargeUtf8, true),
+    ]));
+    let table = db
+        .create_table(
+            "t",
+            strings.clone(),
+            IndexSpec::new().fts(FtsField::new("tags").analyzer("keyword")),
+        )
+        .expect("create");
+    for i in 0..APPENDS {
+        let only = format!("only{i}");
+        let values = vec![
+            Some(only.as_str()),
+            Some("shared"),
+            Some("two words"),
+            None,
+            Some(""),
+        ];
+        let keys: Vec<String> = (0..values.len()).map(|r| format!("a{i}r{r}")).collect();
+        let batch = RecordBatch::try_new(
+            strings.clone(),
+            vec![
+                Arc::new(LargeStringArray::from(
+                    keys.iter().map(String::as_str).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(LargeStringArray::from(values)) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+        table.append(&batch, None).expect("append");
+    }
+
+    let schema = db
+        .apply_schema(
+            "t",
+            &SchemaPatch::new(vec![FieldPatch::named("tags").with_type(tags_type())]),
+            None,
+        )
+        .expect("retype");
+    let tags = schema
+        .fields()
+        .iter()
+        .find(|field| field.name == "tags")
+        .expect("tags");
+    assert!(tags.index.is_some(), "the keyword index follows the column");
+
+    let mut listed = ListBuilder::new(StringBuilder::new());
+    listed.values().append_value("only0");
+    listed.values().append_value("new");
+    listed.append(true);
+    listed.append(false);
+    let batch = tags_batch(&["l0", "l1"], Arc::new(listed.finish()));
+    db.open_table("t")
+        .expect("open")
+        .append(&batch, None)
+        .expect("append a list");
+
+    let shared: Vec<String> = (0..APPENDS).map(|i| format!("a{i}r1")).collect();
+    let tests: Vec<(String, Vec<String>)> = vec![
+        ("array_has(tags, 'only1')".into(), vec!["a1r0".into()]),
+        (
+            "array_has(tags, 'only0')".into(),
+            vec!["a0r0".into(), "l0".into()],
+        ),
+        ("array_has(tags, 'new')".into(), vec!["l0".into()]),
+        ("array_has(tags, 'shared')".into(), shared),
+        ("array_has(tags, 'two')".into(), vec![]),
+        (
+            "array_has_any(tags, make_array('only2', 'new'))".into(),
+            vec!["a2r0".into(), "l0".into()],
+        ),
+        ("tags IS NULL".into(), vec!["l1".into()]),
+        (
+            "array_has(tags, '')".into(),
+            (0..APPENDS).map(|i| format!("a{i}r4")).collect(),
+        ),
+    ];
+    let check = |when: &str| {
+        for (filter, expected) in &tests {
+            let sql = format!("SELECT k FROM t WHERE {filter}");
+            assert_eq!(&keys(&db, &sql), expected, "{when}: {sql}");
+        }
+        for value in ["only0", "shared", "two words", "new"] {
+            let sql = format!("SELECT k FROM t WHERE array_has(tags, '{value}')");
+            assert_eq!(keys(&db, &sql), unnested(&db, value), "{when}: {sql}");
+        }
+        // A null string reads as a list of one null item: not a null list.
+        let mut lacking: Vec<String> = (0..APPENDS)
+            .flat_map(|i| [0, 2, 3, 4].map(|r| format!("a{i}r{r}")))
+            .collect();
+        lacking.push("l0".into());
+        lacking.sort();
+        assert_eq!(
+            keys(&db, "SELECT k FROM t WHERE NOT array_has(tags, 'shared')"),
+            lacking,
+            "{when}"
+        );
+    };
+    check("before a merge");
+    // The string superfiles answer from their postings: only the one
+    // holding the value survives pruning.
+    let (rows, stats) =
+        with_op_stats(|| keys(&db, "SELECT k FROM t WHERE array_has(tags, 'only1')"));
+    assert_eq!(rows, vec!["a1r0"]);
+    assert_eq!(stats.superfiles_considered, APPENDS as u64 + 1, "{stats:?}");
+    assert_eq!(stats.presence_pruning_survived, 1, "{stats:?}");
+    db.open_table("t")
+        .expect("open")
+        .optimize(&merging())
+        .expect("optimize");
+    assert!(superfiles(&db) < APPENDS, "the superfiles merged");
+    check("after a merge");
+}
+
+/// A deleted row's values leave the answers, and an updated row answers by
+/// its new values, before a merge and after it, which drops the deleted
+/// row's postings.
+#[test]
+fn a_deleted_or_updated_row_answers_by_what_it_now_holds() {
+    let (_dir, db) = tagged();
+    let table = db.open_table("t").expect("open");
+    table.delete(col("k").eq(lit("a2r0"))).expect("delete");
+    let mut moved = ListBuilder::new(StringBuilder::new());
+    moved.values().append_value("moved");
+    moved.append(true);
+    table
+        .update(
+            col("k").eq(lit("a1r0")),
+            &tags_batch(&["a1r0"], Arc::new(moved.finish())),
+        )
+        .expect("update");
+    let check = |when: &str| {
+        for (value, expected) in [
+            ("only2", vec![]),
+            ("only1", vec![]),
+            ("moved", vec!["a1r0"]),
+        ] {
+            let sql = format!("SELECT k FROM t WHERE array_has(tags, '{value}')");
+            assert_eq!(keys(&db, &sql), expected, "{when}: {sql}");
+        }
+        for value in ["shared", "two words", "only0"] {
+            let sql = format!("SELECT k FROM t WHERE array_has(tags, '{value}')");
+            assert_eq!(keys(&db, &sql), unnested(&db, value), "{when}: {sql}");
+        }
+    };
+    check("before a merge");
+    table.optimize(&merging()).expect("optimize");
+    assert!(superfiles(&db) < APPENDS, "the superfiles merged");
+    check("after a merge");
+}
+
+/// A merge whose inputs predate an index added since analyzes their rows
+/// afresh, and the list column answers as it did.
+#[test]
+fn a_membership_test_answers_the_same_after_a_reanalyzing_merge() {
+    let (_dir, db) = tagged();
+    let tests = [
+        "SELECT k FROM t WHERE array_has(tags, 'shared')",
+        "SELECT k FROM t WHERE array_has(tags, 'only2')",
+        "SELECT k FROM t WHERE array_has_any(tags, make_array('only0', 'only3'))",
+    ];
+    let before: Vec<Vec<String>> = tests.iter().map(|sql| keys(&db, sql)).collect();
+    db.apply_schema(
+        "t",
+        &SchemaPatch::new(vec![
+            FieldPatch::named("note")
+                .with_type(DataType::LargeUtf8)
+                .with_nullable(true)
+                .with_index(ColumnIndex::fts(Analyzer::Keyword)),
+        ]),
+        None,
+    )
+    .expect("add an indexed column");
+    db.open_table("t")
+        .expect("open")
+        .optimize(&merging())
+        .expect("optimize");
+    assert!(superfiles(&db) < APPENDS, "the superfiles merged");
+    for (sql, expected) in tests.iter().zip(&before) {
+        assert_eq!(&keys(&db, sql), expected, "{sql}");
+    }
+}
+
+/// A null value matches no row, and a value matches only its own bytes:
+/// the `keyword` index does not fold case.
+#[test]
+fn a_null_or_differently_cased_value_matches_nothing() {
+    let (_dir, db) = tagged();
+    assert!(keys(&db, "SELECT k FROM t WHERE array_has(tags, NULL)").is_empty());
+    assert!(keys(&db, "SELECT k FROM t WHERE array_has(tags, 'SHARED')").is_empty());
+    assert_eq!(unnested(&db, "shared").len(), SHARED_PER_APPEND * APPENDS);
+}
+
+/// A list whose item is named `element`, as a Parquet source names it, is
+/// answered from its postings as one named `item` is: type coercion casts
+/// it to rename the item, and the cast keeps every value.
+#[test]
+fn a_list_with_an_element_item_answers_from_the_postings() {
+    let field = Arc::new(Field::new("element", DataType::Utf8, true));
+    let mut tags = ListBuilder::new(StringBuilder::new()).with_field(field);
+    for row in [vec!["a", "b"], vec!["b"], vec!["c"]] {
+        for value in row {
+            tags.values().append_value(value);
+        }
+        tags.append(true);
+    }
+    let (_dir, db) = one_append(Arc::new(tags.finish()));
+    assert_eq!(
+        keys(&db, "SELECT k FROM t WHERE array_has(tags, 'b')"),
+        vec!["r0", "r1"]
+    );
+    let (rows, stats) =
+        with_op_stats(|| keys(&db, "SELECT k FROM t WHERE array_has(tags, 'absent')"));
+    assert!(rows.is_empty());
+    assert_eq!(stats.presence_pruning_survived, 0, "pruned: {stats:?}");
+    let batches = db
+        .query_sql("EXPLAIN SELECT k FROM t WHERE array_has_any(tags, make_array('a', 'c'))")
+        .expect("explain");
+    let plan = pretty_format_batches(&batches).expect("format").to_string();
+    assert!(
+        !plan.contains("FilterExec"),
+        "the postings answer the test exactly:\n{plan}"
     );
 }

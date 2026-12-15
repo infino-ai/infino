@@ -23,8 +23,8 @@ use super::{
     types::{data_type_from_keys, type_keys},
 };
 use crate::superfile::{
-    builder::is_string_list,
-    fts::analysis::{Analyzer, check_chain},
+    builder::{index_fits_a_string_list, is_string_list},
+    fts::analysis::check_chain,
     range::KeyKind,
 };
 
@@ -722,23 +722,22 @@ fn check_index_fits(
             positions,
             stored,
             ..
-        } if is_string_list(data_type) => {
-            if *analyzer == Analyzer::Keyword && !*positions && *stored {
-                Ok(())
-            } else {
-                Err(SchemaError::InvalidIndex {
-                    column: column.to_owned(),
-                    reason: "a full-text index over a list of strings takes the keyword \
-                             analyzer, stored and without positions"
-                        .to_owned(),
-                })
-            }
+        } if is_string_list(data_type)
+            && !index_fits_a_string_list(*analyzer, *positions, *stored) =>
+        {
+            Err(SchemaError::InvalidIndex {
+                column: column.to_owned(),
+                reason: "a full-text index over a list of strings takes the keyword \
+                         analyzer, stored and without positions"
+                    .to_owned(),
+            })
         }
         ColumnIndex::Fts { .. }
-            if !matches!(
-                data_type,
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-            ) =>
+            if !is_string_list(data_type)
+                && !matches!(
+                    data_type,
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) =>
         {
             Err(SchemaError::InvalidIndex {
                 column: column.to_owned(),
@@ -748,6 +747,8 @@ fn check_index_fits(
                 ),
             })
         }
+        // A list's index runs the same analysis chain a string's does, so
+        // it is checked the same way: `keyword` takes no stopwords or stemmer.
         ColumnIndex::Fts {
             analyzer,
             stopwords,
@@ -774,19 +775,14 @@ fn check_index_fits(
 }
 
 /// The index a column keeps after its type changes from `from` to `to`: a
-/// full-text index survives a string-to-string change, a `keyword` index
-/// stored without positions a change between lists of strings, a range index
-/// a change to another type it keys, nothing else does. A superfile written
-/// under the old type keeps the region it was built with; a range over it
-/// is served from that region only where the region keys values the way
-/// the new type does, and scans otherwise.
+/// full-text index across strings, a list's index into a list of strings, a
+/// range index into another type it keys. Old superfiles keep the region
+/// they were built with; a range scans where it keys values differently.
 ///
-/// A string and a list of strings do not share an index in either direction:
-/// a superfile written as a string holds the whole string as one term, where
-/// the new list reads that string as a null list, and a superfile written as
-/// a list holds each value as its own term, where the new string reads the
-/// whole list cast to one string. Their terms would answer for values the
-/// column does not hold, and a merge would carry them on.
+/// A string's `keyword` index follows it into a list: an old string reads
+/// as a one-element list, so its whole-string term is the row's one value.
+/// A list into a string loses its index: the string reads the whole list,
+/// which no single term equals.
 fn index_after_retype(
     index: Option<ColumnIndex>,
     from: &DataType,
@@ -802,16 +798,14 @@ fn index_after_retype(
         {
             index
         }
-        // A list keeps its index only across a list-to-list change, and only
-        // as a keyword index stored without positions: a string column's
-        // index may take another analyzer or positions, and its whole-string
-        // terms do not answer for a list.
+        // A list keeps its index only as a list of strings: an index a
+        // string column held may take positions or another analyzer.
         Some(ColumnIndex::Fts {
-            analyzer: Analyzer::Keyword,
-            positions: false,
-            stored: true,
+            analyzer,
+            positions,
+            stored,
             ..
-        }) if is_string_list(from) && is_string_list(to) => index,
+        }) if is_string_list(to) && index_fits_a_string_list(analyzer, positions, stored) => index,
         Some(ColumnIndex::Range) if KeyKind::of(to).is_some() => index,
         _ => None,
     }
@@ -824,7 +818,10 @@ mod tests {
     use arrow_schema::{Field, Schema, TimeUnit};
 
     use super::*;
-    use crate::superfile::{builder::FtsConfig, fts::analysis::Stopwords};
+    use crate::superfile::{
+        builder::FtsConfig,
+        fts::analysis::{Analyzer, Stopwords},
+    };
 
     /// The name index follows every change that moves a name, or a lookup
     /// answers for a column that is no longer there. It is derived state,
@@ -1252,13 +1249,14 @@ mod tests {
         assert!(widened.fields()[1].converting_from.is_none());
     }
 
-    /// A string column's `keyword` index holds a whole string as one term,
-    /// while a list holds each of its values separately: the index cannot
-    /// answer across a retype in either direction. A list-to-list retype
-    /// keeps it; an index under another analyzer or with positions is
-    /// dropped, and is refused on a list column added with it.
+    /// A string column's `keyword` index, stored and without positions,
+    /// holds each value as one term, as a list of strings holds each of its
+    /// values: it follows the column into a list. An index under another
+    /// analyzer, or with positions, does not fit a list and is dropped, and
+    /// is refused on a list column added with it. A list retyped back to a
+    /// string loses its index: its files hold each value as its own term.
     #[test]
-    fn a_keyword_index_does_not_cross_between_a_string_and_a_list() {
+    fn a_keyword_index_follows_a_string_into_a_list_and_not_back() {
         let list = DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
         let t = TableSchema::from_options(
             &Schema::new(vec![
@@ -1292,9 +1290,21 @@ mod tests {
         };
 
         let listed = retyped(&t, "tags", &list);
-        assert!(
-            index_of(&listed, "tags").is_none(),
-            "a string's whole-value terms do not answer for a list"
+        assert_eq!(
+            index_of(&listed, "tags"),
+            index_of(&t, "tags"),
+            "a keyword index, stored and without positions, fits a list"
+        );
+        let list_table = TableSchema::from_options(
+            &Schema::new(vec![Field::new("tags", list.clone(), true)]),
+            &[FtsConfig::new("tags").analyzer(Analyzer::Keyword)],
+            &[],
+        );
+        let view_list = DataType::List(Arc::new(Field::new("item", DataType::Utf8View, true)));
+        assert_eq!(
+            index_of(&retyped(&list_table, "tags", &view_list), "tags"),
+            index_of(&list_table, "tags"),
+            "a keyword index, stored and without positions, survives a list-to-list change"
         );
         for name in ["text", "phrases"] {
             assert!(
@@ -1307,23 +1317,7 @@ mod tests {
             );
         }
 
-        let list_table = TableSchema::from_options(
-            &Schema::new(vec![Field::new("tags", list.clone(), true)]),
-            &[FtsConfig::new("tags").analyzer(Analyzer::Keyword)],
-            &[],
-        );
-        let relisted = retyped(
-            &list_table,
-            "tags",
-            &DataType::List(Arc::new(Field::new("item", DataType::Utf8View, true))),
-        );
-        assert_eq!(
-            index_of(&relisted, "tags"),
-            index_of(&list_table, "tags"),
-            "a keyword index, stored and without positions, survives a list-to-list change"
-        );
-
-        let back = retyped(&list_table, "tags", &DataType::Utf8);
+        let back = retyped(&listed, "tags", &DataType::Utf8);
         assert_eq!(
             back.field_named("tags").expect("tags").data_type,
             DataType::Utf8
@@ -1343,6 +1337,22 @@ mod tests {
         assert!(
             matches!(standard_list, Err(SchemaError::InvalidIndex { column, .. }) if column == "labels"),
             "a list column takes no standard index"
+        );
+
+        let mut stopped = index_of(&t, "tags");
+        if let Some(ColumnIndex::Fts { stopwords, .. }) = &mut stopped {
+            *stopwords = Stopwords::English;
+        }
+        let stopped_list = t.apply(&[SchemaChange::AddColumn {
+            name: "labels".into(),
+            data_type: list.clone(),
+            nullable: true,
+            index: stopped,
+            metadata: BTreeMap::new(),
+        }]);
+        assert!(
+            matches!(stopped_list, Err(SchemaError::InvalidIndex { column, .. }) if column == "labels"),
+            "a list's keyword index takes no stopwords, as a string's does not"
         );
     }
 

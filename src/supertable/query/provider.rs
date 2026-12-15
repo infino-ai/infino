@@ -6559,8 +6559,9 @@ pub(crate) fn exprs_to_value_set_leaves(
     out
 }
 
-/// Walk one filter expression, lowering any `IN` or same-column
-/// `OR`-of-equalities to leaves. Descends `AND` (the predicate can sit on
+/// Walk one filter expression, lowering any `IN`, same-column
+/// `OR`-of-equalities, or list membership test (`array_has`,
+/// `array_has_any`) to leaves. Descends `AND` (the predicate can sit on
 /// either side) and aliases; anything else yields nothing.
 fn collect_value_set_leaves(
     expr: &Expr,

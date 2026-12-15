@@ -17,9 +17,7 @@ use std::{
     sync::Arc,
 };
 
-use arrow_array::{
-    Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, StringArrayType, cast::AsArray,
-};
+use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
 
 use super::{
@@ -31,7 +29,7 @@ use crate::{
         analysis::Analyzer,
         tokenize::{KEYWORD_TERM_MAX_BYTES, PATTERN_TERM_MAX_BYTES, longest_pattern_run},
     },
-    utils::nulls::SharedNulls,
+    utils::{nulls::SharedNulls, strings::Strings},
 };
 
 /// A column a batch adds to the table.
@@ -195,23 +193,15 @@ fn check_term_lengths(
         Analyzer::Standard | Analyzer::SplitByNonAlpha => return Ok(()),
     };
     let longest = match array.data_type() {
-        DataType::Utf8 => array
-            .as_string::<i32>()
-            .iter()
-            .flatten()
-            .map(term_len)
-            .max(),
-        DataType::LargeUtf8 => array
-            .as_string::<i64>()
-            .iter()
-            .flatten()
-            .map(term_len)
-            .max(),
-        DataType::Utf8View => array.as_string_view().iter().flatten().map(term_len).max(),
-        // A list's values are each one term (see `is_string_list`).
+        // A list's index holds each of its values as one term.
         DataType::List(_) => longest_list_term(array.as_list::<i32>(), term_len),
         DataType::LargeList(_) => longest_list_term(array.as_list::<i64>(), term_len),
-        _ => None,
+        _ => Strings::of(array.as_ref()).and_then(|strings| {
+            (0..array.len())
+                .filter_map(|at| strings.get(at))
+                .map(term_len)
+                .max()
+        }),
     };
     match longest {
         Some(len) if len > max => Err(match analyzer {
@@ -242,24 +232,8 @@ fn longest_list_term<O: OffsetSizeTrait>(
     let held = (0..list.len())
         .filter(|&row| list.is_valid(row))
         .flat_map(|row| offsets[row].as_usize()..offsets[row + 1].as_usize());
-    let values = list.values();
-    match values.data_type() {
-        DataType::Utf8 => longest_held(values.as_string::<i32>(), held, term_len),
-        DataType::LargeUtf8 => longest_held(values.as_string::<i64>(), held, term_len),
-        DataType::Utf8View => longest_held(values.as_string_view(), held, term_len),
-        _ => None,
-    }
-}
-
-/// The longest of `term_len` over the non-null `strings` at `held`.
-fn longest_held<'a, S: StringArrayType<'a>>(
-    strings: S,
-    held: impl Iterator<Item = usize>,
-    term_len: fn(&str) -> usize,
-) -> Option<usize> {
-    held.filter(|&at| strings.is_valid(at))
-        .map(|at| term_len(strings.value(at)))
-        .max()
+    let strings = Strings::of(list.values().as_ref())?;
+    held.filter_map(|at| strings.get(at)).map(term_len).max()
 }
 
 /// The schema a commit of `batches` publishes over `current`: `current`
