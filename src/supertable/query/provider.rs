@@ -155,7 +155,8 @@ use crate::{
             candidate::{
                 CandidatePlan, ExactContains, ExactFilter, ExactText, LeafKind, PoolFile,
                 RangeColumns, Resolved, SelectionGate, SetSpace, TermMemos, exact_filter,
-                exact_range, like_prune_leaves, negation_covered, range_covers, single_range,
+                exact_range, like_prune_leaves, list_membership, negation_covered, range_covers,
+                single_range,
             },
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
@@ -185,7 +186,7 @@ use crate::{
             schema_adapter::TableExprAdapterFactory,
             skip::{ColumnTypeGuard, ScalarOp, ScalarPredicate},
             sorted::by_key_then_id,
-            sql::StatementStores,
+            sql::{NamedColumns, StatementStores},
             superfile_reader::{
                 OpenTierCounts, superfile_reader_in_memory, superfile_reader_tiered,
             },
@@ -870,6 +871,34 @@ impl SupertableProvider {
             deleted_stats: Arc::default(),
             term_counts: Arc::default(),
         }
+    }
+
+    /// This provider planning over only the columns a statement may name
+    /// (`columns`), in the order the schema holds them, and the id column,
+    /// whose statistics it reports for every statement (see `statistics`). A
+    /// statement that names a few of a wide table's columns plans over
+    /// those: every plan holds the schema of each table it scans, and
+    /// checking, copying and merging a schema of a thousand columns is most
+    /// of planning a small statement. The scan reads columns by name, so a
+    /// narrower schema reads the same values for the columns it keeps.
+    pub(crate) fn narrowed(mut self, columns: &NamedColumns) -> Self {
+        let id_column = self.manifest.options.id_column.as_str();
+        let kept: Vec<usize> = self
+            .schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| field.name() == id_column || columns.may_name(field.name()))
+            .map(|(index, _)| index)
+            .collect();
+        if kept.len() < self.schema.fields().len() {
+            self.schema = Arc::new(
+                self.schema
+                    .project(&kept)
+                    .expect("invariant: the indices are the schema's own"),
+            );
+        }
+        self
     }
 
     /// This provider merging value counts through the table's `carry`, so
@@ -6749,8 +6778,9 @@ pub(crate) fn exprs_to_value_set_leaves(
     out
 }
 
-/// Walk one filter expression, lowering any `IN` or same-column
-/// `OR`-of-equalities to leaves. Descends `AND` (the predicate can sit on
+/// Walk one filter expression, lowering any `IN`, same-column
+/// `OR`-of-equalities, or list membership test (`array_has`,
+/// `array_has_any`) to leaves. Descends `AND` (the predicate can sit on
 /// either side) and aliases; anything else yields nothing.
 fn collect_value_set_leaves(
     expr: &Expr,
@@ -6796,7 +6826,19 @@ fn collect_value_set_leaves(
                 emit_value_set_leaves(c.name.clone(), values, fts_cols, resolve, out);
             }
         }
-        _ => {}
+        // A list membership test on a list column whose index holds each
+        // value as a term: a superfile holding none of the values holds no
+        // matching row. A list has no min/max, so there is no value-set leaf.
+        _ => {
+            if let Some((column, values)) = list_membership(expr)
+                && fts_cols.contains(column)
+                && let Some(tok) = resolve(column)
+                && let Some(leaf) =
+                    value_set_term_leaf(column, tok.as_ref(), values.iter().map(String::as_str))
+            {
+                out.push(leaf);
+            }
+        }
     }
 }
 

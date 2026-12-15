@@ -17,7 +17,7 @@ use std::{
     sync::Arc,
 };
 
-use arrow_array::{ArrayRef, RecordBatch, cast::AsArray};
+use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
 
 use super::{
@@ -29,7 +29,7 @@ use crate::{
         analysis::Analyzer,
         tokenize::{KEYWORD_TERM_MAX_BYTES, PATTERN_TERM_MAX_BYTES, longest_pattern_run},
     },
-    utils::nulls::SharedNulls,
+    utils::{nulls::SharedNulls, strings::Strings},
 };
 
 /// A column a batch adds to the table.
@@ -193,20 +193,15 @@ fn check_term_lengths(
         Analyzer::Standard | Analyzer::SplitByNonAlpha => return Ok(()),
     };
     let longest = match array.data_type() {
-        DataType::Utf8 => array
-            .as_string::<i32>()
-            .iter()
-            .flatten()
-            .map(term_len)
-            .max(),
-        DataType::LargeUtf8 => array
-            .as_string::<i64>()
-            .iter()
-            .flatten()
-            .map(term_len)
-            .max(),
-        DataType::Utf8View => array.as_string_view().iter().flatten().map(term_len).max(),
-        _ => None,
+        // A list's index holds each of its values as one term.
+        DataType::List(_) => longest_list_term(array.as_list::<i32>(), term_len),
+        DataType::LargeList(_) => longest_list_term(array.as_list::<i64>(), term_len),
+        _ => Strings::of(array.as_ref()).and_then(|strings| {
+            (0..array.len())
+                .filter_map(|at| strings.get(at))
+                .map(term_len)
+                .max()
+        }),
     };
     match longest {
         Some(len) if len > max => Err(match analyzer {
@@ -223,6 +218,22 @@ fn check_term_lengths(
         }),
         _ => Ok(()),
     }
+}
+
+/// The longest of `term_len` over the values `list`'s rows hold. Only the
+/// values a non-null row's offsets name are measured: a sliced list, or a
+/// null row, leaves values in the child array that no row holds and that
+/// are never indexed.
+fn longest_list_term<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    term_len: fn(&str) -> usize,
+) -> Option<usize> {
+    let offsets = list.value_offsets();
+    let held = (0..list.len())
+        .filter(|&row| list.is_valid(row))
+        .flat_map(|row| offsets[row].as_usize()..offsets[row + 1].as_usize());
+    let strings = Strings::of(list.values().as_ref())?;
+    held.filter_map(|at| strings.get(at)).map(term_len).max()
 }
 
 /// The schema a commit of `batches` publishes over `current`: `current`

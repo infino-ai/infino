@@ -79,8 +79,8 @@ use std::{
 };
 
 use arrow_array::{
-    Array, ArrayRef, Decimal128Array, LargeStringArray, RecordBatch, RecordBatchOptions,
-    RecordBatchReader,
+    Array, ArrayRef, Decimal128Array, GenericListArray, LargeStringArray, OffsetSizeTrait,
+    RecordBatch, RecordBatchOptions, RecordBatchReader, cast::AsArray,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use parquet::{
@@ -148,6 +148,7 @@ use crate::{
     supertable::schema::{FieldId, PhysicalKind, field_id_of, map::FileSchemaMap, with_field_id},
     utils::{
         nulls::{null_row_bytes, share_null_columns},
+        strings::Strings,
         terms::validate_column_name,
         trace::{detail_span, record},
     },
@@ -1023,7 +1024,7 @@ pub(crate) enum FtsCarry {
 }
 
 /// Per-column FTS configuration. The `column` must exist in
-/// `BuilderOptions.schema` and be `LargeUtf8` (an unstored column may
+/// `BuilderOptions.schema` and fit it (`fts_column_type_fits`; an unstored column may
 /// be absent — the merge-source shape).
 ///
 /// Built with [`FtsConfig::new`] plus the chained setters; this is the
@@ -1174,7 +1175,7 @@ impl FtsConfig {
 pub struct BuilderOptions {
     /// Arrow schema. Must contain `id_column` (typed
     /// `Decimal128(38, 0)`) and every FTS column listed in
-    /// `fts_columns` (typed `LargeUtf8`).
+    /// `fts_columns` (typed `LargeUtf8`, or a list of strings).
     ///
     /// **Layering note.** When `SuperfileBuilder` is driven
     /// from the supertable, the schema passed here is the
@@ -2103,7 +2104,8 @@ impl SuperfileBuilder {
             ));
         }
 
-        // 2. Each FTS column present in the schema must be LargeUtf8. A
+        // 2. Each FTS column present in the schema must fit its index
+        //    (`fts_column_type_fits`). A
         //    stored column must be present (its text both feeds the index
         //    and ships in Parquet). An unstored column may be absent —
         //    that's the merge-source shape, where the stored schema never
@@ -2121,8 +2123,8 @@ impl SuperfileBuilder {
                 Err(_) => return Err(BuildError::FtsColumnMissing(fc.column.clone())),
             };
             let f = opts.schema.field(idx);
-            if f.data_type() != &DataType::LargeUtf8 {
-                return Err(BuildError::FtsColumnMustBeLargeUtf8 {
+            if !fts_column_type_fits(f.data_type(), fc) {
+                return Err(BuildError::FtsColumnTypeUnfit {
                     column: fc.column.clone(),
                     actual: format!("{:?}", f.data_type()),
                 });
@@ -5189,20 +5191,102 @@ pub(crate) fn index_fts_rows(
             continue;
         };
         let arr = batch.column(schema_idx);
-        let strs = arr
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .expect("schema validated as LargeUtf8");
-        for row in 0..batch.num_rows() {
-            let local_doc_id = first_doc + row as u32;
-            if strs.is_null(row) {
-                fb.add_null_doc(col_id as u32, local_doc_id)?;
-            } else {
-                fb.add_doc(col_id as u32, local_doc_id, strs.value(row))?;
+        if let Some(strs) = arr.as_any().downcast_ref::<LargeStringArray>() {
+            for row in 0..batch.num_rows() {
+                let local_doc_id = first_doc + row as u32;
+                if strs.is_null(row) {
+                    fb.add_null_doc(col_id as u32, local_doc_id)?;
+                } else {
+                    fb.add_doc(col_id as u32, local_doc_id, strs.value(row))?;
+                }
             }
+            continue;
+        }
+        // A list of strings (see `fts_column_type_fits`): each row is one
+        // document of its values.
+        let invalid = || BuildError::FtsColumnTypeInvalid {
+            column: batch.schema().field(schema_idx).name().clone(),
+            actual: format!("{:?}", arr.data_type()),
+        };
+        if let Some(list) = arr.as_list_opt::<i32>() {
+            index_list_column(fb, col_id as u32, first_doc, list).ok_or_else(invalid)??;
+        } else if let Some(list) = arr.as_list_opt::<i64>() {
+            index_list_column(fb, col_id as u32, first_doc, list).ok_or_else(invalid)??;
+        } else {
+            return Err(invalid());
         }
     }
     Ok(())
+}
+
+/// Index each row of `list` as one document of its values. `None` when
+/// the values are not strings.
+fn index_list_column<O: OffsetSizeTrait>(
+    fb: &mut FtsBuilder,
+    column_id: u32,
+    first_doc: u32,
+    list: &GenericListArray<O>,
+) -> Option<Result<(), BuildError>> {
+    let strings = Strings::of(list.values().as_ref())?;
+    Some(index_list_rows(fb, column_id, first_doc, list, strings))
+}
+
+/// Index each row of `list`, whose values are `strings`, as one document
+/// of the values its offsets name: a null row is a null document, and a
+/// null value adds no term.
+fn index_list_rows<O: OffsetSizeTrait>(
+    fb: &mut FtsBuilder,
+    column_id: u32,
+    first_doc: u32,
+    list: &GenericListArray<O>,
+    strings: Strings<'_>,
+) -> Result<(), BuildError> {
+    let offsets = list.value_offsets();
+    let mut row_values: Vec<&str> = Vec::new();
+    for row in 0..list.len() {
+        let local_doc_id = first_doc + row as u32;
+        if list.is_null(row) {
+            fb.add_null_doc(column_id, local_doc_id)?;
+            continue;
+        }
+        row_values.clear();
+        row_values.extend(
+            (offsets[row].as_usize()..offsets[row + 1].as_usize()).filter_map(|at| strings.get(at)),
+        );
+        fb.add_doc_values(column_id, local_doc_id, &row_values)?;
+    }
+    Ok(())
+}
+
+/// Whether a column of `data_type` can carry the full-text index `config`
+/// describes: a `LargeUtf8` column under any analyzer, or a list of strings
+/// under the index [`index_fits_a_string_list`] allows.
+pub(crate) fn fts_column_type_fits(data_type: &DataType, config: &FtsConfig) -> bool {
+    match data_type {
+        DataType::LargeUtf8 => true,
+        list if is_string_list(list) => {
+            index_fits_a_string_list(config.analyzer, config.positions, config.stored)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a full-text index of this shape fits a list of strings: `keyword`
+/// (each value one term), stored (values check a row the index leaves in
+/// doubt), and without positions, which would run across values.
+pub(crate) fn index_fits_a_string_list(analyzer: Analyzer, positions: bool, stored: bool) -> bool {
+    analyzer == Analyzer::Keyword && !positions && stored
+}
+
+/// Whether `data_type` is a list (or large list) of strings.
+pub(crate) fn is_string_list(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(item) | DataType::LargeList(item) => matches!(
+            item.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ),
+        _ => false,
+    }
 }
 
 /// Finalize the FTS + vector blobs to two scratch temp files. At corpus scale
@@ -6409,7 +6493,7 @@ mod tests {
         ]));
         let opts = BuilderOptions::new(schema, "doc_id", vec![FtsConfig::new("title")], vec![]);
         let err = SuperfileBuilder::new(opts).expect_err("expected error");
-        assert!(matches!(err, BuildError::FtsColumnMustBeLargeUtf8 { .. }));
+        assert!(matches!(err, BuildError::FtsColumnTypeUnfit { .. }));
     }
 
     #[test]
