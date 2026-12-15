@@ -38,9 +38,9 @@ use crate::{
 ///
 /// Four things have to hold: one input (the migration's job shape), a
 /// reader over whole valid bytes (a lazily-opened one has no body to
-/// copy), an FTS index (the carry splices the body in front of it), and no
-/// rows dropped (the carried body would describe rows the output no longer
-/// has).
+/// copy), an FTS index over the columns the table indexes (the carry
+/// splices the body in front of it), and no rows dropped (the carried body
+/// would describe rows the output no longer has).
 ///
 /// An upgrade job opens its input with no tombstone bitmap, so the
 /// `deleted` half is true today. It is kept because the cost is one
@@ -72,8 +72,9 @@ fn carry_body<'a>(
                     .absent_columns()
                     .all(|r| !fts_columns.contains(r.name.as_str())))
     });
-    let has_fts = input.reader.fts().is_some();
-    (carries_every_row && same_shape && has_fts && input.reader.is_fully_resident())
+    let same_fts =
+        input.reader.fts().is_some() && inputs.builder_options.fts_carry_compatible(&input.reader);
+    (carries_every_row && same_shape && same_fts && input.reader.is_fully_resident())
         .then_some((&input.reader, entry))
 }
 
@@ -125,9 +126,19 @@ impl SuperfileMerge for RepairMerge {
             ),
             // Restating compaction's merge here would be a second copy that
             // could drift from the one the table is actually compacted with.
+            // It also drops the index of a column the table no longer has,
+            // which re-analysis cannot; the output still records the older
+            // analysis, so the next re-analyzing optimize takes it.
             None => match self.0 {
-                Repair::Layout => CompactionMerge.build(inputs, output),
-                Repair::Terms => reanalyze_to(inputs.inputs, inputs.builder_options, output),
+                Repair::Terms
+                    if inputs
+                        .inputs
+                        .iter()
+                        .all(|i| inputs.builder_options.fts_carry_compatible(&i.reader)) =>
+                {
+                    reanalyze_to(inputs.inputs, inputs.builder_options, output)
+                }
+                _ => CompactionMerge.build(inputs, output),
             },
         }
     }

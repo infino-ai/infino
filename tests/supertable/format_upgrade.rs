@@ -13,9 +13,10 @@
 use std::{collections::HashMap, fs, time::Duration};
 
 use bytes::Bytes;
+use datafusion::prelude::{col, lit};
 use futures::executor::block_on;
 use infino::{
-    OptimizeOptions, Supertable, connect,
+    FieldPatch, OptimizeOptions, SchemaPatch, Supertable, connect,
     superfile::{SuperfileReader, VectorSearchOptions, format::kv},
     supertable::manifest::SuperfileEntry,
 };
@@ -126,6 +127,58 @@ fn reanalysis_repairs_a_table_an_older_analysis_wrote() {
 #[test]
 fn a_rewrite_repairs_a_duplicated_footer() {
     assert_repair_converges(Staleness::DuplicatedFooter, upgrade_only(false));
+}
+
+/// A superfile that still indexes a text column the table has dropped is
+/// upgraded like any other, and the rows, deletes and vectors it holds
+/// answer as before.
+fn assert_repair_after_a_dropped_column(staleness: Staleness) {
+    let fixture = open_stale(staleness);
+    let table = &fixture.table;
+    table
+        .delete(col("title").eq(lit("quick brown fox t0")))
+        .expect("delete one row");
+    fixture
+        .db
+        .apply_schema(
+            TABLE,
+            &SchemaPatch::new(vec![FieldPatch::named("notes").dropped()]),
+            None,
+        )
+        .expect("drop an indexed text column");
+    let table = &fixture.db.open_table(TABLE).expect("reopen");
+    let probe = probe_embedding();
+    let ranking_before = scores_by_id(table, "body", "common shared", N_DOCS as usize);
+    let vectors_before = vector_hits(table, &probe);
+    assert_eq!(ranking_before.len(), N_DOCS as usize - 1);
+
+    // A re-analysis of a file with a vector index first sheds the dropped
+    // column's index, then re-analyzes the rest on the next pass.
+    let options = repairing(staleness);
+    assert_eq!(upgrade(table, &options), fixture.superfiles);
+    if !status(table, &options).is_current() {
+        assert_eq!(staleness, Staleness::Analysis);
+        assert_eq!(upgrade(table, &options), fixture.superfiles);
+    }
+    assert!(status(table, &options).is_current(), "{staleness:?}");
+    assert_eq!(upgrade(table, &options), 0, "{staleness:?}");
+
+    assert_scores_equivalent(
+        &scores_by_id(table, "body", "common shared", N_DOCS as usize),
+        &ranking_before,
+        &format!("{staleness:?} after a drop"),
+    );
+    assert_eq!(vector_hits(table, &probe), vectors_before, "{staleness:?}");
+}
+
+#[test]
+fn a_rewrite_repairs_a_superfile_that_indexes_a_dropped_column() {
+    assert_repair_after_a_dropped_column(Staleness::DuplicatedFooter);
+}
+
+#[test]
+fn reanalysis_repairs_a_superfile_that_indexes_a_dropped_column() {
+    assert_repair_after_a_dropped_column(Staleness::Analysis);
 }
 
 /// A table holding both repaired and unrepaired superfiles reads as if it
