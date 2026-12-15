@@ -240,7 +240,9 @@ impl DiskCacheStore {
                 if let Some(uri) = SuperfileUri::from_cache_filename(body) {
                     match self.scan_block_file(&path, &uri) {
                         Some(bytes) => total += bytes,
-                        None => self.drop_block_file(&uri),
+                        None => {
+                            self.drop_block_file(&uri);
+                        }
                     }
                 }
                 continue;
@@ -289,6 +291,7 @@ impl DiskCacheStore {
                 UnindexedFile {
                     size_bytes: size,
                     mtime_us: file_mtime_us(&meta),
+                    released_us: None,
                 },
             );
 
@@ -315,6 +318,7 @@ impl DiskCacheStore {
             UnindexedFile {
                 size_bytes: filled,
                 mtime_us: file_mtime_us(&meta),
+                released_us: None,
             },
         );
         tracing::info!(target: "infino::cache", uri = %uri.0, filled, "cache build: adopted .blocks on scan");
@@ -376,9 +380,9 @@ impl DiskCacheStore {
         // on disk uncounted until its next open or a restart's scan counts it again. Putting the
         // scan's record back instead could count it twice, were a concurrent open admitting the
         // same file meanwhile.
-        let reservation = match self.unindexed.remove(uri) {
-            Some(_) => self.adopt_charge(size),
-            None => self.reserve(size).await?,
+        let (counted, reservation) = match self.unindexed.remove(uri) {
+            Some((_, record)) => (record.size_bytes, self.adopt_charge(record.size_bytes)),
+            None => (size, self.reserve(size).await?),
         };
 
         let opened = if holed {
@@ -390,16 +394,22 @@ impl DiskCacheStore {
 
         match opened {
             Ok(entry) => {
-                // Counted or reserved at the file's length; a holed copy is charged less, since
-                // its hole is not on disk.
-                let uncharged = size - entry.size_bytes.load(Ordering::Acquire);
+                // Counted at the record's size, else reserved at the file's length, and charged
+                // now at the entry's: a holed copy's leaves out its hole, which is not on disk.
+                let charged = entry.size_bytes.load(Ordering::Acquire);
 
                 // Two racing reuses of one URI can both admit; admission frees the loser's bytes.
                 let entry = self.admit_entry(*uri, entry);
 
                 reservation.commit();
 
-                self.current_bytes.fetch_sub(uncharged, Ordering::Release);
+                if counted >= charged {
+                    self.current_bytes
+                        .fetch_sub(counted - charged, Ordering::Release);
+                } else {
+                    self.current_bytes
+                        .fetch_add(charged - counted, Ordering::Release);
+                }
 
                 self.n_disk_reuses.fetch_add(1, Ordering::AcqRel);
 
@@ -440,14 +450,17 @@ impl DiskCacheStore {
         let _ = fs::remove_file(self.hole_path(uri));
     }
 
-    pub(crate) fn drop_block_file(&self, uri: &SuperfileUri) {
-        if let Some((_, file)) = self.block_files.remove(uri) {
+    /// Delete `uri`'s block file, returning the bytes its record counted.
+    pub(crate) fn drop_block_file(&self, uri: &SuperfileUri) -> u64 {
+        let freed = self.block_files.remove(uri).map_or(0, |(_, file)| {
             self.current_bytes
                 .fetch_sub(file.size_bytes, Ordering::Release);
-        }
+            file.size_bytes
+        });
         tracing::info!(target: "infino::cache", uri = %uri.0, "evict: dropped .blocks + .blocks.idx (unusable/scan)");
         let _ = fs::remove_file(self.blocks_path(uri));
         let _ = fs::remove_file(self.blocks_idx_path(uri));
+        freed
     }
 
     /// Keep counting the `.blocks` file of a dropped lazy entry's `source` in the disk budget, so
@@ -488,6 +501,7 @@ impl DiskCacheStore {
         let record = UnindexedFile {
             size_bytes: filled,
             mtime_us: last_used.map_or(0, unix_us),
+            released_us: None,
         };
         if let Some(prior) = self.block_files.insert(*uri, record) {
             self.current_bytes
@@ -529,6 +543,7 @@ impl DiskCacheStore {
         let file = UnindexedFile {
             size_bytes: size,
             mtime_us: fs::metadata(final_path).map_or(0, |meta| file_mtime_us(&meta)),
+            released_us: None,
         };
         let prior = self
             .unindexed
