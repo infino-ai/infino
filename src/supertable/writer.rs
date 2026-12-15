@@ -16631,6 +16631,7 @@ mod tests {
         superfile::{
             BytesLazyByteSource, LazyByteSource, LazyByteSourceError, PrefetchedSource,
             builder::{FtsConfig, VectorConfig},
+            format::footer::with_forged_footer_kv,
             fts::reader::{Bm25SearchOptions, BoolMode},
             vector::{distance::Metric, rerank_codec::RerankCodec},
         },
@@ -18717,6 +18718,95 @@ mod tests {
             .map(|s| s.n_docs)
             .sum();
         assert_eq!(hidden_rows, (COMMITS * COMMIT_AS_DRAIN_TEST_ROWS) as u64);
+    }
+
+    /// An upgrade that runs while a drain is stopped partway leaves that
+    /// drain's sources alone, so the drain resumes; a later upgrade takes
+    /// them. While the drain cannot be read, every undrained superfile waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upgrade_during_a_stopped_drain_leaves_its_sources_to_it() {
+        const COMMITS: usize = 3;
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let options = || {
+            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
+                .with_storage(Arc::clone(&storage))
+                .with_drain_batch_superfiles(1)
+        };
+        let table = Supertable::create(options()).expect("create");
+        for _ in 0..COMMITS {
+            commit_axis_vectors(&table, COMMIT_AS_DRAIN_TEST_ROWS);
+        }
+        // Every superfile stores a stale copy of its vector region key, which
+        // the upgrade repairs.
+        for entry in table.inner().manifest.load_full().get_all_superfiles() {
+            let path = directory.path().join(entry.storage_path());
+            let bytes = fs::read(&path).expect("read superfile");
+            fs::write(
+                &path,
+                with_forged_footer_kv(&bytes, &[(kv::VEC_OFFSET, "0")]),
+            )
+            .expect("write forged superfile");
+        }
+        drop(table);
+        let table = Supertable::open(options()).expect("reopen");
+        table
+            .restamp_open_hints()
+            .expect("restamp the forged files");
+        let upgrade = OptimizeOptions::default();
+        let needing = || {
+            table
+                .optimize_status(&upgrade)
+                .expect("status")
+                .needing_upgrade
+        };
+        assert_eq!(needing(), COMMITS, "every superfile is behind");
+
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        inject_drain_test_failure(epoch_id, DrainTestFailurePhase::AfterBatch, 1);
+        let drain = || {
+            drain_user_superfiles_to_hidden_cells(
+                Arc::clone(table.inner()),
+                Arc::clone(hidden.inner()),
+            )
+        };
+        drain().await.expect_err("the drain stops at the failpoint");
+        let pending = pending_drain_sources(hidden.inner())
+            .await
+            .expect("pending");
+        assert_eq!(pending.len(), COMMITS, "the drain took every commit");
+
+        assert_eq!(table.upgrade_format(&upgrade).expect("upgrade"), 0);
+        assert_eq!(needing(), COMMITS, "the files still await their upgrade");
+
+        let uri = hidden
+            .inner()
+            .manifest
+            .load_full()
+            .slow_vector_state_blob()
+            .expect("checkpoint")
+            .0
+            .to_owned();
+        let hidden_storage = hidden.inner().options.storage.clone().expect("storage");
+        let (checkpoint, _) = hidden_storage.get(&uri).await.expect("read checkpoint");
+        hidden_storage.delete(&uri).await.expect("hide checkpoint");
+        pending_drain_sources(hidden.inner())
+            .await
+            .expect_err("the drain cannot be read");
+        assert_eq!(table.upgrade_format(&upgrade).expect("upgrade"), 0);
+        hidden_storage
+            .put_atomic(&uri, checkpoint)
+            .await
+            .expect("restore checkpoint");
+
+        drain().await.expect("the drain resumes");
+        assert_eq!(
+            hidden_index_rows(&hidden).await,
+            (COMMITS * COMMIT_AS_DRAIN_TEST_ROWS) as u64
+        );
+        assert_eq!(table.upgrade_format(&upgrade).expect("upgrade"), COMMITS);
+        assert_eq!(needing(), 0);
     }
 
     #[test]

@@ -17,7 +17,7 @@
 //! the files it must reach are exactly the large, already-compacted ones
 //! compaction skips — so the selection rule is different, and lives here.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use futures::future::join_all;
 use tracing::warn;
@@ -44,6 +44,7 @@ use crate::{
         optimize::compact::{CompactionJob, JobOutcome, SuperfileMerge, max_merge_input_bytes},
         query::dispatch::open_reader,
         reader_cache::ReadIntent,
+        writer::pending_drain_sources,
     },
 };
 
@@ -185,7 +186,8 @@ fn footer_state(reader: &SuperfileReader, offsets: Option<&SubsectionOffsets>) -
 /// What `optimize` would upgrade, without upgrading it.
 ///
 /// Counted from the same scan the upgrade plans from, so each number is the
-/// one that pass acts on.
+/// one that pass acts on, except that the pass leaves the superfiles of an
+/// unfinished vector drain for a later one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OptimizeStatus {
@@ -471,7 +473,7 @@ impl Supertable {
             .try_hold_compaction_slot()
             .ok_or(CompactionError::AlreadyCompacting)?;
         let Assessment {
-            stale,
+            mut stale,
             inconsistent_footers,
             ..
         } = self.stale_superfiles().await?;
@@ -491,6 +493,8 @@ impl Supertable {
                 unrepairable.join(", "),
             );
         }
+        let held_by_drain = self.superfiles_held_by_drain().await;
+        stale.retain(|s| !held_by_drain.contains(&s.superfile_id));
         let jobs = plan_jobs(&stale, opts.reanalyze);
         if jobs.is_empty() {
             return Ok(0);
@@ -508,6 +512,34 @@ impl Supertable {
             );
         }
         Ok(ran.rewritten)
+    }
+
+    /// The superfiles a drain in progress reads, which no rewrite may take:
+    /// the drain looks each one up by id when it resumes, and a rewrite
+    /// changes the id. When the drain cannot be read, every undrained
+    /// superfile, since any of them may be one.
+    async fn superfiles_held_by_drain(&self) -> HashSet<Uuid> {
+        let Some(hidden) = self.inner().vector_index_table.as_ref() else {
+            return HashSet::new();
+        };
+        match pending_drain_sources(hidden.inner()).await {
+            Ok(pending) => pending,
+            Err(e) => {
+                warn!(
+                    "[supertable optimize] the drain in progress could not be read ({e}); \
+                     upgrading only drained superfiles this pass"
+                );
+                let drained = hidden.inner().manifest.load_full().get_drained_ranges();
+                self.inner()
+                    .manifest
+                    .load_full()
+                    .get_all_superfiles()
+                    .iter()
+                    .filter(|entry| !drained.contains(entry.birth_version))
+                    .map(|entry| entry.superfile_id)
+                    .collect()
+            }
+        }
     }
 
     /// Record every superfile's open hints afresh from its bytes in storage,
