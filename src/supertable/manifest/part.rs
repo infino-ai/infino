@@ -171,6 +171,25 @@ impl ContentHash {
     }
 }
 
+/// A running [`ContentHash`]: what a section's header has hashed so far,
+/// so the rest can be checked without keeping the header's bytes.
+#[derive(Clone)]
+pub(crate) struct ContentHasher(blake3::Hasher);
+
+impl ContentHasher {
+    pub(crate) fn new() -> Self {
+        Self(blake3::Hasher::new())
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub(crate) fn finalize(self) -> ContentHash {
+        ContentHash(*self.0.finalize().as_bytes())
+    }
+}
+
 impl fmt::Debug for ContentHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Show only the first 8 hex chars in Debug to keep

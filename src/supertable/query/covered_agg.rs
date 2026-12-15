@@ -2063,31 +2063,43 @@ fn rewrite_time_bucket_count(aggregate: &Aggregate) -> DfResult<Option<LogicalPl
     let Some(files) = manifest.complete_flat_superfiles() else {
         return Ok(None);
     };
+    // A file spanning buckets is split by the column's range index, when the table keeps one.
+    let range_indexed = manifest
+        .table_schema()
+        .range_column_types()
+        .get(&column.name)
+        .is_some_and(|(id, data_type)| *id == field_id && data_type == field.data_type());
     let mut counted: HashMap<Uuid, i64> = HashMap::new();
+    let mut spanned: HashMap<Uuid, Vec<i64>> = HashMap::new();
     let mut scanned: HashSet<Uuid> = HashSet::new();
     for entry in files {
-        match truncation.single_bucket(entry, field_id) {
-            Some(bucket) => {
-                counted.insert(entry.superfile_id, bucket);
-            }
-            None => {
-                scanned.insert(entry.superfile_id);
-            }
+        if let Some(bucket) = truncation.single_bucket(entry, field_id) {
+            counted.insert(entry.superfile_id, bucket);
+        } else if let Some(buckets) = range_indexed
+            .then(|| truncation.spans(entry, field_id))
+            .flatten()
+        {
+            spanned.insert(entry.superfile_id, buckets);
+        } else {
+            scanned.insert(entry.superfile_id);
         }
     }
-    if counted.is_empty() {
+    if counted.is_empty() && spanned.is_empty() {
         return Ok(None);
     }
     debug!(
         counted = counted.len(),
+        spanned = spanned.len(),
         scanned = scanned.len(),
         "time buckets counted from the index"
     );
     let bucket_type = aggregate.schema.field(0).data_type().clone();
-    let counted_ids: HashSet<Uuid> = counted.keys().copied().collect();
+    let counted_ids: HashSet<Uuid> = counted.keys().chain(spanned.keys()).copied().collect();
     let table = TimeBuckets::new(
         provider.restricted_to(counted_ids),
         counted,
+        spanned,
+        (column.name.clone(), field_id, field.data_type().clone()),
         truncation,
         scan.filters.clone(),
         bucket_type,

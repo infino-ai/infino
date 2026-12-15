@@ -591,11 +591,15 @@ impl CandidatePlan {
                         let rows = reader.range_rows(*field, data_type, *lo, *hi, pool).await?;
                         Ok((rows, MatchWork::default()))
                     }
-                    // Callers never ask for blob ids on a plan with a range leaf. If one did,
-                    // `None` bounds nothing, so every document stays a candidate and the answer
-                    // is still right.
+                    // Callers ask for blob ids only where the file's statistics put every row in
+                    // the range ([`Self::ranges_hold_every_row`]), so it bounds nothing. Were one
+                    // to ask elsewhere, `None` still bounds nothing: every document stays a
+                    // candidate and the answer is still right.
                     SetSpace::BlobIds => {
-                        debug_assert!(false, "a range leaf evaluated in blob ids");
+                        debug_assert!(
+                            reader.range_holds_every_row(*field, data_type, *lo, *hi),
+                            "a range leaf cutting the file evaluated in blob ids"
+                        );
                         Ok((None, MatchWork::default()))
                     }
                 },
@@ -640,14 +644,7 @@ impl CandidatePlan {
 }
 
 /// Which ids [`CandidatePlan::evaluate_in`] builds a superfile's set in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SetSpace {
-    /// Parquet rows, usable by any caller.
-    Rows,
-    /// Blob ids, the superfile's own text-index document numbers. Only its own search kernels
-    /// can check them, but they need no doc-id map.
-    BlobIds,
-}
+pub(crate) use crate::superfile::id_space::SetSpace;
 
 /// One term leaf's matches in `space`. `column` is the superfile's name for the column, paired
 /// with the memo that serves its terms.
@@ -1216,7 +1213,9 @@ impl CandidatePlan {
         }
     }
 
-    /// Whether any leaf is a [`Range`](Self::Range), which can only be evaluated in rows.
+    /// Whether any leaf is a [`Range`](Self::Range), which is evaluated in rows wherever it cuts
+    /// a file.
+    #[cfg(test)]
     pub(crate) fn has_range(&self) -> bool {
         match self {
             CandidatePlan::Range { .. } => true,
@@ -1227,6 +1226,27 @@ impl CandidatePlan {
             | CandidatePlan::TermsAny { .. }
             | CandidatePlan::TermsLike { .. }
             | CandidatePlan::Unbounded => false,
+        }
+    }
+
+    /// Whether every [`Range`](Self::Range) leaf holds every row of `reader`'s superfile, by the
+    /// file's statistics ([`SuperfileReader::range_holds_every_row`]): then no leaf needs rows,
+    /// and the plan can be evaluated in blob ids. `true` for a plan with no range leaf.
+    pub(crate) fn ranges_hold_every_row(&self, reader: &SuperfileReader) -> bool {
+        match self {
+            CandidatePlan::Range {
+                field,
+                data_type,
+                lo,
+                hi,
+            } => reader.range_holds_every_row(*field, data_type, *lo, *hi),
+            CandidatePlan::And(children) | CandidatePlan::Or(children) => children
+                .iter()
+                .all(|child| child.ranges_hold_every_row(reader)),
+            CandidatePlan::TermsAll { .. }
+            | CandidatePlan::TermsAny { .. }
+            | CandidatePlan::TermsLike { .. }
+            | CandidatePlan::Unbounded => true,
         }
     }
 
