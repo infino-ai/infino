@@ -53,6 +53,7 @@ use crate::{
         },
         vector::{builder::VectorConfig, distance::Metric, rerank_codec::RerankCodec},
     },
+    supertable::query::exec::common::output_schema_with_score,
     utils::terms::{KEY_SEPARATOR, make_key},
 };
 
@@ -370,20 +371,26 @@ impl TableSchema {
     /// an open table, from the document alone, so a caller that has the
     /// document from [`Connection::schema`](crate::Connection::schema)
     /// gets the Arrow view without opening the table.
+    ///
+    /// Built once and kept: a lookup by id asks for it on every call, and
+    /// over a table of a thousand columns building it cost more than the
+    /// lookup's own read.
     pub fn user_schema(&self) -> Arc<Schema> {
-        Arc::new(Schema::new(
-            self.fields
-                .iter()
-                .map(|f| {
-                    let field = Field::new(&f.name, f.data_type.clone(), f.nullable);
-                    Arc::new(if f.metadata.is_empty() {
-                        field
-                    } else {
-                        field.with_metadata(f.metadata.clone().into_iter().collect())
+        Arc::clone(self.arrow.user.get_or_init(|| {
+            Arc::new(Schema::new(
+                self.fields
+                    .iter()
+                    .map(|f| {
+                        let field = Field::new(&f.name, f.data_type.clone(), f.nullable);
+                        Arc::new(if f.metadata.is_empty() {
+                            field
+                        } else {
+                            field.with_metadata(f.metadata.clone().into_iter().collect())
+                        })
                     })
-                })
-                .collect::<Vec<_>>(),
-        ))
+                    .collect::<Vec<_>>(),
+            ))
+        }))
     }
 
     /// The id column's field, which every stored schema starts with.
@@ -422,6 +429,16 @@ impl TableSchema {
                 Some(ColumnIndex::Fts { stored, .. }) => *stored,
                 Some(ColumnIndex::Range) | None => true,
             })
+        })
+    }
+
+    /// [`Self::stored_schema`] with the trailing `score` a search returns:
+    /// the columns a search's projection may name. Every search by a
+    /// table's handle checks its projection against it and resolves its
+    /// hits through it, a lookup by id included, so it is built once.
+    pub(crate) fn scored_schema(&self, id_column: &str) -> Arc<Schema> {
+        built_once(&self.arrow.scored, id_column, || {
+            output_schema_with_score(&self.stored_schema(id_column))
         })
     }
 
@@ -726,13 +743,15 @@ impl TableSchema {
     }
 }
 
-/// The Arrow schemas a [`TableSchema`] builds from its fields, each kept
-/// with the id column it was built for. Derived state: two schemas with the
-/// same fields are equal whatever each has built.
+/// The Arrow schemas a [`TableSchema`] builds from its fields, each but
+/// the user schema kept with the id column it was built for. Derived state:
+/// two schemas with the same fields are equal whatever each has built.
 #[derive(Debug, Clone, Default)]
 struct ArrowSchemas {
+    user: OnceLock<Arc<Schema>>,
     scalar: OnceLock<(String, Arc<Schema>)>,
     stored: OnceLock<(String, Arc<Schema>)>,
+    scored: OnceLock<(String, Arc<Schema>)>,
 }
 
 impl PartialEq for ArrowSchemas {
@@ -1112,6 +1131,10 @@ mod tests {
             &base.scalar_schema("_id"),
             &base.scalar_schema("_id")
         ));
+        assert!(Arc::ptr_eq(&base.user_schema(), &base.user_schema()));
+        let scored = base.scored_schema("_id");
+        assert!(Arc::ptr_eq(&scored, &base.scored_schema("_id")));
+        assert_eq!(scored, output_schema_with_score(&stored));
         // Another id column is built for, never answered with the kept one.
         assert_eq!(base.stored_schema("rowid").field(0).name(), "rowid");
         assert_eq!(base.stored_schema("_id").field(0).name(), "_id");
@@ -1124,6 +1147,11 @@ mod tests {
             grown.scalar_schema("_id").fields().len(),
             after.fields().len()
         );
+        assert_eq!(
+            grown.user_schema().fields().len(),
+            base.user_schema().fields().len() + 1
+        );
+        assert_eq!(grown.scored_schema("_id"), output_schema_with_score(&after));
         // What a schema has built leaves it equal to one that has built nothing.
         assert_eq!(base, TableSchema::from_user_schema(&user()));
     }

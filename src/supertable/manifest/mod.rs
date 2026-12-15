@@ -726,6 +726,13 @@ impl ManifestSnapshot {
             .stored_schema(&self.superfile_list.options.id_column)
     }
 
+    /// [`Self::stored_schema`] with a search's trailing `score`: what a
+    /// search's projection names columns of.
+    pub(crate) fn scored_schema(&self) -> Arc<Schema> {
+        self.table_schema()
+            .scored_schema(&self.superfile_list.options.id_column)
+    }
+
     /// The full-text index configs of this snapshot's schema.
     pub(crate) fn fts_configs(&self) -> Vec<FtsConfig> {
         self.table_schema().fts_configs()
