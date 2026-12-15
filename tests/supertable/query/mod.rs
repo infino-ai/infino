@@ -21,6 +21,7 @@ mod query_surface;
 mod ranking_under_mutation;
 mod score_tolerance;
 pub mod skip_pruning;
+mod statement_columns;
 mod stats_fold;
 mod stats_with_deletes;
 mod stored_fields;

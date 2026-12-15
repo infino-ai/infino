@@ -113,6 +113,7 @@ pub(crate) trait Table: Send + Sync {
     ) -> Result<Vec<RecordBatch>, InfinoError>;
     fn count(&self, column: &str, query: &str, mode: BoolMode) -> Result<u64, InfinoError>;
     fn count_where(&self, predicates: &[Expr]) -> Result<Vec<u64>, InfinoError>;
+    fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError>;
     fn value_counts(&self, column: &str) -> Result<RecordBatch, InfinoError>;
     fn tokenize(&self, column: &str, text: &str) -> Result<Vec<String>, InfinoError>;
     fn vector_search(
@@ -272,6 +273,9 @@ impl Table for SupertableHandle {
     }
     fn count_where(&self, predicates: &[Expr]) -> Result<Vec<u64>, InfinoError> {
         SupertableHandle::count_where(self, predicates)
+    }
+    fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError> {
+        SupertableHandle::may_match(self, predicate)
     }
     fn value_counts(&self, column: &str) -> Result<RecordBatch, InfinoError> {
         SupertableHandle::value_counts(self, column)
@@ -720,6 +724,40 @@ impl Supertable {
             ensure_expr_within_connective_cap(predicate)?;
         }
         self.inner.count_where(predicates)
+    }
+
+    /// Whether some live row may hold `predicate`, as the table's statistics
+    /// tell it, with no query planned: `false` when they prove that no row
+    /// does, `true` otherwise.
+    ///
+    /// The answer is the one a query under `WHERE predicate` reaches before
+    /// it reads a file: the per-file minimums and maximums, value sets, null
+    /// counts and term indexes skip every file that cannot hold a match, and
+    /// `false` means they skipped them all. So `true` is not a promise that
+    /// a row matches: a condition the statistics cannot test, a deleted row,
+    /// or a value inside a file's range that the file does not hold all
+    /// leave it `true`. A caller with many tables to query under one
+    /// `WHERE` can skip those that answer `false`, as their query would
+    /// return no row.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use infino::arrow_array::{Int64Array, RecordBatch};
+    /// # use infino::arrow_schema::{DataType, Field, Schema};
+    /// # use infino::{connect, IndexSpec};
+    /// # use datafusion::prelude::{col, lit};
+    /// # let db = connect("memory://")?;
+    /// # let schema = Arc::new(Schema::new(vec![Field::new("price", DataType::Int64, false)]));
+    /// let orders = db.create_table("orders", schema.clone(), IndexSpec::new())?;
+    /// # let prices = Int64Array::from(vec![5, 50, 500]);
+    /// # orders.append(&RecordBatch::try_new(schema, vec![Arc::new(prices)])?, None)?;
+    /// assert!(orders.may_match(&col("price").lt(lit(100_i64)))?);
+    /// assert!(!orders.may_match(&col("price").gt(lit(1000_i64)))?);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError> {
+        ensure_expr_within_connective_cap(predicate)?;
+        self.inner.may_match(predicate)
     }
 
     /// `column`'s rows grouped by value: the rows of

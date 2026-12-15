@@ -2340,6 +2340,7 @@ pub fn infino::Supertable::gc(&self, core::time::Duration) -> core::result::Resu
 pub fn infino::Supertable::hybrid_search(&self, &str, &str, infino::BoolMode, &str, &[f32], usize, core::option::Option<&[&str]>) -> core::result::Result<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>, infino::InfinoError>
 pub fn infino::Supertable::hydrate(&self, impl arrow_array::record_batch::RecordBatchReader, usize) -> core::result::Result<usize, infino::InfinoError>
 pub fn infino::Supertable::idempotency_token_status(&self, infino::IdempotencyToken<'_>, u64) -> core::result::Result<infino::TokenStatus, infino::InfinoError>
+pub fn infino::Supertable::may_match(&self, &datafusion_expr::expr::Expr) -> core::result::Result<bool, infino::InfinoError>
 pub fn infino::Supertable::optimize(&self, &infino::OptimizeOptions) -> core::result::Result<(), infino::OptimizeError>
 pub fn infino::Supertable::optimize_status(&self, &infino::OptimizeOptions) -> core::result::Result<infino::OptimizeStatus, infino::OptimizeError>
 pub fn infino::Supertable::schema(&self) -> arrow_schema::schema::SchemaRef
