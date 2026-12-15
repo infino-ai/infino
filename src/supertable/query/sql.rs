@@ -1023,6 +1023,40 @@ impl SupertableReader {
         count_where_row(&self.count_where_aggregate(None, aggregates)?, n)
     }
 
+    /// Whether some live row may hold `predicate`: `false` when the table's
+    /// statistics prove that no row does, with no statement planned.
+    ///
+    /// `predicate` is coerced to the scan's column types and simplified, as
+    /// a statement's `WHERE` is, and its conjuncts then select the
+    /// superfiles a scan under that `WHERE` would read, by the same prune
+    /// ([`SupertableProvider::select_survivors`]). When none survives, the
+    /// scan reads no superfile and no row holds the predicate. A conjunct
+    /// the statistics cannot test keeps every superfile, so `true` says only
+    /// that they rule no row out: deleted rows, and values inside a
+    /// superfile's range that it does not hold, still count as possible.
+    pub(crate) fn may_match(&self, predicate: &Expr) -> Result<bool, QueryError> {
+        let _foreground = ForegroundQueryGuard::enter();
+        let schema = Arc::new(
+            DFSchema::try_from(self.sql_schemas().scan().as_ref().clone())
+                .map_err(QueryError::DataFusion)?,
+        );
+        let simplifier = ExprSimplifier::new(
+            SimplifyContext::builder()
+                .with_schema(Arc::clone(&schema))
+                .build(),
+        );
+        let predicate = simplifier
+            .coerce(predicate.clone(), &schema)
+            .and_then(|coerced| simplifier.simplify(coerced))
+            .map_err(|e| QueryError::InvalidQuery(format!("may_match: {e}")))?;
+        let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
+        let provider = op_stats::suppressed(|| self.sql_provider());
+        let survivors = self
+            .block_on(provider.select_survivors(&filters))
+            .map_err(QueryError::DataFusion)?;
+        Ok(!survivors.is_empty())
+    }
+
     /// `aggregates` over the table's live rows, over those `filter` holds
     /// when there is one: [`Self::count_where`]'s statement, built as a plan.
     fn count_where_aggregate(
@@ -1422,6 +1456,15 @@ impl Supertable {
             .count_where(predicates)
             .map_err(InfinoError::from)
             .map_err(|e| e.with_context("count_where", None))
+    }
+
+    /// Whether some live row may hold `predicate` over the current snapshot,
+    /// as the table's statistics tell it — see [`SupertableReader::may_match`].
+    pub fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError> {
+        self.reader()?
+            .may_match(predicate)
+            .map_err(InfinoError::from)
+            .map_err(|e| e.with_context("may_match", None))
     }
 }
 
@@ -2233,6 +2276,52 @@ mod tests {
             run_count(&table, "SELECT COUNT(*) FROM supertable WHERE rating > 100"),
             0
         );
+    }
+
+    #[test]
+    fn may_match_is_false_only_where_the_statement_returns_no_row() {
+        // Each answer is checked against its statement: `false` only when the
+        // statement counts no row, so a caller that skips those statements
+        // loses nothing. The statistics rule out a value past the column's
+        // range, an `IN` list none of whose values it holds, and a conjunction
+        // one side of which is out of range; an `Int32` literal is coerced to
+        // the column's `Int64`, as a WHERE's is. A predicate they cannot test
+        // stays possible even when no row holds it.
+        let table = rating_table(&[0, 5, 9, 10, 20, 99]);
+        let reader = table.reader().expect("reader");
+        for (predicate, filter, may) in [
+            (col("rating").gt(lit(100_i64)), "rating > 100", false),
+            (col("rating").gt(lit(100_i32)), "rating > 100", false),
+            (col("rating").gt_eq(lit(99_i64)), "rating >= 99", true),
+            (
+                col("rating").in_list(vec![lit(200_i64), lit(300_i64)], false),
+                "rating IN (200, 300)",
+                false,
+            ),
+            (
+                col("rating")
+                    .eq(lit(10_i64))
+                    .and(col("rating").gt(lit(500_i64))),
+                "rating = 10 AND rating > 500",
+                false,
+            ),
+            (
+                (col("rating") % lit(11_i64)).eq(lit(7_i64)),
+                "rating % 11 = 7",
+                true,
+            ),
+        ] {
+            let rows = run_count(
+                &table,
+                &format!("SELECT COUNT(*) FROM supertable WHERE {filter}"),
+            );
+            assert_eq!(
+                reader.may_match(&predicate).expect("may_match"),
+                may,
+                "{filter}"
+            );
+            assert!(may || rows == 0, "{filter} ruled out over {rows} rows");
+        }
     }
 
     #[test]

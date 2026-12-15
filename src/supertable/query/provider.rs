@@ -1210,7 +1210,10 @@ impl SupertableProvider {
     //
     // Pure manifest work: reads stats only, opens no superfile. Returns the
     // survivor entries; `scan` is what opens and reads them.
-    async fn select_survivors(&self, filters: &[Expr]) -> DfResult<Vec<Arc<SuperfileEntry>>> {
+    pub(crate) async fn select_survivors(
+        &self,
+        filters: &[Expr],
+    ) -> DfResult<Vec<Arc<SuperfileEntry>>> {
         let leaves = prune_leaves_for_filters(&self.manifest, &self.schema, filters);
         let mut survivors = select_superfiles(self.manifest.as_ref(), &leaves).await?;
 
