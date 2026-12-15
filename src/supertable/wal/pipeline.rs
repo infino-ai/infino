@@ -111,7 +111,7 @@ use crate::{
             build_packed_update_superfile, build_subsection_offsets, build_term_contribution,
             build_vector_summary, builder_options_of, owned_vector_arrays, persist_commit,
             read_vector_layout_from_bytes, record_hidden_deleted_ids, stamp_tombstone_seqs,
-            with_id_column,
+            stamped_seqs, with_id_column,
         },
     },
     utils::nulls::populated_columns,
@@ -706,6 +706,7 @@ async fn append_replacement_rows(
     // The update pipeline's replacement superfile has no single source, so
     // its entry carries no stem and this is the unnamed key.
     let storage_key = entry.storage_path();
+    let mut stamped: Vec<(Uuid, u64)> = Vec::new();
     persist_commit(
         inner,
         storage,
@@ -726,14 +727,17 @@ async fn append_replacement_rows(
         // Before the new manifest is this process's: a read at a seq the
         // commit stamped keeps the update's bits from the moment it can be
         // asked for.
+        // The seqs are this commit's: by the time it returns, another
+        // commit may have stamped the same superfiles again.
         |manifest| {
             if let Some(cache) = inner.tombstone_cache.as_ref() {
                 cache.published(wal_id.0, manifest);
             }
+            stamped = stamped_seqs(manifest, stamps.iter().copied());
         },
     )
     .map_err(|e| AppendPhaseError::ManifestCommit(Box::new(e)))?;
-    capture_stamped(inner, stamps.iter().copied()).await;
+    capture_stamped(inner, &stamped).await;
     release_held_bits(inner, wal_id);
     Ok((uri, bytes))
 }
@@ -1060,23 +1064,16 @@ fn release_held_bits(inner: &SupertableInner, wal_id: WalId) {
     }
 }
 
-/// Keep the bitmap of each of `superfile_ids` as of the seq the current
-/// manifest names for it, read right after the commit that stamped it, for
-/// readers that pinned that manifest (see
-/// [`crate::supertable::tombstones::SidecarCache::capture`]).
-async fn capture_stamped(inner: &SupertableInner, superfile_ids: impl IntoIterator<Item = Uuid>) {
-    let Some(cache) = inner.tombstone_cache.as_ref() else {
-        return;
-    };
-    let manifest = inner.manifest.load_full();
-    let Some(seqs) = manifest.get_tombstone_seqs() else {
-        return;
-    };
-    let stamped: Vec<(Uuid, u64)> = superfile_ids
-        .into_iter()
-        .filter_map(|id| seqs.get(&id).map(|&seq| (id, seq)))
-        .collect();
-    cache.capture(&stamped).await;
+/// Keep the bitmap of each superfile in `stamped` as of the seq the commit
+/// that stamped it gave it, read right after that commit, for readers that
+/// pinned its manifest (see
+/// [`crate::supertable::tombstones::SidecarCache::capture`]). The seqs come
+/// from that commit, not the current manifest: a later commit stamping the
+/// same superfile would otherwise leave this commit's seq uncaptured.
+async fn capture_stamped(inner: &SupertableInner, stamped: &[(Uuid, u64)]) {
+    if let Some(cache) = inner.tombstone_cache.as_ref() {
+        cache.capture(stamped).await;
+    }
 }
 
 /// The superfiles an UPDATE's settled targets landed their bits in: the
@@ -1755,10 +1752,10 @@ async fn finish_retired(
         OpKind::Update => update_stamps_owed(inner, &doc, &touched, landed_now),
     };
     if !owed.is_empty() {
-        stamp_tombstone_seqs(inner, &owed)
+        let stamped = stamp_tombstone_seqs(inner, &owed)
             .await
             .map_err(|e| TombstonePhaseError::ManifestStamp(Box::new(e)))?;
-        capture_stamped(inner, owed.iter().copied()).await;
+        capture_stamped(inner, &stamped).await;
     }
 
     if let Some(hidden) = inner.vector_index_table.as_ref() {
@@ -3744,6 +3741,34 @@ mod tests {
         run_tombstone_phase(&st, &ws, &wal, &etag)
             .await
             .expect("finish");
+    }
+
+    /// A stamp commit reports the seq it gave each superfile, which its
+    /// post-commit read keys the cached bitmap by: a later stamp of the same
+    /// superfile moves the current manifest on, not what the earlier commit
+    /// reports.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stamp_reports_its_own_seq_after_a_later_stamp() {
+        let (_dir, st, _ws, sf, _first, _last) = published_superfile_fixture(&["a"], 9_000).await;
+        let first = stamp_tombstone_seqs(st.inner(), &[sf])
+            .await
+            .expect("stamp");
+        let second = stamp_tombstone_seqs(st.inner(), &[sf])
+            .await
+            .expect("stamp again");
+        let current = st
+            .inner()
+            .manifest
+            .load_full()
+            .get_tombstone_seqs()
+            .and_then(|seqs| seqs.get(&sf).copied())
+            .expect("stamped");
+        assert_eq!(second, vec![(sf, current)]);
+        assert_eq!(first.len(), 1);
+        assert!(
+            first[0].1 < current,
+            "the earlier commit keeps its own seq, not the current one"
+        );
     }
 
     /// A reader pinned to a manifest from before an update's commit keeps the

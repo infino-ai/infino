@@ -16311,12 +16311,16 @@ pub(in crate::supertable) async fn orphaned_id_floor(
 /// the list + pointer. OCC discipline matches [`persist_commit`]:
 /// reload on contention, jittered backoff, bounded by
 /// `max_commit_retries`.
+///
+/// Returns the seq the commit gave each superfile it stamped: the commit's
+/// own, which a later commit may already have moved past by the time the
+/// caller reads the current manifest.
 pub(in crate::supertable) async fn stamp_tombstone_seqs(
     inner: &SupertableInner,
     touched: &[Uuid],
-) -> Result<(), SupertableCommitError> {
+) -> Result<Vec<(Uuid, u64)>, SupertableCommitError> {
     let Some(storage) = inner.options.storage.clone() else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let max_retries = inner.options.max_commit_retries.max(1);
     let mut next_id_floor: u64 = 0;
@@ -16331,7 +16335,7 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
         };
         let Some(new_manifest) = old.with_tombstone_seqs_bumped(touched) else {
             // No persisted list ⇒ in-process-only ⇒ nothing to stamp.
-            return Ok(());
+            return Ok(Vec::new());
         };
         let attempted_id = new_manifest.get_manifest_id();
         let prev_etag = match get_current_manifest_etag(&storage, Arc::clone(&old)).await {
@@ -16352,10 +16356,11 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
             .await
         {
             Ok(()) => {
+                let stamped = stamped_seqs(&new_manifest, touched.iter().copied());
                 inner.note_superseded(&old, &new_manifest, &[]);
                 inner.advance_manifest(Arc::new(new_manifest));
                 inner.reconcile_tombstone_seqs();
-                return Ok(());
+                return Ok(stamped);
             }
             Err(SupertableCommitError::WriteContentionExhausted) if attempt + 1 < max_retries => {
                 next_id_floor = next_id_floor
@@ -16366,6 +16371,20 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
         }
     }
     Err(SupertableCommitError::WriteContentionExhausted)
+}
+
+/// The seq `manifest` names for each of `superfile_ids` that has one.
+pub(in crate::supertable) fn stamped_seqs(
+    manifest: &ManifestSnapshot,
+    superfile_ids: impl IntoIterator<Item = Uuid>,
+) -> Vec<(Uuid, u64)> {
+    let Some(seqs) = manifest.get_tombstone_seqs() else {
+        return Vec::new();
+    };
+    superfile_ids
+        .into_iter()
+        .filter_map(|id| seqs.get(&id).map(|&seq| (id, seq)))
+        .collect()
 }
 
 /// Storage path for a superfile's bytes. Lives under `data/`
