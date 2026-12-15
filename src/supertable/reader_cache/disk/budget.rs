@@ -93,39 +93,50 @@ impl DiskCacheStore {
     }
 
     /// Whether the metadata budget may let `uri`'s `entry` go: a lazy entry
-    /// [`Self::reclaimable_lazy_entry`] allows, or a complete copy mapped from local disk that no
-    /// query holds, whose file stays on disk (see [`Self::release_entry`]).
+    /// [`Self::reclaimable_lazy_entry`] allows, or a copy mapped from local disk that no query
+    /// holds, whose file stays on disk (see [`Self::release_entry`]).
     pub(super) fn reclaimable_entry(&self, uri: &SuperfileUri, entry: &CachedEntry) -> bool {
-        self.reclaimable_lazy_entry(uri, entry)
-            || (entry.maps_whole_copy() && !entry.held_by_query())
+        self.reclaimable_lazy_entry(uri, entry) || (entry.is_mapped() && !entry.held_by_query())
     }
 
     /// Let go of `uri`'s entry if [`Self::reclaimable_entry`] still allows it, returning its
     /// reader for the caller to free. A lazy entry goes as [`Self::release_lazy_entry`] lets it
-    /// go. A complete mapped copy stays on disk and stays charged, as a file no read has opened:
-    /// the next read adopts it with no read of storage, and eviction can still delete it.
+    /// go. A mapped copy stays on disk, recorded and charged as a restart's scan of the cache
+    /// would find it: at the copy's length, with a copy missing its vector blob keeping that
+    /// blob's downloaded blocks too. The next read reopens it with no read of storage, and
+    /// eviction can still delete it.
     pub(super) fn release_entry(&self, uri: &SuperfileUri) -> Option<Arc<SuperfileReader>> {
         if let Some(reader) = self.release_lazy_entry(uri) {
             return Some(reader);
         }
         // The copy is recorded while the entry's shard is locked, before the entry leaves: a read
         // that then misses the entry finds the record and takes its charge over, rather than
-        // charging the file a second time. The entry's own charge moves to the record, so it is
-        // not given back here.
+        // charging the file a second time. The entry's own charge moves to the record, and a copy
+        // missing its vector blob, charged less its hole, is charged the rest: reopening it gives
+        // the hole back (see `fetch_from_disk_cache`).
         let (_, removed) = self.cached.remove_if(uri, |uri, entry| {
-            let release = entry.maps_whole_copy() && !entry.held_by_query();
-            if release {
-                let last_used = self.store_time(entry.last_access_us.load(Ordering::Acquire));
-                self.unindexed.insert(
-                    *uri,
-                    UnindexedFile {
-                        size_bytes: entry.size_bytes.load(Ordering::Acquire),
-                        mtime_us: unix_us(last_used),
-                    },
-                );
-            }
-            release
+            let Some(mmap) = entry.mmap().filter(|_| !entry.held_by_query()) else {
+                return false;
+            };
+            let length = mmap.len() as u64;
+            let charged = entry.size_bytes.load(Ordering::Acquire);
+            self.current_bytes
+                .fetch_add(length.saturating_sub(charged), Ordering::Release);
+            let last_used = self.store_time(entry.last_access_us.load(Ordering::Acquire));
+            self.unindexed.insert(
+                *uri,
+                UnindexedFile {
+                    size_bytes: length,
+                    mtime_us: unix_us(last_used),
+                },
+            );
+            true
         })?;
+        if let Some(source) = removed.block_source() {
+            let opened = self.store_time(removed.last_access_us.load(Ordering::Acquire));
+            let last_used = source.last_read().map_or(opened, |read| read.max(opened));
+            self.retain_block_file(uri, source, Some(last_used));
+        }
         Some(Arc::clone(&removed.reader))
     }
 

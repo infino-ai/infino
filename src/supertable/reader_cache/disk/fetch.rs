@@ -2070,7 +2070,7 @@ mod tests {
                 },
                 config::{ColdFetchMode, DiskCacheConfig},
                 disk::{
-                    CachedEntry, EntryAccounting, Residency, fetch::*,
+                    CachedEntry, EntryAccounting, HeapBudget, Residency, fetch::*,
                     sources::mmap_readonly_with_handle, test_support::*,
                 },
             },
@@ -2083,6 +2083,9 @@ mod tests {
 
     /// Fills parked behind one held reader in the polling test.
     const PARKED_FILLS: usize = 64;
+
+    /// What the holed-copy release test counts of its reader's decoded metadata.
+    const COUNTED_METADATA_BYTES: u64 = 100;
 
     /// How long the short-lived runtime in the runtime-shutdown test lives.
     const SHORT_RUNTIME_LIFE: Duration = Duration::from_millis(50);
@@ -4952,6 +4955,62 @@ mod tests {
         assert_eq!(after.n_disk_reuses - before.n_disk_reuses, 1, "copy reused");
         assert!(restarted.hole_path(&uri).exists(), "copy still on disk");
         restarted.assert_budget_consistent();
+    }
+
+    /// Short of memory, the metadata budget lets a holed copy's reader go like any other file's,
+    /// and the next read reopens the copy from disk.
+    #[tokio::test]
+    async fn a_holed_copy_leaves_under_memory_pressure_and_is_reopened_from_disk() {
+        // A promoted copy with a hole, its reader counted against a budget of 0, the process short
+        // of memory.
+        //  - the pass lets its reader go, and its count with it;
+        //  - its copy stays on disk, and the disk budget matches what is there;
+        //  - the next read reopens the copy, with no read of the whole file.
+        // This test pins that copies of files with a vector index keep their metadata to the
+        // budget: neither counted nor let go, every one a run of scans mapped kept its footer.
+        let (_dir, store) = test_store_with(|cfg| {
+            cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
+        });
+        let budget = HeapBudget::with_budget(Some(0));
+        budget.set_short_of_memory(true);
+        store.use_heap_budget(budget);
+        let uri = SuperfileUri::new_v4();
+        put_superfile(&store, &uri, tiny_vector_superfile_bytes()).await;
+        drop(
+            store
+                .open_for_query(&uri, &uri.storage_path(), None, None, ReadIntent::Warm)
+                .await
+                .expect("warm open"),
+        );
+        store
+            .wait_until_mmap_promoted(&uri, PROMOTE_TIMEOUT)
+            .await
+            .expect("promote");
+        assert!(store.hole_path(&uri).exists(), "promoted with a hole");
+        let reader = store
+            .cached
+            .get(&uri)
+            .map(|entry| Arc::clone(&entry.reader))
+            .expect("cached");
+        store.charge_heap(&uri, &reader, COUNTED_METADATA_BYTES);
+        drop(reader);
+        assert_eq!(budget.charged(), COUNTED_METADATA_BYTES, "counted");
+
+        budget.release_over_budget();
+        assert!(!store.is_cached(&uri), "its reader went");
+        assert_eq!(budget.charged(), 0, "and its count with it");
+        assert!(store.hole_path(&uri).exists(), "its copy stayed");
+        store.assert_budget_consistent();
+
+        let before = store.stats();
+        store
+            .open_for_query(&uri, &uri.storage_path(), None, None, ReadIntent::Stream)
+            .await
+            .expect("reopen");
+        let after = store.stats();
+        assert_eq!(after.n_cold_fetches, before.n_cold_fetches, "no refetch");
+        assert_eq!(after.n_disk_reuses - before.n_disk_reuses, 1, "copy reused");
+        store.assert_budget_consistent();
     }
 
     /// Evicting a promoted copy with a hole deletes it under its own name, together with the

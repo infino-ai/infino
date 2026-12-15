@@ -333,26 +333,6 @@ impl CachedEntry {
         }
     }
 
-    /// Whether this entry maps a complete copy of its file from local disk. Its reader can go and
-    /// the copy stay, charged, for the next read to open again with no read of storage (see
-    /// [`DiskCacheStore::release_entry`]). A copy mapped without its vector blob reads that blob
-    /// through a block source tied to the entry, so it is not one.
-    fn maps_whole_copy(&self) -> bool {
-        matches!(
-            self.residency,
-            Residency::Mapped {
-                vector_source: None,
-                ..
-            }
-        )
-    }
-
-    /// Whether the cache can let this entry's reader go and open its file again later: any entry
-    /// but a copy mapped without its vector blob (see [`Self::maps_whole_copy`]).
-    fn reader_can_leave(&self) -> bool {
-        self.mmap().is_none() || self.maps_whole_copy()
-    }
-
     /// Whether the whole file is mmapped locally, so the hot path never reads object storage.
     fn is_mapped(&self) -> bool {
         matches!(self.residency, Residency::Mapped { .. })

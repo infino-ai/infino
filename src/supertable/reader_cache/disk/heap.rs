@@ -9,10 +9,9 @@
 //! - past the budget, and only while the rest of the process leaves the metadata less room than the
 //!   budget, the files no query holds leave the cache, oldest first, until they fit what queries
 //!   leave of the budget (never under a quarter of it). A file read lazily keeps its downloaded
-//!   blocks on disk, and a file mapped whole from local disk keeps its copy there, still charged,
-//!   for the next read to open with no read of storage. When held files fill the budget, tables'
-//!   cached SQL sessions go too. A copy mapped without its vector blob, which reads that blob
-//!   through a block source of its own, is not counted, and this budget never drops it;
+//!   blocks on disk, and a file mapped from local disk keeps its copy there, still charged, for
+//!   the next read to open with no read of storage. When held files fill the budget, tables'
+//!   cached SQL sessions go too;
 //! - doc-id maps a query can do without take at most half of it; when a new one would not fit, the
 //!   files keeping the least recently used ones that no query holds leave the cache to make room.
 
@@ -695,8 +694,7 @@ impl DiskCacheStore {
 
     /// Count `bytes` more of what `reader` keeps decoded against the budget, until `uri`'s file
     /// leaves the cache. Counted only while the cache still holds that reader for `uri`, so an
-    /// evicted file's reader never counts against its replacement. A copy mapped without its
-    /// vector blob is not counted: this budget never drops it (see `CachedEntry::reader_can_leave`).
+    /// evicted file's reader never counts against its replacement.
     pub(crate) fn charge_heap(
         &self,
         uri: &SuperfileUri,
@@ -706,22 +704,13 @@ impl DiskCacheStore {
         let Some(entry) = self.cached.get(uri).map(|entry| Arc::clone(entry.value())) else {
             return;
         };
-        if !entry.reader_can_leave() || !Arc::ptr_eq(&entry.reader, reader) {
+        if !Arc::ptr_eq(&entry.reader, reader) {
             return;
         }
         entry
             .heap
             .get_or_init(|| self.heap_budget().reserve(0))
             .add(bytes);
-    }
-
-    /// Whether `reader` is `uri`'s cached reader over a copy the cache never lets go (see
-    /// `CachedEntry::reader_can_leave`), which stays cached, footer and all, whether a statement
-    /// holds it or not.
-    pub(crate) fn keeps_reader(&self, uri: &SuperfileUri, reader: &Arc<SuperfileReader>) -> bool {
-        self.cached
-            .get(uri)
-            .is_some_and(|entry| !entry.reader_can_leave() && Arc::ptr_eq(&entry.reader, reader))
     }
 }
 
