@@ -709,6 +709,8 @@ impl From<CompactionError> for OptimizeError {
                 OptimizeError::Seal(format!("seal retries exhausted for {superfile_id}"))
             }
             CompactionError::Seal(s) => OptimizeError::Seal(s),
+            e @ CompactionError::UnpublishedUpdate { .. } => OptimizeError::Seal(e.to_string()),
+            CompactionError::WalRead(s) => OptimizeError::Seal(s),
             CompactionError::Build(s) | CompactionError::ScratchFull(s) => OptimizeError::Build(s),
             CompactionError::Unsupported(s) => OptimizeError::Unsupported(s),
             CompactionError::Commit(s) | CompactionError::BatchDropped(s) => {
@@ -763,6 +765,24 @@ pub(crate) enum CompactionError {
     /// which is a storage error and means something is actually wrong.
     #[error("seal retries exhausted for {superfile_id}")]
     SealRetriesExhausted { superfile_id: uuid::Uuid },
+
+    /// An update has landed, or may be landing, the bits that retire rows
+    /// of this input, and has not yet published their replacements.
+    ///
+    /// A merge applies every bit in its inputs' sidecars, so merging this
+    /// input now would drop rows readers still need, for good if the update
+    /// never publishes. Not a failure: the job leaves the input for a later
+    /// pass, by which time the update has published.
+    #[error("superfile {superfile_id} holds rows update {wal_id} has not yet replaced")]
+    UnpublishedUpdate {
+        superfile_id: uuid::Uuid,
+        wal_id: String,
+    },
+
+    /// Reading the open mutation WALs failed, so the job cannot tell
+    /// whether an unpublished update holds rows in one of its inputs.
+    #[error("reading open mutation WALs failed: {0}")]
+    WalRead(String),
 
     /// A WAL-store I/O error occurred while sealing a sidecar.
     #[error("seal failed: {0}")]

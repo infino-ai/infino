@@ -22,4 +22,4 @@
 
 pub mod cache;
 
-pub use cache::{SidecarCache, SidecarCacheError, TombstoneSeqView};
+pub use cache::{SidecarCache, SidecarCacheError, SidecarStore, TombstoneSeqView};
