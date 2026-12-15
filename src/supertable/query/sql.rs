@@ -851,7 +851,7 @@ impl SupertableReader {
         if let Some(batch) = self.value_counts_from_stats(column, &schema)? {
             return Ok(batch);
         }
-        if self.block_on(term_counts_worth_reading(self.manifest(), column))
+        if term_counts_worth_reading(self.manifest(), column)
             && let Some(batch) = self.value_counts_from_terms(column, &schema)?
         {
             return Ok(batch);
@@ -1520,14 +1520,15 @@ mod tests {
 
     use arrow::util::display::array_value_to_string;
     use arrow_array::{
-        Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, Int64Array,
-        LargeStringArray, RecordBatch, StringArray, StringViewArray,
+        Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, Float64Array,
+        Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
     };
     use arrow_schema::{DataType, Field, Schema, SchemaRef};
     use datafusion::{
         datasource::MemTable,
         prelude::{SessionContext, col, lit},
     };
+    use tempfile::TempDir;
     use tokio::runtime::Runtime;
 
     use crate::{
@@ -1542,7 +1543,10 @@ mod tests {
         },
         supertable::{
             Supertable, SupertableOptions,
-            manifest::{ManifestSnapshot, list::VALUE_TABLES_BUDGET_BYTES},
+            manifest::{
+                ManifestSnapshot, ScalarStats, disk_cache::MetadataDiskCache,
+                list::VALUE_TABLES_BUDGET_BYTES, summaries::SummariesSection,
+            },
             query::{
                 candidate::LIKE_MAX_TERMS,
                 sql::{
@@ -1550,7 +1554,9 @@ mod tests {
                 },
                 text_match::register_text_match,
             },
+            reader_cache::disk::{DiskCacheStore, HeapBudget},
         },
+        test_helpers::default_disk_cache,
     };
 
     /// A grouped count answered with the count before the value, as a hosted
@@ -4286,5 +4292,353 @@ mod tests {
             matches!(InfinoError::from(err), InfinoError::Query(_)),
             "a column SQL does not expose is the caller's mistake"
         );
+    }
+
+    // ---- A wide table's statistics groups, all kept until the group line ----
+
+    /// Text columns of the wide table: their statistics are one type group per section.
+    const WIDE_TEXT_COLUMNS: usize = 100;
+    /// Integer columns of the wide table: another type group per section.
+    const WIDE_INT_COLUMNS: usize = 20;
+    /// Rows each commit writes.
+    const WIDE_ROWS_PER_COMMIT: usize = 4;
+    /// Superfiles per manifest part: one, so each commit is its own part and its own section.
+    const WIDE_SUPERFILES_PER_PART: u64 = 1;
+    /// Commits, so parts and sections, of the wide table.
+    const WIDE_SECTIONS: usize = 6;
+    /// A budget every wide-table group fits in.
+    const WIDE_ROOMY_BUDGET_BYTES: u64 = 1 << 40;
+    /// A budget no wide-table group fits in.
+    const WIDE_TINY_BUDGET_BYTES: u64 = 1;
+    /// Room for the wide table's manifest parts in its metadata cache.
+    const WIDE_METADATA_CACHE_BYTES: u64 = 1 << 30;
+    /// Statements the repeated-statement tests run on one handle.
+    const REPEATED_STATEMENTS: usize = 4;
+    /// A plan of a filter on one text column of the wide table, which reads the statistics of
+    /// every section.
+    const WIDE_TEXT_FILTER: &str = "EXPLAIN SELECT t0 FROM supertable WHERE t7 = 'c7-v5'";
+
+    /// A wide table on local storage whose decoded statistics count against its budget, with its
+    /// directories.
+    struct WideTable {
+        table: Supertable,
+        budget: &'static HeapBudget,
+        _dirs: (TempDir, TempDir, TempDir),
+    }
+
+    /// The wide table, one commit (so one part and one section) per section, every column with
+    /// values of its own per commit, its statistics counted against a budget of `budget` bytes in a
+    /// process with memory to spare.
+    fn wide_table(budget: u64) -> WideTable {
+        let budget = HeapBudget::with_budget(Some(budget));
+        budget.set_short_of_memory(false);
+        let dir = TempDir::new().expect("tempdir");
+        let cache_dir = TempDir::new().expect("cache dir");
+        let metadata_dir = TempDir::new().expect("metadata dir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
+        let store: Arc<DiskCacheStore> = default_disk_cache(Arc::clone(&storage), cache_dir.path());
+        store.use_heap_budget(budget);
+        let metadata = MetadataDiskCache::new(
+            metadata_dir.path().to_path_buf(),
+            WIDE_METADATA_CACHE_BYTES,
+            Some(Arc::clone(&store)),
+        )
+        .expect("metadata cache");
+        let mut fields = vec![Field::new("k", DataType::Int64, false)];
+        fields.extend(
+            (0..WIDE_TEXT_COLUMNS).map(|c| Field::new(format!("t{c}"), DataType::LargeUtf8, true)),
+        );
+        fields.extend(
+            (0..WIDE_INT_COLUMNS).map(|c| Field::new(format!("i{c}"), DataType::Int64, true)),
+        );
+        let schema = Arc::new(Schema::new(fields));
+        let options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("options")
+            .with_storage(storage)
+            .with_disk_cache(store)
+            .with_metadata_disk_cache(metadata)
+            .with_target_superfiles_per_part(WIDE_SUPERFILES_PER_PART);
+        let table = Supertable::create(options).expect("create");
+        for commit in 0..WIDE_SECTIONS {
+            let first = (commit * WIDE_ROWS_PER_COMMIT) as i64;
+            let keys: Vec<i64> = (first..first + WIDE_ROWS_PER_COMMIT as i64).collect();
+            let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(keys.clone()))];
+            columns.extend((0..WIDE_TEXT_COLUMNS).map(|c| {
+                Arc::new(LargeStringArray::from(
+                    keys.iter()
+                        .map(|k| format!("c{c}-v{k}"))
+                        .collect::<Vec<_>>(),
+                )) as ArrayRef
+            }));
+            columns.extend((0..WIDE_INT_COLUMNS).map(|c| {
+                Arc::new(Int64Array::from(
+                    keys.iter().map(|k| k * c as i64).collect::<Vec<_>>(),
+                )) as ArrayRef
+            }));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch");
+            let mut writer = table.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        }
+        WideTable {
+            table,
+            budget,
+            _dirs: (dir, cache_dir, metadata_dir),
+        }
+    }
+
+    /// Every summaries section the table's superfiles read through its caches, once each: not
+    /// one the writer kept from its own commit, which counts against another budget.
+    fn sections_of(table: &Supertable) -> Vec<Arc<SummariesSection>> {
+        let manifest = table.manifest_snapshot();
+        let entries = Runtime::new()
+            .expect("runtime")
+            .block_on(manifest.get_all_superfiles_loaded())
+            .expect("entries");
+        let mut sections: Vec<Arc<SummariesSection>> = Vec::new();
+        for entry in entries {
+            if let ScalarStats::Section { section, .. } = &entry.scalar_stats
+                && !section.holds_bytes()
+                && !sections.iter().any(|seen| Arc::ptr_eq(seen, section))
+            {
+                sections.push(Arc::clone(section));
+            }
+        }
+        sections
+    }
+
+    /// Every group kept across `sections`, and every group a statement or reader holds.
+    fn kept_and_held(sections: &[Arc<SummariesSection>]) -> (usize, usize) {
+        sections.iter().fold((0, 0), |(kept, held), section| {
+            (kept + section.kept_groups(), held + section.held_groups())
+        })
+    }
+
+    /// Group decodes across `sections` so far.
+    fn decodes(sections: &[Arc<SummariesSection>]) -> usize {
+        sections.iter().map(|section| section.group_decodes()).sum()
+    }
+
+    /// Float columns of the table of one part ([`float_part_table`]).
+    const PART_FLOAT_COLUMNS: usize = 8;
+    /// Superfiles per part of that table.
+    const PART_FILES: usize = 8;
+    /// Its parts: the writer keeps the last one's section, so the ones before it are read through
+    /// the caches.
+    const FLOAT_PARTS: usize = 2;
+    /// A query whose filter reads no float column's statistics and no statistics answer, so it
+    /// scans every file, and only deriving the files' footers reads the float bounds.
+    const KEY_FILTER: &str = "SELECT SUM(f0) FROM supertable WHERE k % 3 >= 0";
+
+    /// A table of [`FLOAT_PARTS`] parts of [`PART_FILES`] superfiles each, with a key and
+    /// [`PART_FLOAT_COLUMNS`] float columns, its statistics charged to a roomy budget.
+    fn float_part_table() -> WideTable {
+        let budget = HeapBudget::with_budget(Some(WIDE_ROOMY_BUDGET_BYTES));
+        budget.set_short_of_memory(false);
+        let dir = TempDir::new().expect("tempdir");
+        let cache_dir = TempDir::new().expect("cache dir");
+        let metadata_dir = TempDir::new().expect("metadata dir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
+        let store: Arc<DiskCacheStore> = default_disk_cache(Arc::clone(&storage), cache_dir.path());
+        store.use_heap_budget(budget);
+        let metadata = MetadataDiskCache::new(
+            metadata_dir.path().to_path_buf(),
+            WIDE_METADATA_CACHE_BYTES,
+            Some(Arc::clone(&store)),
+        )
+        .expect("metadata cache");
+        let mut fields = vec![Field::new("k", DataType::Int64, false)];
+        fields.extend(
+            (0..PART_FLOAT_COLUMNS).map(|c| Field::new(format!("f{c}"), DataType::Float64, true)),
+        );
+        let schema = Arc::new(Schema::new(fields));
+        let options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("options")
+            .with_storage(storage)
+            .with_disk_cache(store)
+            .with_metadata_disk_cache(metadata)
+            .with_target_superfiles_per_part(PART_FILES as u64);
+        let table = Supertable::create(options).expect("create");
+        for commit in 0..PART_FILES * FLOAT_PARTS {
+            let first = (commit * WIDE_ROWS_PER_COMMIT) as i64;
+            let keys: Vec<i64> = (first..first + WIDE_ROWS_PER_COMMIT as i64).collect();
+            let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(keys.clone()))];
+            columns.extend((0..PART_FLOAT_COLUMNS).map(|c| {
+                Arc::new(Float64Array::from(
+                    keys.iter()
+                        .map(|&k| k as f64 + c as f64)
+                        .collect::<Vec<_>>(),
+                )) as ArrayRef
+            }));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch");
+            let mut writer = table.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        }
+        WideTable {
+            table,
+            budget,
+            _dirs: (dir, cache_dir, metadata_dir),
+        }
+    }
+
+    /// Past the group line no group is kept, so a file's footer, which reads the bounds of every
+    /// float column, would decode the part's float group once per column. The derive holds the
+    /// group, so each file decodes it at most once, whatever the column count.
+    #[test]
+    fn past_the_group_line_a_footer_decodes_its_parts_float_group_once() {
+        let parts = float_part_table();
+        let sections = sections_of(&parts.table);
+        assert!(!sections.is_empty(), "parts read through the caches");
+        parts.budget.set_past_group_line(true);
+        let before: Vec<usize> = sections.iter().map(|s| s.group_decodes()).collect();
+        let batches = parts
+            .table
+            .reader()
+            .expect("reader")
+            .query_sql(KEY_FILTER)
+            .expect("query");
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        for (section, before) in sections.iter().zip(before) {
+            // The float group once per file, and the key's group for the filter.
+            let decoded = section.group_decodes() - before;
+            assert!(decoded > 0, "the footers read the float bounds");
+            assert!(
+                decoded <= PART_FILES * 2,
+                "{decoded} decodes for {PART_FILES} files of {PART_FLOAT_COLUMNS} float columns"
+            );
+        }
+        assert_eq!(
+            kept_and_held(&sections),
+            (0, 0),
+            "nothing kept or held after"
+        );
+    }
+
+    /// The groups each of [`REPEATED_STATEMENTS`] runs of `sql` on one handle of `wide` decodes,
+    /// asserting no statement holds a group past its end.
+    fn decodes_per_statement(wide: &WideTable, sql: &str) -> Vec<usize> {
+        let reader = wide.table.reader().expect("reader");
+        let sections = sections_of(&wide.table);
+        assert!(!sections.is_empty(), "sections read through the caches");
+        (0..REPEATED_STATEMENTS)
+            .map(|_| {
+                let before = decodes(&sections);
+                reader.query_sql(sql).expect("plans");
+                assert_eq!(
+                    kept_and_held(&sections).1,
+                    0,
+                    "no group is held between statements"
+                );
+                decodes(&sections) - before
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_range_aggregate_reads_no_statistics_of_a_part_the_range_misses() {
+        // One file per part, and `SUM(i1) WHERE _id BETWEEN` the first file's ids covers that file
+        // and misses the others.
+        //  - The id bounds classify a file, so no part's statistics are read to classify it.
+        //  - A part the range misses is skipped, so its `i1` groups are not read either.
+        // This test pins that only the covered part's groups are decoded.
+        let wide = wide_table(WIDE_ROOMY_BUDGET_BYTES);
+        let manifest = wide.table.manifest_snapshot();
+        let entries = Runtime::new()
+            .expect("runtime")
+            .block_on(manifest.get_all_superfiles_loaded())
+            .expect("entries");
+        let first = entries
+            .iter()
+            .min_by_key(|entry| entry.id_min)
+            .expect("a file");
+        let ScalarStats::Section {
+            section: covered, ..
+        } = &first.scalar_stats
+        else {
+            panic!("the file's statistics are in a section");
+        };
+        let sections = sections_of(&wide.table);
+        assert!(
+            sections.len() > 1 && sections.iter().any(|s| Arc::ptr_eq(s, covered)),
+            "the covered part and others are read through the caches"
+        );
+        let before: Vec<usize> = sections.iter().map(|s| s.group_decodes()).collect();
+        let sql = format!(
+            "SELECT SUM(i1) FROM supertable \
+             WHERE _id BETWEEN CAST('{}' AS DECIMAL(38, 0)) AND CAST('{}' AS DECIMAL(38, 0))",
+            first.id_min, first.id_max
+        );
+        wide.table
+            .reader()
+            .expect("reader")
+            .query_sql(&sql)
+            .expect("answers");
+        for (section, before) in sections.iter().zip(before) {
+            let decoded = section.group_decodes() - before;
+            match Arc::ptr_eq(section, covered) {
+                true => assert!(decoded > 0, "the covered part is read"),
+                false => assert_eq!(decoded, 0, "a part the range misses is not read"),
+            }
+        }
+    }
+
+    /// With memory to spare, a handle's statements keep every group they read, so only the first
+    /// decodes, whatever the budget: one no group fits in decodes as one they all fit in.
+    #[test]
+    fn with_memory_to_spare_only_a_handles_first_statement_decodes_whatever_the_budget() {
+        let roomy = wide_table(WIDE_ROOMY_BUDGET_BYTES);
+        let tiny = wide_table(WIDE_TINY_BUDGET_BYTES);
+        let decoded = decodes_per_statement(&roomy, WIDE_TEXT_FILTER);
+        assert!(decoded[0] > 0, "the first statement reads the statistics");
+        assert!(
+            decoded[1..].iter().all(|&n| n == 0),
+            "later statements decode nothing: {decoded:?}"
+        );
+        assert_eq!(decodes_per_statement(&tiny, WIDE_TEXT_FILTER), decoded);
+        assert!(
+            kept_and_held(&sections_of(&tiny.table)).0 > 0,
+            "kept past the budget"
+        );
+    }
+
+    /// Past the group line, a statement keeps none of the groups it reads and holds none after
+    /// it ends. With no room for runs either, each statement decodes them again; with room, it
+    /// keeps the read column's runs and the next statement decodes nothing, back under the line
+    /// too.
+    #[test]
+    fn past_the_group_line_a_statement_keeps_no_group_it_reads() {
+        let wide = wide_table(WIDE_ROOMY_BUDGET_BYTES);
+        wide.budget.set_past_run_line(true);
+        let reader = wide.table.reader().expect("reader");
+        let sections = sections_of(&wide.table);
+        reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
+        assert_eq!(kept_and_held(&sections), (0, 0), "keeps none");
+        let before = decodes(&sections);
+        assert!(before > 0, "it decoded them");
+        reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
+        assert!(
+            decodes(&sections) > before,
+            "so the next statement decodes them"
+        );
+        assert_eq!(kept_and_held(&sections), (0, 0), "and keeps none");
+
+        wide.budget.set_past_run_line(false);
+        wide.budget.set_past_group_line(true);
+        reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
+        assert_eq!(kept_and_held(&sections), (0, 0), "keeps no group");
+        let before = decodes(&sections);
+        reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
+        assert_eq!(
+            decodes(&sections),
+            before,
+            "the column's runs are kept, so the next statement decodes nothing"
+        );
+
+        wide.budget.set_past_group_line(false);
+        reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
+        assert_eq!(decodes(&sections), before, "nor under the line");
     }
 }

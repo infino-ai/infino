@@ -54,6 +54,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     future::Future,
+    mem,
     ops::Range,
     slice,
     sync::{Arc, Mutex, PoisonError, atomic},
@@ -147,8 +148,9 @@ use crate::{
         error::QueryError,
         handle::WeakReader,
         manifest::{
-            ColumnStats, ManifestSnapshot, add_sum_arrays, hll::HllSketch, list::ScalarValueCounts,
-            load_section_groups, load_section_groups_blocking, term_index::postings_of,
+            ColumnStats, ManifestSnapshot, ScalarStats, SectionWalkHold, add_sum_arrays,
+            hll::HllSketch, list::ScalarValueCounts, term_index::postings_of, warm_section_groups,
+            warm_section_groups_blocking,
         },
         query::{
             SuperfileHit,
@@ -178,7 +180,7 @@ use crate::{
                 memos_from_plan_locations_except, plan_locations_for,
             },
             group_counts::GroupCounts,
-            nan_bounds::without_nan_blind_bounds,
+            nan_bounds::{float_columns, without_nan_blind_bounds},
             prune::{PruneLeaf, select_superfiles},
             range_counts::{RangeBucket, RangeCounts},
             read_ahead::{ReadAhead, ScanReadAhead},
@@ -402,11 +404,26 @@ fn scan_footer_of(
     Ok(if !statistics {
         parquet_meta
     } else if entry.scalar_stats.is_unavailable() {
+        // Derived here, not kept on the reader: a group that could not be
+        // read gives no bounds.
         without_nan_blind_bounds(parquet_meta, bounds)?
     } else {
-        reader.scan_footer(parquet_meta, |indexed| {
-            without_nan_blind_bounds(indexed, bounds)
-        })?
+        reader.scan_footer(
+            parquet_meta,
+            |indexed| {
+                // Held for the derive, which reads every float column's bounds: past the group
+                // line no group is kept, and each read would decode the part's groups again.
+                let _held = match &entry.scalar_stats {
+                    ScalarStats::Section { section, .. } => {
+                        Some(section.hold_groups_of(&float_columns(&indexed)))
+                    }
+                    _ => None,
+                };
+                without_nan_blind_bounds(indexed, bounds)
+            },
+            // A group read while deriving that failed: the same.
+            || !entry.scalar_stats.is_unavailable(),
+        )?
     })
 }
 
@@ -1188,9 +1205,10 @@ impl SupertableProvider {
                 let stored = self.manifest.stored_schema();
                 let data_type = stored.field_with_name(column).ok()?.data_type();
                 // The counts are the heaviest statistics a section holds;
-                // the sum reads them in place, so they are read and decoded
-                // off the runtime's queue first, as a scan's are.
-                load_section_groups_blocking(entries, &[id]);
+                // the sum reads them in place a part at a time, so they are
+                // read and decoded off the runtime's queue first, as a
+                // scan's are.
+                warm_section_groups_blocking(entries, &[id]);
                 self.value_count_carry
                     .sum(id, data_type, entries)
                     .map(Arc::new)
@@ -1918,9 +1936,12 @@ impl SupertableProvider {
         self.manifest
             .complete_flat_superfiles()
             .is_some_and(|files| {
-                files
-                    .iter()
-                    .all(|entry| range_covers(entry, field, &data_type, lo, hi))
+                // A part's statistics groups at a time (see `SectionWalkHold`).
+                let mut walk = SectionWalkHold::default();
+                files.iter().all(|entry| {
+                    walk.enter(entry, &[field]);
+                    range_covers(entry, field, &data_type, lo, hi)
+                })
             })
     }
 
@@ -4105,16 +4126,55 @@ impl SupertableProvider {
             }
         };
         let id_column = self.manifest.options.id_column.as_str();
-        let column_statistics = self
+        // The columns whose statistics are folded across the superfiles.
+        // Every statistic is value-derived, so each is only true while it
+        // describes the type the table reads the column as today. After a
+        // retype the recorded bounds are the old type's and do not survive
+        // the cast (a string column holding "7" and "10" records min "10",
+        // max "7"), and a sum or null count is no better. Report nothing
+        // rather than something false; the scan derives the answer from the
+        // data, and compaction re-derives the statistics in the new type
+        // when it rewrites the file.
+        let folded: Vec<Option<FieldId>> = self
             .schema
             .fields()
             .iter()
             .map(|field| {
                 let name = field.name().as_str();
-                if !wanted(name) {
-                    return ColumnStatistics::new_unknown();
+                if !wanted(name) || name == id_column {
+                    return None;
                 }
-                if name == id_column {
+                let column = self.manifest.field_id(name)?;
+                let guard = ColumnTypeGuard::new(&self.manifest, column);
+                let stale = guard.aggregates_mix_types()
+                    || entries.iter().any(|entry| guard.stats_are_stale(entry));
+                (!stale).then_some(column)
+            })
+            .collect();
+        let columns: Vec<FieldId> = folded.iter().flatten().copied().collect();
+        let mut folds: Vec<ColumnFold> = folded.iter().map(|_| ColumnFold::default()).collect();
+        if !columns.is_empty() {
+            // Superfile by superfile, a part's statistics groups at a time:
+            // a wide table's groups over every part would not fit at once.
+            let mut walk = SectionWalkHold::default();
+            for entry in entries {
+                walk.enter(entry, &columns);
+                for (fold, column) in folds.iter_mut().zip(&folded) {
+                    if let Some(column) = column {
+                        fold.add(entry.scalar_stats.column(*column));
+                    }
+                }
+            }
+        }
+        let column_statistics = self
+            .schema
+            .fields()
+            .iter()
+            .zip(folds)
+            .zip(&folded)
+            .map(|((field, fold), column)| {
+                let name = field.name().as_str();
+                if wanted(name) && name == id_column {
                     // `_id` is engine-injected: non-null and unique by
                     // construction, range tracked in the manifest.
                     let mut stats = ColumnStatistics::new_unknown();
@@ -4127,46 +4187,30 @@ impl SupertableProvider {
                     return stats;
                 }
                 let mut stats = ColumnStatistics::new_unknown();
-                let Some(column) = self.manifest.field_id(name) else {
-                    return stats;
-                };
-                // Every statistic below is value-derived, so each is only
-                // true while it describes the type the table reads the
-                // column as today. After a retype the recorded bounds are
-                // the old type's and do not survive the cast — a string
-                // column holding "7" and "10" records min "10", max "7" —
-                // and a sum or null count is no better. Report nothing
-                // rather than something false; the scan derives the answer
-                // from the data, and compaction re-derives the statistics
-                // in the new type when it rewrites the file.
-                let guard = ColumnTypeGuard::new(&self.manifest, column);
-                if guard.aggregates_mix_types() || entries.iter().any(|e| guard.stats_are_stale(e))
-                {
+                if column.is_none() {
                     return stats;
                 }
-                // One read of the column's statistics per superfile; the
-                // four folds below share it.
-                let reads = read_column(entries, column);
+                let folded = fold.finish();
                 // A range covering the column type's whole domain is
-                // withheld rather than reported — see `spans_full_domain`.
-                if let Some((min, max)) = scalar_min_max(&reads)
+                // withheld rather than reported (see `spans_full_domain`).
+                if let Some((min, max)) = folded.min_max
                     && !spans_full_domain(&min, &max)
                 {
                     stats.min_value = wrap(min);
                     stats.max_value = wrap(max);
                 }
-                if let Some(nulls) = scalar_null_count(&reads) {
+                if let Some(nulls) = folded.null_count {
                     stats.null_count = if clean {
                         Precision::Exact(nulls as usize)
                     } else {
                         Precision::Inexact(nulls as usize)
                     };
                 }
-                if let Some(sum) = scalar_sum(&reads) {
+                if let Some(sum) = folded.sum {
                     stats.sum_value = wrap(sum);
                 }
-                if let Some(distinct) = scalar_distinct(&reads) {
-                    // A sketch estimate — never exact.
+                if let Some(distinct) = folded.distinct {
+                    // A sketch estimate, never exact.
                     stats.distinct_count = Precision::Inexact(distinct);
                 }
                 stats
@@ -4192,105 +4236,213 @@ fn id_min_max(entries: &[Arc<SuperfileEntry>]) -> Option<(ScalarValue, ScalarVal
     ))
 }
 
-/// One column's statistics across `entries`, read once per superfile:
-/// what the folds below share, so a column costs one read per superfile
-/// however many statistics the planner asks for. `None` where a
-/// superfile carries nothing for the column.
-pub(crate) fn read_column(
-    entries: &[Arc<SuperfileEntry>],
-    column: FieldId,
-) -> Vec<Option<ColumnStats<'_>>> {
+/// A fold across superfiles every one must contribute to: unknown once one
+/// cannot.
+#[derive(Default)]
+enum Every<T> {
+    /// No superfile yet.
+    #[default]
+    Nothing,
+    /// What every superfile so far contributed.
+    Folded(T),
+    /// A superfile had nothing to contribute, or the fold failed.
+    Unknown,
+}
+
+impl<T> Every<T> {
+    /// Fold in `part`, one superfile's, with `merge`; once unknown, `part`
+    /// is not taken.
+    fn add(&mut self, part: impl FnOnce() -> Option<T>, merge: impl FnOnce(T, T) -> Option<T>) {
+        let folded = match mem::replace(self, Self::Unknown) {
+            Self::Unknown => None,
+            Self::Nothing => part(),
+            Self::Folded(acc) => part().and_then(|part| merge(acc, part)),
+        };
+        *self = folded.map_or(Self::Unknown, Self::Folded);
+    }
+
+    /// What every superfile contributed, `None` with none or with one
+    /// that could not.
+    fn folded(self) -> Option<T> {
+        match self {
+            Self::Folded(folded) => Some(folded),
+            Self::Nothing | Self::Unknown => None,
+        }
+    }
+}
+
+/// One column's statistics folded across superfiles a superfile at a time,
+/// so a fold holds no superfile's statistics past its own turn.
+#[derive(Default)]
+struct ColumnFold {
+    min_max: Every<(ScalarValue, ScalarValue)>,
+    null_count: Every<u64>,
+    sum: Every<ArrayRef>,
+    distinct: DistinctFold,
+}
+
+/// A [`ColumnFold`]'s answers.
+struct FoldedColumn {
+    /// The column's range; `None` unless every superfile carries one with
+    /// no null bound.
+    min_max: Option<(ScalarValue, ScalarValue)>,
+    /// The total null count; `None` unless every superfile carries one.
+    null_count: Option<u64>,
+    /// The exact sum; `None` unless every superfile carries one and it does
+    /// not overflow.
+    sum: Option<ScalarValue>,
+    /// The distinct-count estimate (see [`DistinctFold`]).
+    distinct: Option<usize>,
+}
+
+impl ColumnFold {
+    /// Fold in one superfile's statistics of the column, `None` where it
+    /// carries none.
+    fn add(&mut self, stats: Option<ColumnStats<'_>>) {
+        let Some(stats) = stats else {
+            self.min_max = Every::Unknown;
+            self.null_count = Every::Unknown;
+            self.sum = Every::Unknown;
+            self.distinct.add(None);
+            return;
+        };
+        let bounds = || {
+            stats
+                .min_max_values()
+                .filter(|(min, max)| !min.is_null() && !max.is_null())
+        };
+        self.min_max.add(bounds, |(cur_min, cur_max), (min, max)| {
+            let min = match min.partial_cmp(&cur_min)? {
+                cmp::Ordering::Less => min,
+                _ => cur_min,
+            };
+            let max = match max.partial_cmp(&cur_max)? {
+                cmp::Ordering::Greater => max,
+                _ => cur_max,
+            };
+            Some((min, max))
+        });
+        self.null_count.add(|| stats.null_count(), u64::checked_add);
+        self.sum
+            .add(|| stats.sum(), |total, part| add_sum_arrays(&total, &part));
+        self.distinct.add(Some(&stats));
+    }
+
+    /// The folded statistics.
+    fn finish(self) -> FoldedColumn {
+        FoldedColumn {
+            min_max: self.min_max.folded(),
+            // No superfile has no nulls.
+            null_count: match self.null_count {
+                Every::Nothing => Some(0),
+                other => other.folded(),
+            },
+            sum: self
+                .sum
+                .folded()
+                .and_then(|sum| ScalarValue::try_from_array(&sum, 0).ok()),
+            distinct: self.distinct.finish(),
+        }
+    }
+}
+
+/// An HLL distinct-count estimate folded across superfiles one at a time;
+/// `None` unless every one carries a sketch, an exact value table (a column
+/// counted exactly carries no sketch; its table's values are sketched in
+/// its place, hashed as the column sketch hashes them) or no value at all.
+/// Sketch unions are exact, so the merged estimate has single-sketch
+/// accuracy. A column null throughout every superfile has no distinct
+/// value: zero, not unknown.
+#[derive(Default)]
+pub(crate) struct DistinctFold {
+    merged: Every<HllSketch>,
+    null_throughout: bool,
+}
+
+impl DistinctFold {
+    /// Fold in one superfile's statistics of the column, `None` where it
+    /// carries none.
+    pub(crate) fn add(&mut self, stats: Option<&ColumnStats<'_>>) {
+        let merge = |mut acc: HllSketch, sketch: HllSketch| {
+            acc.merge(&sketch);
+            Some(acc)
+        };
+        // Once unknown, no further sketch is taken: a value table's sketch
+        // is built and kept with its group.
+        if matches!(self.merged, Every::Unknown) {
+            return;
+        }
+        let Some(stats) = stats else {
+            self.merged = Every::Unknown;
+            return;
+        };
+        match stats.sketch() {
+            Some(bytes) => self.merged.add(|| HllSketch::from_bytes(bytes), merge),
+            None => match stats.values_sketch() {
+                Some(sketch) => self.merged.add(|| Some(sketch), merge),
+                // Null throughout the superfile: nothing to add to the
+                // estimate.
+                None if stats.all_null() => self.null_throughout = true,
+                None => self.merged = Every::Unknown,
+            },
+        }
+    }
+
+    /// The estimate.
+    pub(crate) fn finish(self) -> Option<usize> {
+        match self.merged {
+            Every::Folded(sketch) => Some(sketch.estimate().round() as usize),
+            Every::Nothing if self.null_throughout => Some(0),
+            Every::Nothing | Every::Unknown => None,
+        }
+    }
+}
+
+/// [`DistinctFold`] over one column's statistics, read for each superfile.
+#[cfg(test)]
+fn scalar_distinct(reads: &[Option<ColumnStats<'_>>]) -> Option<usize> {
+    let mut fold = DistinctFold::default();
+    for stats in reads {
+        fold.add(stats.as_ref());
+    }
+    fold.finish()
+}
+
+/// [`ColumnFold`] over one column's statistics, read for each superfile.
+#[cfg(test)]
+fn fold_reads(reads: &[Option<ColumnStats<'_>>]) -> FoldedColumn {
+    let mut fold = ColumnFold::default();
+    for stats in reads {
+        fold.add(stats.clone());
+    }
+    fold.finish()
+}
+
+/// The folded null count of `reads`.
+#[cfg(test)]
+fn scalar_null_count(reads: &[Option<ColumnStats<'_>>]) -> Option<u64> {
+    fold_reads(reads).null_count
+}
+
+/// The folded sum of `reads`.
+#[cfg(test)]
+fn scalar_sum(reads: &[Option<ColumnStats<'_>>]) -> Option<ScalarValue> {
+    fold_reads(reads).sum
+}
+
+/// The folded range of `reads`.
+#[cfg(test)]
+fn scalar_min_max(reads: &[Option<ColumnStats<'_>>]) -> Option<(ScalarValue, ScalarValue)> {
+    fold_reads(reads).min_max
+}
+
+/// One column's statistics across `entries`, one read per superfile.
+#[cfg(test)]
+fn read_column(entries: &[Arc<SuperfileEntry>], column: FieldId) -> Vec<Option<ColumnStats<'_>>> {
     entries
         .iter()
         .map(|entry| entry.scalar_stats.column(column))
         .collect()
-}
-
-/// Total null count across the superfiles read; `None` unless every one
-/// carries the stat (a missing side makes the total unknowable).
-fn scalar_null_count(reads: &[Option<ColumnStats<'_>>]) -> Option<u64> {
-    reads.iter().try_fold(0u64, |acc, stats| {
-        acc.checked_add(stats.as_ref()?.null_count()?)
-    })
-}
-
-/// Exact sum across the superfiles read; `None` unless every one carries
-/// it and the fold doesn't overflow.
-fn scalar_sum(reads: &[Option<ColumnStats<'_>>]) -> Option<ScalarValue> {
-    let mut acc: Option<ArrayRef> = None;
-    for stats in reads {
-        let part = stats.as_ref()?.sum()?;
-        acc = Some(match acc {
-            None => part,
-            Some(total) => add_sum_arrays(&total, &part)?,
-        });
-    }
-    ScalarValue::try_from_array(&acc?, 0).ok()
-}
-
-/// HLL distinct-count estimate across the superfiles read; `None` unless
-/// every one carries a sketch, an exact value table (a column counted
-/// exactly carries no sketch; its table's values are sketched in its
-/// place, hashed as the column sketch hashes them) or no value at all.
-/// Sketch unions are exact, so the merged estimate has single-sketch
-/// accuracy. A column null throughout every superfile has no distinct
-/// value: zero, not unknown.
-pub(crate) fn scalar_distinct(reads: &[Option<ColumnStats<'_>>]) -> Option<usize> {
-    let mut merged: Option<HllSketch> = None;
-    let mut null_throughout = false;
-    for stats in reads {
-        let stats = stats.as_ref()?;
-        let sketch = match stats.sketch() {
-            Some(bytes) => HllSketch::from_bytes(bytes)?,
-            None => match stats.values_sketch() {
-                Some(sketch) => sketch,
-                // Null throughout the superfile: nothing to add to the
-                // estimate.
-                None if stats.all_null() => {
-                    null_throughout = true;
-                    continue;
-                }
-                None => return None,
-            },
-        };
-        merged = Some(match merged {
-            None => sketch,
-            Some(mut acc) => {
-                acc.merge(&sketch);
-                acc
-            }
-        });
-    }
-    match merged {
-        Some(sketch) => Some(sketch.estimate().round() as usize),
-        None if null_throughout => Some(0),
-        None => None,
-    }
-}
-
-fn scalar_min_max(reads: &[Option<ColumnStats<'_>>]) -> Option<(ScalarValue, ScalarValue)> {
-    let mut acc: Option<(ScalarValue, ScalarValue)> = None;
-    for stats in reads {
-        let (min, max) = stats.as_ref()?.min_max_values()?;
-        if min.is_null() || max.is_null() {
-            return None;
-        }
-        acc = match acc {
-            None => Some((min, max)),
-            Some((cur_min, cur_max)) => {
-                let new_min = match min.partial_cmp(&cur_min)? {
-                    cmp::Ordering::Less => min,
-                    _ => cur_min,
-                };
-                let new_max = match max.partial_cmp(&cur_max)? {
-                    cmp::Ordering::Greater => max,
-                    _ => cur_max,
-                };
-                Some((new_min, new_max))
-            }
-        };
-    }
-    acc
 }
 
 /// Whether `[min, max]` covers the column type's entire domain, the one
@@ -5161,8 +5313,10 @@ impl TableProvider for SupertableProvider {
         self.prefetch_tombstones(&survivor_entries, now).await;
 
         // The projected columns' statistics, read and decoded off the
-        // runtime, before the scan node's statistics read them in place
-        // below. No projection reads every column.
+        // runtime and kept while memory allows, before the scan node's
+        // statistics read them in place below a part at a time. Nothing is
+        // held: past the group line the reads below decode as they go. No
+        // projection reads every column.
         let statistics_columns: Vec<FieldId> = match projection {
             Some(indices) => indices
                 .iter()
@@ -5176,7 +5330,7 @@ impl TableProvider for SupertableProvider {
                 .filter_map(|field| self.manifest.field_id(field.name()))
                 .collect(),
         };
-        load_section_groups(&survivor_entries, &statistics_columns).await;
+        warm_section_groups(&survivor_entries, &statistics_columns).await;
 
         // A counting scan reads no row where a range index counts it (see
         // `range_count_exec`).
@@ -6203,8 +6357,11 @@ impl DeferredOpens {
             resident,
         )
         .await?;
+        // Derived in the slot too: a derive decodes the part's float groups, so the slot caps the
+        // derives at once as it does the reads.
+        let footer = scan_footer_of(entry, &reader, Arc::clone(&indexed), self.statistics);
         drop(open_slot);
-        let footer = scan_footer_of(entry, &reader, Arc::clone(&indexed), self.statistics)?;
+        let footer = footer?;
         charge_footer(self.disk_cache.as_ref(), entry, &reader, &footer, || {
             indexed.memory_size() as u64
         });
