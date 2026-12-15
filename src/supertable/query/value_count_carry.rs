@@ -63,7 +63,9 @@ struct CarriedColumn {
     /// covers and handed to every statement until a superfile comes or goes:
     /// a statement asks for a column's counts each time it plans a filter on
     /// the column, and making them sorts and hashes every distinct value.
-    /// `None` until asked for after a change.
+    /// It holds the same values as `sum`, so it is bounded the same way, by
+    /// [`MAX_TABLE_VALUE_COUNTS`]; before it, each statement made and
+    /// dropped this copy instead. `None` until asked for after a change.
     counted: Option<Option<ScalarValueCounts>>,
 }
 

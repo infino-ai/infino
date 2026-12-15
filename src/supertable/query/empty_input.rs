@@ -316,6 +316,25 @@ mod tests {
         assert_eq!(rows(&one), 1, "a row a superfile holds is still found");
     }
 
+    /// A relation of one row with no table under it (`SELECT 1`, a scalar
+    /// subquery, a `VALUES` list) keeps its rows: DataFusion plans the one
+    /// row as a `PlaceholderRowExec`, never as the `EmptyExec` the rule
+    /// folds over, so a projection or limit over it is not planned away.
+    #[test]
+    fn a_relation_of_one_row_with_no_table_keeps_its_row() {
+        let conn = numbers();
+        for (sql, expected) in [
+            ("SELECT 1 AS one", 1),
+            ("SELECT 1 AS one LIMIT 1", 1),
+            ("SELECT * FROM (SELECT 1 AS one) WHERE one = 1", 1),
+            ("SELECT (SELECT MAX(n) FROM numbers) AS top", 1),
+            ("SELECT * FROM (VALUES (1), (2)) AS v(x) ORDER BY x", 2),
+        ] {
+            let answered = conn.query_sql(sql).expect("query");
+            assert_eq!(rows(&answered), expected, "{sql}");
+        }
+    }
+
     /// A table alias only renames the scan's columns, so a ruled-out filter
     /// through it still plans as no rows.
     #[test]
