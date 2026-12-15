@@ -929,6 +929,11 @@ impl Supertable {
         // The manifests are loaded now, so the attached disk cache's budget
         // can be checked against the real footprint (user + hidden index).
         handle.warn_if_cache_budget_below_footprint();
+        if role == TableRole::User
+            && let Some(storage) = options_arc.storage.as_ref()
+        {
+            warm_storage_connections(storage, &manifest);
+        }
         debug!(
             manifest_id = handle.inner.manifest.load().manifest_id,
             "opened supertable"
@@ -2432,6 +2437,53 @@ async fn open_companion(
     )?;
     // Boxed: opening a table opens its companions, so the future recurses.
     Box::pin(Supertable::open_with_role(opts, TableRole::Companion)).await
+}
+
+/// Connections a table's open readies to its object store, at most.
+///
+/// A query's first wave reads one range from each superfile it keeps, all at
+/// once, and each read on a connection the process has not opened yet pays a
+/// TCP and TLS handshake before its request: in a fresh process, a cold
+/// count's whole first wave. A connection opened by the open is in the
+/// client's idle pool when that wave starts. Enough for one range of each
+/// superfile of a table of a few dozen; a wider wave opens the rest itself.
+const OPEN_WARM_CONNECTIONS: usize = 64;
+
+/// Ready connections to `storage` for the queries that follow an open: a
+/// `HEAD` of each of the table's superfiles, up to [`OPEN_WARM_CONNECTIONS`],
+/// all at once, in the background, so the open does not wait for them. Each
+/// leaves its connection in the client's pool. Nothing for a local
+/// directory, which has no connections to ready; a `HEAD` that fails says
+/// nothing the first query will not find out itself, and is only logged.
+fn warm_storage_connections(storage: &Arc<dyn StorageProvider>, manifest: &ManifestSnapshot) {
+    let Some(entries) = manifest.complete_flat_superfiles() else {
+        return;
+    };
+    let keys: Vec<String> = entries
+        .iter()
+        .take(OPEN_WARM_CONNECTIONS)
+        .map(|entry| entry.storage_path())
+        .collect();
+    let Some(first) = keys.first() else {
+        return;
+    };
+    if storage.local_path(first).is_some() {
+        return;
+    }
+    let storage = Arc::clone(storage);
+    tokio::spawn(
+        async move {
+            let failed = join_all(keys.iter().map(|key| storage.head(key)))
+                .await
+                .into_iter()
+                .filter(Result::is_err)
+                .count();
+            if failed > 0 {
+                debug!(failed, "connection warm-up heads failed at open");
+            }
+        }
+        .in_current_span(),
+    );
 }
 
 /// Open every companion `manifest` records, concurrently. One that fails is

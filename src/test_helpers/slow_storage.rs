@@ -41,6 +41,8 @@ pub struct SlowStorage {
     inner: Arc<dyn StorageProvider>,
     delay: Duration,
     reads: AtomicUsize,
+    /// `HEAD`s asked of it so far: not reads, and not delayed.
+    heads: AtomicUsize,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
     /// Each read's start and finish, in order, by the object it read.
@@ -57,6 +59,7 @@ impl SlowStorage {
             inner,
             delay,
             reads: AtomicUsize::new(0),
+            heads: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
             read_log: Mutex::new(Vec::new()),
@@ -84,6 +87,11 @@ impl SlowStorage {
     /// Reads started so far, finished or not.
     pub fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
+    }
+
+    /// `HEAD`s asked so far.
+    pub fn heads(&self) -> usize {
+        self.heads.load(Ordering::SeqCst)
     }
 
     /// Reads started so far on an object whose path contains `fragment`.
@@ -219,6 +227,7 @@ impl Debug for SlowStorage {
 #[async_trait]
 impl StorageProvider for SlowStorage {
     async fn head(&self, uri: &str) -> Result<ObjectMeta, StorageError> {
+        self.heads.fetch_add(1, Ordering::SeqCst);
         self.inner.head(uri).await
     }
 
