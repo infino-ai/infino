@@ -84,7 +84,7 @@ use crate::{
             reader::{
                 self as fts_reader, BoolMode, ClauseLists, ContainsRows, FetchedTermMemo,
                 FtsReader, MatchWork, OrCursorSet, PreparedClauses, QueryDict, ScoringView,
-                TermPattern,
+                TermPattern, kept_ranges::KeptRangesHandle,
             },
             tokenize::{Phrase, Tokenizer},
             word_pattern::WordPattern,
@@ -1292,6 +1292,14 @@ impl SuperfileReader {
         }
         if let Some(vec) = &self.vec {
             vec.watch_loads(&listener);
+        }
+    }
+
+    /// Keep the postings and positions this file's full-text reads fetch in
+    /// `kept`, its table's kept ranges, and serve later reads from there.
+    pub(crate) fn keep_ranges_in(&self, kept: KeptRangesHandle) {
+        if let Some(fts) = &self.fts {
+            fts.keep_ranges_in(kept);
         }
     }
 

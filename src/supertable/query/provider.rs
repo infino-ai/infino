@@ -7395,6 +7395,7 @@ pub(crate) mod tests {
             fault_storage::{FaultOp, FaultStorage},
             fid, lazy_foreground_disk_cache,
             slow_storage::SlowStorage,
+            title_supertable_options,
         },
     };
 
@@ -11153,23 +11154,7 @@ pub(crate) mod tests {
         // This test pins the overlap: without it the postings wait for the page index. (A count
         // reads no column and so no page index: see the count test below.)
         let storage_dir = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
-        {
-            let table =
-                Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
-                    .expect("create");
-            let mut writer = table.writer().expect("writer");
-            let titles: Vec<String> = (0..OVERLAP_TEST_ROWS)
-                .map(|row| match row % 2 {
-                    0 => format!("beta w{row}"),
-                    _ => format!("alpha w{row}"),
-                })
-                .collect();
-            let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
-            writer.append(&build_title_batch(&titles)).expect("append");
-            writer.commit().expect("commit");
-        }
+        let storage = alpha_beta_storage(&storage_dir, default_supertable_options);
         let slow = SlowStorage::wrap(Arc::clone(&storage), SCAN_OPEN_READ_DELAY);
         let table = Supertable::open(
             default_supertable_options()
@@ -11190,6 +11175,73 @@ pub(crate) mod tests {
             2,
             "the page index and the postings are read at once"
         );
+    }
+
+    /// One file of OVERLAP_TEST_ROWS titles in `dir`, `beta w<row>` on even rows and `alpha
+    /// w<row>` on odd ones, written with `options`; the storage it is in.
+    fn alpha_beta_storage(
+        dir: &TempDir,
+        options: fn() -> SupertableOptions,
+    ) -> Arc<dyn StorageProvider> {
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let table =
+            Supertable::create(options().with_storage(Arc::clone(&storage))).expect("create");
+        let mut writer = table.writer().expect("writer");
+        let titles: Vec<String> = (0..OVERLAP_TEST_ROWS)
+            .map(|row| match row % 2 {
+                0 => format!("beta w{row}"),
+                _ => format!("alpha w{row}"),
+            })
+            .collect();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        writer.append(&build_title_batch(&titles)).expect("append");
+        writer.commit().expect("commit");
+        storage
+    }
+
+    /// The test table's options with `title` recording positions, so a phrase reads them.
+    fn positioned_title_options() -> SupertableOptions {
+        title_supertable_options(FtsConfig::new("title").positions(true))
+    }
+
+    /// A query asked again on a table over storage with no disk cache reads none of the postings
+    /// or positions it read the first time.
+    #[test]
+    fn a_repeated_query_reads_no_postings_or_positions_again() {
+        // One file of alpha/beta titles with positions; a handle over storage that logs its reads;
+        // each query asked twice:
+        //  - a count of one word, a count of two words, a phrase count and a ranked search;
+        //  - the second asking reads nothing of the file and answers the same.
+        // This test pins the kept ranges: without them each asking fetches every term's postings
+        // (and a phrase's positions) again.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage = alpha_beta_storage(&storage_dir, positioned_title_options);
+        let slow = SlowStorage::wrap(Arc::clone(&storage), Duration::ZERO);
+        let table = Supertable::open(
+            positioned_title_options().with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>),
+        )
+        .expect("open");
+        let reader = table.reader().expect("reader");
+        let answer = |sql: &str| -> String {
+            let batches = reader.query_sql(sql).expect("sql");
+            pretty_format_batches(&batches).expect("format").to_string()
+        };
+        for sql in [
+            "SELECT count(*) FROM supertable WHERE text_match(title, 'beta')",
+            "SELECT count(*) FROM supertable WHERE text_match(title, 'beta w2', 'and')",
+            "SELECT count(*) FROM supertable WHERE text_match(title, '\"beta w4\"')",
+            "SELECT title, score FROM bm25_search('title', 'alpha', 10) ORDER BY score DESC, title",
+        ] {
+            let first = answer(sql);
+            let read_before = slow.reads_of(SUPERFILE_PATH_FRAGMENT);
+            assert_eq!(answer(sql), first, "{sql}: the same answer");
+            assert_eq!(
+                slow.reads_of(SUPERFILE_PATH_FRAGMENT),
+                read_before,
+                "{sql}: asked again, it reads nothing of the file"
+            );
+        }
     }
 
     /// A count every conjunct of which the index answers reads each file's postings and nothing

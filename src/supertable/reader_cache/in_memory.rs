@@ -39,7 +39,12 @@ use super::{
     kept_lazy::{KEPT_LAZY_MAX_BYTES, KeptLazyReaders},
 };
 use crate::{
-    memory::ConnectionMemoryBudget, superfile::SuperfileReader, supertable::manifest::SuperfileUri,
+    memory::ConnectionMemoryBudget,
+    superfile::{
+        SuperfileReader,
+        fts::reader::kept_ranges::{KEPT_RANGES_MAX_BYTES, KeptRanges, KeptRangesHandle},
+    },
+    supertable::manifest::SuperfileUri,
 };
 
 /// Per-URI entry. Holds the raw bytes alongside the parsed reader
@@ -77,6 +82,11 @@ pub struct InMemoryReaderCache {
     /// into it, and charged to the connection's memory budget once the
     /// table attached it (see [`KeptLazyReaders`]).
     kept_lazy: Arc<KeptLazyReaders>,
+    /// The postings and positions the kept readers fetched, by file and byte range: a kept reader
+    /// otherwise fetched each term's postings again for every query that asked for it. Bounded
+    /// apart from the readers, so keeping a range never drops a reader, and charged to the same
+    /// budget (see [`KeptRanges`]).
+    kept_ranges: Arc<KeptRanges>,
 }
 
 impl InMemoryReaderCache {
@@ -85,6 +95,7 @@ impl InMemoryReaderCache {
         Self {
             inner: RwLock::new(HashMap::new()),
             kept_lazy: Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES)),
+            kept_ranges: Arc::new(KeptRanges::new(KEPT_RANGES_MAX_BYTES)),
         }
     }
 
@@ -167,6 +178,7 @@ impl SuperfileReaderCache for InMemoryReaderCache {
             .expect("InMemoryReaderCache rwlock poisoned")
             .remove(uri);
         self.kept_lazy.remove(uri);
+        self.kept_ranges.forget(uri);
     }
 
     fn lazy(&self, uri: &SuperfileUri) -> Option<Arc<SuperfileReader>> {
@@ -174,16 +186,19 @@ impl SuperfileReaderCache for InMemoryReaderCache {
     }
 
     fn keep_lazy(&self, uri: SuperfileUri, reader: Arc<SuperfileReader>) -> Arc<SuperfileReader> {
-        self.kept_lazy.keep(uri, reader)
+        let kept = self.kept_lazy.keep(uri, reader);
+        kept.keep_ranges_in(KeptRangesHandle::new(Arc::clone(&self.kept_ranges), uri));
+        kept
     }
 
     fn attach_memory_budget(&self, budget: &Arc<ConnectionMemoryBudget>) {
         self.kept_lazy.attach(budget);
+        self.kept_ranges.attach(budget);
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     fn kept_lazy_bytes(&self) -> usize {
-        self.kept_lazy.bytes()
+        self.kept_lazy.bytes() + self.kept_ranges.bytes()
     }
 }
 
