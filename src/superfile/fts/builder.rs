@@ -2394,6 +2394,41 @@ impl FtsBuilder {
         self.add_row(column_id, local_doc_id, None)
     }
 
+    /// Record `n_docs` null values for `column_id` from `first_doc` on, as
+    /// [`Self::add_null_doc`] would one by one: an empty document touches
+    /// no term, so only the per-document lengths grow.
+    pub(crate) fn add_null_docs(
+        &mut self,
+        column_id: u32,
+        first_doc: u32,
+        n_docs: u32,
+    ) -> Result<(), BuildError> {
+        let col_idx = column_id as usize;
+        if col_idx >= self.columns.len() {
+            return Err(BuildError::FtsColumnTypeInvalid {
+                column: format!("(unregistered column_id {column_id})"),
+                actual: "n/a".to_string(),
+            });
+        }
+        if self.failed {
+            return Err(failed_builder());
+        }
+        let col = &mut self.columns[col_idx];
+        debug_assert_eq!(
+            first_doc as usize,
+            col.doc_lengths.len(),
+            "FtsBuilder::add_null_docs: doc ids must continue this column's"
+        );
+        let docs_now = first_doc.saturating_add(n_docs);
+        col.doc_lengths
+            .resize(docs_now as usize, stored_doc_length(0));
+        if self.lane_mode {
+            col.tokens.resize(docs_now as usize, 0);
+        }
+        self.n_docs = self.n_docs.max(docs_now);
+        Ok(())
+    }
+
     fn add_row(
         &mut self,
         column_id: u32,
@@ -5653,6 +5688,39 @@ mod tests {
             lanes_blob(N_DOCS, 3, 7, &text_of, vec![0..N_DOCS; 1], 0),
             single_blob(0, N_DOCS, &text_of)
         );
+    }
+
+    /// Null documents added in bulk build the blob one call per document
+    /// builds: the lengths and the document count are all an empty
+    /// document changes, on either side of indexed documents.
+    #[test]
+    fn null_docs_in_bulk_build_what_one_at_a_time_builds() {
+        const TEXT_DOCS: u32 = 5;
+        const NULL_DOCS: u32 = 7;
+        let built = |bulk: bool| {
+            let mut b = two_column_builder();
+            for d in 0..TEXT_DOCS {
+                b.add_doc(0, d, &format!("alpha t{d}")).expect("add pos");
+            }
+            let first = TEXT_DOCS;
+            if bulk {
+                b.add_null_docs(0, first, NULL_DOCS).expect("bulk nulls");
+                b.add_null_docs(1, 0, first + NULL_DOCS)
+                    .expect("bulk nulls");
+            } else {
+                for d in first..first + NULL_DOCS {
+                    b.add_null_doc(0, d).expect("null");
+                }
+                for d in 0..first + NULL_DOCS {
+                    b.add_null_doc(1, d).expect("null");
+                }
+            }
+            b.add_doc(0, first + NULL_DOCS, "alpha last")
+                .expect("add after nulls");
+            b.add_doc(1, first + NULL_DOCS, "beta").expect("add flat");
+            b.finish().expect("finish")
+        };
+        assert_eq!(built(true), built(false));
     }
 
     /// A lane with no budget to ask that outgrows its threshold fails the

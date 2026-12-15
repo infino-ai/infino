@@ -28,6 +28,7 @@ use crate::{
         manifest::SuperfileEntry,
         optimize::compact::{CompactionMerge, MergeInputs, SuperfileMerge},
         reindex::Repair,
+        schema::FieldId,
     },
 };
 
@@ -54,20 +55,36 @@ fn carry_body<'a>(
     // The body is copied verbatim, so every column it stores must already
     // be in the table's shape; a file that needs adapting goes through the
     // merge instead. A column it leaves out reads as null from the copy as
-    // from the original, unless it is a full-text column, whose postings a
-    // repair would have to build from text the file does not hold.
+    // from the original, unless it is a full-text column the file's index
+    // does not hold, whose postings a repair would have to build from text
+    // the file does not hold. One the index holds was null in every row
+    // (see `BuilderOptions::storing_only`): its postings carry.
     let fts_columns: HashSet<&str> = inputs
         .builder_options
         .fts_columns
         .iter()
         .map(|c| c.column.as_str())
         .collect();
+    let indexed: Vec<(String, Option<FieldId>)> = input
+        .reader
+        .fts()
+        .map(|fts| {
+            fts.fts_columns_config()
+                .map(|meta| (meta.name.clone(), meta.field_id))
+                .collect()
+        })
+        .unwrap_or_default();
+    let held = |id: FieldId| {
+        indexed
+            .iter()
+            .any(|(name, stamped)| inputs.legacy.resolve_stored(*stamped, name) == Some(id))
+    };
     let same_shape = input.adapter.as_ref().is_none_or(|map| {
         map.is_identity()
             || (map.stores_as_is()
                 && map
                     .absent_columns()
-                    .all(|r| !fts_columns.contains(r.name.as_str())))
+                    .all(|r| !fts_columns.contains(r.name.as_str()) || held(r.id)))
     });
     (carries_every_row && same_shape && input.reader.is_fully_resident())
         .then_some((&input.reader, entry))
@@ -158,7 +175,13 @@ fn repair_carrying_body_to(
         .iter()
         .map(|f| f.name().clone())
         .collect();
-    let opts = merge_builder_opts(&inputs, base)?.storing_only(&stored);
+    // Apply the source's physical shape while the base schema still has every
+    // full-text column: `storing_only` records the ones the body leaves out
+    // in `body_omits`, and `into_merge_source_shape` then removes those
+    // columns from the schema. The other order rebuilds `body_omits` after
+    // the merge shape dropped them, leaving a stored full-text column in
+    // neither place, which `SuperfileBuilder::new` refuses.
+    let opts = merge_builder_opts(&inputs, base.storing_only(&stored))?;
     let mut builder = SuperfileBuilder::new(match repair {
         Repair::Layout => opts,
         Repair::Terms => opts.reanalyze_stored_columns(),
@@ -238,7 +261,7 @@ fn reanalyze_to<W: Write>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use arrow_array::{LargeStringArray, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
@@ -262,6 +285,102 @@ mod tests {
     const VECTOR_ROWS: usize = 4;
     /// Rotation seed for the fixture's vector column.
     const VECTOR_ROT_SEED: u64 = 7;
+
+    /// Rows of the all-null full-text column fixture.
+    const NULL_COLUMN_ROWS: usize = 4;
+
+    /// A superfile whose full-text column `empty` is null in every row, in
+    /// the shape a current writer gives it (`stored_in_body` false: the body
+    /// leaves the column out) or the shape a file written before that has
+    /// (`true`: the body stores the all-null column). The base options are
+    /// the reindex job's: the table's columns, with only the column holding
+    /// a value populated.
+    fn all_null_fts_source(stored_in_body: bool) -> (Arc<SuperfileReader>, BuilderOptions) {
+        let schema = Arc::new(Schema::new(vec![
+            decimal128_id_field("doc_id"),
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("empty", DataType::LargeUtf8, true),
+        ]));
+        let fts = vec![FtsConfig::new("title"), FtsConfig::new("empty")];
+        let populated = HashSet::from([String::from("title")]);
+        let base = BuilderOptions::new(schema.clone(), "doc_id", fts.clone(), vec![])
+            .storing_only(&populated);
+        let source_opts = match stored_in_body {
+            true => BuilderOptions::new(schema.clone(), "doc_id", fts, vec![]),
+            false => base.clone(),
+        };
+        let mut builder = SuperfileBuilder::new(source_opts).expect("source builder");
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(decimal128_ids(
+                    (0..NULL_COLUMN_ROWS as u64).collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(vec!["hello"; NULL_COLUMN_ROWS])),
+                Arc::new(LargeStringArray::from(vec![None::<&str>; NULL_COLUMN_ROWS])),
+            ],
+        )
+        .expect("batch matches the schema");
+        builder.add_batch(&batch, &[]).expect("add");
+        let source = Arc::new(
+            SuperfileReader::open(Bytes::from(builder.finish().expect("finish")))
+                .expect("open the source"),
+        );
+        (source, base)
+    }
+
+    /// The manifest entry a carrying repair reads beside `source`.
+    fn entry_for(source: &SuperfileReader) -> Arc<SuperfileEntry> {
+        let id = Uuid::from_u128(1);
+        Arc::new(SuperfileEntry {
+            physical_schema: None,
+            superfile_id: id,
+            uri: SuperfileUri(id),
+            stem: None,
+            n_docs: source.n_docs(),
+            id_min: 0,
+            id_max: 0,
+            scalar_stats: ScalarStats::default(),
+            fts_summary: HashMap::new(),
+            vector_summary: HashMap::new(),
+            partition_key: Vec::new(),
+            partition_hint: None,
+            subsection_offsets: None,
+            birth_version: 0,
+            vector_layout: VectorLayout::Ivf,
+        })
+    }
+
+    /// A reindex keeps a full-text column that is null in every row: the
+    /// column stays in the index as an empty document per row, whether the
+    /// source body left it out or stored it, and under either repair.
+    #[test]
+    fn a_repair_keeps_an_all_null_full_text_column() {
+        for (stored_in_body, shape) in [(false, "left out"), (true, "stored")] {
+            let (source, base) = all_null_fts_source(stored_in_body);
+            let entry = entry_for(&source);
+            for repair in [Repair::Layout, Repair::Terms] {
+                let mut out = Vec::new();
+                repair_carrying_body_to(repair, &source, &entry, base.clone(), &mut out)
+                    .unwrap_or_else(|e| panic!("{shape} body, {repair:?}: {e}"));
+                let repaired =
+                    SuperfileReader::open(Bytes::from(out)).expect("open the repaired file");
+                assert_eq!(repaired.n_docs(), NULL_COLUMN_ROWS as u64);
+                let fts = repaired.fts().expect("the repaired full-text index");
+                assert_eq!(
+                    fts.column_doc_lengths("empty")
+                        .expect("the empty column stays indexed"),
+                    vec![0; NULL_COLUMN_ROWS],
+                    "{shape} body, {repair:?}"
+                );
+                assert_eq!(
+                    repaired.schema().field_with_name("empty").is_ok(),
+                    stored_in_body,
+                    "{shape} body, {repair:?}: the carried body keeps the source's shape"
+                );
+            }
+        }
+    }
 
     /// A carrying build reports the manifest's row count as its own, so
     /// the only number that can disagree is the file's. A manifest entry
@@ -294,24 +413,7 @@ mod tests {
             SuperfileReader::open(Bytes::from(b.finish().expect("finish"))).expect("open"),
         );
 
-        let id = Uuid::from_u128(1);
-        let honest = Arc::new(SuperfileEntry {
-            physical_schema: None,
-            superfile_id: id,
-            uri: SuperfileUri(id),
-            stem: None,
-            n_docs: source.n_docs(),
-            id_min: 0,
-            id_max: 0,
-            scalar_stats: ScalarStats::default(),
-            fts_summary: HashMap::new(),
-            vector_summary: HashMap::new(),
-            partition_key: Vec::new(),
-            partition_hint: None,
-            subsection_offsets: None,
-            birth_version: 0,
-            vector_layout: VectorLayout::Ivf,
-        });
+        let honest = entry_for(&source);
         assert!(
             carried_doc_count(&source, &honest).is_ok(),
             "an entry that matches its file carries"
