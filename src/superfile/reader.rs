@@ -1838,35 +1838,10 @@ impl SuperfileReader {
         lo: u64,
         hi: u64,
     ) -> Result<Option<u64>, ReadError> {
-        let Some((directory, field_id)) = self.range_column(field, data_type).await? else {
-            return Ok(None);
-        };
-        let Some(loc) = self.range_region else {
-            return Ok(None);
-        };
-        let Some(indexed) = directory.column(field_id) else {
-            return Ok(None);
-        };
-        // At most two blocks of a thousand values each: decoded here, as the
-        // pool hop would cost more than the decode.
-        let boundary = try_join_all(indexed.boundary_blocks(lo, hi).into_iter().map(|b| {
-            let span = indexed.block_span(b);
-            async move {
-                let bytes = self
-                    .range_region_bytes(loc, span, "range index boundary block")
-                    .await?;
-                Ok::<_, ReadError>((b, bytes))
-            }
-        }))
-        .await?;
-        let boundary: Vec<(usize, &[u8])> = boundary
-            .iter()
-            .map(|(b, bytes)| (*b, bytes.as_ref()))
-            .collect();
-        indexed
-            .count(lo, hi, &boundary)
-            .map(Some)
-            .map_err(ReadError::Malformed)
+        Ok(self
+            .range_counts(field, data_type, &[(lo, hi)])
+            .await?
+            .map(|counts| counts[0]))
     }
 
     /// [`Self::range_count`] of each of `ranges` (`lo..=hi` pairs) over one

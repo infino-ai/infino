@@ -883,6 +883,7 @@ impl RangeColumn<'_> {
     /// How many values lie in `lo..=hi`. Blocks wholly inside the range
     /// count from the directory; `boundary` holds the bytes of every block
     /// [`Self::boundary_blocks`] names, keyed by its index.
+    #[cfg(test)]
     pub(crate) fn count(
         &self,
         lo: u64,
