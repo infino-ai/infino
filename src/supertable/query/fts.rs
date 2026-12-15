@@ -130,7 +130,7 @@ use crate::{
     runtime_metrics::op_stats,
     superfile::{
         SuperfileReader,
-        builder::{FtsConfig, is_string_list},
+        builder::FtsConfig,
         fts::{
             bm25,
             bm25::Bm25Params,
@@ -4766,18 +4766,6 @@ impl SupertableReader {
                 &manifest.fts_configs(),
             )));
         };
-        // A list holds several values, not one string to equal `value`, and
-        // its index holds each value as its own term.
-        if manifest
-            .table_schema()
-            .field_named(column)
-            .is_some_and(|field| is_string_list(&field.data_type))
-        {
-            return Err(QueryError::InvalidQuery(format!(
-                "exact_match does not take the list column '{column}'; \
-                 test a value with array_has(\"{column}\", 'value') in SQL"
-            )));
-        }
         let term_strings: Vec<String> = tokenizer.tokenize(value).collect();
         // Tokens prune superfiles via the term bloom (AND); a token-less
         // value (e.g. punctuation only) can't prune, so keep all.

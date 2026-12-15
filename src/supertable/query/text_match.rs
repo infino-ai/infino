@@ -106,16 +106,13 @@ use datafusion::{
 };
 
 use crate::{
-    superfile::{
-        builder::is_string_list,
-        fts::{
-            analysis::Analyzer,
-            fuzzy_term::FuzzyTerm,
-            reader::{BoolMode, distinct_members, sloppy::SloppyMatcher},
-            tokenize::{
-                PatternTokenizer, Phrase, SplitByNonAlphaTokenizer, StandardTokenizer, Tokenizer,
-                fuzzy_run, phrase_slop, quoted_phrase,
-            },
+    superfile::fts::{
+        analysis::Analyzer,
+        fuzzy_term::FuzzyTerm,
+        reader::{BoolMode, distinct_members, sloppy::SloppyMatcher},
+        tokenize::{
+            PatternTokenizer, Phrase, SplitByNonAlphaTokenizer, StandardTokenizer, Tokenizer,
+            fuzzy_run, phrase_slop, quoted_phrase,
         },
     },
     supertable::query::{exec::common::searched_reader, provider::SupertableProvider},
@@ -1046,14 +1043,6 @@ impl ScalarUDFImpl for TextMatchFunc {
             return plan_err!("{TEXT_MATCH_UDF} takes (column, query [, mode])");
         }
         if let Some(bad) = arg_types.iter().find(|t| !is_string(t)) {
-            // A row holds several values, not one string to match: its
-            // values are tested with `array_has`.
-            if is_string_list(bad) {
-                return plan_err!(
-                    "{TEXT_MATCH_UDF} does not take a list of strings; test a list's values \
-                     with array_has(column, 'value') or array_has_any(column, ['a', 'b'])"
-                );
-            }
             return plan_err!("{TEXT_MATCH_UDF} takes string arguments, not {bad}");
         }
         Ok(DataType::Boolean)
