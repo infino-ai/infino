@@ -4942,7 +4942,7 @@ pub(crate) async fn load_section_groups(entries: &[Arc<SuperfileEntry>], columns
                 ScalarStats::Inline(_) | ScalarStats::Unavailable => None,
             })
             .filter(|section| seen.insert(Arc::as_ptr(section)))
-            .filter(|section| !section.groups_of_read(columns))
+            .filter(|section| !section.runs_of_read(columns))
             .cloned()
             .collect()
     };
@@ -4957,7 +4957,7 @@ pub(crate) async fn load_section_groups(entries: &[Arc<SuperfileEntry>], columns
         let columns = Arc::clone(&columns);
         spawn_blocking(carry_span(move || {
             for section in chunk {
-                section.decode_groups_of(&columns);
+                section.decode_runs_of(&columns);
             }
         }))
     });
@@ -4978,7 +4978,7 @@ pub(crate) async fn load_section_groups(entries: &[Arc<SuperfileEntry>], columns
 /// before either, reading nothing.
 pub(crate) fn load_section_groups_blocking(entries: &[Arc<SuperfileEntry>], columns: &[FieldId]) {
     let unread = entries.iter().any(|entry| match &entry.scalar_stats {
-        ScalarStats::Section { section, .. } => !section.groups_of_read(columns),
+        ScalarStats::Section { section, .. } => !section.runs_of_read(columns),
         ScalarStats::Inline(_) | ScalarStats::Unavailable => false,
     });
     if columns.is_empty() || !unread {
@@ -4991,7 +4991,7 @@ pub(crate) fn load_section_groups_blocking(entries: &[Arc<SuperfileEntry>], colu
         _ => {
             for entry in entries {
                 if let ScalarStats::Section { section, .. } = &entry.scalar_stats {
-                    section.decode_groups_of(columns);
+                    section.decode_runs_of(columns);
                 }
             }
         }
@@ -10984,10 +10984,10 @@ mod tests {
         load_section_groups(entries, &[NO_SUCH_COLUMN]).await;
         assert_eq!(section.resident_bytes(), 0, "a column no group holds");
 
-        assert!(!section.groups_of_read(&[amount]));
+        assert!(!section.runs_of_read(&[amount]));
         load_section_groups(entries, &[amount]).await;
         assert!(
-            section.groups_of_read(&[amount]),
+            section.runs_of_read(&[amount]),
             "a warm handle loads nothing"
         );
         let loaded_bytes = section.resident_bytes();
@@ -11026,10 +11026,10 @@ mod tests {
                     .expect("load");
                 let entries = loaded.get_all_superfiles();
                 let section = Arc::clone(entries[0].scalar_stats.section().expect("a section"));
-                assert!(!section.groups_of_read(&[amount]));
+                assert!(!section.runs_of_read(&[amount]));
                 load_section_groups_blocking(entries, &[amount]);
                 assert!(
-                    section.groups_of_read(&[amount]),
+                    section.runs_of_read(&[amount]),
                     "multi_thread: {multi_thread}"
                 );
                 assert_eq!(
