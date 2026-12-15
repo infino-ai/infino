@@ -259,7 +259,10 @@ impl ValueCountCarry {
                 _ => files.iter().collect(),
             }
         };
-        let mut read: HashMap<Uuid, FileCounts> = HashMap::with_capacity(lacking.len());
+        let mut read: HashMap<Uuid, FileCounts> = HashMap::new();
+        // The sum of what is read here alone: once it is unknown, so is the
+        // carry's with these files in it, which then reads no more of them.
+        let mut ahead = Sum::Counts(HashMap::new());
         let mut walk = SectionWalkHold::default();
         for entry in lacking {
             walk.enter(entry, &[column]);
@@ -269,9 +272,9 @@ impl ValueCountCarry {
             if entry.scalar_stats.column_unavailable(column) {
                 return None;
             }
-            let unrecorded = matches!(counts, FileCounts::Unrecorded);
+            ahead.add(&counts);
             read.insert(entry.superfile_id, counts);
-            if unrecorded {
+            if matches!(ahead, Sum::Unknown) {
                 break;
             }
         }
