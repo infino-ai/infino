@@ -94,6 +94,34 @@ impl SlowStorage {
             .count()
     }
 
+    /// Read starts and finishes logged so far: a mark for [`Self::busy_periods_of_since`].
+    pub fn log_mark(&self) -> usize {
+        self.log().len()
+    }
+
+    /// The periods during which at least one read of an object whose path contains `fragment`
+    /// was in flight, among the reads that started after `mark` (see [`Self::log_mark`]). With a
+    /// read delay well above the work between reads, a read that waits on another starts a new
+    /// period, so this counts the dependent rounds of those reads.
+    pub fn busy_periods_of_since(&self, fragment: &str, mark: usize) -> usize {
+        let mut in_flight = 0usize;
+        let mut periods = 0;
+        for event in self.log()[mark..]
+            .iter()
+            .filter(|e| e.uri.contains(fragment))
+        {
+            if event.started {
+                if in_flight == 0 {
+                    periods += 1;
+                }
+                in_flight += 1;
+            } else {
+                in_flight = in_flight.saturating_sub(1);
+            }
+        }
+        periods
+    }
+
     /// How many reads each object whose path contains `fragment` had, fewest first.
     pub fn reads_per_object_of(&self, fragment: &str) -> Vec<usize> {
         let mut reads: HashMap<String, usize> = HashMap::new();

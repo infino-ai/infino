@@ -6795,6 +6795,112 @@ mod tests {
         }
     }
 
+    /// Rows in the round-count test's file, ROUNDS_SPANNING_STEP_NANOS apart, across three
+    /// minutes: enough distinct words that its postings and range index lie past the tail of the
+    /// file its manifest entry carries, so the count reads them.
+    const ROUNDS_SPANNING_ROWS: i64 = 20_000;
+    /// The time between the round-count test's rows.
+    const ROUNDS_SPANNING_STEP_NANOS: i64 = 9_000_000;
+    /// What a superfile's path holds, so the test counts only the file's reads.
+    const SUPERFILE_PATH_FRAGMENT: &str = "seg-";
+    /// Most rounds of superfile reads the spanning count takes: the selection's postings, and the
+    /// buckets' range-index rows, which start with the count and so land beside the postings or,
+    /// while the term index is looked up, before them. Read after the selection, they are a third.
+    const SPANNING_COUNT_MOST_ROUNDS: usize = 2;
+
+    /// A count by time bucket reads a spanning file's bucket rows beside its selection's postings,
+    /// not after them.
+    #[test]
+    fn a_count_by_time_bucket_reads_bucket_rows_beside_the_postings() {
+        // One file of ROUNDS_SPANNING_ROWS rows across minutes 0-2, `ts` range-indexed and `body`
+        // full-text, reopened over storage whose every read is slowed and logged, with no cache:
+        //  - the minute count of `error` equals the scan's over `ts + 0 seconds`;
+        //  - the file's reads take at most SPANNING_COUNT_MOST_ROUNDS rounds.
+        // This test pins the overlap: read after the selection, the bucket rows are a round of
+        // their own, and before that the bucket counts were another.
+        let (conn, dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs_rounds",
+                Arc::clone(&schema),
+                IndexSpec::new().fts("body").range("ts"),
+            )
+            .expect("create");
+        let ts: Vec<i64> = (0..ROUNDS_SPANNING_ROWS)
+            .map(|s| s * ROUNDS_SPANNING_STEP_NANOS)
+            .collect();
+        let bodies: Vec<String> = (0..ROUNDS_SPANNING_ROWS)
+            .map(|s| match s % 3 {
+                0 => format!("error s{s}"),
+                _ => format!("ok s{s}"),
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(TimestampNanosecondArray::from(ts)),
+                Arc::new(LargeStringArray::from(
+                    bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        table.append(&batch, None).expect("append");
+        drop(conn);
+        let stores = Arc::new(SlowStores::default());
+        let wrapping = Arc::clone(&stores);
+        let slow_conn = connect_with(
+            dir.path().to_str().expect("utf8 path"),
+            ConnectOptions::new().with_storage_wrapper(move |inner| wrapping.wrap(inner)),
+        )
+        .expect("connect");
+        slow_conn.open_table("logs_rounds").expect("open");
+        let marks: Vec<(Arc<SlowStorage>, usize)> = stores
+            .lock()
+            .iter()
+            .map(|store| (Arc::clone(store), store.log_mark()))
+            .collect();
+        let counted = |sql: &str| -> Vec<String> {
+            slow_conn
+                .query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    let buckets = cast(batch.column(0), &DataType::Int64).expect("cast");
+                    let buckets = buckets.as_primitive::<Int64Type>().clone();
+                    let cnt = batch.column(1).as_primitive::<Int64Type>().clone();
+                    (0..batch.num_rows())
+                        .map(|i| format!("{}:{}", buckets.value(i), cnt.value(i)))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let from_index = counted(
+            "SELECT date_trunc('minute', ts) AS m, count(*) AS c FROM logs_rounds \
+             WHERE text_match(body, 'error') GROUP BY m ORDER BY m",
+        );
+        // The table's store is the one that read the file.
+        let rounds = marks
+            .iter()
+            .map(|(store, mark)| store.busy_periods_of_since(SUPERFILE_PATH_FRAGMENT, *mark))
+            .max()
+            .unwrap_or_default();
+        let scanned = counted(
+            "SELECT date_trunc('minute', ts + INTERVAL '0' SECOND) AS m, count(*) AS c \
+             FROM logs_rounds WHERE text_match(body, 'error') GROUP BY m ORDER BY m",
+        );
+        assert_eq!(from_index, scanned);
+        assert_eq!(from_index.len(), 3, "three minutes: {from_index:?}");
+        assert!(
+            rounds <= SPANNING_COUNT_MOST_ROUNDS,
+            "the file's reads took {rounds} rounds"
+        );
+    }
+
     /// Files merged into the reordered spanning file, rows in each (together past the 4,096
     /// documents a merge reorders above), and the time between rows.
     const MERGED_SPANNING_FILES: i64 = 4;

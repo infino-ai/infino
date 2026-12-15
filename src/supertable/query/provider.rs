@@ -3934,7 +3934,7 @@ impl SupertableProvider {
     }
 
     /// [`Self::scan_reader`] as a future that owns what it needs, for a task of its own.
-    fn reader_opening(
+    pub(crate) fn reader_opening(
         &self,
         entry: Arc<SuperfileEntry>,
     ) -> impl Future<Output = DfResult<Arc<SuperfileReader>>> + Send + 'static {
