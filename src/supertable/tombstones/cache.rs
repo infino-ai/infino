@@ -54,6 +54,17 @@
 //! Both hold within one process. A process that did not land an update
 //! reads its bits from storage like any other, and a process restarted
 //! between an update's landing and its publish no longer knows the bits.
+//! Such a read misses the old rows until the commit that publishes their
+//! replacements: zero hits for them, not two. That window is the update's
+//! own land-to-append time, or, when the writer crashed in it, until a
+//! recovery sweep publishes the update (a handle runs one when it first
+//! loads the table's statistics, and takes a WAL over once its writer's
+//! lease has lapsed).
+//!
+//! A reader pinned to a seq the cache no longer keeps (more than
+//! [`VERSIONS_KEPT`] stamps ago, or one whose post-commit read failed)
+//! reads the newest sidecar from storage, as an unpinned read does: it can
+//! miss a row whose replacement its snapshot does not hold.
 //!
 //! ## Seal freshness
 //!
