@@ -2601,7 +2601,7 @@ impl SupertableWriter {
         let drive_op_stats = self.op_stats.clone();
         let drive = async move {
             wal_store
-                .put_arrow(wal_id, ipc_bytes)
+                .put_arrow(wal_id, ipc_bytes.clone())
                 .await
                 .map_err(MutationError::WalStore)?;
             let etag = wal_store
@@ -2621,11 +2621,14 @@ impl SupertableWriter {
                         return Err(cause.into());
                     }
                 };
-            let append = pipeline::run_append_phase(
+            // The sidecar was written from these bytes a moment ago: the
+            // append takes them as they are instead of reading them back.
+            let append = pipeline::run_append_phase_with_payload(
                 &supertable,
                 &wal_store,
                 &wal_doc,
                 &etag,
+                ipc_bytes,
                 drive_op_stats,
             )
             .await;
@@ -2659,10 +2662,13 @@ impl SupertableWriter {
                 release_mutation_lease(&wal_store, wal_id, owner).await;
                 supertable.inner().unfinished_wals.note(wal_id);
             } else {
-                // Best-effort cleanup of the WAL artifacts, one DELETE each:
-                // the WAL GC reaps whatever is left.
-                let _ = wal_store.delete_arrow_once(wal_id).await;
-                let _ = wal_store.delete_state_once(wal_id).await;
+                // Best-effort cleanup of the WAL artifacts, one DELETE each,
+                // side by side: the WAL GC reaps whatever is left, so neither
+                // waits on the other.
+                let _ = tokio::join!(
+                    wal_store.delete_arrow_once(wal_id),
+                    wal_store.delete_state_once(wal_id)
+                );
             }
             Ok::<_, MutationError>((n_t, n_nf))
         };
@@ -16009,14 +16015,29 @@ pub(crate) async fn try_commit_attempt(
     //    table has a pointer by now — `create` publishes one before any
     //    writer runs — so an absent pointer is not an initial commit but a
     //    table dropped and purged under this handle, and the read refuses
-    //    rather than republishing one from stale state.
-    let prev_etag = get_current_manifest_etag(&storage, Arc::clone(&current_manifest))
-        .await
-        .inspect_err(|e| {
-            if matches!(e, SupertableCommitError::WriteContentionExhausted) {
-                record("lost", "pointer_check");
-            }
-        })?;
+    //    rather than republishing one from stale state. The prior
+    //    term-index root (3b) is read alongside: both are reads, and nothing
+    //    is written until both are back.
+    let prior_root = async {
+        match current_manifest.term_index_ref() {
+            Some(reference) if !term_contributions.is_empty() => Some((
+                reference,
+                term_index::load_root(storage.as_ref(), reference)
+                    .instrument(detail_span!("term_index.load_root"))
+                    .await,
+            )),
+            _ => None,
+        }
+    };
+    let (prev_etag, prior_root) = tokio::join!(
+        get_current_manifest_etag(&storage, Arc::clone(&current_manifest)),
+        prior_root
+    );
+    let prev_etag = prev_etag.inspect_err(|e| {
+        if matches!(e, SupertableCommitError::WriteContentionExhausted) {
+            record("lost", "pointer_check");
+        }
+    })?;
 
     // 3b. The term index: this commit's superfiles publish their postings
     //     in the SAME CAS as their entries — a delta layer appended to
@@ -16028,8 +16049,8 @@ pub(crate) async fn try_commit_attempt(
     //     a reserved layer: then the retry appends the layer it already
     //     built and writes only a new root.
     //
-    //     Runs after the pointer fence above so a purged table refuses the
-    //     commit before any artifact is written. A prior root that cannot
+    //     Its writes run after the pointer fence above so a purged table
+    //     refuses the commit before any artifact is written. A prior root that cannot
     //     be loaded is not fatal to the commit — membership is the commit's
     //     job, routing is derived. A root that is gone or corrupt restarts
     //     the index from this commit's superfiles alone, marked incomplete;
@@ -16050,25 +16071,18 @@ pub(crate) async fn try_commit_attempt(
     // The prior root: loaded, absent (no index yet, or gone for good), or
     // unreadable for now.
     let mut unreadable_prior: Option<RoutingRef> = None;
-    let prior = match current_manifest.term_index_ref() {
-        Some(reference) if !term_contributions.is_empty() => {
-            match term_index::load_root(storage.as_ref(), reference)
-                .instrument(detail_span!("term_index.load_root"))
-                .await
-            {
-                Ok(root) => Some(root),
-                Err(e) if e.calls_for_rebuild() => {
-                    warn!(error = %e, uri = %reference.uri, "prior term-index root gone or corrupt; restarting the index from this commit");
-                    None
-                }
-                Err(e) => {
-                    warn!(error = %e, uri = %reference.uri, "prior term-index root unreadable for now; keeping it and marking the index incomplete");
-                    unreadable_prior = Some(reference.clone());
-                    None
-                }
-            }
+    let prior = match prior_root {
+        Some((_, Ok(root))) => Some(root),
+        Some((reference, Err(e))) if e.calls_for_rebuild() => {
+            warn!(error = %e, uri = %reference.uri, "prior term-index root gone or corrupt; restarting the index from this commit");
+            None
         }
-        _ => None,
+        Some((reference, Err(e))) => {
+            warn!(error = %e, uri = %reference.uri, "prior term-index root unreadable for now; keeping it and marking the index incomplete");
+            unreadable_prior = Some(reference.clone());
+            None
+        }
+        None => None,
     };
     if let Some(reference) = unreadable_prior {
         new_manifest = new_manifest.with_term_index_ref(reference, false);

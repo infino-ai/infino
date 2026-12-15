@@ -285,19 +285,56 @@ pub(crate) async fn run_append_phase(
     // any live op's work.
     op_stats: Option<Arc<OpStatsCollector>>,
 ) -> Result<(AppendPhaseOutcome, WalStateDoc, Etag), AppendPhaseError> {
-    let appended = append_phase(supertable, wal_store, wal_doc, wal_etag, op_stats).await;
+    append_phase_releasing(supertable, wal_store, wal_doc, wal_etag, None, op_stats).await
+}
+
+/// [`run_append_phase`] for the handle that wrote the WAL and still holds
+/// `payload`, the replacement rows' IPC bytes it stored as the sidecar: the
+/// phase takes them from here rather than reading them back from storage,
+/// checked against the state doc's content hash all the same.
+pub(crate) async fn run_append_phase_with_payload(
+    supertable: &Supertable,
+    wal_store: &WalStore,
+    wal_doc: &WalStateDoc,
+    wal_etag: &Etag,
+    payload: Bytes,
+    op_stats: Option<Arc<OpStatsCollector>>,
+) -> Result<(AppendPhaseOutcome, WalStateDoc, Etag), AppendPhaseError> {
+    append_phase_releasing(
+        supertable,
+        wal_store,
+        wal_doc,
+        wal_etag,
+        Some(payload),
+        op_stats,
+    )
+    .await
+}
+
+/// [`append_phase`], releasing the update's held bits when it fails.
+async fn append_phase_releasing(
+    supertable: &Supertable,
+    wal_store: &WalStore,
+    wal_doc: &WalStateDoc,
+    wal_etag: &Etag,
+    payload: Option<Bytes>,
+    op_stats: Option<Arc<OpStatsCollector>>,
+) -> Result<(AppendPhaseOutcome, WalStateDoc, Etag), AppendPhaseError> {
+    let appended = append_phase(supertable, wal_store, wal_doc, wal_etag, payload, op_stats).await;
     if appended.is_err() {
         release_held_bits(supertable.inner(), wal_doc.wal_id);
     }
     appended
 }
 
-/// [`run_append_phase`] without the release on failure.
+/// The append phase without the release on failure. `payload` is the
+/// sidecar's bytes when the caller holds them, else they are read back.
 async fn append_phase(
     supertable: &Supertable,
     wal_store: &WalStore,
     wal_doc: &WalStateDoc,
     wal_etag: &Etag,
+    payload: Option<Bytes>,
     op_stats: Option<Arc<OpStatsCollector>>,
 ) -> Result<(AppendPhaseOutcome, WalStateDoc, Etag), AppendPhaseError> {
     // Pre-condition: only UPDATE has an append phase.
@@ -351,6 +388,7 @@ async fn append_phase(
         wal_doc,
         wal_etag,
         preallocated_superfile_id,
+        payload,
         op_stats,
     )
     .await?;
@@ -395,6 +433,7 @@ async fn do_apply(
     wal_doc: &WalStateDoc,
     wal_etag: &Etag,
     preallocated_superfile_id: Uuid,
+    payload: Option<Bytes>,
     op_stats: Option<Arc<OpStatsCollector>>,
 ) -> Result<(WalStateDoc, Etag), AppendPhaseError> {
     let inner = supertable.inner();
@@ -405,26 +444,27 @@ async fn do_apply(
         .ok_or(AppendPhaseError::NoStorageAttached)?
         .clone();
 
-    // ---- Step 2: Fetch + verify IPC sidecar ----
+    // ---- Step 2: Fetch (unless held) + verify IPC sidecar ----
     let hash = wal_doc
         .new_row_content_hash
         .as_deref()
         .ok_or(AppendPhaseError::MissingField {
             field: "new_row_content_hash",
         })?;
-    let ipc_bytes = wal_store
-        .get_arrow(wal_doc.wal_id, Some(hash))
-        .await
-        .map_err(|e| match e {
-            WalStoreError::SidecarContentHashMismatch { expected, got, .. } => {
-                AppendPhaseError::SidecarContentHashMismatch {
-                    wal_id: wal_doc.wal_id.to_hex(),
-                    expected,
-                    got,
-                }
+    let ipc_bytes = match payload {
+        Some(bytes) => WalStore::check_arrow_hash(wal_doc.wal_id, &bytes, hash).map(|()| bytes),
+        None => wal_store.get_arrow(wal_doc.wal_id, Some(hash)).await,
+    }
+    .map_err(|e| match e {
+        WalStoreError::SidecarContentHashMismatch { expected, got, .. } => {
+            AppendPhaseError::SidecarContentHashMismatch {
+                wal_id: wal_doc.wal_id.to_hex(),
+                expected,
+                got,
             }
-            other => AppendPhaseError::WalStore(other),
-        })?;
+        }
+        other => AppendPhaseError::WalStore(other),
+    })?;
 
     // ---- Step 3: Decode IPC + build the _id-prefixed batch ----
     let user_batch = decode_ipc_batch(&ipc_bytes, wal_doc)?;
@@ -2871,6 +2911,54 @@ mod tests {
         let err = run_append_phase(&st, &ws, &wal, &bad_etag, None)
             .await
             .expect_err("must error on hash mismatch");
+        assert!(
+            matches!(err, AppendPhaseError::SidecarContentHashMismatch { .. }),
+            "{err:?}"
+        );
+    }
+
+    /// The handle that wrote the sidecar hands its bytes to the append, which
+    /// takes them instead of reading the sidecar back: with the sidecar gone
+    /// from storage, the append still lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_payload_is_appended_without_reading_the_sidecar_back() {
+        let (_dir, st, ws, wal, etag) =
+            fixture_with_ipc_payload(&["alpha bravo", "charlie delta"], 7, 5_000).await;
+        let pre_uuid = wal.preallocated_superfile_id.expect("set in fixture");
+        let payload = ws.get_arrow(wal.wal_id, None).await.expect("sidecar");
+        ws.delete_arrow_once(wal.wal_id)
+            .await
+            .expect("delete sidecar");
+
+        let (outcome, new_wal, _) =
+            run_append_phase_with_payload(&st, &ws, &wal, &etag, payload, None)
+                .await
+                .expect("append phase");
+
+        assert_eq!(outcome, AppendPhaseOutcome::Applied);
+        assert_eq!(new_wal.state, WalState::Appended);
+        assert!(manifest_contains(
+            &st.inner().manifest.load_full(),
+            pre_uuid
+        ));
+    }
+
+    /// A held payload is checked against the state doc's content hash as a
+    /// sidecar read back is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_payload_that_misses_the_content_hash_is_refused() {
+        let (_dir, st, ws, wal, etag) = fixture_with_ipc_payload(&["foo"], 19, 9_000).await;
+
+        let err = run_append_phase_with_payload(
+            &st,
+            &ws,
+            &wal,
+            &etag,
+            Bytes::from_static(b"not the sidecar"),
+            None,
+        )
+        .await
+        .expect_err("must error on hash mismatch");
         assert!(
             matches!(err, AppendPhaseError::SidecarContentHashMismatch { .. }),
             "{err:?}"

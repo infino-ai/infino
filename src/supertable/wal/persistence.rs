@@ -494,16 +494,23 @@ impl WalStore {
                     source,
                 })?;
         if let Some(want) = expected_blake3_hex {
-            let got = blake3::hash(&bytes).to_hex().to_string();
-            if got != want {
-                return Err(WalStoreError::SidecarContentHashMismatch {
-                    path,
-                    expected: want.to_string(),
-                    got,
-                });
-            }
+            Self::check_arrow_hash(wal_id, &bytes, want)?;
         }
         Ok(bytes)
+    }
+
+    /// Check `bytes`, the IPC sidecar of `wal_id` however it was obtained,
+    /// against the content hash `want` its state doc records.
+    pub fn check_arrow_hash(wal_id: WalId, bytes: &[u8], want: &str) -> Result<(), WalStoreError> {
+        let got = blake3::hash(bytes).to_hex().to_string();
+        if got != want {
+            return Err(WalStoreError::SidecarContentHashMismatch {
+                path: Self::arrow_path(wal_id),
+                expected: want.to_string(),
+                got,
+            });
+        }
+        Ok(())
     }
 
     // ---- Tombstone sidecar (per-superfile bitmap) -----------------------
