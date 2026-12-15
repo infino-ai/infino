@@ -20,6 +20,7 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use futures::future::join_all;
+use parquet::file::metadata::ParquetMetaData;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -161,8 +162,20 @@ impl StaleSuperfile {
 /// that is what queries are served from; a stale earlier copy only misleads
 /// a reader that keeps the first.
 fn footer_state(reader: &SuperfileReader, offsets: Option<&SubsectionOffsets>) -> FooterState {
-    let metadata = reader.parquet_metadata();
-    let Some(resolved) = resolved_regions(&metadata) else {
+    footer_state_in(
+        &reader.parquet_metadata(),
+        reader.byte_source().size(),
+        offsets,
+    )
+}
+
+/// [`footer_state`] of the footer `metadata` in a file of `file_len` bytes.
+fn footer_state_in(
+    metadata: &ParquetMetaData,
+    file_len: u64,
+    offsets: Option<&SubsectionOffsets>,
+) -> FooterState {
+    let Some(resolved) = resolved_regions(metadata) else {
         return FooterState::Inconsistent;
     };
     // An older manifest may record no region; only a recorded one can
@@ -170,12 +183,12 @@ fn footer_state(reader: &SuperfileReader, offsets: Option<&SubsectionOffsets>) -
     let agrees = |manifest: Option<BlobRegion>, footer: Option<BlobRegion>| {
         manifest.is_none_or(|m| Some(m) == footer)
     };
-    let in_file = resolved.fit_within(reader.byte_source().size());
+    let in_file = resolved.fit_within(file_len);
     let matches_manifest =
         offsets.is_none_or(|o| agrees(o.fts, resolved.fts) && agrees(o.vec, resolved.vec));
     match (
         in_file && matches_manifest,
-        has_duplicated_region_key(&metadata),
+        has_duplicated_region_key(metadata),
     ) {
         (false, _) => FooterState::Inconsistent,
         (true, true) => FooterState::DuplicatedKeys,
@@ -701,7 +714,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::config::OptimizeSteps;
+    use crate::config::{GcSettings, OptimizeSteps};
 
     /// Upgrade with re-analysis on, the repair that leaves a table current.
     fn reanalyzing() -> OptimizeOptions {
@@ -723,6 +736,8 @@ mod tests {
         },
         supertable::{
             Supertable,
+            manifest::{SUPERFILE_DATA_DIR, SuperfileUri},
+            schema::change::{FieldPatch, SchemaPatch},
             writer::{CommitListMetadata, build_subsection_offsets, persist_commit_async},
         },
         test_helpers::{copy_dir_recursive, old_format_fts_fixture, open_old_format_fts_fixture},
@@ -846,13 +861,23 @@ mod tests {
     }
 
     /// An upgrade refuses to start while a compaction holds the table, and
-    /// an optimize reports it as already running.
+    /// an optimize reports it as already running without sweeping files that
+    /// compaction may be using.
     #[test]
     fn an_upgrade_beside_a_running_compaction_is_already_running() {
         let dir = TempDir::new().expect("tempdir");
         copy_dir_recursive(&old_format_fts_fixture(), dir.path());
         let (_storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
-        let _held = table.try_hold_compaction_slot().expect("the slot is free");
+        let files = || {
+            fs::read_dir(dir.path().join(SUPERFILE_DATA_DIR))
+                .expect("data directory")
+                .count()
+        };
+        // An unlisted file, which a sweep with no safety gap removes.
+        let listed = files();
+        let orphan = SuperfileUri(Uuid::from_u128(1)).storage_path();
+        fs::write(dir.path().join(orphan), b"orphan").expect("plant an orphan");
+        let held = table.try_hold_compaction_slot().expect("the slot is free");
 
         assert!(matches!(
             table.upgrade_format(&reanalyzing()),
@@ -863,10 +888,95 @@ mod tests {
             compact: false,
             ..OptimizeSteps::default()
         };
+        let opts = OptimizeOptions::default()
+            .with_steps(steps)
+            .with_gc(GcSettings::default().with_safety_gap(Duration::ZERO));
         assert!(matches!(
-            table.optimize(&reanalyzing().with_steps(steps)),
+            table.optimize(&opts),
             Err(OptimizeError::AlreadyRunning)
         ));
+        assert_eq!(files(), listed + 1, "the refused optimize swept files");
+
+        drop(held);
+        table.optimize(&opts).expect("the slot is free again");
+        assert_eq!(files(), listed, "an optimize that runs sweeps the orphan");
+    }
+
+    /// A superfile whose manifest entry contradicts its footer is reported
+    /// and left as it is, however old its format.
+    #[test]
+    fn an_old_superfile_with_an_inconsistent_footer_is_never_rewritten() {
+        let dir = TempDir::new().expect("tempdir");
+        copy_dir_recursive(&old_format_fts_fixture(), dir.path());
+        let (storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
+        let needing = status(&table).needing_upgrade;
+        let entries = || {
+            table
+                .inner()
+                .manifest
+                .load_full()
+                .get_all_superfiles()
+                .to_vec()
+        };
+        let mut entry = (*entries()[0]).clone();
+        let contradicted = entry.superfile_id;
+        // The file holds no vector index, so any region recorded for one is
+        // wrong.
+        let offsets = entry.subsection_offsets.as_mut().expect("offsets");
+        assert_eq!(offsets.vec, None);
+        offsets.vec = Some((0, 1));
+        entry.partition_key = Vec::new();
+        for (add, remove) in [
+            (Vec::new(), &entries()[..1]),
+            (vec![Arc::new(entry)], &[][..]),
+        ] {
+            table
+                .block_on_query(persist_commit_async(
+                    table.inner(),
+                    Arc::clone(&storage),
+                    add,
+                    remove,
+                    Vec::new(),
+                    Vec::new(),
+                    CommitListMetadata::empty(),
+                    Vec::new(),
+                ))
+                .expect("replace the entry");
+            table.block_on_query(table.refresh()).expect("refresh");
+        }
+
+        let before = status(&table);
+        assert_eq!(before.inconsistent_footers, vec![contradicted]);
+        assert_eq!(before.needing_upgrade, needing - 1, "{before:?}");
+        assert_eq!(
+            table
+                .upgrade_format(&OptimizeOptions::default())
+                .expect("upgrade"),
+            needing - 1
+        );
+        assert!(entries().iter().any(|e| e.superfile_id == contradicted));
+    }
+
+    /// An optimize upgrades old superfiles whose only indexed text column the
+    /// table has since dropped.
+    #[test]
+    fn an_optimize_upgrades_superfiles_that_index_a_dropped_column() {
+        let dir = TempDir::new().expect("tempdir");
+        copy_dir_recursive(&old_format_fts_fixture(), dir.path());
+        let (_storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
+        assert!(status(&table).needing_upgrade > 0, "the fixture is stale");
+        table
+            .apply_schema(
+                &SchemaPatch::new(vec![FieldPatch::named("title").dropped()]),
+                None,
+            )
+            .expect("drop title");
+
+        table
+            .optimize(&OptimizeOptions::default())
+            .expect("optimize");
+
+        assert_eq!(status(&table).needing_upgrade, 0);
     }
 
     /// The status counts exactly the superfiles the upgrade then rewrites,
@@ -886,6 +996,16 @@ mod tests {
             planned.awaiting_reanalysis, 0,
             "re-analysis is on: {planned:?}"
         );
+        let bytes: u64 = table
+            .inner()
+            .manifest
+            .load_full()
+            .get_all_superfiles()
+            .iter()
+            .map(|e| e.subsection_offsets.as_ref().expect("offsets").total_size)
+            .sum();
+        assert_eq!(planned.needing_upgrade, planned.superfiles);
+        assert_eq!(planned.bytes_to_upgrade, bytes, "every file's bytes");
         assert_eq!(
             table.optimize_status(&reanalyzing()).expect("status again"),
             planned,
@@ -995,12 +1115,43 @@ mod tests {
         assert_eq!(footer_state(&reader, None), FooterState::Sound);
 
         let (at, len) = offsets.fts.expect("the fixture has an FTS region");
-        let elsewhere = SubsectionOffsets {
+        let fts_elsewhere = SubsectionOffsets {
             fts: Some((at + 1, len)),
+            ..offsets.clone()
+        };
+        let vec_elsewhere = SubsectionOffsets {
+            vec: Some((at, len)),
             ..offsets
         };
+        for elsewhere in [fts_elsewhere, vec_elsewhere] {
+            assert_eq!(
+                footer_state(&reader, Some(&elsewhere)),
+                FooterState::Inconsistent,
+                "{elsewhere:?}"
+            );
+        }
+    }
+
+    /// A footer whose region runs past the end of its file is inconsistent,
+    /// even where the manifest has nothing to compare it with.
+    #[test]
+    fn a_region_past_the_end_of_the_file_is_inconsistent() {
+        let dir = TempDir::new().expect("tempdir");
+        copy_dir_recursive(&old_format_fts_fixture(), dir.path());
+        let (storage, table) = open_old_format_fts_fixture(dir.path(), |o| o);
+        let bytes = first_fixture_superfile(&table, &storage);
+        let file_len = bytes.len() as u64;
+        let offsets = build_subsection_offsets(&bytes).expect("subsection offsets");
+        let (at, len) = offsets.fts.expect("the fixture has an FTS region");
+        let reader = SuperfileReader::open(bytes).expect("open superfile");
+        let metadata = reader.parquet_metadata();
+
         assert_eq!(
-            footer_state(&reader, Some(&elsewhere)),
+            footer_state_in(&metadata, file_len, None),
+            FooterState::Sound
+        );
+        assert_eq!(
+            footer_state_in(&metadata, at + len - 1, None),
             FooterState::Inconsistent
         );
     }

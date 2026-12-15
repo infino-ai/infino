@@ -6293,7 +6293,9 @@ mod tests {
             },
         },
         supertable::manifest::ScalarStatsAgg,
-        test_helpers::{decimal128_ids, default_vector_config},
+        test_helpers::{
+            decimal128_id_field, decimal128_ids, default_vector_config, distinct_unit_vectors,
+        },
         utils::terms::DictEntry,
     };
 
@@ -11068,6 +11070,47 @@ mod tests {
         )
         .expect("splice without a sidecar");
         Bytes::from(out)
+    }
+
+    /// A merge keeps the rerank codec its inputs store only when they all
+    /// store the same one and it merges without re-encoding; otherwise the
+    /// output has the codec the table asks for.
+    #[test]
+    fn a_merge_keeps_a_stored_rerank_codec_every_input_shares() {
+        const ROWS: usize = 4;
+        const ASKED_FOR: RerankCodec = RerankCodec::Sq16Adaptive;
+        let schema = Arc::new(Schema::new(vec![decimal128_id_field("doc_id")]));
+        let options = |codec| {
+            BuilderOptions::new(
+                Arc::clone(&schema),
+                "doc_id",
+                vec![],
+                vec![default_vector_config("emb", 7).with_rerank_codec(codec)],
+            )
+        };
+        let input = |codec| {
+            let opts = options(codec);
+            let vectors = distinct_unit_vectors(ROWS, opts.vector_columns[0].dim, 7);
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(decimal128_ids(0..ROWS as u64))],
+            )
+            .expect("batch");
+            let mut b = SuperfileBuilder::new(opts).expect("new builder");
+            b.add_batch(&batch, &[vectors.as_slice()]).expect("add");
+            let bytes = Bytes::from(b.finish().expect("finish"));
+            MergeInput::same_shape(Arc::new(SuperfileReader::open(bytes).expect("open")), None)
+        };
+        let (residual, sq16) = (RerankCodec::Sq8Residual, RerankCodec::Sq16);
+        for (stored, want) in [
+            (&[residual, residual][..], residual),
+            (&[residual, sq16][..], ASKED_FOR),
+            (&[RerankCodec::Fp32][..], ASKED_FOR),
+        ] {
+            let inputs: Vec<MergeInput> = stored.iter().map(|&codec| input(codec)).collect();
+            let merged = merge_builder_opts(&inputs, options(ASKED_FOR)).expect("options");
+            assert_eq!(merged.vector_columns[0].rerank_codec, want, "{stored:?}");
+        }
     }
 
     /// A carried rewrite of a superfile with no id sidecar builds a packed
