@@ -5500,22 +5500,23 @@ impl TableProvider for SupertableProvider {
                         PreparedFiles::planned_bytes_of(self.disk_cache.as_ref(), &entry, &opened);
                     let pending = reserved_bytes.fetch_add(bytes, atomic::Ordering::AcqRel);
                     let prepared = match held_before(pending) < share {
-                        true => {
-                            PlanningOpen::Held(self.planned_scan_file(&entry, opened).await, None)
-                        }
-                        false => {
-                            let tombstones = self.deleted_rows(entry.superfile_id, now)?;
-                            PlanningOpen::Left {
+                        true => Ok(PlanningOpen::Held(
+                            self.planned_scan_file(&entry, opened).await,
+                            None,
+                        )),
+                        false => self
+                            .deleted_rows(entry.superfile_id, now)
+                            .map(|tombstones| PlanningOpen::Left {
                                 opened: Some(opened.tier),
                                 deletes: (!tombstones.is_empty()).then(|| LeftDeletes {
                                     row_counts: Arc::clone(&opened.shape.row_counts),
                                     tombstones,
                                 }),
-                            }
-                        }
+                            }),
                     };
+                    // Released before an error returns, so a failed read of deletes holds nothing.
                     reserved_bytes.fetch_sub(bytes, atomic::Ordering::AcqRel);
-                    Ok::<_, DataFusionError>(prepared)
+                    Ok::<_, DataFusionError>(prepared?)
                 }),
             in_flight,
         )
