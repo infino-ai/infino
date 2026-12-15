@@ -1371,6 +1371,8 @@ async fn stop_download(
     filled: &mut [bool],
 ) -> Result<BackgroundFillOutcome, DiskCacheError> {
     if stop == BackgroundFillOutcome::Paused {
+        #[cfg(test)]
+        fill.drain_entered.notify_one();
         while let Some(chunk) = in_flight.next().await {
             filled[chunk? as usize] = true;
             if download_unwanted(store, fill) {
@@ -2110,6 +2112,7 @@ mod tests {
         test_helpers::{
             capture_logs,
             fault_storage::{FaultKind, FaultOp, FaultStorage},
+            slow_storage::SlowStorage,
         },
     };
 
@@ -2172,8 +2175,8 @@ mod tests {
     /// Chunks in the paused-download test's object: one parked mid-GET, and more after it.
     const PAUSE_TEST_CHUNKS: u64 = 3;
 
-    /// Yields a paused-download test gives the download to reach its wait for the chunk in flight.
-    const PAUSE_TEST_YIELDS: usize = 8;
+    /// Streams of the paused-download tests that pause with a chunk landing.
+    const PAUSE_TEST_STREAMS: usize = 2;
 
     /// The paused-download test's object repeats its bytes every this many: a prime, so no chunk
     /// holds the same bytes as another and a chunk written at the wrong offset shows.
@@ -5685,27 +5688,37 @@ mod tests {
         drop(foreground);
     }
 
-    /// One object of [`PAUSE_TEST_CHUNKS`] chunks over recording storage, downloaded one chunk at a
-    /// time, with an entry a query can hold to pause the download.
+    /// One object over recording storage, itself over storage that can hold reads, with an entry a
+    /// query can hold to pause the download.
     struct PauseTest {
         _dir: TempDir,
         store: Arc<DiskCacheStore>,
         recording: Arc<RecordingStorage>,
+        held: Arc<SlowStorage>,
         uri: SuperfileUri,
         payload: Vec<u8>,
         destination: PathBuf,
     }
 
     impl PauseTest {
-        /// The object stored and its entry installed, with the first chunk's GET set to park.
+        /// An object of [`PAUSE_TEST_CHUNKS`] chunks downloaded one chunk at a time, with the first
+        /// chunk's GET set to park.
         async fn new() -> Self {
+            let test = Self::with(1, PAUSE_TEST_CHUNKS).await;
+            test.recording.pause_next_read();
+            test
+        }
+
+        /// An object of `chunks` chunks downloaded `streams` chunks at a time, its entry installed.
+        async fn with(streams: usize, chunks: u64) -> Self {
             let (dir, store) = test_store_with(|cfg| {
-                cfg.cold_fetch_streams = 1;
+                cfg.cold_fetch_streams = streams;
                 cfg.cold_fetch_chunk_bytes = PAUSE_TEST_CHUNK_BYTES;
             });
-            let recording = RecordingStorage::over(Arc::clone(&store.storage));
+            let held = SlowStorage::wrap(Arc::clone(&store.storage), Duration::ZERO);
+            let recording = RecordingStorage::over(held.clone());
             let uri = SuperfileUri::new_v4();
-            let payload: Vec<u8> = (0..PAUSE_TEST_CHUNKS * PAUSE_TEST_CHUNK_BYTES)
+            let payload: Vec<u8> = (0..chunks * PAUSE_TEST_CHUNK_BYTES)
                 .map(|i| (i % PAUSE_TEST_BYTE_CYCLE) as u8)
                 .collect();
             store
@@ -5714,12 +5727,12 @@ mod tests {
                 .await
                 .expect("put the object");
             store.install_block_entry_for_test(uri, dummy_block_source(&store, uri));
-            recording.pause_next_read();
             let destination = dir.path().join("paused.tmp");
             Self {
                 _dir: dir,
                 store,
                 recording,
+                held,
                 uri,
                 payload,
                 destination,
@@ -5732,6 +5745,15 @@ mod tests {
             fill: &BackgroundFill,
             filled: &mut Vec<bool>,
         ) -> BackgroundFillOutcome {
+            self.try_download(fill, filled).await.expect("download")
+        }
+
+        /// [`Self::download`], returning its error.
+        async fn try_download(
+            &self,
+            fill: &BackgroundFill,
+            filled: &mut Vec<bool>,
+        ) -> Result<BackgroundFillOutcome, DiskCacheError> {
             let storage: Arc<dyn StorageProvider> = self.recording.clone();
             // A second handle, as a running download holds: with only one, the download takes
             // its store for dropped and stops.
@@ -5749,7 +5771,6 @@ mod tests {
                 PromotionDefer::Forever,
             )
             .await
-            .expect("download")
         }
 
         /// Wait for the parked GET, then take the file's reader as a query does, which pauses
@@ -5820,10 +5841,7 @@ mod tests {
         let mut filled = Vec::new();
         let (outcome, _query) = join!(test.download(&fill, &mut filled), async {
             let query = test.query_once_parked().await;
-            // Let the download see the query and start waiting for its chunk in flight.
-            for _ in 0..PAUSE_TEST_YIELDS {
-                yield_now().await;
-            }
+            until_the_pause_waits(&fill).await;
             fill.cancelled.store(true, Ordering::Release);
             test.recording.resume();
             query
@@ -5858,6 +5876,92 @@ mod tests {
         test.recording.resume();
         assert_eq!(outcome, BackgroundFillOutcome::Abandoned);
         assert!(!filled[0], "the chunk in flight is dropped, not kept");
+    }
+
+    /// A download that sees the pause as a chunk lands, while it has a chunk to start next, keeps
+    /// the chunk still in flight.
+    ///
+    /// Setup:
+    /// - two download streams, an object of three chunks;
+    /// - the first chunk's GET is held, the second's parked;
+    /// - a query takes the file's reader without waking the download, and the first chunk lands.
+    ///
+    /// This test pins the pause seen before the download starts its third chunk: it waits for
+    /// the second chunk and marks it written, as a pause seen while waiting does.
+    #[tokio::test]
+    async fn a_download_paused_before_its_next_chunk_keeps_the_chunk_in_flight() {
+        let (outcome, filled) = paused_as_a_chunk_lands(3).await;
+        assert_eq!(outcome, BackgroundFillOutcome::Paused);
+        assert_eq!(filled, [true, true, false], "the chunk in flight is kept");
+    }
+
+    /// A download that sees the pause as a chunk lands, with every chunk started, keeps the chunk
+    /// still in flight.
+    ///
+    /// Setup: as [`a_download_paused_before_its_next_chunk_keeps_the_chunk_in_flight`], with an
+    /// object of two chunks, so none is left to start.
+    ///
+    /// This test pins the pause seen before the download waits again for its chunks in flight.
+    #[tokio::test]
+    async fn a_download_paused_with_every_chunk_started_keeps_the_chunk_in_flight() {
+        let (outcome, filled) = paused_as_a_chunk_lands(2).await;
+        assert_eq!(outcome, BackgroundFillOutcome::Paused);
+        assert_eq!(filled, [true, true], "the chunk in flight is kept");
+    }
+
+    /// A chunk whose GET fails while the pause waits for it fails the download.
+    ///
+    /// Setup: as [`a_download_paused_mid_chunk_fetches_each_chunk_once`], up to the pause; while
+    /// the pause waits for the parked GET, the object is deleted, so the GET fails.
+    ///
+    /// This test pins that the pause passes the error on, as the download does when not paused,
+    /// rather than reporting a pause whose chunk never landed.
+    #[tokio::test]
+    async fn a_chunk_failing_while_its_pause_waits_fails_the_download() {
+        let test = PauseTest::new().await;
+        let fill = BackgroundFill::default();
+        let mut filled = Vec::new();
+        let (outcome, _query) = join!(test.try_download(&fill, &mut filled), async {
+            let query = test.query_once_parked().await;
+            until_the_pause_waits(&fill).await;
+            test.store
+                .storage
+                .delete(&test.uri.storage_path())
+                .await
+                .expect("delete the object");
+            test.recording.resume();
+            query
+        });
+        assert!(outcome.is_err(), "the failed chunk failed the download");
+        assert!(!filled[0], "the failed chunk is not marked written");
+    }
+
+    /// Run a download of `chunks` chunks over [`PAUSE_TEST_STREAMS`] streams that sees a query's
+    /// pause only as its first chunk lands, with its second chunk's GET parked. Returns how it
+    /// stopped and its cursor.
+    async fn paused_as_a_chunk_lands(chunks: u64) -> (BackgroundFillOutcome, Vec<bool>) {
+        let test = PauseTest::with(PAUSE_TEST_STREAMS, chunks).await;
+        test.held.hold_reads();
+        test.recording.pause_read_after(1);
+        let fill = BackgroundFill::default();
+        let mut filled = Vec::new();
+        let (outcome, _query) = join!(test.download(&fill, &mut filled), async {
+            until_a_read_is_paused(&test.recording).await;
+            // Taking the reader wakes no download: it sees the query when the first chunk lands.
+            let query = Arc::clone(&test.store.cached.get(&test.uri).expect("cached").reader);
+            test.held.release_reads();
+            until_the_pause_waits(&fill).await;
+            test.recording.resume();
+            query
+        });
+        (outcome, filled)
+    }
+
+    /// Wait until `fill`'s pause waits for its chunks in flight.
+    async fn until_the_pause_waits(fill: &BackgroundFill) {
+        timeout(READ_DEADLINE, fill.drain_entered.notified())
+            .await
+            .expect("the pause waits for its chunks in flight");
     }
 
     /// A paused download whose partial file is deleted does not rebuild it with holes.
