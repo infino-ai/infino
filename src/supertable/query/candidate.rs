@@ -109,13 +109,11 @@ use std::{
     sync::Arc,
 };
 
-use arrow_array::{Array, GenericListArray, OffsetSizeTrait};
 use arrow_schema::{DataType, TimeUnit};
 use datafusion::{
-    common::Column,
     logical_expr::{
         Expr, Operator,
-        expr::{Between, Cast, InList, Like},
+        expr::{Between, InList, Like},
     },
     scalar::ScalarValue,
 };
@@ -133,7 +131,6 @@ use crate::{
     runtime_bridge::run_on_pool_while_awaited,
     superfile::{
         ReadError, SuperfileReader,
-        builder::is_string_list,
         fts::{
             fuzzy_term::FuzzyTerm,
             reader::{
@@ -159,7 +156,6 @@ use crate::{
         },
         schema::FieldId,
     },
-    utils::strings::Strings,
 };
 
 /// Deepest plan (`AND`/`OR` levels) matched on the reader pool. A match
@@ -2229,18 +2225,6 @@ fn exact_keyword_equality(
         }
         _ => return None,
     };
-    keyword_term_leaves(column, values, resolve)
-}
-
-/// One whole-term leaf per value of `column`, under `OR` for several: on a
-/// `keyword` column the rows of a value's term are exactly the rows that
-/// hold the value. `None` for no value, or a column `resolve` does not
-/// index with the `keyword` analyzer.
-fn keyword_term_leaves(
-    column: &str,
-    values: Vec<impl Into<String>>,
-    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
-) -> Option<ExactFilter> {
     if resolve(column)?.name() != KEYWORD_TOKENIZER {
         return None;
     }
@@ -2248,8 +2232,8 @@ fn keyword_term_leaves(
         .into_iter()
         .map(|value| {
             ExactFilter::Contains(ExactContains {
-                column: column.to_owned(),
-                needle: value.into(),
+                column: column.clone(),
+                needle: value.to_owned(),
                 kind: LeafKind::Term,
             })
         })
@@ -2448,7 +2432,6 @@ pub(crate) fn exact_filter(
         }
         _ => exact_text_match(filter, resolve)
             .or_else(|| exact_keyword_equality(filter, resolve))
-            .or_else(|| exact_list_membership(filter, resolve))
             .or_else(|| exact_contains(filter, fts_cols, resolve).map(ExactFilter::Contains))
             .or_else(|| exact_word_pattern(filter, resolve).map(ExactFilter::Contains))
             .or_else(|| exact_word_within(filter, resolve).map(ExactFilter::Contains)),
@@ -2675,90 +2658,6 @@ fn terms_all(
     }
 }
 
-/// A list membership test as [`list_membership`] reads it, over a column
-/// whose `keyword` index holds each of a row's values as one term: the rows
-/// of a value's term are exactly the rows whose list holds the value, so
-/// each value is one whole-term leaf, under `OR` for several. A null list
-/// holds no term, as `array_has` holds for no null list.
-fn exact_list_membership(
-    filter: &Expr,
-    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
-) -> Option<ExactFilter> {
-    let (column, values) = list_membership(filter)?;
-    keyword_term_leaves(column, values, resolve)
-}
-
-/// The column and values of a list membership test: `array_has(column, 'v')`,
-/// one value, or `array_has_any(column, ['a', 'b'])`, any of them, over a
-/// bare column with string literals. `None` for any other shape, no value,
-/// or a null value: `array_has_any` matches a null value against a null
-/// item of a row's list, and the index holds no null item.
-pub(crate) fn list_membership(filter: &Expr) -> Option<(&str, Vec<String>)> {
-    let Expr::ScalarFunction(call) = filter else {
-        return None;
-    };
-    let [list, needles] = call.args.as_slice() else {
-        return None;
-    };
-    let column = list_column(list)?;
-    let values = match call.func.name() {
-        "array_has" => match needles {
-            Expr::Literal(value, _) => vec![scalar_str(value)?.to_owned()],
-            _ => return None,
-        },
-        "array_has_any" => literal_strings(needles)?,
-        _ => return None,
-    };
-    (!values.is_empty()).then_some((column.name.as_str(), values))
-}
-
-/// The column a list membership test reads: a bare column, or one cast to a
-/// list of strings. Type coercion casts a list whose item is named other
-/// than `item` (`element`, from Parquet) to rename it, and a cast to a list
-/// of strings keeps every value a string or list of strings holds.
-fn list_column(expr: &Expr) -> Option<&Column> {
-    match expr {
-        Expr::Column(column) => Some(column),
-        Expr::Cast(Cast { expr, field }) if is_string_list(field.data_type()) => match &**expr {
-            Expr::Column(column) => Some(column),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// The strings of a list literal, or of `make_array` over string literals.
-/// `None` when the list is null or an item is not a string, a null item
-/// included.
-fn literal_strings(expr: &Expr) -> Option<Vec<String>> {
-    match expr {
-        Expr::Literal(ScalarValue::List(list), _) => list_literal_strings(&**list),
-        Expr::Literal(ScalarValue::LargeList(list), _) => list_literal_strings(&**list),
-        Expr::ScalarFunction(call) if call.func.name() == "make_array" => call
-            .args
-            .iter()
-            .map(|arg| match arg {
-                Expr::Literal(value, _) => scalar_str(value).map(str::to_owned),
-                _ => None,
-            })
-            .collect(),
-        _ => None,
-    }
-}
-
-/// The strings of a list literal's one list. `None` when the list is null
-/// or an item is not a string, a null item included.
-fn list_literal_strings<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> Option<Vec<String>> {
-    if list.len() != 1 || list.is_null(0) {
-        return None;
-    }
-    let values = list.value(0);
-    let strings = Strings::of(values.as_ref())?;
-    (0..values.len())
-        .map(|at| strings.get(at).map(str::to_owned))
-        .collect()
-}
-
 /// Extract a UTF-8 string from a scalar literal, if it is one.
 fn scalar_str(v: &ScalarValue) -> Option<&str> {
     match v {
@@ -2888,7 +2787,6 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use datafusion::{
-        functions_nested::expr_fn::{array_has_any, make_array},
         logical_expr::expr::InList,
         prelude::{cast, col, lit},
     };
@@ -4848,40 +4746,6 @@ mod tests {
         ];
         for (plan, want) in cases {
             assert_eq!(plan.has_range(), want, "{plan:?}");
-        }
-    }
-
-    /// `array_has_any` matches a null value against a row's null item,
-    /// which the index does not hold: a list with a null item, a literal
-    /// list or `make_array`, is no membership test the postings answer.
-    #[test]
-    fn a_list_with_a_null_item_is_no_membership_test() {
-        let any = |needles: Expr| array_has_any(col("tags"), needles);
-        let items = |nullable: bool| {
-            let last = if nullable {
-                ScalarValue::Utf8(None)
-            } else {
-                ScalarValue::from("b")
-            };
-            [ScalarValue::from("a"), last]
-        };
-        for nullable in [false, true] {
-            let items = items(nullable);
-            let expected = (!nullable).then(|| ("tags", vec!["a".to_owned(), "b".to_owned()]));
-            for needles in [
-                lit(ScalarValue::List(ScalarValue::new_list_nullable(
-                    &items,
-                    &DataType::Utf8,
-                ))),
-                lit(ScalarValue::LargeList(ScalarValue::new_large_list(
-                    &items,
-                    &DataType::Utf8,
-                ))),
-                make_array(items.iter().cloned().map(lit).collect()),
-            ] {
-                let filter = any(needles);
-                assert_eq!(list_membership(&filter), expected, "{filter}");
-            }
         }
     }
 }
