@@ -461,9 +461,11 @@ pub enum CommitError {
     Fenced(String),
 
     /// The commit carries an update's replacement rows, and the table
-    /// already records the update's token from another attempt of it,
-    /// which published its own rows. Nothing is published; the update's
-    /// WAL is dropped.
+    /// already records the update's token from another commit: another
+    /// attempt of the update, which published its own rows, or a later
+    /// number of the token's scope, by which its writer gave the update up.
+    /// Nothing is published; the update's WAL is dropped unless its rows
+    /// are found in the table after all.
     #[error("superseded: {0}")]
     Superseded(String),
 

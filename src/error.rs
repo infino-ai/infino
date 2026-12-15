@@ -118,6 +118,12 @@ pub enum InfinoError {
     /// **Not retryable**: the writer has been replaced, and every later
     /// write under its epoch is refused the same way.
     ///
+    /// A refused append or update published nothing. A delete is different:
+    /// its tombstones are written outside the table's commit, so one cut off
+    /// while it ran may already have removed some or all of the rows it
+    /// matched, and those rows stay removed (see `Supertable::delete_with_token`).
+    /// Only rows committed before the takeover are removed that way.
+    ///
     /// [`IdempotencyToken::Fence`]: crate::IdempotencyToken::Fence
     #[error("fenced: {0}")]
     Fenced(String),

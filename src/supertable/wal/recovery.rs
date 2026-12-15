@@ -172,9 +172,14 @@ pub async fn scan_and_recover(
 /// `scope` just replaced: the WALs whose token is a fence of `scope` that
 /// the table has passed (see [`settle_fenced_off`]). Every other WAL is
 /// left to the sweeps that run as a table opens: a takeover is a commit,
-/// and making it wait on other writers' expired updates, or take this
-/// handle's own mutations in flight off it, would only slow it down. A WAL
-/// leased to `owner` is skipped for that reason, whatever its token.
+/// and making it wait on other writers' expired updates would only slow it
+/// down.
+///
+/// Whose lease a WAL carries does not matter. The lease names a table
+/// handle, not a writer, and `Connection::open_table` hands every caller in
+/// a process the same handle: the writer replaced may be one that shares
+/// this handle with the one taking over. A WAL this reaches is fenced off
+/// whoever holds it, so none of its writers can finish it.
 pub(crate) async fn settle_scope_fenced_off(
     supertable: &Supertable,
     scope: &str,
@@ -211,8 +216,7 @@ pub(crate) async fn settle_scope_fenced_off(
                     .load()
                     .idempotency_fenced_off(token)
         });
-        let own = doc.lease.as_ref().is_some_and(|l| l.owner == owner);
-        if !in_scope || own {
+        if !in_scope {
             continue;
         }
         match settle_fenced_off(supertable, &wal_store, doc, owner, lease_duration).await {
@@ -229,8 +233,11 @@ pub(crate) async fn settle_scope_fenced_off(
 /// that committed it may have died before retiring the rows it replaced,
 /// and the retry must not report the update done while they are live.
 /// Returns how many such WALs are left unfinished: held by another live
-/// lease, a race lost, or a finish that failed again. A WAL this engine
-/// cannot read, or one gone since the listing, is not counted.
+/// lease, or a race lost. A WAL this engine cannot read, or one gone since
+/// the listing, is not counted. Nor is one whose old rows are retired but a
+/// step finishing it failed again (`SweepStep::FinishDeferred`): the update
+/// is applied, and a finish step that keeps failing would otherwise fail
+/// every retry of it as a conflict. That WAL stays for the next sweep.
 pub(crate) async fn finish_token_wals(
     supertable: &Supertable,
     wal_store: &WalStore,
@@ -246,8 +253,11 @@ pub(crate) async fn finish_token_wals(
         if doc.state == WalState::Complete || doc.idempotency_token.as_ref() != Some(token) {
             continue;
         }
-        if !finish_one(supertable, wal_store, wal_id, owner, lease_duration).await {
-            unfinished += 1;
+        match recover_one(supertable, wal_store, wal_id, owner, lease_duration).await {
+            Ok(_) | Err(SweepStep::Vanished | SweepStep::FinishDeferred) => {}
+            Err(SweepStep::HeldByPeer | SweepStep::CasLost | SweepStep::Unreadable) => {
+                unfinished += 1;
+            }
         }
     }
     Ok(unfinished)
@@ -461,11 +471,11 @@ async fn settle_fenced_off(
     owner: SupertableHandleId,
     lease_duration: Duration,
 ) -> Result<OneWalOutcome, SweepStep> {
+    let inner = supertable.inner();
     let published = doc.op_kind == OpKind::Update
         && (doc.state == WalState::Appended
-            || doc.preallocated_superfile_id.is_some_and(|id| {
-                pipeline::manifest_contains(&supertable.inner().manifest.load_full(), id)
-            }));
+            || pipeline::update_rows_landed(inner, &inner.manifest.load_full(), &doc)
+                .map_err(|_| SweepStep::CasLost)?);
     if published {
         let (doc, etag) = match lease::take_over(
             wal_store,
@@ -516,6 +526,17 @@ async fn drive_to_complete(
 ) -> Result<OneWalOutcome, SweepStep> {
     let (post_doc, post_etag, append_ran) = match (doc.op_kind, doc.state) {
         (OpKind::Update, WalState::Intent) => {
+            // A driver that died after publishing the rows leaves the WAL in
+            // `Intent`; a merge since may have folded their superfile into
+            // another, which the append phase's own check would miss.
+            match pipeline::advance_if_rows_landed(supertable, wal_store, &doc, &etag).await {
+                Ok(Some((landed, landed_etag))) => {
+                    return finish_tombstones(supertable, wal_store, landed, landed_etag, true)
+                        .await;
+                }
+                Ok(None) => {}
+                Err(_) => return Err(SweepStep::CasLost),
+            }
             // Recovery is maintenance — a recovered WAL's build is not any
             // live op's work, so no collector.
             match pipeline::run_append_phase(supertable, wal_store, &doc, &etag, None).await {
@@ -544,6 +565,18 @@ async fn drive_to_complete(
         _ => return Err(SweepStep::CasLost),
     };
 
+    finish_tombstones(supertable, wal_store, post_doc, post_etag, append_ran).await
+}
+
+/// The tombstone phase of [`drive_to_complete`], once any append phase is
+/// done; `append_ran` when this drive published or found the rows.
+async fn finish_tombstones(
+    supertable: &Supertable,
+    wal_store: &WalStore,
+    post_doc: WalStateDoc,
+    post_etag: Etag,
+    append_ran: bool,
+) -> Result<OneWalOutcome, SweepStep> {
     let outcome =
         match pipeline::run_tombstone_phase(supertable, wal_store, &post_doc, &post_etag).await {
             // The rows are retired but finishing failed again: the WAL is
