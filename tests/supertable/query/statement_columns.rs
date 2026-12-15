@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Infino Authors
+
 //! A statement reads a table narrowed to the columns it names, and answers
 //! as it would over every column.
 
