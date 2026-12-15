@@ -1831,6 +1831,7 @@ impl SuperfileReader {
     /// the blocks wholly inside the range count from the directory, and only
     /// the blocks it cuts — at most two — are read. `None` when the
     /// superfile does not range-index the column with keys of `data_type`.
+    #[cfg(test)]
     pub(crate) async fn range_count(
         &self,
         field: FieldId,

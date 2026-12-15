@@ -1211,6 +1211,44 @@ impl SupertableProvider {
         }
     }
 
+    /// What superfile `entry` holds of each of `ranges` (`lo..=hi` pairs) on
+    /// one range-indexed column, by its range index, less the rows deleted
+    /// as of `now`. With no deleted rows the index counts every range (the
+    /// boundary blocks they share are read once); with deleted rows each
+    /// range's rows are read and the deleted ones taken out. `None` when the
+    /// superfile does not range-index the column with keys of `data_type`.
+    async fn indexed_range_counts(
+        &self,
+        entry: &Arc<SuperfileEntry>,
+        field: FieldId,
+        data_type: &DataType,
+        ranges: &[(u64, u64)],
+        now: Instant,
+    ) -> DfResult<Option<Vec<u64>>> {
+        let prepared = self.prepared_scan_file(Arc::clone(entry)).await?;
+        let reader = &prepared.reader;
+        let tombstones = self.deleted_rows(entry.superfile_id, now)?;
+        if tombstones.is_empty() {
+            return reader
+                .range_counts(field, data_type, ranges)
+                .await
+                .map_err(|e| DataFusionError::from(QueryError::from(e)));
+        }
+        let pool: &ThreadPool = &self.manifest.options.reader_pool;
+        let mut counts = Vec::with_capacity(ranges.len());
+        for &(lo, hi) in ranges {
+            let rows = reader
+                .range_rows(field, data_type, lo, hi, Some(pool))
+                .await
+                .map_err(QueryError::from)?;
+            let Some(rows) = rows else {
+                return Ok(None);
+            };
+            counts.push((rows - tombstones.as_ref()).len());
+        }
+        Ok(Some(counts))
+    }
+
     /// The rows of `survivors` the counted `range` holds, from each
     /// superfile's range index, and the superfiles with no range index over
     /// the column, which the count leaves out (see
@@ -1222,25 +1260,15 @@ impl SupertableProvider {
         now: Instant,
     ) -> DfResult<(u64, HashSet<Uuid>)> {
         let in_flight = self.manifest.options.superfiles_in_flight;
-        let pool: &ThreadPool = &self.manifest.options.reader_pool;
+        let ranges = [(range.lo, range.hi)];
         let counts = try_join_bounded(
             survivors.iter().cloned().map(|entry| {
-                let prepared = self.prepared_scan_file(Arc::clone(&entry));
+                let ranges = &ranges;
                 async move {
-                    let prepared = prepared.await?;
-                    let reader = &prepared.reader;
-                    let tombstones = self.deleted_rows(entry.superfile_id, now)?;
-                    let (field, data_type, lo, hi) =
-                        (range.field, &range.data_type, range.lo, range.hi);
-                    let count = match tombstones.is_empty() {
-                        true => reader.range_count(field, data_type, lo, hi).await,
-                        false => reader
-                            .range_rows(field, data_type, lo, hi, Some(pool))
-                            .await
-                            .map(|rows| rows.map(|rows| (rows - tombstones.as_ref()).len())),
-                    };
-                    let count = count.map_err(QueryError::from)?;
-                    Ok::<_, DataFusionError>((entry.superfile_id, count))
+                    let counts = self
+                        .indexed_range_counts(&entry, range.field, &range.data_type, ranges, now)
+                        .await?;
+                    Ok::<_, DataFusionError>((entry.superfile_id, counts.map(|counts| counts[0])))
                 }
             }),
             in_flight,
@@ -1291,34 +1319,12 @@ impl SupertableProvider {
         let now = Instant::now();
         self.prefetch_tombstones(&survivors, now).await;
         let in_flight = self.manifest.options.superfiles_in_flight;
-        let pool: &ThreadPool = &self.manifest.options.reader_pool;
-        let ranges = &ranges;
         let per_file = try_join_bounded(
             survivors.iter().cloned().map(|entry| {
-                let prepared = self.prepared_scan_file(Arc::clone(&entry));
+                let ranges = &ranges;
                 async move {
-                    let prepared = prepared.await?;
-                    let reader = &prepared.reader;
-                    let tombstones = self.deleted_rows(entry.superfile_id, now)?;
-                    let (field, data_type) = (first.field, &first.data_type);
-                    if tombstones.is_empty() {
-                        return reader
-                            .range_counts(field, data_type, ranges)
-                            .await
-                            .map_err(|e| DataFusionError::from(QueryError::from(e)));
-                    }
-                    let mut counts = Vec::with_capacity(ranges.len());
-                    for &(lo, hi) in ranges {
-                        let rows = reader
-                            .range_rows(field, data_type, lo, hi, Some(pool))
-                            .await
-                            .map_err(QueryError::from)?;
-                        let Some(rows) = rows else {
-                            return Ok(None);
-                        };
-                        counts.push((rows - tombstones.as_ref()).len());
-                    }
-                    Ok::<_, DataFusionError>(Some(counts))
+                    self.indexed_range_counts(&entry, first.field, &first.data_type, ranges, now)
+                        .await
                 }
             }),
             in_flight,
