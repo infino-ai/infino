@@ -529,9 +529,10 @@ struct PreparedFiles {
 
 impl PreparedFiles {
     /// Count `prepared`, just prepared for `entry`, toward what the statement's planning holds.
-    /// Not a file mapped whole from local disk: its reader stays cached, footer and all, whether a
-    /// statement holds it or not, so leaving later files to the scan for its sake frees nothing.
-    /// Every other file counts, cached or streamed uncached, as the statement keeps its footer.
+    /// Not a copy the cache never lets go (see `DiskCacheStore::keeps_reader`): its reader stays
+    /// cached, footer and all, whether a statement holds it or not, so leaving later files to the
+    /// scan for its sake frees nothing. Every other file counts, whole on disk, cached or streamed
+    /// uncached, as the statement keeps its footer.
     fn count_planned(
         &self,
         cache: Option<&Arc<DiskCacheStore>>,
@@ -550,7 +551,7 @@ impl PreparedFiles {
         entry: &SuperfileEntry,
         prepared: &PreparedScanFile,
     ) -> u64 {
-        match cache.is_some_and(|cache| cache.holds_mapped(&entry.uri, &prepared.reader)) {
+        match cache.is_some_and(|cache| cache.keeps_reader(&entry.uri, &prepared.reader)) {
             true => 0,
             false => prepared.metadata_bytes(),
         }
@@ -12195,14 +12196,17 @@ pub(crate) mod tests {
         );
     }
 
-    /// A file already on disk whole costs planning nothing, so it does not count toward the share.
+    /// A file already on disk whole counts toward the share as any other does: the cache lets its
+    /// reader go once no statement holds it, so a statement holding it keeps its footer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn files_already_on_disk_whole_do_not_count_toward_the_planning_share() {
-        // Three files, a share one byte past the first file's metadata.
+    async fn files_already_on_disk_whole_count_toward_the_planning_share() {
+        // Three files, a share one byte past the first file's metadata, one open at a time.
         //  - an index statement opens all three in planning, and their downloads land;
-        //  - a plain scan then prepares all three: mapped whole, none counts.
-        // Counted, the second file would fill the share and the scan would open the third.
-        // This test pins that mapped files stay out of the count.
+        //  - a plain scan then prepares the first two, the second filling the share, and leaves
+        //    the third to its scan;
+        //  - the answer has every row.
+        // This test pins that mapped files count: uncounted, planning would hold every footer of
+        // a table whose files all fit the disk.
         let (_storage, _cache_dir, _cache, measured, storage) =
             table_charged_to(HeapBudget::with_budget(None));
         let provider = provider_of(&measured);
@@ -12228,7 +12232,11 @@ pub(crate) mod tests {
         let plain = format!("SELECT title FROM {TABLE_NAME}");
         let (provider, _ctx, titles) = titles_of(&table, &plain).await;
         assert_eq!(titles, budget_test_titles());
-        assert_eq!(provider.prepared_scan_files.files.len(), BUDGET_TEST_FILES);
+        assert_eq!(
+            provider.prepared_scan_files.files.len(),
+            BUDGET_TEST_FILES - 1,
+            "the scan opened the third"
+        );
     }
 
     /// Short of memory, a long scan lets go of the files it finished as it opens later ones, not

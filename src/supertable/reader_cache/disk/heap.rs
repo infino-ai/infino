@@ -7,10 +7,12 @@
 //! budget does not count that memory. So:
 //! - each counted cache entry holds a [`HeapReservation`], which gives its bytes back when it drops;
 //! - past the budget, and only while the rest of the process leaves the metadata less room than the
-//!   budget, the files read lazily or held whole in memory that no query holds leave the cache,
-//!   oldest first, until they fit what queries leave of the budget (never under a quarter of it),
-//!   keeping their downloaded blocks on disk; when held files fill it, tables' cached SQL sessions
-//!   go too. A file mapped whole from local disk is not counted, and this budget never drops it;
+//!   budget, the files no query holds leave the cache, oldest first, until they fit what queries
+//!   leave of the budget (never under a quarter of it). A file read lazily keeps its downloaded
+//!   blocks on disk, and a file mapped whole from local disk keeps its copy there, still charged,
+//!   for the next read to open with no read of storage. When held files fill the budget, tables'
+//!   cached SQL sessions go too. A copy mapped without its vector blob, which reads that blob
+//!   through a block source of its own, is not counted, and this budget never drops it;
 //! - doc-id maps a query can do without take at most half of it; when a new one would not fit, the
 //!   files keeping the least recently used ones that no query holds leave the cache to make room.
 
@@ -165,7 +167,7 @@ fn oldest_unheld(caches: &[Arc<DiskCacheStore>], bytes_of: impl Fn(&CachedEntry)
         let now_us = cache.now_us();
         for entry in cache.cached.iter() {
             let bytes = bytes_of(entry.value());
-            if bytes > 0 && cache.reclaimable_lazy_entry(entry.key(), entry.value()) {
+            if bytes > 0 && cache.reclaimable_entry(entry.key(), entry.value()) {
                 let last = entry.value().last_access_us.load(Ordering::Acquire);
                 oldest.push((
                     Reverse(now_us.saturating_sub(last)),
@@ -193,7 +195,7 @@ fn release_oldest(
         if !more(freed) {
             break;
         }
-        if let Some(reader) = caches[at].release_lazy_entry(&uri) {
+        if let Some(reader) = caches[at].release_entry(&uri) {
             released.push(reader);
             freed += bytes;
         }
@@ -693,8 +695,8 @@ impl DiskCacheStore {
 
     /// Count `bytes` more of what `reader` keeps decoded against the budget, until `uri`'s file
     /// leaves the cache. Counted only while the cache still holds that reader for `uri`, so an
-    /// evicted file's reader never counts against its replacement. A file mapped whole from local
-    /// disk is not counted: this budget never drops it.
+    /// evicted file's reader never counts against its replacement. A copy mapped without its
+    /// vector blob is not counted: this budget never drops it (see `CachedEntry::reader_can_leave`).
     pub(crate) fn charge_heap(
         &self,
         uri: &SuperfileUri,
@@ -704,7 +706,7 @@ impl DiskCacheStore {
         let Some(entry) = self.cached.get(uri).map(|entry| Arc::clone(entry.value())) else {
             return;
         };
-        if entry.mmap().is_some() || !Arc::ptr_eq(&entry.reader, reader) {
+        if !entry.reader_can_leave() || !Arc::ptr_eq(&entry.reader, reader) {
             return;
         }
         entry
@@ -713,12 +715,13 @@ impl DiskCacheStore {
             .add(bytes);
     }
 
-    /// Whether `reader` is `uri`'s cached reader over a file mapped whole from local disk, which
-    /// stays cached, footer and all, whether a statement holds it or not.
-    pub(crate) fn holds_mapped(&self, uri: &SuperfileUri, reader: &Arc<SuperfileReader>) -> bool {
+    /// Whether `reader` is `uri`'s cached reader over a copy the cache never lets go (see
+    /// `CachedEntry::reader_can_leave`), which stays cached, footer and all, whether a statement
+    /// holds it or not.
+    pub(crate) fn keeps_reader(&self, uri: &SuperfileUri, reader: &Arc<SuperfileReader>) -> bool {
         self.cached
             .get(uri)
-            .is_some_and(|entry| entry.mmap().is_some() && Arc::ptr_eq(&entry.reader, reader))
+            .is_some_and(|entry| !entry.reader_can_leave() && Arc::ptr_eq(&entry.reader, reader))
     }
 }
 
@@ -1385,11 +1388,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mapped_file_is_not_counted_or_dropped() {
+    async fn a_mapped_file_is_counted_and_its_copy_stays_on_disk_when_it_goes() {
         // A whole file mapped from local disk, over a budget of 0, the process short of memory.
-        //  - counting it counts nothing;
-        //  - the pass keeps it, and the disk budget still matches what is on disk.
-        // This test pins that the budget covers only files that can leave.
+        //  - counting it counts it;
+        //  - the pass lets its reader go, and its copy stays on disk, charged as before;
+        //  - the next read opens that copy, with no read of storage.
+        // This test pins that a cache of whole files keeps their metadata to the budget: on a
+        // table whose files all fit the disk, every file's footer would otherwise stay.
         let (_dir, store) = store_with_budget(Some(0));
         let uri = SuperfileUri::new_v4();
         put_superfile(&store, &uri, tiny_superfile_bytes()).await;
@@ -1402,10 +1407,24 @@ mod tests {
             store.cached.get(&uri).is_some_and(|e| e.mmap().is_some()),
             "mapped"
         );
+        let fetches = store.stats().n_cold_fetches;
         store.charge_heap(&uri, &cached_reader(&store, &uri), ENTRY_BYTES);
-        assert_eq!(store.heap_budget().charged(), 0, "not counted");
+        assert_eq!(store.heap_budget().charged(), ENTRY_BYTES, "counted");
         store.heap_budget().release_over_budget();
-        assert!(store.is_cached(&uri), "kept");
+        assert!(!store.is_cached(&uri), "its reader went");
+        assert_eq!(store.heap_budget().charged(), 0, "and its count with it");
+        assert!(store.cache_path(&uri).exists(), "its copy stayed");
+        store.assert_budget_consistent();
+        let (key, storage) = (uri.storage_path(), Arc::clone(&store.storage));
+        store
+            .reader_synchronous_with_storage(&uri, &key, storage)
+            .await
+            .expect("reopen");
+        assert!(
+            store.cached.get(&uri).is_some_and(|e| e.mmap().is_some()),
+            "mapped again"
+        );
+        assert_eq!(store.stats().n_cold_fetches, fetches, "from its copy");
         store.assert_budget_consistent();
     }
 
