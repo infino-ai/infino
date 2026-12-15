@@ -5032,9 +5032,19 @@ mod tests {
             gate.open();
         }
         let result = returned.recv_timeout(CANCEL_RETURNS_WITHIN);
+        // The call can return before the aborted statement task is dropped, and that drop raises
+        // the loads' stop flag. A parked load waits for that flag, so the loads must leave while
+        // the gate is still shut.
+        let left = wait_for_left_running_work(sections, &gate);
         gate.open();
         worker.join().expect("the query thread");
+        // Whatever the open released is counted before the caller measures.
         wait_for_left_running_work(sections, &gate);
+        assert!(
+            left,
+            "parked loads did not leave: the stop flag was not raised when the statement was \
+             dropped"
+        );
         (result.expect("the cancelled statement returns"), at_cancel)
     }
 
@@ -5101,8 +5111,8 @@ mod tests {
 
     /// Wait for the loads a cancelled statement left running to end: none at `gate`, no group
     /// held in `sections`, and no decode for [`LEFT_RUNNING_QUIET`]; at most
-    /// [`LEFT_RUNNING_ENDS_WITHIN`].
-    fn wait_for_left_running_work(sections: &[Arc<SummariesSection>], gate: &Gate) {
+    /// [`LEFT_RUNNING_ENDS_WITHIN`]. Whether they ended by then.
+    fn wait_for_left_running_work(sections: &[Arc<SummariesSection>], gate: &Gate) -> bool {
         let deadline = Instant::now() + LEFT_RUNNING_ENDS_WITHIN;
         let mut last = (decodes(sections), Instant::now());
         while Instant::now() < deadline {
@@ -5114,9 +5124,10 @@ mod tests {
                 && kept_and_held(sections).1 == 0
                 && last.1.elapsed() >= LEFT_RUNNING_QUIET
             {
-                return;
+                return true;
             }
             sleep(LEFT_RUNNING_POLL);
         }
+        false
     }
 }

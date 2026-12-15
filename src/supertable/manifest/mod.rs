@@ -5126,7 +5126,7 @@ fn hold_sections(
             }
         }
         #[cfg(test)]
-        section_gate::after_read(section);
+        section_gate::after_read(section, stop);
     }
     held
 }
@@ -5134,17 +5134,24 @@ fn hold_sections(
 /// Parks a load after it reads a section, so a test can act while the load is mid-way.
 #[cfg(test)]
 pub(crate) mod section_gate {
-    use std::sync::{
-        Arc, Condvar, Mutex, PoisonError, Weak,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        sync::{
+            Arc, Condvar, Mutex, PoisonError, Weak,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Duration,
     };
 
     use super::SummariesSection;
 
+    /// How often a load at a gate looks at its stop flag, which raises no wake of its own.
+    const STOP_POLL: Duration = Duration::from_millis(1);
+
     /// Each gated section's address, and its gate.
     static GATES: Mutex<Vec<(usize, Weak<Gate>)>> = Mutex::new(Vec::new());
 
-    /// A gate the loads of its sections wait at once they read one, until it opens.
+    /// A gate the loads of its sections wait at once they read one, until it opens or their stop
+    /// flag is raised.
     #[derive(Default)]
     pub(crate) struct Gate {
         /// Sections read so far, and whether the gate is open.
@@ -5199,8 +5206,9 @@ pub(crate) mod section_gate {
         }
     }
 
-    /// Count a read of `section` at its gate, if it has one, and wait there until it opens.
-    pub(super) fn after_read(section: &SummariesSection) {
+    /// Count a read of `section` at its gate, if it has one, and wait there until it opens or
+    /// `stop` is raised.
+    pub(super) fn after_read(section: &SummariesSection, stop: &AtomicBool) {
         let address = section as *const SummariesSection as usize;
         let gate = GATES
             .lock()
@@ -5214,12 +5222,15 @@ pub(crate) mod section_gate {
         gate.inside.fetch_add(1, Ordering::AcqRel);
         gate.state.lock().unwrap_or_else(PoisonError::into_inner).0 += 1;
         gate.changed.notify_all();
-        let state = gate.state.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(
-            gate.changed
-                .wait_while(state, |(_, open)| !*open)
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        let mut state = gate.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.1 && !stop.load(Ordering::Acquire) {
+            state = gate
+                .changed
+                .wait_timeout(state, STOP_POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        drop(state);
         gate.inside.fetch_sub(1, Ordering::AcqRel);
     }
 }
