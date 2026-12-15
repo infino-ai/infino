@@ -28,11 +28,13 @@ use crate::{
 };
 
 impl Supertable {
-    /// Merge small or underfilled superfiles into larger ones, then run a
+    /// Merge small or underfilled superfiles into larger ones, rewrite every
+    /// superfile in an older format into the current one, then run a
     /// best-effort gc sweep (orphaned superfiles/manifests + dead tombstone
     /// sidecars) and a best-effort WAL sweep (completed mutation state and
-    /// arrow sidecars). Pass [`OptimizeOptions::default`] for engine
-    /// defaults. Requires durable storage.
+    /// arrow sidecars). A superfile that cannot be rewritten fails the call
+    /// once the other steps have run. Pass [`OptimizeOptions::default`] for
+    /// engine defaults. Requires durable storage.
     #[doc(alias = "compact")]
     // Shares every step below with the detached background sweeps, so the
     // span tags it `optimize`: same code, but a caller is blocked on it and

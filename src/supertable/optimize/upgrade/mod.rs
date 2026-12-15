@@ -292,8 +292,8 @@ pub(crate) fn plan_jobs(stale: &[StaleSuperfile], reanalyze: bool) -> Vec<(Compa
 
 /// The distinct columns no repair can fix, in first-seen order.
 ///
-/// Both reports name these, and the docs promise the two agree — so they
-/// read it from here rather than each folding the same list themselves.
+/// The upgrade's warning and the status both name these columns from here,
+/// so the two agree.
 fn unrepairable_column_names(stale: &[StaleSuperfile]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for file in stale {
