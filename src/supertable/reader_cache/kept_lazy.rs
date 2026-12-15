@@ -192,7 +192,7 @@ impl KeptLazyReaders {
     }
 
     /// The bytes the kept readers weigh together.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-helpers"))]
     pub(super) fn bytes(&self) -> usize {
         self.state().bytes
     }

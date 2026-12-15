@@ -5680,10 +5680,16 @@ pub(super) fn prepare_superfile_named(
 
     let bytes_for_storage = inner.options.storage.is_some().then(|| shard.bytes.clone());
     let cache_attached = inner.options.disk_cache.is_some() && inner.options.storage.is_some();
-    // `bytes_for_store` (in-memory tier) is gated only on cache attachment —
-    // a cache-attached producer keeps superfile bytes out of the unbounded
-    // in-memory store regardless of whether we pre-populate the disk cache.
-    let bytes_for_store = (!cache_attached).then(|| shard.bytes.clone());
+    // `bytes_for_store` (the in-memory tier) only for a table with no
+    // storage, where it is the superfile's one home. The in-memory store
+    // never evicts, and each superfile in it is its bytes and its parsed
+    // footer, which at thousands of columns is about a kilobyte per column:
+    // a writer that kept every superfile it committed there grew with
+    // commits x columns until it was dropped. A table with storage reads a
+    // superfile it committed as it reads one it did not: through the disk
+    // cache when one is attached, else through the storage tier's kept
+    // readers, which are bounded and charged to the connection's budget.
+    let bytes_for_store = inner.options.storage.is_none().then(|| shard.bytes.clone());
     // Warm-fill the disk cache when attached AND the producer opts in
     // (`prepopulate_cache_on_commit`, default true): commits are durable in
     // object storage first, then mirrored locally so maintenance/compaction
@@ -16711,6 +16717,76 @@ mod tests {
         );
     }
 
+    /// A table with storage and no disk cache keeps nothing whole of what it
+    /// committed once each commit is published, but the open latest part's
+    /// summaries section: no superfile in the in-memory store, which never
+    /// evicts, and no sealed part's section bytes. The latest part's section
+    /// stays resident because the next commit re-encodes it. Everything
+    /// reads back from storage, so every row and every statistic still
+    /// reads.
+    #[test]
+    fn a_writer_with_storage_and_no_cache_keeps_no_committed_bytes() {
+        /// One superfile per part, so each commit seals the part before it.
+        const SUPERFILES_PER_PART: u64 = 1;
+        /// Commits the test makes, one superfile each.
+        const COMMITS: usize = 3;
+
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let mut options = default_supertable_options().with_storage(Arc::clone(&storage));
+        options.target_superfiles_per_part = SUPERFILES_PER_PART;
+        let table = Supertable::create(options).expect("create");
+        let mut writer = table.writer().expect("writer");
+        for title in ["alpha", "beta", "gamma"] {
+            writer.append(&build_title_batch(&[title])).expect("append");
+            writer.commit().expect("commit");
+        }
+        assert_eq!(
+            writer.inner.options.store.resident_bytes(),
+            0,
+            "no committed superfile is kept in memory"
+        );
+        let manifest = writer.inner.manifest.load_full();
+        assert_eq!(
+            manifest.get_all_list_entries().len(),
+            COMMITS,
+            "each commit sealed the part before it"
+        );
+        let superfiles = manifest.get_all_superfiles();
+        assert_eq!(superfiles.len(), COMMITS);
+        for (index, entry) in superfiles.iter().enumerate() {
+            let ScalarStats::Section { section, .. } = &entry.scalar_stats else {
+                panic!("a committed superfile reads its statistics from a section");
+            };
+            if index + 1 == superfiles.len() {
+                assert!(
+                    section.held_bytes().is_some(),
+                    "the open latest part's section stays resident"
+                );
+            } else {
+                assert!(
+                    section.held_bytes().is_none(),
+                    "a sealed part's section is not held whole"
+                );
+            }
+            assert!(entry.scalar_stats.readable(), "its statistics read back");
+            assert!(!entry.scalar_stats.map().is_empty());
+        }
+        let counted = table
+            .reader()
+            .expect("reader")
+            .query_sql("SELECT COUNT(*) AS n FROM supertable")
+            .expect("count");
+        let n = counted[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .expect("a count")
+            .value(0);
+        assert_eq!(n, 3, "every committed row reads");
+    }
+
     /// A commit that lands while a stamp builds its successor moves the
     /// pointer past the stamp's snapshot. The stamp reloads and retries
     /// instead of failing on that first lost race.
@@ -20037,11 +20113,7 @@ mod tests {
 
     fn committed_reader(st: &Supertable) -> (Arc<SuperfileEntry>, Arc<SuperfileReader>) {
         let entry = Arc::clone(&st.reader().expect("reader").manifest().superfiles[0]);
-        let reader = st
-            .options()
-            .store
-            .reader(&entry.uri)
-            .expect("committed superfile reader");
+        let reader = st.options().committed_superfile_reader(&entry);
         (entry, reader)
     }
 
@@ -25341,11 +25413,7 @@ supertable:
                 n_scored_docs: 1,
             })
         );
-        let fts = manifest
-            .options
-            .store
-            .reader(&rewritten.uri)
-            .expect("reader");
+        let fts = manifest.options.committed_superfile_reader(&rewritten);
         let declared = fts
             .fts()
             .expect("fts index")
