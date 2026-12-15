@@ -1481,7 +1481,16 @@ async fn do_tombstone_apply(
     // the caller to reissue a mutation that already happened.
     let (n_tombstoned, n_not_found) = count_outcomes(&wal_cur.tombstone_progress);
     tracing::debug!("tombstone apply settled {n_tombstoned} tombstoned, {n_not_found} not found");
-    match finish_retired(inner, wal_store, &wal_cur, &etag_cur, lease_span, &landed_now).await {
+    match finish_retired(
+        inner,
+        wal_store,
+        &wal_cur,
+        &etag_cur,
+        lease_span,
+        &landed_now,
+    )
+    .await
+    {
         Ok((doc, etag)) => {
             wal_cur = doc;
             etag_cur = etag;
