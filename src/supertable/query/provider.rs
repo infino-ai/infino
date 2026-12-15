@@ -7486,7 +7486,8 @@ pub(crate) mod tests {
             reader_cache::disk::{
                 HeapBudget,
                 test_support::{
-                    PROMOTE_TIMEOUT, cache_buffered, lazy_entries, reclaimable_lazy_entries,
+                    PROMOTE_TIMEOUT, RecordingStorage, cache_buffered, lazy_entries,
+                    reclaimable_lazy_entries,
                 },
             },
             schema::change::{FieldPatch, SchemaPatch},
@@ -12461,6 +12462,139 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(kept, 1, "one file has deletes");
+    }
+
+    /// Three files of two rows, a row deleted from each, read through storage that records each
+    /// ranged read.
+    fn table_of_left_files() -> (TempDir, TempDir, Arc<RecordingStorage>, Supertable) {
+        let storage_dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let recording = RecordingStorage::over(local);
+        let storage: Arc<dyn StorageProvider> = recording.clone();
+        let options = || default_supertable_options().with_storage(Arc::clone(&storage));
+        {
+            let table = Supertable::create(options()).expect("create");
+            let mut writer = table.writer().expect("writer");
+            for file in 0..MIXED_DELETE_FILES {
+                writer
+                    .append(&build_title_batch(&[
+                        &format!("a{file}"),
+                        &format!("b{file}"),
+                    ]))
+                    .expect("append");
+                writer.commit().expect("commit");
+            }
+            writer.delete(col("title").gt_eq(lit("b"))).expect("delete");
+            writer.commit().expect("commit the delete");
+        }
+        let (cache_dir, _cache, table) =
+            opened_charged_to(options(), HeapBudget::with_budget(None));
+        (storage_dir, cache_dir, recording, table)
+    }
+
+    /// `entry` as a manifest that does not carry the file's open bytes records it, so opening the
+    /// file reads them from storage.
+    fn without_open_bytes(entry: &SuperfileEntry) -> Arc<SuperfileEntry> {
+        let mut entry = entry.clone();
+        if let Some(offsets) = entry.subsection_offsets.as_mut() {
+            offsets.open_blob.clear();
+        }
+        Arc::new(entry)
+    }
+
+    /// Planning's open of a left file reads nothing from storage when the manifest carries the
+    /// file's open bytes, and only those bytes when it does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_left_file_reads_from_storage_only_what_the_manifest_lacks() {
+        // Two files with a deleted row each: one opened as the manifest records it, the other as a
+        // manifest without its open bytes records it.
+        // This test pins the requests a left file costs planning: none, or its open ranges.
+        let (_storage_dir, _cache_dir, recording, table) = table_of_left_files();
+        let provider = provider_of(&table);
+        let now = Instant::now();
+        let entries = provider.manifest().superfiles.clone();
+        let reads_of =
+            |entry: &SuperfileEntry, from| recording.ranges_of_since(&entry.storage_path(), from);
+        let from = recording.n_ranges();
+        provider.left_file(&entries[0], now).await.expect("left");
+        assert!(
+            reads_of(&entries[0], from).is_empty(),
+            "the manifest's open bytes serve the open"
+        );
+        let bare = without_open_bytes(&entries[1]);
+        let offsets = bare.subsection_offsets.as_ref().expect("offsets");
+        let open_ranges = 1 + offsets.fts_open_ranges.len() + offsets.vec_open_ranges.len();
+        let from = recording.n_ranges();
+        provider.left_file(&bare, now).await.expect("left");
+        assert_eq!(
+            reads_of(&bare, from).len(),
+            open_ranges,
+            "the open reads its tail and its open ranges, once each"
+        );
+    }
+
+    /// A left file whose open fails fails planning, rather than leaving its deleted rows in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_left_file_whose_open_fails_fails_planning() {
+        // A file with a deleted row whose object is gone, opened as a manifest without its open
+        // bytes records it, so the open has to read the object.
+        let (_storage_dir, _cache_dir, recording, table) = table_of_left_files();
+        let provider = provider_of(&table);
+        let bare = without_open_bytes(&provider.manifest().superfiles[0]);
+        recording
+            .delete(&bare.storage_path())
+            .await
+            .expect("remove the object");
+        assert!(
+            provider.left_file(&bare, Instant::now()).await.is_err(),
+            "the failed open is an error"
+        );
+    }
+
+    /// A statement dropped while planning opens a left file stops that open: nothing of the file
+    /// is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_left_file_open_stops_with_its_statement() {
+        // A file with a deleted row opened as a manifest without its open bytes records it, its
+        // first read held until the open is dropped, and then let go.
+        // This test pins that the open runs only while planning waits for it: run on, it would
+        // keep the file's reader.
+        let (_storage_dir, _cache_dir, recording, table) = table_of_left_files();
+        let provider = provider_of(&table);
+        let bare = without_open_bytes(&provider.manifest().superfiles[0]);
+        let now = Instant::now();
+        provider
+            .deleted_rows(bare.superfile_id, now)
+            .expect("deletes read first, so the held read is the open's");
+        recording.pause_next_read();
+        {
+            let open = provider.left_file(&bare, now);
+            tokio::pin!(open);
+            let paused = async {
+                while !recording.is_paused() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                _ = &mut open => panic!("the open waits on its held read"),
+                () = paused => {}
+            }
+        }
+        recording.resume();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let resident = superfile_reader_in_memory(
+            &provider.store,
+            provider.disk_cache.as_ref(),
+            provider.manifest.options.storage.as_ref(),
+            &bare.uri,
+            &bare.storage_path(),
+            ReadIntent::Stream,
+        );
+        assert!(
+            resident.is_none(),
+            "the dropped open kept the file's reader"
+        );
     }
 
     /// A file planning already prepared, or one whose size the manifest does not record, is never
