@@ -3578,9 +3578,9 @@ mod tests {
 
     /// A read at the seq an update's commit stamps keeps the update's bits,
     /// and is cached that way, even when it runs before the process releases
-    /// them. Before, a read in that window took the bits out and cached the
-    /// result under the new seq, and the old row read as live beside its
-    /// replacement until something else stamped the superfile.
+    /// them: a read in that window that took the bits out and cached the
+    /// result under the new seq would leave the old row reading as live
+    /// beside its replacement until something else stamped the superfile.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_read_before_the_release_keeps_a_published_updates_bits() {
         let (_dir, st, ws, sf, first, last) = published_superfile_fixture(&["a", "b"], 9_000).await;
@@ -3627,6 +3627,41 @@ mod tests {
         run_tombstone_phase(&st, &ws, &wal, &etag)
             .await
             .expect("finish");
+    }
+
+    /// A reader pinned to a manifest from before an update's commit keeps the
+    /// old row when its first read of the superfile comes after the update
+    /// is done: storage then holds the update's bits, and the cache still
+    /// takes them out of a read of the older seq, so the reader does not
+    /// lose a row whose replacement its snapshot does not hold.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_pinned_before_an_update_keeps_the_old_row_after_the_release() {
+        let (_dir, st, ws, sf, first, last) = published_superfile_fixture(&["a", "b"], 9_000).await;
+        // The superfile has a stamped delete, so its lookups read the sidecar.
+        update_row(&st, &ws, first, "a2", 9_100, 9_500, Uuid::from_u128(0x9A01)).await;
+        let cache = st.inner().tombstone_cache.clone().expect("cache");
+        let before = st.inner().manifest.load_full();
+        update_row(&st, &ws, last, "b2", 9_200, 9_600, Uuid::from_u128(0x9A02)).await;
+        let after = st.inner().manifest.load_full();
+
+        // Nothing cached for the old seq: the old reader's read goes to storage.
+        cache.clear();
+        let at_old = cache
+            .pinned_to(Arc::clone(&before))
+            .bitmap_for(sf, Instant::now())
+            .expect("read at the old seq");
+        let at_new = cache
+            .pinned_to(Arc::clone(&after))
+            .bitmap_for(sf, Instant::now())
+            .expect("read at the new seq");
+        assert_eq!(
+            at_old.len(),
+            1,
+            "the old seq reads only the delete in its own snapshot"
+        );
+        assert_eq!(at_new.len(), 2, "the new seq reads both updates' bits");
+        assert!(at_old.is_subset(&at_new));
+        assert_eq!(visible_titles(&st), ["a2", "b2"]);
     }
 
     /// An update an older binary appended before landing its bits reaches

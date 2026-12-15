@@ -49,6 +49,7 @@ use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
 use thiserror::Error;
+use tracing::warn;
 
 use crate::{
     storage::StorageError,
@@ -317,7 +318,13 @@ async fn drive_to_complete(
             let (doc, etag) =
                 match pipeline::land_update_tombstones(supertable, wal_store, &doc, &etag).await {
                     Ok(landed) => landed,
-                    Err(_) => return Err(SweepStep::CasLost),
+                    Err(e) => {
+                        // Counted as a skip like the other steps' failures,
+                        // but a storage error is not a peer acting first.
+                        let wal_id = doc.wal_id.0;
+                        warn!(wal_id, error = %e, "recovery could not land an update's tombstones");
+                        return Err(SweepStep::CasLost);
+                    }
                 };
             // Recovery is maintenance — a recovered WAL's build is not any
             // live op's work, so no collector.
