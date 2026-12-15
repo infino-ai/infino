@@ -1226,35 +1226,8 @@ pub(crate) async fn open_batch_overlay(
     inner: Arc<dyn LazyByteSource>,
 ) -> Result<PrefetchedSource, StorageError> {
     let total_size = offsets.total_size;
-    // Match `SuperfileReader::open_lazy_with`'s parquet tail
-    // speculation length so the overlay covers the entire
-    // upcoming `source.tail()` call.
-    let parquet_tail_len = DEFAULT_TAIL_SPECULATIVE_BYTES.min(total_size);
-    let parquet_tail_start = total_size.saturating_sub(parquet_tail_len);
-
-    // Seed the inner lazy readers with exact open-time metadata
-    // when the manifest carries it. Older/incomplete hints fall
-    // back to fixed headers; the readers then discover the rest.
-    let vec_ranges = if !offsets.vec_open_ranges.is_empty() {
-        offsets.vec_open_ranges.clone()
-    } else {
-        match offsets.vec {
-            Some((off, len)) if len > 0 => {
-                vec![(off, VECTOR_OPEN_HEADER_FALLBACK_BYTES.min(len))]
-            }
-            _ => Vec::new(),
-        }
-    };
-    let fts_ranges = if !offsets.fts_open_ranges.is_empty() {
-        offsets.fts_open_ranges.clone()
-    } else {
-        match offsets.fts {
-            Some((off, len)) if len > 0 => {
-                vec![(off, FTS_OPEN_HEADER_FALLBACK_BYTES.min(len))]
-            }
-            _ => Vec::new(),
-        }
-    };
+    let ((parquet_tail_start, parquet_tail_len), vec_ranges, fts_ranges) =
+        open_batch_ranges(offsets);
     let mut overlay = PrefetchedSource::new(inner);
     for (off, bytes) in &offsets.open_blob {
         overlay.install(*off, Bytes::copy_from_slice(bytes));
@@ -1295,6 +1268,58 @@ pub(crate) async fn open_batch_overlay(
         }
     }
     Ok(overlay)
+}
+
+/// Whether the manifest entry `offsets` belongs to carries its whole open batch inline, so the
+/// open over [`open_batch_overlay`] fetches nothing from the object: the parquet tail and every
+/// vector and FTS open range lie within its open blob.
+pub(crate) fn open_batch_inline(offsets: &SubsectionOffsets) -> bool {
+    let (tail, vec_ranges, fts_ranges) = open_batch_ranges(offsets);
+    (tail.1 == 0 || uncovered_ranges(&offsets.open_blob, &[tail]).is_empty())
+        && uncovered_ranges(&offsets.open_blob, &vec_ranges).is_empty()
+        && uncovered_ranges(&offsets.open_blob, &fts_ranges).is_empty()
+}
+
+/// The ranges a lazy open of the object `offsets` describes reads, as `(offset, len)`: the
+/// parquet tail, then the vector and the FTS open ranges.
+fn open_batch_ranges(
+    offsets: &SubsectionOffsets,
+) -> ((u64, u64), Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let total_size = offsets.total_size;
+    // Match `SuperfileReader::open_lazy_with`'s parquet tail
+    // speculation length so the overlay covers the entire
+    // upcoming `source.tail()` call.
+    let parquet_tail_len = DEFAULT_TAIL_SPECULATIVE_BYTES.min(total_size);
+    let parquet_tail_start = total_size.saturating_sub(parquet_tail_len);
+
+    // Seed the inner lazy readers with exact open-time metadata
+    // when the manifest carries it. Older/incomplete hints fall
+    // back to fixed headers; the readers then discover the rest.
+    let vec_ranges = if !offsets.vec_open_ranges.is_empty() {
+        offsets.vec_open_ranges.clone()
+    } else {
+        match offsets.vec {
+            Some((off, len)) if len > 0 => {
+                vec![(off, VECTOR_OPEN_HEADER_FALLBACK_BYTES.min(len))]
+            }
+            _ => Vec::new(),
+        }
+    };
+    let fts_ranges = if !offsets.fts_open_ranges.is_empty() {
+        offsets.fts_open_ranges.clone()
+    } else {
+        match offsets.fts {
+            Some((off, len)) if len > 0 => {
+                vec![(off, FTS_OPEN_HEADER_FALLBACK_BYTES.min(len))]
+            }
+            _ => Vec::new(),
+        }
+    };
+    (
+        (parquet_tail_start, parquet_tail_len),
+        vec_ranges,
+        fts_ranges,
+    )
 }
 
 async fn fetch_hint_ranges(
@@ -5537,6 +5562,41 @@ mod tests {
             fts_open_ranges: Vec::new(),
             open_blob: Vec::new(),
         }
+    }
+
+    /// Size of the object in the open-batch completeness test.
+    const INLINE_TEST_SIZE: u64 = 1 << 20;
+    /// Where its FTS open range starts, and how long it is.
+    const INLINE_TEST_FTS_AT: u64 = 4096;
+    const INLINE_TEST_FTS_LEN: u64 = 512;
+
+    /// An open batch is inline only when the blob covers the parquet tail and every open range.
+    #[test]
+    fn an_open_batch_is_inline_only_when_its_blob_covers_every_open_range() {
+        let tail_len = DEFAULT_TAIL_SPECULATIVE_BYTES.min(INLINE_TEST_SIZE);
+        let tail = (
+            INLINE_TEST_SIZE - tail_len,
+            vec![0u8; usize::try_from(tail_len).expect("fits")],
+        );
+        let fts = (
+            INLINE_TEST_FTS_AT,
+            vec![0u8; usize::try_from(INLINE_TEST_FTS_LEN).expect("fits")],
+        );
+        let offsets = |open_blob: Vec<(u64, Vec<u8>)>| SubsectionOffsets {
+            fts_open_ranges: vec![(INLINE_TEST_FTS_AT, INLINE_TEST_FTS_LEN)],
+            open_blob,
+            ..offsets_without_open_blob(INLINE_TEST_SIZE)
+        };
+        assert!(open_batch_inline(&offsets(vec![tail.clone(), fts.clone()])));
+        assert!(
+            !open_batch_inline(&offsets(vec![tail.clone()])),
+            "the FTS open range is missing"
+        );
+        assert!(
+            !open_batch_inline(&offsets(vec![fts])),
+            "the tail is missing"
+        );
+        assert!(!open_batch_inline(&offsets(Vec::new())), "no blob at all");
     }
 
     /// A store over recording storage with background fill on, and the recording.

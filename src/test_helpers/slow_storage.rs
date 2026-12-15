@@ -15,7 +15,7 @@
 //! untouched.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::{Debug, Formatter, Result as FmtResult},
     mem,
     ops::Range,
@@ -120,6 +120,17 @@ impl SlowStorage {
             }
         }
         periods
+    }
+
+    /// How many objects whose path contains `fragment` had a read start after `mark` (see
+    /// [`Self::log_mark`]).
+    pub fn objects_read_since(&self, fragment: &str, mark: usize) -> usize {
+        self.log()[mark..]
+            .iter()
+            .filter(|event| event.started && event.uri.contains(fragment))
+            .map(|event| event.uri.as_str())
+            .collect::<HashSet<_>>()
+            .len()
     }
 
     /// How many reads each object whose path contains `fragment` had, fewest first.

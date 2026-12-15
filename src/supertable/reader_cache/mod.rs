@@ -111,7 +111,15 @@ pub trait SuperfileReaderCache: Send + Sync {
     /// superfile all share a reader. The reader reads through the storage
     /// handle it was opened with, so only a reader opened with this table's
     /// own storage belongs here. Default: keeps nothing and returns `reader`.
-    fn keep_lazy(&self, _uri: SuperfileUri, reader: Arc<SuperfileReader>) -> Arc<SuperfileReader> {
+    /// With `keep_ranges`, the reader also keeps the postings, positions and
+    /// dictionaries it fetches between queries; a reader over a local
+    /// directory, whose reads the page cache already keeps, is kept without.
+    fn keep_lazy(
+        &self,
+        _uri: SuperfileUri,
+        reader: Arc<SuperfileReader>,
+        _keep_ranges: bool,
+    ) -> Arc<SuperfileReader> {
         reader
     }
 

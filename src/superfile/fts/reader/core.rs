@@ -2345,9 +2345,14 @@ impl FtsReader {
         coalesce: bool,
     ) -> Result<Vec<Bytes>, FtsError> {
         let kept = self.kept_ranges.get();
+        // A range the source already holds (an open batch the manifest carried) is served from
+        // it and not kept again: keeping it would save no request and charge its bytes twice.
         let mut out: Vec<Option<Bytes>> = ranges
             .iter()
-            .map(|range| kept.and_then(|kept| kept.get(range)))
+            .map(|range| {
+                kept.and_then(|kept| kept.get(range))
+                    .or_else(|| self.source.try_get_range_sync(range.clone()))
+            })
             .collect();
         let missing: Vec<usize> = (0..ranges.len()).filter(|&at| out[at].is_none()).collect();
         if missing.is_empty() {

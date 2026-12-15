@@ -541,7 +541,7 @@ mod sources;
 mod store_files;
 
 pub(crate) use budget::{Reservation, ScratchCharge, ScratchRoom};
-pub(crate) use fetch::{open_batch_overlay, skip_background_fill};
+pub(crate) use fetch::{open_batch_inline, open_batch_overlay, skip_background_fill};
 pub(crate) use heap::{CachedSessions, HeapBudget, HeapReservation};
 pub(crate) use live::{CachedAheadOfCommit, LiveSuperfiles};
 use live::{LiveSets, LiveTables};

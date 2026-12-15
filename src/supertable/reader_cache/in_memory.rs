@@ -185,9 +185,16 @@ impl SuperfileReaderCache for InMemoryReaderCache {
         self.kept_lazy.get(uri)
     }
 
-    fn keep_lazy(&self, uri: SuperfileUri, reader: Arc<SuperfileReader>) -> Arc<SuperfileReader> {
+    fn keep_lazy(
+        &self,
+        uri: SuperfileUri,
+        reader: Arc<SuperfileReader>,
+        keep_ranges: bool,
+    ) -> Arc<SuperfileReader> {
         let kept = self.kept_lazy.keep(uri, reader);
-        kept.keep_ranges_in(KeptRangesHandle::new(Arc::clone(&self.kept_ranges), uri));
+        if keep_ranges {
+            kept.keep_ranges_in(KeptRangesHandle::new(Arc::clone(&self.kept_ranges), uri));
+        }
         kept
     }
 

@@ -1459,10 +1459,12 @@ impl SupertableOptions {
     }
 
     test_visible! {
-        /// The bytes this table's kept lazy readers hold against the
+        /// The bytes this table's kept lazy readers, and the postings,
+        /// positions and dictionaries they kept, hold against the
         /// connection's budget: a table with storage and no disk cache keeps
         /// the readers its queries open, weighed by what the queries loaded
-        /// into them. For tests that tell a query's other charges apart.
+        /// into them, and the ranges they fetched. For tests that tell a
+        /// query's other charges apart.
         #[cfg(any(test, feature = "test-helpers"))]
         fn kept_reader_bytes(&self) -> usize {
             self.store.kept_lazy_bytes()

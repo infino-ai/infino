@@ -205,7 +205,10 @@ pub async fn superfile_reader_tiered(
         let reader = SuperfileReader::open_lazy_with(source, OpenOptions { verify_crc: false })
             .await
             .map_err(|source| ReaderCacheError::OpenFailed { source })?;
-        let reader = store.keep_lazy(*uri, Arc::new(reader));
+        // A reader over an object store keeps the ranges it fetches; one over a local directory
+        // leaves them to the page cache.
+        let remote = storage.local_path(storage_key).is_none();
+        let reader = store.keep_lazy(*uri, Arc::new(reader), remote);
         return Ok((reader, OpenTier::Source));
     }
 

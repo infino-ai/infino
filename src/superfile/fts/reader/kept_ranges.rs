@@ -15,11 +15,13 @@
 //!
 //! The ranges are bounded by bytes apart from the readers, so keeping them
 //! never drops a reader, and charged to the connection's memory budget,
-//! which can take them all back. Past the bound, or when the budget refuses
-//! a range, the least recently used ranges go first.
+//! which can take them all back. Past the bound the least recently used
+//! ranges go first; a range the budget refuses is not kept. Each range is
+//! weighed with what keeping it costs beyond its bytes, so many small ranges
+//! cannot hold more than the bound in all.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fmt, mem,
     ops::Range,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
@@ -39,6 +41,12 @@ pub(crate) const KEPT_RANGES_MAX_BYTES: usize = 256 << 20;
 /// many shorter ones that more queries share.
 pub(crate) const KEPT_RANGE_MAX_BYTES: usize = 16 << 20;
 
+/// What keeping a range costs beyond its bytes: its key twice (the map and
+/// the recency order), its entry, its reservation and the copy's own
+/// allocation. A rare term's postings are tens of bytes, so without it the
+/// bound would let millions of entries hold several times the bound in all.
+const KEPT_RANGE_ENTRY_BYTES: usize = 256;
+
 /// One table's kept ranges.
 pub(crate) struct KeptRanges {
     /// Most bytes the ranges hold together.
@@ -48,22 +56,31 @@ pub(crate) struct KeptRanges {
     state: Mutex<State>,
 }
 
-/// Where a kept range came from: the file and its bytes in it.
-#[derive(Clone, Copy, Hash, Eq, PartialEq, Debug)]
+/// Where a kept range came from: the file and its bytes in it. Ordered by
+/// file first, so one file's ranges are one run of the map.
+#[derive(Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd, Debug)]
 struct RangeKey {
     file: SuperfileUri,
     start: usize,
     end: usize,
 }
 
+impl RangeKey {
+    /// The weight a range of `len` bytes is kept at: its bytes and what its
+    /// entry costs ([`KEPT_RANGE_ENTRY_BYTES`]).
+    fn weight(len: usize) -> usize {
+        len + KEPT_RANGE_ENTRY_BYTES
+    }
+}
+
 #[derive(Default)]
 struct State {
-    ranges: HashMap<RangeKey, Kept>,
+    ranges: BTreeMap<RangeKey, Kept>,
     /// The kept ranges by when each was last used, oldest first.
     recency: BTreeMap<u64, RangeKey>,
     /// Ticks once per use; orders `recency`.
     clock: u64,
-    /// Sum of the kept ranges' lengths.
+    /// Sum of the kept ranges' weights ([`RangeKey::weight`]).
     bytes: usize,
     /// The budget the ranges are charged to, once the table attached one.
     budget: Option<Arc<ConnectionMemoryBudget>>,
@@ -73,7 +90,7 @@ struct Kept {
     bytes: Bytes,
     /// Its key in `recency`.
     used: u64,
-    /// Its length, held against the budget; `None` without one.
+    /// Its weight, held against the budget; `None` without one.
     charge: Option<Reservation>,
 }
 
@@ -116,7 +133,7 @@ impl KeptRanges {
             for key in keys {
                 let kept = state.ranges.get_mut(&key).expect("listed above");
                 kept.charge = None;
-                match budget.try_reserve_without_reclaim(kept.bytes.len()) {
+                match budget.try_reserve_without_reclaim(RangeKey::weight(kept.bytes.len())) {
                     Ok(charge) => kept.charge = Some(charge),
                     Err(_) => state.drop_range(&key),
                 }
@@ -134,21 +151,31 @@ impl KeptRanges {
         Some(bytes)
     }
 
-    /// Keep a copy of `bytes`, fetched for `key`, unless it is too long or
-    /// the budget refuses it. A copy, so a kept range never holds on to the
-    /// larger read it was cut from.
+    /// Keep a copy of `bytes`, fetched for `key`, unless it is empty, too
+    /// long, or the budget refuses it. A copy, so a kept range never holds on
+    /// to the larger read it was cut from; made before the lock is taken, so
+    /// a long copy stalls no other query's lookup.
     fn insert(&self, key: RangeKey, bytes: &[u8]) {
         let len = bytes.len();
-        if len > self.max_range_bytes || len > self.max_bytes {
+        let weight = RangeKey::weight(len);
+        if len == 0 || len > self.max_range_bytes || weight > self.max_bytes {
             return;
         }
+        {
+            let mut state = self.state();
+            if state.ranges.contains_key(&key) {
+                state.touch(&key);
+                return;
+            }
+        }
+        let copy = Bytes::copy_from_slice(bytes);
         let mut state = self.state();
         if state.ranges.contains_key(&key) {
             state.touch(&key);
             return;
         }
         let charge = match state.budget.as_ref() {
-            Some(budget) => match budget.try_reserve_without_reclaim(len) {
+            Some(budget) => match budget.try_reserve_without_reclaim(weight) {
                 Ok(charge) => Some(charge),
                 Err(_) => return,
             },
@@ -159,12 +186,12 @@ impl KeptRanges {
         state.ranges.insert(
             key,
             Kept {
-                bytes: Bytes::copy_from_slice(bytes),
+                bytes: copy,
                 used,
                 charge,
             },
         );
-        state.bytes += len;
+        state.bytes += weight;
         while state.bytes > self.max_bytes {
             let Some(oldest) = state.recency.first_key_value().map(|(_, key)| *key) else {
                 break;
@@ -173,14 +200,25 @@ impl KeptRanges {
         }
     }
 
-    /// Stop keeping every range of `file`.
+    /// Stop keeping every range of `file`: one run of the map. A query still
+    /// reading the file may keep a range of it again afterwards; the bytes are
+    /// still right, as the file never changes, and the bound still holds.
     pub(crate) fn forget(&self, file: &SuperfileUri) {
+        let first = RangeKey {
+            file: *file,
+            start: 0,
+            end: 0,
+        };
+        let last = RangeKey {
+            file: *file,
+            start: usize::MAX,
+            end: usize::MAX,
+        };
         let mut state = self.state();
         let keys: Vec<RangeKey> = state
             .ranges
-            .keys()
-            .filter(|key| key.file == *file)
-            .copied()
+            .range(first..=last)
+            .map(|(key, _)| *key)
             .collect();
         for key in keys {
             state.drop_range(&key);
@@ -225,7 +263,7 @@ impl State {
     fn drop_range(&mut self, key: &RangeKey) {
         if let Some(kept) = self.ranges.remove(key) {
             self.recency.remove(&kept.used);
-            self.bytes -= kept.bytes.len();
+            self.bytes -= RangeKey::weight(kept.bytes.len());
         }
     }
 }
@@ -283,12 +321,14 @@ mod tests {
 
     use super::*;
 
-    /// Room for three of the test ranges.
-    const ROOM_FOR_THREE: usize = 3 * RANGE_BYTES;
     /// Every test range's length.
     const RANGE_BYTES: usize = 100;
+    /// What one test range weighs kept.
+    const RANGE_WEIGHT: usize = RANGE_BYTES + KEPT_RANGE_ENTRY_BYTES;
+    /// Room for three of the test ranges.
+    const ROOM_FOR_THREE: usize = 3 * RANGE_WEIGHT;
     /// A budget with room for exactly two test ranges.
-    const BUDGET_FOR_TWO: u64 = 2 * RANGE_BYTES as u64;
+    const BUDGET_FOR_TWO: u64 = 2 * RANGE_WEIGHT as u64;
 
     fn file(n: u128) -> SuperfileUri {
         SuperfileUri(Uuid::from_u128(n))
@@ -372,7 +412,7 @@ mod tests {
         kept.forget(&file(1));
         assert!(one.get(&range(0)).is_none());
         assert!(two.get(&range(0)).is_some());
-        assert_eq!(kept.bytes(), RANGE_BYTES);
+        assert_eq!(kept.bytes(), RANGE_WEIGHT);
     }
 
     #[test]
@@ -383,14 +423,53 @@ mod tests {
         handle.insert(&range(0), &bytes_for(0));
         // Attaching moves what is already kept onto the budget.
         kept.attach(&budget);
-        assert_eq!(budget.used(), RANGE_BYTES);
+        assert_eq!(budget.used(), RANGE_WEIGHT);
         for at in 1..3 {
             handle.insert(&range(at), &bytes_for(at as u8));
         }
         assert!(budget.used() <= BUDGET_FOR_TWO as usize);
         assert_eq!(budget.used(), kept.bytes(), "every kept byte is charged");
-        kept.reclaim();
+        // A reservation that does not fit makes the budget take the ranges back.
+        let wanted = budget.limit().expect("bounded") - budget.used() + 1;
+        let held = budget
+            .try_reserve(wanted)
+            .expect("the kept ranges make room");
         assert_eq!(kept.bytes(), 0);
-        assert_eq!(budget.used(), 0, "a reclaim gives every charge back");
+        assert_eq!(
+            budget.used(),
+            wanted,
+            "every kept range's charge given back"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn a_range_at_the_limit_is_kept_and_one_past_the_bound_evicts_nothing() {
+        let kept = Arc::new(KeptRanges::with_range_limit(ROOM_FOR_THREE, RANGE_BYTES));
+        let handle = KeptRangesHandle::new(Arc::clone(&kept), file(1));
+        handle.insert(&range(0), &bytes_for(0));
+        assert!(
+            handle.get(&range(0)).is_some(),
+            "a range of exactly the limit"
+        );
+        let small = Arc::new(KeptRanges::with_range_limit(RANGE_WEIGHT, ROOM_FOR_THREE));
+        let small_handle = KeptRangesHandle::new(Arc::clone(&small), file(1));
+        small_handle.insert(&range(0), &bytes_for(0));
+        let past_the_bound = vec![1u8; 2 * RANGE_BYTES];
+        small_handle.insert(&(0..past_the_bound.len()), &past_the_bound);
+        assert!(
+            small_handle.get(&range(0)).is_some(),
+            "a range heavier than the whole bound is refused, evicting nothing"
+        );
+        assert_eq!(small.bytes(), RANGE_WEIGHT);
+    }
+
+    #[test]
+    fn an_empty_range_is_not_kept() {
+        let kept = Arc::new(KeptRanges::new(ROOM_FOR_THREE));
+        let handle = KeptRangesHandle::new(Arc::clone(&kept), file(1));
+        handle.insert(&(RANGE_BYTES..RANGE_BYTES), &[]);
+        assert!(handle.get(&(RANGE_BYTES..RANGE_BYTES)).is_none());
+        assert_eq!(kept.bytes(), 0);
     }
 }

@@ -675,7 +675,7 @@ mod tests {
             },
             reader_cache::ReadIntent,
         },
-        test_helpers::lazy_foreground_disk_cache,
+        test_helpers::{lazy_foreground_disk_cache, slow_storage::SlowStorage},
     };
 
     fn title_schema() -> Arc<Schema> {
@@ -2652,10 +2652,7 @@ mod tests {
         ["INFO", "WARN", "ERROR"][n % 3]
     }
 
-    /// The count fixture: `body` split by non-alphanumerics with positions, `svc` and `lvl`
-    /// keyword-indexed, `n` range-indexed. Merged (`merge`) into one superfile that reorders its
-    /// documents and reopened cold behind a lazily filled disk cache, or left as one row-ordered
-    /// superfile per commit, which no doc-id map numbers apart from its rows.
+    /// The count fixture's columns: `body`, `svc`, `lvl` and `n`.
     fn counted_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
             Field::new("body", DataType::LargeUtf8, true),
@@ -2732,7 +2729,10 @@ mod tests {
         (storage, storage_dir)
     }
 
-    /// The count fixture opened over a disk cache.
+    /// The count fixture: `body` split by non-alphanumerics with positions, `svc` and `lvl`
+    /// keyword-indexed, `n` range-indexed. Merged (`merge`) into one superfile that reorders its
+    /// documents and reopened cold behind a lazily filled disk cache, or left as one row-ordered
+    /// superfile per commit, which no doc-id map numbers apart from its rows.
     fn counted_table(merge: bool) -> (Supertable, TempDir, TempDir) {
         let (storage, storage_dir) = counted_storage(merge);
         let cache_dir = TempDir::new().expect("cache tempdir");
@@ -2743,11 +2743,16 @@ mod tests {
     }
 
     /// The count fixture opened over its storage alone, as a connection with no cache directory
-    /// opens a table: its readers, and the postings they fetch, are kept between queries.
-    fn counted_table_uncached(merge: bool) -> (Supertable, TempDir) {
+    /// opens a table over an object store: its readers, and the postings they fetch, are kept
+    /// between queries. The storage reports no local path, as an object store does.
+    fn counted_table_uncached(merge: bool) -> (Supertable, Arc<SlowStorage>, TempDir) {
         let (storage, storage_dir) = counted_storage(merge);
-        let table = Supertable::open(counted_options(&storage)).expect("open");
-        (table, storage_dir)
+        let remote = SlowStorage::wrap(storage, Duration::ZERO);
+        let table = Supertable::open(counted_options(
+            &(Arc::clone(&remote) as Arc<dyn StorageProvider>),
+        ))
+        .expect("open");
+        (table, remote, storage_dir)
     }
 
     /// The count `WHERE`s: terms under `OR` and `AND`, a negated term inside the query and a
@@ -2772,6 +2777,9 @@ mod tests {
         "text_match(body, 'nosuchword')",
         "svc = 'web' AND NOT text_match(body, 't1')",
     ];
+
+    /// What a superfile's path holds, so a test counts only its reads.
+    const SUPERFILE_PATH_FRAGMENT: &str = "seg-";
 
     /// How many of the [`COUNTED_WHERES`], from the first, a count answers in blob ids on the
     /// merged fixture, so with no doc-id map: those before the range cutting the file.
@@ -2846,8 +2854,10 @@ mod tests {
         // - every second count equals the first, and the reordered table's the row-ordered one's;
         // - after deletes the kept postings still answer right: the deleted rows are left out.
         // This test pins that serving a count from kept postings changes no answer.
-        let (merged, _merged_storage) = counted_table_uncached(true);
-        let (plain, _plain_storage) = counted_table_uncached(false);
+        let (merged, merged_reads, _merged_storage) = counted_table_uncached(true);
+        let (plain, _plain_reads, _plain_storage) = counted_table_uncached(false);
+        // The same rows over a disk cache, which keeps no ranges: the oracle.
+        let (oracle, _oracle_storage, _oracle_cache) = counted_table(true);
         let count = |st: &Supertable, filter: &str| -> String {
             answer_of(
                 &st.reader().expect("reader"),
@@ -2857,6 +2867,11 @@ mod tests {
         let check = |when: &str| {
             for filter in COUNTED_WHERES {
                 let first = count(&merged, filter);
+                assert_eq!(
+                    count(&oracle, filter),
+                    first,
+                    "{filter} against the oracle {when}"
+                );
                 assert_eq!(count(&merged, filter), first, "{filter} asked again {when}");
                 assert_eq!(count(&plain, filter), first, "{filter} row-ordered {when}");
                 assert_eq!(
@@ -2867,7 +2882,16 @@ mod tests {
             }
         };
         check("before deletes");
-        for st in [&merged, &plain] {
+        // The kept path ran: a term's count asked again reads nothing of the file.
+        let read_before = merged_reads.reads_of(SUPERFILE_PATH_FRAGMENT);
+        count(&merged, COUNTED_WHERES[0]);
+        assert_eq!(
+            merged_reads.reads_of(SUPERFILE_PATH_FRAGMENT),
+            read_before,
+            "{} asked again read the file",
+            COUNTED_WHERES[0]
+        );
+        for st in [&merged, &plain, &oracle] {
             for n in COUNTED_DELETED {
                 st.delete(col("body").eq(lit(counted_body(n).expect("a deleted row has a body"))))
                     .expect("delete");

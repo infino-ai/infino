@@ -2120,6 +2120,36 @@ impl SuperfileReader {
         Ok(Some(rows))
     }
 
+    /// How many bytes of the range index over `field` each `(lo, hi)` key interval's rows lie in:
+    /// what [`Self::range_rows`] would read for it. From the index's directory alone, read once
+    /// and kept, so asking costs no read the rows would not. `None` when the superfile does not
+    /// range-index the column with keys of `data_type`.
+    pub(crate) async fn range_block_bytes(
+        &self,
+        field: FieldId,
+        data_type: &DataType,
+        intervals: &[(u64, u64)],
+    ) -> Result<Option<Vec<usize>>, ReadError> {
+        let Some((directory, field_id)) = self.range_column(field, data_type).await? else {
+            return Ok(None);
+        };
+        if self.range_region.is_none() {
+            return Ok(None);
+        }
+        let Some(column) = directory.column(field_id) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            intervals
+                .iter()
+                .map(|&(lo, hi)| {
+                    let span = column.span_of(column.blocks_in(lo, hi));
+                    usize::try_from(span.end.saturating_sub(span.start)).unwrap_or(usize::MAX)
+                })
+                .collect(),
+        ))
+    }
+
     /// The `k` rows whose keys lie lowest (or, with `descending`,
     /// highest) in `lo..=hi`, as `(key, row)`, leaving out the rows of
     /// `skip` (deleted ones, or those outside a selection): what an

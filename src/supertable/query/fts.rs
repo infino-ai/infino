@@ -166,7 +166,7 @@ use crate::{
             prune::{PruneLeaf, select_superfiles},
             tier,
         },
-        reader_cache::disk::ForegroundQueryGuard,
+        reader_cache::disk::{ForegroundQueryGuard, open_batch_inline},
         schema::FieldId,
         tombstones::SidecarCache,
     },
@@ -2130,13 +2130,14 @@ impl SupertableReader {
         // superfiles — reading a level per term and layer can cost more
         // than the opens it saves, and only the measured walls say which.
         // Opens that read nothing: every kept superfile's manifest entry
-        // carries the bytes its open reads. A cold first query then gains no
-        // open round from the merge, and the class measures without it first.
+        // carries its whole open batch (see `open_batch_inline`). A cold first
+        // query then gains no open round from the merge, and the class
+        // measures without it first.
         let opens_free = kept.iter().all(|entry| {
             entry
                 .subsection_offsets
                 .as_ref()
-                .is_some_and(|offsets| !offsets.open_blob.is_empty())
+                .is_some_and(open_batch_inline)
         });
         let merge_now = tiers_serve
             && (forced || !learned || self.tier_policy().merge(policy_class, opens_free));

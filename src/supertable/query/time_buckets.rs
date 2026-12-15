@@ -14,10 +14,12 @@
 //!
 //! A superfile whose rows span a few buckets, over a range-indexed column, is
 //! counted here too: its selection's rows, from the index, split by the range
-//! index's rows of each bucket but one, which holds the rest. No column is read
-//! for it either, and the range index's rows are read beside the selection's
-//! postings, not after them: the buckets come from the file's statistics, so
-//! nothing the selection reads decides them.
+//! index's rows of each bucket but the one whose rows the index spends the most
+//! bytes on, which holds the rest. No column is read for it either, and the
+//! range index's rows are read beside the selection's postings, not after them:
+//! the buckets come from the file's statistics, and which files to split from
+//! the pruning the selection itself starts with, so nothing the selection reads
+//! is waited for.
 //!
 //! The covered-aggregate rewrite plans the grouping as a sum, by bucket, over
 //! this table's rows (one per bucket of the superfiles it counts) and the
@@ -172,16 +174,17 @@ impl Truncation {
     /// The buckets every row of `entry` falls in, from its statistics of the column `field`,
     /// when they are from two to [`MAX_SPANNED_BUCKETS`]: it holds no NULL there, and its lowest
     /// and highest values truncate to buckets that far apart. `None` otherwise, or when the
-    /// statistics cannot say. The bucket left to hold the rest is the one the file's values
-    /// overlap most, the likeliest to hold most rows, so the one not worth reading.
+    /// statistics cannot say.
     pub(crate) fn spans(&self, entry: &Arc<SuperfileEntry>, field: FieldId) -> Option<Spanned> {
         let stats = entry.scalar_stats.column(field)?;
         if stats.null_count() != Some(0) {
             return None;
         }
         let (min, max) = stats.min_max_values()?;
-        let (min, max) = (self.value(&min)?, self.value(&max)?);
-        let (low, high) = (self.bucket(min)?, self.bucket(max)?);
+        let (low, high) = (
+            self.bucket(self.value(&min)?)?,
+            self.bucket(self.value(&max)?)?,
+        );
         let spanned = high.checked_sub(low)? / self.length + 1;
         if !(2..=MAX_SPANNED_BUCKETS).contains(&spanned) {
             return None;
@@ -189,15 +192,9 @@ impl Truncation {
         let buckets: Vec<i64> = (0..spanned)
             .map(|at| low.checked_add(at * self.length))
             .collect::<Option<_>>()?;
-        let overlap = |bucket: i64| {
-            let last = bucket.saturating_add(self.length - 1);
-            i128::from(last.min(max)) - i128::from(bucket.max(min))
-        };
-        let rest = (0..buckets.len()).max_by_key(|&at| (overlap(buckets[at]), Reverse(at)))?;
         Some(Spanned {
             entry: Arc::clone(entry),
             buckets,
-            rest,
         })
     }
 
@@ -217,13 +214,12 @@ pub(crate) struct Spanned {
     entry: Arc<SuperfileEntry>,
     /// The buckets its rows fall in, ascending.
     buckets: Vec<i64>,
-    /// Which of `buckets` holds the rows the others' do not: its rows are not read.
-    rest: usize,
 }
 
-/// The range index's rows of each bucket of a spanning superfile but its rest, in `buckets`'
-/// order with the rest's left `None`; `None` for a file without the column's range index.
-type BucketRows = Option<Vec<Option<RoaringBitmap>>>;
+/// The range index's rows of each bucket of a spanning superfile but one, the rest, in
+/// `buckets`' order with the rest's left `None`, and which bucket is the rest; `None` for a file
+/// without the column's range index.
+type BucketRows = Option<(usize, Vec<Option<RoaringBitmap>>)>;
 
 /// A table of one row per bucket of the superfiles it counts, each with its
 /// rows of the selection.
@@ -273,23 +269,39 @@ impl TimeBuckets {
 }
 
 impl TimeBuckets {
-    /// The range index's rows of each of `spanned`'s buckets but its rest: its reader opened and
-    /// every bucket read at once, with nothing the selection reads awaited, so the count runs
-    /// this beside the selection rather than after it.
+    /// The range index's rows of each of `spanned`'s buckets but the rest, the bucket whose rows
+    /// the index spends the most bytes on (the earliest of a tie), so the costliest is the one not
+    /// read: its reader opened, the index's directory read, then every other bucket read at once,
+    /// with nothing the selection reads awaited, so the count runs this beside the selection
+    /// rather than after it.
     async fn bucket_rows(&self, spanned: &Spanned) -> DfResult<BucketRows> {
         let (_, field, data_type) = &self.column;
         let reader = self
             .table
             .reader_opening(Arc::clone(&spanned.entry))
             .await?;
+        let keys: Vec<(u64, u64)> = spanned
+            .buckets
+            .iter()
+            .map(|&bucket| self.truncation.keys(bucket))
+            .collect();
+        let Some(spent) = reader
+            .range_block_bytes(*field, data_type, &keys)
+            .await
+            .map_err(QueryError::from)?
+        else {
+            return Ok(None);
+        };
+        let rest = (0..spent.len())
+            .max_by_key(|&at| (spent[at], Reverse(at)))
+            .ok_or_else(|| DataFusionError::Internal("a spanning file has buckets".into()))?;
         let pool = &self.table.manifest().options.reader_pool;
-        let rows = try_join_all(spanned.buckets.iter().enumerate().map(|(at, &bucket)| {
+        let rows = try_join_all(keys.iter().enumerate().map(|(at, &(lo, hi))| {
             let reader = &reader;
             async move {
-                if at == spanned.rest {
+                if at == rest {
                     return Ok(Some(None));
                 }
-                let (lo, hi) = self.truncation.keys(bucket);
                 reader
                     .range_rows(*field, data_type, lo, hi, Some(pool))
                     .await
@@ -299,7 +311,10 @@ impl TimeBuckets {
         .await
         .map_err(QueryError::from)?;
         // A bucket the file has no range index for: none of them is read from the index.
-        Ok(rows.into_iter().collect::<Option<Vec<_>>>())
+        Ok(rows
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .map(|rows| (rest, rows)))
     }
 
     /// The live `rows` of `reader`'s superfile (a selection, its deleted rows left out), by
@@ -317,7 +332,7 @@ impl TimeBuckets {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(in_buckets) = in_buckets else {
+        let Some((rest, in_buckets)) = in_buckets else {
             return self
                 .split_by_values(table, reader, rows, &self.column.0)
                 .await;
@@ -327,7 +342,7 @@ impl TimeBuckets {
             .map(|in_bucket| in_bucket.as_ref().map_or(0, |b| rows.intersection_len(b)))
             .collect();
         let others: u64 = counts.iter().sum();
-        counts[spanned.rest] = rows.len().checked_sub(others).ok_or_else(|| {
+        counts[rest] = rows.len().checked_sub(others).ok_or_else(|| {
             DataFusionError::Internal("a spanning file's buckets hold more rows than it".into())
         })?;
         Ok(spanned.buckets.iter().copied().zip(counts).collect())
@@ -391,11 +406,20 @@ impl TableProvider for TimeBuckets {
         let table = self.table.reading_tombstones_once();
         let spanning: HashSet<Uuid> = self.spanned.keys().copied().collect();
         let in_flight = table.manifest().options.superfiles_in_flight;
-        // The spanning files' bucket rows are read beside the selection, `superfiles_in_flight`
-        // files at a time: the buckets come from statistics, so nothing waits on the selection.
+        // The spanning files the selection keeps, from the same pruning it starts with (the
+        // manifest and the term index, no superfile read), so a file it rules out is not read.
+        let survivors: HashSet<Uuid> = table
+            .select_survivors(&self.filters)
+            .await?
+            .iter()
+            .map(|entry| entry.superfile_id)
+            .collect();
+        // Their bucket rows are read beside the selection, `superfiles_in_flight` files at a
+        // time: the buckets come from statistics, so nothing waits on the selection's postings.
         let ahead: Vec<_> = self
             .spanned
             .iter()
+            .filter(|(id, _)| survivors.contains(*id))
             .map(|(id, spanned)| async move {
                 Ok::<_, DataFusionError>((*id, self.bucket_rows(spanned).await?))
             })
