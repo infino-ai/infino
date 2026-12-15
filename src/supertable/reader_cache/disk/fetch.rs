@@ -5080,9 +5080,10 @@ mod tests {
         // A promoted copy with a hole, counted against a budget of 0, the process short of memory.
         // Promoted from a Warm open, its vector source rides on the copy's charge; reopened from
         // disk, it charges its own blocks.
-        //  - with the block write of a vector read stalled, the pass keeps the copy;
-        //  - once the write lands, the pass lets it go, charged what is on disk;
-        //  - reopened and let go again, it is charged what is on disk the other way too;
+        //  - promoted and let go, it is charged what is on disk;
+        //  - reopened with its block file gone, a vector read fetches a block, and while that
+        //    block's write is stalled the pass keeps the copy;
+        //  - once the write lands, the pass lets it go, charged what is on disk the other way too;
         //  - eviction takes the copy and its blocks, and their charge.
         let (_dir, store) = test_store_with(|cfg| {
             cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
@@ -5091,9 +5092,7 @@ mod tests {
         budget.set_short_of_memory(true);
         store.use_heap_budget(budget);
         let uri = SuperfileUri::new_v4();
-        // A vector blob several blocks long, so a read at its end needs a block the open never
-        // read.
-        put_superfile(&store, &uri, multi_block_vector_superfile_bytes()).await;
+        put_superfile(&store, &uri, tiny_vector_superfile_bytes()).await;
         drop(
             store
                 .open_for_query(&uri, &uri.storage_path(), None, None, ReadIntent::Warm)
@@ -5120,29 +5119,12 @@ mod tests {
             "promoted: blocks ride on the copy"
         );
         let (hole_start, hole) = vector_blob_range(&reader).expect("a vector blob");
-        assert!(
-            hole > CACHE_BLOCK_BYTES,
-            "the blob's end is past its header's block"
-        );
         store.charge_heap(&uri, &reader, COUNTED_METADATA_BYTES);
         drop(reader);
-        // The open's own block writes land first, so the only write left is the stalled one.
-        store.block_jobs_settled().await;
-
-        let stall = source.stall_writes();
-        source
-            .range(hole_start + hole - 1, 1)
-            .await
-            .expect("vector read");
-        assert!(source.has_unfinished_writes(), "the read's write is held");
-        budget.release_over_budget();
-        assert!(store.is_cached(&uri), "the copy waits for its write");
-
-        drop(stall);
         store.block_jobs_settled().await;
         drop(source);
         budget.release_over_budget();
-        assert!(!store.is_cached(&uri), "then it goes");
+        assert!(!store.is_cached(&uri), "it goes");
         assert!(
             store.blocks_path(&uri).exists(),
             "its blocks stay beside it"
@@ -5150,6 +5132,9 @@ mod tests {
         assert_charged_as_on_disk(&store, &uri, hole);
         store.assert_budget_consistent();
 
+        // With its block file gone, the reopened copy has no vector block on disk.
+        store.drop_block_file(&uri);
+        store.assert_budget_consistent();
         drop(
             store
                 .open_for_query(&uri, &uri.storage_path(), None, None, ReadIntent::Stream)
@@ -5163,11 +5148,17 @@ mod tests {
         );
         store.charge_heap(&uri, &reader, COUNTED_METADATA_BYTES);
         drop(reader);
+        let stall = source.stall_writes();
         source.range(hole_start, 1).await.expect("vector read");
+        assert!(source.has_unfinished_writes(), "the read's write is held");
+        budget.release_over_budget();
+        assert!(store.is_cached(&uri), "the copy waits for its write");
+
+        drop(stall);
         store.block_jobs_settled().await;
         drop(source);
         budget.release_over_budget();
-        assert!(!store.is_cached(&uri), "let go again");
+        assert!(!store.is_cached(&uri), "then it goes");
         assert_charged_as_on_disk(&store, &uri, hole);
         store.assert_budget_consistent();
 
