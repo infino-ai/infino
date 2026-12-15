@@ -142,7 +142,7 @@ use crate::{
     superfile::{SuperfileReader, ids::BLOCK_DOCS, reader::IdBlocks},
     supertable::{
         error::QueryError,
-        manifest::{ManifestSnapshot, SuperfileUri, hll::HllSketch},
+        manifest::{ManifestSnapshot, SectionWalkHold, SuperfileUri, hll::HllSketch},
         query::{
             column_cache::{ColumnKey, DecodedColumnCache, RowGroupKey},
             exec::common::{hit_output_schema, read_file_row_group, take_file_columns},
@@ -1273,11 +1273,16 @@ fn dictionary_columns(
         return HashMap::new();
     }
     let read: HashSet<SuperfileUri> = units.iter().map(|unit| unit.file.uri).collect();
+    let ids: Vec<FieldId> = fields.iter().flatten().copied().collect();
+    // A part's statistics groups at a time: a wide table's string groups
+    // over every part would not fit in memory at once.
+    let mut walk = SectionWalkHold::default();
     manifest
         .superfiles
         .iter()
         .filter(|entry| read.contains(&entry.uri))
         .map(|entry| {
+            walk.enter(entry, &ids);
             let rows = usize::try_from(entry.n_docs).unwrap_or(usize::MAX);
             let kept: Arc<[bool]> = fields
                 .iter()

@@ -199,18 +199,19 @@ fn repair_carrying_body_to(
     // sit in a section this handle cannot read, whole, has none to carry,
     // and a repair that wrote the superfile without them would lose them
     // for good; it refuses instead, and a fresh handle reads the section.
-    if !entry.scalar_stats.readable() {
+    // Held through the copy below, so the groups read here are the ones copied.
+    let Some(_held) = entry.scalar_stats.held_if_readable() else {
         return Err(BuildError::Store(format!(
             "the statistics of superfile {} are in a summaries section this handle could not read; \
              the repair is refused rather than written without them",
             entry.superfile_id
         )));
-    }
+    };
     Ok(SuperfileStats {
         n_docs: entry.n_docs,
         id_min: entry.id_min,
         id_max: entry.id_max,
-        scalar_stats: entry.scalar_stats.map().into_owned(),
+        scalar_stats: entry.scalar_stats.detached_map(),
     })
 }
 

@@ -1378,16 +1378,22 @@ impl SuperfileReader {
     /// from this superfile alone, its footer and its own manifest entry,
     /// and a superfile's entry never changes, so every caller passes the
     /// same `derive`. Concurrent first callers may each derive one; the
-    /// first stored is kept and returned to all of them.
+    /// first stored is kept and returned to all of them. One derived from
+    /// statistics that could not all be read (`keepable` false after it) is
+    /// returned, not kept.
     pub(crate) fn scan_footer<E>(
         &self,
         indexed: Arc<ParquetMetaData>,
         derive: impl FnOnce(Arc<ParquetMetaData>) -> Result<Arc<ParquetMetaData>, E>,
+        keepable: impl FnOnce() -> bool,
     ) -> Result<Arc<ParquetMetaData>, E> {
         if let Some(footer) = self.scan_footer.get() {
             return Ok(Arc::clone(footer));
         }
         let derived = derive(indexed)?;
+        if !keepable() {
+            return Ok(derived);
+        }
         let kept = Arc::clone(self.scan_footer.get_or_init(|| Arc::clone(&derived)));
         if Arc::ptr_eq(&kept, &derived) {
             self.loads.loaded();

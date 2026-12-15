@@ -113,8 +113,8 @@ use crate::{
     supertable::{
         error::QueryError,
         manifest::{
-            ManifestSnapshot, SuperfileEntry, add_sum_arrays, list::ScalarValueCounts,
-            load_section_groups, load_section_groups_blocking,
+            ManifestSnapshot, SectionWalkHold, SuperfileEntry, add_sum_arrays,
+            list::ScalarValueCounts, warm_section_groups, warm_section_groups_blocking,
         },
         query::{
             deleted_stats::{
@@ -480,7 +480,7 @@ async fn keep_term_counts(provider: &SupertableProvider, state: &SessionState, c
 /// (see [`term_counts_worth_reading`]).
 async fn term_counts_wanted(provider: &SupertableProvider, column: &str) -> bool {
     value_counts_from_statistics(provider, column).is_none()
-        && term_counts_worth_reading(provider.manifest(), column).await
+        && term_counts_worth_reading(provider.manifest(), column)
 }
 
 /// Whether `column` is indexed by the `keyword` analyzer, which holds each
@@ -1110,8 +1110,24 @@ fn answer_from_statistics(
         })
         .collect::<Option<_>>()?;
     let mut candidates: Vec<Answered> = Vec::new();
+    // The range's column, to classify each superfile, a part's statistics
+    // groups at a time (see `SectionWalkHold`). None for the id column,
+    // which the entry's id bounds classify.
+    let range_read: Vec<FieldId> = range
+        .filter(|(range, id_column)| range.column != *id_column)
+        .and_then(|(range, _)| manifest.field_id(&range.column))
+        .into_iter()
+        .collect();
+    // The columns the aggregates read, only for superfiles the range covers:
+    // a disjoint or boundary one is skipped or scanned.
+    let read: Vec<FieldId> = columns.iter().flatten().map(|column| column.id).collect();
+    let mut range_walk = SectionWalkHold::default();
+    let mut walk = SectionWalkHold::default();
     for entry in superfiles {
         if let Some((range, id_column)) = range {
+            if !range_read.is_empty() {
+                range_walk.enter(entry, &range_read);
+            }
             match classify(manifest, entry, id_column, range) {
                 Class::Disjoint => {
                     split.skip();
@@ -1123,6 +1139,9 @@ fn answer_from_statistics(
                 }
                 Class::Covered => {}
             }
+        }
+        if !read.is_empty() {
+            walk.enter(entry, &read);
         }
         let Ok(deleted) = provider.deleted_rows(entry.superfile_id, Instant::now()) else {
             split.scan(ScanReason::DeletesUnknown, entry);
@@ -2056,7 +2075,10 @@ fn rewrite_time_bucket_count(aggregate: &Aggregate) -> DfResult<Option<LogicalPl
     let mut counted: HashMap<Uuid, i64> = HashMap::new();
     let mut spanned: HashMap<Uuid, Vec<i64>> = HashMap::new();
     let mut scanned: HashSet<Uuid> = HashSet::new();
+    // A part's statistics groups at a time (see `SectionWalkHold`).
+    let mut walk = SectionWalkHold::default();
     for entry in files {
+        walk.enter(entry, &[field_id]);
         if let Some(bucket) = truncation.single_bucket(entry, field_id) {
             counted.insert(entry.superfile_id, bucket);
         } else if let Some(buckets) = range_indexed
@@ -2348,14 +2370,17 @@ fn split_value_counts(
     let id = stats_column.id;
     // The null counts and value counts are read in place; their groups are
     // read and decoded off the runtime's queue first, as a scan's are.
-    load_section_groups_blocking(superfiles, &[id]);
+    warm_section_groups_blocking(superfiles, &[id]);
     let mut counts_split = CountsSplit {
         id,
         split,
         changes: Vec::new(),
         nulls: 0,
     };
+    // A part's groups at a time: the warm-up holds none.
+    let mut walk = SectionWalkHold::default();
     for entry in superfiles {
+        walk.enter(entry, &[id]);
         let Ok(deleted) = provider.deleted_rows(entry.superfile_id, Instant::now()) else {
             counts_split.split.scan(ScanReason::DeletesUnknown, entry);
             continue;
@@ -2442,10 +2467,14 @@ fn answered_counts(
     let mut counts = total
         .and_then(|total| counts_without(&total, &split.scanned, *id))
         .or_else(|| counts_of(&split.answered, *id))?;
+    // A part's statistics groups at a time (see `SectionWalkHold`), read only
+    // where a superfile's whole table comes off.
+    let mut walk = SectionWalkHold::default();
     for (entry, change) in split.answered.iter().zip(changes) {
         match change {
             CountsChange::Unchanged => {}
             CountsChange::All => {
+                walk.enter(entry, &[*id]);
                 let stored = entry.scalar_stats.column(*id)?.value_counts()?;
                 counts = take_off(counts, stored.entries().iter().map(|(v, n)| (v, *n)))?;
             }
@@ -2508,7 +2537,7 @@ pub(crate) async fn term_count_inputs(
         return None;
     }
     let stats_column = StatsColumn::new(manifest, column)?;
-    load_section_groups(superfiles, &[stats_column.id]).await;
+    warm_section_groups(superfiles, &[stats_column.id]).await;
     let mut requests = Vec::new();
     let mut inputs = term_count_pass(provider, superfiles, &stats_column, &mut requests)?;
     if !requests.is_empty() {
@@ -2529,14 +2558,13 @@ pub(crate) async fn term_count_inputs(
 /// `value_counts` and the covered-aggregate rewrite each ask before taking
 /// the term path. `false` when the manifest is not fully loaded or does not
 /// know the column.
-pub(crate) async fn term_counts_worth_reading(manifest: &ManifestSnapshot, column: &str) -> bool {
+pub(crate) fn term_counts_worth_reading(manifest: &ManifestSnapshot, column: &str) -> bool {
     let Some(superfiles) = manifest.complete_flat_superfiles() else {
         return false;
     };
     let Some(id) = manifest.field_id(column) else {
         return false;
     };
-    load_section_groups(superfiles, &[id]).await;
     let pays = term_counts_pay(superfiles, id);
     if !pays {
         debug!(column, "term counts not read: too few rows per value");
@@ -2593,7 +2621,10 @@ fn term_count_pass(
         nulls: 0,
         deleted_rows: Vec::with_capacity(superfiles.len()),
     };
+    // A part's statistics groups at a time (see `SectionWalkHold`).
+    let mut walk = SectionWalkHold::default();
     for entry in superfiles {
+        walk.enter(entry, &[column.id]);
         let deleted = provider
             .deleted_rows(entry.superfile_id, Instant::now())
             .ok()?;
@@ -3096,7 +3127,7 @@ fn classify(
             .field_id(&range.column)
             .and_then(|id| entry.scalar_stats.column(id));
         (
-            stats.and_then(|stats| {
+            stats.as_ref().and_then(|stats| {
                 let (mn, mx) = stats.min_max_values()?;
                 (!mn.is_null() && !mx.is_null()).then_some((mn, mx))
             }),
