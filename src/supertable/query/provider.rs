@@ -8777,9 +8777,14 @@ pub(crate) mod tests {
         w.commit().expect("commit the delete");
         let all = |_: &str| true;
         assert_eq!(
-            provider.statistics_for(&entries, &all).num_rows,
+            provider_of(&st).statistics_for(&entries, &all).num_rows,
             Precision::Exact(2),
-            "a fresh read sees the delete"
+            "a read of the table after the delete sees it"
+        );
+        assert_eq!(
+            provider.statistics_for(&entries, &all).num_rows,
+            Precision::Exact(3),
+            "a read of the snapshot before the delete does not"
         );
         assert_eq!(
             residual.statistics_for(&entries, &all).num_rows,
@@ -8791,8 +8796,9 @@ pub(crate) mod tests {
     /// Under [`SupertableProvider::reading_tombstones_once`] a superfile's
     /// deleted rows are those its first read found, for every provider
     /// derived from it: a delete committed later in the call is not seen, so
-    /// the counts one call makes agree with each other. A plain provider
-    /// asks the cache each time and sees it.
+    /// the counts one call makes agree with each other. A provider reads
+    /// deletes as of its own snapshot, so one made before the delete never
+    /// sees it, and one made after does.
     #[test]
     fn a_call_reading_tombstones_once_sees_one_set_of_deletes() {
         let dir = TempDir::new().expect("tempdir");
@@ -8815,7 +8821,21 @@ pub(crate) mod tests {
         w.delete(col("title").eq(lit("bravo"))).expect("delete");
         w.commit().expect("commit the delete");
         let now = Instant::now();
-        assert_eq!(provider.deleted_rows(id, now).expect("plain read").len(), 1);
+        assert!(
+            provider
+                .deleted_rows(id, now)
+                .expect("plain read")
+                .is_empty(),
+            "the snapshot before the delete"
+        );
+        assert_eq!(
+            provider_of(&st)
+                .deleted_rows(id, now)
+                .expect("read after the delete")
+                .len(),
+            1,
+            "a snapshot after the delete"
+        );
         assert!(
             once.deleted_rows(id, now).expect("second read").is_empty(),
             "a later read in the call takes the first read's rows"

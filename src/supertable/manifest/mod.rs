@@ -2546,6 +2546,36 @@ impl ManifestSnapshot {
         list.tombstone_seqs.insert(id, list.manifest_id);
     }
 
+    /// Stamp `seq` as the tombstone seq of each of `listed`, for a commit that
+    /// publishes the stamps beside other work: the commit path gives the list
+    /// its generation. `listed` is the caller-resolved membership: a lazily
+    /// opened manifest's resident flat view can be partial, so the commit
+    /// path resolves it through `get_all_superfiles_loaded`. A superfile a
+    /// compaction removed since its bits landed is not in that set, so it is
+    /// not stamped: its rows left with it, and the map names only listed
+    /// superfiles.
+    pub(crate) fn with_tombstone_seqs_stamped(&self, listed: &BTreeSet<Uuid>, seq: u64) -> Self {
+        let new_list = self.list.as_ref().map(|list| {
+            let mut list = list.clone();
+            for id in listed {
+                list.tombstone_seqs.insert(*id, seq);
+            }
+            list
+        });
+        Self {
+            superfile_list: self.superfile_list.clone(),
+            list: new_list.or_else(|| self.list.clone()),
+            parts: self.parts.clone(),
+            loader: self.loader.clone(),
+            stamped_partition_strategy: self.stamped_partition_strategy.clone(),
+            stamped_global_vector_index: self.stamped_global_vector_index.clone(),
+            stamped_drained_ranges: self.stamped_drained_ranges.clone(),
+            stamped_schema: self.stamped_schema.clone(),
+            derived_length_totals: Arc::clone(&self.derived_length_totals),
+            inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+        }
+    }
+
     /// Build a successor manifest identical to `self` except that every
     /// superfile in `touched` has its tombstone seq set to the successor's
     /// `manifest_id`. This is the mutation pipeline's post-sidecar stamp:
