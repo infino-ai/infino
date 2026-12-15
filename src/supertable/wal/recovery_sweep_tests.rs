@@ -1519,16 +1519,16 @@ async fn a_sweep_finds_an_update_whose_superfile_a_merge_folded_away() {
     );
 }
 
-/// Where the crash matrix kills an update's writer.
+/// The step before which the crash matrix kills an update's writer.
 #[derive(Debug, Clone, Copy)]
-enum CrashPoint {
-    /// Before its rows publish: the WAL is in `Intent`, the rows nowhere.
-    BeforePublish,
-    /// After its rows publish, before the old row is retired: `Appended`.
-    BeforeRetire,
-    /// After its rows publish, before the WAL records that they did: the
-    /// WAL is in `Intent` with the rows in the table.
-    BeforeRecorded,
+enum KilledBefore {
+    /// Its rows publishing: the WAL is in `Intent`, the rows nowhere.
+    Publish,
+    /// Its old row retiring, after its rows published: `Appended`.
+    Retire,
+    /// Its WAL recording that its rows published: the WAL is in `Intent`
+    /// with the rows in the table.
+    Record,
 }
 
 /// The token kinds the crash matrix sends one update under.
@@ -1576,7 +1576,7 @@ fn rows_titled(st: &Supertable, title: &str) -> usize {
 /// [`SEEDED_TITLES`]' count of rows, and exactly one version of the updated
 /// row. That version is the new one unless the update was given up before
 /// its rows landed.
-async fn run_crash_cell(kind: TokenKind, crash: CrashPoint, lag: usize, gives_up: bool) {
+async fn run_crash_cell(kind: TokenKind, crash: KilledBefore, lag: usize, gives_up: bool) {
     let cell = format!("{kind:?} {crash:?} lag {lag} gives up {gives_up}");
     let dir = TempDir::new().expect("tempdir");
     let local: Arc<dyn StorageProvider> =
@@ -1594,8 +1594,8 @@ async fn run_crash_cell(kind: TokenKind, crash: CrashPoint, lag: usize, gives_up
         )
     };
     match crash {
-        CrashPoint::BeforePublish => faults.fail(FaultOp::PutAtomic, DATA_PREFIX, SIDECAR_FAULTS),
-        CrashPoint::BeforeRetire | CrashPoint::BeforeRecorded => faults.fail_with(
+        KilledBefore::Publish => faults.fail(FaultOp::PutAtomic, DATA_PREFIX, SIDECAR_FAULTS),
+        KilledBefore::Retire | KilledBefore::Record => faults.fail_with(
             FaultKind::Precondition,
             FaultOp::PutIfMatch,
             TOMBSTONES_SUFFIX,
@@ -1611,7 +1611,7 @@ async fn run_crash_cell(kind: TokenKind, crash: CrashPoint, lag: usize, gives_up
     assert_eq!(wal_ids.len(), 1, "{cell}");
     let (doc, etag) = ws.read(wal_ids[0]).await.expect("read wal");
     let state = match crash {
-        CrashPoint::BeforeRecorded => WalState::Intent,
+        KilledBefore::Record => WalState::Intent,
         _ => doc.state,
     };
     ws.update_with_etag(
@@ -1645,7 +1645,7 @@ async fn run_crash_cell(kind: TokenKind, crash: CrashPoint, lag: usize, gives_up
     update(&writer).expect("the retry");
     drop(writer);
     let later = Supertable::open(opts()).expect("open");
-    let given_up = gives_up && matches!(crash, CrashPoint::BeforePublish);
+    let given_up = gives_up && matches!(crash, KilledBefore::Publish);
     assert_eq!(
         sql_row_count(&later, ALL_ROWS),
         SEEDED_TITLES.len(),
@@ -1669,9 +1669,9 @@ async fn run_crash_cell(kind: TokenKind, crash: CrashPoint, lag: usize, gives_up
 async fn every_crash_point_leaves_one_version_of_each_row() {
     for kind in [TokenKind::Key, TokenKind::Sequence, TokenKind::Fence] {
         for crash in [
-            CrashPoint::BeforePublish,
-            CrashPoint::BeforeRetire,
-            CrashPoint::BeforeRecorded,
+            KilledBefore::Publish,
+            KilledBefore::Retire,
+            KilledBefore::Record,
         ] {
             for lag in 0..=MAX_LAG {
                 let numbered = !matches!(kind, TokenKind::Key);
