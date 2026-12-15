@@ -361,10 +361,26 @@ pub(crate) const STATEMENT_PLAN_MAX_BYTES: usize = 1024 * 1024;
 /// room a query needs.
 const STATEMENT_PLANS_BUDGET_SHARE_PERCENT: usize = 10;
 
+/// A hash set fills at most this many of each [`HASH_SET_LOAD_SLOTS`] slots
+/// it holds: its capacity is that share of its slots.
+const HASH_SET_LOAD_VALUES: usize = 7;
+
+/// See [`HASH_SET_LOAD_VALUES`].
+const HASH_SET_LOAD_SLOTS: usize = 8;
+
+/// Bytes a hash set keeps per slot beside the slot's value: its control
+/// byte.
+const HASH_SLOT_CONTROL_BYTES: usize = 1;
+
+/// Control bytes a hash set keeps past its last slot: one group, the slots
+/// it reads at once.
+const HASH_SET_TRAILING_CONTROL_BYTES: usize = 16;
+
 /// What a kept statement's parse found about its tables, for a later run to
 /// register them as the parse would have: the catalog tables it names,
 /// whether running it reads their data, whether it can use their column
-/// statistics, and whether it shows their columns' declared types.
+/// statistics, whether it shows their columns' declared types, and the
+/// columns it may name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeptTables {
     pub(crate) names: Vec<String>,
@@ -376,10 +392,9 @@ pub(crate) struct KeptTables {
     pub(crate) columns: Option<Arc<NamedColumns>>,
 }
 
-/// The names a statement gives its tables' columns: each identifier it
-/// holds, each part of a dotted one and each `USING` column, normalized as
-/// the planner normalizes them (unquoted folded to lower case, quoted as
-/// written). The planner resolves a column only by one of these names, so
+/// The names a statement may give its tables' columns, as the catalog's
+/// parse of it collects them (`named_columns`), normalized as the planner
+/// normalizes them. The planner resolves a column only by one of these names, so
 /// they are a superset of the columns the statement reads. A table is
 /// registered for the statement with only the columns they name (see
 /// [`SupertableProvider::narrowed`]).
@@ -396,6 +411,19 @@ impl NamedColumns {
     /// normalized name to a column's exactly.
     pub(crate) fn may_name(&self, column: &str) -> bool {
         self.0.contains(column)
+    }
+
+    /// About the heap the names hold, erring high: each slot the set
+    /// holds, its control bytes, and each name's text.
+    fn heap_bytes(&self) -> usize {
+        let capacity = self.0.capacity();
+        if capacity == 0 {
+            return 0;
+        }
+        let slots = capacity.div_ceil(HASH_SET_LOAD_VALUES) * HASH_SET_LOAD_SLOTS;
+        slots * (size_of::<String>() + HASH_SLOT_CONTROL_BYTES)
+            + HASH_SET_TRAILING_CONTROL_BYTES
+            + self.0.iter().map(String::len).sum::<usize>()
     }
 }
 
@@ -468,7 +496,7 @@ impl StatementPlans {
         if !cacheable_scalar_plan(plan) {
             return;
         }
-        let bytes = statement_bytes(sql, &tables.names, plan);
+        let bytes = statement_bytes(sql, &tables, plan);
         if bytes > STATEMENT_PLAN_MAX_BYTES {
             return;
         }
@@ -565,17 +593,22 @@ impl Reclaim for StatementPlans {
     }
 }
 
-/// About the heap a kept statement holds: its text and table names, and for
-/// each node of its plan, subqueries' included, the node, its output
-/// schema's fields and its expressions, a literal with its own heap (a long
-/// string, a list). A schema a node shares with its input is counted again,
-/// so this errs high.
-pub(crate) fn statement_bytes(sql: &str, tables: &[String], plan: &LogicalPlan) -> usize {
+/// About the heap a kept statement holds: its text, its table names and the
+/// columns it names, and for each node of its plan, subqueries' included,
+/// the node, its output schema's fields and its expressions, a literal with
+/// its own heap (a long string, a list). A schema a node shares with its
+/// input is counted again, so this errs high.
+pub(crate) fn statement_bytes(sql: &str, tables: &KeptTables, plan: &LogicalPlan) -> usize {
     let mut bytes = sql.len()
         + tables
+            .names
             .iter()
             .map(|t| size_of::<String>() + t.len())
-            .sum::<usize>();
+            .sum::<usize>()
+        + tables
+            .columns
+            .as_deref()
+            .map_or(0, NamedColumns::heap_bytes);
     let _ = plan.apply_with_subqueries(|node| {
         bytes += size_of::<LogicalPlan>();
         bytes += node
@@ -1429,7 +1462,7 @@ impl Supertable {
         };
         // A statement that can name only some columns plans over those.
         let provider = match columns {
-            Some(columns) => provider.narrowed(|column| columns.may_name(column)),
+            Some(columns) => provider.narrowed(columns),
             None => provider,
         };
         // Registering the table we just built is ours to get right.

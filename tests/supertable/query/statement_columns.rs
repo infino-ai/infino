@@ -6,45 +6,33 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Int64Array, LargeStringArray, RecordBatch};
+use arrow_array::{ArrayRef, Int64Array, LargeStringArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use infino::{IndexSpec, connect};
+use tempfile::TempDir;
 
-fn rows(batches: &[RecordBatch]) -> Vec<String> {
-    let mut out = Vec::new();
-    for batch in batches {
-        for row in 0..batch.num_rows() {
-            let cells: Vec<String> = batch
-                .columns()
-                .iter()
-                .map(|column| {
-                    arrow::util::display::array_value_to_string(column, row).expect("display")
-                })
-                .collect();
-            out.push(cells.join("|"));
-        }
-    }
-    out
-}
+use crate::query::hour_shape::rows;
+
+/// Columns past the named ones, so every statement leaves most out.
+const UNNAMED: i64 = 60;
 
 #[test]
 fn narrowed_statements_answer_as_whole_row_ones_do() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
+    let dir = TempDir::new().expect("tempdir");
     let db = connect(dir.path().to_str().expect("utf-8")).expect("connect");
-    // Wide enough that every statement here leaves most columns out.
     let mut fields = vec![
         Field::new("k", DataType::LargeUtf8, false),
         Field::new("Mixed", DataType::Int64, true),
         Field::new("x.y", DataType::LargeUtf8, true),
     ];
-    for i in 0..60 {
+    for i in 0..UNNAMED {
         fields.push(Field::new(format!("c{i}"), DataType::Int64, true));
     }
     let schema = Arc::new(Schema::new(fields));
     let t = db
-        .create_table("wide", schema.clone(), IndexSpec::new())
+        .create_table("wide", Arc::clone(&schema), IndexSpec::new())
         .expect("create");
-    let mut columns: Vec<Arc<dyn arrow_array::Array>> = vec![
+    let mut columns: Vec<ArrayRef> = vec![
         Arc::new(LargeStringArray::from(vec!["a", "b", "a", "c"])),
         Arc::new(Int64Array::from(vec![Some(1), None, Some(3), Some(4)])),
         Arc::new(LargeStringArray::from(vec![
@@ -54,7 +42,7 @@ fn narrowed_statements_answer_as_whole_row_ones_do() {
             Some("p"),
         ])),
     ];
-    for i in 0..60 {
+    for i in 0..UNNAMED {
         columns.push(Arc::new(Int64Array::from(vec![i, i + 1, i + 2, i + 3])));
     }
     t.append(&RecordBatch::try_new(schema, columns).expect("batch"), None)
