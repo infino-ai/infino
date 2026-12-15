@@ -92,7 +92,10 @@ use rayon::ThreadPool;
 use roaring::RoaringBitmap;
 #[cfg(test)]
 use tokio::sync::mpsc::channel;
-use tokio::sync::{OnceCell, Semaphore, mpsc::Sender};
+use tokio::{
+    sync::{OnceCell, Semaphore, mpsc::Sender},
+    task::AbortHandle,
+};
 use tracing::{Instrument, debug, warn};
 use uuid::Uuid;
 
@@ -2456,13 +2459,15 @@ impl SupertableReader {
         let merge_idf = global_idf.clone();
         let merge_floor = Arc::clone(&shared);
         let kernel = move |r: Arc<SuperfileReader>, params: UnitParams| {
-            if page_index_ahead && r.loaded_parquet_metadata_with_page_index().is_none() {
-                // A failed read is left to the take that needs it, which reads again and reports.
+            // A failed read is left to the take that needs it, which reads again and reports.
+            let page_index = (page_index_ahead
+                && r.loaded_parquet_metadata_with_page_index().is_none())
+            .then(|| {
                 let reader = Arc::clone(&r);
-                tokio::spawn(async move {
+                PageIndexAhead::spawn(async move {
                     let _ = reader.parquet_metadata_with_page_index().await;
-                });
-            }
+                })
+            });
             let UnitParams {
                 range,
                 superfile_id: suid,
@@ -2501,7 +2506,7 @@ impl SupertableReader {
                     .cloned()
                     .unwrap_or_else(|| Admitted::BlobIds(Arc::new(RoaringBitmap::new())))
             });
-            async move {
+            let unit = async move {
                 // A file written before a rename labels the column as it was
                 // then, and its dictionary is keyed by that label; the id is
                 // what finds the column in either file.
@@ -3051,6 +3056,13 @@ impl SupertableReader {
                     }
                 }
                 Ok(rows_as_local_ids(hits))
+            };
+            async move {
+                let out = unit.await;
+                if out.is_ok() {
+                    page_index.into_iter().for_each(PageIndexAhead::keep);
+                }
+                out
             }
         };
         let fanout_span = trace::phase(phases, || {
@@ -5304,6 +5316,30 @@ const TIE_NARROW_MIN_FACTOR: usize = 4;
 /// Most files a ranked search may cover for each to read its page index beside the search: past
 /// this, the files without a hit would read more than the round trip saves.
 const PAGE_INDEX_AHEAD_MAX_FILES: usize = 64;
+
+/// A file's page index read beside its unit of a ranked search, on a task of its own in the
+/// search's span. It is aborted if the unit fails or is dropped (a failed or cancelled search),
+/// and kept, left to finish for the take that reads the hits' rows, once the unit has succeeded.
+struct PageIndexAhead(Option<AbortHandle>);
+
+impl PageIndexAhead {
+    fn spawn(read: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(Some(tokio::spawn(read.in_current_span()).abort_handle()))
+    }
+
+    /// Leave the read to finish.
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PageIndexAhead {
+    fn drop(&mut self) {
+        if let Some(read) = self.0.take() {
+            read.abort();
+        }
+    }
+}
 
 /// Superfiles of tied candidates whose `_id`s one step resolves together.
 pub(crate) const TIE_NARROW_BATCH: usize = 16;

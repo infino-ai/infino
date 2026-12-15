@@ -11727,6 +11727,27 @@ mod tests {
         assert_eq!(slice_reads(&watched), slices, "one read per slice");
     }
 
+    /// Slices of the table the default preload is sized for: a hundred and fifty, a 100M-row log
+    /// table's.
+    const PRELOAD_SIZED_FOR_SLICES: usize = 150;
+    /// Most rounds of reads an open may spend on the preload.
+    const PRELOAD_MOST_ROUNDS: usize = 4;
+
+    #[test]
+    fn the_default_preload_reads_a_hundred_and_fifty_slice_table_in_four_rounds_at_most() {
+        // The default preload limit, against SLICE_REQUESTS_AT_ONCE reads a round:
+        //  - it reaches every slice of a PRELOAD_SIZED_FOR_SLICES-slice table;
+        //  - it reaches no further than PRELOAD_MOST_ROUNDS rounds.
+        // This test pins the rounds an open reads ahead, which the preload tests set their own;
+        // a limit off them fails to build.
+        const {
+            assert!(PRELOADED_INDEX_MAX_SLICES >= PRELOAD_SIZED_FOR_SLICES);
+            assert!(
+                PRELOADED_INDEX_MAX_SLICES.div_ceil(SLICE_REQUESTS_AT_ONCE) <= PRELOAD_MOST_ROUNDS
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_preload_of_more_slices_than_one_round_reads_every_block_index() {
         // The same index, its preload limit at its slices but one request at a time, so the

@@ -2436,4 +2436,28 @@ mod tests {
             }
         }
     }
+
+    /// Documents a blob holds in the damaged-blob bitmap test, and the fewer its header claims.
+    const DAMAGED_DOCS: u32 = 3_000;
+    const DAMAGED_CLAIMED_DOCS: u32 = 1_000;
+
+    #[tokio::test]
+    async fn a_dense_term_whose_postings_pass_the_blob_is_refused() {
+        // A blob of DAMAGED_DOCS documents, each holding `all`, read as though it held only
+        // DAMAGED_CLAIMED_DOCS, so the term's postings name documents past its end:
+        // - the term, dense enough for the bitset, is refused as malformed;
+        // - it is not ORed into a bitset too short for it.
+        // This test pins the check before the bitset is filled.
+        let docs: Vec<&str> = (0..DAMAGED_DOCS).map(|_| "all").collect();
+        let (blob, json) = build_standard_blob_with(&docs, None);
+        let mut r = FtsReader::open(blob, &json).expect("open");
+        r.n_docs = DAMAGED_CLAIMED_DOCS;
+        let refused = r
+            .term_blob_id_bitmap("body", "all", None, &QueryDict::default())
+            .await;
+        assert!(
+            matches!(refused, Err(FtsError::Read(ReadError::Malformed(_)))),
+            "{refused:?}"
+        );
+    }
 }

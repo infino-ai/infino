@@ -2677,18 +2677,20 @@ impl SupertableProvider {
         // The files' deletes, the term index's lookups of the terms' locations and the opens of
         // the files read first depend on none of each other: on a cold table each is a round trip
         // to the store, taken at once rather than one after another. Each open runs on a task of
-        // its own, as it decodes what it reads. A file's postings follow its open and the
-        // lookups, a round later.
+        // its own, as it decodes what it reads, in the query's span, and is aborted with the
+        // query: when a lookup fails, or the statement is cancelled, no open goes on reading. A
+        // file's postings follow its open and the lookups, a round later.
         let opening: Vec<_> = survivors
             .iter()
             .take(self.manifest.options.superfiles_in_flight.max(1))
             .map(|entry| {
                 let id = entry.superfile_id;
-                let open = tokio::spawn(self.reader_opening(Arc::clone(entry)));
+                let open =
+                    SpawnedTask::spawn(self.reader_opening(Arc::clone(entry)).in_current_span());
                 async move {
                     let reader = open
                         .await
-                        .map_err(|e| DataFusionError::External(Box::new(e)))??;
+                        .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
                     Ok::<_, DataFusionError>((id, reader))
                 }
             })

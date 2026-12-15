@@ -424,14 +424,15 @@ const REISSUE_WITHIN: Duration = Duration::from_secs(60);
 /// client's timeout, at worst about six minutes, as `object_store` checks [`RETRY_TIMEOUT`] only
 /// after a try fails, so its last try can start just inside it and run a full client timeout.
 /// Reads waiting for a permit keep racing their first request, so they are never slower than
-/// without hedging. A healthy store answers headers far below [`STUCK_AFTER`] and sends none; one
-/// so slow that every read passes it gets this many at a time instead of one per read.
+/// without hedging. A healthy store hedges about one read in twenty, those later than the 95th
+/// percentile of its headers ([`HeaderLatency`]); one so slow that every read passes that gets
+/// this many at a time instead of one per read.
 const READ_HEDGES_IN_FLIGHT: usize = 16;
 
 /// The permits [`READ_HEDGES_IN_FLIGHT`] counts.
 static READ_HEDGES: Semaphore = Semaphore::const_new(READ_HEDGES_IN_FLIGHT);
 
-/// Header latencies the process's reads keep, the newest [`LATENCY_SAMPLES`].
+/// Header latencies a store's reads keep, the newest [`LATENCY_SAMPLES`].
 const LATENCY_SAMPLES: usize = 256;
 /// Samples taken between recomputations of [`HeaderLatency`]'s hedge delay, and before the first.
 const LATENCY_RECOMPUTE_EVERY: usize = 32;
@@ -1991,31 +1992,42 @@ mod tests {
         // - the read ends at the latency delay (the prior: no samples yet), not STUCK_AFTER;
         // - one second request was sent;
         // - the wait it saw is kept as a sample.
-        // This test pins that a slow request, not only a stuck one, is hedged.
-        let latency = HeaderLatency::new();
-        let hedges = UsageMeter::new();
-        let opens = Opens::new();
-        let started = time::Instant::now();
-        let hedging = Hedging {
-            permits: bound(1),
-            meter: &hedges,
-            latency: Some(&latency),
-        };
-        let r = read_range("u", 0..3, hedging, |range| {
-            let first = opens.note(&range) == 0;
-            async move {
-                if first {
-                    time::sleep(Duration::from_secs(1)).await;
+        // The same through `Hedging::reads`, as every object-store provider hedges its reads,
+        // under the process-wide bound.
+        // This test pins that a slow request, not only a stuck one, is hedged, by the stores too.
+        for by_reads in [false, true] {
+            let latency = HeaderLatency::new();
+            let hedges = UsageMeter::new();
+            let opens = Opens::new();
+            let started = time::Instant::now();
+            let hedging = match by_reads {
+                true => Hedging::reads(&hedges, &latency),
+                false => Hedging {
+                    permits: bound(1),
+                    meter: &hedges,
+                    latency: Some(&latency),
+                },
+            };
+            let r = read_range("u", 0..3, hedging, |range| {
+                let first = opens.note(&range) == 0;
+                async move {
+                    if first {
+                        time::sleep(Duration::from_secs(1)).await;
+                    }
+                    Ok(whole(range))
                 }
-                Ok(whole(range))
-            }
-        })
-        .await
-        .expect("read");
-        assert_eq!(&r[..], b"abc");
-        assert_eq!(started.elapsed(), LATENCY_HEDGE_PRIOR);
-        assert_eq!(hedges.hedge_count(), 1);
-        assert_eq!(latency.taken.load(Ordering::Relaxed), 1);
+            })
+            .await
+            .expect("read");
+            assert_eq!(&r[..], b"abc");
+            assert_eq!(
+                started.elapsed(),
+                LATENCY_HEDGE_PRIOR,
+                "by reads: {by_reads}"
+            );
+            assert_eq!(hedges.hedge_count(), 1, "by reads: {by_reads}");
+            assert_eq!(latency.taken.load(Ordering::Relaxed), 1);
+        }
     }
 
     /// A body that stops sending is dropped after `BODY_IDLE`, and only its missing bytes are asked

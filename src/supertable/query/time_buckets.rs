@@ -190,10 +190,11 @@ impl Truncation {
     }
 
     /// The keys of `bucket`'s values in a range index over the column: the
-    /// interval from its start to the last value before the next bucket's.
-    fn keys(&self, bucket: i64) -> Option<(u64, u64)> {
-        let last = bucket.checked_add(self.length - 1)?;
-        Some((signed_key(bucket), signed_key(last)))
+    /// interval from its start to the last value before the next bucket's,
+    /// or to `i64::MAX` for the bucket no next one follows.
+    fn keys(&self, bucket: i64) -> (u64, u64) {
+        let last = bucket.saturating_add(self.length - 1);
+        (signed_key(bucket), signed_key(last))
     }
 }
 
@@ -263,8 +264,7 @@ impl TimeBuckets {
         let keys: Vec<(u64, u64)> = buckets
             .iter()
             .map(|&bucket| self.truncation.keys(bucket))
-            .collect::<Option<_>>()
-            .ok_or_else(|| DataFusionError::Internal("a bucket past the column's range".into()))?;
+            .collect();
         // Each bucket's count from the index's directory and the blocks it cuts, all at once.
         let held = try_join_all(
             keys.iter()

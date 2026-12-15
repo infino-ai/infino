@@ -53,9 +53,8 @@ use super::{
 use crate::{
     memory::{ConnectionMemoryBudget, Reclaim, Reservation},
     runtime_bridge::{run_on_pool_unless_blocking, run_on_pool_while_awaited},
-    storage::StorageError,
     superfile::{
-        LazyByteSourceError, ReadError,
+        ReadError,
         error::FtsError,
         format::{
             self, KEY_SEPARATOR,
@@ -688,12 +687,25 @@ impl Reclaim for KeptDict {
 }
 
 /// One column's gate around reading its length array into its norms ([`FtsReader::ensure_norms`]):
-/// the lock a read holds, how many reads have failed, and the last failure's message.
+/// the lock a read holds, how many reads have failed, and the last failure.
 #[derive(Debug, Default)]
 pub(super) struct NormsGate {
     lock: tokio::sync::Mutex<()>,
     failures: AtomicU64,
-    last_error: Mutex<String>,
+    last_error: Mutex<Option<FtsError>>,
+}
+
+/// `error`, a failed read of a length array, again for a caller that waited on the read: a
+/// failed fetch with its storage error's class and object, so a refused credential still reads
+/// as one, and an array that read malformed as malformed.
+fn norms_failure_again(error: &FtsError) -> FtsError {
+    match error {
+        FtsError::RangeFetch { what, source } => FtsError::RangeFetch {
+            what,
+            source: source.duplicate(),
+        },
+        other => FtsError::Read(ReadError::Malformed(other.to_string())),
+    }
 }
 
 /// FTS blob reader. Self-contained — owns its `Bytes` (which the storage
@@ -1914,14 +1926,15 @@ impl FtsReader {
             return Ok(());
         }
         if gate.failures.load(Ordering::SeqCst) != failed_before {
-            let error = gate.last_error.lock().expect("norms error lock").clone();
-            return Err(FtsError::RangeFetch {
-                what: LENGTH_ARRAY,
-                source: LazyByteSourceError::Storage(StorageError::TransientExhausted {
-                    uri: String::new(),
-                    source: format!("the read this query waited on failed: {error}").into(),
-                }),
-            });
+            let failed = gate.last_error.lock().expect("norms error lock");
+            return Err(failed.as_ref().map_or_else(
+                || {
+                    FtsError::Read(ReadError::Malformed(
+                        "a length array read failed".to_owned(),
+                    ))
+                },
+                norms_failure_again,
+            ));
         }
         // The array plus its CRC, checked when verification is on. The
         // range is the open path's, bounded against the blob there; a source
@@ -1939,7 +1952,7 @@ impl FtsReader {
             col.install_fetched_norms(&array)
         };
         if let Err(error) = read.await {
-            *gate.last_error.lock().expect("norms error lock") = error.to_string();
+            *gate.last_error.lock().expect("norms error lock") = Some(norms_failure_again(&error));
             gate.failures.fetch_add(1, Ordering::SeqCst);
             return Err(error);
         }
@@ -4139,15 +4152,18 @@ mod tests {
     };
 
     use super::{super::test_util::*, *};
-    use crate::superfile::{
-        BytesLazyByteSource, LazyByteSourceError,
-        fts::{
-            bm25,
-            builder::FtsBuilder,
-            reader::{BoolMode, ContainsRows},
-            tokenize::{STANDARD_TOKENIZER, StandardTokenizer},
+    use crate::{
+        storage::{StorageError, permission_denied_in_chain},
+        superfile::{
+            BytesLazyByteSource, LazyByteSourceError,
+            fts::{
+                bm25,
+                builder::FtsBuilder,
+                reader::{BoolMode, ContainsRows},
+                tokenize::{STANDARD_TOKENIZER, StandardTokenizer},
+            },
+            id_space::SetSpace,
         },
-        id_space::SetSpace,
     };
 
     /// Byte offset of the blob's version field.
@@ -6845,6 +6861,9 @@ mod tests {
     /// Poll cadence while waiting for a paused read to be reached.
     const PAUSE_POLL: Duration = Duration::from_millis(5);
 
+    /// The object a parked read refuses with `fail_parked` set.
+    const PARKED_URI: &str = "s3://bucket/parked";
+
     /// A whole-blob source that serves bytes only asynchronously, the way
     /// an object store does, and parks the first read touching `region`
     /// until told to go on. Counts the reads touching `region`.
@@ -6875,11 +6894,11 @@ mod tests {
                 self.paused.store(true, Ordering::SeqCst);
                 self.resume.notified().await;
                 if self.fail_parked.load(Ordering::SeqCst) {
-                    return Err(LazyByteSourceError::ShortRead {
-                        start,
-                        requested: len,
-                        got: 0,
-                    });
+                    return Err(LazyByteSourceError::Storage(
+                        StorageError::PermissionDenied {
+                            uri: PARKED_URI.to_owned(),
+                        },
+                    ));
                 }
             }
             self.inner.range(start, len).await
@@ -6975,8 +6994,9 @@ mod tests {
         assert!(first_ids.contains(&0) && first_ids.contains(&1));
     }
 
-    /// Two scored searches racing on a cold column whose length-array read fails: the one that
-    /// waited on the read fails with it rather than read again, and a search after reads again.
+    /// Two scored searches racing on a cold column whose length-array read is refused: the one
+    /// that waited on the read fails with the same error, a refused credential on its object,
+    /// rather than read again, and a search after reads again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn searches_waiting_on_a_failed_norms_read_fail_with_it() {
         let (source, reader) = reader_pausing_on_the_length_array().await;
@@ -7001,8 +7021,15 @@ mod tests {
             .await
             .expect("the waiting search ends with the failed read")
             .expect("second search task");
-        assert!(first.is_err(), "the failed read fails its search");
-        assert!(second.is_err(), "the search waiting on it fails with it");
+        // Both with the read's own error: a refused credential, on its object.
+        for (search, result) in [("first", first), ("waiting", second)] {
+            let error = result.expect_err("the failed read fails every search on it");
+            assert!(
+                permission_denied_in_chain(&error),
+                "the {search} search reads a refused credential: {error}"
+            );
+            assert!(error.to_string().contains(PARKED_URI), "{search}: {error}");
+        }
         assert_eq!(
             source.touched.load(Ordering::SeqCst),
             1,
