@@ -38,7 +38,7 @@ use crate::{
             tokenize::{Phrase, SPLIT_BY_NON_ALPHA_TOKENIZER, STANDARD_TOKENIZER, is_cut_length},
             word_pattern::WordPattern,
         },
-        id_space::{FtsDocId, row_bitmap},
+        id_space::{FtsDocId, SetSpace, bitset_bitmap, blob_id_bitmap, row_bitmap},
     },
     utils::terms::{BlockIndex, TermBlocks, make_key, value::DictEntry},
 };
@@ -476,9 +476,10 @@ fn wave_len(bodies: &[TermBody]) -> usize {
 /// decides them ([`FtsReader::contains_rows`]).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct ContainsRows {
-    /// Parquet rows the dictionary proves match.
+    /// Documents the dictionary proves match, in the [`SetSpace`] asked for (Parquet rows, or
+    /// blob ids), as are `doubtful`.
     pub(crate) proven: RoaringBitmap,
-    /// Parquet rows that may match, which only their text can decide: a
+    /// Documents that may match, which only their text can decide: a
     /// word cut by the tokenizer, or a dotted capital I (see
     /// [`TermPattern::doubtful_cover`]). Disjoint from `proven`; every row
     /// outside both provably does not match.
@@ -656,6 +657,7 @@ impl FtsReader {
         needles: &[&str],
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
+        space: SetSpace,
     ) -> Result<(Vec<ContainsRows>, MatchWork), FtsError> {
         let column_id = self.resolve_column_id(column)?;
         let col = &self.columns[column_id as usize];
@@ -671,7 +673,8 @@ impl FtsReader {
             .iter()
             .map(|needle| OwnedPattern::Contains((*needle).to_owned()))
             .collect();
-        self.walked_rows(column_id, patterns, pool, budget).await
+        self.walked_rows(column_id, patterns, pool, budget, space)
+            .await
     }
 
     /// For each of `patterns`, the Parquet rows of `column` holding a term the
@@ -690,6 +693,7 @@ impl FtsReader {
         patterns: &[&WordPattern],
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
+        space: SetSpace,
     ) -> Result<(Vec<ContainsRows>, MatchWork), FtsError> {
         self.ensure_analyzer(column, SPLIT_BY_NON_ALPHA_TOKENIZER)?;
         let column_id = self.resolve_column_id(column)?;
@@ -697,7 +701,8 @@ impl FtsReader {
             .iter()
             .map(|pattern| OwnedPattern::Words((*pattern).clone()))
             .collect();
-        self.walked_rows(column_id, patterns, pool, budget).await
+        self.walked_rows(column_id, patterns, pool, budget, space)
+            .await
     }
 
     /// For each of `fuzzy`, the Parquet rows of `column` holding a term with a word within its
@@ -712,6 +717,7 @@ impl FtsReader {
         fuzzy: &[&FuzzyWord],
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
+        space: SetSpace,
     ) -> Result<(Vec<ContainsRows>, MatchWork), FtsError> {
         self.ensure_analyzer(column, SPLIT_BY_NON_ALPHA_TOKENIZER)?;
         let column_id = self.resolve_column_id(column)?;
@@ -719,20 +725,22 @@ impl FtsReader {
             .iter()
             .map(|fuzzy| OwnedPattern::Fuzzy((*fuzzy).clone()))
             .collect();
-        self.walked_rows(column_id, patterns, pool, budget).await
+        self.walked_rows(column_id, patterns, pool, budget, space)
+            .await
     }
 
     /// The rows of each of `patterns` (all [`OwnedPattern::Contains`] or all
     /// [`OwnedPattern::Words`]) over column `column_id`, from one full walk of
     /// the dictionary and the unions of the terms it keeps. A `Contains` row a
     /// covered term proves is proven; a `Words` row holding a doubtful term (a
-    /// piece of the cut length) is doubtful even where another term proves it.
+    /// piece of the cut length) is doubtful even where another term proves it. In `space`.
     async fn walked_rows(
         &self,
         column_id: u32,
         patterns: Vec<OwnedPattern>,
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
+        space: SetSpace,
     ) -> Result<(Vec<ContainsRows>, MatchWork), FtsError> {
         let col = &self.columns[column_id as usize];
         let mut work = MatchWork::default();
@@ -800,10 +808,10 @@ impl FtsReader {
         let mut out = Vec::with_capacity(walked.len());
         for walked in walked {
             let mut proven = self
-                .union_rows(col, walked.proven, pool, budget, &mut work)
+                .union_rows(col, walked.proven, pool, budget, space, &mut work)
                 .await?;
             let mut doubtful = self
-                .union_rows(col, walked.doubtful, pool, budget, &mut work)
+                .union_rows(col, walked.doubtful, pool, budget, space, &mut work)
                 .await?;
             if words {
                 proven -= &doubtful;
@@ -930,17 +938,33 @@ impl FtsReader {
         terms: &[&str],
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
+        space: SetSpace,
     ) -> Result<(Vec<ContainsRows>, MatchWork), FtsError> {
         self.ensure_analyzer(column, analyzer)?;
         let mut work = MatchWork::default();
         let mut out = Vec::with_capacity(terms.len());
         for term in terms {
-            let (rows, term_work) = self
-                .token_match_prefetched(column, &[term], BoolMode::Or, prefetched, dict)
-                .await?;
+            let (proven, term_work) = match space {
+                SetSpace::BlobIds => {
+                    self.term_blob_id_bitmap(column, term, prefetched, dict)
+                        .await?
+                }
+                SetSpace::Rows => {
+                    let (ids, term_work) = self
+                        .token_match_prefetched_in_blob_ids(
+                            column,
+                            &[term],
+                            BoolMode::Or,
+                            prefetched,
+                            dict,
+                        )
+                        .await?;
+                    (row_bitmap(&self.ids_to_rows_async(ids).await?), term_work)
+                }
+            };
             work.merge(term_work);
             out.push(ContainsRows {
-                proven: row_bitmap(&rows),
+                proven,
                 doubtful: RoaringBitmap::new(),
             });
         }
@@ -965,6 +989,7 @@ impl FtsReader {
     /// proven; phrases are read from the positions. A column without positions
     /// is [`FtsError::PositionsUnavailable`]. Where the term index has not
     /// located a term, this reads its own copy of the dictionary.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn text_rows(
         &self,
         column: &str,
@@ -974,13 +999,18 @@ impl FtsReader {
         mode: BoolMode,
         prefetched: Option<&FetchedTermMemo>,
         pool: Option<&ThreadPool>,
+        space: SetSpace,
     ) -> Result<(ContainsRows, MatchWork), FtsError> {
         self.ensure_analyzer(column, analyzer)?;
-        let (rows, work) = self
-            .atoms_match_ids_prefetched(column, words, phrases, mode, prefetched, pool)
+        let (ids, work) = self
+            .atoms_match_blob_ids_prefetched(column, words, phrases, mode, prefetched, pool)
             .await?;
+        let proven = match space {
+            SetSpace::BlobIds => blob_id_bitmap(&ids),
+            SetSpace::Rows => row_bitmap(&self.ids_to_rows_async(ids).await?),
+        };
         let rows = ContainsRows {
-            proven: row_bitmap(&rows),
+            proven,
             doubtful: RoaringBitmap::new(),
         };
         Ok((rows, work))
@@ -993,7 +1023,8 @@ impl FtsReader {
     /// before the next is fetched. The documents become rows last: a merged superfile numbers
     /// them in an order of its own. Through the doc map on `pool` when the file holds it or keeps
     /// it within the heap budget, else in one pass over the map's pages
-    /// ([`Self::bitmap_rows_in_pages`]). A blob in row order needs neither. The map is read while
+    /// ([`Self::bitmap_rows_in_pages`]). A blob in row order needs neither, and nor does a union
+    /// asked for in [`SetSpace::BlobIds`], which keeps the documents as they are. The map is read while
     /// the postings are, not after them: a cold file then waits on the store once. The bitset and
     /// each postings wave are charged to `budget` while held.
     async fn union_rows(
@@ -1002,6 +1033,7 @@ impl FtsReader {
         values: Vec<DictEntry>,
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
+        space: SetSpace,
         work: &mut MatchWork,
     ) -> Result<RoaringBitmap, FtsError> {
         if values.is_empty() {
@@ -1085,15 +1117,15 @@ impl FtsReader {
             Ok::<_, FtsError>(bits)
         };
         // Some value matched (an empty set returned above), so the documents
-        // are not empty and need the map, if the file has one.
+        // are not empty and need the map, if the file has one and rows are asked for.
         let map = async {
-            match self.has_doc_map() {
+            match space == SetSpace::Rows && self.has_doc_map() {
                 true => Ok(self.kept_doc_map_within_budget().await?.cloned()),
                 false => Ok::<_, FtsError>(None),
             }
         };
         let (bits, map) = try_join!(postings, map)?;
-        let through_map = map.is_some() || !self.has_doc_map();
+        let through_map = map.is_some() || space == SetSpace::BlobIds || !self.has_doc_map();
         let (docs, ns) = run_on_pool(pool, "contains rows", move || {
             timed_section(|| {
                 let docs = documents_of(bits, &inline, n_docs)?;
@@ -1137,21 +1169,16 @@ fn documents_of(
         }
         bits[(doc / u64::BITS) as usize] |= 1u64 << (doc % u64::BITS);
     }
-    let mut docs = RoaringBitmap::new();
-    for (index, &word) in bits.iter().enumerate() {
-        let mut rest = word;
-        while rest != 0 {
-            let doc = index as u32 * u64::BITS + rest.trailing_zeros();
-            // The bitset's last word runs past the blob's last document; a
-            // bit set there came from a damaged posting body.
-            if doc >= n_docs {
-                return Err(posting_past_documents());
-            }
-            rest &= rest - 1;
-            docs.insert(doc);
-        }
+    // The bitset's last word runs past the blob's last document; a bit set
+    // there came from a damaged posting body.
+    let past = (n_docs as usize).div_ceil(u64::BITS as usize);
+    let tail = n_docs % u64::BITS;
+    let damaged = bits[past.min(bits.len())..].iter().any(|&word| word != 0)
+        || (tail != 0 && past > 0 && bits.get(past - 1).is_some_and(|&word| word >> tail != 0));
+    if damaged {
+        return Err(posting_past_documents());
     }
-    Ok(docs)
+    Ok(bitset_bitmap(&bits))
 }
 
 /// Charge `admitted` values to `charge`, when the walk carries one. `false`,
@@ -1809,7 +1836,7 @@ mod tests {
 
     fn contains_all(r: &FtsReader, needles: &[&str]) -> (Vec<ContainsRows>, MatchWork) {
         let rt = Runtime::new().expect("runtime");
-        rt.block_on(r.contains_rows("body", needles, None, None))
+        rt.block_on(r.contains_rows("body", needles, None, None, SetSpace::Rows))
             .expect("contains_rows")
     }
 
@@ -1972,7 +1999,7 @@ mod tests {
             let pattern = WordPattern::parse(regex).expect("a word pattern");
             source.bytes.store(0, Ordering::SeqCst);
             let (mut rows, _) = r
-                .word_rows("body", &[&pattern], None, None)
+                .word_rows("body", &[&pattern], None, None, SetSpace::Rows)
                 .await
                 .expect("word_rows");
             let matched =
@@ -2046,7 +2073,7 @@ mod tests {
             let pattern = WordPattern::parse(regex).expect("a word pattern");
             source.bytes.store(0, Ordering::SeqCst);
             let (mut rows, _) = r
-                .word_rows("body", &[&pattern], None, None)
+                .word_rows("body", &[&pattern], None, None, SetSpace::Rows)
                 .await
                 .expect("word_rows");
             let matched =
@@ -2100,7 +2127,7 @@ mod tests {
             let pattern = WordPattern::parse(regex).expect("a word pattern");
             source.bytes.store(0, Ordering::SeqCst);
             let (mut rows, _) = r
-                .word_rows("body", &[&pattern], None, None)
+                .word_rows("body", &[&pattern], None, None, SetSpace::Rows)
                 .await
                 .expect("word_rows");
             let matched =
@@ -2133,7 +2160,7 @@ mod tests {
         assert!(r.has_doc_map(), "the fixture must reorder to mean anything");
         source.most.store(0, Ordering::SeqCst);
         let (mut rows, _) = r
-            .contains_rows("body", &["common"], None, None)
+            .contains_rows("body", &["common"], None, None, SetSpace::Rows)
             .await
             .expect("contains_rows");
         assert_eq!(rows.remove(0).proven, arrow_ilike(&docs, "common"));
@@ -2200,11 +2227,11 @@ mod tests {
         let r = FtsReader::open(blob, STEMMED_BODY_JSON).expect("open");
         let rt = Runtime::new().expect("runtime");
         let err = rt
-            .block_on(r.contains_rows("body", &["rust"], None, None))
+            .block_on(r.contains_rows("body", &["rust"], None, None, SetSpace::Rows))
             .expect_err("stemmed column");
         assert!(matches!(err, FtsError::ExactNeedsAnalyzer { .. }), "{err}");
         let err = rt
-            .block_on(r.contains_rows("nope", &["rust"], None, None))
+            .block_on(r.contains_rows("nope", &["rust"], None, None, SetSpace::Rows))
             .expect_err("unknown column");
         assert!(matches!(err, FtsError::UnknownColumn(_)));
     }
@@ -2336,7 +2363,7 @@ mod tests {
         let rt = Runtime::new().expect("runtime");
         // Measured: charged while held, all of it released on return.
         let measured = ConnectionMemoryBudget::measured();
-        rt.block_on(r.contains_rows("body", &["common"], None, Some(&measured)))
+        rt.block_on(r.contains_rows("body", &["common"], None, Some(&measured), SetSpace::Rows))
             .expect("a measured budget never refuses");
         let bitset = (docs.len() / u64::BITS as usize + 1) * size_of::<u64>();
         assert!(
@@ -2348,7 +2375,7 @@ mod tests {
         // Bounded below one bitset: refused, as a budget refusal.
         let bounded = ConnectionMemoryBudget::with_limit(TOO_SMALL_FOR_A_BITSET);
         let err = rt
-            .block_on(r.contains_rows("body", &["common"], None, Some(&bounded)))
+            .block_on(r.contains_rows("body", &["common"], None, Some(&bounded), SetSpace::Rows))
             .expect_err("over the budget");
         assert!(matches!(err, FtsError::OverBudget(_)), "{err}");
         assert!(
@@ -2395,5 +2422,40 @@ mod tests {
             ))
             .expect_err("unknown column");
         assert!(matches!(err, FtsError::UnknownColumn(_)));
+    }
+
+    #[test]
+    fn documents_of_refuses_a_bit_past_the_blob_and_keeps_the_rest() {
+        // A bitset of 100 documents (two words, the second part used) with inline documents:
+        // - set bits and inline documents within the blob are the documents;
+        // - a bit past the last document, in the last word's unused part or a word after it, or
+        //   an inline document past it, is a damaged posting.
+        let n_docs = 100;
+        let mut bits = vec![0u64; 3];
+        bits[0] = 1 | 1 << 63;
+        bits[1] = 1 << 35;
+        let docs = documents_of(bits.clone(), &[7], n_docs).expect("within the blob");
+        assert_eq!(docs, [0u32, 7, 63, 99].into_iter().collect());
+        let mut past = bits.clone();
+        past[1] |= 1 << 36;
+        assert!(
+            documents_of(past, &[], n_docs).is_err(),
+            "a bit at document 100"
+        );
+        let mut after = bits.clone();
+        after[2] = 1;
+        assert!(
+            documents_of(after, &[], n_docs).is_err(),
+            "a bit in a word past the blob"
+        );
+        assert!(
+            documents_of(bits, &[100], n_docs).is_err(),
+            "an inline document past it"
+        );
+        assert!(
+            documents_of(vec![0; 2], &[], 128)
+                .expect("empty")
+                .is_empty()
+        );
     }
 }
