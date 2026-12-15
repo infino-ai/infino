@@ -205,11 +205,17 @@ const READ_WHOLE_SLICES: usize = 1 << 16;
 /// that leaves them to the lookups that need them rather than crowd out what the lookups keep.
 const PRELOADED_INDEX_MAX_BYTES: u64 = (RESIDENT_SLICE_BUDGET_BYTES / 8) as u64;
 
-/// Most slices whose block indexes [`TermIndex::preload_block_indexes`] reads at open: one round of
-/// [`SLICE_REQUESTS_AT_ONCE`] reads. A table with more leaves them to the lookups that need them,
-/// as one with more bytes of them does, so an open costs at most one round of reads however many
-/// slices the table has, and a query reads only the slices its terms fall in.
-const PRELOADED_INDEX_MAX_SLICES: usize = SLICE_REQUESTS_AT_ONCE;
+/// Rounds of [`SLICE_REQUESTS_AT_ONCE`] reads [`TermIndex::preload_block_indexes`] may take at open.
+const PRELOADED_INDEX_ROUNDS: usize = 4;
+
+/// Most slices whose block indexes [`TermIndex::preload_block_indexes`] reads at open:
+/// [`PRELOADED_INDEX_ROUNDS`] rounds of [`SLICE_REQUESTS_AT_ONCE`] reads. Every cold lookup through
+/// a slice whose index is not read reads it first, a round trip before its blocks: on a table of a
+/// hundred and fifty slices, each first query paid that round for every slice its terms fell in.
+/// An open of such a table now reads them all, a few round trips once. A table with more leaves
+/// them to the lookups that need them, as one with more bytes of them does, so an open costs at
+/// most a few rounds of reads however many slices the table has.
+const PRELOADED_INDEX_MAX_SLICES: usize = SLICE_REQUESTS_AT_ONCE * PRELOADED_INDEX_ROUNDS;
 
 /// Most bytes of a term's head one read takes: the level a query asks for
 /// and the levels stored after it, while they all fit. Levels grow eightfold,
@@ -11693,7 +11699,7 @@ mod tests {
         // The same index with its preload limit one slice under its slices, its bytes well in.
         //  - the preload reads nothing;
         //  - a lookup then reads each slice's index, block and runs, and answers.
-        // This test pins that an open reads at most one round of block indexes, however many
+        // This test pins that an open reads block indexes only up to its limit, however many
         // slices a table has.
         let (local, root, terms, _store) = two_layer_checked_index().await;
         let slices = root
@@ -11719,6 +11725,59 @@ mod tests {
             .with_preload_max_slices(slices);
         index.preload_block_indexes().await;
         assert_eq!(slice_reads(&watched), slices, "one read per slice");
+    }
+
+    /// Slices of the table the default preload is sized for: a hundred and fifty, a 100M-row log
+    /// table's.
+    const PRELOAD_SIZED_FOR_SLICES: usize = 150;
+    /// Most rounds of reads an open may spend on the preload.
+    const PRELOAD_MOST_ROUNDS: usize = 4;
+
+    #[test]
+    fn the_default_preload_reads_a_hundred_and_fifty_slice_table_in_four_rounds_at_most() {
+        // The default preload limit, against SLICE_REQUESTS_AT_ONCE reads a round:
+        //  - it reaches every slice of a PRELOAD_SIZED_FOR_SLICES-slice table;
+        //  - it reaches no further than PRELOAD_MOST_ROUNDS rounds.
+        // This test pins the rounds an open reads ahead, which the preload tests set their own;
+        // a limit off them fails to build.
+        const {
+            assert!(PRELOADED_INDEX_MAX_SLICES >= PRELOAD_SIZED_FOR_SLICES);
+            assert!(
+                PRELOADED_INDEX_MAX_SLICES.div_ceil(SLICE_REQUESTS_AT_ONCE) <= PRELOAD_MOST_ROUNDS
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_preload_of_more_slices_than_one_round_reads_every_block_index() {
+        // The same index, its preload limit at its slices but one request at a time, so the
+        // preload takes a round per slice.
+        //  - every slice's index is read ahead, one read each;
+        //  - a lookup then reads only its terms' blocks and runs, no index.
+        // This test pins a preload of several rounds reading every index it is allowed.
+        let (local, root, terms, _store) = two_layer_checked_index().await;
+        let slices = root
+            .layers
+            .iter()
+            .map(|layer| layer.slices.len())
+            .sum::<usize>();
+        assert!(slices > 1, "more slices than one request at a time");
+        let watched = WatchedReads::wrap(Arc::clone(&local), false);
+        let index = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>)
+            .with_preload_max_slices(slices)
+            .with_requests_at_once(1);
+        index.preload_block_indexes().await;
+        assert_eq!(slice_reads(&watched), slices, "one read per slice");
+        let runs = index
+            .runs_many(fid("body"), &[terms[0].as_str()])
+            .await
+            .expect("lookup");
+        assert!(!found(&runs).concat().is_empty());
+        assert_eq!(
+            slice_reads(&watched),
+            slices + (COLD_RANGED_READS - 1) * root.layers.len(),
+            "the lookup reads its blocks and runs, no block index"
+        );
     }
 
     #[tokio::test]

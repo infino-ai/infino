@@ -303,6 +303,29 @@ pub enum LazyByteSourceError {
     },
 }
 
+impl LazyByteSourceError {
+    /// The same failure again, for another caller it ends ([`StorageError::duplicate`]).
+    ///
+    /// [`StorageError::duplicate`]: crate::storage::StorageError::duplicate
+    pub(crate) fn duplicate(&self) -> Self {
+        match self {
+            LazyByteSourceError::Storage(e) => LazyByteSourceError::Storage(e.duplicate()),
+            &LazyByteSourceError::OutOfBounds { start, len, size } => {
+                LazyByteSourceError::OutOfBounds { start, len, size }
+            }
+            &LazyByteSourceError::ShortRead {
+                start,
+                requested,
+                got,
+            } => LazyByteSourceError::ShortRead {
+                start,
+                requested,
+                got,
+            },
+        }
+    }
+}
+
 /// Backing for source-aware superfile sub-readers.
 ///
 /// `InMemory` is the eager path: callers already hold the complete
