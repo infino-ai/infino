@@ -2384,34 +2384,61 @@ impl FtsBuilder {
         local_doc_id: u32,
         text: &str,
     ) -> Result<(), BuildError> {
-        self.add_row(column_id, local_doc_id, &[text])
-    }
-
-    /// Index each of `values` for `(column_id, local_doc_id)` as one
-    /// document: a list column's row. Its length is the tokens of every
-    /// value together; no values is a document with no tokens. A list index
-    /// takes no positions, which would run across values.
-    pub fn add_doc_values(
-        &mut self,
-        column_id: u32,
-        local_doc_id: u32,
-        values: &[&str],
-    ) -> Result<(), BuildError> {
-        self.add_row(column_id, local_doc_id, values)
+        self.add_row(column_id, local_doc_id, Some(text))
     }
 
     /// Record a null value for `(column_id, local_doc_id)`: a document
     /// with no tokens. Not the same as `add_doc` with `""`, which a
     /// keyword column indexes as the empty-string term.
     pub fn add_null_doc(&mut self, column_id: u32, local_doc_id: u32) -> Result<(), BuildError> {
-        self.add_row(column_id, local_doc_id, &[])
+        self.add_row(column_id, local_doc_id, None)
+    }
+
+    /// Record `n_docs` null values for `column_id` from `first_doc` on, as
+    /// [`Self::add_null_doc`] would one by one: an empty document touches
+    /// no term, so only the per-document lengths grow.
+    pub(crate) fn add_null_docs(
+        &mut self,
+        column_id: u32,
+        first_doc: u32,
+        n_docs: u32,
+    ) -> Result<(), BuildError> {
+        let col_idx = column_id as usize;
+        if col_idx >= self.columns.len() {
+            return Err(BuildError::FtsColumnTypeInvalid {
+                column: format!("(unregistered column_id {column_id})"),
+                actual: "n/a".to_string(),
+            });
+        }
+        if self.failed {
+            return Err(failed_builder());
+        }
+        let col = &mut self.columns[col_idx];
+        // A first id behind the column's would shrink its lengths and drop
+        // documents already indexed; one ahead would leave a gap no
+        // document fills. Either is a caller bug the blob must not keep.
+        if first_doc as usize != col.doc_lengths.len() {
+            return Err(BuildError::Io(Error::other(format!(
+                "null documents of column {column_id} start at {first_doc}, \
+                 but the column holds {} documents",
+                col.doc_lengths.len()
+            ))));
+        }
+        let docs_now = first_doc.saturating_add(n_docs);
+        col.doc_lengths
+            .resize(docs_now as usize, stored_doc_length(0));
+        if self.lane_mode {
+            col.tokens.resize(docs_now as usize, 0);
+        }
+        self.n_docs = self.n_docs.max(docs_now);
+        Ok(())
     }
 
     fn add_row(
         &mut self,
         column_id: u32,
         local_doc_id: u32,
-        texts: &[&str],
+        text: Option<&str>,
     ) -> Result<(), BuildError> {
         let col_idx = column_id as usize;
         if col_idx >= self.columns.len() {
@@ -2505,7 +2532,7 @@ impl FtsBuilder {
                 }
                 *slot += 1;
             };
-            for &text in texts {
+            if let Some(text) = text {
                 if let Some(standard) = standard_tok {
                     standard.tokenize_each_inline(text, &mut on_token);
                 } else if let Some(chain) = chain_tok {
@@ -2579,7 +2606,7 @@ impl FtsBuilder {
                     }
                 }
             };
-            for &text in texts {
+            if let Some(text) = text {
                 if let Some(standard) = standard_tok {
                     // `standard` drops nothing — every segment carrying an
                     // alphanumeric is emitted — so an emission ordinal *is*
@@ -5666,6 +5693,59 @@ mod tests {
             lanes_blob(N_DOCS, 3, 7, &text_of, vec![0..N_DOCS; 1], 0),
             single_blob(0, N_DOCS, &text_of)
         );
+    }
+
+    /// Null documents added in bulk build the blob one call per document
+    /// builds: the lengths and the document count are all an empty
+    /// document changes, on either side of indexed documents.
+    #[test]
+    fn null_docs_in_bulk_build_what_one_at_a_time_builds() {
+        const TEXT_DOCS: u32 = 5;
+        const NULL_DOCS: u32 = 7;
+        let built = |bulk: bool| {
+            let mut b = two_column_builder();
+            for d in 0..TEXT_DOCS {
+                b.add_doc(0, d, &format!("alpha t{d}")).expect("add pos");
+            }
+            let first = TEXT_DOCS;
+            if bulk {
+                b.add_null_docs(0, first, NULL_DOCS).expect("bulk nulls");
+                b.add_null_docs(1, 0, first + NULL_DOCS)
+                    .expect("bulk nulls");
+            } else {
+                for d in first..first + NULL_DOCS {
+                    b.add_null_doc(0, d).expect("null");
+                }
+                for d in 0..first + NULL_DOCS {
+                    b.add_null_doc(1, d).expect("null");
+                }
+            }
+            b.add_doc(0, first + NULL_DOCS, "alpha last")
+                .expect("add after nulls");
+            b.add_doc(1, first + NULL_DOCS, "beta").expect("add flat");
+            b.finish().expect("finish")
+        };
+        assert_eq!(built(true), built(false));
+    }
+
+    /// Null documents that would not continue a column's ids are refused,
+    /// in a release build too: starting behind would drop documents
+    /// already indexed, and starting ahead would leave a gap.
+    #[test]
+    fn null_docs_that_do_not_continue_the_column_are_refused() {
+        const TEXT_DOCS: u32 = 3;
+        let mut b = two_column_builder();
+        for d in 0..TEXT_DOCS {
+            b.add_doc(0, d, &format!("alpha t{d}")).expect("add");
+        }
+        for first in [TEXT_DOCS - 1, TEXT_DOCS + 1] {
+            assert!(
+                b.add_null_docs(0, first, TEXT_DOCS).is_err(),
+                "null documents from {first} after {TEXT_DOCS} indexed"
+            );
+        }
+        b.add_null_docs(0, TEXT_DOCS, TEXT_DOCS)
+            .expect("null documents that continue the column");
     }
 
     /// A lane with no budget to ask that outgrows its threshold fails the

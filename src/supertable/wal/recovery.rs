@@ -537,6 +537,22 @@ async fn drive_to_complete(
                 Ok(None) => {}
                 Err(_) => return Err(SweepStep::CasLost),
             }
+            // As the writer drives it: the old rows' bits land (those a crash
+            // left unlanded), then the replacement publishes with their stamps.
+            // An update under a fence token lands no bits here: it publishes
+            // first and retires its old rows after (see
+            // `pipeline::publishes_before_retiring`).
+            let (doc, etag) =
+                match pipeline::land_update_tombstones(supertable, wal_store, &doc, &etag).await {
+                    Ok(landed) => landed,
+                    Err(e) => {
+                        // Counted as a skip like the other steps' failures,
+                        // but a storage error is not a peer acting first.
+                        let wal_id = doc.wal_id.0;
+                        warn!(wal_id, error = %e, "recovery could not land an update's tombstones");
+                        return Err(SweepStep::CasLost);
+                    }
+                };
             // Recovery is maintenance — a recovered WAL's build is not any
             // live op's work, so no collector.
             match pipeline::run_append_phase(supertable, wal_store, &doc, &etag, None).await {

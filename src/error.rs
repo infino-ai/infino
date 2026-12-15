@@ -566,7 +566,7 @@ impl From<SuperfileBuildError> for InfinoError {
             SuperfileBuildError::MissingIdColumn(_)
             | SuperfileBuildError::IdColumnWrongType(..)
             | SuperfileBuildError::IdColumnMismatch(..)
-            | SuperfileBuildError::FtsColumnTypeUnfit { .. }
+            | SuperfileBuildError::FtsColumnMustBeLargeUtf8 { .. }
             | SuperfileBuildError::FtsColumnTypeInvalid { .. }
             | SuperfileBuildError::FTSSchemaMismatch(_)
             | SuperfileBuildError::DuplicateColumnName(_)
@@ -634,7 +634,7 @@ impl From<SupertableBuildError> for InfinoError {
             | SupertableBuildError::IdColumnWrongType(..)
             | SupertableBuildError::IdColumnReserved(_)
             | SupertableBuildError::FtsColumnMissing { .. }
-            | SupertableBuildError::FtsColumnTypeUnfit { .. }
+            | SupertableBuildError::FtsColumnMustBeLargeUtf8 { .. }
             | SupertableBuildError::FtsBm25ParamsOutOfRange { .. }
             | SupertableBuildError::VectorColumnMissing { .. }
             | SupertableBuildError::VectorColumnNotFixedSizeList { .. }

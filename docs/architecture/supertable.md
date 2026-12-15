@@ -276,6 +276,18 @@ epoch is dropped rather than replayed. A delete checks its fence before
 and after each round of tombstone writes; one cut off between the two
 settles the bits it wrote and fails as fenced.
 
+An update under any token (a key, a sequence or a fence) publishes its
+replacement rows before it lands the tombstone bits that retire its old
+rows; an update with no token lands those bits first, unstamped, and its
+append publishes the rows and the stamps together. The tokened order is
+needed because such an update's append can still be refused after its
+WAL is written: fenced by a takeover, or superseded by another attempt
+that recorded the token. Its WAL is then dropped, and tombstone bits,
+written straight into each superfile's sidecar, cannot be taken back or
+told apart from a later writer's. Publishing first means a dropped update
+has landed nothing. The cost is a short window, between the append and
+the stamp, in which a read can see an old row beside its replacement.
+
 A list that holds a fence is written at major 6, which an engine that
 knows only major 5 refuses: such an engine would rewrite the list
 without the fences and let the replaced writer commit again. A fence at

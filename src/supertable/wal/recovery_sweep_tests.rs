@@ -94,6 +94,7 @@ const HANDOVER_TITLES: [&str; 3] = ["alpha", "beta", "gamma"];
 /// title that update writes.
 const UPDATE_KEY: &str = "update-alpha";
 const UPDATED_TITLE: &str = "delta";
+const NEWER_TITLE: &str = "epsilon";
 
 fn make_disk_cache(storage: Arc<dyn StorageProvider>, cache_root: &Path) -> Arc<DiskCacheStore> {
     let cfg = DiskCacheConfig {
@@ -359,9 +360,9 @@ async fn sweep_preempts_expired_lease_and_completes_wal() {
     }
 }
 
-/// An update that crashed after appending its new row, before tombstoning the old one, is
-/// finished by an open without statistics, so a plain count right after it sees one version of
-/// the row, not both.
+/// An update whose old row's bit never landed fails before appending its new row, so the table
+/// shows the old version only; an open without statistics finishes it, and a plain count right
+/// after sees one version of the row, never both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_open_without_statistics_finishes_a_crashed_update() {
     let dir = TempDir::new().expect("tempdir");
@@ -392,12 +393,12 @@ async fn an_open_without_statistics_finishes_a_crashed_update() {
         );
         writer
             .commit()
-            .expect_err("a tombstone that never lands fails the update after its append");
+            .expect_err("a tombstone that never lands fails the update before its append");
         faults.clear();
         assert_eq!(
             sql_row_count(&st, ALL_ROWS),
-            SEEDED_TITLES.len() + 1,
-            "the crashed update shows both versions"
+            SEEDED_TITLES.len(),
+            "the failed update shows the old version only"
         );
     }
 
@@ -1451,6 +1452,13 @@ async fn a_retry_reports_done_when_only_finishing_the_first_try_fails() {
 /// them by the ids the WAL minted for them, and retires the old row, rather
 /// than taking the rows for unpublished and dropping the WAL with both
 /// versions of the row live.
+///
+/// The fold is reachable with the WAL in `Intent`: a merge leaves alone only
+/// the inputs holding the update's target rows or its landed bits, so a
+/// merge whose inputs are the update's own superfile and others still folds
+/// it; and an engine from before that rule merges any input. This test
+/// merges while the WAL reads `Appended`, then puts it back in `Intent`, so
+/// that the one small table's merge may take the target's superfile too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sweep_finds_an_update_whose_superfile_a_merge_folded_away() {
     let dir = TempDir::new().expect("tempdir");
@@ -1477,6 +1485,17 @@ async fn a_sweep_finds_an_update_whose_superfile_a_merge_folded_away() {
     let own_superfile = doc
         .preallocated_superfile_id
         .expect("an update's superfile");
+
+    // Merged while the WAL still reads `Appended` (see above): this merge's
+    // inputs include the target's superfile, which a merge leaves alone
+    // while the update is in `Intent`.
+    st.optimize(&OptimizeOptions::compact(CompactionSettings {
+        target_superfile_size_mb: MERGE_TARGET_MB,
+        min_fill_percent: MERGE_MIN_FILL_PERCENT,
+        min_superfiles_for_merge: MERGE_MIN_SUPERFILES,
+        ..CompactionSettings::default()
+    }))
+    .expect("merge");
     ws.update_with_etag(
         wal_ids[0],
         &etag,
@@ -1488,14 +1507,6 @@ async fn a_sweep_finds_an_update_whose_superfile_a_merge_folded_away() {
     )
     .await
     .expect("back to intent, held by a writer that is gone");
-
-    st.optimize(&OptimizeOptions::compact(CompactionSettings {
-        target_superfile_size_mb: MERGE_TARGET_MB,
-        min_fill_percent: MERGE_MIN_FILL_PERCENT,
-        min_superfiles_for_merge: MERGE_MIN_SUPERFILES,
-        ..CompactionSettings::default()
-    }))
-    .expect("merge");
     assert!(
         !st.inner()
             .manifest
@@ -1522,7 +1533,8 @@ async fn a_sweep_finds_an_update_whose_superfile_a_merge_folded_away() {
 /// The step before which the crash matrix kills an update's writer.
 #[derive(Debug, Clone, Copy)]
 enum KilledBefore {
-    /// Its rows publishing: the WAL is in `Intent`, the rows nowhere.
+    /// Its rows publishing: the WAL is in `Intent`, the rows nowhere. An
+    /// update with no token has landed its old row's bit already.
     Publish,
     /// Its old row retiring, after its rows published: `Appended`.
     Retire,
@@ -1531,9 +1543,13 @@ enum KilledBefore {
     Record,
 }
 
-/// The token kinds the crash matrix sends one update under.
+/// The token kinds the crash matrix sends one update under. `Untokened`
+/// sends none: such an update lands its old rows' bits before it publishes
+/// its rows, where an update under a token publishes first (see
+/// `pipeline::publishes_before_retiring`).
 #[derive(Debug, Clone, Copy)]
 enum TokenKind {
+    Untokened,
     Key,
     Sequence,
     Fence,
@@ -1541,18 +1557,19 @@ enum TokenKind {
 
 impl TokenKind {
     /// This kind's token for the update, numbered `seq` where it numbers.
-    fn token(self, seq: u32) -> IdempotencyToken<'static> {
+    fn token(self, seq: u32) -> Option<IdempotencyToken<'static>> {
         match self {
-            TokenKind::Key => IdempotencyToken::Key(UPDATE_KEY),
-            TokenKind::Sequence => IdempotencyToken::Sequence {
+            TokenKind::Untokened => None,
+            TokenKind::Key => Some(IdempotencyToken::Key(UPDATE_KEY)),
+            TokenKind::Sequence => Some(IdempotencyToken::Sequence {
                 scope: HANDOVER_SCOPE,
                 seq: u64::from(seq),
-            },
-            TokenKind::Fence => IdempotencyToken::Fence {
+            }),
+            TokenKind::Fence => Some(IdempotencyToken::Fence {
                 scope: HANDOVER_SCOPE,
                 epoch: OLD_EPOCH,
                 seq,
-            },
+            }),
         }
     }
 }
@@ -1570,7 +1587,7 @@ fn rows_titled(st: &Supertable, title: &str) -> usize {
 /// after sweeps the update once the writer has made `lag` more commits;
 /// with `gives_up`, the first of those is a later number of the update's
 /// scope, by which the writer gives the update up. The writer then retries
-/// the update under the same token.
+/// the update under the same token (an untokened update is not retried).
 ///
 /// Whatever the cell, no row is lost and none is doubled: the table holds
 /// [`SEEDED_TITLES`]' count of rows, and exactly one version of the updated
@@ -1590,7 +1607,7 @@ async fn run_crash_cell(kind: TokenKind, crash: KilledBefore, lag: usize, gives_
         st.update_idempotent(
             col("title").eq(lit(SEEDED_TITLES[0])),
             &build_title_batch(&[UPDATED_TITLE]),
-            Some(kind.token(PLAN_SEQ)),
+            kind.token(PLAN_SEQ),
         )
     };
     match crash {
@@ -1629,10 +1646,9 @@ async fn run_crash_cell(kind: TokenKind, crash: KilledBefore, lag: usize, gives_
     let stale = Supertable::open(opts()).expect("a handle opened after the crash");
     for i in 0..lag {
         let lag_key = format!("{LAG_KEY}-{i}");
-        let token = if gives_up && i == 0 {
-            kind.token(LATER_SEQ)
-        } else {
-            IdempotencyToken::Key(&lag_key)
+        let token = match kind.token(LATER_SEQ) {
+            Some(later) if gives_up && i == 0 => later,
+            _ => IdempotencyToken::Key(&lag_key),
         };
         writer
             .commit_staged_idempotent(&[], Some(token))
@@ -1642,7 +1658,11 @@ async fn run_crash_cell(kind: TokenKind, crash: KilledBefore, lag: usize, gives_
     stale.run_recovery_sweep_once().await.expect("sweep");
     drop(stale);
 
-    update(&writer).expect("the retry");
+    // Only a token makes a second call the same update; with none it would
+    // be a new update, of a row the sweep has already replaced.
+    if kind.token(PLAN_SEQ).is_some() {
+        update(&writer).expect("the retry");
+    }
     drop(writer);
     let later = Supertable::open(opts()).expect("open");
     let given_up = gives_up && matches!(crash, KilledBefore::Publish);
@@ -1667,14 +1687,19 @@ async fn run_crash_cell(kind: TokenKind, crash: KilledBefore, lag: usize, gives_
 /// (only a numbered token can be given up, and only from one commit on).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_crash_point_leaves_one_version_of_each_row() {
-    for kind in [TokenKind::Key, TokenKind::Sequence, TokenKind::Fence] {
+    for kind in [
+        TokenKind::Untokened,
+        TokenKind::Key,
+        TokenKind::Sequence,
+        TokenKind::Fence,
+    ] {
         for crash in [
             KilledBefore::Publish,
             KilledBefore::Retire,
             KilledBefore::Record,
         ] {
             for lag in 0..=MAX_LAG {
-                let numbered = !matches!(kind, TokenKind::Key);
+                let numbered = matches!(kind, TokenKind::Sequence | TokenKind::Fence);
                 for gives_up in [false, true] {
                     if gives_up && !(numbered && lag > 0) {
                         continue;
@@ -1684,4 +1709,186 @@ async fn every_crash_point_leaves_one_version_of_each_row() {
             }
         }
     }
+}
+
+/// Fence token `epoch`/`seq` of [`HANDOVER_SCOPE`].
+fn handover_fence(epoch: u32, seq: u32) -> Option<IdempotencyToken<'static>> {
+    Some(IdempotencyToken::Fence {
+        scope: HANDOVER_SCOPE,
+        epoch,
+        seq,
+    })
+}
+
+/// Writer A, at [`OLD_EPOCH`], starts an update of [`SEEDED_TITLES`]' first
+/// row to [`UPDATED_TITLE`] and is cut off where its replacement superfile
+/// would publish: the write fails, as for a writer paused there and replaced
+/// before it resumes. Its plan is left with the live lease of an owner that
+/// is gone. Returns the table's storage.
+async fn writer_a_cut_off_before_publish(dir: &TempDir) -> Arc<dyn StorageProvider> {
+    let local: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let faults = FaultStorage::wrap(local);
+    let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+    let a = seeded_table(&storage);
+    a.inner().unfinished_wals.hold_background_retry();
+    a.commit_staged_idempotent(&[], handover_fence(OLD_EPOCH, BARRIER_SEQ))
+        .expect("writer A takes the scope");
+    faults.fail(FaultOp::PutAtomic, DATA_PREFIX, SIDECAR_FAULTS);
+    a.update_idempotent(
+        col("title").eq(lit(SEEDED_TITLES[0])),
+        &build_title_batch(&[UPDATED_TITLE]),
+        handover_fence(OLD_EPOCH, PLAN_SEQ),
+    )
+    .expect_err("writer A is cut off before its rows publish");
+    faults.clear();
+    let ws = WalStore::new(Arc::clone(&storage));
+    let wal_ids = ws.list_wal_ids().await.expect("list");
+    assert_eq!(wal_ids.len(), 1);
+    set_lease(&ws, wal_ids[0], dead_owners_lease()).await;
+    storage
+}
+
+/// How many versions of [`SEEDED_TITLES`]' first row `st` shows: its old
+/// title, writer A's [`UPDATED_TITLE`], or writer B's [`NEWER_TITLE`].
+fn versions_of_first_row(st: &Supertable) -> (usize, usize, usize) {
+    (
+        rows_titled(st, SEEDED_TITLES[0]),
+        rows_titled(st, UPDATED_TITLE),
+        rows_titled(st, NEWER_TITLE),
+    )
+}
+
+/// A fenced writer cut off before its update publishes must leave no
+/// tombstone bit behind. Writer A is cut off there; writer B takes the scope
+/// over (the takeover drops A's unpublished plan) and stamps the same
+/// superfile by deleting the other row. Had A landed its old row's bit
+/// before publishing, nothing would ever publish A's replacement, and that
+/// stamp would retire the acked old row for good: the row would vanish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_writers_unpublished_update_hides_no_row() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = writer_a_cut_off_before_publish(&dir).await;
+    let opts = || default_supertable_options().with_storage(Arc::clone(&storage));
+
+    let b = Supertable::open(opts()).expect("writer B opens the table");
+    b.commit_staged_idempotent(&[], handover_fence(NEW_EPOCH, BARRIER_SEQ))
+        .expect("writer B takes the scope over");
+    let ws = WalStore::new(Arc::clone(&storage));
+    assert!(
+        ws.list_wal_ids().await.expect("list").is_empty(),
+        "the takeover dropped writer A's unpublished plan"
+    );
+    b.delete_idempotent(
+        col("title").eq(lit(SEEDED_TITLES[1])),
+        handover_fence(NEW_EPOCH, LATER_SEQ),
+    )
+    .expect("writer B deletes the other row, stamping the superfile");
+    drop(b);
+
+    let later = Supertable::open(opts()).expect("a later open");
+    assert_eq!(
+        versions_of_first_row(&later),
+        (1, 0, 0),
+        "the acked old version stays, the cut-off update never lands"
+    );
+    assert_eq!(rows_titled(&later, SEEDED_TITLES[1]), 0);
+}
+
+/// The same cut-off writer A, and writer B taking over and then updating
+/// the row to [`NEWER_TITLE`], after a delete of the other row that stamps
+/// the superfile. B must find the row A left: had A landed its old row's
+/// bit, that stamp would make B's reads see the row gone, B's update would
+/// match nothing, and the row would vanish; had the takeover finished A's
+/// update instead, A's version would land beside or over B's. Exactly B's
+/// version remains, also after a later open's sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_update_replaces_the_row_a_cut_off_writer_left() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = writer_a_cut_off_before_publish(&dir).await;
+    let opts = || default_supertable_options().with_storage(Arc::clone(&storage));
+
+    let b = Supertable::open(opts()).expect("writer B opens the table");
+    b.commit_staged_idempotent(&[], handover_fence(NEW_EPOCH, BARRIER_SEQ))
+        .expect("writer B takes the scope over");
+    b.delete_idempotent(
+        col("title").eq(lit(SEEDED_TITLES[1])),
+        handover_fence(NEW_EPOCH, PLAN_SEQ),
+    )
+    .expect("writer B deletes the other row, stamping the superfile");
+    let stats = b
+        .update_idempotent(
+            col("title").eq(lit(SEEDED_TITLES[0])),
+            &build_title_batch(&[NEWER_TITLE]),
+            handover_fence(NEW_EPOCH, LATER_SEQ),
+        )
+        .expect("writer B updates the row");
+    assert_eq!(stats.matched(), 1, "writer B's update finds the row");
+    assert_eq!(versions_of_first_row(&b), (0, 0, 1));
+    drop(b);
+
+    let later = Supertable::open(opts()).expect("a later open");
+    later
+        .run_recovery_sweep_once()
+        .await
+        .expect("a later sweep");
+    assert_eq!(
+        versions_of_first_row(&later),
+        (0, 0, 1),
+        "only writer B's version: nothing of A's update lands, nothing vanishes"
+    );
+    assert_eq!(rows_titled(&later, SEEDED_TITLES[1]), 0);
+}
+
+/// What an update under a fence token pays for publishing before it retires
+/// (see `pipeline::publishes_before_retiring`): between its append and the
+/// stamp that retires its old row, a read sees the old row beside the new
+/// one. Here that window is held open by failing the sidecar writes after
+/// the append; the sweep that finishes the update closes it. An update with
+/// no token never shows both (its bits land before its append).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fenced_update_shows_both_versions_only_until_it_retires_the_old() {
+    let dir = TempDir::new().expect("tempdir");
+    let local: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let faults = FaultStorage::wrap(local);
+    let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+    let st = seeded_table(&storage);
+    st.inner().unfinished_wals.hold_background_retry();
+    faults.fail_with(
+        FaultKind::Precondition,
+        FaultOp::PutIfMatch,
+        TOMBSTONES_SUFFIX,
+        SIDECAR_FAULTS,
+    );
+    st.update_idempotent(
+        col("title").eq(lit(SEEDED_TITLES[0])),
+        &build_title_batch(&[UPDATED_TITLE]),
+        handover_fence(OLD_EPOCH, PLAN_SEQ),
+    )
+    .expect_err("the old row's bit never lands");
+    faults.clear();
+    assert_eq!(
+        (
+            rows_titled(&st, SEEDED_TITLES[0]),
+            rows_titled(&st, UPDATED_TITLE)
+        ),
+        (1, 1),
+        "the window: the replacement is published, the old row not yet retired"
+    );
+
+    let ws = WalStore::new(Arc::clone(&storage));
+    let wal_ids = ws.list_wal_ids().await.expect("list");
+    assert_eq!(wal_ids.len(), 1);
+    set_lease(&ws, wal_ids[0], None).await;
+    st.run_recovery_sweep_once().await.expect("sweep");
+    assert_eq!(
+        (
+            rows_titled(&st, SEEDED_TITLES[0]),
+            rows_titled(&st, UPDATED_TITLE)
+        ),
+        (0, 1),
+        "closed once the update retires its old row"
+    );
+    assert_eq!(sql_row_count(&st, ALL_ROWS), SEEDED_TITLES.len());
 }

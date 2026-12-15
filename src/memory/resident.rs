@@ -203,25 +203,32 @@ static RECENT: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
 /// [`SAMPLE_EVERY`] old: for callers that ask far more often than memory moves, as a full-text
 /// query does once per file it opens. Reads even while no statement watches the sampler.
 pub(crate) fn recent_anon_rss_bytes() -> Option<u64> {
-    reading_within(&RECENT, Instant::now(), status_anon_rss_bytes)
+    reading_within(&RECENT, Instant::now(), status_anon_rss_bytes).1
+}
+
+/// [`recent_anon_rss_bytes`] with when it was read: a later time is a new reading, which shows
+/// what was allocated before it.
+pub(crate) fn recent_anon_rss_reading() -> Option<(Instant, u64)> {
+    let (taken, bytes) = reading_within(&RECENT, Instant::now(), status_anon_rss_bytes);
+    bytes.map(|bytes| (taken, bytes))
 }
 
 /// The reading in `last` while it is younger than [`SAMPLE_EVERY`] at `now`, else a new one from
-/// `read`, kept in `last`.
+/// `read`, kept in `last`; with when it was taken.
 fn reading_within(
     last: &Mutex<Option<(Instant, Option<u64>)>>,
     now: Instant,
     read: impl FnOnce() -> Option<u64>,
-) -> Option<u64> {
+) -> (Instant, Option<u64>) {
     let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((taken, bytes)) = *last
         && now.saturating_duration_since(taken) < SAMPLE_EVERY
     {
-        return bytes;
+        return (taken, bytes);
     }
     let bytes = read();
     *last = Some((now, bytes));
-    bytes
+    (now, bytes)
 }
 
 /// The process's anonymous resident bytes, if they are over `limit` now: one
@@ -403,7 +410,7 @@ mod tests {
         ];
         for (i, (now, reading, want, read_count)) in asks.into_iter().enumerate() {
             assert_eq!(
-                reading_within(&last, now, || read(reading)),
+                reading_within(&last, now, || read(reading)).1,
                 want,
                 "ask {i}"
             );

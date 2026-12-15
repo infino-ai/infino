@@ -130,7 +130,7 @@ use crate::{
     runtime_metrics::op_stats,
     superfile::{
         SuperfileReader,
-        builder::{FtsConfig, is_string_list},
+        builder::FtsConfig,
         fts::{
             bm25,
             bm25::Bm25Params,
@@ -4766,18 +4766,6 @@ impl SupertableReader {
                 &manifest.fts_configs(),
             )));
         };
-        // A list holds several values, not one string to equal `value`, and
-        // its index holds each value as its own term.
-        if manifest
-            .table_schema()
-            .field_named(column)
-            .is_some_and(|field| is_string_list(&field.data_type))
-        {
-            return Err(QueryError::InvalidQuery(format!(
-                "exact_match does not take the list column '{column}'; \
-                 test a value with array_has(\"{column}\", 'value') in SQL"
-            )));
-        }
         let term_strings: Vec<String> = tokenizer.tokenize(value).collect();
         // Tokens prune superfiles via the term bloom (AND); a token-less
         // value (e.g. punctuation only) can't prune, so keep all.
@@ -7743,8 +7731,9 @@ mod tests {
     }
 
     /// A delete committed while a ranked query is between its plan and its
-    /// reads, the plan having seen no deleted rows, leaves the query
-    /// answering rather than failing on the row count it did not gather.
+    /// reads leaves the query answering, from the deletes of the snapshot
+    /// it planned over: the reader's manifest predates the delete, so its
+    /// reads see none, as its plan did.
     #[test]
     fn a_delete_committed_mid_query_does_not_fail_it() {
         let dir = tempfile::TempDir::new().expect("tempdir");
@@ -7771,10 +7760,16 @@ mod tests {
             .join()
             .expect("join the query")
             .expect("the query answers");
-        assert_eq!(hits.len(), 2, "the live rows are the hits");
+        assert_eq!(hits.len(), 3, "the reader's snapshot holds every row");
+        let after = st
+            .reader()
+            .expect("reader")
+            .bm25_hits("title", "alpha", K_EVERY_MATCH, Bm25SearchOptions::new())
+            .expect("a reader after the delete answers");
+        assert_eq!(after.len(), 2, "a reader after the delete sees it");
         assert!(
-            hits.iter().all(|h| h.local_doc_id != 1),
-            "the deleted row is not a hit"
+            after.iter().all(|h| h.local_doc_id != 1),
+            "the deleted row is not a hit after the delete"
         );
     }
 

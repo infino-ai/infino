@@ -278,7 +278,9 @@ impl OwnedToken {
     /// This token as the commit of an update's replacement rows carries it,
     /// from the update's first try or from recovery replaying its WAL.
     ///
-    /// Nothing of the update is applied before these rows land, so a table
+    /// Nothing of the update is applied before these rows land (an update
+    /// under a token lands no tombstone bit before its replacement is
+    /// published; see `pipeline::publishes_before_retiring`), so a table
     /// that already holds the token got it from another attempt of the same
     /// update (an earlier WAL a caller's retry superseded, or the retry
     /// itself), or the writer moved its scope past this number and so gave

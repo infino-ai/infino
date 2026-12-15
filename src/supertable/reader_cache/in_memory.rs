@@ -546,9 +546,11 @@ mod tests {
     fn load_a_scan_footer(reader: &SuperfileReader) -> usize {
         let before = reader.held_bytes();
         reader
-            .scan_footer(reader.parquet_metadata(), |footer| {
-                Ok::<_, ()>(Arc::new((*footer).clone()))
-            })
+            .scan_footer(
+                reader.parquet_metadata(),
+                |footer| Ok::<_, ()>(Arc::new((*footer).clone())),
+                || true,
+            )
             .expect("derived");
         let added = reader.held_bytes() - before;
         assert!(added > 0, "a scan footer of its own adds to what it holds");

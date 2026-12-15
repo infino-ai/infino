@@ -2758,18 +2758,36 @@ impl SupertableWriter {
         let drive_op_stats = self.op_stats.clone();
         let drive = async move {
             wal_store
-                .put_arrow(wal_id, ipc_bytes)
+                .put_arrow(wal_id, ipc_bytes.clone())
                 .await
                 .map_err(MutationError::WalStore)?;
             let etag = wal_store
                 .create(&wal_doc)
                 .await
                 .map_err(MutationError::WalStore)?;
-            let append = pipeline::run_append_phase(
+            // The old rows' tombstone bits land first, unstamped; the append
+            // then publishes the replacement and the stamps in one commit, so
+            // no read sees a row and its replacement together. An update
+            // under a token lands nothing here and retires its old rows after
+            // the append (see `pipeline::publishes_before_retiring`).
+            let (wal_doc, etag) =
+                match pipeline::land_update_tombstones(&supertable, &wal_store, &wal_doc, &etag)
+                    .await
+                {
+                    Ok(landed) => landed,
+                    Err(cause) => {
+                        release_mutation_lease(&wal_store, wal_id, owner).await;
+                        return Err(cause.into());
+                    }
+                };
+            // The sidecar was written from these bytes a moment ago: the
+            // append takes them as they are instead of reading them back.
+            let append = pipeline::run_append_phase_with_payload(
                 &supertable,
                 &wal_store,
                 &wal_doc,
                 &etag,
+                ipc_bytes,
                 drive_op_stats,
             )
             .await;
@@ -2823,10 +2841,13 @@ impl SupertableWriter {
                 release_mutation_lease(&wal_store, wal_id, owner).await;
                 supertable.inner().unfinished_wals.note(wal_id);
             } else {
-                // Best-effort cleanup of the WAL artifacts, one DELETE each:
-                // the WAL GC reaps whatever is left.
-                let _ = wal_store.delete_arrow_once(wal_id).await;
-                let _ = wal_store.delete_state_once(wal_id).await;
+                // Best-effort cleanup of the WAL artifacts, one DELETE each,
+                // side by side: the WAL GC reaps whatever is left, so neither
+                // waits on the other.
+                let _ = tokio::join!(
+                    wal_store.delete_arrow_once(wal_id),
+                    wal_store.delete_state_once(wal_id)
+                );
             }
             Ok::<_, MutationError>(Some((n_t, n_nf)))
         };
@@ -2901,6 +2922,8 @@ impl SupertableWriter {
                 ..CommitListMetadata::empty()
             },
             Vec::new(),
+            // It stamps nothing: no reader's tombstones depend on it.
+            |_| {},
         )
         .map_err(|e| MutationError::MarkTokens(Box::new(e)))
     }
@@ -3333,6 +3356,7 @@ impl SupertableWriter {
             global_vector_index: None,
             drained_ranges: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -3756,6 +3780,7 @@ impl SupertableWriter {
             global_vector_index: pending_gvi.clone(),
             drained_ranges: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: schema_change,
@@ -4234,6 +4259,8 @@ impl SupertableWriter {
                 ..CommitListMetadata::empty()
             },
             Vec::new(),
+            // It stamps nothing: no reader's tombstones depend on it.
+            |_| {},
         )
         .map_err(BuildError::from)
     }
@@ -5198,6 +5225,7 @@ fn build_piece(
         Some(&populated),
     )?;
     let stored = Arc::clone(builder.input_schema());
+    let described = builder.stats_schema();
     let stored_scalars = scalars
         .iter()
         .map(|b| project_to(b, &stored))
@@ -5229,7 +5257,7 @@ fn build_piece(
     // Per-column min/max of the stored columns, from the piece's batches;
     // `from_batches` borrows them. A column the file leaves out has none.
     let stored_refs: Vec<&RecordBatch> = stored_scalars.iter().collect();
-    let scalar_stats = ScalarStatsAgg::from_batches(&stored, &stored_refs);
+    let scalar_stats = ScalarStatsAgg::from_batches(&described, &stored_refs);
     seal_shard(
         builder,
         superfile_id,
@@ -8480,7 +8508,10 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             let reader = crate::supertable::handle::SupertableReader::from_inner_pinned(
                 Arc::clone(&hidden_inner),
                 Arc::clone(&hidden_manifest),
-                hidden_inner.tombstone_cache.clone(),
+                crate::supertable::handle::pinned_cache(
+                    hidden_inner.tombstone_cache.as_ref(),
+                    &hidden_manifest,
+                ),
                 None,
             );
             reader.build_global_fine_assign_router(&column).await
@@ -9586,6 +9617,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             drained_ranges: Some(new_drained),
             global_vector_index: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -11337,10 +11369,11 @@ fn build_shard_parquet_and_fts(
             .storing_only(&populated),
     )?;
     let stored = Arc::clone(builder.input_schema());
+    let described = builder.stats_schema();
     let scalar = project_to(&scalar, &stored)?;
     builder.add_batch(&scalar, &vector_slices)?;
 
-    let scalar_stats = ScalarStatsAgg::from_batches(&stored, &[&scalar]);
+    let scalar_stats = ScalarStatsAgg::from_batches(&described, &[&scalar]);
 
     let id_col = scalar
         .column(0)
@@ -12221,6 +12254,7 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
         drained_ranges: None,
         global_vector_index: None,
         superseded_cells_additions: Some(superseded_additions),
+        tombstone_stamps: None,
         split_checks_additions: None,
         graph_ref: None,
         schema: None,
@@ -12786,6 +12820,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
         drained_ranges: None,
         global_vector_index: None,
         superseded_cells_additions: Some(superseded_additions),
+        tombstone_stamps: None,
         split_checks_additions: None,
         graph_ref: None,
         schema: None,
@@ -13802,6 +13837,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             drained_ranges: None,
             global_vector_index: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -15356,6 +15392,12 @@ pub(crate) struct CommitListMetadata {
     /// superfiles here so their now-dead blocks are excluded from reads,
     /// counts, and merges without rewriting the parents.
     pub(crate) superseded_cells_additions: Option<BTreeMap<Uuid, BTreeSet<u32>>>,
+    /// Superfiles whose tombstone sidecars this commit stamps (see
+    /// [`ManifestSnapshot::with_tombstone_seqs_stamped`]): an update lands
+    /// its tombstone bits first, then publishes its replacement rows and
+    /// these stamps in the one list, so a reader sees the old rows or the
+    /// new ones, never both.
+    pub(crate) tombstone_stamps: Option<BTreeSet<Uuid>>,
     /// Split-check verdicts to record this commit, merged into the memo (last
     /// writer wins per cell).
     pub(crate) split_checks_additions: Option<BTreeMap<u32, CellSplitCheck>>,
@@ -15423,6 +15465,7 @@ impl CommitListMetadata {
             && self.global_vector_index.is_none()
             && self.drained_ranges.is_none()
             && self.superseded_cells_additions.is_none()
+            && self.tombstone_stamps.is_none()
             && self.split_checks_additions.is_none()
             && self.graph_ref.is_none()
             && self.schema.is_none()
@@ -15561,7 +15604,44 @@ impl CommitListMetadata {
     /// Overlay stamped fields onto `base`. `ManifestSnapshot` is not
     /// `Clone`; start from an identity stamp (`with_drained_ranges` of the
     /// current ranges) then layer call-site fields.
+    ///
+    /// `tombstone_stamps` needs the complete persisted membership to filter
+    /// against, so it is applied by [`Self::apply_listed`] on the commit path;
+    /// this synchronous form is for metadata that carries none.
     pub(crate) fn apply(&self, base: &ManifestSnapshot) -> ManifestSnapshot {
+        debug_assert!(
+            self.tombstone_stamps.is_none(),
+            "tombstone stamps require loaded membership; use apply_listed"
+        );
+        self.apply_with_tombstone_listed(base, &BTreeSet::new())
+    }
+
+    /// [`Self::apply`] for a commit attempt whose base may be lazily opened.
+    /// The resident flat view of such a manifest can omit superfiles that
+    /// only its persisted parts list, so tombstone stamps are filtered against
+    /// the complete loaded membership instead. All other commit metadata is
+    /// applied exactly as [`Self::apply`] applies it.
+    pub(crate) async fn apply_listed(
+        &self,
+        base: &ManifestSnapshot,
+    ) -> Result<ManifestSnapshot, SupertableCommitError> {
+        let Some(stamps) = &self.tombstone_stamps else {
+            return Ok(self.apply_with_tombstone_listed(base, &BTreeSet::new()));
+        };
+        let listed: BTreeSet<Uuid> = base
+            .listed_of(stamps.iter().copied().collect())
+            .await
+            .map_err(|e| SupertableCommitError::ManifestError(ManifestError::ManifestLoadError(e)))?
+            .into_iter()
+            .collect();
+        Ok(self.apply_with_tombstone_listed(base, &listed))
+    }
+
+    fn apply_with_tombstone_listed(
+        &self,
+        base: &ManifestSnapshot,
+        listed: &BTreeSet<Uuid>,
+    ) -> ManifestSnapshot {
         let mut out = base.with_drained_ranges(base.get_drained_ranges());
         if let Some(strategy) = self.partition_strategy.clone() {
             out = out.with_partition_strategy(strategy);
@@ -15574,6 +15654,9 @@ impl CommitListMetadata {
         }
         if let Some(additions) = &self.superseded_cells_additions {
             out = out.with_superseded_cells_added(additions);
+        }
+        if self.tombstone_stamps.is_some() {
+            out = out.with_tombstone_seqs_stamped(listed, base.get_next_manifest_id());
         }
         if let Some(additions) = &self.split_checks_additions {
             out = out.with_split_checks_added(additions);
@@ -15688,7 +15771,7 @@ async fn persist_commit_with_layer_async(
             let base = if list_metadata.is_empty() {
                 old
             } else {
-                Arc::new(list_metadata.apply(&old))
+                Arc::new(list_metadata.apply_listed(&old).await?)
             };
             let attempted_id = base.get_next_manifest_id();
             // The token lands in the same list as the rows, so the pointer
@@ -15870,6 +15953,11 @@ async fn published_in(
     Ok(Some(refreshed))
 }
 
+/// Persist a commit and make it this process's current manifest. `published`
+/// gets the committed manifest once it is durable and before this process
+/// reads it as current: what readers of the new manifest must find in place
+/// is set up there.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::supertable) fn persist_commit(
     inner: &SupertableInner,
     storage: Arc<dyn StorageProvider>,
@@ -15879,6 +15967,7 @@ pub(in crate::supertable) fn persist_commit(
     pending_storage_replaces: Vec<(String, Bytes)>,
     list_metadata: CommitListMetadata,
     term_contributions: Vec<TermContribution>,
+    published: impl FnOnce(&ManifestSnapshot),
 ) -> Result<(), SupertableCommitError> {
     let drive = persist_commit_async(
         inner,
@@ -15891,6 +15980,7 @@ pub(in crate::supertable) fn persist_commit(
         term_contributions,
     );
     let new_manifest = bridge_on_runtime(drive, &inner.query_runtime())?;
+    published(&new_manifest);
     inner.advance_manifest(new_manifest);
     inner.reconcile_tombstone_seqs();
     Ok(())
@@ -16321,14 +16411,29 @@ pub(crate) async fn try_commit_attempt(
     //    table has a pointer by now — `create` publishes one before any
     //    writer runs — so an absent pointer is not an initial commit but a
     //    table dropped and purged under this handle, and the read refuses
-    //    rather than republishing one from stale state.
-    let prev_etag = get_current_manifest_etag(&storage, Arc::clone(&current_manifest))
-        .await
-        .inspect_err(|e| {
-            if matches!(e, SupertableCommitError::WriteContentionExhausted) {
-                record("lost", "pointer_check");
-            }
-        })?;
+    //    rather than republishing one from stale state. The prior
+    //    term-index root (3b) is read alongside: both are reads, and nothing
+    //    is written until both are back.
+    let prior_root = async {
+        match current_manifest.term_index_ref() {
+            Some(reference) if !term_contributions.is_empty() => Some((
+                reference,
+                term_index::load_root(storage.as_ref(), reference)
+                    .instrument(detail_span!("term_index.load_root"))
+                    .await,
+            )),
+            _ => None,
+        }
+    };
+    let (prev_etag, prior_root) = tokio::join!(
+        get_current_manifest_etag(&storage, Arc::clone(&current_manifest)),
+        prior_root
+    );
+    let prev_etag = prev_etag.inspect_err(|e| {
+        if matches!(e, SupertableCommitError::WriteContentionExhausted) {
+            record("lost", "pointer_check");
+        }
+    })?;
 
     // 3b. The term index: this commit's superfiles publish their postings
     //     in the SAME CAS as their entries — a delta layer appended to
@@ -16340,8 +16445,8 @@ pub(crate) async fn try_commit_attempt(
     //     a reserved layer: then the retry appends the layer it already
     //     built and writes only a new root.
     //
-    //     Runs after the pointer fence above so a purged table refuses the
-    //     commit before any artifact is written. A prior root that cannot
+    //     Its writes run after the pointer fence above so a purged table
+    //     refuses the commit before any artifact is written. A prior root that cannot
     //     be loaded is not fatal to the commit — membership is the commit's
     //     job, routing is derived. A root that is gone or corrupt restarts
     //     the index from this commit's superfiles alone, marked incomplete;
@@ -16362,25 +16467,18 @@ pub(crate) async fn try_commit_attempt(
     // The prior root: loaded, absent (no index yet, or gone for good), or
     // unreadable for now.
     let mut unreadable_prior: Option<RoutingRef> = None;
-    let prior = match current_manifest.term_index_ref() {
-        Some(reference) if !term_contributions.is_empty() => {
-            match term_index::load_root(storage.as_ref(), reference)
-                .instrument(detail_span!("term_index.load_root"))
-                .await
-            {
-                Ok(root) => Some(root),
-                Err(e) if e.calls_for_rebuild() => {
-                    warn!(error = %e, uri = %reference.uri, "prior term-index root gone or corrupt; restarting the index from this commit");
-                    None
-                }
-                Err(e) => {
-                    warn!(error = %e, uri = %reference.uri, "prior term-index root unreadable for now; keeping it and marking the index incomplete");
-                    unreadable_prior = Some(reference.clone());
-                    None
-                }
-            }
+    let prior = match prior_root {
+        Some((_, Ok(root))) => Some(root),
+        Some((reference, Err(e))) if e.calls_for_rebuild() => {
+            warn!(error = %e, uri = %reference.uri, "prior term-index root gone or corrupt; restarting the index from this commit");
+            None
         }
-        _ => None,
+        Some((reference, Err(e))) => {
+            warn!(error = %e, uri = %reference.uri, "prior term-index root unreadable for now; keeping it and marking the index incomplete");
+            unreadable_prior = Some(reference.clone());
+            None
+        }
+        None => None,
     };
     if let Some(reference) = unreadable_prior {
         new_manifest = new_manifest.with_term_index_ref(reference, false);
@@ -16623,12 +16721,16 @@ pub(in crate::supertable) async fn orphaned_id_floor(
 /// the list + pointer. OCC discipline matches [`persist_commit`]:
 /// reload on contention, jittered backoff, bounded by
 /// `max_commit_retries`.
+///
+/// Returns the seq the commit gave each superfile it stamped: the commit's
+/// own, which a later commit may already have moved past by the time the
+/// caller reads the current manifest.
 pub(in crate::supertable) async fn stamp_tombstone_seqs(
     inner: &SupertableInner,
     touched: &[Uuid],
-) -> Result<(), SupertableCommitError> {
+) -> Result<Vec<(Uuid, u64)>, SupertableCommitError> {
     let Some(storage) = inner.options.storage.clone() else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let max_retries = inner.options.max_commit_retries.max(1);
     let mut next_id_floor: u64 = 0;
@@ -16643,7 +16745,7 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
         };
         let Some(new_manifest) = old.with_tombstone_seqs_bumped(touched) else {
             // No persisted list ⇒ in-process-only ⇒ nothing to stamp.
-            return Ok(());
+            return Ok(Vec::new());
         };
         let attempted_id = new_manifest.get_manifest_id();
         let prev_etag = match get_current_manifest_etag(&storage, Arc::clone(&old)).await {
@@ -16664,10 +16766,11 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
             .await
         {
             Ok(()) => {
+                let stamped = stamped_seqs(&new_manifest, touched.iter().copied());
                 inner.note_superseded(&old, &new_manifest, &[]);
                 inner.advance_manifest(Arc::new(new_manifest));
                 inner.reconcile_tombstone_seqs();
-                return Ok(());
+                return Ok(stamped);
             }
             Err(SupertableCommitError::WriteContentionExhausted) if attempt + 1 < max_retries => {
                 next_id_floor = next_id_floor
@@ -16678,6 +16781,20 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
         }
     }
     Err(SupertableCommitError::WriteContentionExhausted)
+}
+
+/// The seq `manifest` names for each of `superfile_ids` that has one.
+pub(in crate::supertable) fn stamped_seqs(
+    manifest: &ManifestSnapshot,
+    superfile_ids: impl IntoIterator<Item = Uuid>,
+) -> Vec<(Uuid, u64)> {
+    let Some(seqs) = manifest.get_tombstone_seqs() else {
+        return Vec::new();
+    };
+    superfile_ids
+        .into_iter()
+        .filter_map(|id| seqs.get(&id).map(|&seq| (id, seq)))
+        .collect()
 }
 
 /// Storage path for a superfile's bytes. Lives under `data/`
@@ -26514,9 +26631,9 @@ supertable:
         );
     }
 
-    /// An update that fails in its *tombstone* phase — after the append
-    /// phase has landed — hands its lease back too, so recovery can finish
-    /// the WAL from `Appended` on its next pass.
+    /// An update that fails landing its old rows' bits, before its append,
+    /// hands its lease back too, so recovery can finish the WAL from
+    /// `Intent` on its next pass.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_failed_update_hands_back_its_wal_lease() {
         let directory = TempDir::new().expect("tempdir");
@@ -26535,8 +26652,8 @@ supertable:
         writer.commit().expect("commit appends");
 
         // Buffer while storage is healthy, then break every sidecar CAS.
-        // The append phase writes superfile + manifest and is untouched, so
-        // the failure lands in the tombstone phase that follows it.
+        // The old rows' bits land before the append, so the failure stops
+        // the update there.
         writer
             .update(col("title").eq(lit("alpha")), build_title_batch(&["gamma"]))
             .expect("buffer update");
@@ -26570,8 +26687,8 @@ supertable:
         let (doc, _etag) = wal_store.read(wal_ids[0]).await.expect("read wal doc");
         assert_eq!(
             doc.state,
-            WalState::Appended,
-            "the append phase landed; only the tombstone phase is left"
+            WalState::Intent,
+            "the bits never landed, so nothing was appended"
         );
         assert!(
             doc.lease.is_none(),

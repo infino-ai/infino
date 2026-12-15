@@ -474,6 +474,18 @@ impl Connection {
         Arc::clone(&self.inner.usage_meter)
     }
 
+    /// Put `table` in this in-memory catalog as `name`, so a test can query through the catalog a
+    /// table built with options the catalog does not set.
+    #[cfg(test)]
+    pub(crate) fn register_for_test(&self, name: &str, table: SupertableHandle) {
+        let CatalogStore::Memory(map) = &self.inner.store else {
+            panic!("an in-memory catalog");
+        };
+        map.lock()
+            .expect("catalog mutex poisoned")
+            .insert(name.to_string(), table);
+    }
+
     /// Provision the database this connection targets.
     ///
     /// A connection is bound to a single database — the path segment of a

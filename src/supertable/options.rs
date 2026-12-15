@@ -34,8 +34,7 @@
 //! from the schema + config:
 //!
 //! - `id_column` exists in schema and is `UInt64`.
-//! - Each FTS column exists in schema and fits its index: `LargeUtf8`, or
-//!   a list of strings under a stored `keyword` index without positions.
+//! - Each FTS column exists in schema and is `LargeUtf8`.
 //! - Each vector column exists in schema as
 //!   `FixedSizeList<Float32, dim>` with `list_size == dim`.
 //! - `dim` is in [16, 4096] (mirrors the superfile vector range).
@@ -84,7 +83,7 @@ use crate::{
     },
     superfile::{
         OpenOptions,
-        builder::{BuilderOptions, FtsConfig, VectorConfig, fts_column_type_fits},
+        builder::{BuilderOptions, FtsConfig, VectorConfig},
         vector::layout::VectorLayout,
     },
     supertable::{
@@ -406,7 +405,7 @@ impl Default for Consistency {
 /// shard workers all see the same instances without copying.
 pub struct SupertableOptions {
     /// User-declared Arrow schema. Contains every
-    /// `fts_columns[i].column` (LargeUtf8, or a list of strings) and every
+    /// `fts_columns[i].column` (LargeUtf8) and every
     /// `vector_columns[i].column` (FixedSizeList<Float32, dim>).
     /// Must NOT contain a field named [`Self::id_column`] — the
     /// supertable injects that column at append time.
@@ -874,8 +873,7 @@ impl SupertableOptions {
             return Err(BuildError::IdColumnReserved(id_column.clone()));
         }
 
-        // 2. Each FTS column must exist in schema and fit its index
-        //    (see `fts_column_type_fits`).
+        // 2. Each FTS column must exist in schema and be LargeUtf8.
         for fc in &fts_columns {
             check_user_column_name(&fc.column)?;
             let idx = schema
@@ -884,8 +882,8 @@ impl SupertableOptions {
                     column: fc.column.clone(),
                 })?;
             let f = schema.field(idx);
-            if !fts_column_type_fits(f.data_type(), fc) {
-                return Err(BuildError::FtsColumnTypeUnfit {
+            if f.data_type() != &DataType::LargeUtf8 {
+                return Err(BuildError::FtsColumnMustBeLargeUtf8 {
                     column: fc.column.clone(),
                     actual: format!("{:?}", f.data_type()),
                 });
@@ -1882,7 +1880,9 @@ mod tests {
         // `body` is Utf8 not LargeUtf8 — must reject.
         let s = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, false)]));
         let err = SupertableOptions::new(s, vec![fc("body")], vec![]).expect_err("expected error");
-        assert!(matches!(err, BuildError::FtsColumnTypeUnfit { column, .. } if column == "body"));
+        assert!(
+            matches!(err, BuildError::FtsColumnMustBeLargeUtf8 { column, .. } if column == "body")
+        );
     }
 
     /// A declared pair outside its valid ranges is refused before

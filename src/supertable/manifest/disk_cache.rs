@@ -65,7 +65,10 @@ use dashmap::{DashMap, Entry};
 use tokio::task::spawn_blocking;
 
 use crate::{
-    supertable::{manifest::part::ContentHash, reader_cache::DiskCacheStore},
+    supertable::{
+        manifest::part::ContentHash,
+        reader_cache::{DiskCacheStore, disk::HeapBudget},
+    },
     utils::trace::record,
 };
 
@@ -189,6 +192,13 @@ pub struct MetadataDiskCache {
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
 impl MetadataDiskCache {
+    /// The heap budget of the table's disk cache: what the table decodes
+    /// out of this cache counts against it. `None` with no disk cache
+    /// beside it.
+    pub(crate) fn heap_budget(&self) -> Option<&'static HeapBudget> {
+        self.table_cache.as_ref().map(|cache| cache.heap_budget())
+    }
+
     /// Construct a cache rooted at `cache_root` (created if absent)
     /// with a byte budget of `budget_bytes`. Scans `cache_root` for
     /// pre-existing `part-<hex>.avro.zst` files and seeds the

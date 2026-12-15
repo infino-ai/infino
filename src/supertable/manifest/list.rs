@@ -52,7 +52,7 @@ use crate::{
             column_hll, column_min_max, column_sum,
             encoding::{
                 DecodeError, EncodeError, decode_cluster_centroids, decode_length1_array,
-                decode_scalar_stats, decode_value_counts, encode_cluster_centroids,
+                decode_scalar_stats, decode_value_counts, detach_bound, encode_cluster_centroids,
                 encode_scalar_stats, require_single_row_bounds,
             },
             head8,
@@ -1469,6 +1469,20 @@ impl PartialEq for ScalarStatsAgg {
 }
 
 impl ScalarStatsAgg {
+    /// These statistics with each bound and sum in a buffer of its own (see
+    /// [`detach_bound`]), so a copy kept past a summaries section's residency
+    /// does not pin the group it was read from. One that cannot be copied
+    /// stays as it is: only the memory it pins differs.
+    pub(crate) fn detached(self) -> Self {
+        let detach = |array: ArrayRef| detach_bound(&array).unwrap_or(array);
+        Self {
+            min: detach(self.min),
+            max: detach(self.max),
+            sum: self.sum.map(detach),
+            ..self
+        }
+    }
+
     /// Whether the column had no non-null value: the min bound is null
     /// only when nothing fed it.
     pub(crate) fn all_null(&self) -> bool {
