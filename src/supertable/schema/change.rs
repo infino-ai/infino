@@ -775,16 +775,18 @@ fn check_index_fits(
 
 /// The index a column keeps after its type changes from `from` to `to`: a
 /// full-text index survives a string-to-string change, a `keyword` index
-/// stored without positions a change to a list of strings, a range index a
-/// change to another type it keys, nothing else does. A superfile written
+/// stored without positions a change between lists of strings, a range index
+/// a change to another type it keys, nothing else does. A superfile written
 /// under the old type keeps the region it was built with; a range over it
 /// is served from that region only where the region keys values the way
 /// the new type does, and scans otherwise.
 ///
-/// A list retyped to a string loses its index: a superfile written as a
-/// list holds each value as its own term, where the column now reads the
-/// whole list cast to one string, so its terms would answer for values
-/// the string does not equal, and a merge would carry them on.
+/// A string and a list of strings do not share an index in either direction:
+/// a superfile written as a string holds the whole string as one term, where
+/// the new list reads that string as a null list, and a superfile written as
+/// a list holds each value as its own term, where the new string reads the
+/// whole list cast to one string. Their terms would answer for values the
+/// column does not hold, and a merge would carry them on.
 fn index_after_retype(
     index: Option<ColumnIndex>,
     from: &DataType,
@@ -800,14 +802,16 @@ fn index_after_retype(
         {
             index
         }
-        // A list keeps its index only as a list of strings: an index a
-        // string column held may take positions or another analyzer.
+        // A list keeps its index only across a list-to-list change, and only
+        // as a keyword index stored without positions: a string column's
+        // index may take another analyzer or positions, and its whole-string
+        // terms do not answer for a list.
         Some(ColumnIndex::Fts {
             analyzer: Analyzer::Keyword,
             positions: false,
             stored: true,
             ..
-        }) if is_string_list(to) => index,
+        }) if is_string_list(from) && is_string_list(to) => index,
         Some(ColumnIndex::Range) if KeyKind::of(to).is_some() => index,
         _ => None,
     }
@@ -1248,14 +1252,13 @@ mod tests {
         assert!(widened.fields()[1].converting_from.is_none());
     }
 
-    /// A string column's `keyword` index, stored and without positions,
-    /// holds each value as one term, as a list of strings holds each of its
-    /// values: it follows the column into a list. An index under another
-    /// analyzer, or with positions, does not fit a list and is dropped, and
-    /// is refused on a list column added with it. A list retyped back to a
-    /// string loses its index: its files hold each value as its own term.
+    /// A string column's `keyword` index holds a whole string as one term,
+    /// while a list holds each of its values separately: the index cannot
+    /// answer across a retype in either direction. A list-to-list retype
+    /// keeps it; an index under another analyzer or with positions is
+    /// dropped, and is refused on a list column added with it.
     #[test]
-    fn a_keyword_index_follows_a_string_into_a_list_and_not_back() {
+    fn a_keyword_index_does_not_cross_between_a_string_and_a_list() {
         let list = DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
         let t = TableSchema::from_options(
             &Schema::new(vec![
@@ -1289,10 +1292,9 @@ mod tests {
         };
 
         let listed = retyped(&t, "tags", &list);
-        assert_eq!(
-            index_of(&listed, "tags"),
-            index_of(&t, "tags"),
-            "a keyword index, stored and without positions, fits a list"
+        assert!(
+            index_of(&listed, "tags").is_none(),
+            "a string's whole-value terms do not answer for a list"
         );
         for name in ["text", "phrases"] {
             assert!(
@@ -1305,7 +1307,23 @@ mod tests {
             );
         }
 
-        let back = retyped(&listed, "tags", &DataType::Utf8);
+        let list_table = TableSchema::from_options(
+            &Schema::new(vec![Field::new("tags", list.clone(), true)]),
+            &[FtsConfig::new("tags").analyzer(Analyzer::Keyword)],
+            &[],
+        );
+        let relisted = retyped(
+            &list_table,
+            "tags",
+            &DataType::List(Arc::new(Field::new("item", DataType::Utf8View, true))),
+        );
+        assert_eq!(
+            index_of(&relisted, "tags"),
+            index_of(&list_table, "tags"),
+            "a keyword index, stored and without positions, survives a list-to-list change"
+        );
+
+        let back = retyped(&list_table, "tags", &DataType::Utf8);
         assert_eq!(
             back.field_named("tags").expect("tags").data_type,
             DataType::Utf8
