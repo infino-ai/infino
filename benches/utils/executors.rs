@@ -60,6 +60,14 @@ fn warm_time_cell(ns: f64) -> Cell {
     }
 }
 
+/// Nanoseconds in a second.
+const NANOS_PER_SEC: f64 = 1e9;
+
+/// The warm p50, p90 and p99 cells of `stats`.
+pub fn warm_percentile_cells(stats: &Stats) -> [Cell; 3] {
+    [stats.p50, stats.p90, stats.p99].map(|d| warm_time_cell(d.as_secs_f64() * NANOS_PER_SEC))
+}
+
 /// p50 of a sample set (lower-median; matches the historical bench
 /// definition shared by every runner).
 pub fn p50(samples: &mut [Duration]) -> Duration {
@@ -3132,7 +3140,7 @@ pub mod sql {
     }
 
     /// Untimed iterations before sampling, to reach steady state.
-    const WARMUP_ITERS: usize = 5;
+    pub const WARMUP_ITERS: usize = 5;
 
     /// The full set of measured warm SQL query shapes. Infino-only: the
     /// DataFusion-only control arms (plain scan, full-scan aggregates) were

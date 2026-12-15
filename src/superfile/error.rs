@@ -31,8 +31,10 @@ pub enum BuildError {
     #[error("id column mismatch: self={0:?} other={1:?}")]
     IdColumnMismatch(String, String),
 
-    #[error("FTS column {column:?} must be LargeUtf8; found {actual:?}")]
-    FtsColumnMustBeLargeUtf8 { column: String, actual: String },
+    #[error(
+        "FTS column {column:?} must be LargeUtf8, or a list of strings indexed by the keyword analyzer, stored and without positions; found {actual:?}"
+    )]
+    FtsColumnTypeUnfit { column: String, actual: String },
 
     #[error("FTS column {column:?} has invalid type {actual:?}")]
     FtsColumnTypeInvalid { column: String, actual: String },

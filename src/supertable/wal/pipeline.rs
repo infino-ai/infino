@@ -1452,8 +1452,27 @@ async fn do_tombstone_apply(
     // span per write would compound it, since each renewal would measure
     // from the original `acquired_at` and hand back elapsed + span.
     let lease_span = granted_lease_span(wal_doc);
+    let pending_at_start: HashSet<i128> = wal_doc
+        .tombstone_progress
+        .iter()
+        .filter(|e| e.outcome == TombstoneOutcome::Pending)
+        .map(|e| e.target_id.0)
+        .collect();
     let (mut wal_cur, mut etag_cur) =
         settle_targets(supertable, wal_store, wal_doc, wal_etag, lease_span).await?;
+    // The superfiles this run landed bits in. For an update these bits came
+    // after its append (an older engine appended first), so no stamp in the
+    // manifest covers them yet.
+    let landed_now: BTreeSet<Uuid> = wal_cur
+        .tombstone_progress
+        .iter()
+        .filter(|e| e.outcome == TombstoneOutcome::Tombstoned)
+        .filter(|e| {
+            let target = e.target_id.0;
+            pending_at_start.contains(&target)
+        })
+        .filter_map(|e| e.tombstoned_in_superfile)
+        .collect();
 
     // Every target is settled and every bit it landed is durable: the rows
     // are retired, and these counts are the mutation's outcome whatever the
@@ -1462,7 +1481,16 @@ async fn do_tombstone_apply(
     // the caller to reissue a mutation that already happened.
     let (n_tombstoned, n_not_found) = count_outcomes(&wal_cur.tombstone_progress);
     tracing::debug!("tombstone apply settled {n_tombstoned} tombstoned, {n_not_found} not found");
-    match finish_retired(inner, wal_store, &wal_cur, &etag_cur, lease_span).await {
+    match finish_retired(
+        inner,
+        wal_store,
+        &wal_cur,
+        &etag_cur,
+        lease_span,
+        &landed_now,
+    )
+    .await
+    {
         Ok((doc, etag)) => {
             wal_cur = doc;
             etag_cur = etag;
@@ -1702,6 +1730,7 @@ async fn finish_retired(
     settled: &WalStateDoc,
     etag: &Etag,
     lease_span: Option<ChronoDuration>,
+    landed_now: &BTreeSet<Uuid>,
 ) -> Result<(WalStateDoc, Etag), TombstonePhaseError> {
     let mut doc = settled.clone();
     renew_lease(&mut doc, lease_span, Utc::now());
@@ -1723,7 +1752,7 @@ async fn finish_retired(
     // delete has its own to make, and so does an update appended without them.
     let owed = match doc.op_kind {
         OpKind::Delete => touched,
-        OpKind::Update => update_stamps_owed(inner, &doc, &touched),
+        OpKind::Update => update_stamps_owed(inner, &doc, &touched, landed_now),
     };
     if !owed.is_empty() {
         stamp_tombstone_seqs(inner, &owed)
@@ -1756,7 +1785,19 @@ async fn finish_retired(
 /// here. A replacement no longer listed under its id (a compaction merged
 /// it) leaves nothing to compare with, so all of `touched` is stamped: one
 /// extra seq bump at worst.
-fn update_stamps_owed(inner: &SupertableInner, wal: &WalStateDoc, touched: &[Uuid]) -> Vec<Uuid> {
+///
+/// A superfile in `landed_now` (this run landed bits there) is always owed,
+/// whatever its seq. Its bits came after every stamp the manifest holds, so
+/// a seq at or past the birth can still name a bitmap without them: another
+/// delete or update may have stamped the superfile after the older engine's
+/// append and before this run landed. The seq check is left for the bits an
+/// earlier run of this phase landed before it crashed.
+fn update_stamps_owed(
+    inner: &SupertableInner,
+    wal: &WalStateDoc,
+    touched: &[Uuid],
+    landed_now: &BTreeSet<Uuid>,
+) -> Vec<Uuid> {
     let manifest = inner.manifest.load_full();
     let born = wal.preallocated_superfile_id.and_then(|id| {
         manifest
@@ -1773,8 +1814,10 @@ fn update_stamps_owed(inner: &SupertableInner, wal: &WalStateDoc, touched: &[Uui
         .iter()
         .copied()
         .filter(|id| {
-            seqs.and_then(|seqs| seqs.get(id))
-                .is_none_or(|&seq| seq < born)
+            landed_now.contains(id)
+                || seqs
+                    .and_then(|seqs| seqs.get(id))
+                    .is_none_or(|&seq| seq < born)
         })
         .collect()
 }
@@ -3337,6 +3380,80 @@ mod tests {
         );
         assert_eq!(wal.state, WalState::Complete);
         assert_eq!(visible_titles(&st), ["new row"]);
+    }
+
+    /// An update WAL an older engine left `Appended` with its targets still
+    /// `Pending` (the old order appended first and tombstoned after) must
+    /// still retire the old rows when this engine finishes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_appended_update_from_an_older_engine_retires_its_rows() {
+        let (_dir, st, ws, _sf, first, _last) =
+            published_superfile_fixture(&["old row"], 9_000).await;
+        let (wal, etag) =
+            seed_update_wal(&ws, &["new row"], 9_200, 9_600, Uuid::from_u128(0x9B9B)).await;
+        let (_, mut wal, etag) = run_append_phase(&st, &ws, &wal, &etag, None)
+            .await
+            .expect("append, as the older engine ran it first");
+        assert_eq!(visible_titles(&st), ["new row", "old row"]);
+        wal.target_ids = vec![RowId(first)];
+        wal.tombstone_progress = vec![TombstoneEntry {
+            target_id: RowId(first),
+            outcome: TombstoneOutcome::Pending,
+            tombstoned_in_superfile: None,
+        }];
+        let etag = ws
+            .update_with_etag(wal.wal_id, &etag, &wal)
+            .await
+            .expect("older engine's Appended doc");
+        let (outcome, wal, _) = run_tombstone_phase(&st, &ws, &wal, &etag)
+            .await
+            .expect("finish");
+        assert_eq!(
+            outcome,
+            TombstonePhaseOutcome::Applied {
+                n_tombstoned: 1,
+                n_not_found: 0,
+            }
+        );
+        assert_eq!(wal.state, WalState::Complete);
+        assert_eq!(
+            visible_titles(&st),
+            ["new row"],
+            "the old row must be retired once the WAL is Complete"
+        );
+    }
+
+    /// An older engine's update, appended with its target pending, is still
+    /// stamped when another mutation stamped the same superfile after that
+    /// append: the later stamp's seq is past the replacement's birth, but the
+    /// bitmap it names was read before this finish landed the update's bit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_older_engines_update_is_stamped_after_a_later_stamp_of_its_superfile() {
+        let (_dir, st, ws, _sf, first, last) =
+            published_superfile_fixture(&["a", "b"], 9_000).await;
+        let (mut wal, etag) =
+            seed_landing_update(&ws, first, "a2", 9_100, 9_500, Uuid::from_u128(0x9C01)).await;
+        let pending = std::mem::take(&mut wal.tombstone_progress);
+        let (_, mut wal, etag) = run_append_phase(&st, &ws, &wal, &etag, None)
+            .await
+            .expect("append, as the older engine ran it first");
+        wal.tombstone_progress = pending;
+        let etag = ws
+            .update_with_etag(wal.wal_id, &etag, &wal)
+            .await
+            .expect("restore the pending target");
+        // Another update stamps the superfile after that append.
+        update_row(&st, &ws, last, "b2", 9_200, 9_600, Uuid::from_u128(0x9C02)).await;
+        assert_eq!(visible_titles(&st), ["a", "a2", "b2"]);
+
+        run_tombstone_phase(&st, &ws, &wal, &etag)
+            .await
+            .expect("finish");
+        assert_eq!(
+            visible_titles(&st),
+            ["a2", "b2"],
+            "the old row must be retired once the WAL is Complete"
+        );
     }
 
     /// The append refuses an update whose targets have not landed: it would
