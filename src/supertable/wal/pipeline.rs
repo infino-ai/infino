@@ -3438,11 +3438,11 @@ mod tests {
     }
 
     /// A handle with storage but no disk cache and an empty in-memory tier,
-    /// as `Supertable::open` in another process has, resolves an id with one
-    /// GET of its superfile, whole: the id scan needs the whole file, so the
-    /// open does not read the object by range first.
+    /// as `Supertable::open` in another process has, resolves an id from
+    /// the superfile's stable-id sidecar, read by range, and never fetches
+    /// the superfile whole.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_cacheless_id_resolve_fetches_the_superfile_whole_once() {
+    async fn a_cacheless_id_resolve_does_not_fetch_the_superfile_whole() {
         const FIRST_IDS: i128 = 72_000;
         let (dir, st, _ws, sf, _id_min, _id_max) =
             published_superfile_fixture(&["aa", "bb", "cc"], FIRST_IDS).await;
@@ -3472,8 +3472,11 @@ mod tests {
         let resolved = resolve_all(fresh.inner(), &[target]).expect("resolve");
         assert_eq!(resolved.get(&target), Some(&(sf, 1u32)));
         let data = meter.snapshot().since(&before).class_io(UriClass::UserData);
-        assert_eq!(data.get_count, 1, "one GET of the superfile");
-        assert_eq!(data.get_bytes, size, "fetched whole");
+        assert!(
+            data.get_bytes < size,
+            "read {} of the superfile's {size} bytes; not fetched whole",
+            data.get_bytes
+        );
     }
 
     /// Batched resolution agrees with resolving the same ids one at a
