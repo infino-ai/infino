@@ -16718,18 +16718,25 @@ mod tests {
     }
 
     /// A table with storage and no disk cache keeps nothing whole of what it
-    /// committed once each commit is published: no superfile in the
-    /// in-memory store, which never evicts, and no summaries section's
-    /// bytes. Both read back from storage, so every row and every statistic
-    /// still reads.
+    /// committed once each commit is published, but the open latest part's
+    /// summaries section: no superfile in the in-memory store, which never
+    /// evicts, and no sealed part's section bytes. The latest part's section
+    /// stays resident because the next commit re-encodes it. Everything
+    /// reads back from storage, so every row and every statistic still
+    /// reads.
     #[test]
     fn a_writer_with_storage_and_no_cache_keeps_no_committed_bytes() {
+        /// One superfile per part, so each commit seals the part before it.
+        const SUPERFILES_PER_PART: u64 = 1;
+        /// Commits the test makes, one superfile each.
+        const COMMITS: usize = 3;
+
         let directory = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let table =
-            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
-                .expect("create");
+        let mut options = default_supertable_options().with_storage(Arc::clone(&storage));
+        options.target_superfiles_per_part = SUPERFILES_PER_PART;
+        let table = Supertable::create(options).expect("create");
         let mut writer = table.writer().expect("writer");
         for title in ["alpha", "beta", "gamma"] {
             writer.append(&build_title_batch(&[title])).expect("append");
@@ -16741,15 +16748,28 @@ mod tests {
             "no committed superfile is kept in memory"
         );
         let manifest = writer.inner.manifest.load_full();
+        assert_eq!(
+            manifest.get_all_list_entries().len(),
+            COMMITS,
+            "each commit sealed the part before it"
+        );
         let superfiles = manifest.get_all_superfiles();
-        assert_eq!(superfiles.len(), 3);
-        for entry in superfiles {
-            let crate::supertable::manifest::ScalarStats::Section { section, .. } =
-                &entry.scalar_stats
-            else {
+        assert_eq!(superfiles.len(), COMMITS);
+        for (index, entry) in superfiles.iter().enumerate() {
+            let ScalarStats::Section { section, .. } = &entry.scalar_stats else {
                 panic!("a committed superfile reads its statistics from a section");
             };
-            assert!(section.held_bytes().is_none(), "no section is held whole");
+            if index + 1 == superfiles.len() {
+                assert!(
+                    section.held_bytes().is_some(),
+                    "the open latest part's section stays resident"
+                );
+            } else {
+                assert!(
+                    section.held_bytes().is_none(),
+                    "a sealed part's section is not held whole"
+                );
+            }
             assert!(entry.scalar_stats.readable(), "its statistics read back");
             assert!(!entry.scalar_stats.map().is_empty());
         }
@@ -25393,11 +25413,7 @@ supertable:
                 n_scored_docs: 1,
             })
         );
-        let fts = manifest
-            .options
-            .store
-            .reader(&rewritten.uri)
-            .expect("reader");
+        let fts = manifest.options.committed_superfile_reader(&rewritten);
         let declared = fts
             .fts()
             .expect("fts index")

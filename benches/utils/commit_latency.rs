@@ -8,10 +8,10 @@
 //! the next commit needs. This diagnostic times `commit()` alone over a
 //! 1,000-column table, the shape that makes that write visible.
 //!
-//! Invoked as `cargo bench -- commit-latency`; `INFINO_BENCH_COMMIT_CACHE=0`
-//! runs the same commits with no metadata cache.
+//! Invoked as `cargo bench -- commit-latency`. It runs the same commits
+//! twice, with a metadata cache and with none, so one run reads both arms.
 
-use std::{env, fs, sync::Arc, time::Instant};
+use std::{fs, sync::Arc, time::Instant};
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
@@ -87,6 +87,7 @@ fn run_arm(with_cache: bool) {
 }
 
 pub fn run() {
-    let with_cache = env::var("INFINO_BENCH_COMMIT_CACHE").as_deref() != Ok("0");
-    run_arm(with_cache);
+    for with_cache in [true, false] {
+        run_arm(with_cache);
+    }
 }

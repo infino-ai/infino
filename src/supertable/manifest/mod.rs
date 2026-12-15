@@ -1737,6 +1737,7 @@ impl ManifestSnapshot {
                 uri,
                 &loader.storage,
                 loader.metadata_disk_cache.as_ref(),
+                None,
             )
             .await
             {
@@ -4160,8 +4161,8 @@ impl ManifestPartLoader {
             .get(&reference.uri)
             .await
             .map_err(ManifestLoadError::Storage)?;
-        let section =
-            parse_summaries_off_thread(bytes.clone(), Some(reference.content_hash)).await?;
+        let (section, group_hashes) =
+            parse_summaries_off_thread(bytes.clone(), reference.content_hash).await?;
         let section = Arc::new(section);
         release_section(
             Arc::clone(&section),
@@ -4170,6 +4171,7 @@ impl ManifestPartLoader {
             &reference.uri,
             &self.storage,
             self.metadata_disk_cache.as_ref(),
+            Some(group_hashes),
         )
         .await?;
         Ok(section)
@@ -4348,27 +4350,34 @@ fn section_matches_part(
     Ok(())
 }
 
-/// Parse a summaries section off the runtime, first checking its bytes
-/// against `expected_hash` when they came from storage rather than the
-/// verified disk cache: blake3 over a section of thousands of columns is
-/// CPU the polling task must not absorb.
+/// Parse `bytes` as a section, off the runtime, and check them against
+/// `expected_hash`, the hash the section was named by: blake3 over a
+/// section of thousands of columns is CPU the polling task must not
+/// absorb. The groups are hashed in the same pass
+/// ([`SummariesSection::parse_hashed`]), and their hashes returned for the
+/// section to check its reads against once it lets go of its bytes. Bytes
+/// that are not the section read as a hash mismatch whether or not they
+/// parse.
 async fn parse_summaries_off_thread(
     bytes: Bytes,
-    expected_hash: Option<ContentHash>,
-) -> Result<SummariesSection, ManifestLoadError> {
-    let verify_then_parse = move || {
-        if let Some(expected) = expected_hash {
-            let actual = ContentHash::of(&bytes);
-            if actual != expected {
-                return Err(ManifestLoadError::ContentHashMismatch {
-                    expected: expected.to_hex(),
-                    actual: actual.to_hex(),
-                });
-            }
-        }
-        SummariesSection::parse(bytes).map_err(ManifestLoadError::from)
+    expected_hash: ContentHash,
+) -> Result<(SummariesSection, Vec<ContentHash>), ManifestLoadError> {
+    let mismatch = move |actual: ContentHash| ManifestLoadError::ContentHashMismatch {
+        expected: expected_hash.to_hex(),
+        actual: actual.to_hex(),
     };
-    summaries_task(verify_then_parse).await
+    let parse_then_verify = move || match SummariesSection::parse_hashed(bytes.clone()) {
+        Ok((_, actual, _)) if actual != expected_hash => Err(mismatch(actual)),
+        Ok((section, _, group_hashes)) => Ok((section, group_hashes)),
+        Err(error) => {
+            let actual = ContentHash::of(&bytes);
+            if actual != expected_hash {
+                return Err(mismatch(actual));
+            }
+            Err(ManifestLoadError::from(error))
+        }
+    };
+    summaries_task(parse_then_verify).await
 }
 
 /// Open the section cached under `hash`, off the runtime: a verifying
@@ -4402,7 +4411,9 @@ where
 /// Let `section`, whose `bytes` hash to `hash` and are stored at `uri` in
 /// `storage`, go of them: handed to the metadata disk cache and read back
 /// from there when one is attached and takes it, else read back by range
-/// from `uri`. The group hashes are taken off the runtime.
+/// from `uri`. Each group's reads are checked against `group_hashes` when
+/// the caller hashed the groups already, else against hashes taken off the
+/// runtime here.
 async fn release_section(
     section: Arc<SummariesSection>,
     hash: ContentHash,
@@ -4410,20 +4421,21 @@ async fn release_section(
     uri: &str,
     storage: &Arc<dyn StorageProvider>,
     cache: Option<&Arc<MetadataDiskCache>>,
+    group_hashes: Option<Vec<ContentHash>>,
 ) -> Result<(), ManifestLoadError> {
     if let Some(cache) = cache
         && cache.put(hash, bytes).await
         && let Some(pin) = cache.pin(hash)
     {
         return summaries_task(move || {
-            section.read_groups_from(pin);
+            section.read_groups_from(pin, group_hashes);
             Ok(())
         })
         .await;
     }
     let (storage, uri) = (Arc::clone(storage), uri.to_owned());
     summaries_task(move || {
-        section.read_groups_from_storage(storage, uri);
+        section.read_groups_from_storage(storage, uri, group_hashes);
         Ok(())
     })
     .await

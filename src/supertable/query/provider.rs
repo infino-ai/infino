@@ -10218,7 +10218,9 @@ pub(crate) mod tests {
     }
 
     /// A refresh that swaps in a newer snapshot while a handle reads its statistics in place keeps
-    /// both: the read retries over the refreshed snapshot rather than store over it.
+    /// both: the read retries over the refreshed snapshot rather than store over it. The handle has
+    /// no metadata disk cache, so it opens each summaries section by reading its header by range;
+    /// the refresh races that first range read.
     #[test]
     fn reading_statistics_keeps_a_refresh_that_races_it() {
         let dir = TempDir::new().expect("tempdir");
@@ -10230,7 +10232,7 @@ pub(crate) mod tests {
         let peer = Supertable::open(nan_options(local)).expect("peer");
         let committed = Arc::new(atomic::AtomicU64::new(0));
         let (racing, seen) = (st.clone(), Arc::clone(&committed));
-        faults.before(FaultOp::Get, MANIFEST_SUMMARIES_DIR, move || {
+        faults.before(FaultOp::GetRange, MANIFEST_SUMMARIES_DIR, move || {
             thread::spawn(move || {
                 commit_nan_file(&peer, false);
                 seen.store(peer.manifest_id(), atomic::Ordering::Relaxed);

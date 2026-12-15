@@ -1726,6 +1726,85 @@ fn resolve_targets_in_manifest(
     Ok(resolved)
 }
 
+/// Locate `sorted_targets` among a superfile's ids read from its
+/// stable-id sidecar, by range through the storage tier: a few bytes per
+/// row in one request, where the Parquet `_id` scan needs the whole file.
+/// What a table with storage and no disk cache reads for a file the
+/// in-memory store does not hold, as it holds none this writer committed.
+/// The ids are checked against what the footer and the manifest record
+/// about them before they place a delete. `None` when the table has no
+/// storage, the file has no sidecar, or the read or its checks fail, for
+/// the caller to scan the whole file instead.
+fn lookup_ids_from_sidecar(
+    inner: &Arc<SupertableInner>,
+    entry: &SuperfileEntry,
+    sorted_targets: &[i128],
+) -> Option<Vec<(i128, u32)>> {
+    let storage = inner.options.storage.as_ref()?;
+    let fetched = bridge_sync_to_async(async {
+        let reader = superfile_reader(
+            &inner.options.store,
+            None,
+            Some(storage),
+            &entry.uri,
+            &entry.storage_path(),
+            entry.subsection_offsets.as_ref(),
+            ReadIntent::Warm,
+        )
+        .await
+        .ok()?;
+        let sidecar = reader.fetch_id_sidecar().await.ok()??;
+        Some((reader, sidecar))
+    });
+    let Some((reader, sidecar)) = fetched else {
+        tracing::debug!(
+            "superfile {} has no id sidecar to read by range; scanning the whole file",
+            entry.uri.0
+        );
+        return None;
+    };
+    match sidecar.verified_ids(
+        &reader.parquet_metadata(),
+        reader.id_column(),
+        (entry.id_min, entry.id_max),
+    ) {
+        Ok(ids) => Some(first_rows_of(&ids, sorted_targets)),
+        Err(error) => {
+            warn!(
+                uri = ?entry.uri,
+                %error,
+                "the id sidecar does not check out; scanning the whole file for the delete"
+            );
+            None
+        }
+    }
+}
+
+/// The first row of each of `sorted_targets` in `ids`, a file's ids in row
+/// order, as `(target, row)` pairs ascending by target; a target not in
+/// `ids` is left out. The same answer `id_lookup_many` gives from the
+/// Parquet `_id` column: the first occurrence of a repeated id wins.
+fn first_rows_of(ids: &[i128], sorted_targets: &[i128]) -> Vec<(i128, u32)> {
+    let mut rows: Vec<Option<u32>> = vec![None; sorted_targets.len()];
+    let mut found = 0;
+    for (row, id) in ids.iter().enumerate() {
+        if let Ok(target) = sorted_targets.binary_search(id)
+            && rows[target].is_none()
+        {
+            rows[target] = Some(row as u32);
+            found += 1;
+            if found == sorted_targets.len() {
+                break;
+            }
+        }
+    }
+    sorted_targets
+        .iter()
+        .zip(rows)
+        .filter_map(|(&target, row)| row.map(|row| (target, row)))
+        .collect()
+}
+
 /// Scan one superfile's `_id` column for `sorted_targets`, opening
 /// it through the tiered reader path. Returns the `(target, local
 /// doc_id)` pairs it owns.
@@ -1747,7 +1826,11 @@ fn lookup_ids_in_superfile(
     // and no disk cache is attached. Without a disk cache the
     // tiered path can only serve storage as a range reader,
     // which the id scan below cannot use, so it is asked for
-    // the in-memory tier alone and storage is fetched whole
+    // the in-memory tier alone. A file it does not hold (a
+    // table with storage keeps none of the files it commits
+    // there) has its ids read by range from the file's
+    // stable-id sidecar, a few bytes per row in one request;
+    // only a file with no usable sidecar is fetched whole,
     // once, not after a range open of the same object.
     let opened = if inner.options.disk_cache.is_some() {
         bridge_sync_to_async(superfile_reader(
@@ -1760,7 +1843,13 @@ fn lookup_ids_in_superfile(
             ReadIntent::Warm,
         ))
     } else {
-        inner.options.store.reader(&entry.uri)
+        match inner.options.store.reader(&entry.uri) {
+            Ok(reader) => Ok(reader),
+            Err(error) => match lookup_ids_from_sidecar(inner, entry, sorted_targets) {
+                Some(hits) => return Ok(hits),
+                None => Err(error),
+            },
+        }
     };
     let reader = match opened {
         Ok(r) => r,
@@ -1920,7 +2009,10 @@ mod tests {
                 tombstones_codec::TombstonesSidecar,
             },
         },
-        test_helpers::{build_title_batch, default_supertable_options},
+        test_helpers::{
+            build_title_batch, default_supertable_options,
+            fault_storage::{FaultOp, FaultStorage},
+        },
     };
 
     /// A manifest listing, for the refund tests below.
@@ -2282,6 +2374,51 @@ mod tests {
         let (read_back, read_etag) = ws.read(wal.wal_id).await.expect("read back");
         assert_eq!(read_back.state, WalState::Appended);
         assert_eq!(read_etag, new_etag);
+    }
+
+    /// Ids read from a file's sidecar place each target at its first row,
+    /// as the Parquet `_id` scan does, and leave out targets the file does
+    /// not hold.
+    #[test]
+    fn first_rows_of_places_each_target_at_its_first_row() {
+        let ids = [40, 10, 30, 10, 20];
+        assert_eq!(
+            first_rows_of(&ids, &[10, 20, 25, 40]),
+            vec![(10, 1), (20, 4), (40, 0)]
+        );
+        assert_eq!(first_rows_of(&ids, &[]), vec![]);
+        assert_eq!(first_rows_of(&[], &[10]), vec![]);
+    }
+
+    /// A delete on a table with storage and no disk cache finds the rows a
+    /// writer just committed, which the in-memory store does not hold, by
+    /// the files' id sidecars rather than by downloading each file whole.
+    #[test]
+    fn a_delete_without_a_cache_reads_ids_by_range_not_whole_files() {
+        use datafusion::prelude::{col, lit};
+
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let st = Supertable::create(
+            default_supertable_options().with_storage(Arc::<FaultStorage>::clone(&faults)),
+        )
+        .expect("create");
+        st.append(&build_title_batch(&["alpha one", "bravo two"]))
+            .expect("append");
+        st.append(&build_title_batch(&["charlie three"]))
+            .expect("append");
+        // A whole-object GET of a committed superfile is the fallback this
+        // avoids.
+        for entry in st.reader().expect("reader").manifest().get_all_superfiles() {
+            faults.fail(FaultOp::Get, &entry.storage_path(), usize::MAX);
+        }
+        let stats = st
+            .delete(col("title").eq(lit("bravo two")))
+            .expect("delete");
+        assert_eq!(stats.n_tombstoned(), 1);
+        assert_eq!(faults.fired(), 0, "no superfile was read whole");
     }
 
     /// An update's replacement superfile must not stay in the in-memory
