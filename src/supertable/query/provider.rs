@@ -342,11 +342,6 @@ fn register_scan_file(
 /// Work out what a scan needs from `parquet_meta`, the page-indexed footer of `reader`'s file:
 /// rows per row group, where the row groups end, data pages per column and bytes per column part.
 fn scan_shape(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> ScanShape {
-    let row_counts = parquet_meta
-        .row_groups()
-        .iter()
-        .map(|row_group| row_group.num_rows() as u32)
-        .collect();
     let mut pages: HashMap<String, u64> = HashMap::new();
     if let Some(offsets) = parquet_meta.offset_index() {
         let leaves = parquet_meta.file_metadata().schema_descr();
@@ -359,12 +354,20 @@ fn scan_shape(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> ScanS
         }
     }
     ScanShape {
-        row_counts,
+        row_counts: row_counts(parquet_meta),
         rows_end: rows_end(reader, parquet_meta),
         pages,
         leaf_bytes: leaf_bytes(parquet_meta),
         footer_bytes: parquet_meta.memory_size() as u64,
     }
+}
+
+/// Rows per row group of the file `meta` describes.
+fn row_counts(meta: &ParquetMetaData) -> Arc<[u32]> {
+    meta.row_groups()
+        .iter()
+        .map(|row_group| row_group.num_rows() as u32)
+        .collect()
 }
 
 /// Bytes of each column part of `meta` before compression, summed over its row groups.
@@ -506,6 +509,16 @@ fn rows_end(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> Option<
         .max()
         .unwrap_or(0);
     Some(end)
+}
+
+/// What a scan's planning did with one file that survived pruning.
+enum PlanningOpen {
+    /// Opened and held to the statement end, with the rows its exact conjuncts select when they
+    /// were read as it opened.
+    Held(Arc<PreparedScanFile>, Option<EarlyRows>),
+    /// Left to the scan to open when it reaches it, with its rows per row group when it has
+    /// deleted rows: the row selection that skips them is made at planning.
+    Left(Option<Arc<[u32]>>),
 }
 
 /// Concurrent first-open coalescing for one immutable superfile.
@@ -1071,17 +1084,36 @@ impl SupertableProvider {
     }
 
     /// Whether a plain scan may open `entry` itself when it reaches it: no provider of the
-    /// statement prepared it yet, the manifest records its size, and it has no deleted rows (a
-    /// file with some needs its row counts at planning, for its row selection).
-    fn left_to_scan(&self, entry: &SuperfileEntry, now: Instant) -> DfResult<bool> {
+    /// statement prepared it yet, and the manifest records its size. A file with deleted rows may
+    /// be left too: planning reads its row group sizes for the row selection that skips them (see
+    /// `deleted_row_counts`), and holds nothing of it.
+    fn left_to_scan(&self, entry: &SuperfileEntry) -> bool {
         let prepared = self
             .prepared_scan_files
             .files
             .get(&entry.superfile_id)
             .is_some_and(|cell| cell.initialized());
-        Ok(!prepared
-            && entry.subsection_offsets.is_some()
-            && self.deleted_rows(entry.superfile_id, now)?.is_empty())
+        !prepared && entry.subsection_offsets.is_some()
+    }
+
+    /// Rows per row group of `entry`'s file when it has deleted rows, `None` when it has none: what
+    /// the row selection that skips them (`build_access_plan`) needs at planning, for a file
+    /// planning leaves to its scan. Read from the footer its reader parses at open, without the
+    /// page index. The open is a [`ReadIntent::Stream`] one, as the scan's own open of the file
+    /// is, so it starts no download of the whole file; and the reader is let go here, so the cache
+    /// drops it with the other files no query holds once it keeps more than its cap of them.
+    async fn deleted_row_counts(
+        &self,
+        entry: &Arc<SuperfileEntry>,
+        now: Instant,
+    ) -> DfResult<Option<Arc<[u32]>>> {
+        if self.deleted_rows(entry.superfile_id, now)?.is_empty() {
+            return Ok(None);
+        }
+        let reader = self
+            .reader_opening(Arc::clone(entry), ReadIntent::Stream)
+            .await?;
+        Ok(Some(row_counts(&reader.parquet_metadata())))
     }
 
     /// The opens of `files` this provider's scan leaves to its partitions, at most
@@ -2685,8 +2717,10 @@ impl SupertableProvider {
             .take(self.manifest.options.superfiles_in_flight.max(1))
             .map(|entry| {
                 let id = entry.superfile_id;
-                let open =
-                    SpawnedTask::spawn(self.reader_opening(Arc::clone(entry)).in_current_span());
+                let open = SpawnedTask::spawn(
+                    self.reader_opening(Arc::clone(entry), self.open_intent)
+                        .in_current_span(),
+                );
                 async move {
                     let reader = open
                         .await
@@ -3902,18 +3936,20 @@ impl SupertableProvider {
     /// than opening the file again. A file whose manifest entry carries its open batch opens with
     /// no read.
     async fn scan_reader(&self, entry: &Arc<SuperfileEntry>) -> DfResult<Arc<SuperfileReader>> {
-        self.reader_opening(Arc::clone(entry)).await
+        self.reader_opening(Arc::clone(entry), self.open_intent)
+            .await
     }
 
-    /// [`Self::scan_reader`] as a future that owns what it needs, for a task of its own.
+    /// `entry`'s reader opened with `open_intent`, as a future that owns what it needs, for a task
+    /// of its own.
     fn reader_opening(
         &self,
         entry: Arc<SuperfileEntry>,
+        open_intent: ReadIntent,
     ) -> impl Future<Output = DfResult<Arc<SuperfileReader>>> + Send + 'static {
         let store = Arc::clone(&self.store);
         let disk_cache = self.disk_cache.clone();
         let storage = self.manifest.options.storage.clone();
-        let open_intent = self.open_intent;
         async move {
             let resident = superfile_reader_in_memory(
                 &store,
@@ -5291,9 +5327,11 @@ impl TableProvider for SupertableProvider {
         // of tens of thousands of files, holding every footer to the statement end is more than
         // the process has. Plain means planning needs no reader from the files it leaves: no
         // index lookup, dictionary walk, exact check, kept columns or range index, which work out
-        // row selections and row group ends from every file's reader below. The first file is
-        // always opened here: a scan under a `LIMIT` or a top-k decides its row filter from the
-        // column sizes of the files planning opened.
+        // row selections and row group ends from every file's reader below. Of a file with deleted
+        // rows it leaves, planning reads only its row group sizes, for the row selection that
+        // skips them, and lets its reader go. The first file is always opened here: a scan under a
+        // `LIMIT` or a top-k decides its row filter from the column sizes of the files planning
+        // opened.
         let planning_share = (self.read_rows.is_none()
             && top_k_rows.is_none()
             && self.manifest.options.decoded_columns.is_none()
@@ -5377,7 +5415,7 @@ impl TableProvider for SupertableProvider {
         let early_exact_rows = &early_exact_rows;
         let reserved_bytes = &atomic::AtomicU64::new(0);
         let held_before = |pending: u64| planned_bytes.load(atomic::Ordering::Acquire) + pending;
-        let opened: Vec<Option<(Arc<PreparedScanFile>, Option<EarlyRows>)>> = try_join_bounded(
+        let opened: Vec<PlanningOpen> = try_join_bounded(
             survivor_entries
                 .iter()
                 .cloned()
@@ -5385,7 +5423,10 @@ impl TableProvider for SupertableProvider {
                 .map(|(place, entry)| async move {
                     let Some(share) = planning_share.filter(|_| place > 0) else {
                         if early_exact.is_none() {
-                            return Ok(Some((self.prepared_scan_file(entry).await?, None)));
+                            return Ok(PlanningOpen::Held(
+                                self.prepared_scan_file(entry).await?,
+                                None,
+                            ));
                         }
                         // Opened once, before the two reads that share it: two
                         // opens at once would each fetch what the manifest does not
@@ -5395,21 +5436,31 @@ impl TableProvider for SupertableProvider {
                             self.prepared_scan_file(Arc::clone(&entry)),
                             early_exact_rows(entry, reader),
                         )?;
-                        return Ok(Some((prepared, rows)));
+                        return Ok(PlanningOpen::Held(prepared, rows));
                     };
-                    if !self.left_to_scan(&entry, now)? {
-                        return Ok(Some((self.prepared_scan_file(entry).await?, None)));
+                    if !self.left_to_scan(&entry) {
+                        return Ok(PlanningOpen::Held(
+                            self.prepared_scan_file(entry).await?,
+                            None,
+                        ));
                     }
                     if held_before(reserved_bytes.load(atomic::Ordering::Acquire)) >= share {
-                        return Ok(None);
+                        return Ok(PlanningOpen::Left(
+                            self.deleted_row_counts(&entry, now).await?,
+                        ));
                     }
                     let opened = self.opened_scan_file(Arc::clone(&entry)).await?;
                     let bytes =
                         PreparedFiles::planned_bytes_of(self.disk_cache.as_ref(), &entry, &opened);
                     let pending = reserved_bytes.fetch_add(bytes, atomic::Ordering::AcqRel);
                     let prepared = match held_before(pending) < share {
-                        true => Some((self.planned_scan_file(&entry, opened).await, None)),
-                        false => None,
+                        true => {
+                            PlanningOpen::Held(self.planned_scan_file(&entry, opened).await, None)
+                        }
+                        false => PlanningOpen::Left(
+                            (!self.deleted_rows(entry.superfile_id, now)?.is_empty())
+                                .then(|| Arc::clone(&opened.shape.row_counts)),
+                        ),
                     };
                     reserved_bytes.fetch_sub(bytes, atomic::Ordering::AcqRel);
                     Ok::<_, DataFusionError>(prepared)
@@ -5422,16 +5473,33 @@ impl TableProvider for SupertableProvider {
         // is `none` and would drop the counts, so skip the pass too.
         if cfg!(feature = "detailed-tracing") {
             let tiers = OpenTierCounts::default();
-            for (file, _) in opened.iter().flatten() {
-                tiers.add(file.tier);
+            for open in &opened {
+                if let PlanningOpen::Held(file, _) = open {
+                    tiers.add(file.tier);
+                }
             }
             tiers.record_on(&open_span);
         }
         // In survivor order, whether the scan opens the file. The passes below work on the files
         // planning opened; the file list and the statistics cover every survivor.
-        let scan_opens: Vec<bool> = opened.iter().map(Option::is_none).collect();
-        let (prepared_files, early_rows): (Vec<Arc<PreparedScanFile>>, Vec<Option<EarlyRows>>) =
-            opened.into_iter().flatten().unzip();
+        let mut scan_opens: Vec<bool> = Vec::with_capacity(opened.len());
+        let mut prepared_files: Vec<Arc<PreparedScanFile>> = Vec::new();
+        let mut early_rows: Vec<Option<EarlyRows>> = Vec::new();
+        // The row group sizes of the files the scan opens that have deleted rows.
+        let mut left_row_counts: HashMap<Uuid, Arc<[u32]>> = HashMap::new();
+        for (entry, open) in survivor_entries.iter().zip(opened) {
+            scan_opens.push(matches!(open, PlanningOpen::Left(_)));
+            match open {
+                PlanningOpen::Held(file, rows) => {
+                    prepared_files.push(file);
+                    early_rows.push(rows);
+                }
+                PlanningOpen::Left(Some(row_counts)) => {
+                    left_row_counts.insert(entry.superfile_id, row_counts);
+                }
+                PlanningOpen::Left(None) => {}
+            }
+        }
         let deferred = scan_opens.len() - prepared_files.len();
         open_span.record("deferred", deferred);
         trace::end(open_span);
@@ -5718,7 +5786,8 @@ impl TableProvider for SupertableProvider {
         let mut deferred_files: HashMap<ObjPath, Arc<SuperfileEntry>> = HashMap::new();
         let mut planned = superfiles.iter();
         for (entry, scan_opens) in all_survivors.iter().zip(&scan_opens) {
-            // A file the scan opens is handed whole, sized from the manifest.
+            // A file the scan opens is handed whole, sized from the manifest, with the row
+            // selection that skips its deleted rows when it has some.
             if *scan_opens {
                 let Some(offsets) = entry.subsection_offsets.as_ref() else {
                     return Err(DataFusionError::Internal(
@@ -5726,7 +5795,14 @@ impl TableProvider for SupertableProvider {
                     ));
                 };
                 let path = ObjPath::from(entry.storage_path());
-                files.push(PartitionedFile::new(path.to_string(), offsets.total_size));
+                let mut file = PartitionedFile::new(path.to_string(), offsets.total_size);
+                if let Some(row_counts) = left_row_counts.get(&entry.superfile_id) {
+                    let tombstones = self.deleted_rows(entry.superfile_id, now)?;
+                    if let Some(plan) = build_access_plan(row_counts, &None, &tombstones) {
+                        file = file.with_extension(plan);
+                    }
+                }
+                files.push(file);
                 deferred_files.insert(path, Arc::clone(entry));
                 continue;
             }
@@ -12067,16 +12143,18 @@ pub(crate) mod tests {
     /// Files in the table the mixed-deletes test reads, two rows each.
     const MIXED_DELETE_FILES: usize = 3;
 
-    /// A file with deleted rows is opened in planning even past the share; the scan opens the rest.
+    /// Past its share, a plain scan leaves files with deleted rows to the scan as it does the rest,
+    /// and their deleted rows stay out of the answer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_plain_scan_past_its_share_still_opens_files_with_deleted_rows_in_planning() {
+    async fn a_plain_scan_past_its_share_leaves_files_with_deleted_rows_to_the_scan() {
         // Three files of two rows; one row deleted from the second file; a planning share of
         // nothing. A plain scan:
-        //  - planning opens the first file, and the second for its deleted row (its row selection
-        //    needs row counts);
-        //  - the scan opens the third;
+        //  - planning opens the first file only;
+        //  - the scan opens the second and third, the second with the row selection planning made
+        //    from its row group sizes;
         //  - the answer leaves out the deleted row.
-        // This test pins that deletes in some files send only those files to planning.
+        // This test pins that deletes hold no file in planning: on a table where most files have
+        // some, planning would hold every footer, past what the process has.
         let storage_dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
@@ -12108,8 +12186,8 @@ pub(crate) mod tests {
         );
         assert_eq!(
             provider.prepared_scan_files.files.len(),
-            2,
-            "planning opened the first file and the one with a delete"
+            1,
+            "planning opened the first file only"
         );
     }
 
@@ -12122,29 +12200,22 @@ pub(crate) mod tests {
         //  - once prepared, it is not: the scan would open it a second time;
         //  - a file from an older writer, with no size in the manifest, is not: the scan is handed
         //    each file it opens with its size.
-        // This test pins the two checks the deleted-rows test does not reach.
+        // This test pins the two checks that keep a file in planning past its share.
         let (_storage, _cache_dir, _cache, table, _) =
             table_charged_to(HeapBudget::with_budget(None));
         let provider = provider_of(&table);
-        let now = Instant::now();
         let first = Arc::clone(&provider.manifest().superfiles[0]);
-        assert!(provider.left_to_scan(&first, now).expect("check"));
+        assert!(provider.left_to_scan(&first));
         provider
             .prepared_scan_file(Arc::clone(&first))
             .await
             .expect("prepare");
-        assert!(
-            !provider.left_to_scan(&first, now).expect("check"),
-            "prepared"
-        );
+        assert!(!provider.left_to_scan(&first), "prepared");
         let no_size = SuperfileEntry {
             subsection_offsets: None,
             ..provider.manifest().superfiles[1].as_ref().clone()
         };
-        assert!(
-            !provider.left_to_scan(&no_size, now).expect("check"),
-            "size unknown"
-        );
+        assert!(!provider.left_to_scan(&no_size), "size unknown");
     }
 
     /// A table that keeps decoded columns opens every file in planning, whatever its share.
