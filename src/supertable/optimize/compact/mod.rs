@@ -75,7 +75,7 @@ use crate::{
             SuperfileReaderCache,
             disk::{ScratchCharge, ScratchRoom, mmap_temp_file_bytes},
         },
-        schema::{FieldId, PhysicalSchema, TableSchema, map::FileSchemaMap},
+        schema::{FieldId, LegacyNames, PhysicalSchema, TableSchema, map::FileSchemaMap},
         wal::{
             Etag, OpKind, SealRecord, TombstoneOutcome, TombstonesSidecar, WalId, WalState,
             WalStateDoc, WalStore, WalStoreError,
@@ -435,6 +435,9 @@ pub(crate) struct MergeInputs<'a> {
     /// totals excluding the inputs, so the output bakes the average an
     /// unfragmented table would have.
     pub(crate) builder_options: BuilderOptions,
+    /// Resolves a column name a file written before field ids stores to
+    /// the id the table knows it by.
+    pub(crate) legacy: &'a LegacyNames,
 }
 
 /// What compaction does: splice or carry, and re-tokenize only when an
@@ -1124,6 +1127,7 @@ impl Supertable {
                         term_heads: Some(&mut term_heads),
                         superseded: &superseded_per_reader,
                         builder_options,
+                        legacy: &legacy,
                     },
                     &mut writer,
                 )?;

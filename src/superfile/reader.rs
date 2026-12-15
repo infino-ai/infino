@@ -230,7 +230,7 @@ enum Footer {
     Lazy(Arc<ParquetMetaData>),
     /// The whole file is resident: the footer metadata with its Arrow schema
     /// resolved, for the synchronous decodes (`take_by_local_doc_ids`,
-    /// `record_batches`, `read_row_group`), so they never re-parse it. Once
+    /// `record_batches_of`, `read_row_group`), so they never re-parse it. Once
     /// it carries the page index, a `RowSelection` there skips whole pages.
     Resident(ArrowReaderMetadata),
 }
@@ -1680,13 +1680,13 @@ impl SuperfileReader {
     }
     /// Returns a record batch containing all documents with all columns.
     /// Test-only: joining the batches overflows a `Utf8` column past 2 GiB,
-    /// so production code reads with `record_batches`.
+    /// so production code reads with `record_batches_of`.
     #[cfg(test)]
     pub fn get_record_batch(
         &self,
         deleted_docs_bitmap: Option<Arc<RoaringBitmap>>,
     ) -> Result<RecordBatch, ReadError> {
-        let reader = self.record_batches(deleted_docs_bitmap)?;
+        let reader = self.record_batches_of(deleted_docs_bitmap, None)?;
         let read_schema = reader.schema();
         let batches = reader
             .collect::<Result<Vec<_>, _>>()
@@ -1698,21 +1698,33 @@ impl SuperfileReader {
     }
 
     /// All documents (minus `deleted_docs_bitmap`) with all columns, one
-    /// decoded batch at a time. The batches are never joined, so a string column past 2 GiB, more than
-    /// one `Utf8` array's 32-bit offsets can hold, still reads.
-    pub(crate) fn record_batches(
-        &self,
-        deleted_docs_bitmap: Option<Arc<RoaringBitmap>>,
-    ) -> Result<ParquetRecordBatchReader, ReadError> {
-        self.record_batches_of(deleted_docs_bitmap, None)
-    }
-
-    /// [`Self::record_batches`], `batch_rows` rows to a batch, or the
-    /// Parquet reader's default when `None`.
+    /// decoded batch at a time, `batch_rows` rows to a batch or the Parquet
+    /// reader's default when `None`. The batches are never joined, so a
+    /// string column past 2 GiB, more than one `Utf8` array's 32-bit offsets
+    /// can hold, still reads.
     pub(crate) fn record_batches_of(
         &self,
         deleted_docs_bitmap: Option<Arc<RoaringBitmap>>,
         batch_rows: Option<usize>,
+    ) -> Result<ParquetRecordBatchReader, ReadError> {
+        self.record_batches_projected(deleted_docs_bitmap, batch_rows, None)
+    }
+
+    /// All documents, only the top-level columns named in `columns` that the
+    /// body holds, in file order: the others are never decoded. A name the
+    /// body lacks is left out of the batches.
+    pub(crate) fn column_record_batches(
+        &self,
+        columns: &[&str],
+    ) -> Result<ParquetRecordBatchReader, ReadError> {
+        self.record_batches_projected(None, None, Some(columns))
+    }
+
+    fn record_batches_projected(
+        &self,
+        deleted_docs_bitmap: Option<Arc<RoaringBitmap>>,
+        batch_rows: Option<usize>,
+        columns: Option<&[&str]>,
     ) -> Result<ParquetRecordBatchReader, ReadError> {
         let bytes = self
             .bytes
@@ -1730,6 +1742,14 @@ impl SuperfileReader {
             ParquetRecordBatchReaderBuilder::new_with_metadata(bytes.clone(), arrow_meta);
         if let Some(rows) = batch_rows {
             builder = builder.with_batch_size(rows.max(1));
+        }
+        if let Some(columns) = columns {
+            let roots: Vec<usize> = columns
+                .iter()
+                .filter_map(|name| builder.schema().index_of(name).ok())
+                .collect();
+            let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+            builder = builder.with_projection(mask);
         }
         if let Some(plan) = plan {
             let row_groups = plan.row_group_indexes();
