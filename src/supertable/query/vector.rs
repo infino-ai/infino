@@ -8438,7 +8438,8 @@ impl SupertableReader {
     /// [`Self::candidate_scope`] for a ranked text search, where a superfile's set may be in blob
     /// ids, which the search checks without reading the doc-id map (hundreds of megabytes on a
     /// large superfile). A set is in blob ids when all of these hold, and in rows otherwise:
-    /// - `plan` has no range leaf, since a range index gives rows.
+    /// - Every range leaf of `plan` holds every row of the superfile by its statistics, since a
+    ///   range index gives rows; such a leaf bounds nothing there.
     /// - The blob reorders its documents; a blob in row order needs no map anyway.
     /// - The superfile has no deleted row, since deletes are rows.
     pub(crate) async fn rank_scope(
@@ -8465,13 +8466,13 @@ impl SupertableReader {
         superfiles: &[Arc<SuperfileEntry>],
         plan: &CandidatePlan,
     ) -> Result<HashMap<SuperfileUri, Admitted>, QueryError> {
-        let text_only = !plan.has_range();
         let eval = Arc::new(self.plan_evaluation(plan, superfiles).await?);
         self.fanout_candidate_sets(superfiles, move |r, entry, deleted| {
             let eval = Arc::clone(&eval);
             async move {
                 let reorders = r.fts().is_some_and(|fts| fts.has_doc_map());
-                let set = match (text_only && reorders, deleted) {
+                let in_blob_ids = reorders && eval.plan.ranges_hold_every_row(&r);
+                let set = match (in_blob_ids, deleted) {
                     (true, None) => Admitted::BlobIds(Arc::new(
                         eval.set(&r, entry.superfile_id, SetSpace::BlobIds).await?,
                     )),
@@ -16398,11 +16399,7 @@ mod tests {
         let manifest = r.manifest();
         let mut checked_files = 0usize;
         for entry in manifest.superfiles.iter() {
-            let reader = manifest
-                .options
-                .store
-                .reader(&entry.uri)
-                .expect("writer-published reader");
+            let reader = manifest.options.committed_superfile_reader(entry);
             let vec_reader = reader.vec().expect("vector reader");
             let locals: Vec<u32> = (0..entry.n_docs as u32).collect();
             // Ground truth: the parquet `_id` column at those rows.

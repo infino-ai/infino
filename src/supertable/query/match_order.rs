@@ -59,7 +59,7 @@ use crate::{
     supertable::{
         error::QueryError,
         handle::SupertableReader,
-        manifest::{ManifestSnapshot, SuperfileEntry},
+        manifest::{ManifestSnapshot, SuperfileEntry, load_section_groups_blocking},
         query::{
             SuperfileHit,
             candidate::literal_key,
@@ -195,6 +195,12 @@ impl MatchOrder {
     /// superfiles adjacent in the walk's order hold ranges of the column
     /// that do not overlap, over the superfiles whose statistics rank it.
     fn ranges_separate(&self) -> bool {
+        // The walk reads every superfile's statistics for the column. On a
+        // table with no metadata cache those live in the sections' objects,
+        // so read the groups that hold them together first: reading them
+        // one at a time here would be one serial range GET per part on
+        // this thread.
+        load_section_groups_blocking(&self.manifest.superfiles, &[self.field]);
         let mut walk_order: Vec<(u64, u64)> = self
             .manifest
             .superfiles

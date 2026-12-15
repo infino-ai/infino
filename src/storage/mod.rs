@@ -166,6 +166,29 @@ impl StorageError {
     pub(crate) fn is_permission_denied(&self) -> bool {
         matches!(self, StorageError::PermissionDenied { .. })
     }
+
+    /// The same failure again, for another caller it ends: the same variant and object, a
+    /// source carried as its message.
+    pub(crate) fn duplicate(&self) -> Self {
+        let message = |source: &(dyn StdError + Send + Sync)| source.to_string().into();
+        match self {
+            StorageError::NotFound { uri } => StorageError::NotFound { uri: uri.clone() },
+            StorageError::PreconditionFailed { uri } => {
+                StorageError::PreconditionFailed { uri: uri.clone() }
+            }
+            StorageError::TransientExhausted { uri, source } => StorageError::TransientExhausted {
+                uri: uri.clone(),
+                source: message(source.as_ref()),
+            },
+            StorageError::PermissionDenied { uri } => {
+                StorageError::PermissionDenied { uri: uri.clone() }
+            }
+            StorageError::Permanent { uri, source } => StorageError::Permanent {
+                uri: uri.clone(),
+                source: message(source.as_ref()),
+            },
+        }
+    }
 }
 
 /// True when `e` or anything in its source chain is a refused-credentials
