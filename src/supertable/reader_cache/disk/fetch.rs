@@ -5832,6 +5832,34 @@ mod tests {
         assert!(filled[0], "the cancel is seen while the pause waits");
     }
 
+    /// A download cancelled while a chunk's GET is in flight stops without waiting for it.
+    ///
+    /// Setup:
+    /// - as [`a_download_paused_mid_chunk_fetches_each_chunk_once`], with the first chunk's GET
+    ///   parked in storage;
+    /// - the download is cancelled, and a query starting wakes it; the GET stays parked.
+    ///
+    /// This test pins that only a pause waits for its chunks in flight: an abandoned download
+    /// drops them at once, so a stalled GET does not keep a download nobody wants.
+    #[tokio::test]
+    async fn a_download_cancelled_mid_chunk_drops_the_chunk_in_flight() {
+        let test = PauseTest::new().await;
+        let fill = BackgroundFill::default();
+        let mut filled = Vec::new();
+        let (outcome, ()) = join!(
+            timeout(READ_DEADLINE, test.download(&fill, &mut filled)),
+            async {
+                until_a_read_is_paused(&test.recording).await;
+                fill.cancelled.store(true, Ordering::Release);
+                drop(ForegroundQueryGuard::enter());
+            }
+        );
+        let outcome = outcome.expect("the cancelled download waited for its parked GET");
+        test.recording.resume();
+        assert_eq!(outcome, BackgroundFillOutcome::Abandoned);
+        assert!(!filled[0], "the chunk in flight is dropped, not kept");
+    }
+
     /// A paused download whose partial file is deleted does not rebuild it with holes.
     ///
     /// Setup:
