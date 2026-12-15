@@ -3215,6 +3215,39 @@ mod tests {
             .expect("land")
     }
 
+    /// An update's stamp is resolved against the whole persisted membership,
+    /// not the lazily opened handle's resident flat view, so the old row is
+    /// retired even when its superfile lives in a part this handle has not read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_update_appended_by_a_lazily_opened_handle_retires_its_row() {
+        let (_dir, st, ws, _sf, first, _last) = published_superfile_fixture(&["old"], 9_000).await;
+        let storage = Arc::clone(st.inner().options.storage.as_ref().expect("storage"));
+        let lazy = Supertable::open(
+            default_supertable_options()
+                .with_storage(storage)
+                .with_eager_load_threshold(0),
+        )
+        .expect("open lazily");
+        assert!(
+            lazy.inner().manifest.load().get_all_superfiles().is_empty(),
+            "the lazily opened handle must not hold the persisted superfile resident"
+        );
+
+        let (wal, etag) =
+            seed_landing_update(&ws, first, "new", 9_100, 9_500, Uuid::from_u128(0x9A03)).await;
+        let (wal, etag) = land_update_tombstones(&st, &ws, &wal, &etag)
+            .await
+            .expect("land");
+        let (_, wal, etag) = run_append_phase(&lazy, &ws, &wal, &etag, None)
+            .await
+            .expect("append through the lazily opened handle");
+
+        assert_eq!(visible_titles(&lazy), ["new"]);
+        run_tombstone_phase(&lazy, &ws, &wal, &etag)
+            .await
+            .expect("finish");
+    }
+
     /// A reader keeps the rows its own snapshot holds while later updates
     /// retire them: it reads each superfile's tombstones at the seq its
     /// manifest names. Before, it read the newest seq, and lost a row whose

@@ -15218,7 +15218,44 @@ impl CommitListMetadata {
     /// Overlay stamped fields onto `base`. `ManifestSnapshot` is not
     /// `Clone`; start from an identity stamp (`with_drained_ranges` of the
     /// current ranges) then layer call-site fields.
+    ///
+    /// `tombstone_stamps` needs the complete persisted membership to filter
+    /// against, so it is applied by [`Self::apply_listed`] on the commit path;
+    /// this synchronous form is for metadata that carries none.
     pub(crate) fn apply(&self, base: &ManifestSnapshot) -> ManifestSnapshot {
+        debug_assert!(
+            self.tombstone_stamps.is_none(),
+            "tombstone stamps require loaded membership; use apply_listed"
+        );
+        self.apply_with_tombstone_listed(base, &BTreeSet::new())
+    }
+
+    /// [`Self::apply`] for a commit attempt whose base may be lazily opened.
+    /// The resident flat view of such a manifest can omit superfiles that
+    /// only its persisted parts list, so tombstone stamps are filtered against
+    /// the complete loaded membership instead. All other commit metadata is
+    /// applied exactly as [`Self::apply`] applies it.
+    pub(crate) async fn apply_listed(
+        &self,
+        base: &ManifestSnapshot,
+    ) -> Result<ManifestSnapshot, SupertableCommitError> {
+        let Some(stamps) = &self.tombstone_stamps else {
+            return Ok(self.apply_with_tombstone_listed(base, &BTreeSet::new()));
+        };
+        let listed: BTreeSet<Uuid> = base
+            .listed_of(stamps.iter().copied().collect())
+            .await
+            .map_err(|e| SupertableCommitError::ManifestError(ManifestError::ManifestLoadError(e)))?
+            .into_iter()
+            .collect();
+        Ok(self.apply_with_tombstone_listed(base, &listed))
+    }
+
+    fn apply_with_tombstone_listed(
+        &self,
+        base: &ManifestSnapshot,
+        listed: &BTreeSet<Uuid>,
+    ) -> ManifestSnapshot {
         let mut out = base.with_drained_ranges(base.get_drained_ranges());
         if let Some(strategy) = self.partition_strategy.clone() {
             out = out.with_partition_strategy(strategy);
@@ -15232,8 +15269,8 @@ impl CommitListMetadata {
         if let Some(additions) = &self.superseded_cells_additions {
             out = out.with_superseded_cells_added(additions);
         }
-        if let Some(stamps) = &self.tombstone_stamps {
-            out = out.with_tombstone_seqs_stamped(stamps, base.get_next_manifest_id());
+        if self.tombstone_stamps.is_some() {
+            out = out.with_tombstone_seqs_stamped(listed, base.get_next_manifest_id());
         }
         if let Some(additions) = &self.split_checks_additions {
             out = out.with_split_checks_added(additions);
@@ -15351,7 +15388,7 @@ async fn persist_commit_with_layer_async(
             let base = if list_metadata.is_empty() {
                 old
             } else {
-                Arc::new(list_metadata.apply(&old))
+                Arc::new(list_metadata.apply_listed(&old).await?)
             };
             let attempted_id = base.get_next_manifest_id();
             attempted_ids.push(attempted_id);
