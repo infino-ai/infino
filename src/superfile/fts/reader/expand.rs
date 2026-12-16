@@ -54,6 +54,12 @@ const LONG_S: char = 'ſ';
 /// here would make the fold a no-op without any test noticing.
 const KELVIN_SIGN: char = '\u{212A}';
 
+/// The size of the parts a word-pattern walk reads its term dictionary's index and side
+/// dictionary in, at once. A merged file's are megabytes, read before any of its terms' blocks
+/// can be: one request streams them over one connection, at a rate well below several in
+/// parallel, so parts of this size make that read take about the time of one part.
+const WORD_INDEX_PART_BYTES: usize = 1 << 20;
+
 /// Every non-ASCII character Unicode simple case folding puts in an ASCII
 /// letter's class, paired with that letter. These are the only spellings
 /// an `ILIKE` on an ASCII token can match that `to_lowercase` of ASCII
@@ -859,7 +865,10 @@ impl FtsReader {
                 // The side dictionary's CRC comes with it, for a reader that checks.
                 let with_crc = self
                     .source
-                    .range_async(keys_at..side.end + format::CRC_BYTES)
+                    .range_in_parts_async(
+                        keys_at..side.end + format::CRC_BYTES,
+                        WORD_INDEX_PART_BYTES,
+                    )
                     .await
                     .map_err(|e| FtsError::RangeFetch {
                         what: "fts/word index",
