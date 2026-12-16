@@ -858,6 +858,12 @@ impl DiskCacheStore {
         self.cached.contains_key(uri)
     }
 
+    /// Whether `uri` has a background download registered: waiting, running or failed.
+    #[cfg(test)]
+    pub(crate) fn fill_registered(&self, uri: &SuperfileUri) -> bool {
+        self.fills.contains_key(uri)
+    }
+
     /// Whether `uri` is cached as a [`Residency::Mapped`] entry. False while it is still lazy or
     /// its background fill is in flight.
     #[cfg(any(test, feature = "test-helpers"))]
