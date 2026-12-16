@@ -3769,6 +3769,74 @@ mod tests {
         assert!(budget.peak() >= decoded_bytes(&first));
     }
 
+    /// After every write the encoder's charge is exactly the rows it holds
+    /// and its open writers' buffers, so it moves as groups open and close.
+    #[test]
+    fn a_merge_body_charge_is_its_held_rows_and_writers_after_each_write() {
+        let (schema, batch) = mixed(3 * TEST_GROUP_ROWS + 123);
+        let budget = ConnectionMemoryBudget::measured();
+        let plan = BodyPlan {
+            budget: Some(Arc::clone(&budget)),
+            // Each group's first rows open its writers, so they are open at
+            // the checks below.
+            held_group_bytes: 1,
+            ..plan(&schema)
+        };
+        let mut encoder = PlannedBodyEncoder::new(&schema, plan);
+        let mut charges = Vec::new();
+        let mut writers_seen = false;
+        for start in (0..batch.num_rows()).step_by(MIXED_WRITE_ROWS) {
+            let len = MIXED_WRITE_ROWS.min(batch.num_rows() - start);
+            encoder
+                .write_batch(&batch.slice(start, len))
+                .expect("write");
+            if let Some(body) = encoder.encoder.as_ref() {
+                let writers = writers_bytes(body.open.iter().flatten());
+                writers_seen |= writers > 0;
+                let holds = body.held_bytes + writers;
+                assert_eq!(budget.used(), holds, "after writing rows from {start}");
+                charges.push(holds);
+            }
+        }
+        assert!(writers_seen, "premise: writers were open at some check");
+        assert!(
+            charges.iter().any(|&charge| charge != charges[0]),
+            "premise: the charge moved while the encoder ran: {charges:?}"
+        );
+        encoder.finish().expect("finish");
+        assert_eq!(budget.used(), 0, "all given back");
+    }
+
+    /// A pass whose dictionaries are chosen on its first rows charges exactly
+    /// its open writers' buffers and the rows it still holds.
+    #[test]
+    fn a_pass_charges_exactly_its_writers_and_held_rows() {
+        let (schema, batch) = mixed(TEST_GROUP_ROWS);
+        let budget = ConnectionMemoryBudget::measured();
+        let plan = BodyPlan {
+            budget: Some(Arc::clone(&budget)),
+            // The first rows choose the dictionaries and open the writers.
+            held_group_bytes: 1,
+            ..plan(&schema)
+        };
+        let fields = schema.fields().len();
+        let mut encoder = PassBodyEncoder::new(&schema, plan).expect("encoder");
+        encoder
+            .write_row_group(
+                slice::from_ref(&(0..fields)),
+                |_, writer| -> Result<(), FooterError> {
+                    writer.write(&batch)?;
+                    let writers = writers_bytes(writer.open.iter().flatten().flatten());
+                    assert!(writers > 0, "premise: the pass's writers are open");
+                    assert_eq!(budget.used(), writer.held_bytes + writers);
+                    Ok(())
+                },
+            )
+            .expect("row group");
+        assert_eq!(budget.used(), 0, "all given back");
+        encoder.finish().expect("finish");
+    }
+
     /// Rows the caller keeps for the whole encode are its to charge: the
     /// encoder charges none of them.
     #[test]

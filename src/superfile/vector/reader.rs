@@ -5266,8 +5266,9 @@ impl TransposedCodeCache {
         // no lock held across the transpose.
         let transposed_len = cnt.div_ceil(LUT_BLOCK_ROWS) * cb * LUT_BLOCK_ROWS;
         let reservation = match budget {
+            // What merges are charged is left out: copies are kept as if no merge ran.
             Some(b) => {
-                match b.try_reserve_within_share(transposed_len, TRANSPOSED_CODES_SHARE_PERCENT) {
+                match b.try_reserve_beside_charges(transposed_len, TRANSPOSED_CODES_SHARE_PERCENT) {
                     Some(r) => Some(r),
                     None => {
                         if !self.decline_logged.swap(true, AtomicOrdering::Relaxed) {
@@ -13268,6 +13269,44 @@ pub(crate) mod tests {
             .admit_cold_read(LIMIT as usize * 2 / 5)
             .await
             .expect("a cold read fits next to the kept copies");
+    }
+
+    /// A merge's charge leaves the transposed-code copies' decision as without a merge: built
+    /// while the merge holds the whole budget, and declined only past their share of the rest.
+    #[test]
+    fn transposed_builds_leave_merges_out() {
+        let (cnt, cb) = (70usize, 12usize);
+        let codes: Vec<u8> = (0..cnt * cb).map(|i| i as u8).collect();
+        let n = cnt.div_ceil(LUT_BLOCK_ROWS) * cb * LUT_BLOCK_ROWS;
+        let budget = ConnectionMemoryBudget::with_limit(1 << 20);
+        let share = budget.limit().expect("a limit") * TRANSPOSED_CODES_SHARE_PERCENT / 100;
+        let _merge = budget.charge(budget.remaining().expect("a limit"));
+        let cache = TransposedCodeCache::default();
+        assert!(
+            cache
+                .get_or_build(9, &codes, cnt, cb, Some(&budget))
+                .is_some(),
+            "built while the merge holds the whole budget"
+        );
+
+        // The rest at one byte short of a second copy's share: declined, not refused.
+        let others = budget
+            .try_reserve_beside_charges(share - 2 * n + 1, 100)
+            .expect("fits beside the merge");
+        assert!(
+            cache
+                .get_or_build(10, &codes, cnt, cb, Some(&budget))
+                .is_none(),
+            "declined past the share"
+        );
+        assert_eq!(budget.denials(), 0, "a copy that does not fit is not a denial");
+        drop(others);
+        assert!(
+            cache
+                .get_or_build(10, &codes, cnt, cb, Some(&budget))
+                .is_some(),
+            "built again once the rest gives memory back"
+        );
     }
 
     /// Keeps the `limit` highest-estimate rows; the survivor set matches

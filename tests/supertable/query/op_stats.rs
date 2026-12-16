@@ -1750,12 +1750,10 @@ fn a_rejected_projection_does_no_search_work() {
 }
 
 /// The gapped-placement memo must not pin connection-budget bytes. The
-/// budget gates MANDATORY work — ingest and compaction both hard-fail
-/// when refused — so a discretionary, rebuildable read cache that holds
-/// bytes for as long as its superfile stays live can push those over the
-/// ceiling and keep them there: the only thing that evicts an entry is
-/// its superfile being superseded, which is what compaction does, which
-/// would be the operation denied.
+/// budget gates MANDATORY work (ingest hard-fails when refused), so a
+/// discretionary, rebuildable read cache that holds bytes for as long as
+/// its superfile stays live can push ingest over the ceiling and keep it
+/// there until compaction supersedes that superfile.
 ///
 /// Measured as a DELTA against a warmed native query, because the
 /// transposed-code cache legitimately pins bytes for its reader's
