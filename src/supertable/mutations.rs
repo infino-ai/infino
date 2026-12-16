@@ -45,7 +45,7 @@ use crate::{
     storage::StorageError,
     supertable::{
         QueryError,
-        error::BuildError,
+        error::{BuildError, CommitError as ManifestCommitError},
         manifest::ManifestLoadError,
         wal::{
             persistence::WalStoreError,
@@ -208,9 +208,48 @@ pub enum MutationError {
     /// committed after that snapshot).
     #[error("failed to refresh to the latest manifest for target resolution: {0}")]
     TargetResolve(#[source] ManifestLoadError),
+
+    /// The mutation's token was refused before it wrote anything (no WAL
+    /// document, no tombstone): another writer took its fence scope over.
+    #[error("fenced: {0}")]
+    Fenced(String),
+
+    /// The mutation's token was refused before it wrote anything: it is
+    /// held for a write of another row count.
+    #[error("{0}")]
+    TokenReused(String),
+
+    /// The table records the update's token, so an earlier attempt of it
+    /// committed, but that attempt's plan is not finished: its writer may
+    /// still hold it, or finishing it failed. The rows it replaces may still
+    /// be live, so the retry is not reported done. Retry later: once the
+    /// writer's lease expires, a retry finishes the plan.
+    #[error(
+        "an earlier attempt of this update committed under the same token, but {0} of its plans \
+         are not finished yet; retry once the writer that ran it is gone"
+    )]
+    EarlierAttemptUnfinished(usize),
+
+    /// The commit that records, before the first update or delete under a
+    /// token is planned, that the table has such plans failed (see
+    /// `Idempotency::mutation_tokens`). Nothing of the mutation was written.
+    #[error("recording that this table takes mutations under a token failed: {0}")]
+    MarkTokens(#[source] Box<ManifestCommitError>),
 }
 
 impl MutationError {
+    /// True when the mutation was refused because another writer took its
+    /// fence scope over, before it started or at one of its commits.
+    pub(crate) fn is_fenced(&self) -> bool {
+        match self {
+            MutationError::Fenced(_) => true,
+            MutationError::MarkTokens(e) => e.is_fenced(),
+            MutationError::AppendPhase(e) => e.is_fenced(),
+            MutationError::TombstonePhase(e) => e.is_fenced(),
+            _ => false,
+        }
+    }
+
     /// The over-budget message if a budget-refused predicate eval caused this,
     /// else `None`. The append phase isn't budget-gated, so it never carries one.
     pub(crate) fn over_budget(&self) -> Option<&str> {
@@ -232,6 +271,8 @@ impl MutationError {
             MutationError::WalStore(e) => e.is_conflict(),
             MutationError::AppendPhase(e) => e.is_conflict(),
             MutationError::TombstonePhase(e) => e.is_conflict(),
+            MutationError::EarlierAttemptUnfinished(_) => true,
+            MutationError::MarkTokens(e) => e.is_conflict(),
             _ => false,
         }
     }
@@ -245,6 +286,7 @@ impl MutationError {
             MutationError::TombstonePhase(e) => e.is_permission_denied(),
             MutationError::PredicateEval(q) => q.is_permission_denied(),
             MutationError::TargetResolve(e) => e.is_permission_denied(),
+            MutationError::MarkTokens(e) => e.is_permission_denied(),
             _ => false,
         }
     }
@@ -346,6 +388,16 @@ impl CommitError {
         match self {
             CommitError::AppendFlush(b) => b.is_conflict(),
             CommitError::PartialCommit { cause, .. } => cause.is_conflict(),
+        }
+    }
+
+    /// True when the commit was refused because another writer took the
+    /// writer's fence scope over. On `PartialCommit` this reports the cause
+    /// of the stop.
+    pub(crate) fn is_fenced(&self) -> bool {
+        match self {
+            CommitError::AppendFlush(b) => b.is_fenced(),
+            CommitError::PartialCommit { cause, .. } => cause.is_fenced(),
         }
     }
 
