@@ -45,9 +45,10 @@
 //!
 //! What bounds those batches is a process-wide limit on SQL (`resident`): a
 //! running statement is refused once the process's anonymous resident memory
-//! passes it, unless letting go of decoded columns, or of what a statement
-//! stopped lately left behind, brings it back under; a new one first gives
-//! back what no statement uses.
+//! passes it, unless letting go of what is kept between queries (`kept`), or
+//! of what a statement stopped lately left behind, brings it back under, or a
+//! larger statement accounts for the excess (`statement`); a new one first
+//! gives back what no statement uses.
 //! It reads the process, not the reservations, so it sees every
 //! batch whichever operator allocated it. The limit is 90% of the process's
 //! cgroup memory limit, or `memory.process_limit_bytes` in config; with
@@ -127,13 +128,17 @@ use tokio::{
 };
 
 mod datafusion_pool;
+mod kept;
 mod resident;
+mod statement;
 
 pub(crate) use datafusion_pool::{SqlSpill, budgeted_session_context};
+pub(crate) use kept::{KeptMemory, kept_covers, register_kept, release_kept};
 pub(crate) use resident::{
-    over_process_limit, process_limit, process_limit_exceeded, process_over_limit,
-    recent_anon_rss_bytes, recent_anon_rss_reading, statement_stopped, stopped_lately,
+    let_go_since, over_process_limit, process_limit, process_limit_exceeded, process_over_limit,
+    recent_anon_rss_bytes, recent_anon_rss_reading, stopped_lately, tolerance,
 };
+pub(crate) use statement::{StatementMemory, metered};
 
 test_visible! {
     /// Replace this process's SQL memory limit — resolved from config or the

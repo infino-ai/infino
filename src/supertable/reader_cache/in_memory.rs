@@ -39,7 +39,7 @@ use super::{
     kept_lazy::{KEPT_LAZY_MAX_BYTES, KeptLazyReaders},
 };
 use crate::{
-    memory::ConnectionMemoryBudget,
+    memory::{ConnectionMemoryBudget, register_kept},
     superfile::{
         SuperfileReader,
         fts::reader::kept_ranges::{KEPT_RANGES_MAX_BYTES, KeptRanges, KeptRangesHandle},
@@ -92,10 +92,14 @@ pub struct InMemoryReaderCache {
 impl InMemoryReaderCache {
     /// Empty store.
     pub fn new() -> Self {
+        let kept_lazy = Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES));
+        let kept_ranges = Arc::new(KeptRanges::new(KEPT_RANGES_MAX_BYTES));
+        register_kept(&kept_lazy);
+        register_kept(&kept_ranges);
         Self {
             inner: RwLock::new(HashMap::new()),
-            kept_lazy: Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES)),
-            kept_ranges: Arc::new(KeptRanges::new(KEPT_RANGES_MAX_BYTES)),
+            kept_lazy,
+            kept_ranges,
         }
     }
 
