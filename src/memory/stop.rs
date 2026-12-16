@@ -3,9 +3,9 @@
 
 //! A statement's stop: raised once the process memory limit refuses the statement, or once the
 //! statement is dropped before it finishes (a cancel). Dropping a statement aborts its tasks only
-//! at their next await, so the statistics work it started inside a poll (a scan derive decoding a
-//! part's groups, a warm-up under `block_in_place`) would otherwise run to its end after the error
-//! has returned. That work reads the stop between groups and ends there instead.
+//! at their next await, so a scan derive it started inside a poll would otherwise decode a part's
+//! groups to the end after the error has returned. The scan derive reads the stop between groups
+//! and ends there instead. Other statistics work, such as the warm-ups, is not handed a stop.
 //!
 //! The stop belongs to one statement and is never raised for any other. Work shared across
 //! statements or meant to outlive one (a part load, a cache fill, a table open) is never handed a

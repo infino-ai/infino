@@ -368,7 +368,11 @@ pub(crate) fn over_process_limit(anon: u64, limit: u64) -> DataFusionError {
 mod tests {
     use std::{
         cell::Cell,
-        sync::{Barrier, atomic::AtomicUsize, mpsc},
+        sync::{
+            Barrier,
+            atomic::{AtomicBool, AtomicUsize},
+            mpsc,
+        },
     };
 
     use tokio::{
@@ -572,7 +576,7 @@ mod tests {
     }
 
     /// Starts over the limit at once share one hand-back: the first runs it, the others wait for
-    /// it and only read again.
+    /// it and only read again, so every start reads the process after it.
     #[test]
     fn starts_over_the_limit_at_once_share_one_hand_back() {
         let runtime = Builder::new_multi_thread()
@@ -581,22 +585,25 @@ mod tests {
             .expect("runtime");
         let hand_back = Arc::new(HandBack::new(NEVER_AGAIN));
         let purges = Arc::new(AtomicUsize::new(0));
+        let handed_back = Arc::new(AtomicBool::new(false));
         let together = Arc::new(AsyncBarrier::new(RACERS));
         let starts: Vec<_> = (0..RACERS)
             .map(|_| {
-                let (hand_back, purges, together) = (
+                let (hand_back, purges, handed_back, together) = (
                     Arc::clone(&hand_back),
                     Arc::clone(&purges),
+                    Arc::clone(&handed_back),
                     Arc::clone(&together),
                 );
                 runtime.spawn(async move {
                     together.wait().await;
                     hand_back
                         .over_after(
-                            || Some(OVER),
+                            || (!handed_back.load(Ordering::Acquire)).then_some(OVER),
                             || {
                                 purges.fetch_add(1, Ordering::AcqRel);
                                 thread::sleep(HAND_BACK_TAKES);
+                                handed_back.store(true, Ordering::Release);
                             },
                         )
                         .await
@@ -604,7 +611,11 @@ mod tests {
             })
             .collect();
         for start in starts {
-            assert_eq!(runtime.block_on(start).expect("start"), Some(OVER));
+            assert_eq!(
+                runtime.block_on(start).expect("start"),
+                None,
+                "every start reads after the hand-back"
+            );
         }
         assert_eq!(
             purges.load(Ordering::Acquire),
