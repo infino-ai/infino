@@ -22,6 +22,8 @@
 //! runtime timer: a statement's CPU-bound partitions can hold every runtime
 //! worker for a whole batch, and a timer needs a free worker to fire.
 
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::{
     future::pending,
     sync::{
@@ -33,18 +35,36 @@ use std::{
 };
 
 use datafusion::error::DataFusionError;
-use tokio::sync::watch;
+use tokio::{
+    runtime::{Handle, RuntimeFlavor},
+    sync::{Mutex as AsyncMutex, watch},
+    task::block_in_place,
+};
 use tracing::{info, warn};
 
+#[cfg(feature = "test-helpers")]
+use crate::test_helpers::hand_back_probe;
 use crate::{
     config,
-    runtime_metrics::rss::{cgroup_memory_limit_bytes, status_anon_rss_bytes},
+    runtime_metrics::rss::{cgroup_memory_limit_bytes, purge_allocator, status_anon_rss_bytes},
 };
 
 /// How often the sampler reads the process's anonymous memory while a
 /// statement is watching. Growth that lasts longer than this is seen; a
 /// shorter spike may not be.
 const SAMPLE_EVERY: Duration = Duration::from_millis(100);
+
+/// How often a statement that starts over the limit hands back the memory the allocator holds
+/// freed before it reads the process again. The first such start in this window does; the others
+/// only read again, so a burst of starts over the limit costs one hand-back.
+const HAND_BACK_EVERY: Duration = SAMPLE_EVERY;
+
+/// The hand-back every statement that starts over the limit shares.
+static HAND_BACK: HandBack = HandBack::new(HAND_BACK_EVERY);
+
+/// Whether a start over the limit hands back first: only where [`purge_allocator`] collects
+/// mimalloc's heaps. Elsewhere the start reads the process once.
+const HANDS_BACK: bool = cfg!(all(not(miri), feature = "mimalloc"));
 
 /// The sampler thread's name, as a stack dump shows it.
 const SAMPLER_THREAD_NAME: &str = "infino-rss-sampler";
@@ -237,9 +257,85 @@ pub(crate) fn process_over_limit(limit: u64) -> Option<u64> {
     status_anon_rss_bytes().filter(|&anon| anon > limit)
 }
 
+/// [`process_over_limit`], read again after handing back the memory the allocator holds freed.
+///
+/// Memory a statement frees goes back to the allocator, which returns it to the OS only later, once
+/// some thread allocates or collects again. With no statement running none may, and the next start
+/// would be refused for memory no statement holds. A purge takes milliseconds, and runs only when
+/// the process reads over the limit.
+pub(crate) async fn process_over_limit_after_hand_back(limit: u64) -> Option<u64> {
+    if !HANDS_BACK {
+        return process_over_limit(limit);
+    }
+    HAND_BACK
+        .over_after(
+            || process_over_limit(limit),
+            || off_the_worker(purge_allocator),
+        )
+        .await
+}
+
+/// Runs `work`, which blocks: a purge after a refusal can take tens of milliseconds. On a
+/// multi-thread runtime the runtime is told the worker blocks, so its other tasks move to the
+/// worker's siblings; anywhere else (no runtime, or a current-thread one) it runs in place.
+fn off_the_worker<T>(work: impl FnOnce() -> T) -> T {
+    match Handle::try_current() {
+        Ok(handle) if matches!(handle.runtime_flavor(), RuntimeFlavor::MultiThread) => {
+            block_in_place(work)
+        }
+        _ => work(),
+    }
+}
+
+/// One hand-back at a time, and at most one per `every`.
+struct HandBack {
+    /// When the last hand-back ran, held while one runs.
+    last: AsyncMutex<Option<Instant>>,
+    every: Duration,
+    /// Starts that reached the hand-back.
+    #[cfg(test)]
+    entered: AtomicUsize,
+}
+
+impl HandBack {
+    const fn new(every: Duration) -> Self {
+        Self {
+            last: AsyncMutex::const_new(None),
+            every,
+            #[cfg(test)]
+            entered: AtomicUsize::new(0),
+        }
+    }
+
+    /// `over`'s reading of a process over its limit, if it is still over after `purge` hands back
+    /// what the allocator holds freed. One caller purges at a time, at most once per `every`: the
+    /// others wait for it, then read again.
+    async fn over_after(
+        &self,
+        over: impl Fn() -> Option<u64>,
+        purge: impl FnOnce(),
+    ) -> Option<u64> {
+        over()?;
+        #[cfg(test)]
+        self.entered.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut last = self.last.lock().await;
+            if last.is_none_or(|at| at.elapsed() >= self.every) {
+                #[cfg(feature = "test-helpers")]
+                let started = Instant::now();
+                purge();
+                #[cfg(feature = "test-helpers")]
+                hand_back_probe::record(started.elapsed());
+                *last = Some(Instant::now());
+            }
+        }
+        over()
+    }
+}
+
 /// Resolves with the process's anonymous resident bytes once a sample passes
-/// `limit`, and never otherwise. The caller checks the process once before it
-/// starts ([`process_over_limit`]); this follows the sampler from there. Where
+/// `limit`, and never otherwise. The caller checks the process before it
+/// starts ([`process_over_limit_after_hand_back`]); this follows the sampler from there. Where
 /// the reading is unavailable (not Linux) it never resolves.
 pub(crate) async fn process_limit_exceeded(limit: u64) -> u64 {
     let Some(sampler) = sampler() else {
@@ -272,10 +368,14 @@ pub(crate) fn over_process_limit(anon: u64, limit: u64) -> DataFusionError {
 mod tests {
     use std::{
         cell::Cell,
-        sync::{Barrier, atomic::AtomicUsize},
+        sync::{Barrier, atomic::AtomicUsize, mpsc},
     };
 
-    use tokio::{runtime::Runtime, time::timeout};
+    use tokio::{
+        runtime::{Builder, Runtime},
+        sync::Barrier as AsyncBarrier,
+        time::timeout,
+    };
 
     use super::*;
 
@@ -424,5 +524,129 @@ mod tests {
             over_process_limit(2, 1),
             DataFusionError::ResourcesExhausted(msg) if msg.contains("process memory limit")
         ));
+    }
+
+    /// Over the limit at any reading.
+    const OVER: u64 = 1 << 33;
+    /// How long a test hand-back takes: long enough that starts racing it would each run their
+    /// own without the lock.
+    const HAND_BACK_TAKES: Duration = Duration::from_millis(50);
+    /// A window no test outlives.
+    const NEVER_AGAIN: Duration = Duration::from_secs(3600);
+    /// How long a hand-back waits for the task beside it: far longer than a spawned task takes to
+    /// run on a free worker.
+    const BESIDE_WAITS: Duration = Duration::from_secs(5);
+
+    /// A start over the limit hands back what the allocator holds freed before it is refused: it
+    /// goes ahead once the process reads under the limit again, and is refused only if it still
+    /// reads over. Under the limit, nothing is handed back.
+    #[tokio::test]
+    async fn a_start_over_the_limit_is_refused_only_if_a_hand_back_leaves_it_over() {
+        for (freed, refused) in [(true, None), (false, Some(OVER))] {
+            let purges = Cell::new(0);
+            let over = || (!freed || purges.get() == 0).then_some(OVER);
+            let read = HandBack::new(Duration::ZERO)
+                .over_after(over, || purges.set(purges.get() + 1))
+                .await;
+            assert_eq!(read, refused, "freed: {freed}");
+            assert_eq!(purges.get(), 1, "one hand-back before the start is refused");
+        }
+    }
+
+    /// A start under the limit goes ahead without reaching the hand-back at all: no purge, and
+    /// no wait on one in flight.
+    #[tokio::test]
+    async fn a_start_under_the_limit_never_reaches_the_hand_back() {
+        let hand_back = HandBack::new(Duration::ZERO);
+        let purges = Cell::new(0);
+        let read = hand_back
+            .over_after(|| None, || purges.set(purges.get() + 1))
+            .await;
+        assert_eq!(read, None, "the start goes ahead");
+        assert_eq!(
+            hand_back.entered.load(Ordering::Acquire),
+            0,
+            "an under-limit start never reaches the hand-back"
+        );
+        assert_eq!(purges.get(), 0, "and hands nothing back");
+    }
+
+    /// Starts over the limit at once share one hand-back: the first runs it, the others wait for
+    /// it and only read again.
+    #[test]
+    fn starts_over_the_limit_at_once_share_one_hand_back() {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(RACERS)
+            .build()
+            .expect("runtime");
+        let hand_back = Arc::new(HandBack::new(NEVER_AGAIN));
+        let purges = Arc::new(AtomicUsize::new(0));
+        let together = Arc::new(AsyncBarrier::new(RACERS));
+        let starts: Vec<_> = (0..RACERS)
+            .map(|_| {
+                let (hand_back, purges, together) = (
+                    Arc::clone(&hand_back),
+                    Arc::clone(&purges),
+                    Arc::clone(&together),
+                );
+                runtime.spawn(async move {
+                    together.wait().await;
+                    hand_back
+                        .over_after(
+                            || Some(OVER),
+                            || {
+                                purges.fetch_add(1, Ordering::AcqRel);
+                                thread::sleep(HAND_BACK_TAKES);
+                            },
+                        )
+                        .await
+                })
+            })
+            .collect();
+        for start in starts {
+            assert_eq!(runtime.block_on(start).expect("start"), Some(OVER));
+        }
+        assert_eq!(
+            purges.load(Ordering::Acquire),
+            1,
+            "one hand-back for them all"
+        );
+    }
+
+    /// A hand-back on a runtime worker leaves the worker's other tasks running: with one worker,
+    /// a task spawned beside it still runs while the hand-back waits on it.
+    #[test]
+    fn a_hand_back_on_a_worker_lets_its_other_tasks_run() {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("runtime");
+        let handing_back = runtime.spawn(async {
+            off_the_worker(|| {
+                let (ran, beside_ran) = mpsc::channel();
+                drop(Handle::current().spawn(async move { ran.send(()) }));
+                beside_ran.recv_timeout(BESIDE_WAITS).is_ok()
+            })
+        });
+        assert!(
+            runtime.block_on(handing_back).expect("hand-back"),
+            "the task beside the hand-back ran while it waited"
+        );
+    }
+
+    /// Under a limit the process stays over, a start hands back at most once per window: one
+    /// inside it only reads again.
+    #[tokio::test]
+    async fn a_start_inside_the_window_reads_again_without_a_hand_back() {
+        for (every, hand_backs) in [(NEVER_AGAIN, 1), (Duration::ZERO, 2)] {
+            let hand_back = HandBack::new(every);
+            let purges = Cell::new(0);
+            for _ in 0..2 {
+                hand_back
+                    .over_after(|| Some(OVER), || purges.set(purges.get() + 1))
+                    .await;
+            }
+            assert_eq!(purges.get(), hand_backs, "window {every:?}");
+        }
     }
 }

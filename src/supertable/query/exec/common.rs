@@ -80,7 +80,8 @@ use crate::{
     error::{capped_column_list, closest_name},
     memory::{
         ConnectionMemoryBudget, over_process_limit, process_limit, process_limit_exceeded,
-        process_over_limit,
+        process_over_limit_after_hand_back,
+        stop::{RaiseOnDrop, StatementStop, stopping},
     },
     runtime_bridge::{run_on_pool, run_on_pool_unless_blocking},
     runtime_metrics::{
@@ -392,22 +393,41 @@ pub(crate) async fn collect_plan_metered(
 ///    partition tasks and the search fan-out while executing). Work already inside a poll finishes
 ///    that poll first.
 ///  - `biased`: a reading over the limit wins even if the result lands in the same wakeup.
-pub(crate) async fn run_within_process_limit<T: Send + 'static>(
+///
+/// The statement runs with a stop of its own (see [`StatementStop`]), raised unless it succeeds:
+/// when it is refused, fails, panics or is dropped before it finishes, with a limit or without.
+/// The statistics work it started inside a poll then ends at its next group instead of running on
+/// for a result no one reads.
+pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'static>(
     collector: Option<Arc<OpStatsCollector>>,
-    statement: impl Future<Output = T> + Send + 'static,
-) -> DfResult<T> {
-    let Some(limit) = process_limit() else {
-        return Ok(statement.await);
+    statement: impl Future<Output = Result<T, E>> + Send + 'static,
+) -> DfResult<Result<T, E>> {
+    let stop = StatementStop::new();
+    let unfinished = RaiseOnDrop::new(&stop);
+    let statement = stopping(Some(stop), statement);
+    let finished = match process_limit() {
+        None => Ok(statement.await),
+        Some(limit) => {
+            if let Some(anon) = process_over_limit_after_hand_back(limit).await {
+                return Err(over_process_limit(anon, limit));
+            }
+            let running =
+                SpawnedTask::spawn(attached_to_future(collector, statement.in_current_span()));
+            tokio::select! {
+                biased;
+                anon = process_limit_exceeded(limit) => return Err(over_process_limit(anon, limit)),
+                joined = running => {
+                    joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join)))
+                }
+            }
+        }
     };
-    if let Some(anon) = process_over_limit(limit) {
-        return Err(over_process_limit(anon, limit));
+    // A failure or a panic leaves the stop raised: what the statement started has no one left to
+    // answer.
+    if matches!(finished, Ok(Ok(_))) {
+        unfinished.disarm();
     }
-    let running = SpawnedTask::spawn(attached_to_future(collector, statement.in_current_span()));
-    tokio::select! {
-        biased;
-        anon = process_limit_exceeded(limit) => Err(over_process_limit(anon, limit)),
-        joined = running => joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join))),
-    }
+    finished
 }
 
 /// Fold DataFusion's row instrumentation into the per-query stats after a
@@ -2969,6 +2989,7 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use datafusion::prelude::{col, lit};
+    use futures::future::pending;
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory, path::Path as ObjPath};
     use parquet::{
         arrow::{ArrowSchemaConverter, ArrowWriter},
@@ -2981,9 +3002,11 @@ mod tests {
     };
     use rayon::ThreadPoolBuilder;
     use tempfile::TempDir;
+    use tokio::sync::oneshot;
 
     use super::*;
     use crate::{
+        memory::stop::current as current_stop,
         runtime_bridge::shared_io_runtime,
         storage::{LocalFsStorageProvider, StorageProvider},
         superfile::{
@@ -5379,5 +5402,47 @@ mod tests {
 
         let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(rows, 0);
+    }
+
+    /// A statement runs with a stop of its own. Dropped before it finishes (a cancel) or failed,
+    /// it raises the stop, so the statistics work it started ends at its next group; one that
+    /// succeeds leaves it down.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_or_failed_statement_raises_its_stop_and_a_finished_one_does_not() {
+        let (sent, seen) = oneshot::channel();
+        let running = tokio::spawn(run_within_process_limit(None, async move {
+            let _ = sent.send(current_stop());
+            pending::<Result<(), ()>>().await
+        }));
+        let parked = seen
+            .await
+            .expect("the statement started")
+            .expect("a statement runs with a stop");
+        assert!(!parked.is_raised(), "running, not stopped");
+        running.abort();
+        assert!(
+            running.await.expect_err("dropped").is_cancelled(),
+            "the statement was dropped before it finished"
+        );
+        assert!(parked.is_raised(), "a dropped statement raises its stop");
+
+        for (succeeds, stopped, says) in [
+            (true, false, "a statement that succeeds stops nothing"),
+            (false, true, "a failed statement raises its stop"),
+        ] {
+            let (sent, seen) = oneshot::channel();
+            let ran = run_within_process_limit(None, async move {
+                let _ = sent.send(current_stop());
+                if succeeds { Ok(()) } else { Err(()) }
+            })
+            .await
+            .expect("the statement runs");
+            assert_eq!(ran.is_ok(), succeeds, "the statement's own result");
+            let stop = seen
+                .await
+                .expect("the statement ran")
+                .expect("a statement runs with a stop");
+            assert_eq!(stop.is_raised(), stopped, "{says}");
+        }
     }
 }

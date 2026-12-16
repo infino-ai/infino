@@ -96,6 +96,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::{
+    memory::stop::{StatementStop, Stopped},
     runtime_bridge::bridge_sync_to_async_send,
     storage::StorageProvider,
     supertable::{
@@ -1411,6 +1412,23 @@ struct GroupCells {
 #[must_use = "the groups not kept are freed as soon as this drops"]
 pub(crate) struct HeldGroups(Vec<Arc<Group>>);
 
+/// What ends a read-and-decode of groups early, checked before the read and between groups: the
+/// load's own flag, raised by its owner or by the load itself once it stops warming (a healthy end,
+/// whose groups are read on first use instead), and the stop of the statement it reads for. Only
+/// the statement's stop makes the result [`Stopped`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DecodeStop<'a> {
+    pub(crate) load: Option<&'a AtomicBool>,
+    pub(crate) statement: Option<&'a StatementStop>,
+}
+
+impl DecodeStop<'_> {
+    fn raised(&self) -> bool {
+        self.load.is_some_and(|load| load.load(Ordering::Acquire))
+            || self.statement.is_some_and(StatementStop::is_raised)
+    }
+}
+
 impl HeldGroups {
     /// Hold `other`'s groups too.
     pub(crate) fn extend(&mut self, mut other: HeldGroups) {
@@ -1911,8 +1929,31 @@ impl SummariesSection {
     /// ([`warm_section_groups`](super::warm_section_groups)). A group that
     /// cannot be read is not held, and reads as it would on first use.
     pub(crate) fn hold_groups_of(&self, columns: &[FieldId]) -> HeldGroups {
+        self.hold_groups_until(columns, DecodeStop::default())
+    }
+
+    /// [`Self::hold_groups_of`] for a statement: once its `stop` is raised it reads and decodes
+    /// no further group and returns [`Stopped`], holding none, so its caller reads no statistics
+    /// of the section after it (each read would decode the group on first use).
+    pub(crate) fn hold_groups_for(
+        &self,
+        columns: &[FieldId],
+        stop: Option<&StatementStop>,
+    ) -> Result<HeldGroups, Stopped> {
+        let held = self.hold_groups_until(
+            columns,
+            DecodeStop {
+                load: None,
+                statement: stop,
+            },
+        );
+        stop.map_or(Ok(()), StatementStop::check)?;
+        Ok(held)
+    }
+
+    fn hold_groups_until(&self, columns: &[FieldId], stop: DecodeStop<'_>) -> HeldGroups {
         HeldGroups(
-            self.hold_group_indices(self.unkept_groups_of(columns).collect(), columns, None)
+            self.hold_group_indices(self.unkept_groups_of(columns).collect(), columns, stop)
                 .into_iter()
                 .map(|(_, group)| group)
                 .collect(),
@@ -1927,7 +1968,10 @@ impl SummariesSection {
         drop(self.hold_group_indices(
             self.unkept_groups_of(columns).collect(),
             columns,
-            Some(stop),
+            DecodeStop {
+                load: Some(stop),
+                statement: None,
+            },
         ));
         self.groups_kept_of(columns)
     }
@@ -2034,7 +2078,7 @@ impl SummariesSection {
         &self,
         mut indices: Vec<usize>,
         wanted: &[FieldId],
-        stop: Option<&AtomicBool>,
+        stop: DecodeStop<'_>,
     ) -> Vec<(usize, Arc<Group>)> {
         indices.sort_unstable();
         indices.dedup();
@@ -2069,7 +2113,7 @@ impl SummariesSection {
         &self,
         mut indices: Vec<usize>,
         wanted: &[FieldId],
-        stop: Option<&AtomicBool>,
+        stop: DecodeStop<'_>,
     ) -> Vec<(usize, Arc<Group>)> {
         let mut decoded = Vec::with_capacity(indices.len());
         if indices.is_empty() {
@@ -2097,14 +2141,13 @@ impl SummariesSection {
         if indices.is_empty() {
             return decoded;
         }
-        let stopped = || stop.is_some_and(|stop| stop.load(Ordering::Acquire));
-        if stopped() {
+        if stop.raised() {
             return decoded;
         }
         let source = self.source.load_full();
         let results = source.read_batch(&self.groups, &indices);
         for (index, result) in indices.into_iter().zip(results) {
-            if stopped() {
+            if stop.raised() {
                 break;
             }
             decoded.extend(
@@ -2146,7 +2189,8 @@ impl SummariesSection {
                 .verified(&self.groups)
                 .then(HeldGroups::default);
         }
-        let held = self.hold_group_indices((0..self.groups.len()).collect(), &[], None);
+        let held =
+            self.hold_group_indices((0..self.groups.len()).collect(), &[], DecodeStop::default());
         (held.len() == self.groups.len())
             .then(|| HeldGroups(held.into_iter().map(|(_, group)| group).collect()))
     }
@@ -4461,6 +4505,45 @@ mod tests {
         assert_eq!(section.group_decodes(), decodes * 2, "each read decodes");
         assert_reads_as_written(&section, &whole, &owned);
         assert_eq!(section.kept_groups(), 0);
+    }
+
+    /// A statement refused or cancelled before its hold reads: the hold reads and decodes no group
+    /// and returns `Stopped`, not an empty hold a caller could take for one with no statistics,
+    /// and it marks no group unreadable, so the next statement reads every group as written.
+    #[tokio::test]
+    async fn a_stopped_statement_holds_no_group_and_leaves_them_readable() {
+        let (owned, bytes) = two_superfiles_section();
+        let whole = SummariesSection::parse(Bytes::from(bytes.clone())).expect("parse");
+        let every_column = [AMOUNT, KIND, FLAG, RATIO, EMPTY, ONLY_SECOND];
+        let budget = test_budget(1);
+        budget.set_past_group_line(true);
+        let (_cache, section) = budgeted_section(&bytes, budget).await;
+        let decodes = section.group_decodes();
+
+        let stopped = StatementStop::new();
+        stopped.raise();
+        assert_eq!(
+            section.hold_groups_for(&every_column, Some(&stopped)).err(),
+            Some(Stopped),
+            "a stopped statement's hold is the stop, not an empty hold"
+        );
+        assert_eq!(
+            section.group_decodes(),
+            decodes,
+            "a stopped statement decodes no group"
+        );
+        assert!(
+            !section.has_unreadable_group(),
+            "a stop is not a failed read"
+        );
+
+        let running = StatementStop::new();
+        let held = section
+            .hold_groups_for(&every_column, Some(&running))
+            .expect("a statement still running holds its groups");
+        assert_eq!(section.kept_groups(), whole.groups.len(), "held, passing");
+        drop(held);
+        assert_reads_as_written(&section, &whole, &owned);
     }
 
     /// Between two memory readings, what was kept since the reading counts on top of it: keeps

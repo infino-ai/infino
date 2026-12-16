@@ -73,6 +73,30 @@ pub mod admit_trace {
     }
 }
 
+/// How long each hand-back a statement starting over the process memory limit ran took, for the
+/// benches to report. Drain between runs.
+pub mod hand_back_probe {
+    use std::{
+        mem,
+        sync::{Mutex, PoisonError},
+        time::Duration,
+    };
+
+    static TOOK: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
+
+    /// One hand-back's duration.
+    pub fn record(took: Duration) {
+        TOOK.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(took);
+    }
+
+    /// The durations recorded since the last drain, oldest first.
+    pub fn drain() -> Vec<Duration> {
+        mem::take(&mut *TOOK.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 pub mod served_shortlist_probe {
     use std::sync::Mutex;
 

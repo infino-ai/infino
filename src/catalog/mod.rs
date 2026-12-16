@@ -138,7 +138,10 @@ use crate::{
     InfinoError,
     config::{self, Config, DEFAULT_CONNECTION_BUDGET_BYTES},
     error::{datafusion_error, datafusion_planning_error},
-    memory::{ConnectionMemoryBudget, SqlSpill},
+    memory::{
+        ConnectionMemoryBudget, SqlSpill,
+        stop::{current as current_stop, stopping},
+    },
     runtime_bridge::{bridge_on_runtime, bridge_sync_to_async, carry_span, shared_io_runtime},
     runtime_metrics::{
         io::{UsageMeter, UsageSnapshot},
@@ -1714,14 +1717,13 @@ impl Connection {
             }
             .instrument(detail_span!("sql.plan"))
             .in_current_span();
-            // A `SpawnedTask` aborts the task when dropped, so a cancel stops the file opens
-            // planning is making instead of leaving them to run on, detached. The task carries the
-            // query's collector, as the prune counts the superfiles it weighed into it.
-            let planning = op_stats::attached_to_future(op_stats.clone(), planning);
-            let (task_ctx, plan) = SpawnedTask::spawn(planning).await.map_err(|join| {
-                // A panic while planning is the engine's fault, never the query's.
-                InfinoError::Backend(format!("planning task failed: {join}"))
-            })??;
+            let (task_ctx, plan) =
+                spawn_planning(op_stats.clone(), planning)
+                    .await
+                    .map_err(|join| {
+                        // A panic while planning is the engine's fault, never the query's.
+                        InfinoError::Backend(format!("planning task failed: {join}"))
+                    })??;
             // The shared meter-collect-harvest step: the root wrapper
             // meters the whole plan (aggregation, sort and join work sits
             // above the scan and is this query's CPU too), the scan
@@ -3027,6 +3029,20 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Plan a statement on a task of its own. A `SpawnedTask` aborts the task when dropped, so a cancel
+/// stops the file opens planning is making instead of leaving them to run on, detached. The task
+/// carries the query's collector, as the prune counts the superfiles it weighed into it, and the
+/// statement's stop, which the scan opens planning starts take with them.
+fn spawn_planning<T: Send + 'static>(
+    op_stats: Option<Arc<OpStatsCollector>>,
+    planning: impl Future<Output = T> + Send + 'static,
+) -> SpawnedTask<T> {
+    SpawnedTask::spawn(stopping(
+        current_stop(),
+        op_stats::attached_to_future(op_stats, planning),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -3069,6 +3085,7 @@ mod tests {
         Analyzer, Bm25FieldsOptions, Bm25SearchOptions, BoolMode, CompactionSettings, Consistency,
         FieldClause, FieldPatch, Metric, OptimizeOptions, SchemaPatch, Stemmer, Stopwords,
         catalog::manifest::CATALOG_PATH,
+        memory::stop::StatementStop,
         runtime_metrics::{io::UriClass, op_stats::with_op_stats},
         superfile::fts::{fuzzy_term::MAX_EXPANSIONS, tokenize::MAX_TOKEN_CHARS},
         supertable::{
@@ -3080,7 +3097,7 @@ mod tests {
             },
             options::default_id_column,
             query::{
-                provider::TABLE_NAME,
+                provider::{TABLE_NAME, derive_stops},
                 sql::{
                     STATEMENT_PLAN_MAX_BYTES, sql_session_context, statement_bytes,
                     value_count_schema,
@@ -14148,6 +14165,62 @@ storage:
             "SHOW TABLES",
         ] {
             assert_eq!(named(sql), None, "{sql}");
+        }
+    }
+
+    /// The task a statement plans on carries the statement's stop, so the scan opens planning
+    /// starts end with the statement when it is refused or cancelled.
+    #[tokio::test]
+    async fn planning_carries_the_statements_stop() {
+        let stop = StatementStop::new();
+        let seen = stopping(Some(Arc::clone(&stop)), async {
+            spawn_planning(None, async { current_stop() })
+                .await
+                .expect("planned")
+        })
+        .await
+        .expect("the planning task carries the statement's stop");
+        assert!(Arc::ptr_eq(&seen, &stop), "the statement's own stop");
+    }
+
+    /// Every scan footer a statement derives runs with the statement's stop, through a connection
+    /// and through a table's own reader. A task between the statement and its scan opens that did
+    /// not carry the stop would leave those derives running on after a refusal.
+    #[test]
+    fn every_scan_footer_a_statement_derives_carries_its_stop() {
+        let conn = connect("memory://").expect("connect");
+        for (name, by_reader) in [("by_connection", false), ("by_reader", true)] {
+            create_fares(&conn, name);
+            let reader = conn
+                .open_table(name)
+                .expect("open")
+                .local_handle()
+                .reader()
+                .expect("reader");
+            let superfiles: Vec<_> = reader
+                .manifest()
+                .get_all_superfiles()
+                .iter()
+                .map(|entry| entry.superfile_id)
+                .collect();
+            derive_stops::watch(superfiles.iter().copied());
+            if by_reader {
+                reader
+                    .query_sql("SELECT title FROM supertable WHERE fare > 1.0")
+                    .expect("reader sql");
+            } else {
+                conn.query_sql(&format!("SELECT title FROM {name} WHERE fare > 1.0"))
+                    .expect("sql");
+            }
+            let (with_stop, without) = derive_stops::of(&superfiles);
+            assert!(
+                with_stop + without > 0,
+                "{name}: the statement derives its files' scan footers"
+            );
+            assert_eq!(
+                without, 0,
+                "{name}: every derive carries the statement's stop"
+            );
         }
     }
 }
