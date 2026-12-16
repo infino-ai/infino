@@ -11,6 +11,7 @@ mod count;
 mod cursor;
 mod expand;
 mod filter;
+pub(crate) mod kept_ranges;
 mod metadata;
 mod options;
 #[cfg(test)]

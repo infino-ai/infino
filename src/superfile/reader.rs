@@ -84,7 +84,7 @@ use crate::{
             reader::{
                 self as fts_reader, BoolMode, ClauseLists, ContainsRows, FetchedTermMemo,
                 FtsReader, MatchWork, OrCursorSet, PreparedClauses, QueryDict, ScoringView,
-                TermPattern,
+                TermPattern, kept_ranges::KeptRangesHandle,
             },
             tokenize::{Phrase, Tokenizer},
             word_pattern::WordPattern,
@@ -1295,6 +1295,14 @@ impl SuperfileReader {
         }
     }
 
+    /// Keep the postings and positions this file's full-text reads fetch in
+    /// `kept`, its table's kept ranges, and serve later reads from there.
+    pub(crate) fn keep_ranges_in(&self, kept: KeptRangesHandle) {
+        if let Some(fts) = &self.fts {
+            fts.keep_ranges_in(kept);
+        }
+    }
+
     /// The file's footer metadata: the parse made at open, or the
     /// page-indexed one once something has loaded it. The SQL scan path
     /// serves row-group counts and DataFusion's parquet opener from this
@@ -2136,6 +2144,36 @@ impl SuperfileReader {
         .map_err(|_| ReadError::TaskDropped("range index rows"))?
         .map_err(ReadError::Malformed)?;
         Ok(Some(rows))
+    }
+
+    /// How many bytes of the range index over `field` each `(lo, hi)` key interval's rows lie in:
+    /// what [`Self::range_rows`] would read for it. From the index's directory alone, read once
+    /// and kept, so asking costs no read the rows would not. `None` when the superfile does not
+    /// range-index the column with keys of `data_type`.
+    pub(crate) async fn range_block_bytes(
+        &self,
+        field: FieldId,
+        data_type: &DataType,
+        intervals: &[(u64, u64)],
+    ) -> Result<Option<Vec<usize>>, ReadError> {
+        let Some((directory, field_id)) = self.range_column(field, data_type).await? else {
+            return Ok(None);
+        };
+        if self.range_region.is_none() {
+            return Ok(None);
+        }
+        let Some(column) = directory.column(field_id) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            intervals
+                .iter()
+                .map(|&(lo, hi)| {
+                    let span = column.span_of(column.blocks_in(lo, hi));
+                    usize::try_from(span.end.saturating_sub(span.start)).unwrap_or(usize::MAX)
+                })
+                .collect(),
+        ))
     }
 
     /// The `k` rows whose keys lie lowest (or, with `descending`,

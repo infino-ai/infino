@@ -127,7 +127,7 @@ use crate::{
             range_counts::RangeBucket,
             skip::{ColumnTypeGuard, file_lacks_column},
             sql::term_counts_batch,
-            time_buckets::{TIME_BUCKET, TIME_BUCKET_COUNT, TimeBuckets, Truncation},
+            time_buckets::{Spanned, TIME_BUCKET, TIME_BUCKET_COUNT, TimeBuckets, Truncation},
             value_count_carry::{counts_of, counts_without, take_off},
         },
         schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
@@ -2073,7 +2073,7 @@ fn rewrite_time_bucket_count(aggregate: &Aggregate) -> DfResult<Option<LogicalPl
         .get(&column.name)
         .is_some_and(|(id, data_type)| *id == field_id && data_type == field.data_type());
     let mut counted: HashMap<Uuid, i64> = HashMap::new();
-    let mut spanned: HashMap<Uuid, Vec<i64>> = HashMap::new();
+    let mut spanned: HashMap<Uuid, Spanned> = HashMap::new();
     let mut scanned: HashSet<Uuid> = HashSet::new();
     // A part's statistics groups at a time (see `SectionWalkHold`).
     let mut walk = SectionWalkHold::default();
@@ -2081,11 +2081,11 @@ fn rewrite_time_bucket_count(aggregate: &Aggregate) -> DfResult<Option<LogicalPl
         walk.enter(entry, &[field_id]);
         if let Some(bucket) = truncation.single_bucket(entry, field_id) {
             counted.insert(entry.superfile_id, bucket);
-        } else if let Some(buckets) = range_indexed
+        } else if let Some(spans) = range_indexed
             .then(|| truncation.spans(entry, field_id))
             .flatten()
         {
-            spanned.insert(entry.superfile_id, buckets);
+            spanned.insert(entry.superfile_id, spans);
         } else {
             scanned.insert(entry.superfile_id);
         }

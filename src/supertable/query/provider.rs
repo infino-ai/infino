@@ -2849,10 +2849,33 @@ impl SupertableProvider {
         batch_size: usize,
         in_rows: bool,
     ) -> DfResult<(Arc<SuperfileReader>, Selected)> {
-        let reader = match plan.opened.get(&entry.superfile_id) {
-            Some(reader) => Arc::clone(reader),
-            None => self.scan_reader(entry).await?,
-        };
+        let reader = self.plan_reader(plan, entry).await?;
+        self.selection_in(plan, entry, reader, batch_size, in_rows)
+            .await
+    }
+
+    /// `entry`'s reader for `plan`: the one it opened while the term index was read, or one
+    /// opened now.
+    async fn plan_reader(
+        &self,
+        plan: &ExactPlan,
+        entry: &Arc<SuperfileEntry>,
+    ) -> DfResult<Arc<SuperfileReader>> {
+        match plan.opened.get(&entry.superfile_id) {
+            Some(reader) => Ok(Arc::clone(reader)),
+            None => self.scan_reader(entry).await,
+        }
+    }
+
+    /// [`Self::exact_file_selection`] with `entry`'s reader already open.
+    async fn selection_in(
+        &self,
+        plan: &ExactPlan,
+        entry: &Arc<SuperfileEntry>,
+        reader: Arc<SuperfileReader>,
+        batch_size: usize,
+        in_rows: bool,
+    ) -> DfResult<(Arc<SuperfileReader>, Selected)> {
         let tombstones = self.deleted_rows(entry.superfile_id, plan.now)?;
         let space = match !in_rows
             && reader.has_doc_map()
@@ -2895,19 +2918,23 @@ impl SupertableProvider {
     /// Parquet read, so no footer page index either.
     async fn exact_count(&self, filters: &[Expr], batch_size: usize) -> DfResult<u64> {
         let per_file = self
-            .exact_counts_by_file(filters, batch_size, &HashSet::new())
+            .exact_counts_by_file(filters, batch_size, &HashSet::new(), &NoRowsWork)
             .await?;
         Ok(per_file.into_iter().map(|file| file.count).sum())
     }
 
     /// [`Self::exact_count`] of each superfile that may hold rows of the selection, by id; for
-    /// those `in_rows` names, with the selection's live rows there and the file's reader.
-    pub(crate) async fn exact_counts_by_file(
+    /// those `in_rows` names, `work` done on the file's reader beside its selection
+    /// ([`RowsWork::beside`]) and then on the selection's live rows ([`RowsWork::finish`]). Each
+    /// file is pruned and opened once, its work runs within its own task, `superfiles_in_flight`
+    /// files at a time, and only what `finish` makes of a file is kept, not its rows.
+    pub(crate) async fn exact_counts_by_file<W: RowsWork>(
         &self,
         filters: &[Expr],
         batch_size: usize,
         in_rows: &HashSet<Uuid>,
-    ) -> DfResult<Vec<FileCount>> {
+        work: &W,
+    ) -> DfResult<Vec<FileCount<W::Out>>> {
         let plan = self.exact_plan(filters, "a count").await?;
         let in_flight = self.manifest.options.superfiles_in_flight;
         try_join_bounded(
@@ -2915,14 +2942,30 @@ impl SupertableProvider {
                 let plan = &plan;
                 async move {
                     let rows_wanted = in_rows.contains(&entry.superfile_id);
-                    let (reader, selected) = self
-                        .exact_file_selection(plan, &entry, batch_size, rows_wanted)
-                        .await?;
+                    let reader = self.plan_reader(plan, &entry).await?;
+                    if !rows_wanted {
+                        let (_, selected) = self
+                            .selection_in(plan, &entry, reader, batch_size, false)
+                            .await?;
+                        return Ok::<_, DataFusionError>(FileCount {
+                            superfile: entry.superfile_id,
+                            count: selected.len(),
+                            out: None,
+                        });
+                    }
+                    let (selection, beside) = tokio::try_join!(
+                        self.selection_in(plan, &entry, Arc::clone(&reader), batch_size, true),
+                        work.beside(&entry, &reader),
+                    )?;
+                    let (reader, selected) = selection;
                     let count = selected.len();
-                    Ok::<_, DataFusionError>(FileCount {
+                    let out = work
+                        .finish(&entry, &reader, selected.into_rows(), beside)
+                        .await?;
+                    Ok(FileCount {
                         superfile: entry.superfile_id,
                         count,
-                        rows: rows_wanted.then(|| (reader, selected.into_rows())),
+                        out: Some(out),
                     })
                 }
             }),
@@ -4014,7 +4057,10 @@ impl SupertableProvider {
     /// indexes, kept by the same cache, so a later `prepared_scan_file` of the file finds it rather
     /// than opening the file again. A file whose manifest entry carries its open batch opens with
     /// no read.
-    async fn scan_reader(&self, entry: &Arc<SuperfileEntry>) -> DfResult<Arc<SuperfileReader>> {
+    pub(crate) async fn scan_reader(
+        &self,
+        entry: &Arc<SuperfileEntry>,
+    ) -> DfResult<Arc<SuperfileReader>> {
         let (reader, _) = self
             .reader_opening(Arc::clone(entry), self.open_intent)
             .await?;
@@ -4750,12 +4796,62 @@ fn walks_every_term(needle: &str) -> bool {
 /// The survivors of an exact scan and where its terms sit in them. See
 /// [`SupertableProvider::exact_plan`].
 /// One superfile's count of an exact selection ([`SupertableProvider::exact_counts_by_file`]).
-pub(crate) struct FileCount {
+pub(crate) struct FileCount<O = ()> {
     pub(crate) superfile: Uuid,
     /// The selection's live rows in the file.
     pub(crate) count: u64,
-    /// Those rows and the file's reader, when asked for.
-    pub(crate) rows: Option<(Arc<SuperfileReader>, RoaringBitmap)>,
+    /// What the caller's [`RowsWork`] made of those rows, when it asked for them.
+    pub(crate) out: Option<O>,
+}
+
+/// Work a count from the index does on the files whose rows its caller wants
+/// ([`SupertableProvider::exact_counts_by_file`]): first beside the file's selection, on its
+/// reader, then on the selection's live rows.
+pub(crate) trait RowsWork: Sync {
+    /// What [`Self::beside`] reads.
+    type Beside: Send;
+    /// What [`Self::finish`] makes of a file.
+    type Out: Send;
+    /// Run on `entry`'s `reader` while its selection is read.
+    fn beside(
+        &self,
+        entry: &Arc<SuperfileEntry>,
+        reader: &Arc<SuperfileReader>,
+    ) -> impl Future<Output = DfResult<Self::Beside>> + Send;
+    /// Run once the selection's live `rows` of `entry` are known, with what `beside` read.
+    fn finish(
+        &self,
+        entry: &Arc<SuperfileEntry>,
+        reader: &Arc<SuperfileReader>,
+        rows: RoaringBitmap,
+        beside: Self::Beside,
+    ) -> impl Future<Output = DfResult<Self::Out>> + Send;
+}
+
+/// The [`RowsWork`] of a count that wants no file's rows.
+pub(crate) struct NoRowsWork;
+
+impl RowsWork for NoRowsWork {
+    type Beside = ();
+    type Out = ();
+
+    async fn beside(
+        &self,
+        _entry: &Arc<SuperfileEntry>,
+        _reader: &Arc<SuperfileReader>,
+    ) -> DfResult<()> {
+        Ok(())
+    }
+
+    async fn finish(
+        &self,
+        _entry: &Arc<SuperfileEntry>,
+        _reader: &Arc<SuperfileReader>,
+        _rows: RoaringBitmap,
+        _beside: (),
+    ) -> DfResult<()> {
+        Ok(())
+    }
 }
 
 struct ExactPlan {
@@ -7663,6 +7759,7 @@ pub(crate) mod tests {
             fault_storage::{FaultOp, FaultStorage},
             fid, lazy_foreground_disk_cache,
             slow_storage::SlowStorage,
+            title_supertable_options,
         },
     };
 
@@ -11456,23 +11553,7 @@ pub(crate) mod tests {
         // This test pins the overlap: without it the postings wait for the page index. (A count
         // reads no column and so no page index: see the count test below.)
         let storage_dir = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
-        {
-            let table =
-                Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
-                    .expect("create");
-            let mut writer = table.writer().expect("writer");
-            let titles: Vec<String> = (0..OVERLAP_TEST_ROWS)
-                .map(|row| match row % 2 {
-                    0 => format!("beta w{row}"),
-                    _ => format!("alpha w{row}"),
-                })
-                .collect();
-            let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
-            writer.append(&build_title_batch(&titles)).expect("append");
-            writer.commit().expect("commit");
-        }
+        let storage = alpha_beta_storage(&storage_dir, default_supertable_options);
         let slow = SlowStorage::wrap(Arc::clone(&storage), SCAN_OPEN_READ_DELAY);
         let table = Supertable::open(
             default_supertable_options()
@@ -11493,6 +11574,99 @@ pub(crate) mod tests {
             2,
             "the page index and the postings are read at once"
         );
+    }
+
+    /// One file of OVERLAP_TEST_ROWS titles in `dir`, `beta w<row>` on even rows and `alpha
+    /// w<row>` on odd ones, written with `options`; the storage it is in.
+    fn alpha_beta_storage(
+        dir: &TempDir,
+        options: fn() -> SupertableOptions,
+    ) -> Arc<dyn StorageProvider> {
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let table =
+            Supertable::create(options().with_storage(Arc::clone(&storage))).expect("create");
+        let mut writer = table.writer().expect("writer");
+        let titles: Vec<String> = (0..OVERLAP_TEST_ROWS)
+            .map(|row| match row % 2 {
+                0 => format!("beta w{row}"),
+                _ => format!("alpha w{row}"),
+            })
+            .collect();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        writer.append(&build_title_batch(&titles)).expect("append");
+        writer.commit().expect("commit");
+        storage
+    }
+
+    /// The test table's options with `title` recording positions, so a phrase reads them.
+    fn positioned_title_options() -> SupertableOptions {
+        title_supertable_options(FtsConfig::new("title").positions(true))
+    }
+
+    /// A table over a local directory keeps no ranges: the page cache already keeps its reads.
+    #[test]
+    fn a_table_over_a_local_directory_keeps_no_ranges() {
+        // One file of alpha/beta titles; a handle over storage that reports the local paths of
+        // its files, as a local directory does, and logs its reads; a count asked twice:
+        //  - the second asking reads the file's postings again.
+        // This test pins that only readers over an object store keep their ranges.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage = alpha_beta_storage(&storage_dir, default_supertable_options);
+        let slow = SlowStorage::wrap_local(Arc::clone(&storage), Duration::ZERO);
+        let table = Supertable::open(
+            default_supertable_options()
+                .with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>),
+        )
+        .expect("open");
+        let reader = table.reader().expect("reader");
+        let sql = "SELECT count(*) FROM supertable WHERE text_match(title, 'beta')";
+        reader.query_sql(sql).expect("sql");
+        let read_before = slow.reads_of(SUPERFILE_PATH_FRAGMENT);
+        reader.query_sql(sql).expect("sql");
+        assert!(
+            slow.reads_of(SUPERFILE_PATH_FRAGMENT) > read_before,
+            "asked again over a local directory, the count reads its postings again"
+        );
+    }
+
+    /// A query asked again on a table over storage with no disk cache reads none of the postings
+    /// or positions it read the first time.
+    #[test]
+    fn a_repeated_query_reads_no_postings_or_positions_again() {
+        // One file of alpha/beta titles with positions; a handle over storage that logs its reads;
+        // each query asked twice:
+        //  - a count of one word, a count of two words, a phrase count and a ranked search;
+        //  - the second asking reads nothing of the file and answers the same.
+        // This test pins the kept ranges: without them each asking fetches every term's postings
+        // (and a phrase's positions) again.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage = alpha_beta_storage(&storage_dir, positioned_title_options);
+        let slow = SlowStorage::wrap(Arc::clone(&storage), Duration::ZERO);
+        let table = Supertable::open(
+            positioned_title_options().with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>),
+        )
+        .expect("open");
+        let reader = table.reader().expect("reader");
+        let answer = |sql: &str| -> String {
+            let batches = reader.query_sql(sql).expect("sql");
+            pretty_format_batches(&batches).expect("format").to_string()
+        };
+        for sql in [
+            "SELECT count(*) FROM supertable WHERE text_match(title, 'beta')",
+            "SELECT count(*) FROM supertable WHERE text_match(title, 'beta w2', 'and')",
+            "SELECT count(*) FROM supertable WHERE text_match(title, '\"beta w4\"')",
+            "SELECT title, score FROM bm25_search('title', 'alpha', 10) ORDER BY score DESC, title",
+        ] {
+            let first = answer(sql);
+            let read_before = slow.reads_of(SUPERFILE_PATH_FRAGMENT);
+            assert_eq!(answer(sql), first, "{sql}: the same answer");
+            assert_eq!(
+                slow.reads_of(SUPERFILE_PATH_FRAGMENT),
+                read_before,
+                "{sql}: asked again, it reads nothing of the file"
+            );
+        }
     }
 
     /// A count every conjunct of which the index answers reads each file's postings and nothing

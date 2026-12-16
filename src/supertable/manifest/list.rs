@@ -113,14 +113,37 @@ pub const FORMAT_VERSION: &str = "4.0";
 /// Every reader and writer of a table must run an engine that knows this
 /// major before any caller passes a token to it: an older engine refuses
 /// the table from the first token until a commit after the last one
-/// expires, by default seven days later. The next incompatible change to
-/// the list takes major 6.
+/// expires, by default seven days later. A list holding fence tokens is
+/// written at [`FORMAT_VERSION_FENCES`] instead.
 ///
 /// The expiry watermark ([`Idempotency::expired_through_ms`]) outlives the
 /// tokens and rides a major 4 list, where a major 4 engine's commit drops
 /// it. It is best effort on a fleet that mixes versions: once dropped, a
 /// status call reports a token that expired as absent rather than expired.
 pub const FORMAT_VERSION_TOKENS: &str = "5.0";
+
+/// Wire format version for a list that holds fence tokens
+/// ([`Idempotency::fences`]), or whose table has had an update or delete
+/// planned under a token ([`Idempotency::mutation_tokens`]).
+///
+/// A reader of major 5 decodes such a list and ignores the fences it does
+/// not know, but writing, it rewrites the list without them. The writer a
+/// fence replaced then commits again, and a retry of a fenced write that
+/// had committed commits its rows a second time. Nor does it know the
+/// token a mutation's WAL carries, so its recovery sweep replays an update
+/// plan another attempt of the update superseded, and the rows land twice.
+/// So a major 5 engine must refuse such a list, which this major makes it
+/// do. A list holding no fence, on a table never mutated under a token,
+/// stays at major 5 (or 4), so tables whose writers pass neither stay
+/// readable by engines without them.
+///
+/// A fence entry above epoch zero never expires, and the mutation flag is
+/// never cleared, so once a fence above epoch zero commits, or a mutation
+/// is planned under a token, the table stays at this major. Every reader
+/// and writer of a table must run an engine that knows it before any
+/// caller passes a fence, or a token to an update or delete. The next
+/// incompatible change to the list takes major 7.
+pub const FORMAT_VERSION_FENCES: &str = "6.0";
 
 /// The major before rollups objects: every part's rollups inline in the
 /// list. Read, never written.
@@ -2811,7 +2834,9 @@ fn list_to_dto(l: &Manifest) -> Result<ManifestDto, ListEncodeError> {
         // forward would label new content with the old major, and the next
         // decode would resolve id keys as column names and silently drop
         // every aggregate. Mirrors `part::encode_with_mode`.
-        format_version: if l.idempotency.holds_tokens() {
+        format_version: if l.idempotency.needs_fences_major() {
+            FORMAT_VERSION_FENCES
+        } else if l.idempotency.holds_tokens() {
             FORMAT_VERSION_TOKENS
         } else {
             FORMAT_VERSION
@@ -3098,9 +3123,14 @@ fn check_major(fv: &str) -> Result<(), ListParseError> {
         .split('.')
         .next()
         .expect("constant has a dot");
+    let fences_major = FORMAT_VERSION_FENCES
+        .split('.')
+        .next()
+        .expect("constant has a dot");
     let got_major = fv.split('.').next().unwrap_or("");
     if got_major != supported_major
         && got_major != tokens_major
+        && got_major != fences_major
         && got_major != FORMAT_MAJOR_SECTIONS
         && got_major != FORMAT_MAJOR_INLINE
         && got_major != FORMAT_MAJOR_NAMED
@@ -5633,8 +5663,8 @@ mod tests {
 
     #[test]
     fn incompatible_major_version_rejected() {
-        let bytes = restamped(&empty_list(), "6.0");
-        let err = decode(&bytes, &LegacyNames::none()).expect_err("major 6 must reject");
+        let bytes = restamped(&empty_list(), "7.0");
+        let err = decode(&bytes, &LegacyNames::none()).expect_err("major 7 must reject");
         assert!(
             matches!(err, ListParseError::IncompatibleMajorVersion { .. }),
             "expected IncompatibleMajorVersion, got {err:?}"
@@ -5674,6 +5704,49 @@ mod tests {
         );
         assert_eq!(decoded.idempotency, list.idempotency);
         assert!(decoded.idempotency.holds_tokens());
+    }
+
+    /// A list holding a fence is written at the fences major, which an engine
+    /// that knows only the tokens major refuses rather than rewriting the list
+    /// without its fences; it decodes back with every token.
+    #[test]
+    fn a_list_holding_a_fence_is_written_at_the_fences_major() {
+        let mut list = with_tokens(empty_list());
+        list.idempotency.record(
+            &IdempotencyToken::Fence {
+                scope: "shard",
+                epoch: 2,
+                seq: 0,
+            }
+            .to_owned_token(0),
+            3,
+            1_000,
+            Duration::from_secs(7 * 24 * 60 * 60),
+        );
+        let bytes = encode(&list).expect("encode");
+        let decoded = decode(&bytes, &LegacyNames::none()).expect("decode");
+        assert_eq!(decoded.format_version, FORMAT_VERSION_FENCES);
+        assert_ne!(
+            FORMAT_VERSION_FENCES.split('.').next(),
+            FORMAT_VERSION_TOKENS.split('.').next(),
+            "the fences major is one an engine without fences does not accept"
+        );
+        assert_eq!(decoded.idempotency, list.idempotency);
+        assert!(decoded.idempotency.holds_fences());
+    }
+
+    /// A list whose table has had a mutation planned under a token is written
+    /// at the fences major, holding no fence and no token: an engine that
+    /// does not know WAL tokens must not open it. The flag decodes back.
+    #[test]
+    fn a_list_marked_for_mutation_tokens_is_written_at_the_fences_major() {
+        let mut list = empty_list();
+        list.idempotency.mutation_tokens = true;
+        let bytes = encode(&list).expect("encode");
+        let decoded = decode(&bytes, &LegacyNames::none()).expect("decode");
+        assert_eq!(decoded.format_version, FORMAT_VERSION_FENCES);
+        assert!(decoded.idempotency.mutation_tokens);
+        assert!(!decoded.idempotency.holds_tokens());
     }
 
     /// A list with no tokens is encoded as it was before tokens existed: the
@@ -6044,8 +6117,8 @@ mod tests {
             "a list without a document has none to read"
         );
 
-        let bytes = restamped(&list, "6.0");
-        let err = decode_schema(&bytes).expect_err("major 6 must reject");
+        let bytes = restamped(&list, "7.0");
+        let err = decode_schema(&bytes).expect_err("major 7 must reject");
         assert!(
             matches!(err, ListParseError::IncompatibleMajorVersion { .. }),
             "expected IncompatibleMajorVersion, got {err:?}"

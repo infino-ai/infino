@@ -88,6 +88,7 @@ use crate::{
         ManifestSnapshot,
         error::{BuildError, CommitError as ManifestCommitError},
         handle::{Supertable, SupertableInner},
+        idempotency::{IdempotencyToken, OwnedToken},
         manifest::{ScalarStatsAgg, SuperfileEntry, SuperfileUri},
         query::superfile_reader::superfile_reader,
         reader_cache::ReadIntent,
@@ -225,9 +226,31 @@ pub enum AppendPhaseError {
     /// WAL state-document I/O error from the persistence layer.
     #[error("WAL store error: {0}")]
     WalStore(#[from] WalStoreError),
+
+    /// Reading whether the update's replacement rows are in the table
+    /// failed (see [`update_rows_landed`]). Nothing was decided: the WAL is
+    /// left as it was, for a later attempt.
+    #[error("checking whether the update's rows landed failed: {message}")]
+    LandedCheck { message: String },
 }
 
 impl AppendPhaseError {
+    /// True when the append phase's commit was refused because another
+    /// writer took the mutation's fence scope over.
+    pub(crate) fn is_fenced(&self) -> bool {
+        matches!(self, AppendPhaseError::ManifestCommit(e) if e.is_fenced())
+    }
+
+    /// True when the append phase's commit was refused because another
+    /// attempt of the same update already published its rows under the
+    /// update's token (see `OwnedToken::for_update_rows`). Nothing of this
+    /// WAL was published: [`run_append_phase`] returns it only after finding
+    /// the WAL's own superfile absent from the table, so the WAL is to be
+    /// dropped ([`drop_unpublished_wal`]).
+    pub(crate) fn is_superseded(&self) -> bool {
+        matches!(self, AppendPhaseError::ManifestCommit(e) if e.is_superseded())
+    }
+
     /// True when the append phase lost a compare-and-set race, so reissuing
     /// the mutation against fresh state can succeed.
     pub(crate) fn is_conflict(&self) -> bool {
@@ -351,11 +374,13 @@ async fn append_phase(
 
     // The tombstone bits land first ([`land_update_tombstones`]); appending
     // while a target is unsettled would publish the replacement beside the
-    // row it replaces.
-    if wal_doc
-        .tombstone_progress
-        .iter()
-        .any(|e| e.outcome == TombstoneOutcome::Pending)
+    // row it replaces. An update under a token publishes first instead
+    // (see [`publishes_before_retiring`]).
+    if !publishes_before_retiring(wal_doc)
+        && wal_doc
+            .tombstone_progress
+            .iter()
+            .any(|e| e.outcome == TombstoneOutcome::Pending)
     {
         return Err(AppendPhaseError::UnsettledTargets {
             wal_id: wal_doc.wal_id.to_hex(),
@@ -382,7 +407,7 @@ async fn append_phase(
     //
     // Built incrementally in `do_apply` so failure modes funnel
     // through one return path with consistent error mapping.
-    let (new_wal, new_etag) = do_apply(
+    match do_apply(
         supertable,
         wal_store,
         wal_doc,
@@ -391,15 +416,91 @@ async fn append_phase(
         payload,
         op_stats,
     )
-    .await?;
-    Ok((AppendPhaseOutcome::Applied, new_wal, new_etag))
+    .await
+    {
+        Ok((new_wal, new_etag)) => Ok((AppendPhaseOutcome::Applied, new_wal, new_etag)),
+        // The table records the update's token from a commit that did not
+        // list this call's superfile. When this WAL's rows are in the table
+        // all the same, another driver of this WAL published them (a sweep
+        // on a stale snapshot, or a lease taken again by the same owner),
+        // and a merge may since have folded their superfile into another:
+        // the WAL goes on to retire the old rows. Otherwise the token is
+        // held by another attempt of the update, under a different WAL, or
+        // by a later number of its scope, and these rows must not land. The
+        // refusal was decided against the handle's current manifest, so the
+        // commit that recorded the token, and the rows it published, are in
+        // it.
+        Err(refused) if refused.is_superseded() => {
+            if !update_rows_landed(inner, &inner.manifest.load_full(), wal_doc)? {
+                return Err(refused);
+            }
+            let (new_wal, new_etag) =
+                advance_to_appended_if_needed(wal_store, wal_doc, wal_etag).await?;
+            Ok((AppendPhaseOutcome::AlreadyApplied, new_wal, new_etag))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether update WAL `wal_doc`'s replacement rows are in the table
+/// `manifest` lists: its preallocated superfile is listed, or a merge has
+/// folded that superfile into another one, which keeps the rows' `_id`s.
+/// Those ids were minted for this WAL alone, so any of them in the table is
+/// this WAL's own publish, whichever driver of it made that publish.
+///
+/// The listing is enough while no merge runs, and costs nothing to read;
+/// the ids cost a read of the id pages of the superfiles whose id range
+/// holds them. So this is for the paths that decide what an update whose
+/// driver lost track of it did, not for an update's first try.
+pub(in crate::supertable) fn update_rows_landed(
+    inner: &Arc<SupertableInner>,
+    manifest: &ManifestSnapshot,
+    wal_doc: &WalStateDoc,
+) -> Result<bool, AppendPhaseError> {
+    if wal_doc
+        .preallocated_superfile_id
+        .is_some_and(|id| manifest_contains(manifest, id))
+    {
+        return Ok(true);
+    }
+    let minted: Vec<RowId> = flatten_spans(&wal_doc.minted_id_spans)
+        .into_iter()
+        .map(RowId)
+        .collect();
+    resolve_targets_in_manifest(inner, manifest, &minted)
+        .map(|found| !found.is_empty())
+        .map_err(|e| AppendPhaseError::LandedCheck {
+            message: e.to_string(),
+        })
+}
+
+/// Advance update WAL `wal_doc`, in `Intent`, to `Appended` when its rows
+/// are in the table already (see [`update_rows_landed`]), as a driver that
+/// died between publishing them and recording that it had leaves it. For a
+/// driver taking over such a WAL: the listing check [`run_append_phase`]
+/// starts with misses the rows once a merge has folded their superfile
+/// into another, and publishing them again would list them twice. `None`
+/// when they have not landed.
+pub(in crate::supertable) async fn advance_if_rows_landed(
+    supertable: &Supertable,
+    wal_store: &WalStore,
+    wal_doc: &WalStateDoc,
+    wal_etag: &Etag,
+) -> Result<Option<(WalStateDoc, Etag)>, AppendPhaseError> {
+    let inner = supertable.inner();
+    if !update_rows_landed(inner, &inner.manifest.load_full(), wal_doc)? {
+        return Ok(None);
+    }
+    advance_to_appended_if_needed(wal_store, wal_doc, wal_etag)
+        .await
+        .map(Some)
 }
 
 /// Step 1 helper: scan the manifest's superfile list for a
 /// matching `superfile_id`. O(N) in the number of live
 /// superfiles; called once per append-phase invocation, so the
 /// linear scan is fine at the supertable sizes we target.
-fn manifest_contains(manifest: &ManifestSnapshot, superfile_id: Uuid) -> bool {
+pub(crate) fn manifest_contains(manifest: &ManifestSnapshot, superfile_id: Uuid) -> bool {
     manifest
         .get_all_superfiles()
         .iter()
@@ -501,6 +602,10 @@ async fn do_apply(
             wal_doc.wal_id,
             &stamps,
             &op_stats,
+            wal_doc
+                .idempotency_token
+                .as_ref()
+                .map(|token| token.for_update_rows(user_batch.num_rows() as u64)),
         )
         .await
         {
@@ -555,6 +660,7 @@ async fn append_replacement_rows(
     wal_id: WalId,
     stamps: &BTreeSet<Uuid>,
     op_stats: &Option<Arc<OpStatsCollector>>,
+    token: Option<OwnedToken>,
 ) -> Result<(SuperfileUri, Bytes), AppendPhaseError> {
     let base = inner.manifest.load_full();
     let built_under = base.table_schema();
@@ -757,6 +863,7 @@ async fn append_replacement_rows(
         CommitListMetadata {
             schema: schema_change,
             expected_schema_id: Some(built_against),
+            idempotency_token: token,
             built_schema: Some(built_under),
             // The bits the update landed for the rows it replaces, published
             // with the replacement rows.
@@ -997,6 +1104,23 @@ pub enum TombstonePhaseError {
         source: Box<TombstonePhaseError>,
     },
 
+    /// A writer of a later epoch took the fence scope of the delete's token
+    /// over while the delete ran. The delete may have retired some or all of
+    /// its rows first: bits written by a round that passed its fence check
+    /// stay, and are settled (stamped, and recorded in the hidden vector
+    /// index) before this is returned, so readers see those rows retired.
+    /// No round starts once the takeover is seen. The WAL, unless the
+    /// takeover's own settle dropped it already, is left for recovery, which
+    /// drops it.
+    #[error("fenced: {0}")]
+    Fenced(String),
+
+    /// Reading the latest manifest, to check the delete's fence, failed. No
+    /// round of tombstone writes starts after it; bits an earlier round
+    /// wrote stay, and the WAL is left for recovery to finish.
+    #[error("failed to read the latest manifest before writing tombstones: {0}")]
+    FenceCheck(String),
+
     /// Tombstone codec error from the sidecar layer.
     #[error("tombstone sidecar codec error: {0}")]
     SidecarCodec(#[from] crate::supertable::wal::tombstones_codec::SidecarCodecError),
@@ -1036,6 +1160,12 @@ impl TombstonePhaseError {
         }
     }
 
+    /// True when a delete was refused because another writer took its fence
+    /// scope over (see [`check_delete_fence`]).
+    pub(crate) fn is_fenced(&self) -> bool {
+        matches!(self, TombstonePhaseError::Fenced(_))
+    }
+
     /// True when the backend refused the credentials in use.
     pub(crate) fn is_permission_denied(&self) -> bool {
         match self {
@@ -1062,6 +1192,10 @@ impl TombstonePhaseError {
 ///
 /// Resumable: targets already settled keep their outcome, so recovery runs
 /// it again on a WAL a crash left in `Intent`.
+///
+/// An update under an idempotency token lands nothing here: it publishes
+/// first and lands its bits in [`run_tombstone_phase`] (see
+/// [`publishes_before_retiring`]).
 pub(crate) async fn land_update_tombstones(
     supertable: &Supertable,
     wal_store: &WalStore,
@@ -1071,6 +1205,9 @@ pub(crate) async fn land_update_tombstones(
     match (wal_doc.op_kind, wal_doc.state) {
         (OpKind::Update, WalState::Intent) => {}
         (op_kind, state) => return Err(TombstonePhaseError::InvalidPreState { op_kind, state }),
+    }
+    if publishes_before_retiring(wal_doc) {
+        return Ok((wal_doc.clone(), wal_etag.clone()));
     }
     let lease_span = granted_lease_span(wal_doc);
     let landed = async {
@@ -1087,6 +1224,31 @@ pub(crate) async fn land_update_tombstones(
         release_held_bits(supertable.inner(), wal_doc.wal_id);
     }
     landed
+}
+
+/// Whether update `wal_doc` publishes its replacement rows before it lands
+/// the bits that retire its old rows, the order before bits were made to land
+/// first: true for an update under an idempotency token.
+///
+/// Such an update's append can be refused after its bits would have landed:
+/// as fenced, when a writer of a later epoch took its scope over, or as
+/// superseded, when another attempt of the update recorded its token or its
+/// writer moved its scope past the number. Its WAL is then dropped with
+/// nothing published. Tombstone bits go straight into each superfile's
+/// sidecar, outside the manifest's compare-and-swap, and no bit records who
+/// set it, so nothing could take them back or tell them from a later
+/// writer's: the old rows would be gone with no replacement, and finishing
+/// the update instead could bring back a row a later writer replaced or
+/// deleted. Publishing first keeps "nothing published, nothing landed" true
+/// for every WAL that is dropped, and bits that land after a refusal can only
+/// retire rows whose replacement is already published.
+///
+/// The cost: between the append and the stamps that retire its old rows, a
+/// read may see an old row beside its replacement. An update with no token
+/// cannot be refused once its WAL is written, and keeps the order that never
+/// shows both.
+pub(crate) fn publishes_before_retiring(wal_doc: &WalStateDoc) -> bool {
+    wal_doc.op_kind == OpKind::Update && wal_doc.idempotency_token.is_some()
 }
 
 /// Stop taking update `wal_id`'s landed bits out of this process's reads:
@@ -1181,8 +1343,129 @@ pub async fn run_tombstone_phase(
             return Err(TombstonePhaseError::InvalidPreState { op_kind, state });
         }
     }
-
     do_tombstone_apply(supertable, wal_store, wal_doc, wal_etag).await
+}
+
+/// Refuse a delete whose fence token a writer of a later epoch has passed,
+/// read from the latest manifest, before each round of the delete's
+/// tombstone writes. A delete without a fence token reads nothing.
+///
+/// Tombstone bits go straight into each superfile's sidecar, outside the
+/// manifest's compare-and-swap, so once written no fence can take them
+/// back. The delete was checked before its WAL was written; this checks
+/// again as late as the bits allow, and again after every wait for a
+/// sealed sidecar, so the gap is one round of sidecar writes, never a
+/// backoff. It cannot close the gap: a delete paused after this check and
+/// before its sidecar writes still lands its bits after the takeover.
+/// Closing it needs sidecar writes ordered by the manifest, such as
+/// versioned sidecars the manifest names. What it can do is check once more
+/// after the last round, and settle and refuse when fenced (see
+/// [`refuse_fenced_delete`]): such bits are then stamped, and the writer is
+/// told it was cut off rather than that its delete succeeded.
+///
+/// An update needs no such check here. One under a fence token runs this
+/// phase only once its replacement rows are published (see
+/// [`publishes_before_retiring`]), and its old rows must then be retired
+/// whoever took the scope over; one with no token is never fenced.
+async fn check_delete_fence(
+    supertable: &Supertable,
+    wal_doc: &WalStateDoc,
+) -> Result<(), TombstonePhaseError> {
+    let Some(token) = wal_doc.idempotency_token.as_ref() else {
+        return Ok(());
+    };
+    let IdempotencyToken::Fence { scope, epoch, .. } = token.as_token() else {
+        return Ok(());
+    };
+    supertable
+        .refresh()
+        .await
+        .map_err(|e| TombstonePhaseError::FenceCheck(e.to_string()))?;
+    supertable
+        .inner()
+        .manifest
+        .load()
+        .check_fence(scope, epoch)
+        .map_err(|fenced| TombstonePhaseError::Fenced(fenced.to_string()))
+}
+
+/// [`check_delete_fence`], settling the bits the delete has landed before
+/// it is refused (see [`settle_landed_tombstones`]). The sweep that settles
+/// a fenced-off delete reads what its WAL records, and may have run before
+/// these bits landed, or dropped the WAL already: the delete itself is then
+/// the only one that knows of them. Settled before the refusal, so a reader
+/// and the hidden vector index see the rows the delete retired as retired.
+///
+/// The refusal stays [`TombstonePhaseError::Fenced`] when settling fails:
+/// the writer must learn it was cut off whatever else went wrong. The
+/// settle's failure is logged and named in the refusal's message; the bits
+/// are then stamped by the next commit that stamps their superfile.
+async fn refuse_fenced_delete(
+    supertable: &Supertable,
+    wal_store: &WalStore,
+    wal_doc: &WalStateDoc,
+) -> Result<(), TombstonePhaseError> {
+    match check_delete_fence(supertable, wal_doc).await {
+        Err(TombstonePhaseError::Fenced(fenced)) => {
+            match settle_landed_tombstones(supertable, wal_store, wal_doc).await {
+                Ok(()) => Err(TombstonePhaseError::Fenced(fenced)),
+                Err(settle) => {
+                    warn!(
+                        wal_id = ?wal_doc.wal_id,
+                        error = %settle,
+                        "a fenced-off delete could not settle the tombstones it landed"
+                    );
+                    Err(TombstonePhaseError::Fenced(format!(
+                        "{fenced}; settling the tombstones it landed failed: {settle}"
+                    )))
+                }
+            }
+        }
+        checked => checked,
+    }
+}
+
+/// `cause`, the error a delete's rounds of tombstone writes stopped on, or
+/// [`TombstonePhaseError::Fenced`] when another writer has taken the
+/// delete's fence scope over: the refusal of [`refuse_fenced_delete`], which
+/// settles what the delete landed first.
+///
+/// A takeover's sweep drops the WAL of a delete it fences off, so the
+/// delete's next write to that WAL fails, and with it the round, before the
+/// delete reaches its own fence check. Without this the bits it landed would
+/// never be stamped, and the writer would read a storage error, not that it
+/// was cut off. A failure that is not a fence is returned as it is.
+async fn fenced_or(
+    supertable: &Supertable,
+    wal_store: &WalStore,
+    wal_doc: &WalStateDoc,
+    cause: TombstonePhaseError,
+) -> TombstonePhaseError {
+    if cause.is_fenced() || wal_doc.op_kind != OpKind::Delete {
+        return cause;
+    }
+    match refuse_fenced_delete(supertable, wal_store, wal_doc).await {
+        Err(fenced) if fenced.is_fenced() => {
+            warn!(
+                wal_id = ?wal_doc.wal_id,
+                error = %cause,
+                "a delete failed after another writer took its fence scope over"
+            );
+            fenced
+        }
+        _ => cause,
+    }
+}
+
+/// Delete a WAL whose changes were never published, so nothing replays
+/// it: its payload first, so a failure between the two leaves a state doc
+/// the next sweep drops again, never a payload no doc names.
+pub(crate) async fn drop_unpublished_wal(
+    wal_store: &WalStore,
+    wal_id: WalId,
+) -> Result<(), WalStoreError> {
+    wal_store.delete_arrow(wal_id).await?;
+    wal_store.delete_state(wal_id).await
 }
 
 /// Sum the per-outcome counts off a `tombstone_progress` slice.
@@ -1589,6 +1872,40 @@ async fn settle_targets(
     let mut wal_cur = wal_doc.clone();
     let mut etag_cur = wal_etag.clone();
 
+    if let Err(cause) = tombstone_rounds(
+        supertable,
+        wal_store,
+        &mut wal_cur,
+        &mut etag_cur,
+        lease_span,
+    )
+    .await
+    {
+        return Err(fenced_or(supertable, wal_store, &wal_cur, cause).await);
+    }
+
+    // Checked again after the last round of writes: a takeover that
+    // committed between the round's check and its writes may have dropped
+    // this WAL already, its sweep finding none of these bits yet, so
+    // nothing else would ever stamp them.
+    if wal_cur.op_kind == OpKind::Delete {
+        refuse_fenced_delete(supertable, wal_store, &wal_cur).await?;
+    }
+    Ok((wal_cur, etag_cur))
+}
+
+/// The rounds of a tombstone phase's sidecar writes, settling every target
+/// of `wal_cur` (see [`do_tombstone_apply`]). `wal_cur` and `etag_cur` hold
+/// what is settled so far and the WAL's etag, also when this fails, so the
+/// caller knows which bits landed.
+async fn tombstone_rounds(
+    supertable: &Supertable,
+    wal_store: &WalStore,
+    wal_cur: &mut WalStateDoc,
+    etag_cur: &mut Etag,
+    lease_span: Option<ChronoDuration>,
+) -> Result<(), TombstonePhaseError> {
+    let inner = supertable.inner();
     // Batched target loop. Every `Pending` entry is resolved in one
     // manifest sweep, then the hits are grouped by superfile so each
     // sidecar takes a single CAS covering all of its bits. Anything
@@ -1629,6 +1946,9 @@ async fn settle_targets(
     // not evidence of progress during it.
     let mut listed_at_last_attempt = listed_superfile_ids(inner);
     while !pending.is_empty() {
+        if wal_cur.op_kind == OpKind::Delete {
+            refuse_fenced_delete(supertable, wal_store, wal_cur).await?;
+        }
         let pending_ids: Vec<RowId> = pending.iter().map(|(_, target_id)| *target_id).collect();
 
         // One manifest sweep for the whole pending set, instead of a
@@ -1691,10 +2011,10 @@ async fn settle_targets(
             // sidecar, so this walk alone can outlive the lease grant.
             // Fold a renewal into a state write once the gap since the
             // last one reaches a fraction of the span.
-            if lease_renewal_due(&wal_cur, lease_span, Utc::now()) {
-                renew_lease(&mut wal_cur, lease_span, Utc::now());
-                etag_cur = wal_store
-                    .update_with_etag(wal_cur.wal_id, &etag_cur, &wal_cur)
+            if lease_renewal_due(wal_cur, lease_span, Utc::now()) {
+                renew_lease(wal_cur, lease_span, Utc::now());
+                *etag_cur = wal_store
+                    .update_with_etag(wal_cur.wal_id, etag_cur, wal_cur)
                     .await?;
             }
         }
@@ -1729,8 +2049,8 @@ async fn settle_targets(
         // [`renew_lease`]'s contract is that a parked driver ages out so a
         // peer gets its turn. Renewing here would hand the driver a fresh
         // span every time it parked and it would hold the WAL forever.
-        etag_cur = wal_store
-            .update_with_etag(wal_cur.wal_id, &etag_cur, &wal_cur)
+        *etag_cur = wal_store
+            .update_with_etag(wal_cur.wal_id, etag_cur, wal_cur)
             .await?;
 
         let ms = SEALED_RETRY_BASE_MS
@@ -1740,7 +2060,8 @@ async fn settle_targets(
         // Loop back and re-resolve against a fresh manifest.
         pending = sealed;
     }
-    Ok((wal_cur, etag_cur))
+
+    Ok(())
 }
 
 /// The steps that finish a tombstone phase once its rows are retired,
@@ -1784,6 +2105,8 @@ async fn finish_retired(
         ids.dedup();
         ids
     };
+    // Stamped under no token: the rows are retired whoever took the
+    // mutation's fence scope over since, and readers must learn it.
     // An update's stamps ride the commit that publishes its replacement
     // rows ([`land_update_tombstones`]), so readers see both together; a
     // delete has its own to make, and so does an update appended without them.
@@ -1810,6 +2133,75 @@ async fn finish_retired(
     renew_lease(&mut doc, lease_span, Utc::now());
     etag = wal_store.update_with_etag(doc.wal_id, &etag, &doc).await?;
     Ok((doc, etag))
+}
+
+/// Finish the part of a delete its fence cut off that landed, writing no
+/// new tombstone bit.
+///
+/// The rest of the delete never runs (see [`check_delete_fence`]), but bits
+/// an earlier round wrote are down for good, so readers and the hidden
+/// vector index must learn of them as of any retired row; else SQL hides a
+/// row that vector search still returns. A target still marked pending is
+/// looked up in its sidecar: a bit there landed before the delete could
+/// record it. Then the touched superfiles' tombstone seqs are stamped and
+/// the landed targets recorded in the hidden index's deleted set, as
+/// [`finish_retired`] does for a whole delete.
+pub(crate) async fn settle_landed_tombstones(
+    supertable: &Supertable,
+    wal_store: &WalStore,
+    doc: &WalStateDoc,
+) -> Result<(), TombstonePhaseError> {
+    let inner = supertable.inner();
+    let mut landed: Vec<(RowId, Uuid)> = doc
+        .tombstone_progress
+        .iter()
+        .filter(|e| e.outcome == TombstoneOutcome::Tombstoned)
+        .filter_map(|e| e.tombstoned_in_superfile.map(|sf| (e.target_id, sf)))
+        .collect();
+    let pending: Vec<RowId> = doc
+        .tombstone_progress
+        .iter()
+        .filter(|e| e.outcome == TombstoneOutcome::Pending)
+        .map(|e| e.target_id)
+        .collect();
+    let mut by_superfile = HashMap::<Uuid, Vec<(u32, RowId)>>::new();
+    for (target, (superfile_id, doc_id)) in resolve_all(inner, &pending)? {
+        by_superfile
+            .entry(superfile_id)
+            .or_default()
+            .push((doc_id, target));
+    }
+    for (superfile_id, hits) in by_superfile {
+        let Some((sidecar, _etag)) = wal_store.get_tombstones(superfile_id).await? else {
+            continue;
+        };
+        landed.extend(
+            hits.into_iter()
+                .filter(|&(doc_id, _)| sidecar.bitmap.contains(doc_id))
+                .map(|(_, target)| (target, superfile_id)),
+        );
+    }
+    if landed.is_empty() {
+        return Ok(());
+    }
+    let mut touched: Vec<Uuid> = landed
+        .iter()
+        .map(|&(_, superfile_id)| superfile_id)
+        .collect();
+    touched.sort_unstable();
+    touched.dedup();
+    let stamped = stamp_tombstone_seqs(inner, &touched)
+        .await
+        .map_err(|e| TombstonePhaseError::ManifestStamp(Box::new(e)))?;
+    capture_stamped(inner, &stamped).await;
+    if let Some(hidden) = inner.vector_index_table.as_ref() {
+        let retired: Vec<i128> = landed.iter().map(|(target, _)| target.0).collect();
+        let budget = hidden_deleted_record_budget(inner, doc);
+        record_hidden_deleted_ids(hidden.inner(), &retired, budget)
+            .await
+            .map_err(|e| TombstonePhaseError::HiddenDeletedRecord(Box::new(e)))?;
+    }
+    Ok(())
 }
 
 /// Of `touched`, the superfiles an update's finish still has to stamp.
@@ -2310,7 +2702,7 @@ mod tests {
             wal::{
                 state_doc::{
                     Lease, OpKind, RowId, SCHEMA_VERSION, SealRecord, SupertableHandleId,
-                    TombstoneEntry, TombstoneOutcome, WalId, WalState,
+                    TombstoneEntry, TombstoneOutcome, WalId, WalState, WalToken,
                 },
                 tombstones_codec::TombstonesSidecar,
             },
@@ -2477,6 +2869,7 @@ mod tests {
                 tombstoned_in_superfile: None,
             }],
             schema_id: None,
+            idempotency_token: None,
         };
         let etag = wal_store.create(&wal_doc).await.expect("wal create");
         (dir, supertable, wal_store, wal_doc, etag)
@@ -2653,6 +3046,7 @@ mod tests {
                     tombstoned_in_superfile: None,
                 })
                 .collect(),
+            idempotency_token: None,
         };
         let etag = wal_store.create(&wal_doc).await.expect("wal create");
         (wal_doc, etag)
@@ -3006,6 +3400,7 @@ mod tests {
                 tombstoned_in_superfile: None,
             }],
             schema_id: None,
+            idempotency_token: None,
         };
         let etag = ws.create(&wal_doc).await.expect("create");
         let err = run_append_phase(&st, &ws, &wal_doc, &etag, None)
@@ -3107,6 +3502,7 @@ mod tests {
                 tombstoned_in_superfile: None,
             }],
             schema_id: None,
+            idempotency_token: None,
         };
         let etag = ws.create(&wal_doc).await.expect("create");
         let err = run_append_phase(&st, &ws, &wal_doc, &etag, None)
@@ -4041,6 +4437,16 @@ mod tests {
         wal_id_value: i128,
         target_ids: &[i128],
     ) -> (WalStateDoc, Etag) {
+        create_tokened_delete_wal(ws, wal_id_value, target_ids, None).await
+    }
+
+    /// [`create_delete_wal`] for a delete called with `token`.
+    async fn create_tokened_delete_wal(
+        ws: &WalStore,
+        wal_id_value: i128,
+        target_ids: &[i128],
+        token: Option<WalToken>,
+    ) -> (WalStateDoc, Etag) {
         let wal_doc = WalStateDoc {
             wal_id: WalId(wal_id_value),
             schema_version: SCHEMA_VERSION,
@@ -4063,6 +4469,7 @@ mod tests {
                 })
                 .collect(),
             schema_id: None,
+            idempotency_token: token,
         };
         let etag = ws.create(&wal_doc).await.expect("wal create");
         (wal_doc, etag)
@@ -4108,6 +4515,207 @@ mod tests {
         let bitmap = read_sidecar_bitmap(&ws, sf_id).await;
         assert_eq!(bitmap.len(), 1);
         assert!(bitmap.contains(1u32));
+    }
+
+    // ---- the fence check before a delete's tombstones -----------------
+
+    /// The fence scope of the tests below, the epochs of the writer whose
+    /// delete is cut off and of the one that takes over, and the `seq`
+    /// both commit at.
+    const FENCE_SCOPE: &str = "shard-0";
+    const REPLACED_EPOCH: u32 = 1;
+    const TAKEOVER_EPOCH: u32 = 2;
+    const FENCE_SEQ: u32 = 0;
+    /// WAL id of the cut-off delete.
+    const CUT_OFF_WAL_ID: i128 = 301;
+    /// First `_id` minted for the fixture's rows.
+    const FENCE_MINTED_FIRST: i128 = 20_000;
+
+    /// The token of the delete the takeover cuts off.
+    fn replaced_writer_token() -> Option<WalToken> {
+        Some(WalToken::Fence {
+            scope: FENCE_SCOPE.into(),
+            epoch: REPLACED_EPOCH,
+            seq: FENCE_SEQ,
+        })
+    }
+
+    /// Another writer takes the scope over: it commits a later epoch.
+    fn take_the_scope_over(st: &Supertable) {
+        st.commit_staged_idempotent(
+            &[],
+            Some(IdempotencyToken::Fence {
+                scope: FENCE_SCOPE,
+                epoch: TAKEOVER_EPOCH,
+                seq: FENCE_SEQ,
+            }),
+        )
+        .expect("the takeover commits with no rows");
+    }
+
+    /// A delete that passed its first fence check, wrote its plan, and was
+    /// paused there writes no tombstone once another writer took the scope
+    /// over: the phase reads the latest commit and refuses before any
+    /// sidecar write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_delete_cut_off_after_its_plan_writes_no_tombstone() {
+        let (_dir, st, ws, sf_id, id_min, _id_max) =
+            published_superfile_fixture(&["aa", "bb"], FENCE_MINTED_FIRST).await;
+        let (wal, etag) =
+            create_tokened_delete_wal(&ws, CUT_OFF_WAL_ID, &[id_min], replaced_writer_token())
+                .await;
+        take_the_scope_over(&st);
+
+        let err = run_tombstone_phase(&st, &ws, &wal, &etag)
+            .await
+            .expect_err("a replaced writer's delete is refused");
+        assert!(err.is_fenced(), "{err:?}");
+        assert!(
+            read_sidecar_bitmap(&ws, sf_id).await.is_empty(),
+            "no tombstone was written"
+        );
+    }
+
+    /// The gap the check cannot close. Tombstone bits go to the sidecar
+    /// outside the manifest's compare-and-swap, so a bit a delete wrote
+    /// after its last fence check, before the takeover landed, stays: the
+    /// fence refuses the rest of the delete but cannot take the bit back.
+    /// Such a bit names a row committed before the takeover.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tombstone_written_before_the_takeover_stays() {
+        let (_dir, st, ws, sf_id, id_min, _id_max) =
+            published_superfile_fixture(&["aa", "bb"], FENCE_MINTED_FIRST).await;
+        let (wal, etag) = create_tokened_delete_wal(
+            &ws,
+            CUT_OFF_WAL_ID,
+            &[id_min, id_min + 1],
+            replaced_writer_token(),
+        )
+        .await;
+        // The delete's first sidecar write, made after its last check.
+        let first_doc_id = 0;
+        let landed = cas_tombstone_bits(
+            &ws,
+            sf_id,
+            &[first_doc_id],
+            tombstones_admin::writer_steal_timeout(),
+        )
+        .await
+        .expect("sidecar write");
+        assert!(matches!(landed, SidecarCasOutcome::Landed));
+        take_the_scope_over(&st);
+
+        let err = run_tombstone_phase(&st, &ws, &wal, &etag)
+            .await
+            .expect_err("the rest of the delete is refused");
+        assert!(err.is_fenced(), "{err:?}");
+        let bitmap = read_sidecar_bitmap(&ws, sf_id).await;
+        assert_eq!(
+            bitmap.iter().collect::<Vec<_>>(),
+            [first_doc_id],
+            "the bit written before the takeover stays; the rest never land"
+        );
+    }
+
+    /// An update whose rows are published retires its old rows whoever took
+    /// its fence scope over since: its stamp is not refused, so its caller is
+    /// not told "fenced" for an update that took effect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_update_retires_its_old_rows_after_a_takeover() {
+        let sf = Uuid::from_u128(0x5F);
+        let progress = vec![TombstoneEntry {
+            target_id: RowId(21),
+            outcome: TombstoneOutcome::Tombstoned,
+            tombstoned_in_superfile: Some(sf),
+        }];
+        let (_dir, st, ws, wal, etag) =
+            tombstone_fixture(OpKind::Update, WalState::Appended, progress).await;
+        let wal = WalStateDoc {
+            idempotency_token: replaced_writer_token(),
+            ..wal
+        };
+        let etag = ws
+            .update_with_etag(wal.wal_id, &etag, &wal)
+            .await
+            .expect("the update's token");
+        // The takeover as another node commits it: that node's own sweep
+        // has not reached this WAL, so this one's tombstone phase runs on.
+        let mut w = st.writer().expect("writer");
+        w.set_idempotency_token(
+            Some(IdempotencyToken::Fence {
+                scope: FENCE_SCOPE,
+                epoch: TAKEOVER_EPOCH,
+                seq: FENCE_SEQ,
+            }),
+            0,
+        )
+        .expect("token");
+        w.commit_staged(&[])
+            .expect("the takeover commits with no rows");
+        drop(w);
+
+        let (outcome, done, _) = run_tombstone_phase(&st, &ws, &wal, &etag)
+            .await
+            .expect("the old rows are retired, not refused");
+        assert_eq!(
+            outcome,
+            TombstonePhaseOutcome::Applied {
+                n_tombstoned: 1,
+                n_not_found: 0,
+            }
+        );
+        assert_eq!(done.state, WalState::Complete);
+        let manifest = st.inner().manifest.load();
+        assert!(
+            manifest
+                .get_tombstone_seqs()
+                .is_some_and(|seqs| seqs.contains_key(&sf)),
+            "readers are told the sidecar changed"
+        );
+    }
+
+    /// A delete its fence cut off after a round of its sidecar writes landed:
+    /// the takeover's sweep drops the rest of it, but stamps what landed
+    /// first, so readers learn the row is retired as of any other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_delete_settles_the_tombstones_it_landed() {
+        let (_dir, st, ws, sf_id, id_min, _id_max) =
+            published_superfile_fixture(&["aa", "bb"], FENCE_MINTED_FIRST).await;
+        let (wal, _etag) = create_tokened_delete_wal(
+            &ws,
+            CUT_OFF_WAL_ID,
+            &[id_min, id_min + 1],
+            replaced_writer_token(),
+        )
+        .await;
+        let first_doc_id = 0;
+        cas_tombstone_bits(
+            &ws,
+            sf_id,
+            &[first_doc_id],
+            tombstones_admin::writer_steal_timeout(),
+        )
+        .await
+        .expect("sidecar write");
+        take_the_scope_over(&st);
+
+        assert!(ws.read(wal.wal_id).await.is_err(), "the WAL is dropped");
+        assert!(
+            st.inner()
+                .manifest
+                .load()
+                .get_tombstone_seqs()
+                .is_some_and(|seqs| seqs.contains_key(&sf_id)),
+            "the landed bit's superfile is stamped"
+        );
+        assert_eq!(
+            read_sidecar_bitmap(&ws, sf_id)
+                .await
+                .iter()
+                .collect::<Vec<_>>(),
+            [first_doc_id],
+            "no new bit is written"
+        );
     }
 
     // ---- lease renewal across the tombstone phase --------------------
@@ -4166,6 +4774,7 @@ mod tests {
             minted_id_spans: Vec::new(),
             tombstone_progress: Vec::new(),
             schema_id: None,
+            idempotency_token: None,
         }
     }
 
@@ -4330,6 +4939,7 @@ mod tests {
             minted_id_spans: Vec::new(),
             tombstone_progress: Vec::new(),
             schema_id: None,
+            idempotency_token: None,
         };
 
         let granted = granted_lease_span(&doc).expect("leased doc has a span");
@@ -4377,6 +4987,7 @@ mod tests {
             minted_id_spans: Vec::new(),
             tombstone_progress: Vec::new(),
             schema_id: None,
+            idempotency_token: None,
         };
         assert!(granted_lease_span(&doc).is_none());
         renew_lease(&mut doc, None, Utc::now());

@@ -111,7 +111,15 @@ pub trait SuperfileReaderCache: Send + Sync {
     /// superfile all share a reader. The reader reads through the storage
     /// handle it was opened with, so only a reader opened with this table's
     /// own storage belongs here. Default: keeps nothing and returns `reader`.
-    fn keep_lazy(&self, _uri: SuperfileUri, reader: Arc<SuperfileReader>) -> Arc<SuperfileReader> {
+    /// With `keep_ranges`, the reader also keeps the postings, positions and
+    /// dictionaries it fetches between queries; a reader over a local
+    /// directory, whose reads the page cache already keeps, is kept without.
+    fn keep_lazy(
+        &self,
+        _uri: SuperfileUri,
+        reader: Arc<SuperfileReader>,
+        _keep_ranges: bool,
+    ) -> Arc<SuperfileReader> {
         reader
     }
 
@@ -122,8 +130,9 @@ pub trait SuperfileReaderCache: Send + Sync {
     fn attach_memory_budget(&self, _budget: &Arc<crate::memory::ConnectionMemoryBudget>) {}
 
     /// The bytes the readers [`Self::keep_lazy`] kept weigh together, which
-    /// is what they hold against the connection's budget. For tests that
-    /// tell what a query left charged apart from the readers it kept.
+    /// is what they hold against the connection's budget, with the postings
+    /// and positions they fetched and kept. For tests that tell what a
+    /// query left charged apart from what the table keeps between queries.
     /// Default: nothing is kept.
     #[cfg(any(test, feature = "test-helpers"))]
     fn kept_lazy_bytes(&self) -> usize {
