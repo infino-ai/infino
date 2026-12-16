@@ -196,6 +196,9 @@ pub use config::{
 pub use dynamic::rows_to_batch;
 /// The single public error type for the curated API.
 pub use error::InfinoError;
+/// Process-wide limit on the engine's I/O threads, for an embedder that
+/// bounds the process's memory.
+pub use runtime_bridge::set_io_blocking_threads;
 /// JSON documents for `append_rows` / `update_rows`; import as `infino::serde_json`.
 pub use serde_json;
 // `VectorSearchOptions` (probe width / rerank budget) is deliberately

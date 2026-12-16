@@ -113,11 +113,11 @@ const READ_ONLY_REFUSAL: &str =
     "query_sql is read-only; writes go through the table's append / update / delete API";
 
 /// Most table opens a cancel can cut short that may be in flight at once, process-wide. Each holds
-/// a thread of the I/O runtime's blocking pool (tokio's default 512), and an open needs more of
-/// that pool for its own work (manifest decode, local file reads), so the bound stays well below
-/// it: opens waiting on one table's build can never take every thread and stall the build they
+/// a thread of the I/O runtime's blocking pool (tokio's default 512, or a limit from
+/// [`crate::set_io_blocking_threads`], which is kept above this), and an open needs more of that
+/// pool for its own work (manifest decode, local file reads), so the bound stays below it: opens waiting on one table's build can never take every thread and stall the build they
 /// wait on. Past it, an open runs on the calling thread, as it did before a cancel could reach it.
-const MAX_CANCELLABLE_OPENS: usize = 64;
+pub(crate) const MAX_CANCELLABLE_OPENS: usize = 64;
 
 /// The aggregates a statement may select and still read no statistics: a table's row count, which
 /// the manifest holds. Matched against a call's printed text, upper-cased.

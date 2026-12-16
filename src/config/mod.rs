@@ -191,6 +191,13 @@ pub struct MemorySettings {
     /// process, and not at all when the embedder sized the cache first
     /// ([`crate::set_decoded_column_cache_bytes`]).
     pub decoded_column_cache_bytes: u64,
+    /// Most blocking threads the engine's I/O runtime runs, for the whole
+    /// process, beside its workers. Each keeps some of the memory it freed,
+    /// so a lower limit holds the process's memory down. Unset (the default)
+    /// keeps tokio's limit of 512; a value too low to be safe is raised. Read
+    /// once per process, and not at all when the embedder set the limit first
+    /// ([`crate::set_io_blocking_threads`]).
+    pub io_blocking_threads: Option<usize>,
 }
 
 impl Default for MemorySettings {
@@ -199,6 +206,7 @@ impl Default for MemorySettings {
             connection_budget_bytes: DEFAULT_CONNECTION_BUDGET_BYTES,
             process_limit_bytes: None,
             decoded_column_cache_bytes: DEFAULT_DECODED_COLUMN_CACHE_BYTES,
+            io_blocking_threads: None,
         }
     }
 }
@@ -213,8 +221,10 @@ impl Default for MemorySettings {
 /// down to the read site isn't practical. Such knobs were previously
 /// bespoke `std::env::var("INFINO_…")` reads; they now live in
 /// [`Config`] and are read from here, so YAML alone controls them. The
-/// one exception is the decoded-column cache's size, which an embedder may
-/// set in code first ([`crate::set_decoded_column_cache_bytes`]).
+/// exceptions are the decoded-column cache's size and the I/O runtime's
+/// blocking threads, which an embedder may set in code first
+/// ([`crate::set_decoded_column_cache_bytes`],
+/// [`crate::set_io_blocking_threads`]).
 ///
 /// Load failure falls back to the embedded defaults so a read site
 /// never panics on a malformed host config.
@@ -2522,6 +2532,16 @@ storage:
         let cfg =
             Config::from_figment(Figment::new().merge(Yaml::string(yaml))).expect("parse config");
         assert_eq!(cfg.memory.decoded_column_cache_bytes, 1000);
+    }
+
+    #[test]
+    fn io_blocking_threads_defaults_to_unset_and_parses_a_value() {
+        let cfg = Config::defaults().expect("embedded default must parse");
+        assert_eq!(cfg.memory.io_blocking_threads, None);
+        let yaml = "memory:\n  io_blocking_threads: 100\n";
+        let cfg =
+            Config::from_figment(Figment::new().merge(Yaml::string(yaml))).expect("parse config");
+        assert_eq!(cfg.memory.io_blocking_threads, Some(100));
     }
 
     #[test]

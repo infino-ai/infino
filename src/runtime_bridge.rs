@@ -48,7 +48,9 @@ use tokio::{
     sync::oneshot,
     task::{self, block_in_place},
 };
-use tracing::{Instrument, Span, error};
+use tracing::{Instrument, Span, debug, error, warn};
+
+use crate::{catalog::MAX_CANCELLABLE_OPENS, config};
 
 /// Fallback worker count for [`build_query_runtime`] when the host's available
 /// parallelism can't be determined.
@@ -57,6 +59,13 @@ const FALLBACK_QUERY_RUNTIME_WORKERS: usize = 4;
 /// 16 MiB workers instead of tokio's 2 MiB default: DataFusion planning recurses heavily on large
 /// queries (2 MiB overflows near 1000 OR terms), and a stack overflow aborts, it does not error.
 const QUERY_RUNTIME_WORKER_STACK: usize = 16 * 1024 * 1024;
+
+/// Name of the shared runtime's threads, workers and blocking threads alike.
+const IO_RUNTIME_THREAD_NAME: &str = "infino-io";
+
+/// Blocking threads [`min_io_blocking_threads`] leaves free for the work that
+/// the threads it counts wait for.
+const SPARE_IO_BLOCKING_THREADS: usize = 1;
 
 /// Drive `fut` to completion from a sync context. Uses the ambient
 /// tokio runtime if present (via `block_in_place + Handle::block_on`),
@@ -367,8 +376,64 @@ where
 /// drops from inside a caller's async context have nothing to tear down.
 static SHARED_IO_RUNTIME: OnceLock<Arc<runtime::Runtime>> = OnceLock::new();
 
+/// The shared runtime, started on first use. The most blocking threads it may
+/// run is what the embedder gave [`set_io_blocking_threads`] when it called
+/// that first, else the config's `memory.io_blocking_threads`.
 pub(crate) fn shared_io_runtime() -> Arc<runtime::Runtime> {
-    Arc::clone(SHARED_IO_RUNTIME.get_or_init(|| build_query_runtime("infino-io")))
+    Arc::clone(SHARED_IO_RUNTIME.get_or_init(|| {
+        build_query_runtime(
+            IO_RUNTIME_THREAD_NAME,
+            config::global().memory.io_blocking_threads,
+        )
+    }))
+}
+
+/// Let the engine's I/O runtime run at most `threads` blocking threads, in
+/// place of the config's `memory.io_blocking_threads`.
+///
+/// For an embedder that bounds the process's memory. These threads read
+/// local files, decode manifests and open tables. Each keeps some of the
+/// memory it freed, so a process that runs many of them holds more. They do
+/// not include the runtime's workers, one per CPU.
+///
+/// A value under 65 plus one per CPU is raised to that: up to 64 table opens
+/// and every worker may hold one of these threads while waiting for work that
+/// needs another, and with none free they would wait for each other forever.
+/// That covers a process with a few connections. On local storage each
+/// connection may also hold one while it waits to commit, so a process with
+/// many connections to one directory needs one more for each.
+///
+/// This starts the runtime, which the first connection does otherwise, and
+/// the runtime keeps its limit for the life of the process. So call this
+/// right after startup, before the first connection.
+/// Returns whether it took effect: `false`, changing nothing, once the
+/// runtime is running.
+#[must_use = "the runtime keeps the limit it started with when this returns false"]
+pub fn set_io_blocking_threads(threads: usize) -> bool {
+    let mut took = false;
+    SHARED_IO_RUNTIME.get_or_init(|| {
+        took = true;
+        build_query_runtime(IO_RUNTIME_THREAD_NAME, Some(threads))
+    });
+    if !took {
+        debug!(threads, "I/O runtime already running; keeping its limit");
+    }
+    took
+}
+
+/// The fewest blocking threads the shared runtime may be limited to. An open
+/// holds one while its manifest reads and decodes need another, and a worker
+/// that blocks in place hands its tasks to one. With every thread held that
+/// way none is left to finish the work they wait for, hence the spare.
+fn min_io_blocking_threads(workers: usize) -> usize {
+    MAX_CANCELLABLE_OPENS + workers + SPARE_IO_BLOCKING_THREADS
+}
+
+/// How many workers a query runtime runs: one per CPU.
+fn query_runtime_workers() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(FALLBACK_QUERY_RUNTIME_WORKERS)
 }
 
 /// Shared multi-thread runtime for driving the sync query API's async I/O.
@@ -378,22 +443,35 @@ pub(crate) fn shared_io_runtime() -> Arc<runtime::Runtime> {
 /// `block_in_place` panics on a `current_thread` runtime. Workers scale to
 /// the CPU count so a cold query's per-superfile fan-out overlaps instead
 /// of serializing.
-fn build_query_runtime(thread_name: &str) -> Arc<runtime::Runtime> {
-    let workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(FALLBACK_QUERY_RUNTIME_WORKERS);
-    Arc::new(
-        runtime::Builder::new_multi_thread()
-            .worker_threads(workers)
-            .thread_stack_size(QUERY_RUNTIME_WORKER_STACK)
-            .enable_all()
-            .thread_name(thread_name)
-            .build()
-            .expect(
-                "invariant: tokio Runtime build only fails on \
+///
+/// `blocking_threads` is the most blocking threads it runs beside its
+/// workers, raised to [`min_io_blocking_threads`]; `None` keeps tokio's
+/// default.
+fn build_query_runtime(
+    thread_name: &str,
+    blocking_threads: Option<usize>,
+) -> Arc<runtime::Runtime> {
+    let workers = query_runtime_workers();
+    let mut builder = runtime::Builder::new_multi_thread();
+    builder
+        .worker_threads(workers)
+        .thread_stack_size(QUERY_RUNTIME_WORKER_STACK)
+        .enable_all()
+        .thread_name(thread_name);
+    if let Some(asked) = blocking_threads {
+        let least = min_io_blocking_threads(workers);
+        if asked < least {
+            warn!(
+                asked,
+                least, "too few I/O blocking threads; using the least"
+            );
+        }
+        builder.max_blocking_threads(asked.max(least));
+    }
+    Arc::new(builder.build().expect(
+        "invariant: tokio Runtime build only fails on \
                  catastrophic OS resource exhaustion",
-            ),
-    )
+    ))
 }
 
 fn build_current_thread_runtime() -> runtime::Runtime {
@@ -529,7 +607,7 @@ mod tests {
     /// to make the nested `block_on` legal.
     #[test]
     fn bridge_on_runtime_drives_on_the_passed_runtime() {
-        let owned = build_query_runtime("bridge-test");
+        let owned = build_query_runtime("bridge-test", None);
         let owned_id = format!("{:?}", owned.handle().id());
 
         // No ambient runtime: drives on the passed runtime.
@@ -542,7 +620,7 @@ mod tests {
         // Ambient multi-thread runtime present: the drive must STILL land on
         // the passed runtime — under the old ambient-preferring behavior this
         // assertion fails with the ambient's id.
-        let ambient = build_query_runtime("bridge-test-ambient");
+        let ambient = build_query_runtime("bridge-test-ambient", None);
         let owned_for_task = Arc::clone(&owned);
         let seen = ambient.block_on(async move {
             tokio::spawn(async move {

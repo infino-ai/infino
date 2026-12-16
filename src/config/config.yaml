@@ -631,3 +631,13 @@ memory:
   # A program embedding the engine may size the cache itself instead
   # (set_decoded_column_cache_bytes), which takes the place of this value.
   decoded_column_cache_bytes: 0
+
+  # Most blocking threads the engine's I/O runtime runs, for the whole
+  # process, beside its workers (one per CPU). They read local files, decode
+  # manifests and open tables, and each keeps some of the memory it freed, so
+  # a lower limit holds the process's memory down. Unset (default) keeps
+  # tokio's limit of 512. A value under 65 plus one per CPU is raised to that,
+  # since fewer could leave every thread waiting for another.
+  # A program embedding the engine may set the limit itself instead
+  # (set_io_blocking_threads), which takes the place of this value.
+  # io_blocking_threads: 128
