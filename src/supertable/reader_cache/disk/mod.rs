@@ -287,6 +287,10 @@ struct BackgroundFill {
     /// When the download failed, in [`DiskCacheStore::now_us`] time. A retry is a new download,
     /// so this is set at most once.
     failed_at_us: OnceLock<u64>,
+    /// Raised when a pause starts waiting for the download's chunks in flight, so a test can act
+    /// while it waits.
+    #[cfg(test)]
+    drain_entered: Notify,
 }
 
 impl BackgroundFill {
