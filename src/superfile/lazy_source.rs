@@ -41,7 +41,7 @@
 use std::{fmt, ops::Range, sync::Arc};
 
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::future::try_join_all;
 
 use crate::runtime_bridge::bridge_sync_to_async_send;
@@ -652,31 +652,6 @@ impl Source {
             .map(|b| b.expect("every slot filled by sync or async path"))
             .collect())
     }
-
-    /// `range`, fetched as contiguous parts of at most `part_bytes` at once and joined in order:
-    /// for a read on a query's critical path, which one request would stream over one
-    /// connection, so it arrives in the time of a part rather than of the whole. A range the
-    /// source holds, or one no larger than a part, is one read.
-    pub async fn range_in_parts_async(
-        &self,
-        range: Range<usize>,
-        part_bytes: usize,
-    ) -> Result<Bytes, LazyByteSourceError> {
-        if range.len() <= part_bytes.max(1) || self.try_get_range_sync(range.clone()).is_some() {
-            return self.range_async(range).await;
-        }
-        let parts: Vec<Range<usize>> = range
-            .clone()
-            .step_by(part_bytes)
-            .map(|start| start..(start + part_bytes).min(range.end))
-            .collect();
-        let fetched = self.get_ranges_parallel_async(&parts).await?;
-        let mut joined = BytesMut::with_capacity(range.len());
-        for part in fetched {
-            joined.extend_from_slice(&part);
-        }
-        Ok(joined.freeze())
-    }
 }
 
 /// In-memory `LazyByteSource` adapter — useful for tests and
@@ -1037,77 +1012,7 @@ pub(crate) fn held_table_bytes(tables: &mut Vec<(usize, usize)>) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-
     use super::*;
-
-    /// Bytes of the parts test's source, and the part size it reads them in.
-    const PARTS_SOURCE_BYTES: usize = 10_000;
-    const PARTS_PART_BYTES: usize = 3_000;
-
-    /// A lazy source over bytes that counts the reads that reach it.
-    #[derive(Debug)]
-    struct ReadCountingSource {
-        inner: BytesLazyByteSource,
-        reads: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl LazyByteSource for ReadCountingSource {
-        fn size(&self) -> u64 {
-            self.inner.size()
-        }
-        async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
-            self.reads.fetch_add(1, AtomicOrdering::SeqCst);
-            self.inner.range(start, len).await
-        }
-        fn try_get_range_sync(&self, _: u64, _: u64) -> Option<Bytes> {
-            None
-        }
-    }
-
-    /// A range read in parts is the range's bytes, in one read per part; one no larger than a
-    /// part is one read, and so is a range an in-memory source holds.
-    #[tokio::test]
-    async fn a_range_read_in_parts_is_its_bytes_in_one_read_per_part() {
-        // A lazy source of PARTS_SOURCE_BYTES distinct-ish bytes that counts its reads:
-        //  - 1..9_001 in parts of PARTS_PART_BYTES is those bytes, in three reads;
-        //  - 0..PARTS_PART_BYTES is one read;
-        //  - an in-memory source answers a range of many parts whole.
-        // This test pins the split and the join of a read in parts.
-        let payload = Bytes::from(
-            (0..PARTS_SOURCE_BYTES)
-                .map(|i| (i % 251) as u8)
-                .collect::<Vec<_>>(),
-        );
-        let counting = Arc::new(ReadCountingSource {
-            inner: BytesLazyByteSource::new(payload.clone()),
-            reads: AtomicUsize::new(0),
-        });
-        let source = Source::Lazy(Arc::clone(&counting) as Arc<dyn LazyByteSource>);
-        let range = 1..9_001;
-        let read = source
-            .range_in_parts_async(range.clone(), PARTS_PART_BYTES)
-            .await
-            .expect("read");
-        assert_eq!(read, payload.slice(range));
-        assert_eq!(counting.reads.load(AtomicOrdering::SeqCst), 3);
-
-        let before = counting.reads.load(AtomicOrdering::SeqCst);
-        let one = source
-            .range_in_parts_async(0..PARTS_PART_BYTES, PARTS_PART_BYTES)
-            .await
-            .expect("read");
-        assert_eq!(one, payload.slice(0..PARTS_PART_BYTES));
-        assert_eq!(counting.reads.load(AtomicOrdering::SeqCst), before + 1);
-
-        let resident = Source::InMemory(payload.clone());
-        let whole = resident
-            .range_in_parts_async(0..PARTS_SOURCE_BYTES, PARTS_PART_BYTES)
-            .await
-            .expect("read");
-        assert_eq!(whole, payload);
-    }
 
     /// Ranges in any order, overlapping, repeated and far apart.
     ///  - each range's piece from `members` is the bytes `restore` gives it.
