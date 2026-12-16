@@ -1004,6 +1004,30 @@ mod tests {
         check_sort_against_a_comparison_sort::<SMALL_RADIX_MIN>();
     }
 
+    /// A worker's buffers stay charged at their high-water after a short
+    /// term, and a term that grew them past what is kept drops them and
+    /// their charge when it settles.
+    #[test]
+    fn a_long_term_gives_its_buffers_and_their_charge_back_when_it_settles() {
+        let budget = ConnectionMemoryBudget::measured();
+        let mut work = TermWork::new(Some(&budget));
+        work.postings
+            .reserve(KEEP_WORK_BYTES / size_of::<(u32, u32)>() / 2);
+        work.settle();
+        let kept = work.capacity_bytes();
+        assert!(kept > 0 && kept <= KEEP_WORK_BYTES, "premise: a short term");
+        assert_eq!(budget.used(), kept, "a short term's buffers stay charged");
+        work.postings.reserve(KEEP_WORK_BYTES);
+        work.held.at_least(work.capacity_bytes());
+        work.settle();
+        assert_eq!(
+            work.capacity_bytes(),
+            0,
+            "a long term's buffers are dropped"
+        );
+        assert_eq!(budget.used(), 0, "and their charge with them");
+    }
+
     /// The ranges a column is walked in cover its terms once each, in
     /// order: their walks, one after another, are the one walk.
     #[test]

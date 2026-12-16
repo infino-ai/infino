@@ -2704,6 +2704,37 @@ mod tests {
         assert_eq!(budget.used_bytes(), 0, "every chunk is given back");
     }
 
+    /// A merge holds the whole memory budget. The file still opens Warm, and the download waits
+    /// for the merge instead of being dropped, then lands once the merge lets go.
+    #[tokio::test]
+    async fn a_download_waits_for_a_merge_and_then_finishes() {
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_FOR_ONE_CHUNK);
+        let (_dir, store, recording) = memory_budgeted_store(&budget);
+        let (uri, _) = put_tiny_superfile(&recording).await;
+        let merge = budget.charge(budget.limit().expect("bounded"));
+
+        warm_open(&store, &uri).await;
+        let entry = store.cached.get(&uri).expect("the file is cached");
+        assert!(
+            matches!(entry.accounting, EntryAccounting::Eager),
+            "a merge running still opens Warm: the download runs after it"
+        );
+        drop(entry);
+        sleep(FILL_MEMORY_RETRY_INTERVAL * MEMORY_RETRIES_WATCHED).await;
+        assert!(
+            fill_of(&store, &uri).failed_at_us.get().is_none(),
+            "it waits, not fails"
+        );
+
+        drop(merge);
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("the download finishes");
+        assert!(store.is_mmap_promoted(&uri), "the download lands");
+        assert_eq!(budget.used_bytes(), 0, "every chunk is given back");
+    }
+
     /// A budget too small for any download opens Warm files as Stream: it charges only the blocks
     /// it reads, instead of reserving the whole file (and evicting others) for a download that
     /// never runs.
