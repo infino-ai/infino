@@ -16,7 +16,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -24,6 +24,9 @@ use std::{
 };
 
 use tracing::debug;
+
+/// Held while [`purge_allocator`] runs.
+static PURGING: Mutex<()> = Mutex::new(());
 
 /// Force the global allocator to return memory it has freed to the OS.
 ///
@@ -33,7 +36,11 @@ use tracing::debug;
 /// until that thread collects them. Without mimalloc on glibc (the
 /// language bindings), `malloc_trim` returns the free memory of every
 /// heap. A no-op on any other allocator.
+///
+/// One caller at a time: mimalloc skips a purge while another runs, so without the lock the
+/// second caller would return with nothing given back.
 pub fn purge_allocator() {
+    let _purging = PURGING.lock().unwrap_or_else(PoisonError::into_inner);
     #[cfg(all(not(miri), feature = "mimalloc"))]
     {
         // SAFETY: `mi_collect` is documented safe to call from any thread

@@ -130,6 +130,18 @@ impl<K: Eq + Hash, V: Clone> ByteLru<K, V> {
         state.bytes = state.bytes.saturating_add(bytes);
     }
 
+    /// Drop the least recently used values until `bytes` are let go, or none are left.
+    pub(crate) fn release_oldest(&self, bytes: usize) {
+        let mut state = self.state.lock().expect("decoded cache poisoned");
+        let target = state.bytes.saturating_sub(bytes);
+        while state.bytes > target {
+            let Some(oldest) = state.oldest else {
+                break;
+            };
+            state.remove(oldest);
+        }
+    }
+
     /// Drop every value.
     pub(crate) fn clear(&self) {
         let mut state = self.state.lock().expect("decoded cache poisoned");
@@ -142,7 +154,6 @@ impl<K: Eq + Hash, V: Clone> ByteLru<K, V> {
     }
 
     /// The bytes the kept values hold together.
-    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.state.lock().expect("decoded cache poisoned").bytes
     }

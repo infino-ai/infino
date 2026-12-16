@@ -45,7 +45,10 @@
 //!
 //! What bounds those batches is a process-wide limit on SQL (`resident`): a
 //! running statement is refused once the process's anonymous resident memory
-//! passes it. It reads the process, not the reservations, so it sees every
+//! passes it, unless letting go of decoded columns, or of what a statement
+//! stopped lately left behind, brings it back under; a new one first gives
+//! back what no statement uses.
+//! It reads the process, not the reservations, so it sees every
 //! batch whichever operator allocated it. The limit is 90% of the process's
 //! cgroup memory limit, or `memory.process_limit_bytes` in config; with
 //! neither, there is none.
@@ -129,7 +132,7 @@ mod resident;
 pub(crate) use datafusion_pool::{SqlSpill, budgeted_session_context};
 pub(crate) use resident::{
     over_process_limit, process_limit, process_limit_exceeded, process_over_limit,
-    recent_anon_rss_bytes, recent_anon_rss_reading,
+    recent_anon_rss_bytes, recent_anon_rss_reading, statement_stopped, stopped_lately,
 };
 
 test_visible! {

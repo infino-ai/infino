@@ -25,7 +25,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use arrow::compute::{
@@ -73,19 +73,23 @@ use parquet::{
 };
 use rayon::{ThreadPool, prelude::*};
 use roaring::RoaringBitmap;
-use tokio::sync::Semaphore;
+use tokio::{
+    sync::{Mutex, Semaphore},
+    task::spawn_blocking,
+    time::sleep,
+};
 use tracing::{Instrument, Span, warn};
 
 use crate::{
     error::{capped_column_list, closest_name},
     memory::{
         ConnectionMemoryBudget, over_process_limit, process_limit, process_limit_exceeded,
-        process_over_limit,
+        process_over_limit, statement_stopped, stopped_lately,
     },
     runtime_bridge::{run_on_pool, run_on_pool_unless_blocking},
     runtime_metrics::{
         op_stats::{OpStatsCollector, attached_to_future, timed_section},
-        rss::total_memory_bytes,
+        rss::{purge_allocator, total_memory_bytes},
     },
     superfile::{
         ReadError, SuperfileReader,
@@ -102,6 +106,7 @@ use crate::{
         query::{
             SuperfileHit,
             candidate::{CandidatePlan, CandidateScope},
+            column_cache::{decoded_columns_cover, release_decoded_columns},
             df_object_store::{EXACT_MERGE_GAP_BYTES, merged_within},
             dispatch::{ReplanFuture, fanout_with_ordered, tombstone_deny_set},
             exec::{
@@ -378,13 +383,33 @@ pub(crate) async fn collect_plan_metered(
     Ok(batches)
 }
 
+/// When [`make_room`] lets columns go, it goes on until the process is this fraction of its limit
+/// below it, so the statement has memory to run in.
+const ROOM_DIVISOR: u64 = 10;
+
+/// How long after [`make_room`] failed the next try waits or is skipped, so many refused
+/// statements don't purge once each.
+const FUTILE_ROOM_BACKOFF: Duration = Duration::from_millis(100);
+
+/// How long a statement that finds the process over its limit waits for room before it is refused:
+/// a stopped statement holds its memory until the work it had already started finishes. An update
+/// or delete holds its table's writer while its own scan waits.
+const ROOM_WAIT: Duration = Duration::from_secs(1);
+
+/// When [`make_room`] last left the process over its limit. Held while it runs.
+static LAST_FUTILE_ROOM: Mutex<Option<Instant>> = Mutex::const_new(None);
+
 /// Run one SQL statement, planning through its last batch, raced against the process memory limit
 /// (see `memory::resident`). Planning holds the metadata of every file a scan keeps, which on a
 /// table of tens of thousands of files passes the limit before execution starts; execution streams
 /// batches the connection budget never sees. A refusal is `ResourcesExhausted`, a panic comes back
 /// as `ExecutionJoin`.
 ///  - no limit: `statement` runs right here, nothing raced.
-///  - over the limit before it starts: refused, `statement` never runs.
+///  - over the limit before it starts: memory nothing uses is given back ([`make_room`]), and the
+///    statement waits a moment for more ([`ROOM_WAIT`]). Refused, and never run, if the process is
+///    still over.
+///  - over the limit while it runs: refused, unless giving back what a statement stopped lately
+///    freed, or letting kept columns go, brings the process back under.
 ///  - otherwise it runs on a task of its own, as work over cached data can finish in one poll and a
 ///    check in the same task would only run after it. The task keeps this call's span and
 ///    `collector`.
@@ -399,15 +424,90 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static>(
     let Some(limit) = process_limit() else {
         return Ok(statement.await);
     };
-    if let Some(anon) = process_over_limit(limit) {
+    if process_over_limit(limit).is_some()
+        && let Some(anon) = still_over_after_waiting(limit).await
+    {
         return Err(over_process_limit(anon, limit));
     }
-    let running = SpawnedTask::spawn(attached_to_future(collector, statement.in_current_span()));
-    tokio::select! {
-        biased;
-        anon = process_limit_exceeded(limit) => Err(over_process_limit(anon, limit)),
-        joined = running => joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join))),
+    let mut stopped = NoteIfStopped { finished: false };
+    let mut running =
+        SpawnedTask::spawn(attached_to_future(collector, statement.in_current_span()));
+    loop {
+        tokio::select! {
+            biased;
+            anon = process_limit_exceeded(limit) => {
+                // It may be what is growing, so it is stopped at once unless there is likely
+                // memory to give back: a stopped statement's, or columns that cover the excess.
+                if !stopped_lately() && !decoded_columns_cover(anon - limit) {
+                    return Err(over_process_limit(anon, limit));
+                }
+                if let Some(anon) = still_over_after_making_room(limit).await {
+                    return Err(over_process_limit(anon, limit));
+                }
+            }
+            joined = &mut running => {
+                stopped.finished = true;
+                return joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join)));
+            }
+        }
     }
+}
+
+/// Tells the memory sampler the statement was stopped ([`statement_stopped`]) if it drops before
+/// the statement finished: refused, or cancelled by its caller.
+struct NoteIfStopped {
+    finished: bool,
+}
+
+impl Drop for NoteIfStopped {
+    fn drop(&mut self) {
+        if !self.finished {
+            statement_stopped();
+        }
+    }
+}
+
+/// [`still_over_after_making_room`], tried again for up to [`ROOM_WAIT`]. Only for a statement not
+/// yet started, which holds no memory while it waits.
+async fn still_over_after_waiting(limit: u64) -> Option<u64> {
+    let give_up = Instant::now() + ROOM_WAIT;
+    loop {
+        let over = still_over_after_making_room(limit).await?;
+        if Instant::now() >= give_up {
+            return Some(over);
+        }
+        sleep(FUTILE_ROOM_BACKOFF).await;
+    }
+}
+
+/// [`make_room`] off the runtime's workers, as returning gigabytes to the OS takes a while, and
+/// for one statement at a time. Returns the process's memory if it is still over `limit`.
+async fn still_over_after_making_room(limit: u64) -> Option<u64> {
+    let mut last_futile = LAST_FUTILE_ROOM.lock().await;
+    // Another statement may have made the room while this one waited for the lock.
+    let over = process_over_limit(limit)?;
+    if last_futile.is_some_and(|at| at.elapsed() < FUTILE_ROOM_BACKOFF) {
+        return Some(over);
+    }
+    let over = spawn_blocking(move || make_room(limit))
+        .await
+        .unwrap_or(Some(over));
+    *last_futile = over.map(|_| Instant::now());
+    over
+}
+
+/// Bring the process back under `limit` by giving back memory no statement uses: first what is
+/// freed but still held by the allocator, as a stopped statement leaves behind, then the least
+/// recently used decoded columns, if they can cover the rest. Returns the process's memory if it
+/// is still over.
+fn make_room(limit: u64) -> Option<u64> {
+    purge_allocator();
+    let anon = process_over_limit(limit)?;
+    if !release_decoded_columns(anon - limit, limit / ROOM_DIVISOR) {
+        return Some(anon);
+    }
+    purge_allocator();
+    process_over_limit(limit)
 }
 
 /// Fold DataFusion's row instrumentation into the per-query stats after a

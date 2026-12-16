@@ -7,7 +7,8 @@
 //! streams between its operators are never reserved. This reads what a
 //! container or cgroup memory limit kills on instead — the process's anonymous
 //! resident memory — and ends a running statement once it passes the
-//! process's limit.
+//! process's limit, unless letting go of decoded columns, or of what a
+//! statement stopped lately left behind, brings it back under.
 //!
 //! The limit is resolved once per process: `memory.process_limit_bytes` from
 //! config when it is set (`0` sets none), otherwise [`CGROUP_LIMIT_PERCENT`]
@@ -18,7 +19,8 @@
 //!
 //! One sampler thread serves the whole process. While at least one statement is
 //! watching it reads `RssAnon` every [`SAMPLE_EVERY`] and publishes the reading
-//! on a `watch` channel; with none watching it parks. A plain thread, not a
+//! on a `watch` channel; with none watching it parks, after giving a stopped
+//! statement's memory back to the OS ([`statement_stopped`]). A plain thread, not a
 //! runtime timer: a statement's CPU-bound partitions can hold every runtime
 //! worker for a whole batch, and a timer needs a free worker to fire.
 
@@ -38,13 +40,28 @@ use tracing::{info, warn};
 
 use crate::{
     config,
-    runtime_metrics::rss::{cgroup_memory_limit_bytes, status_anon_rss_bytes},
+    runtime_metrics::rss::{cgroup_memory_limit_bytes, purge_allocator, status_anon_rss_bytes},
 };
 
 /// How often the sampler reads the process's anonymous memory while a
 /// statement is watching. Growth that lasts longer than this is seen; a
 /// shorter spike may not be.
 const SAMPLE_EVERY: Duration = Duration::from_millis(100);
+
+/// How long after a statement is stopped its memory is looked for: work it had already started
+/// frees its memory only when it finishes.
+const STOPPED_LATELY: Duration = Duration::from_secs(10);
+
+/// In that time, how often the sampler gives freed memory back to the OS while no statement is
+/// watching.
+const IDLE_PURGE_EVERY: Duration = Duration::from_secs(1);
+
+/// It does so only past this share of the limit, so a process with room to spare keeps its pages
+/// for the next statement.
+const IDLE_PURGE_PERCENT: u64 = 50;
+
+/// When a statement was last stopped.
+static LAST_STOP: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// The sampler thread's name, as a stack dump shows it.
 const SAMPLER_THREAD_NAME: &str = "infino-rss-sampler";
@@ -171,7 +188,16 @@ fn start_sampler() -> Option<Sampler> {
                 // unparks this thread. An unpark that lands before the park
                 // makes the park return at once, so no wake is lost.
                 if publish.receiver_count() == 0 {
-                    thread::park();
+                    if !stopped_lately() {
+                        thread::park();
+                        continue;
+                    }
+                    thread::park_timeout(IDLE_PURGE_EVERY);
+                    let line = process_limit().map(|limit| limit / PERCENT * IDLE_PURGE_PERCENT);
+                    if publish.receiver_count() == 0 && line.and_then(process_over_limit).is_some()
+                    {
+                        purge_allocator();
+                    }
                     continue;
                 }
                 if let Some(anon) = status_anon_rss_bytes() {
@@ -256,6 +282,24 @@ pub(crate) async fn process_limit_exceeded(limit: u64) -> u64 {
         }
     }
     pending().await
+}
+
+/// Tell the sampler a statement was refused or cancelled while it ran: the allocator keeps what it
+/// frees, and nothing else gives that back while the process is idle.
+pub(crate) fn statement_stopped() {
+    *LAST_STOP.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    if let Some(sampler) = SAMPLER.get() {
+        sampler.thread.unpark();
+    }
+}
+
+/// Whether a statement was stopped in the last [`STOPPED_LATELY`], so memory it freed may still
+/// count against the process.
+pub(crate) fn stopped_lately() -> bool {
+    LAST_STOP
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|at| at.elapsed() < STOPPED_LATELY)
 }
 
 /// The refusal a statement ends with when the process passes its limit. It
