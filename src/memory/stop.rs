@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Infino Authors
+
 //! A statement's stop: raised once the process memory limit refuses the statement, or once the
 //! statement is dropped before it finishes (a cancel). Dropping a statement aborts its tasks only
 //! at their next await, so the statistics work it started inside a poll (a scan derive decoding a

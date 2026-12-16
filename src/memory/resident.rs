@@ -642,9 +642,10 @@ mod tests {
             let hand_back = HandBack::new(every);
             let purges = Cell::new(0);
             for _ in 0..2 {
-                hand_back
+                let read = hand_back
                     .over_after(|| Some(OVER), || purges.set(purges.get() + 1))
                     .await;
+                assert_eq!(read, Some(OVER), "window {every:?}: each start reads again");
             }
             assert_eq!(purges.get(), hand_backs, "window {every:?}");
         }
