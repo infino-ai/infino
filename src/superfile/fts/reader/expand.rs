@@ -852,35 +852,9 @@ impl FtsReader {
             )));
         };
         let keys_at = self.dict_keys_at;
-        let index = self
-            .word_index
-            .get_or_try_init(|| async {
-                work.planned_ranges += 1;
-                // The side dictionary's CRC comes with it, for a reader that checks.
-                let with_crc = self
-                    .source
-                    .range_async(keys_at..side.end + format::CRC_BYTES)
-                    .await
-                    .map_err(|e| FtsError::RangeFetch {
-                        what: "fts/word index",
-                        source: e,
-                    })?;
-                let body = with_crc.slice(..side.end - keys_at);
-                if self.verify_crc
-                    && read_u32_le(&with_crc[side.end - keys_at..])
-                        != crc32c(&body[side.start - keys_at..])
-                {
-                    return Err(FtsError::Read(ReadError::ChecksumMismatch {
-                        section: "fts/side dict",
-                        column: String::new(),
-                    }));
-                }
-                Ok(body)
-            })
-            .await?
-            .clone();
         let tail_len = self.dict_range.end - keys_at;
         let blocks_end = keys_at - self.dict_range.start;
+        let (index, side_bytes) = self.dict_index_and_side(keys_at, side, work).await?;
         let block_spans: Vec<Option<(usize, Range<usize>)>> = {
             let block_index = BlockIndex::open(&index[..tail_len], blocks_end).map_err(|e| {
                 FtsError::Read(ReadError::Malformed(format!("fts dictionary: {e}")))
@@ -911,9 +885,78 @@ impl FtsReader {
             index,
             tail_len,
             blocks_end,
-            side_at: side.start - keys_at,
+            side: side_bytes,
             spans,
         })
+    }
+
+    /// The term dictionary's index (key area, table and footer, from `keys_at`) and the side
+    /// dictionary's body (`side`, CRC checked for a reader that checks), each read once per reader.
+    /// Read together, in one range, when neither is held; a reader that kept only the index (see
+    /// [`FtsReader::without_query_data`]) reads the side dictionary alone.
+    async fn dict_index_and_side(
+        &self,
+        keys_at: usize,
+        side: Range<usize>,
+        work: &mut MatchWork,
+    ) -> Result<(Bytes, Bytes), FtsError> {
+        let index_end = self.dict_range.end;
+        let check_side = |side_with_crc: &Bytes| -> Result<Bytes, FtsError> {
+            let body = side_with_crc.slice(..side.len());
+            if self.verify_crc && read_u32_le(&side_with_crc[side.len()..]) != crc32c(&body) {
+                return Err(FtsError::Read(ReadError::ChecksumMismatch {
+                    section: "fts/side dict",
+                    column: String::new(),
+                }));
+            }
+            Ok(body)
+        };
+        if self.dict_index.get().is_none() && self.side_dict.get().is_none() {
+            work.planned_ranges += 1;
+            // The side dictionary's CRC comes with it, for a reader that checks.
+            let with_crc = self
+                .source
+                .range_async(keys_at..side.end + format::CRC_BYTES)
+                .await
+                .map_err(|e| FtsError::RangeFetch {
+                    what: "fts/word index",
+                    source: e,
+                })?;
+            let side_body = check_side(&with_crc.slice(side.start - keys_at..))?;
+            let _ = self.dict_index.set(with_crc.slice(..index_end - keys_at));
+            let _ = self.side_dict.set(side_body);
+        }
+        let index = self
+            .dict_index
+            .get_or_try_init(|| async {
+                work.planned_ranges += 1;
+                self.source
+                    .range_async(keys_at..index_end)
+                    .await
+                    .map_err(|e| FtsError::RangeFetch {
+                        what: "fts/dict index",
+                        source: e,
+                    })
+            })
+            .await?
+            .clone();
+        let side_body = self
+            .side_dict
+            .get_or_try_init(|| async {
+                work.planned_ranges += 1;
+                let with_crc = self
+                    .source
+                    .range_async(side.start..side.end + format::CRC_BYTES)
+                    .await
+                    .map_err(|e| FtsError::RangeFetch {
+                        what: "fts/side dict",
+                        source: e,
+                    })?;
+                check_side(&with_crc)
+            })
+            .await?
+            .clone();
+        Ok((index, side_body))
     }
 
     /// For each of `terms`, the Parquet rows of `column` that hold the term
@@ -1216,17 +1259,17 @@ fn walk_verdict(pattern: TermPattern<'_>, term: &str, view: &str, fold: bool) ->
     }
 }
 
-/// The reads [`walk_word_prefixes`] walks: the term dictionary's index and the side dictionary
-/// (`index`, the bytes from the term dictionary's key area to the side dictionary's end), and
-/// for each pattern the blocks that may hold its word prefix, with the first one's number.
+/// The reads [`walk_word_prefixes`] walks: the term dictionary's index (`index`, from its key
+/// area), the side dictionary (`side`), and for each pattern the blocks that may hold its word
+/// prefix, with the first one's number.
 struct WordPrefixReads {
     index: Bytes,
     /// Bytes of `index` that are the term dictionary's index (key area, table and footer).
     tail_len: usize,
     /// Where the term dictionary's blocks end and its key area starts, in the dictionary.
     blocks_end: usize,
-    /// Where the side dictionary starts in `index`.
-    side_at: usize,
+    /// The side dictionary's body.
+    side: Bytes,
     spans: Vec<Option<(usize, Bytes)>>,
 }
 
@@ -1246,7 +1289,7 @@ fn walk_word_prefixes(
         |e: String| FtsError::Read(ReadError::Malformed(format!("fts dictionary: {e}")));
     let index =
         BlockIndex::open(&reads.index[..reads.tail_len], reads.blocks_end).map_err(malformed)?;
-    let side = TermBlocks::open(&reads.index[reads.side_at..]).map_err(malformed)?;
+    let side = TermBlocks::open(&reads.side).map_err(malformed)?;
     let term_start = make_key(column, "").len();
     let mut bad_key = false;
     let mut refused: Option<FtsError> = None;
@@ -2018,7 +2061,8 @@ mod tests {
             }
         }
         // The dictionary's index and the side dictionary stay with the reader, which counts them.
-        let index = r.word_index.get().map_or(0, Bytes::len);
+        let index =
+            r.dict_index.get().map_or(0, Bytes::len) + r.side_dict.get().map_or(0, Bytes::len);
         assert!(index > 0, "the prefix walks read the index");
         assert!(
             r.held_bytes() >= held + index,

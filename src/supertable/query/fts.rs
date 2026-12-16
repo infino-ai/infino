@@ -78,7 +78,7 @@ use std::{
     iter::repeat_n,
     slice,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
     },
     time::Instant,
@@ -224,6 +224,25 @@ impl Default for GlobalIdfCache {
 }
 
 impl GlobalIdfCache {
+    /// Drop every cached idf.
+    pub(crate) fn clear(&self) {
+        self.state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .idf
+            .clear();
+    }
+
+    /// How many idfs are cached.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .idf
+            .len()
+    }
+
     /// Cached idf per term under `manifest_id`, `None` per miss. Every
     /// slot is a miss when the cache tracks a different generation.
     fn get(&self, manifest_id: u64, column: &str, terms: &[String]) -> Vec<Option<f32>> {

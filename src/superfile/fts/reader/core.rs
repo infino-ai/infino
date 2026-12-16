@@ -723,9 +723,13 @@ pub struct FtsReader {
     /// Where the term dictionary's key area starts, so its index reads without its blocks; the
     /// dictionary's end on a blob without a side dictionary.
     pub(super) dict_keys_at: usize,
-    /// The term dictionary's index, footer and CRC and the side dictionary, read once by the
-    /// first word pattern that needs them. Shared by every view cloned from this reader.
-    pub(super) word_index: Arc<OnceCell<Bytes>>,
+    /// The term dictionary's index: its key area, block table and footer, read once by the
+    /// first word pattern that needs it, with the side dictionary. Shared by every view cloned
+    /// from this reader.
+    pub(super) dict_index: Arc<OnceCell<Bytes>>,
+    /// The side dictionary's body, read once with the dictionary's index by the first word
+    /// pattern that needs it. Shared by every view cloned from this reader.
+    pub(super) side_dict: Arc<OnceCell<Bytes>>,
     /// One gate per column around reading its length array into its norms: concurrent scored
     /// queries (or one query's cursors) on a cold column wait on the read in flight, not issue
     /// their own. Held across the read's `await`, never across a thread: a waiter parks a task.
@@ -935,7 +939,50 @@ impl FtsReader {
             _ => self.kept_pages.held_bytes(),
         };
         doc_map
-            + self.word_index.get().map_or(0, Bytes::len)
+            + self.dict_index.get().map_or(0, Bytes::len)
+            + self.side_dict.get().map_or(0, Bytes::len)
+            + self.block_tables.held_bytes()
+            + self
+                .columns
+                .iter()
+                .map(ColumnMeta::held_bytes)
+                .sum::<usize>()
+    }
+
+    /// A reader of the same blob holding only what describes it: the header and directories
+    /// read at open, the columns' metadata and the term dictionary's index. What reads loaded
+    /// from the blob's data is left behind: the doc-id map (unless the blob is in row order, which
+    /// needs none) and its kept pages, each column's norms, long terms' block tables and the side
+    /// dictionary. It keeps its ranges where this reader does, in its table's kept ranges, which
+    /// a table keeping only metadata empties after each query. See
+    /// [`SuperfileReader::without_query_data`](crate::superfile::SuperfileReader).
+    pub(crate) fn without_query_data(&self) -> Self {
+        let mut fresh = self.clone();
+        let loads = LoadWatch::default();
+        fresh.block_tables = Arc::new(BlockTableCache::new(loads.clone()));
+        fresh.loads = loads;
+        fresh.side_dict = Arc::default();
+        fresh.norms_reads = self.columns.iter().map(|_| NormsGate::default()).collect();
+        for column in &mut fresh.columns {
+            column.base_norms = Arc::default();
+            column.view_norms = Arc::default();
+        }
+        if self.doc_map_region.is_some() {
+            fresh.doc_map = Arc::new(OnceCell::new());
+        }
+        fresh.kept_pages = Arc::default();
+        fresh
+    }
+
+    /// What [`Self::without_query_data`] leaves behind, in bytes, for a test that it was left.
+    #[cfg(test)]
+    pub(crate) fn query_data_bytes(&self) -> usize {
+        let doc_map = match (self.doc_map.get(), &self.doc_map_region) {
+            (Some(DocMap::Permuted(map)), Some(_)) => map.len().max(1),
+            _ => self.kept_pages.held_bytes(),
+        };
+        doc_map
+            + self.side_dict.get().map_or(0, Bytes::len)
             + self.block_tables.held_bytes()
             + self
                 .columns
@@ -1547,7 +1594,8 @@ impl FtsReader {
             dict_range,
             side_dict_range,
             dict_keys_at,
-            word_index: Arc::default(),
+            dict_index: Arc::default(),
+            side_dict: Arc::default(),
             norms_reads: columns.iter().map(|_| NormsGate::default()).collect(),
             postings_range,
             positions_range,

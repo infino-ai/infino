@@ -395,6 +395,34 @@ impl Default for Consistency {
     }
 }
 
+/// What a connection keeps between queries, beside the tables it has open.
+///
+/// A table opened without a disk cache keeps, between queries, the readers of
+/// the files it read and what reads loaded into them, the postings and term
+/// index entries it fetched, and the statistics and values it decoded, so a
+/// query asked again reads less than it did the first time. Each is bounded
+/// and charged to the connection's memory budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeepBetweenQueries {
+    /// Keep everything a query read that may serve a later one, within
+    /// bounds: the default.
+    #[default]
+    All,
+    /// Keep only what describes the table and its files: the manifest, each
+    /// file's footer and page index, the term index's root and level heads,
+    /// each full-text dictionary's block index, and the directories of a
+    /// file's id and range indexes. Nothing a query read from a file's data,
+    /// or worked out from it, outlives the query: postings, term dictionaries'
+    /// blocks, doc-id maps, norms, decoded rows, statistics worked out from
+    /// deleted rows, term index tiers and per-term lookups, and the scores
+    /// worked out from them. The manifest's own statistics are metadata and
+    /// stay. A query asked again then reads
+    /// the same data as it did the first time, and a query's cost does not
+    /// depend on the queries before it. Within one query, what it reads is
+    /// still read once and shared.
+    Metadata,
+}
+
 /// All knobs needed to construct a supertable.
 ///
 /// Holds both the immutable per-supertable configuration (schema,
@@ -831,6 +859,9 @@ pub struct SupertableOptions {
     /// Whether the open reads the per-column statistics (summaries sections and rollups): `false`
     /// for a handle opened for a statement that uses none, like `COUNT(*)`. Default `true`.
     pub(crate) load_statistics: bool,
+    /// What the table keeps between queries (see [`KeepBetweenQueries`]):
+    /// the connection's setting.
+    pub(crate) keep_between_queries: KeepBetweenQueries,
     /// Per-table override for the **user** grid's cell count (trained at
     /// the first commit and stamped into the manifest; changing it later
     /// affects new tables only). `None` → `vector.user_cell_count` from
@@ -1026,6 +1057,7 @@ impl SupertableOptions {
             read_consistency: Consistency::default(),
             summary_centroids_from_superfiles: false,
             load_statistics: true,
+            keep_between_queries: KeepBetweenQueries::All,
             user_cell_count: None,
             hidden_cell_count: None,
             companions: Vec::new(),
@@ -1090,6 +1122,19 @@ impl SupertableOptions {
     /// Default: [`Consistency::BoundedStaleness`] with a 1s window.
     pub fn with_read_consistency(mut self, consistency: Consistency) -> Self {
         self.read_consistency = consistency;
+        self
+    }
+
+    /// Keep between queries only what [`KeepBetweenQueries`] says. Under
+    /// [`KeepBetweenQueries::Metadata`] the SQL scan keeps no decoded columns
+    /// (the process's cache serves other tables, so it is bypassed here, not
+    /// cleared), and the rest of what a query keeps is dropped once it ends
+    /// ([`Supertable::forget_query_data`](crate::supertable::Supertable)).
+    pub(crate) fn with_keep_between_queries(mut self, keep: KeepBetweenQueries) -> Self {
+        self.keep_between_queries = keep;
+        if keep == KeepBetweenQueries::Metadata {
+            self.decoded_columns = None;
+        }
         self
     }
 

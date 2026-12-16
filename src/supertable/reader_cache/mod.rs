@@ -129,6 +129,34 @@ pub trait SuperfileReaderCache: Send + Sync {
     /// options. Default: nothing is kept, so nothing is charged.
     fn attach_memory_budget(&self, _budget: &Arc<crate::memory::ConnectionMemoryBudget>) {}
 
+    /// Keep only metadata from now until the next query: swap each reader
+    /// [`Self::keep_lazy`] kept for one holding only its file's metadata, and
+    /// drop the postings, positions and dictionaries kept for them. For a
+    /// table that keeps only metadata between queries, after each query.
+    /// Default: nothing is kept.
+    fn forget_query_data(&self) {}
+
+    /// What the readers [`Self::keep_lazy`] kept hold that
+    /// [`Self::forget_query_data`] drops, in bytes. Default: nothing is kept.
+    #[cfg(test)]
+    fn query_data_bytes(&self) -> usize {
+        0
+    }
+
+    /// The bytes of the ranges kept for the readers [`Self::keep_lazy`]
+    /// kept. Default: nothing is kept.
+    #[cfg(test)]
+    fn kept_ranges_bytes(&self) -> usize {
+        0
+    }
+
+    /// How many readers [`Self::keep_lazy`] kept, and what they hold
+    /// together. Default: nothing is kept.
+    #[cfg(test)]
+    fn kept_readers(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
     /// The bytes the readers [`Self::keep_lazy`] kept weigh together, which
     /// is what they hold against the connection's budget, with the postings
     /// and positions they fetched and kept. For tests that tell what a

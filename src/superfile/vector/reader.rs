@@ -250,6 +250,48 @@ impl ColumnReader {
             + quant
     }
 
+    /// This column without what reads loaded from the blob's data: its lazily parsed quantizer
+    /// and per-doc norms and its transposed codes. See [`VectorReader::without_query_data`].
+    fn without_query_data(&self) -> Self {
+        Self {
+            transposed_codes: Arc::new(TransposedCodeCache::default()),
+            name: self.name.clone(),
+            field_id: self.field_id,
+            dim: self.dim,
+            n_cent: self.n_cent,
+            n_docs: self.n_docs,
+            metric: self.metric,
+            rot_seed: self.rot_seed,
+            rerank_codec: self.rerank_codec,
+            sq8_meta: self.sq8_meta.clone(),
+            lazy_sq8_parsed: OnceLock::new(),
+            loads: LoadWatch::default(),
+            subsection_range: self.subsection_range.clone(),
+            summary_off: self.summary_off,
+            centroids_off: self.centroids_off,
+            cluster_idx_off: self.cluster_idx_off,
+            codec_meta_off: self.codec_meta_off,
+            per_cluster_blocks_off: self.per_cluster_blocks_off,
+            stable_ids_off: self.stable_ids_off,
+            quant: self.quant.clone(),
+            rot: Arc::clone(&self.rot),
+        }
+    }
+
+    /// What [`Self::without_query_data`] leaves behind, in bytes.
+    #[cfg(test)]
+    fn query_data_bytes(&self) -> usize {
+        let parsed = self.lazy_sq8_parsed.get().map_or(0, |parsed| {
+            sq8_meta_bytes(
+                &parsed.scale,
+                &parsed.offset,
+                parsed.per_doc_norms.as_deref(),
+            )
+            .max(1)
+        });
+        parsed + self.transposed_codes.held_bytes()
+    }
+
     /// byte range covering one cluster's
     /// `[codes_chunk + doc_ids_chunk]` block as a single
     /// contiguous span. Pulled in **one** range fetch per
@@ -484,6 +526,46 @@ impl VectorReader {
                 .columns
                 .iter()
                 .map(ColumnReader::held_bytes)
+                .sum::<usize>()
+    }
+
+    /// A reader of the same blob holding only what describes it: the columns' open-time
+    /// structures (offsets, rotations, quantizer metadata parsed at open). Left behind: what
+    /// reads loaded from the blob's data, the columns' lazily parsed quantizers and per-doc norms
+    /// and their transposed codes, and the stashed stable-id region. See
+    /// [`SuperfileReader::without_query_data`](crate::superfile::SuperfileReader).
+    pub(crate) fn without_query_data(&self) -> Self {
+        Self {
+            source: self.source.clone(),
+            n_docs: self.n_docs,
+            columns: self
+                .columns
+                .iter()
+                .map(ColumnReader::without_query_data)
+                .collect(),
+            column_id_by_name: self.column_id_by_name.clone(),
+            cell_ids: self.cell_ids.clone(),
+            flat_cluster_base: self.flat_cluster_base.clone(),
+            cold_stable_id_region: std::sync::Mutex::new(None),
+            loads: LoadWatch::default(),
+            range_hint: self.range_hint.clone(),
+        }
+    }
+
+    /// What [`Self::without_query_data`] leaves behind, in bytes, for a test that it was left.
+    #[cfg(test)]
+    pub(crate) fn query_data_bytes(&self) -> usize {
+        let stashed = self
+            .cold_stable_id_region
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |region| region.len().max(1));
+        stashed
+            + self
+                .columns
+                .iter()
+                .map(ColumnReader::query_data_bytes)
                 .sum::<usize>()
     }
 
@@ -4870,6 +4952,17 @@ struct TransposedCluster {
 }
 
 impl TransposedCodeCache {
+    /// Bytes of the transposed blocks built so far.
+    #[cfg(test)]
+    fn held_bytes(&self) -> usize {
+        self.clusters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(|cluster| cluster.bytes.len())
+            .sum()
+    }
+
     /// Return the cluster's transposed code blocks, building them on
     /// first touch. `None` = the memory budget declined the bytes; the
     /// caller falls back to the row-major scan for this cluster.

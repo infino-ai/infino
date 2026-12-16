@@ -1311,6 +1311,67 @@ impl SuperfileReader {
         }
     }
 
+    /// A reader of the same file holding only what describes it: the parsed
+    /// footer with its page index, what a scan derived from them, the
+    /// open's buffers (the file's tail and the index headers and directories
+    /// read at open), the full-text dictionaries' block indexes, the vector
+    /// columns' open-time structures, and the directories of the id sidecar
+    /// and the range index. Nothing a read loaded from the file's data comes
+    /// along: the doc-id map and its pages, norms, block tables, side
+    /// dictionaries, the scored view, the id sidecar's block bounds, the
+    /// vector norms, transposed codes and stashed id region. For a table
+    /// that keeps only metadata between queries
+    /// ([`KeepBetweenQueries::Metadata`](crate::supertable::KeepBetweenQueries)):
+    /// the next query reads those again. A caller still holding this reader
+    /// keeps what it loaded until it lets go; nothing it loads from now on
+    /// reaches the new one.
+    pub(crate) fn without_query_data(&self) -> Self {
+        Self {
+            bytes: self.bytes.clone(),
+            footer: ArcSwap::new(self.footer.load_full()),
+            page_index_loaded: self.page_index_loaded.clone(),
+            scan_footer: self.scan_footer.clone(),
+            scan_shape: self.scan_shape.clone(),
+            heap_counted: AtomicBool::new(false),
+            scan_footer_heap_counted: AtomicBool::new(false),
+            source: self.source.clone(),
+            schema: Arc::clone(&self.schema),
+            id_column: self.id_column.clone(),
+            n_docs: self.n_docs,
+            fts: self.fts.as_ref().map(FtsReader::without_query_data),
+            scored_fts: RwLock::new(None),
+            vec: self.vec.as_ref().map(VectorReader::without_query_data),
+            id_sidecar: self.id_sidecar,
+            id_sidecar_broken: AtomicBool::new(self.id_sidecar_broken.load(Ordering::Relaxed)),
+            id_blocks: OnceCell::new(),
+            id_directory: self.id_directory.clone(),
+            range_region: self.range_region,
+            range_directory: self.range_directory.clone(),
+            resident_hole: self.resident_hole,
+            loads: LoadWatch::default(),
+        }
+    }
+
+    /// What reads have loaded into this reader from the file's data, which
+    /// [`Self::without_query_data`] leaves out, in bytes: for a test that a
+    /// table keeping only metadata kept none of it.
+    #[cfg(test)]
+    pub(crate) fn query_data_bytes(&self) -> usize {
+        let scored = self
+            .scored_fts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |(_, view)| view.held_bytes().max(1));
+        let id_blocks = self.id_blocks.get().map_or(0, |blocks| {
+            blocks.bounds.len().max(1) * size_of::<(i128, i128)>()
+        });
+        scored
+            + id_blocks
+            + self.fts.as_ref().map_or(0, FtsReader::query_data_bytes)
+            + self.vec.as_ref().map_or(0, VectorReader::query_data_bytes)
+    }
+
     /// The file's footer metadata: the parse made at open, or the
     /// page-indexed one once something has loaded it. The SQL scan path
     /// serves row-group counts and DataFusion's parquet opener from this
@@ -6332,6 +6393,24 @@ mod tests {
             sidecar.ids(&[last + 1]),
             Err(ReadError::DocIdOutOfRange { .. })
         ));
+    }
+
+    /// A lazy reader keeping only its file's metadata keeps the id sidecar's
+    /// directory, and not the block bounds it read from the whole sidecar.
+    #[tokio::test]
+    async fn a_reader_keeping_only_metadata_drops_the_id_block_bounds() {
+        let (bytes, _) = build_shuffled_id_superfile();
+        let lazy = lazy_shuffled_id_reader(bytes).await;
+        lazy.prewarm_id_directory().await;
+        assert!(lazy.id_blocks().await.is_some(), "the sidecar is packed");
+        assert!(lazy.query_data_bytes() > 0, "the bounds are kept");
+        let stripped = lazy.without_query_data();
+        assert_eq!(stripped.query_data_bytes(), 0);
+        assert_eq!(
+            stripped.id_directory.get(),
+            lazy.id_directory.get(),
+            "the directory stays"
+        );
     }
 
     /// A sidecar that does not decode on the cold path is marked broken, and
