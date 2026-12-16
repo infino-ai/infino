@@ -104,7 +104,7 @@ use datafusion::{
 };
 use futures::{
     FutureExt,
-    future::{BoxFuture, try_join_all},
+    future::{BoxFuture, join, try_join_all},
 };
 use object_store::ObjectStore as OsObjectStore;
 use parquet::{
@@ -2086,7 +2086,7 @@ impl SupertableProvider {
     /// the pages they fall in, to check them against their text. A caller
     /// asks for blob ids only with no `bound`, no tombstones and no range
     /// conjunct the file's statistics leave in doubt (see
-    /// [`Self::exact_file_selection`]), all of which are rows.
+    /// [`Self::selection_in`]), all of which are rows.
     async fn exact_rows(
         &self,
         reader: &Arc<SuperfileReader>,
@@ -2659,8 +2659,11 @@ impl SupertableProvider {
         filters: &[Expr],
         batch_size: usize,
     ) -> DfResult<Vec<(Vec<Option<String>>, u64)>> {
-        // The keys' values are located beside the selection's terms, in the same lookups, but
-        // their postings are read only in a file the selection holds rows of.
+        // The keys' values are located beside the selection's terms, in the same lookups. In a
+        // file the term index says may hold rows of the selection, the values' postings are read
+        // beside the selection's, one round trip on a cold store rather than one after the
+        // other; should the file turn out to hold none, they were read for nothing. In a file
+        // the index counts no row of the selection in, they are not read.
         let (plan, key_locations) = self
             .exact_plan_locating(filters, "a grouped count", keys.to_vec())
             .await?;
@@ -2680,19 +2683,38 @@ impl SupertableProvider {
                 let (plan, key_locations, key_names, key_schema) =
                     (&plan, &key_locations, &key_names, &key_schema);
                 async move {
-                    let (reader, selected) = self
-                        .exact_file_selection(plan, &entry, batch_size, false)
-                        .await?;
+                    let reader = self.plan_reader(plan, &entry).await?;
+                    let keys_beside = plan.may_select(entry.superfile_id).then(|| {
+                        memos_from_plan_locations(
+                            reader.as_ref(),
+                            key_locations,
+                            entry.superfile_id,
+                        )
+                    });
+                    let selecting =
+                        self.selection_in(plan, &entry, Arc::clone(&reader), batch_size, false);
+                    let ((reader, selected), key_memos) = match keys_beside {
+                        Some(keys) => {
+                            let (selection, memos) = join(selecting, keys).await;
+                            (selection?, Some(memos))
+                        }
+                        None => (selecting.await?, None),
+                    };
                     let mut counts: HashMap<Vec<Option<String>>, u64> = HashMap::new();
                     if selected.len() == 0 {
                         return Ok::<_, DataFusionError>(counts);
                     }
-                    let key_memos = memos_from_plan_locations(
-                        reader.as_ref(),
-                        key_locations,
-                        entry.superfile_id,
-                    )
-                    .await;
+                    let key_memos = match key_memos {
+                        Some(memos) => memos,
+                        None => {
+                            memos_from_plan_locations(
+                                reader.as_ref(),
+                                key_locations,
+                                entry.superfile_id,
+                            )
+                            .await
+                        }
+                    };
                     // The proven documents are grouped by the values' postings, in the space they
                     // were found in; the rows checked against their text, and any document no
                     // value's postings hold (a NULL, a value the statistics do not list), have
@@ -2833,27 +2855,6 @@ impl SupertableProvider {
         ))
     }
 
-    /// `entry`'s reader and the live documents of `plan`'s selection in it, from the index.
-    ///
-    /// A file that numbers its text index's documents in an order of its own is read in blob
-    /// ids when nothing needs rows: no deleted rows to leave out, and every range conjunct
-    /// holding every row of the file by its statistics. A count of the selection is then a count
-    /// of the postings, and no doc-id map is read for it. Any other file is read in rows; a file
-    /// stored in row order has the same numbers either way.
-    ///
-    /// With `in_rows`, the file is read in rows whatever it holds, for a caller that needs them.
-    async fn exact_file_selection(
-        &self,
-        plan: &ExactPlan,
-        entry: &Arc<SuperfileEntry>,
-        batch_size: usize,
-        in_rows: bool,
-    ) -> DfResult<(Arc<SuperfileReader>, Selected)> {
-        let reader = self.plan_reader(plan, entry).await?;
-        self.selection_in(plan, entry, reader, batch_size, in_rows)
-            .await
-    }
-
     /// `entry`'s reader for `plan`: the one it opened while the term index was read, or one
     /// opened now.
     async fn plan_reader(
@@ -2867,7 +2868,16 @@ impl SupertableProvider {
         }
     }
 
-    /// [`Self::exact_file_selection`] with `entry`'s reader already open.
+    /// The live documents of `plan`'s selection in `entry`, from the index, with its `reader`
+    /// (see [`Self::plan_reader`]) returned beside them.
+    ///
+    /// A file that numbers its text index's documents in an order of its own is read in blob
+    /// ids when nothing needs rows: no deleted rows to leave out, and every range conjunct
+    /// holding every row of the file by its statistics. A count of the selection is then a count
+    /// of the postings, and no doc-id map is read for it. Any other file is read in rows; a file
+    /// stored in row order has the same numbers either way.
+    ///
+    /// With `in_rows`, the file is read in rows whatever it holds, for a caller that needs them.
     async fn selection_in(
         &self,
         plan: &ExactPlan,
@@ -4863,6 +4873,15 @@ struct ExactPlan {
     /// The first survivors' readers, opened while the term index was read, by superfile; the
     /// rest are opened as they are reached.
     opened: HashMap<Uuid, Arc<SuperfileReader>>,
+}
+
+impl ExactPlan {
+    /// Whether `superfile` may hold rows of the selection, by the term index's counts of its
+    /// whole terms there: `false` only when they bound its rows at none.
+    fn may_select(&self, superfile: Uuid) -> bool {
+        let df = |column: &str, term: &str| self.locations.get(column)?.held(superfile)?.df(term);
+        rows_bound(&self.check.filter, &df) != Some(0)
+    }
 }
 
 /// A `WHERE`'s conjuncts as the scan reads them (see

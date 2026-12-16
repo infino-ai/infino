@@ -87,7 +87,7 @@ use std::{
 use arrow::record_batch::RecordBatch;
 use arrow_array::{Array, LargeStringArray};
 use datafusion::{error::Result as DfResult, logical_expr::Expr};
-use futures::future::join;
+use futures::future::{join, join_all};
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
 #[cfg(test)]
@@ -1116,14 +1116,16 @@ pub(crate) async fn memos_from_plan_locations_except(
     superfile: Uuid,
     skip: &(dyn Fn(&str, &str) -> bool + Sync),
 ) -> TermMemos {
-    let mut memos = TermMemos::new();
-    for (column, locations) in locations {
+    // Each column's postings are their own reads: on a cold store one column's round trip does
+    // not wait for another's.
+    let columns = join_all(locations.iter().map(|(column, locations)| async move {
         let skip = |term: &str| skip(column, term);
-        if let Some(memo) = memo_from_locations_except(r, locations, superfile, &skip).await {
-            memos.insert(column.clone(), memo);
-        }
-    }
-    memos
+        memo_from_locations_except(r, locations, superfile, &skip)
+            .await
+            .map(|memo| (column.clone(), memo))
+    }))
+    .await;
+    columns.into_iter().flatten().collect()
 }
 
 /// A prefetched-term memo for `superfile` built from the index's
