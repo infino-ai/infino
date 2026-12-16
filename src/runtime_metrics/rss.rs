@@ -12,6 +12,8 @@
 //!
 //! Process-wide attribution only — not a Stripe billing dimension.
 
+#[cfg(feature = "test-helpers")]
+use std::sync::MutexGuard;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -27,6 +29,12 @@ use tracing::debug;
 
 /// Held while [`purge_allocator`] runs.
 static PURGING: Mutex<()> = Mutex::new(());
+
+/// Keeps every [`purge_allocator`] waiting until the guard drops, as a purge of many gigabytes does.
+#[cfg(feature = "test-helpers")]
+pub fn hold_purges() -> MutexGuard<'static, ()> {
+    PURGING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Force the global allocator to return memory it has freed to the OS.
 ///

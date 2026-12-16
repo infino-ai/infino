@@ -16,6 +16,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -27,7 +28,7 @@ use infino::{
     arrow_schema::{DataType, Field, Schema},
     connect,
     memory::set_process_memory_limit,
-    runtime_metrics::rss::purge_allocator,
+    runtime_metrics::rss::{hold_purges, purge_allocator},
 };
 use tempfile::TempDir;
 
@@ -223,6 +224,39 @@ fn a_growing_statement_is_stopped_soon_after_the_limit() {
         past.iter().all(|&mib| mib * MIB <= OVERSHOOT_BOUND),
         "MiB past the limit: {past:?}"
     );
+}
+
+/// How long a purge is made to take: far longer than a statement needs to pass [`OVERSHOOT_BOUND`].
+const SLOW_PURGE: Duration = Duration::from_millis(1500);
+
+#[test]
+fn the_limit_is_watched_while_memory_is_given_back() {
+    let _turn = alone();
+    let dir = TempDir::new().expect("tempdir");
+    let db = connection(&dir);
+    load(&db, "docs");
+    set_process_memory_limit(None);
+    db.query_sql(SMALL_QUERY).expect("opens the table");
+    set_process_memory_limit(Some(resting_bytes() + HEAVY_HEADROOM));
+
+    let (holds, held) = mpsc::channel();
+    let purge = thread::spawn(move || {
+        let _purging = hold_purges();
+        holds.send(()).expect("the test waits for it");
+        thread::sleep(SLOW_PURGE);
+    });
+    held.recv().expect("held");
+    // What this one leaves is given back while nothing runs, which the purge above keeps waiting.
+    db.query_sql(HEAVY_QUERY).expect_err("passes the limit");
+    thread::sleep(DRAINED_AFTER);
+    let limit = rss_anon_bytes() + HEAVY_HEADROOM;
+    set_process_memory_limit(Some(limit));
+    fs::write("/proc/self/clear_refs", RESET_PEAK).expect("reset the peak");
+    let err = db.query_sql(HEAVY_QUERY).expect_err("passes the limit");
+    assert!(is_process_limit_refusal(&err), "got {err:?}");
+    purge.join().expect("purge");
+    let past = peak_anon_bytes().saturating_sub(limit);
+    assert!(past <= OVERSHOOT_BOUND, "{} MiB past", past / MIB);
 }
 
 /// Light statements running beside the heavy one, and how often it runs.

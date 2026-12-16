@@ -75,7 +75,7 @@ use rayon::{ThreadPool, prelude::*};
 use roaring::RoaringBitmap;
 use tokio::{
     sync::{Mutex, Semaphore},
-    task::spawn_blocking,
+    task::{JoinError, spawn_blocking},
     time::sleep,
 };
 use tracing::{Instrument, Span, warn};
@@ -402,8 +402,9 @@ const ROOM_WAIT: Duration = Duration::from_secs(1);
 /// statement just stopped can leave it well past the limit without anything growing.
 const GROWTH_DIVISOR: u64 = 4;
 
-/// When [`make_room`] last started and left the process over its limit. Held while it runs.
-static LAST_FUTILE_ROOM: Mutex<Option<Instant>> = Mutex::const_new(None);
+/// When [`make_room`] last started and ended, if it left the process over its limit. Held while it
+/// runs.
+static LAST_FUTILE_ROOM: Mutex<Option<(Instant, Instant)>> = Mutex::const_new(None);
 
 /// Run one SQL statement, planning through its last batch, raced against the process memory limit
 /// (see `memory::resident`). Planning holds the metadata of every file a scan keeps, which on a
@@ -461,17 +462,24 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static>(
                     biased;
                     anon = process_limit_exceeded(anon + tolerance / GROWTH_DIVISOR) => Some(anon),
                     over = still_over_after_making_room(limit) => over,
+                    joined = &mut task => return finished(&running.0, joined),
                 };
-                if let Some(anon) = over {
+                // A larger statement may have grown meanwhile, and be the one to stop.
+                if let Some(anon) = over
+                    && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit))
+                {
                     return Err(over_process_limit(anon, limit));
                 }
             }
-            joined = &mut task => {
-                running.0.finish();
-                return joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join)));
-            }
+            joined = &mut task => return finished(&running.0, joined),
         }
     }
+}
+
+/// The result of a statement whose task ended.
+fn finished<T>(statement: &StatementMemory, joined: Result<T, JoinError>) -> DfResult<T> {
+    statement.finish();
+    joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join)))
 }
 
 /// Resolves with the process's memory and `limit` once it is over it; never without a limit.
@@ -511,15 +519,21 @@ async fn still_over_after_making_room(limit: u64) -> Option<u64> {
     let mut last_futile = LAST_FUTILE_ROOM.lock().await;
     // Another statement may have made the room while this one waited for the lock.
     let over = process_over_limit(limit)?;
-    if last_futile.is_some_and(|at| at.elapsed() < FUTILE_ROOM_BACKOFF && !let_go_since(at)) {
+    if last_futile.is_some_and(|(started, ended)| {
+        ended.elapsed() < FUTILE_ROOM_BACKOFF && !let_go_since(started)
+    }) {
         return Some(over);
     }
-    let started = Instant::now();
-    let over = spawn_blocking(move || make_room(limit))
-        .await
-        .unwrap_or(Some(over));
-    *last_futile = over.map(|_| started);
-    over
+    // The lock goes with the work, which runs on if this statement is dropped: two at once would
+    // each let go of what is kept for the same excess.
+    spawn_blocking(move || {
+        let started = Instant::now();
+        let over = make_room(limit);
+        *last_futile = over.map(|_| (started, Instant::now()));
+        over
+    })
+    .await
+    .unwrap_or(Some(over))
 }
 
 /// Bring the process back under `limit` by giving back memory no statement uses: first what is

@@ -22,8 +22,8 @@
 //! One sampler thread serves the whole process. While at least one statement is
 //! watching it reads `RssAnon`, more often the closer the process is to its
 //! limit ([`sample_after`]), and publishes the reading
-//! on a `watch` channel; with none watching it parks, after giving a stopped
-//! statement's memory back to the OS ([`statement_stopped`]). A plain thread, not a
+//! on a `watch` channel; with none watching it parks, and another thread gives a
+//! stopped statement's memory back to the OS ([`statement_stopped`]). A plain thread, not a
 //! runtime timer: a statement's CPU-bound partitions can hold every runtime
 //! worker for a whole batch, and a timer needs a free worker to fire.
 
@@ -61,7 +61,7 @@ const FASTEST_GROWTH: f64 = (64u64 << 30) as f64;
 /// frees its memory only when it finishes.
 const STOPPED_LATELY: Duration = Duration::from_secs(10);
 
-/// In that time, how often the sampler gives freed memory back to the OS while no statement is
+/// In that time, how often freed memory is given back to the OS while no statement is
 /// watching.
 const IDLE_PURGE_EVERY: Duration = Duration::from_secs(1);
 
@@ -88,13 +88,16 @@ static CGROUP_LIMIT: OnceLock<Option<u64>> = OnceLock::new();
 /// The sampler thread's name, as a stack dump shows it.
 const SAMPLER_THREAD_NAME: &str = "infino-rss-sampler";
 
+/// The same for the thread that gives a stopped statement's memory back.
+const IDLE_PURGER_THREAD_NAME: &str = "infino-idle-purge";
+
 /// The share of the cgroup memory limit the process limit is set at: the rest
 /// is left for the page cache and for what is already in flight when a
 /// statement is refused.
 const CGROUP_LIMIT_PERCENT: u64 = 90;
 
 /// The least that is left. What a refused statement still takes before it stops is the batches its
-/// tasks are building, whatever the limit: up to 236 MiB was measured on 8 cores.
+/// tasks are building, whatever the limit: up to 314 MiB was measured on 8 cores.
 const LEAST_ROOM: u64 = 512 << 20;
 
 /// The least room is never more than this fraction of the cgroup's limit.
@@ -219,16 +222,7 @@ fn start_sampler() -> Option<Sampler> {
                 // unparks this thread. An unpark that lands before the park
                 // makes the park return at once, so no wake is lost.
                 if publish.receiver_count() == 0 {
-                    if !stopped_lately() {
-                        thread::park();
-                        continue;
-                    }
-                    thread::park_timeout(IDLE_PURGE_EVERY);
-                    let line = process_limit().map(|limit| limit / PERCENT * IDLE_PURGE_PERCENT);
-                    if publish.receiver_count() == 0 && line.and_then(process_over_limit).is_some()
-                    {
-                        purge_allocator();
-                    }
+                    thread::park();
                     continue;
                 }
                 let (anon, limit) = (status_anon_rss_bytes(), process_limit());
@@ -258,6 +252,35 @@ fn start_sampler() -> Option<Sampler> {
             None
         }
     }
+}
+
+/// The thread that gives a stopped statement's memory back while no statement is watching. Not the
+/// sampler: returning gigabytes takes a while, and a statement that started meanwhile would grow
+/// with nobody reading the process. `None` if it could not start; the next statement to find the
+/// process over its limit still gives the memory back.
+static IDLE_PURGER: OnceLock<Option<Thread>> = OnceLock::new();
+
+fn start_idle_purger() -> Option<Thread> {
+    thread::Builder::new()
+        .name(IDLE_PURGER_THREAD_NAME.to_string())
+        .spawn(|| {
+            loop {
+                if !stopped_lately() {
+                    thread::park();
+                    continue;
+                }
+                thread::park_timeout(IDLE_PURGE_EVERY);
+                let watched = SAMPLER
+                    .get()
+                    .is_some_and(|sampler| sampler.readings.receiver_count() > 0);
+                let line = process_limit().map(|limit| limit / PERCENT * IDLE_PURGE_PERCENT);
+                if !watched && line.and_then(process_over_limit).is_some() {
+                    purge_allocator();
+                }
+            }
+        })
+        .ok()
+        .map(|handle| handle.thread().clone())
 }
 
 /// How long after reading `anon` the sampler reads again: the time the process needs to grow to
@@ -345,12 +368,15 @@ fn tolerance_under(limit: u64, cgroup: Option<u64>) -> u64 {
     })
 }
 
-/// Tell the sampler a statement was refused or cancelled while it ran: the allocator keeps what it
-/// frees, and nothing else gives that back while the process is idle.
+/// Note that a statement was refused or cancelled while it ran, and wake the thread that gives its
+/// memory back: the allocator keeps what it frees, and nothing else returns it while the process
+/// is idle.
 pub(crate) fn statement_stopped() {
     *LAST_STOP.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-    if let Some(sampler) = SAMPLER.get() {
-        sampler.thread.unpark();
+    if process_limit().is_some()
+        && let Some(purger) = IDLE_PURGER.get_or_init(start_idle_purger)
+    {
+        purger.unpark();
     }
 }
 
