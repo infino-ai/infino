@@ -5,9 +5,9 @@
 //! running beside it.
 //!
 //! The process memory limit reads the whole process. The share of it that can be put to one
-//! statement is what its sorts, joins and aggregates reserve, and they reserve it through the
-//! memory pool their task context carries. [`StatementMemory::metered`] puts a pool in between
-//! that counts it. The batches a plan streams are reserved by nobody and are not counted.
+//! statement is the result it has collected ([`collect_unless_stopped`]) and what its sorts, joins
+//! and aggregates reserve, through the memory pool their task context carries. [`metered`] puts a
+//! pool in between that counts it. The batches on their way through a plan are not counted.
 
 use std::{
     fmt,
@@ -30,6 +30,7 @@ use datafusion::{
 use futures::TryStreamExt;
 
 use super::resident::{statement_stopped, stopped_memory_let_go};
+use crate::runtime_metrics::ingest::visible_array_bytes;
 
 /// What a stopped statement's work ends with. Its caller already has the refusal or the cancel.
 const STOPPED: &str = "the statement was stopped";
@@ -42,10 +43,11 @@ tokio::task_local! {
     static CURRENT: Arc<StatementMemory>;
 }
 
-/// What one statement's operators have reserved. Lives until the last of them is gone, which for
+/// What one statement's operators have reserved and its result holds. Lives until the last of them is gone, which for
 /// a stopped statement is when the work it had already started finishes.
 #[derive(Debug, Default)]
 pub(crate) struct StatementMemory {
+    /// Also counts the result's batches.
     reserved: AtomicUsize,
     /// What it held when it was stopped. It is weighed at that until it is gone, as its memory is
     /// on its way back.
@@ -138,15 +140,26 @@ pub(crate) fn metered(task_ctx: Arc<TaskContext>) -> Arc<TaskContext> {
     Arc::new(task_ctx.with_runtime(Arc::new(runtime)))
 }
 
-/// Every batch of `stream`, ending with an error once the statement this task runs is stopped. A
-/// plan over cached data can have every batch ready, and a task that never waits is not aborted.
+/// Every batch of `stream`, counted to the statement this task runs, ending with an error once
+/// that is stopped. A plan over cached data can have every batch ready, and a task that never
+/// waits is not aborted.
 pub(crate) async fn collect_unless_stopped(
     stream: SendableRecordBatchStream,
 ) -> DfResult<Vec<RecordBatch>> {
     let statement = CURRENT.try_with(Arc::clone).ok();
     stream
         .and_then(|batch| {
-            let runs = statement.as_ref().map_or(Ok(()), |it| it.still_runs());
+            let runs = statement.as_ref().map_or(Ok(()), |statement| {
+                let bytes: u64 = batch
+                    .columns()
+                    .iter()
+                    .map(|column| visible_array_bytes(column.as_ref()))
+                    .sum();
+                statement
+                    .reserved
+                    .fetch_add(bytes as usize, Ordering::Relaxed);
+                statement.still_runs()
+            });
             ready(runs.map(|()| batch))
         })
         .try_collect()

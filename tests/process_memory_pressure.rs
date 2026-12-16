@@ -38,6 +38,8 @@ const DOC_ROWS: usize = 4096;
 const BODY_BYTES: usize = 2048;
 /// Builds about 32 GiB of new strings in small batches and sorts them, so it passes any limit here.
 const HEAVY_QUERY: &str = "SELECT b.name || a.body AS v FROM docs a CROSS JOIN docs b ORDER BY v";
+/// The same with no sort, so no operator reserves the rows: they pile up as the result.
+const LARGE_RESULT_QUERY: &str = "SELECT b.name || a.body AS v FROM docs a CROSS JOIN docs b";
 /// Compares every pair of names: runs for a while and holds next to nothing.
 const LIGHT_QUERY: &str = "SELECT count(*) FROM docs a JOIN docs b ON a.name < b.name";
 /// A statement that reads almost nothing.
@@ -231,6 +233,17 @@ const SHARED_HEADROOM: u64 = 1536 * MIB;
 
 #[test]
 fn a_statement_that_fills_memory_is_the_one_refused() {
+    refuses_only(HEAVY_QUERY);
+}
+
+#[test]
+fn a_statement_whose_result_fills_memory_is_the_one_refused() {
+    refuses_only(LARGE_RESULT_QUERY);
+}
+
+/// Runs `heavy`, which passes the limit, beside light statements, and checks none of those is
+/// refused.
+fn refuses_only(heavy: &str) {
     let _turn = alone();
     let dir = TempDir::new().expect("tempdir");
     let db = connection(&dir);
@@ -260,7 +273,7 @@ fn a_statement_that_fills_memory_is_the_one_refused() {
         })
         .collect();
     for _ in 0..HEAVY_RUNS {
-        let err = db.query_sql(HEAVY_QUERY).expect_err("passes the limit");
+        let err = db.query_sql(heavy).expect_err("passes the limit");
         assert!(is_process_limit_refusal(&err), "got {err:?}");
     }
     done.store(true, Ordering::Relaxed);
