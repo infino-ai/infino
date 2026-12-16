@@ -2752,6 +2752,7 @@ mod tests {
         memory::ConnectionMemoryBudget,
         superfile::{
             fts::{builder::FtsBuilder, tokenize::Phrase},
+            id_space::SetSpace,
             lazy_source::{BytesLazyByteSource, LazyByteSource, Source},
         },
         supertable::reader_cache::disk::HeapBudget,
@@ -4877,7 +4878,7 @@ mod tests {
         let budget = roomy(Some(0));
         let r = open_charged(blob, &json, budget).await;
         let (found, _) = r
-            .contains_rows("body", &["lph"], None, None)
+            .contains_rows("body", &["lph"], None, None, SetSpace::Rows)
             .await
             .expect("contains");
         let every_row: RoaringBitmap = (0..order.len() as u32).collect();
@@ -5008,7 +5009,7 @@ mod tests {
             async move {
                 let connection = ConnectionMemoryBudget::measured();
                 let (found, _) = r
-                    .contains_rows("body", &[needle], None, Some(&connection))
+                    .contains_rows("body", &[needle], None, Some(&connection), SetSpace::Rows)
                     .await
                     .expect("contains");
                 (found[0].proven.len(), connection.peak())
@@ -5050,7 +5051,7 @@ mod tests {
         let (blob, json, order, _) = dense_translation();
         let r = open_charged(blob, &json, roomy(Some(0))).await;
         let (found, _) = r
-            .contains_rows("body", &[LAST_DOC_TERM], None, None)
+            .contains_rows("body", &[LAST_DOC_TERM], None, None, SetSpace::Rows)
             .await
             .expect("contains");
         let last_row = order.len() as u32 - 1;
@@ -5082,11 +5083,15 @@ mod tests {
         let built = r.match_cursor_set("body", &["alpha"], None).await;
         assert!(refused(built.map(drop)), "the sliced match");
         let r = open_charged(damaged, &json, roomy(Some(0))).await;
-        let found = r.contains_rows("body", &["lph"], None, None).await;
+        let found = r
+            .contains_rows("body", &["lph"], None, None, SetSpace::Rows)
+            .await;
         assert!(refused(found.map(drop)), "the contains");
         let (gapped, json) = damaged_gapped_blob().await;
         let r = open_charged(gapped, &json, roomy(Some(0))).await;
-        let found = r.contains_rows("body", &[GAP_TERM], None, None).await;
+        let found = r
+            .contains_rows("body", &[GAP_TERM], None, None, SetSpace::Rows)
+            .await;
         assert!(refused(found.map(drop)), "the gapped contains");
     }
 

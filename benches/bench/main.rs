@@ -77,6 +77,7 @@ enum Diagnostic {
     FtsMerge,
     ObjectStore,
     Concurrent,
+    CommitLatency,
     DiskWarm,
     RecallWhileIngest,
     WriteDiag,
@@ -100,6 +101,7 @@ impl Diagnostic {
             Diagnostic::FtsMerge => "fts-merge",
             Diagnostic::ObjectStore => "object-store",
             Diagnostic::Concurrent => "concurrent",
+            Diagnostic::CommitLatency => "commit-latency",
             Diagnostic::DiskWarm => "disk-warm",
             Diagnostic::RecallWhileIngest => "recall_while_ingest",
             Diagnostic::WriteDiag => "write-diag",
@@ -123,6 +125,7 @@ impl Diagnostic {
             Diagnostic::FtsMerge => infino_bench_utils::fts_merge::run(),
             Diagnostic::ObjectStore => infino_bench_utils::unified_object_store::run(),
             Diagnostic::Concurrent => infino_bench_utils::concurrent::run(),
+            Diagnostic::CommitLatency => infino_bench_utils::commit_latency::run(),
             Diagnostic::DiskWarm => {
                 #[cfg(target_os = "linux")]
                 infino_bench_utils::disk_warm::run();
@@ -482,6 +485,7 @@ fn parse_args() -> Selection {
             "fts-merge" | "fts_merge" => diagnostics.push(Diagnostic::FtsMerge),
             "object-store" | "object_store" => diagnostics.push(Diagnostic::ObjectStore),
             "concurrent" => diagnostics.push(Diagnostic::Concurrent),
+            "commit-latency" | "commit_latency" => diagnostics.push(Diagnostic::CommitLatency),
             "disk-warm" | "disk_warm" => diagnostics.push(Diagnostic::DiskWarm),
             "recall_while_ingest" => diagnostics.push(Diagnostic::RecallWhileIngest),
             "write-diag" | "write_diag" => diagnostics.push(Diagnostic::WriteDiag),

@@ -2152,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "infino"
-version = "0.13.6"
+version = "0.13.10"
 dependencies = [
  "apache-avro",
  "arc-swap",
@@ -2176,6 +2176,7 @@ dependencies = [
  "figment",
  "fs4",
  "futures",
+ "libc",
  "memmap2",
  "memory-stats",
  "num_cpus",
@@ -2207,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "infino-python"
-version = "0.13.6"
+version = "0.13.10"
 dependencies = [
  "arrow",
  "arrow-array",

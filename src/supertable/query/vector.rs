@@ -1553,10 +1553,11 @@ const GRAPH_RERANK_REFERENCE_DIM: f64 = 768.0;
 const GRAPH_RERANK_REFERENCE_ROWS: f64 = 15.0;
 /// `k` the reference depth is stated at; a smaller `k` keeps the same depth.
 const GRAPH_RERANK_REFERENCE_K: usize = 10;
-/// Rows a scanned fine cluster keeps beyond `k`, whatever the vector width.
-const GRAPH_RERANK_MIN_EXTRA_ROWS: usize = 40;
+/// Fewest rows a scanned fine cluster keeps for exact rerank, whatever the
+/// vector width, unless `k` is larger.
+const GRAPH_RERANK_MIN_ROWS: usize = 30;
 /// Most rows one query keeps for exact rerank across all scanned clusters,
-/// unless `k` plus the fixed margin per cluster needs more.
+/// unless the per-cluster minimum needs more.
 const GRAPH_RERANK_MAX_TOTAL_ROWS: usize = 500_000;
 
 /// Rows each scanned fine cluster keeps for exact rerank on the
@@ -1564,15 +1565,15 @@ const GRAPH_RERANK_MAX_TOTAL_ROWS: usize = 500_000;
 /// vector narrows, so the depth grows with the square of the width ratio; it
 /// grows with the square root of `k` above the reference `k`. The depth
 /// shrinks so that `fanout` clusters together keep at most
-/// `GRAPH_RERANK_MAX_TOTAL_ROWS`. Every cluster keeps at least `k` plus a
-/// fixed margin.
+/// `GRAPH_RERANK_MAX_TOTAL_ROWS`. Every cluster keeps at least `k` rows, and
+/// never fewer than `GRAPH_RERANK_MIN_ROWS`.
 fn graph_rerank_rows_per_cluster(dim: usize, k: usize, fanout: usize) -> usize {
     let width = GRAPH_RERANK_REFERENCE_DIM / dim.max(1) as f64;
     let k_scale = (k.max(GRAPH_RERANK_REFERENCE_K) as f64 / GRAPH_RERANK_REFERENCE_K as f64).sqrt();
     let depth = (GRAPH_RERANK_REFERENCE_ROWS * width * width * k_scale).ceil() as usize;
     depth
         .min(GRAPH_RERANK_MAX_TOTAL_ROWS / fanout.max(1))
-        .max(k.saturating_add(GRAPH_RERANK_MIN_EXTRA_ROWS))
+        .max(k.max(GRAPH_RERANK_MIN_ROWS))
 }
 
 /// Rerank depth per scanned fine cluster as a multiple of `k`: the caller's
@@ -8437,7 +8438,8 @@ impl SupertableReader {
     /// [`Self::candidate_scope`] for a ranked text search, where a superfile's set may be in blob
     /// ids, which the search checks without reading the doc-id map (hundreds of megabytes on a
     /// large superfile). A set is in blob ids when all of these hold, and in rows otherwise:
-    /// - `plan` has no range leaf, since a range index gives rows.
+    /// - Every range leaf of `plan` holds every row of the superfile by its statistics, since a
+    ///   range index gives rows; such a leaf bounds nothing there.
     /// - The blob reorders its documents; a blob in row order needs no map anyway.
     /// - The superfile has no deleted row, since deletes are rows.
     pub(crate) async fn rank_scope(
@@ -8464,13 +8466,13 @@ impl SupertableReader {
         superfiles: &[Arc<SuperfileEntry>],
         plan: &CandidatePlan,
     ) -> Result<HashMap<SuperfileUri, Admitted>, QueryError> {
-        let text_only = !plan.has_range();
         let eval = Arc::new(self.plan_evaluation(plan, superfiles).await?);
         self.fanout_candidate_sets(superfiles, move |r, entry, deleted| {
             let eval = Arc::clone(&eval);
             async move {
                 let reorders = r.fts().is_some_and(|fts| fts.has_doc_map());
-                let set = match (text_only && reorders, deleted) {
+                let in_blob_ids = reorders && eval.plan.ranges_hold_every_row(&r);
+                let set = match (in_blob_ids, deleted) {
                     (true, None) => Admitted::BlobIds(Arc::new(
                         eval.set(&r, entry.superfile_id, SetSpace::BlobIds).await?,
                     )),
@@ -9533,12 +9535,12 @@ mod tests {
 
     /// The centroid-graph rerank depth quadruples each time the vector width
     /// halves, grows with the square root of `k` above 10, shrinks to hold the
-    /// query's total under the cap, and never drops under `k` plus the fixed
-    /// margin.
+    /// query's total under the cap, and never drops under `k` or the fixed
+    /// minimum.
     #[test]
     fn graph_rerank_depth_follows_width_k_and_fanout() {
-        /// Fixed margin every cluster keeps beyond `k`.
-        const MARGIN: usize = 40;
+        /// Fewest rows every cluster keeps.
+        const MIN_ROWS: usize = 30;
         /// Depth at 768 dims and `k = 10` before the margin applies.
         const DEPTH_768: usize = 15;
         /// Most rows one query keeps across all scanned clusters.
@@ -9552,12 +9554,12 @@ mod tests {
         assert_eq!(graph_rerank_rows_per_cluster(96, 10, FEW), DEPTH_768 * 64);
         assert_eq!(graph_rerank_rows_per_cluster(192, 10, FEW), DEPTH_768 * 16);
         assert_eq!(graph_rerank_rows_per_cluster(384, 10, FEW), DEPTH_768 * 4);
-        // From 768 dims up the margin sets the depth.
-        assert_eq!(graph_rerank_rows_per_cluster(768, 10, FEW), 10 + MARGIN);
-        assert_eq!(graph_rerank_rows_per_cluster(4096, 10, FEW), 10 + MARGIN);
-        // A smaller `k` keeps the `k = 10` depth; the margin still tracks `k`.
+        // From 768 dims up the minimum sets the depth.
+        assert_eq!(graph_rerank_rows_per_cluster(768, 10, FEW), MIN_ROWS);
+        assert_eq!(graph_rerank_rows_per_cluster(4096, 10, FEW), MIN_ROWS);
+        // A smaller `k` keeps the `k = 10` depth and the same minimum.
         assert_eq!(graph_rerank_rows_per_cluster(96, 1, FEW), DEPTH_768 * 64);
-        assert_eq!(graph_rerank_rows_per_cluster(768, 1, FEW), 1 + MARGIN);
+        assert_eq!(graph_rerank_rows_per_cluster(768, 1, FEW), MIN_ROWS);
         // `k = 1000` is 100x the reference `k`, so the depth is 10x; the
         // total cap then holds it to the cap's share per cluster.
         assert_eq!(
@@ -9568,18 +9570,17 @@ mod tests {
             graph_rerank_rows_per_cluster(96, 1000, FEW),
             MAX_TOTAL / FEW
         );
-        assert_eq!(graph_rerank_rows_per_cluster(768, 100, FEW), 100 + MARGIN);
+        // A `k` above the minimum keeps `k` rows.
+        assert_eq!(graph_rerank_rows_per_cluster(768, 100, FEW), 100);
         // Many scanned clusters share the total cap.
         assert_eq!(
             graph_rerank_rows_per_cluster(96, 10, MANY),
             MAX_TOTAL / MANY
         );
-        assert_eq!(graph_rerank_rows_per_cluster(768, 10, MANY), 10 + MARGIN);
-        // The margin wins over the cap.
-        assert_eq!(
-            graph_rerank_rows_per_cluster(96, 1000, MAX_TOTAL),
-            1000 + MARGIN
-        );
+        assert_eq!(graph_rerank_rows_per_cluster(768, 10, MANY), MIN_ROWS);
+        // `k` and the minimum win over the cap.
+        assert_eq!(graph_rerank_rows_per_cluster(96, 1000, MAX_TOTAL), 1000);
+        assert_eq!(graph_rerank_rows_per_cluster(96, 10, MAX_TOTAL), MIN_ROWS);
         // A zero width or fanout is treated as one, not a division by zero.
         assert!(graph_rerank_rows_per_cluster(0, 10, 0) > 0);
     }
@@ -16398,11 +16399,7 @@ mod tests {
         let manifest = r.manifest();
         let mut checked_files = 0usize;
         for entry in manifest.superfiles.iter() {
-            let reader = manifest
-                .options
-                .store
-                .reader(&entry.uri)
-                .expect("writer-published reader");
+            let reader = manifest.options.committed_superfile_reader(entry);
             let vec_reader = reader.vec().expect("vector reader");
             let locals: Vec<u32> = (0..entry.n_docs as u32).collect();
             // Ground truth: the parquet `_id` column at those rows.

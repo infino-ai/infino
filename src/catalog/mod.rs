@@ -30,6 +30,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::{Error as IoError, ErrorKind},
+    iter::once,
     ops::ControlFlow,
     panic,
     path::Path,
@@ -46,21 +47,24 @@ pub use cancel::QueryCancel;
 use dashmap::DashMap;
 use datafusion::{
     common::{
-        TableReference,
+        SchemaError as DfSchemaError, TableReference,
         runtime::SpawnedTask,
         tree_node::{TreeNode, TreeNodeRecursion},
     },
+    error::DataFusionError,
     execution::{context::SQLOptions, session_state::SessionState},
     logical_expr::{BinaryExpr, Operator},
     prelude::{Expr, SessionContext},
     sql::{
         parser::{DFParserBuilder, Statement as DFStatement},
-        planner::object_name_to_table_reference,
+        planner::{IdentNormalizer, object_name_to_table_reference},
         sqlparser::{
             ast::{
-                CastKind, DataType as SqlDataType, ExactNumberInfo, Expr as SqlExpr, GroupByExpr,
-                SelectItem, SetExpr, Statement as SqlStatement, TableFactor, Value as SqlValue,
-                Visit, Visitor, visit_expressions, visit_expressions_mut, visit_statements,
+                CastKind, DataType as SqlDataType, ExactNumberInfo, Expr as SqlExpr, FunctionArg,
+                FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, Join, JoinConstraint,
+                JoinOperator, Query, Select, SelectItem, SetExpr, Statement as SqlStatement,
+                TableAlias, TableFactor, TableWithJoins, Value as SqlValue, Visit, Visitor,
+                visit_expressions, visit_expressions_mut, visit_statements,
             },
             dialect::GenericDialect,
             keywords::Keyword,
@@ -161,7 +165,7 @@ use crate::{
         query::{
             covered_agg::prepare_aggregate_inputs,
             exec::common::{collect_plan_metered, run_within_process_limit},
-            sql::{KeptTables, SessionTemplate, StatementPlans},
+            sql::{KeptTables, NamedColumns, SessionTemplate, StatementPlans},
         },
         reader_cache::{DiskCacheConfig, DiskCacheError, DiskCacheStore},
         schema::{ColumnIndex, TableSchema, change::SchemaPatch, error::SchemaError},
@@ -468,6 +472,18 @@ impl Connection {
     #[cfg(any(test, feature = "test-helpers", feature = "metering"))]
     pub fn usage_meter(&self) -> Arc<UsageMeter> {
         Arc::clone(&self.inner.usage_meter)
+    }
+
+    /// Put `table` in this in-memory catalog as `name`, so a test can query through the catalog a
+    /// table built with options the catalog does not set.
+    #[cfg(test)]
+    pub(crate) fn register_for_test(&self, name: &str, table: SupertableHandle) {
+        let CatalogStore::Memory(map) = &self.inner.store else {
+            panic!("an in-memory catalog");
+        };
+        map.lock()
+            .expect("catalog mutex poisoned")
+            .insert(name.to_string(), table);
     }
 
     /// Provision the database this connection targets.
@@ -984,11 +1000,11 @@ impl Connection {
                 }
                 // Otherwise the pointer and the list, and nothing of the
                 // parts: an open loads every part and keeps its entries and
-                // summaries sections resident, which at thousands of columns
-                // over thousands of superfiles is gigabytes per table. A
-                // describe is not a reason to pay that — or to hold a
-                // handle — and a describe of every table in a database must
-                // fit in memory whatever the tables' width.
+                // each summaries section's header resident, which grows with
+                // the table's superfiles and columns. A describe is not a
+                // reason to pay that — or to hold a handle — and a describe
+                // of every table in a database must fit in memory whatever
+                // the tables' width.
                 let resolved = self.resolve_table(root, name, "schema")?;
                 let document = bridge_on_runtime(
                     ManifestSnapshot::read_schema_document(resolved.storage.as_ref()),
@@ -1437,12 +1453,19 @@ impl Connection {
                     .filter(|r| !calls.contains(*r))
                     .map(|r| r.table().to_string())
                     .collect();
+                let declared_types =
+                    describes_table(&statement) || references_information_schema(&refs);
                 let tables = KeptTables {
                     names,
                     reads_data: reads_table_data(&statement),
                     statistics: uses_statistics(&statement),
-                    declared_types: describes_table(&statement)
-                        || references_information_schema(&refs),
+                    declared_types,
+                    // A statement that shows a table's columns shows them all.
+                    columns: if declared_types {
+                        None
+                    } else {
+                        named_columns(&statement, normalize).map(Arc::new)
+                    },
                 };
                 (Some(statement), refs, tables)
             }
@@ -1462,6 +1485,7 @@ impl Connection {
         let registration = Registration {
             statistics: tables.statistics,
             declared_types: tables.declared_types,
+            columns: tables.columns.clone(),
         };
         let mut seen = HashSet::new();
         let mut handles: Vec<SupertableHandle> = Vec::new();
@@ -1472,7 +1496,7 @@ impl Connection {
                 continue;
             }
             if let Some(table) = self
-                .open_and_register_cancellable(&ctx, &name, cancel, registration)
+                .open_and_register_cancellable(&ctx, &name, cancel, registration.clone())
                 .map_err(|e| e.with_context("query_sql", None))?
             {
                 // A relation the statement names and the catalog holds:
@@ -1561,7 +1585,18 @@ impl Connection {
         let connection = self.clone();
         let statement_text = sql.to_owned();
         let kept_plan = kept.map(|(_, plan)| plan);
-        let kept_tables = KeptTables {
+        // The tables registered narrowed, to register over every column
+        // again should the statement fail to plan over the narrowed ones.
+        let narrowed_tables: Vec<(String, SupertableHandle)> = if tables.columns.is_some() {
+            registered
+                .iter()
+                .cloned()
+                .zip(handles.iter().cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut kept_tables = KeptTables {
             names: registered,
             ..tables
         };
@@ -1599,11 +1634,48 @@ impl Connection {
                             Some(statement) => statement,
                             None => read_only_statement(&planner_ctx.state(), &statement_text)?,
                         };
-                        planner_ctx
-                            .state()
-                            .statement_to_plan(statement)
-                            .await
-                            .map_err(|e| datafusion_planning_error(&e))?
+                        match planner_ctx.state().statement_to_plan(statement).await {
+                            Ok(plan) => plan,
+                            Err(error)
+                                if !narrowed_tables.is_empty()
+                                    && names_a_missing_column(&error) =>
+                            {
+                                // Planned again over every column: its error then
+                                // lists the table's columns, so it can name the one
+                                // a misspelt name meant, and a column the parse
+                                // missed still plans. Only a statement naming a
+                                // column its tables lack pays for the second plan;
+                                // should registering them again fail, its own
+                                // error stands.
+                                let widened =
+                                    narrowed_tables.iter().try_for_each(|(name, table)| {
+                                        planner_ctx
+                                            .deregister_table(name.as_str())
+                                            .map_err(|e| datafusion_planning_error(&e))?;
+                                        table
+                                            .register_into(&planner_ctx, name, false, None)
+                                            .map(drop)
+                                            .map_err(InfinoError::from)
+                                    });
+                                if widened.is_err() {
+                                    return Err(datafusion_planning_error(&error));
+                                }
+                                let statement =
+                                    read_only_statement(&planner_ctx.state(), &statement_text)?;
+                                let plan = planner_ctx
+                                    .state()
+                                    .statement_to_plan(statement)
+                                    .await
+                                    .map_err(|e| datafusion_planning_error(&e))?;
+                                warn!(
+                                    "a statement planned only over every column of its tables; \
+                                     its parse missed a column it names"
+                                );
+                                kept_tables.columns = None;
+                                plan
+                            }
+                            Err(e) => return Err(datafusion_planning_error(&e)),
+                        }
                     }
                 };
 
@@ -1738,7 +1810,7 @@ impl Connection {
         if let Some(table) =
             live_handle(handles, name).filter(|t| ready(t, registration.statistics))
         {
-            return register(table, ctx, name, registration.declared_types);
+            return register(table, ctx, name, &registration);
         }
         let Ok(slot) = CANCELLABLE_OPENS.try_acquire() else {
             return self.open_and_register(ctx, name, registration);
@@ -1798,7 +1870,7 @@ impl Connection {
             // These opens read no storage, so one by one costs nothing.
             let mut tables = Vec::new();
             for name in names {
-                tables.extend(self.open_and_register(ctx, name, registration)?);
+                tables.extend(self.open_and_register(ctx, name, registration.clone())?);
             }
             return Ok(tables);
         };
@@ -1806,11 +1878,12 @@ impl Connection {
         let opens = stream::iter(names.iter().enumerate())
             .map(|(index, name)| {
                 let collector = collector.clone();
+                let registration = registration.clone();
                 async move {
                     let warm =
                         live_handle(handles, name).filter(|t| ready(t, registration.statistics));
                     let opened = match warm {
-                        Some(table) => register(table, ctx, name, registration.declared_types)?,
+                        Some(table) => register(table, ctx, name, &registration)?,
                         None => {
                             let slot = CANCELLABLE_OPENS
                                 .acquire()
@@ -1842,7 +1915,7 @@ impl Connection {
         registration: Registration,
     ) -> Result<Option<SupertableHandle>, InfinoError> {
         match self.open_table_handle_for(name, registration.statistics) {
-            Ok(table) => register(table, ctx, name, registration.declared_types),
+            Ok(table) => register(table, ctx, name, &registration),
             Err(InfinoError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -2031,10 +2104,15 @@ fn register(
     table: SupertableHandle,
     ctx: &SessionContext,
     name: &str,
-    declared_types: bool,
+    registration: &Registration,
 ) -> Result<Option<SupertableHandle>, InfinoError> {
     match table
-        .register_into(ctx, name, declared_types)
+        .register_into(
+            ctx,
+            name,
+            registration.declared_types,
+            registration.columns.as_deref(),
+        )
         .map_err(InfinoError::from)
     {
         Ok(_) => Ok(Some(table)),
@@ -2043,14 +2121,263 @@ fn register(
     }
 }
 
-/// What a statement needs of each table it registers: per-column statistics
-/// (`statistics`), and the column types the table declares in place of the
-/// string views the scan reads (`declared_types`, for a statement that shows
-/// the columns).
-#[derive(Clone, Copy, Debug)]
+/// Whether `error` is a column no table of the plan holds: the one way a
+/// statement planned over narrowed tables fails where one planned over every
+/// column might not.
+fn names_a_missing_column(error: &DataFusionError) -> bool {
+    matches!(
+        error.find_root(),
+        DataFusionError::SchemaError(error, _)
+            if matches!(error.as_ref(), DfSchemaError::FieldNotFound { .. })
+    )
+}
+
+/// What a statement needs of each table it registers:
+///
+/// - `statistics`: per-column statistics;
+/// - `declared_types`: the column types the table declares in place of the
+///   string views the scan reads, for a statement that shows the columns;
+/// - `columns`: the columns it may name, when it reads no others (see
+///   [`named_columns`]).
+#[derive(Clone, Debug)]
 struct Registration {
     statistics: bool,
     declared_types: bool,
+    columns: Option<Arc<NamedColumns>>,
+}
+
+/// The columns `statement` may name, when it reads no others, or `None` when
+/// it may read every column of a table, or name its columns by position:
+///
+/// - it is not a query (or an `EXPLAIN` of one);
+/// - a `*` or `t.*` selects every column of a named relation it reads (a
+///   table or a CTE), or `TABLE t` does, or a `SELECT` of no columns
+///   (`FROM t`);
+/// - a query pipes on (`|>`), or a `*` or `t.*` stands as an expression, or
+///   a `t.*` or a `*` with options is a function's argument (a bare `*`, as
+///   in `COUNT(*)`, passes no column);
+/// - it joins `NATURAL`ly, on the columns two tables share, or `USING` a
+///   column that is not a plain name;
+/// - it renames a table's columns by position (`FROM t AS x(a, b)`);
+/// - its body is of a kind not listed in [`reads_whole_rows`].
+///
+/// Otherwise the planner resolves every column it reads from a name it
+/// holds: a bare identifier, a part of a dotted one, a `USING` column, or a
+/// keyword called without parentheses (`user`). Each is normalized as the
+/// planner normalizes it (`normalize`: unquoted folded to lower case, quoted
+/// as written), and its tables are registered with only the columns those
+/// names match.
+fn named_columns(statement: &DFStatement, normalize: bool) -> Option<NamedColumns> {
+    let inner = match statement {
+        DFStatement::Statement(inner) => inner,
+        DFStatement::Explain(explain) => return named_columns(&explain.statement, normalize),
+        _ => return None,
+    };
+    match inner.as_ref() {
+        SqlStatement::Query(_) => {}
+        SqlStatement::Explain { statement, .. }
+            if matches!(statement.as_ref(), SqlStatement::Query(_)) => {}
+        _ => return None,
+    }
+    let mut names = ColumnNames {
+        normalizer: IdentNormalizer::new(normalize),
+        names: HashSet::new(),
+    };
+    if inner.visit(&mut names).is_break() {
+        return None;
+    }
+    Some(NamedColumns::new(names.names))
+}
+
+/// Collects the names a query gives its tables' columns, and stops at one
+/// that may read every column of a table (see [`named_columns`]).
+struct ColumnNames {
+    normalizer: IdentNormalizer,
+    names: HashSet<String>,
+}
+
+impl ColumnNames {
+    fn add(&mut self, ident: &Ident) {
+        self.names.insert(self.normalizer.normalize(ident.clone()));
+    }
+
+    /// The `USING` columns of `joins`; stops at a `NATURAL` join, or a
+    /// `USING` column that is not a plain name.
+    fn add_joins(&mut self, joins: &[Join]) -> ControlFlow<()> {
+        for join in joins {
+            match join_constraint(&join.join_operator) {
+                Some(JoinConstraint::Natural) => return ControlFlow::Break(()),
+                Some(JoinConstraint::Using(columns)) => {
+                    for part in columns.iter().flat_map(|column| &column.0) {
+                        match part.as_ident() {
+                            Some(ident) => self.add(ident),
+                            None => return ControlFlow::Break(()),
+                        }
+                    }
+                }
+                Some(JoinConstraint::On(_) | JoinConstraint::None) | None => {}
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl Visitor for ColumnNames {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        if query.pipe_operators.is_empty() && !reads_whole_rows(&query.body) {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        for from in &select.from {
+            self.add_joins(&from.joins)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        let renamed = |alias: &Option<TableAlias>| {
+            alias
+                .as_ref()
+                .is_some_and(|alias| !alias.columns.is_empty())
+        };
+        match factor {
+            TableFactor::Table {
+                alias, args: None, ..
+            } if renamed(alias) => ControlFlow::Break(()),
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias,
+            } => {
+                if renamed(alias) {
+                    return ControlFlow::Break(());
+                }
+                self.add_joins(&table_with_joins.joins)
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
+    fn pre_visit_expr(&mut self, expr: &SqlExpr) -> ControlFlow<()> {
+        match expr {
+            SqlExpr::Identifier(ident) => self.add(ident),
+            SqlExpr::CompoundIdentifier(idents) => {
+                for ident in idents {
+                    self.add(ident);
+                }
+            }
+            SqlExpr::Wildcard(_) | SqlExpr::QualifiedWildcard(..) => {
+                return ControlFlow::Break(());
+            }
+            SqlExpr::Function(function)
+                if [&function.parameters, &function.args]
+                    .into_iter()
+                    .any(passes_whole_rows) =>
+            {
+                return ControlFlow::Break(());
+            }
+            // A keyword the parser reads as a call with no parentheses
+            // (`user`, `localtime`): the planner reads its name as a column
+            // when no function goes by it.
+            SqlExpr::Function(function) if function.args == FunctionArguments::None => {
+                for ident in function.name.0.iter().filter_map(|part| part.as_ident()) {
+                    self.add(ident);
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The constraint `operator` joins on, if it takes one.
+fn join_constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
+    match operator {
+        JoinOperator::Join(constraint)
+        | JoinOperator::Inner(constraint)
+        | JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::Right(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint)
+        | JoinOperator::CrossJoin(constraint)
+        | JoinOperator::Semi(constraint)
+        | JoinOperator::LeftSemi(constraint)
+        | JoinOperator::RightSemi(constraint)
+        | JoinOperator::Anti(constraint)
+        | JoinOperator::LeftAnti(constraint)
+        | JoinOperator::RightAnti(constraint)
+        | JoinOperator::StraightJoin(constraint)
+        | JoinOperator::AsOf { constraint, .. } => Some(constraint),
+        JoinOperator::CrossApply
+        | JoinOperator::OuterApply
+        | JoinOperator::ArrayJoin
+        | JoinOperator::LeftArrayJoin
+        | JoinOperator::InnerArrayJoin => None,
+    }
+}
+
+/// Whether `arguments` pass a function a table's whole row: a `t.*`, or a
+/// `*` with options. A bare `*` (`COUNT(*)`) passes no column.
+fn passes_whole_rows(arguments: &FunctionArguments) -> bool {
+    let FunctionArguments::List(list) = arguments else {
+        return false;
+    };
+    list.args.iter().any(|arg| {
+        let (FunctionArg::Named { arg, .. }
+        | FunctionArg::ExprNamed { arg, .. }
+        | FunctionArg::Unnamed(arg)) = arg;
+        matches!(
+            arg,
+            FunctionArgExpr::QualifiedWildcard(_) | FunctionArgExpr::WildcardWithOptions(_)
+        )
+    })
+}
+
+/// Whether `body` selects every column of a relation it names: a `*` or
+/// `t.*`, or no column at all (`FROM t`), over a `FROM` that names a table
+/// or a CTE (whose own columns are not followed), or `TABLE t`. A `*` over a
+/// subquery selects the subquery's columns, which its own query names. A
+/// body of a kind not listed here is taken to read every column.
+fn reads_whole_rows(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(select) => {
+            (select.projection.is_empty()
+                || select.projection.iter().any(|item| {
+                    matches!(
+                        item,
+                        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+                    )
+                }))
+                && select.from.iter().any(reads_a_table)
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            reads_whole_rows(left) || reads_whole_rows(right)
+        }
+        SetExpr::Query(query) => reads_whole_rows(&query.body),
+        SetExpr::Values(_) => false,
+        _ => true,
+    }
+}
+
+/// Whether `from` reads a table directly: a named relation that is not a
+/// table function call, or a relation of a kind not listed here.
+fn reads_a_table(from: &TableWithJoins) -> bool {
+    once(&from.relation)
+        .chain(from.joins.iter().map(|join| &join.relation))
+        .any(|factor| match factor {
+            TableFactor::Table { args, .. } => args.is_none(),
+            TableFactor::Derived { .. } => false,
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => reads_a_table(table_with_joins),
+            _ => true,
+        })
 }
 
 /// Whether `statement` is a `DESCRIBE`, which lists a table's columns and
@@ -2706,6 +3033,7 @@ mod tests {
         collections::{BTreeMap, BTreeSet, HashSet},
         fs,
         path::{Path, PathBuf},
+        slice,
         sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc},
         thread,
         time::{Duration, Instant},
@@ -2718,7 +3046,8 @@ mod tests {
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
         Float64Array, Int64Array, LargeStringArray, StringViewArray, TimestampNanosecondArray,
-        cast::AsArray, types::Int64Type,
+        cast::AsArray,
+        types::{Float32Type, Int64Type},
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use chrono::{Duration as ChronoDuration, Utc};
@@ -2741,7 +3070,7 @@ mod tests {
         FieldClause, FieldPatch, Metric, OptimizeOptions, SchemaPatch, Stemmer, Stopwords,
         catalog::manifest::CATALOG_PATH,
         runtime_metrics::{io::UriClass, op_stats::with_op_stats},
-        superfile::fts::tokenize::MAX_TOKEN_CHARS,
+        superfile::fts::{fuzzy_term::MAX_EXPANSIONS, tokenize::MAX_TOKEN_CHARS},
         supertable::{
             manifest::{
                 commit::{MANIFEST_PARTS_DIR, POINTER_PATH},
@@ -2749,6 +3078,7 @@ mod tests {
                 rollups::MANIFEST_ROLLUPS_DIR,
                 summaries::MANIFEST_SUMMARIES_DIR,
             },
+            options::default_id_column,
             query::{
                 provider::TABLE_NAME,
                 sql::{
@@ -2780,6 +3110,7 @@ mod tests {
     const QUERY_REGISTRATION: Registration = Registration {
         statistics: true,
         declared_types: false,
+        columns: None,
     };
 
     /// Total rows across the materialized search batches.
@@ -6137,13 +6468,16 @@ mod tests {
     /// the scan's grouping either way.
     #[test]
     fn a_count_by_time_bucket_counts_one_bucket_files_from_the_index() {
-        // Per zone (none, UTC and +05:30), a table of four files of BUCKET_ROWS rows, `ts` a
-        // timestamp in that zone, `body` full-text, `error` in every third row: the first file's
-        // rows within minute 0, the second's within minute 5, the third's across minutes 9 and
-        // 10, and the fourth's within minute 12 but one `error` row with no `ts`. One `error` row
-        // of the first file is deleted.
+        // Per zone (none, UTC and +05:30) of a nanosecond `ts`, and a millisecond `ts` with no
+        // zone, a table of five files of BUCKET_ROWS rows, `ts` a timestamp in that zone,
+        // `body` full-text, `error` in every third row: the first file's rows within minute 0,
+        // the second's within minute 5, the third's across minutes 9 and 10, the fourth's within
+        // minute 12 but one `error` row with no `ts`, and the fifth's within minute 20, `error`
+        // in its first row alone. One `error` row of the first file is deleted, and the fifth
+        // file's only one.
         //  - each unit's grouping of the `error` rows equals the grouping the scan makes over
-        //    `ts + 0 seconds`, which the rewrite does not take;
+        //    `ts + 0 seconds`, which the rewrite does not take: a bucket in the column's own
+        //    unit, and none for a file whose every match is deleted;
         //  - with no zone or UTC, by minute or hour the plan counts from the index, and by
         //    minute scans the two files it cannot place; by second every file spans buckets;
         //  - in +05:30 the plan never counts from the index: an hour or a day starts at a local
@@ -6155,7 +6489,10 @@ mod tests {
             5 * MINUTE_NANOS + 10 * SECOND_NANOS,
             9 * MINUTE_NANOS + 45 * SECOND_NANOS,
             12 * MINUTE_NANOS,
+            20 * MINUTE_NANOS,
         ];
+        // The file whose only `error` row is deleted.
+        let all_deleted = starts.len() - 1;
         let rows = |sql: &str| -> Vec<String> {
             conn.query_sql(sql)
                 .expect("sql")
@@ -6193,17 +6530,15 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        for (name, zone, floors) in [
-            ("logs_plain", None, true),
-            ("logs_utc", Some("UTC"), true),
-            ("logs_ist", Some("+05:30"), false),
+        for (name, zone, time_unit, floors) in [
+            ("logs_plain", None, TimeUnit::Nanosecond, true),
+            ("logs_utc", Some("UTC"), TimeUnit::Nanosecond, true),
+            ("logs_ist", Some("+05:30"), TimeUnit::Nanosecond, false),
+            ("logs_millis", None, TimeUnit::Millisecond, true),
         ] {
+            let ts_type = DataType::Timestamp(time_unit, zone.map(Arc::from));
             let schema = Arc::new(Schema::new(vec![
-                Field::new(
-                    "ts",
-                    DataType::Timestamp(TimeUnit::Nanosecond, zone.map(Arc::from)),
-                    true,
-                ),
+                Field::new("ts", ts_type.clone(), true),
                 Field::new("body", DataType::LargeUtf8, false),
             ]));
             let table = conn
@@ -6214,15 +6549,23 @@ mod tests {
                     .map(|row| (file != 3 || row != 3).then_some(start + row * SECOND_NANOS))
                     .collect();
                 let bodies: Vec<String> = (0..BUCKET_ROWS)
-                    .map(|row| match row % 3 {
-                        0 => format!("error f{file} r{row}"),
-                        _ => format!("ok f{file} r{row}"),
+                    .map(|row| {
+                        let error = match file == all_deleted {
+                            true => row == 0,
+                            false => row % 3 == 0,
+                        };
+                        match error {
+                            true => format!("error f{file} r{row}"),
+                            false => format!("ok f{file} r{row}"),
+                        }
                     })
                     .collect();
+                let ts: ArrayRef =
+                    Arc::new(TimestampNanosecondArray::from(ts).with_timezone_opt(zone));
                 let batch = RecordBatch::try_new(
                     Arc::clone(&schema),
                     vec![
-                        Arc::new(TimestampNanosecondArray::from(ts).with_timezone_opt(zone)),
+                        cast(&ts, &ts_type).expect("cast"),
                         Arc::new(LargeStringArray::from(
                             bodies.iter().map(String::as_str).collect::<Vec<_>>(),
                         )),
@@ -6231,9 +6574,9 @@ mod tests {
                 .expect("batch");
                 table.append(&batch, None).expect("append");
             }
-            table
-                .delete(col("body").eq(lit("error f0 r3")))
-                .expect("delete");
+            for deleted in ["error f0 r3".to_owned(), format!("error f{all_deleted} r0")] {
+                table.delete(col("body").eq(lit(deleted))).expect("delete");
+            }
             for (unit, counted) in [("minute", floors), ("hour", floors), ("second", false)] {
                 let query = |ts: &str| {
                     format!(
@@ -6342,6 +6685,237 @@ mod tests {
             plan.contains("scans 1 superfiles whose rows span buckets"),
             "{sql}: {plan}"
         );
+    }
+
+    /// Rows in each file of the spanning time-bucket test.
+    const SPANNING_ROWS: i64 = 60;
+
+    /// A count by time bucket over a range-indexed timestamp splits a file whose rows span a few
+    /// buckets by the range index, and scans one with a NULL or too many buckets.
+    #[test]
+    fn a_count_by_time_bucket_splits_a_spanning_file_by_its_range_index() {
+        // One table, `ts` a range-indexed timestamp and `body` full-text, of files of
+        // SPANNING_ROWS rows evenly apart, `error` every third row:
+        //  - within minute 0; across minutes 1–2; across 3–5; across 6–7 with one NULL `ts`;
+        //    across 0–20;
+        //  - across 9–24 (MAX_SPANNED_BUCKETS) from a nanosecond before minute 10, its `error`
+        //    rows on buckets' last values; across 30–44 from minute 30, on buckets' first values;
+        //    across 50–66, one bucket too many;
+        //  - the last two minutes a timestamp holds, ending at `i64::MAX`.
+        // One `error` row is deleted in each of the two- and three-minute files.
+        //  - per minute and per hour, the counts equal the scan's over `ts + 0 seconds`;
+        //  - the plan counts from the index, scanning only the NULL file and the 21- and
+        //    17-minute ones.
+        // This test pins the split of a spanning file to the rows' own buckets, at their edges,
+        // deletes left out, and the most buckets a file may span.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs_spanning",
+                Arc::clone(&schema),
+                IndexSpec::new().fts("body").range("ts"),
+            )
+            .expect("create");
+        let files: [(i64, i64, Option<i64>); 9] = [
+            (0, SECOND_NANOS, None),
+            (MINUTE_NANOS + 50 * SECOND_NANOS, SECOND_NANOS, None),
+            (3 * MINUTE_NANOS + 40 * SECOND_NANOS, 2 * SECOND_NANOS, None),
+            (6 * MINUTE_NANOS + 30 * SECOND_NANOS, SECOND_NANOS, Some(4)),
+            (0, 20 * SECOND_NANOS, None),
+            (10 * MINUTE_NANOS - 1, 15 * SECOND_NANOS, None),
+            (30 * MINUTE_NANOS, 15 * SECOND_NANOS, None),
+            (50 * MINUTE_NANOS, 17 * SECOND_NANOS, None),
+            (
+                i64::MAX - (SPANNING_ROWS - 1) * SECOND_NANOS,
+                SECOND_NANOS,
+                None,
+            ),
+        ];
+        for (file, (start, step, null_at)) in files.into_iter().enumerate() {
+            let ts: Vec<Option<i64>> = (0..SPANNING_ROWS)
+                .map(|row| (Some(row) != null_at).then_some(start + row * step))
+                .collect();
+            let bodies: Vec<String> = (0..SPANNING_ROWS)
+                .map(|row| match row % 3 == 0 {
+                    true => format!("error f{file} r{row}"),
+                    false => format!("ok f{file} r{row}"),
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(TimestampNanosecondArray::from(ts)),
+                    Arc::new(LargeStringArray::from(
+                        bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        for deleted in ["error f1 r3", "error f1 r30", "error f2 r57"] {
+            table.delete(col("body").eq(lit(deleted))).expect("delete");
+        }
+        let rows = |sql: &str| -> Vec<String> {
+            conn.query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    let buckets = cast(batch.column(0), &DataType::Int64).expect("cast");
+                    let buckets = buckets.as_primitive::<Int64Type>().clone();
+                    let cnt = batch.column(1).as_primitive::<Int64Type>().clone();
+                    (0..batch.num_rows())
+                        .map(|i| format!("{}:{}", buckets.value(i), cnt.value(i)))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        for unit in ["minute", "hour"] {
+            let query = |ts: &str| {
+                format!(
+                    "SELECT date_trunc('{unit}', {ts}) AS bucket, count(*) AS cnt FROM \
+                     logs_spanning WHERE text_match(body, 'error') GROUP BY bucket ORDER BY bucket"
+                )
+            };
+            let sql = query("ts");
+            let want = rows(&query("ts + INTERVAL '0' SECOND"));
+            assert!(!want.is_empty(), "{sql}");
+            assert_eq!(rows(&sql), want, "{sql}");
+            let plan: String = conn
+                .query_sql(&format!("EXPLAIN {sql}"))
+                .expect("explain")
+                .iter()
+                .flat_map(|batch| {
+                    let lines = batch.column(1).as_string::<i32>();
+                    (0..lines.len())
+                        .map(|i| lines.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(plan.contains("__time_buckets"), "{sql}: {plan}");
+            if unit == "minute" {
+                assert!(
+                    plan.contains("scans 3 superfiles whose rows span buckets"),
+                    "{sql}: {plan}"
+                );
+            }
+        }
+    }
+
+    /// Files merged into the reordered spanning file, rows in each (together past the 4,096
+    /// documents a merge reorders above), and the time between rows.
+    const MERGED_SPANNING_FILES: i64 = 4;
+    const MERGED_SPANNING_ROWS: i64 = 1_100;
+    const MERGED_SPANNING_STEP_NANOS: i64 = SECOND_NANOS / 32;
+
+    /// A count by time bucket splits a merged file, whose documents are stored out of row order,
+    /// by the rows its range index holds in each bucket.
+    #[test]
+    fn a_count_by_time_bucket_splits_a_merged_file_in_rows() {
+        // One table, `ts` a range-indexed timestamp and `body` full-text, of
+        // MERGED_SPANNING_FILES appends of MERGED_SPANNING_ROWS rows, interleaved
+        // MERGED_SPANNING_STEP_NANOS apart, `error` on rows of differing lengths, then merged into one
+        // file across minutes 0–2 with nothing deleted.
+        //  - per minute, the counts equal the scan's over `ts + 0 seconds`;
+        //  - the plan splits the file from its index, scanning none.
+        // This test pins the split of a spanning file to its rows, not its blob ids.
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs_merged",
+                Arc::clone(&schema),
+                IndexSpec::new().fts("body").range("ts"),
+            )
+            .expect("create");
+        for file in 0..MERGED_SPANNING_FILES {
+            let steps: Vec<i64> = (0..MERGED_SPANNING_ROWS)
+                .map(|row| row * MERGED_SPANNING_FILES + file)
+                .collect();
+            let ts: Vec<i64> = steps
+                .iter()
+                .map(|s| s * MERGED_SPANNING_STEP_NANOS)
+                .collect();
+            let bodies: Vec<String> = steps
+                .iter()
+                .map(|s| match (s % 5, s % 7) {
+                    (0, _) => format!("error s{s}"),
+                    (_, 0) => format!("error error and a longer line s{s}"),
+                    _ => format!("ok s{s}"),
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(TimestampNanosecondArray::from(ts)),
+                    Arc::new(LargeStringArray::from(
+                        bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        table
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        let files = conn
+            .open_table("logs_merged")
+            .expect("open")
+            .local_handle()
+            .reader()
+            .expect("reader")
+            .n_superfiles();
+        assert_eq!(files, 1, "the compaction merged every file");
+        let rows = |sql: &str| -> Vec<String> {
+            conn.query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|batch| {
+                    let buckets = cast(batch.column(0), &DataType::Int64).expect("cast");
+                    let buckets = buckets.as_primitive::<Int64Type>().clone();
+                    let cnt = batch.column(1).as_primitive::<Int64Type>().clone();
+                    (0..batch.num_rows())
+                        .map(|i| format!("{}:{}", buckets.value(i), cnt.value(i)))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let query = |ts: &str| {
+            format!(
+                "SELECT date_trunc('minute', {ts}) AS bucket, count(*) AS cnt FROM logs_merged \
+                 WHERE text_match(body, 'error') GROUP BY bucket ORDER BY bucket"
+            )
+        };
+        let sql = query("ts");
+        let want = rows(&query("ts + INTERVAL '0' SECOND"));
+        assert_eq!(want.len(), 3, "{sql}: {want:?}");
+        assert_eq!(rows(&sql), want, "{sql}");
+        let plan: String = conn
+            .query_sql(&format!("EXPLAIN {sql}"))
+            .expect("explain")
+            .iter()
+            .flat_map(|batch| {
+                let lines = batch.column(1).as_string::<i32>();
+                (0..lines.len())
+                    .map(|i| lines.value(i).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(plan.contains("__time_buckets"), "{sql}: {plan}");
+        assert!(!plan.contains("whose rows span buckets"), "{sql}: {plan}");
     }
 
     /// Files in the every-row range test's tables, and rows in each.
@@ -6458,6 +7032,575 @@ mod tests {
             (0..lines.len()).any(|i| lines.value(i).contains("FilterExec"))
         });
         (count, filtered)
+    }
+
+    /// Rows in each file of the sloppy-phrase test.
+    const SLOPPY_ROWS_PER_FILE: usize = 60;
+    /// Largest slop the sloppy-phrase test asks for.
+    const SLOPPY_MAX_SLOP: usize = 3;
+
+    /// A sloppy phrase in `text_match` counts and selects exactly the rows a
+    /// scan of the words gives, from the postings (no `FilterExec`), over two
+    /// files and after a delete, at every slop; `bm25_search` takes the same
+    /// syntax and returns the same rows. For two distinct words Lucene's slop
+    /// means `order` within `slop` of the position right after `failed`:
+    /// after it, or before it once the slop reaches 2.
+    #[test]
+    fn a_sloppy_phrase_counts_and_selects_from_the_postings() {
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let body = |row: usize| match row % 6 {
+            0 => format!("failed to place order {row}"),
+            1 => format!("order failed {row}"),
+            2 => format!("failed a b c order {row}"),
+            3 => format!("Failed-order {row}"),
+            4 => format!("order x failed {row}"),
+            _ => format!("nothing here {row}"),
+        };
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(
+                    FtsField::new("body")
+                        .analyzer("split_by_non_alpha")
+                        .positions(true),
+                ),
+            )
+            .expect("create");
+        for file in 0..2 {
+            let rows: Vec<usize> =
+                (file * SLOPPY_ROWS_PER_FILE..(file + 1) * SLOPPY_ROWS_PER_FILE).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(
+                        rows.iter().map(|&r| r as i64).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(LargeStringArray::from(
+                        rows.iter().map(|&r| body(r)).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let deleted = 3_i64;
+        table.delete(col("id").eq(lit(deleted))).expect("delete");
+        let words = |row: usize| -> Vec<String> {
+            body(row)
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        };
+        let holds = |row: usize, slop: usize| {
+            let w = words(row);
+            let at = |word: &str| (0..w.len()).filter(|&i| w[i] == word).collect::<Vec<_>>();
+            at("failed").iter().any(|&f| {
+                at("order")
+                    .iter()
+                    .any(|&o| (o as i64 - f as i64 - 1).unsigned_abs() as usize <= slop)
+            })
+        };
+        let ids = |batches: &[RecordBatch]| {
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        for slop in 0..=SLOPPY_MAX_SLOP {
+            let expected: Vec<i64> = (0..2 * SLOPPY_ROWS_PER_FILE)
+                .filter(|&r| r as i64 != deleted && holds(r, slop))
+                .map(|r| r as i64)
+                .collect();
+            assert!(!expected.is_empty(), "slop {slop} matches some row");
+            let filter = format!("text_match(body, '\"failed order\"~{slop}')");
+            let count = format!("SELECT count(*) FROM logs WHERE {filter}");
+            assert_eq!(
+                count_and_filtered(&conn, &count),
+                (expected.len() as i64, false),
+                "{count}"
+            );
+            let select = format!("SELECT id FROM logs WHERE {filter}");
+            assert_eq!(
+                ids(&conn.query_sql(&select).expect("select")),
+                expected,
+                "{select}"
+            );
+            let search = format!(
+                "SELECT id FROM bm25_search('logs', 'body', '\"failed order\"~{slop}', {})",
+                2 * SLOPPY_ROWS_PER_FILE
+            );
+            assert_eq!(
+                ids(&conn.query_sql(&search).expect("search")),
+                expected,
+                "{search}"
+            );
+        }
+    }
+
+    /// Rows of each word in the fuzzy-term test, per file: the target and
+    /// its common neighbour many times, the typos once.
+    const FUZZY_COMMON_ROWS: usize = 12;
+
+    /// A fuzzy term in `bm25_search` (`connection~N`) matches the rows holding
+    /// a term within `N` edits, a transposition counting once, and scores as
+    /// Lucene's fuzzy rewrite does: every expansion at the largest document
+    /// count among them (one idf), times `1 − edits / min(lengths)`. So rows
+    /// of one length and one occurrence score in the ratio of their boosts,
+    /// and a rare typo does not outrank the word itself, as it would on its
+    /// own idf. A negated fuzzy term excludes its expansions; a required one
+    /// stands alone; one expanding to a phrase's word is refused.
+    #[test]
+    fn a_fuzzy_term_ranks_its_expansions_as_lucene_does() {
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(
+                    FtsField::new("body")
+                        .analyzer("split_by_non_alpha")
+                        .positions(true),
+                ),
+            )
+            .expect("create");
+        // Every body is two words, so every row has one length.
+        let mut bodies: Vec<String> = Vec::new();
+        for _ in 0..FUZZY_COMMON_ROWS {
+            bodies.push("connection open".into());
+            bodies.push("connections open".into());
+            bodies.push("error open".into());
+        }
+        for typo in ["conection", "connectoin", "collection", "conversion"] {
+            bodies.push(format!("{typo} open"));
+        }
+        let half = bodies.len() / 2;
+        for (file, rows) in [&bodies[..half], &bodies[half..]].into_iter().enumerate() {
+            let base = if file == 0 { 0 } else { half };
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(
+                        (0..rows.len())
+                            .map(|i| (base + i) as i64)
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(LargeStringArray::from(rows.to_vec())),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let search = |query: &str| -> Result<Vec<(String, f32)>, InfinoError> {
+            let batches = table.bm25_search(
+                "body",
+                query,
+                bodies.len(),
+                Bm25SearchOptions::new(),
+                Some(&["id", "score"]),
+            )?;
+            let mut hits = Vec::new();
+            for b in &batches {
+                let ids = b.column(0).as_primitive::<Int64Type>();
+                let scores = b.column(1).as_primitive::<Float32Type>();
+                for i in 0..b.num_rows() {
+                    hits.push((bodies[ids.value(i) as usize].clone(), scores.value(i)));
+                }
+            }
+            Ok(hits)
+        };
+        let first_word = |hits: &[(String, f32)]| -> BTreeSet<String> {
+            hits.iter()
+                .map(|(b, _)| b.split(' ').next().unwrap_or_default().to_owned())
+                .collect()
+        };
+        let score_of = |hits: &[(String, f32)], word: &str| -> f32 {
+            hits.iter()
+                .find(|(b, _)| b.starts_with(&format!("{word} ")))
+                .map(|h| h.1)
+                .expect(word)
+        };
+        let one = search("connection~1").expect("one edit");
+        assert_eq!(
+            first_word(&one),
+            ["conection", "connection", "connections", "connectoin"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+        // Same length, one occurrence: scores in the ratio of the boosts.
+        let exact = score_of(&one, "connection");
+        let close = |a: f32, b: f32| (a - b).abs() <= 1e-4 * b.abs();
+        assert!(close(score_of(&one, "connections"), exact * 0.9), "{one:?}");
+        assert!(close(score_of(&one, "connectoin"), exact * 0.9), "{one:?}");
+        assert!(
+            close(score_of(&one, "conection"), exact * (1.0 - 1.0 / 9.0)),
+            "{one:?}"
+        );
+        assert!(
+            one[0].0.starts_with("connection "),
+            "the word itself ranks first: {one:?}"
+        );
+        let two = search("connection~").expect("two edits");
+        assert!(first_word(&two).contains("collection"));
+        assert!(!first_word(&two).contains("conversion"), "three edits away");
+        let negated = search("open -connection~1").expect("negated");
+        assert_eq!(
+            first_word(&negated),
+            ["collection", "conversion", "error"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+        assert_eq!(
+            first_word(&search("+connection~1").expect("alone")),
+            first_word(&one)
+        );
+        assert!(
+            search("+connection~1 error").is_err(),
+            "required fuzzy beside a should"
+        );
+        assert!(
+            search("connection~1 \"connections open\"").is_err(),
+            "expands to a phrase word"
+        );
+        assert!(search("zzzzzzzz~1").expect("no expansion").is_empty());
+        // A should fuzzy term with no expansion beside a negation matches
+        // nothing, as it does alone or required; it is not a negation-only
+        // query, on either path.
+        assert!(
+            search("zzzzzzzz~1 -open")
+                .expect("no expansion, negated word")
+                .is_empty()
+        );
+        let unranked = table
+            .token_match("body", "zzzzzzzz~1 -open", BoolMode::Or, Some(&["id"]))
+            .expect("unranked, no expansion, negated word");
+        assert_eq!(unranked.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        // The word beside its own fuzzy form adds as Lucene sums the clauses:
+        // each naming of the word once, the fuzzy clause once. Here every
+        // expansion's document count is at most the word's, so the fuzzy clause
+        // scores the word as the word alone does.
+        let alone = score_of(&search("connection").expect("alone"), "connection");
+        for (named, query) in [
+            (1.0, "connection connection~1"),
+            (2.0, "connection connection connection~1"),
+        ] {
+            let got = score_of(&search(query).expect(query), "connection");
+            assert!(
+                close(got, (named + 1.0) * alone),
+                "{query}: {got} vs {alone}"
+            );
+        }
+    }
+
+    /// Bodies of the fuzzy-term tests' tables, by file: each file one append;
+    /// with `range_id`, `id` is range indexed too, so an `ORDER BY id LIMIT`
+    /// walks it.
+    fn fuzzy_test_table(conn: &Connection, files: &[Vec<String>], range_id: bool) -> Supertable {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let spec = IndexSpec::new().fts(
+            FtsField::new("body")
+                .analyzer("split_by_non_alpha")
+                .positions(true),
+        );
+        let spec = match range_id {
+            true => spec.range("id"),
+            false => spec,
+        };
+        let table = conn
+            .create_table("logs", Arc::clone(&schema), spec)
+            .expect("create");
+        let mut next = 0_i64;
+        for bodies in files {
+            let ids: Vec<i64> = (next..next + bodies.len() as i64).collect();
+            next += bodies.len() as i64;
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(LargeStringArray::from(bodies.clone())),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        table
+    }
+
+    /// The `id`s of `batches`, sorted.
+    fn sorted_ids(batches: &[RecordBatch]) -> Vec<i64> {
+        let mut ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// A lone fuzzy term under `And` asks for any of its expansions, ranked
+    /// and unranked, whether the rows holding them are in one file or two.
+    #[test]
+    fn a_fuzzy_term_under_and_matches_any_of_its_expansions() {
+        for files in [
+            vec![
+                vec!["connection".to_owned()],
+                vec!["connections".to_owned()],
+            ],
+            vec![vec!["connection".to_owned(), "connections".to_owned()]],
+        ] {
+            let (conn, _dir) = storage_conn();
+            let table = fuzzy_test_table(&conn, &files, false);
+            let ranked = table
+                .bm25_search(
+                    "body",
+                    "connection~1",
+                    10,
+                    Bm25SearchOptions::new().with_mode(BoolMode::And),
+                    Some(&["id"]),
+                )
+                .expect("ranked");
+            assert_eq!(sorted_ids(&ranked), [0, 1], "ranked, {files:?}");
+            let unranked = table
+                .token_match("body", "connection~1", BoolMode::And, Some(&["id"]))
+                .expect("unranked");
+            assert_eq!(sorted_ids(&unranked), [0, 1], "unranked, {files:?}");
+        }
+    }
+
+    /// Rows of each body in the boost-floor test.
+    const BOOST_FLOOR_ROWS: usize = 100;
+
+    /// An expansion as many edits away as the shorter of it and the target is
+    /// long has no positive boost, and is not kept: `it~` (two edits) does not
+    /// match the term `a`, so a row holding `a` beside `it` scores as `it`
+    /// alone would, and one holding only `a` is not a hit.
+    #[test]
+    fn a_fuzzy_expansion_with_no_positive_boost_is_not_kept() {
+        let (conn, _dir) = storage_conn();
+        let bodies: Vec<String> = ["it", "it a", "a"]
+            .iter()
+            .flat_map(|body| (0..BOOST_FLOOR_ROWS).map(|_| (*body).to_owned()))
+            .collect();
+        let table = fuzzy_test_table(&conn, slice::from_ref(&bodies), false);
+        let hits = table
+            .bm25_search(
+                "body",
+                "it~",
+                bodies.len(),
+                Bm25SearchOptions::new(),
+                Some(&["id", "score"]),
+            )
+            .expect("every hit");
+        let mut kept = BTreeSet::new();
+        for batch in &hits {
+            let ids = batch.column(0).as_primitive::<Int64Type>();
+            let scores = batch.column(1).as_primitive::<Float32Type>();
+            for i in 0..batch.num_rows() {
+                assert!(
+                    scores.value(i) > 0.0,
+                    "row {}: {}",
+                    ids.value(i),
+                    scores.value(i)
+                );
+                kept.insert(bodies[ids.value(i) as usize].clone());
+            }
+        }
+        assert_eq!(kept, ["it", "it a"].into_iter().map(String::from).collect());
+        let top = table
+            .bm25_search("body", "it~", 5, Bm25SearchOptions::new(), Some(&["id"]))
+            .expect("top 5");
+        assert_eq!(top.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+    }
+
+    /// A fuzzy word checked on rows (`NOT`, or beside a conjunct the index
+    /// does not answer) keeps the terms the index reads it as, Lucene's top
+    /// 50 over the table, so every row matches the predicate or its negation.
+    #[test]
+    fn a_fuzzy_word_checked_on_rows_keeps_the_index_s_terms() {
+        let (conn, _dir) = storage_conn();
+        let target = "abcde";
+        let mut bodies = vec![target.to_owned(), "other".to_owned()];
+        for at in 0..target.len() {
+            for c in 'a'..='z' {
+                let mut chars: Vec<char> = target.chars().collect();
+                if chars[at] != c {
+                    chars[at] = c;
+                    bodies.push(chars.into_iter().collect());
+                }
+            }
+        }
+        let table = fuzzy_test_table(&conn, slice::from_ref(&bodies), false);
+        drop(table);
+        let count = |sql: &str| count_and_filtered(&conn, sql).0;
+        let matched = count("SELECT count(*) FROM logs WHERE text_match(body, 'abcde~1')");
+        assert_eq!(matched, MAX_EXPANSIONS as i64);
+        for filter in [
+            "NOT text_match(body, 'abcde~1')",
+            "id >= 0 AND NOT text_match(body, 'abcde~1')",
+        ] {
+            assert_eq!(
+                count(&format!("SELECT count(*) FROM logs WHERE {filter}")),
+                bodies.len() as i64 - matched,
+                "{filter}"
+            );
+        }
+        assert_eq!(
+            count("SELECT count(*) FROM logs WHERE id >= 0 AND text_match(body, 'abcde~1')"),
+            matched
+        );
+    }
+
+    /// Rows of each file in the sorted fuzzy test.
+    const SORTED_FUZZY_ROWS: usize = 20;
+    /// Rows the sorted fuzzy test asks for.
+    const SORTED_FUZZY_LIMIT: usize = 5;
+
+    /// An `ORDER BY ... LIMIT` over a `text_match` holding a fuzzy word reads
+    /// the files holding the word's expansions, though the term index counts
+    /// none of the query's plain words there.
+    #[test]
+    fn a_sorted_scan_reads_the_files_a_fuzzy_word_matches_in() {
+        let (conn, _dir) = storage_conn();
+        let refused: Vec<String> = (0..SORTED_FUZZY_ROWS)
+            .map(|_| "refused".to_owned())
+            .collect();
+        let fuzzy: Vec<String> = (0..SORTED_FUZZY_ROWS)
+            .map(|_| "conection".to_owned())
+            .collect();
+        let table = fuzzy_test_table(&conn, &[refused, fuzzy], true);
+        drop(table);
+        let sql = format!(
+            "SELECT id FROM logs WHERE text_match(body, 'connection~1 refused') \
+             ORDER BY id DESC NULLS LAST LIMIT {SORTED_FUZZY_LIMIT}"
+        );
+        let mut ids = sorted_ids(&conn.query_sql(&sql).expect("sorted"));
+        ids.reverse();
+        let last = 2 * SORTED_FUZZY_ROWS as i64 - 1;
+        let expected: Vec<i64> = (0..SORTED_FUZZY_LIMIT as i64).map(|i| last - i).collect();
+        assert_eq!(ids, expected);
+    }
+
+    /// A fuzzy word in `text_match` (`connection~1`) selects and counts the rows
+    /// holding a term within its edits, from the postings (no `FilterExec`),
+    /// over two files and after a delete; beside a word under `'and'` and
+    /// `'or'`; and negated beside a positive conjunct.
+    #[test]
+    fn a_fuzzy_word_in_text_match_selects_from_the_postings() {
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let words = [
+            "connection",
+            "Conection",
+            "connections",
+            "connectoin",
+            "collection",
+            "conversion",
+        ];
+        let body = |row: usize| {
+            let tail = if row.is_multiple_of(4) {
+                "refused"
+            } else {
+                "ok"
+            };
+            format!("{} {tail} {row}", words[row % words.len()])
+        };
+        let table = conn
+            .create_table(
+                "logs",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(
+                    FtsField::new("body")
+                        .analyzer("split_by_non_alpha")
+                        .positions(true),
+                ),
+            )
+            .expect("create");
+        let per_file = 30usize;
+        for file in 0..2 {
+            let rows: Vec<usize> = (file * per_file..(file + 1) * per_file).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(
+                        rows.iter().map(|&r| r as i64).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(LargeStringArray::from(
+                        rows.iter().map(|&r| body(r)).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let deleted = 0_i64;
+        table.delete(col("id").eq(lit(deleted))).expect("delete");
+        let live = |r: &usize| *r as i64 != deleted;
+        let within_one = |row: usize| (row % words.len()) < 4;
+        let refused = |row: usize| row.is_multiple_of(4);
+        let ids = |sql: &str| {
+            let batches = conn.query_sql(sql).expect(sql);
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let rows = |keep: &dyn Fn(usize) -> bool| -> Vec<i64> {
+            (0..2 * per_file)
+                .filter(live)
+                .filter(|&r| keep(r))
+                .map(|r| r as i64)
+                .collect()
+        };
+        let cases: [(&str, Box<dyn Fn(usize) -> bool>); 4] = [
+            ("text_match(body, 'connection~1')", Box::new(within_one)),
+            (
+                "text_match(body, 'connection~1 refused', 'and')",
+                Box::new(move |r| within_one(r) && refused(r)),
+            ),
+            (
+                "text_match(body, 'connection~2 refused')",
+                Box::new(move |r| (r % words.len()) < 5 || refused(r)),
+            ),
+            (
+                "text_match(body, 'refused') AND NOT text_match(body, 'connection~1')",
+                Box::new(move |r| refused(r) && !within_one(r)),
+            ),
+        ];
+        for (filter, keep) in cases {
+            let expected = rows(&*keep);
+            assert!(!expected.is_empty(), "{filter}");
+            assert_eq!(
+                ids(&format!("SELECT id FROM logs WHERE {filter}")),
+                expected,
+                "{filter}"
+            );
+            let count = format!("SELECT count(*) FROM logs WHERE {filter}");
+            assert_eq!(
+                count_and_filtered(&conn, &count),
+                (expected.len() as i64, false),
+                "{count}"
+            );
+        }
     }
 
     /// A common `keyword` value beside a `text_match` is answered from its postings:
@@ -7228,6 +8371,9 @@ mod tests {
     const WALK_GATE_ROWS: usize = 70_000;
     /// Words every line of that test's dense table carries besides its id.
     const WALK_GATE_SHARED_WORDS: usize = 20;
+    /// Words every line of that test's middling table carries besides its id: about 11 tokens
+    /// per distinct term, under the gate's 18 but well above the sparse table's 2.5.
+    const WALK_GATE_MIDDLING_WORDS: usize = 10;
 
     /// A word pattern or fuzzy word whose walk visits every term is answered from the
     /// dictionary only where the column holds enough tokens per distinct term; elsewhere it is a
@@ -7237,11 +8383,14 @@ mod tests {
         // Two tables of WALK_GATE_ROWS lines, past the gate's floor of distinct terms:
         //  - `sparse`: each line `req <id> code <n> done`, two of its five words its own,
         //    about 2.5 tokens per distinct term;
+        //  - `middling`: each line its own id and the same WALK_GATE_MIDDLING_WORDS words, one
+        //    of them `done`, about 11 tokens per distinct term;
         //  - `dense`: each line its own id and the same WALK_GATE_SHARED_WORDS words, one of
         //    them `done`, about 21 tokens per distinct term.
         // In each, a suffix count, a fuzzy distinct and a word-start count equal the row
-        // filter's; over `sparse` the suffix and the fuzzy word are checked through a
-        // `FilterExec`, over `dense` neither is; the word-start count keeps the index in both.
+        // filter's; over `sparse` and `middling` the suffix and the fuzzy word are checked
+        // through a `FilterExec`, over `dense` neither is; the word-start count keeps the index
+        // in all three.
         // This test pins the gate on tokens per distinct term, and the rows either way.
         let (conn, _dir) = storage_conn();
         let schema = Arc::new(Schema::new(vec![Field::new(
@@ -7249,21 +8398,29 @@ mod tests {
             DataType::LargeUtf8,
             false,
         )]));
-        let shared: Vec<String> = (0..WALK_GATE_SHARED_WORDS - 1)
-            .map(|word| format!("word{word}"))
-            .chain(["done".to_string()])
-            .collect();
-        let tables: [(&str, Box<dyn Fn(usize) -> String>, bool); 2] = [
+        let shared = |words: usize| -> String {
+            (0..words - 1)
+                .map(|word| format!("word{word}"))
+                .chain(["done".to_string()])
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (middling, dense) = (
+            shared(WALK_GATE_MIDDLING_WORDS),
+            shared(WALK_GATE_SHARED_WORDS),
+        );
+        let tables: [(&str, Box<dyn Fn(usize) -> String>, bool); 3] = [
             (
                 "sparse",
                 Box::new(|row| format!("req {row:05}x code {row} done")),
                 false,
             ),
             (
-                "dense",
-                Box::new(|row| format!("id{row:05} {}", shared.join(" "))),
-                true,
+                "middling",
+                Box::new(|row| format!("id{row:05} {middling}")),
+                false,
             ),
+            ("dense", Box::new(|row| format!("id{row:05} {dense}")), true),
         ];
         for (name, line, walks) in tables {
             let lines: Vec<String> = (0..WALK_GATE_ROWS).map(&line).collect();
@@ -8653,6 +9810,168 @@ mod tests {
         );
     }
 
+    /// Runs `sql` on `conn`: its rows, and the columns of the one table its
+    /// kept plan scans.
+    fn rows_and_scanned_columns(conn: &Connection, sql: &str) -> (String, Vec<String>) {
+        let rows = pretty_format_batches(&conn.query_sql(sql).expect(sql))
+            .expect("format")
+            .to_string();
+        let (_, plan) = conn.inner.statement_plans.get(sql).expect("kept");
+        let mut scans = Vec::new();
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                scans.push(
+                    scan.source
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|field| field.name().clone())
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("walk the plan");
+        let [scanned] = <[_; 1]>::try_from(scans).expect("one scan");
+        (rows, scanned)
+    }
+
+    /// A statement that names a few of a table's columns plans over only
+    /// those and the id column, and answers as a statement over every column
+    /// does. Run again after a column its text names is added, a kept
+    /// statement plans over that column too.
+    #[test]
+    fn a_statement_plans_over_only_the_columns_it_names() {
+        /// Columns past the named ones, so the statements leave most out.
+        const UNNAMED: i64 = 20;
+        let conn = connect("memory://").expect("connect");
+        let mut fields = vec![
+            Field::new("k", DataType::LargeUtf8, false),
+            Field::new("Mixed", DataType::Int64, true),
+        ];
+        fields.extend((0..UNNAMED).map(|i| Field::new(format!("c{i}"), DataType::Int64, true)));
+        let schema = Arc::new(Schema::new(fields));
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(LargeStringArray::from(vec!["a", "b", "c"])),
+            Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])),
+        ];
+        columns.extend(
+            (0..UNNAMED).map(|i| Arc::new(Int64Array::from(vec![i, i + 1, i + 2])) as ArrayRef),
+        );
+        conn.create_table("wide", Arc::clone(&schema), IndexSpec::new())
+            .expect("create")
+            .append(&RecordBatch::try_new(schema, columns).expect("batch"), None)
+            .expect("append");
+
+        let id_column = default_id_column();
+        // The columns of `every` that `names` holds, and the id column.
+        let kept = |every: &[String], names: &[&str]| -> Vec<String> {
+            every
+                .iter()
+                .filter(|name| **name == id_column || names.contains(&name.as_str()))
+                .cloned()
+                .collect()
+        };
+
+        let (_, every) = rows_and_scanned_columns(&conn, "SELECT * FROM wide");
+        let narrow = r#"SELECT k, "Mixed" FROM wide WHERE c3 > 3 ORDER BY k"#;
+        let whole = r#"SELECT k, "Mixed" FROM (SELECT * FROM wide) s WHERE c3 > 3 ORDER BY k"#;
+        let (rows, scanned) = rows_and_scanned_columns(&conn, narrow);
+        assert_eq!(scanned, kept(&every, &["k", "Mixed", "c3"]));
+        assert!(scanned.len() < every.len(), "narrowed: {scanned:?}");
+        assert_eq!(rows, rows_and_scanned_columns(&conn, whole).0);
+
+        // `note` names no column of `wide` yet, only the subquery's alias.
+        let narrow = "SELECT note FROM (SELECT k AS note FROM wide) s ORDER BY note";
+        let whole = "SELECT note FROM (SELECT k AS note FROM (SELECT * FROM wide) w) s \
+                     ORDER BY note";
+        let (rows, scanned) = rows_and_scanned_columns(&conn, narrow);
+        assert_eq!(scanned, kept(&every, &["k"]));
+        assert_eq!(rows, rows_and_scanned_columns(&conn, whole).0);
+        conn.apply_schema(
+            "wide",
+            &SchemaPatch::new(vec![
+                FieldPatch::named("note").with_type(DataType::LargeUtf8),
+            ]),
+            None,
+        )
+        .expect("add a column");
+        let (_, every) = rows_and_scanned_columns(&conn, "SELECT * FROM wide");
+        assert!(every.iter().any(|name| name == "note"), "{every:?}");
+        let (rows, scanned) = rows_and_scanned_columns(&conn, narrow);
+        assert_eq!(
+            scanned,
+            kept(&every, &["k", "note"]),
+            "a column added since"
+        );
+        assert_eq!(rows, rows_and_scanned_columns(&conn, whole).0);
+    }
+
+    /// A statement naming a column the table does not hold is planned again
+    /// over every column, so its error still suggests the column it meant,
+    /// though its narrowed table holds only the id column.
+    #[test]
+    fn a_misspelt_column_is_suggested_from_every_column() {
+        /// Columns besides the one meant.
+        const OTHERS: i64 = 20;
+        let conn = connect("memory://").expect("connect");
+        let mut fields = vec![Field::new("title", DataType::LargeUtf8, false)];
+        fields.extend((0..OTHERS).map(|i| Field::new(format!("c{i}"), DataType::Int64, false)));
+        let schema = Arc::new(Schema::new(fields));
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(LargeStringArray::from(vec!["a", "b"]))];
+        columns.extend((0..OTHERS).map(|i| Arc::new(Int64Array::from(vec![i, i + 1])) as ArrayRef));
+        conn.create_table("docs", Arc::clone(&schema), IndexSpec::new())
+            .expect("create")
+            .append(&RecordBatch::try_new(schema, columns).expect("batch"), None)
+            .expect("append");
+
+        let err = conn
+            .query_sql("SELECT titles FROM docs")
+            .expect_err("no such column");
+        assert!(err.to_string().contains("Did you mean 'title'"), "{err}");
+        // Any other planning error is the statement's own, not planned again.
+        let err = conn
+            .query_sql("SELECT no_such_function(title) FROM docs")
+            .expect_err("no such function");
+        assert!(err.to_string().contains("no_such_function"), "{err}");
+    }
+
+    /// A column named like a keyword the parser reads as a call with no
+    /// parentheses (`user`) is one the statement names: the table plans
+    /// over it, and the statement answers as one over every column does.
+    #[test]
+    fn a_column_named_user_is_one_the_statement_names() {
+        let conn = connect("memory://").expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("user", DataType::LargeUtf8, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(LargeStringArray::from(vec!["a", "b", "a"])),
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+        ];
+        conn.create_table("events", Arc::clone(&schema), IndexSpec::new())
+            .expect("create")
+            .append(&RecordBatch::try_new(schema, columns).expect("batch"), None)
+            .expect("append");
+
+        for (narrow, whole) in [
+            (
+                "SELECT user, COUNT(*) FROM events GROUP BY user ORDER BY user",
+                "SELECT user, COUNT(*) FROM (SELECT * FROM events) s GROUP BY user ORDER BY user",
+            ),
+            (
+                r#"SELECT 1 AS "user", COUNT(*) FROM events GROUP BY user ORDER BY 2"#,
+                r#"SELECT 1 AS "user", COUNT(*) FROM (SELECT * FROM events) s GROUP BY user ORDER BY 2"#,
+            ),
+        ] {
+            let (rows, scanned) = rows_and_scanned_columns(&conn, narrow);
+            assert!(scanned.iter().any(|name| name == "user"), "{scanned:?}");
+            assert!(!scanned.iter().any(|name| name == "n"), "{scanned:?}");
+            assert_eq!(rows, rows_and_scanned_columns(&conn, whole).0, "{narrow}");
+        }
+    }
+
     /// A kept statement whose column has changed type since is parsed again:
     /// its kept plan does not bind, and the statement answers in the new type.
     #[test]
@@ -8738,11 +10057,12 @@ mod tests {
             reads_data: true,
             statistics: true,
             declared_types: false,
+            columns: None,
         };
         let bytes: Vec<usize> = sqls
             .iter()
             .zip(&plans)
-            .map(|(sql, plan)| statement_bytes(sql, &tables.names, plan))
+            .map(|(sql, plan)| statement_bytes(sql, &tables, plan))
             .collect();
         assert!(
             bytes.iter().all(|b| *b == bytes[0]),
@@ -8788,13 +10108,47 @@ mod tests {
         let values: Vec<String> = (0..20_000).map(|i| format!("'v{i}'")).collect();
         let long = format!("SELECT tag FROM tags WHERE tag IN ({})", values.join(", "));
         assert!(
-            statement_bytes(&long, &tables.names, &parsed(&conn, &long, &["tags"]))
+            statement_bytes(&long, &tables, &parsed(&conn, &long, &["tags"]))
                 > STATEMENT_PLAN_MAX_BYTES
         );
         assert_eq!(n_rows(&conn.query_sql(&long).expect("sql")), 0);
         assert!(
             conn.inner.statement_plans.get(&long).is_none(),
             "past the most one statement may hold"
+        );
+    }
+
+    /// A kept statement's bytes count the columns it names: each name's text
+    /// and its slot in the set, held against the budget with the plan.
+    #[test]
+    fn a_kept_statements_bytes_count_the_columns_it_names() {
+        /// Columns the statement names, enough that their bytes stand out.
+        const NAMED: usize = 1_000;
+        let conn = connect("memory://").expect("connect");
+        one_column_table(
+            &conn,
+            "tags",
+            Field::new("tag", DataType::LargeUtf8, true),
+            distinct_strings("a", 3),
+        );
+        let sql = "SELECT tag FROM tags";
+        let plan = parsed(&conn, sql, &["tags"]);
+        let unnamed = KeptTables {
+            names: vec!["tags".to_string()],
+            reads_data: true,
+            statistics: true,
+            declared_types: false,
+            columns: None,
+        };
+        let names: HashSet<String> = (0..NAMED).map(|i| format!("column_{i}")).collect();
+        let text: usize = names.iter().map(String::len).sum();
+        let named = KeptTables {
+            columns: Some(Arc::new(NamedColumns::new(names))),
+            ..unnamed.clone()
+        };
+        assert!(
+            statement_bytes(sql, &named, &plan)
+                >= statement_bytes(sql, &unnamed, &plan) + NAMED * size_of::<String>() + text
         );
     }
 
@@ -12511,5 +13865,126 @@ storage:
         );
         assert!(opts.metadata_disk_cache.is_none());
         assert_eq!(opts.superfile_buffer_split_mb, 512);
+    }
+
+    /// `sql` parsed as `query_sql` parses it.
+    fn parsed_statement(sql: &str) -> DFStatement {
+        read_only_statement(&SessionContext::new().state(), sql).expect("parses")
+    }
+
+    /// Which of a table's columns `sql` may name, or `None` when it may read
+    /// them all.
+    fn named(sql: &str) -> Option<Vec<&'static str>> {
+        let columns = named_columns(&parsed_statement(sql), true)?;
+        Some(
+            [
+                "a",
+                "b",
+                "k",
+                "x",
+                "y",
+                "Mixed",
+                "mixed",
+                "x.y",
+                "tags[]",
+                "count",
+                "select",
+                "user",
+                "current_user",
+                "localtime",
+                "now",
+            ]
+            .into_iter()
+            .filter(|column| columns.may_name(column))
+            .collect(),
+        )
+    }
+
+    #[test]
+    fn a_statement_that_names_its_columns_reads_only_those() {
+        assert_eq!(named("SELECT a FROM t WHERE b = 1"), Some(vec!["a", "b"]));
+        assert_eq!(named("SELECT COUNT(*) FROM t"), Some(vec![]));
+        // Quoted names keep their case; unquoted ones fold to lower case, as
+        // the planner resolves them.
+        assert_eq!(named(r#"SELECT "Mixed" FROM t"#), Some(vec!["Mixed"]));
+        assert_eq!(named("SELECT MIXED FROM t"), Some(vec!["mixed"]));
+        assert_eq!(
+            named(r#"SELECT "x.y", "tags[]" FROM t"#),
+            Some(vec!["x.y", "tags[]"])
+        );
+        // Each part of a dotted name may be a column, but not the whole.
+        assert_eq!(named("SELECT x.y FROM t AS x"), Some(vec!["x", "y"]));
+        // Columns named like keywords, and a function named like a column.
+        assert_eq!(
+            named(r#"SELECT "count" FROM t WHERE "select" > 1"#),
+            Some(vec!["count", "select"])
+        );
+        assert_eq!(named("SELECT COUNT(a) FROM t"), Some(vec!["a"]));
+        // A string names no column.
+        assert_eq!(named("SELECT f('b') FROM t"), Some(vec![]));
+        // A `USING` column.
+        assert_eq!(
+            named("SELECT a FROM t JOIN u USING (k)"),
+            Some(vec!["a", "k"])
+        );
+        assert_eq!(
+            named("SELECT a FROM t JOIN (u JOIN v USING (k)) ON t.a = u.b"),
+            Some(vec!["a", "b", "k"])
+        );
+        // A `*` over a subquery selects what the subquery names.
+        assert_eq!(named("SELECT * FROM (SELECT a FROM t) s"), Some(vec!["a"]));
+        assert_eq!(
+            named("WITH s AS (SELECT a, b FROM t) SELECT a FROM s"),
+            Some(vec!["a", "b"])
+        );
+        assert_eq!(
+            named("SELECT a FROM t WHERE EXISTS (SELECT b FROM u WHERE u.k = t.k)"),
+            Some(vec!["a", "b", "k"])
+        );
+        assert_eq!(named("EXPLAIN SELECT a FROM t"), Some(vec!["a"]));
+    }
+
+    /// The parser reads a keyword such as `user` or `localtime` as a call
+    /// with no parentheses, and the planner reads it as a column when no
+    /// function goes by its name, so it names that column. A call with
+    /// parentheses names no column.
+    #[test]
+    fn a_keyword_called_without_parentheses_names_a_column() {
+        assert_eq!(
+            named("SELECT a FROM t WHERE user = 'a'"),
+            Some(vec!["a", "user"])
+        );
+        assert_eq!(
+            named("SELECT user, COUNT(*) FROM t GROUP BY user"),
+            Some(vec!["user"])
+        );
+        assert_eq!(named("SELECT localtime FROM t"), Some(vec!["localtime"]));
+        assert_eq!(
+            named("SELECT current_user FROM t"),
+            Some(vec!["current_user"])
+        );
+        assert_eq!(named("SELECT now() FROM t"), Some(vec![]));
+    }
+
+    #[test]
+    fn a_statement_that_may_read_every_column_narrows_nothing() {
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT t.* FROM t",
+            "SELECT * EXCLUDE (a) FROM t",
+            "SELECT * FROM t JOIN (SELECT a FROM u) s ON t.a = s.a",
+            "SELECT a FROM t UNION ALL SELECT * FROM u",
+            "SELECT a FROM (SELECT * FROM t) s",
+            "WITH s AS (SELECT * FROM t) SELECT a FROM s",
+            "SELECT a FROM t WHERE EXISTS (SELECT * FROM u WHERE u.k = t.k)",
+            "SELECT a FROM t NATURAL JOIN u",
+            "SELECT a FROM t AS x(a, b)",
+            "FROM t",
+            "SELECT a FROM t |> WHERE a > 1",
+            "EXPLAIN SELECT * FROM t",
+            "SHOW TABLES",
+        ] {
+            assert_eq!(named(sql), None, "{sql}");
+        }
     }
 }

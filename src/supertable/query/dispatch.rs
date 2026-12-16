@@ -183,11 +183,11 @@ pub(crate) fn verify_superfile_vector_codecs(
 ///
 /// Compaction's Sq8 IVF merge reads each input's centroid/code subsection via
 /// `VectorReader::try_get_range_sync` and its id column via
-/// `SuperfileReader::record_batches` — both resolve straight off
+/// `SuperfileReader::record_batches_of` — both resolve straight off
 /// locally-present bytes, never async I/O. The lazy query reader returned by
 /// [`open_reader`] only exposes its bytes synchronously after a *background*
 /// mmap promotion, so a compaction that races that promotion sees a reader
-/// with no resident bytes (`record_batches` → `LazyReaderUnsupported`, and
+/// with no resident bytes (`record_batches_of` → `LazyReaderUnsupported`, and
 /// `try_get_range_sync` → `None`) and fails. An input on this host's disk is
 /// mapped where it lies, under the cache's `Load` checksum policy; any other
 /// goes through the disk cache, which mmap-promotes it first via
@@ -1165,13 +1165,12 @@ mod fanout_tier_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_fanout_counts_each_open_in_the_tier_that_served_it() {
         // Three superfiles, one unit each, so each is counted once, in the
-        // tier that served it:
-        //  - the writer leaves what it commits in the in-memory reader
-        //    cache, so the table that wrote them opens all three from memory.
-        //  - a table reopened on the same storage has nothing cached and no
-        //    disk cache, so its first fan-out opens all three against
-        //    storage, by range: the source tier. It keeps the readers it
-        //    opened, so its next fan-out reuses them: the lazy tier.
+        // tier that served it. A table with storage and no disk cache keeps
+        // nothing it commits in the in-memory reader cache, so the table
+        // that wrote them and a table reopened on the same storage read
+        // alike: the first fan-out opens all three against storage, by
+        // range (the source tier), and keeps the readers it opened, so the
+        // next fan-out reuses them (the lazy tier).
         let dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
@@ -1182,7 +1181,8 @@ mod fanout_tier_tests {
             writer.append(&build_title_batch(&[title])).expect("append");
             writer.commit().expect("commit");
         }
-        assert_eq!(fanout_tiers(&table).await, [COMMITS, 0, 0, 0, 0, 0]);
+        assert_eq!(fanout_tiers(&table).await, [0, 0, 0, COMMITS, 0, 0]);
+        assert_eq!(fanout_tiers(&table).await, [0, 0, COMMITS, 0, 0, 0]);
 
         let reopened = Supertable::open(options()).expect("reopen");
         assert_eq!(fanout_tiers(&reopened).await, [0, 0, 0, COMMITS, 0, 0]);

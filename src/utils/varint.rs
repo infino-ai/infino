@@ -132,6 +132,9 @@ pub(crate) fn varint_len(v: u32) -> usize {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;

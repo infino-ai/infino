@@ -74,7 +74,8 @@ use crate::{
     memory::ConnectionMemoryBudget,
     runtime_bridge::run_on_pool_unless_blocking,
     superfile::{
-        BytesLazyByteSource, LazyByteSource, LazyByteSourceError, LazySubSource, ReadError,
+        BytesLazyByteSource, LazyByteSource, LazyByteSourceError, LazySubSource, RangeHint,
+        ReadError,
         error::{FtsError, VectorError},
         format::{self, footer, kv},
         fts::{
@@ -89,7 +90,7 @@ use crate::{
             word_pattern::WordPattern,
         },
         held_buffer_bytes, held_table_bytes,
-        id_space::{Admitted, FtsDocId, RowId, row_bitmap},
+        id_space::{Admitted, FtsDocId, RowId, SetSpace, row_bitmap},
         ids::{self, PackedIds},
         load_watch::{LoadListener, LoadWatch},
         range::{BLOCK_VALUES, KeyKind, RangeDirectory, same_keys, signed_key},
@@ -229,7 +230,7 @@ enum Footer {
     Lazy(Arc<ParquetMetaData>),
     /// The whole file is resident: the footer metadata with its Arrow schema
     /// resolved, for the synchronous decodes (`take_by_local_doc_ids`,
-    /// `record_batches`, `read_row_group`), so they never re-parse it. Once
+    /// `record_batches_of`, `read_row_group`), so they never re-parse it. Once
     /// it carries the page index, a `RowSelection` there skips whole pages.
     Resident(ArrowReaderMetadata),
 }
@@ -1054,6 +1055,14 @@ impl SuperfileReader {
         })
     }
 
+    /// Tell `hint` which ranges of the vector blob a query reads next. Only for
+    /// a reader whose bytes are a slice of the mapping `hint` advises.
+    pub(crate) fn set_range_hint(&mut self, hint: Arc<dyn RangeHint>) {
+        if let Some(vec) = self.vec.as_mut() {
+            vec.set_range_hint(hint);
+        }
+    }
+
     /// Open with explicit options. `OpenOptions { verify_crc: false }`
     /// skips both the whole-blob and per-subsection CRC scans — at
     /// 1M × 384 cold open drops from ~132 ms to ~2 ms. Use this when
@@ -1369,16 +1378,22 @@ impl SuperfileReader {
     /// from this superfile alone, its footer and its own manifest entry,
     /// and a superfile's entry never changes, so every caller passes the
     /// same `derive`. Concurrent first callers may each derive one; the
-    /// first stored is kept and returned to all of them.
+    /// first stored is kept and returned to all of them. One derived from
+    /// statistics that could not all be read (`keepable` false after it) is
+    /// returned, not kept.
     pub(crate) fn scan_footer<E>(
         &self,
         indexed: Arc<ParquetMetaData>,
         derive: impl FnOnce(Arc<ParquetMetaData>) -> Result<Arc<ParquetMetaData>, E>,
+        keepable: impl FnOnce() -> bool,
     ) -> Result<Arc<ParquetMetaData>, E> {
         if let Some(footer) = self.scan_footer.get() {
             return Ok(Arc::clone(footer));
         }
         let derived = derive(indexed)?;
+        if !keepable() {
+            return Ok(derived);
+        }
         let kept = Arc::clone(self.scan_footer.get_or_init(|| Arc::clone(&derived)));
         if Arc::ptr_eq(&kept, &derived) {
             self.loads.loaded();
@@ -1671,13 +1686,13 @@ impl SuperfileReader {
     }
     /// Returns a record batch containing all documents with all columns.
     /// Test-only: joining the batches overflows a `Utf8` column past 2 GiB,
-    /// so production code reads with `record_batches`.
+    /// so production code reads with `record_batches_of`.
     #[cfg(test)]
     pub fn get_record_batch(
         &self,
         deleted_docs_bitmap: Option<Arc<RoaringBitmap>>,
     ) -> Result<RecordBatch, ReadError> {
-        let reader = self.record_batches(deleted_docs_bitmap)?;
+        let reader = self.record_batches_of(deleted_docs_bitmap, None)?;
         let read_schema = reader.schema();
         let batches = reader
             .collect::<Result<Vec<_>, _>>()
@@ -1689,21 +1704,33 @@ impl SuperfileReader {
     }
 
     /// All documents (minus `deleted_docs_bitmap`) with all columns, one
-    /// decoded batch at a time. The batches are never joined, so a string column past 2 GiB, more than
-    /// one `Utf8` array's 32-bit offsets can hold, still reads.
-    pub(crate) fn record_batches(
-        &self,
-        deleted_docs_bitmap: Option<Arc<RoaringBitmap>>,
-    ) -> Result<ParquetRecordBatchReader, ReadError> {
-        self.record_batches_of(deleted_docs_bitmap, None)
-    }
-
-    /// [`Self::record_batches`], `batch_rows` rows to a batch, or the
-    /// Parquet reader's default when `None`.
+    /// decoded batch at a time, `batch_rows` rows to a batch or the Parquet
+    /// reader's default when `None`. The batches are never joined, so a
+    /// string column past 2 GiB, more than one `Utf8` array's 32-bit offsets
+    /// can hold, still reads.
     pub(crate) fn record_batches_of(
         &self,
         deleted_docs_bitmap: Option<Arc<RoaringBitmap>>,
         batch_rows: Option<usize>,
+    ) -> Result<ParquetRecordBatchReader, ReadError> {
+        self.record_batches_projected(deleted_docs_bitmap, batch_rows, None)
+    }
+
+    /// All documents, only the top-level columns named in `columns` that the
+    /// body holds, in file order: the others are never decoded. A name the
+    /// body lacks is left out of the batches.
+    pub(crate) fn column_record_batches(
+        &self,
+        columns: &[&str],
+    ) -> Result<ParquetRecordBatchReader, ReadError> {
+        self.record_batches_projected(None, None, Some(columns))
+    }
+
+    fn record_batches_projected(
+        &self,
+        deleted_docs_bitmap: Option<Arc<RoaringBitmap>>,
+        batch_rows: Option<usize>,
+        columns: Option<&[&str]>,
     ) -> Result<ParquetRecordBatchReader, ReadError> {
         let bytes = self
             .bytes
@@ -1721,6 +1748,14 @@ impl SuperfileReader {
             ParquetRecordBatchReaderBuilder::new_with_metadata(bytes.clone(), arrow_meta);
         if let Some(rows) = batch_rows {
             builder = builder.with_batch_size(rows.max(1));
+        }
+        if let Some(columns) = columns {
+            let roots: Vec<usize> = columns
+                .iter()
+                .filter_map(|name| builder.schema().index_of(name).ok())
+                .collect();
+            let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+            builder = builder.with_projection(mask);
         }
         if let Some(plan) = plan {
             let row_groups = plan.row_group_indexes();
@@ -1958,7 +1993,7 @@ impl SuperfileReader {
     /// by its signed value (integers, dates, timestamps) is judged, whose
     /// statistics compare as its keys do; `false` for any other, and whenever
     /// a row group's statistics are missing or carry no null count.
-    fn range_holds_every_row(
+    pub(crate) fn range_holds_every_row(
         &self,
         field: FieldId,
         data_type: &DataType,
@@ -2138,8 +2173,14 @@ impl SuperfileReader {
             return Ok(None);
         };
         // Never more than the column holds: `k` sizes the buffer below, and a
-        // caller's `k` can be any size.
-        let k = k.min(usize::try_from(indexed.n_values()).unwrap_or(usize::MAX));
+        // caller's `k` can be any size. Nor more than the rows `skip` leaves,
+        // so a walk that has found every one of them stops there rather than
+        // reading on to the interval's far end.
+        let skipped =
+            u32::try_from(self.n_docs()).map_or(skip.len(), |rows| skip.range_cardinality(..rows));
+        let k = k
+            .min(usize::try_from(indexed.n_values()).unwrap_or(usize::MAX))
+            .min(usize::try_from(self.n_docs().saturating_sub(skipped)).unwrap_or(usize::MAX));
         let blocks = indexed.blocks_in(lo, hi);
         let mut out = Vec::with_capacity(k);
         // Each block a descending walk read, by index, for the tie re-read
@@ -2975,6 +3016,12 @@ impl SuperfileReader {
         // tokens' polarity from the default operator. The parsed
         // tokens borrow `query`, so nothing is copied here.
         let clauses = tok.parse(query).into_clauses(mode);
+        if !clauses.must_fuzzies.is_empty()
+            || !clauses.should_fuzzies.is_empty()
+            || !clauses.negative_fuzzies.is_empty()
+        {
+            return Err(ReadError::Fts(Box::new(FtsError::FuzzyNeedsTable)));
+        }
         let musts: Vec<&str> = clauses.musts.iter().map(|t| &**t).collect();
         let shoulds: Vec<&str> = clauses.shoulds.iter().map(|t| &**t).collect();
         let negatives: Vec<&str> = clauses.negatives.iter().map(|t| &**t).collect();
@@ -3104,6 +3151,12 @@ impl SuperfileReader {
         Ok(fts
             .token_match_prefetched_in_blob_ids(column, tokens, mode, prefetched, dict)
             .await?)
+    }
+
+    /// Whether this superfile's text index numbers its documents in an order of its own, so a set
+    /// of its blob ids is not a set of its rows. `false` with no text index.
+    pub(crate) fn has_doc_map(&self) -> bool {
+        self.fts().is_some_and(FtsReader::has_doc_map)
     }
 
     /// `set` as rows. A blob-id set goes through this superfile's doc-id map; a blob stored in
@@ -3239,11 +3292,14 @@ impl SuperfileReader {
         needles: &[&str],
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
+        space: SetSpace,
     ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts.contains_rows(column, needles, pool, budget).await?)
+        Ok(fts
+            .contains_rows(column, needles, pool, budget, space)
+            .await?)
     }
 
     /// For each of `patterns`, the rows of `column` holding a term the word
@@ -3255,11 +3311,12 @@ impl SuperfileReader {
         patterns: &[&WordPattern],
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
+        space: SetSpace,
     ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts.word_rows(column, patterns, pool, budget).await?)
+        Ok(fts.word_rows(column, patterns, pool, budget, space).await?)
     }
 
     /// For each of `fuzzy`, the rows of `column` holding a term with a word within its edits of
@@ -3271,11 +3328,12 @@ impl SuperfileReader {
         fuzzy: &[&FuzzyWord],
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
+        space: SetSpace,
     ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
-        Ok(fts.fuzzy_rows(column, fuzzy, pool, budget).await?)
+        Ok(fts.fuzzy_rows(column, fuzzy, pool, budget, space).await?)
     }
 
     /// For each of `terms`, the rows of `column` that hold the term as one
@@ -3288,16 +3346,18 @@ impl SuperfileReader {
         terms: &[&str],
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
+        space: SetSpace,
     ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts
-            .term_rows(column, analyzer, terms, prefetched, dict)
+            .term_rows(column, analyzer, terms, prefetched, dict, space)
             .await?)
     }
 
     /// See [`FtsReader::text_rows`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn text_rows(
         &self,
         column: &str,
@@ -3307,12 +3367,15 @@ impl SuperfileReader {
         mode: BoolMode,
         prefetched: Option<&FetchedTermMemo>,
         pool: Option<&ThreadPool>,
+        space: SetSpace,
     ) -> Result<(ContainsRows, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts
-            .text_rows(column, analyzer, words, phrases, mode, prefetched, pool)
+            .text_rows(
+                column, analyzer, words, phrases, mode, prefetched, pool, space,
+            )
             .await?)
     }
 

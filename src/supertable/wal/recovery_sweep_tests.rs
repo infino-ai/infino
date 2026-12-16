@@ -308,9 +308,9 @@ async fn sweep_preempts_expired_lease_and_completes_wal() {
     }
 }
 
-/// An update that crashed after appending its new row, before tombstoning the old one, is
-/// finished by an open without statistics, so a plain count right after it sees one version of
-/// the row, not both.
+/// An update whose old row's bit never landed fails before appending its new row, so the table
+/// shows the old version only; an open without statistics finishes it, and a plain count right
+/// after sees one version of the row, never both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_open_without_statistics_finishes_a_crashed_update() {
     let dir = TempDir::new().expect("tempdir");
@@ -341,12 +341,12 @@ async fn an_open_without_statistics_finishes_a_crashed_update() {
         );
         writer
             .commit()
-            .expect_err("a tombstone that never lands fails the update after its append");
+            .expect_err("a tombstone that never lands fails the update before its append");
         faults.clear();
         assert_eq!(
             sql_row_count(&st, ALL_ROWS),
-            SEEDED_TITLES.len() + 1,
-            "the crashed update shows both versions"
+            SEEDED_TITLES.len(),
+            "the failed update shows the old version only"
         );
     }
 

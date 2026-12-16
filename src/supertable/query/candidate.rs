@@ -132,6 +132,7 @@ use crate::{
     superfile::{
         ReadError, SuperfileReader,
         fts::{
+            fuzzy_term::FuzzyTerm,
             reader::{
                 BoolMode, ContainsRows, FetchedTermMemo, LONG_S_ASCII, MatchWork, QueryDict,
                 TermPattern,
@@ -586,11 +587,15 @@ impl CandidatePlan {
                         let rows = reader.range_rows(*field, data_type, *lo, *hi, pool).await?;
                         Ok((rows, MatchWork::default()))
                     }
-                    // Callers never ask for blob ids on a plan with a range leaf. If one did,
-                    // `None` bounds nothing, so every document stays a candidate and the answer
-                    // is still right.
+                    // Callers ask for blob ids only where the file's statistics put every row in
+                    // the range ([`Self::ranges_hold_every_row`]), so it bounds nothing. Were one
+                    // to ask elsewhere, `None` still bounds nothing: every document stays a
+                    // candidate and the answer is still right.
                     SetSpace::BlobIds => {
-                        debug_assert!(false, "a range leaf evaluated in blob ids");
+                        debug_assert!(
+                            reader.range_holds_every_row(*field, data_type, *lo, *hi),
+                            "a range leaf cutting the file evaluated in blob ids"
+                        );
                         Ok((None, MatchWork::default()))
                     }
                 },
@@ -635,14 +640,7 @@ impl CandidatePlan {
 }
 
 /// Which ids [`CandidatePlan::evaluate_in`] builds a superfile's set in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SetSpace {
-    /// Parquet rows, usable by any caller.
-    Rows,
-    /// Blob ids, the superfile's own text-index document numbers. Only its own search kernels
-    /// can check them, but they need no doc-id map.
-    BlobIds,
-}
+pub(crate) use crate::superfile::id_space::SetSpace;
 
 /// One term leaf's matches in `space`. `column` is the superfile's name for the column, paired
 /// with the memo that serves its terms.
@@ -1211,7 +1209,9 @@ impl CandidatePlan {
         }
     }
 
-    /// Whether any leaf is a [`Range`](Self::Range), which can only be evaluated in rows.
+    /// Whether any leaf is a [`Range`](Self::Range), which is evaluated in rows wherever it cuts
+    /// a file.
+    #[cfg(test)]
     pub(crate) fn has_range(&self) -> bool {
         match self {
             CandidatePlan::Range { .. } => true,
@@ -1222,6 +1222,27 @@ impl CandidatePlan {
             | CandidatePlan::TermsAny { .. }
             | CandidatePlan::TermsLike { .. }
             | CandidatePlan::Unbounded => false,
+        }
+    }
+
+    /// Whether every [`Range`](Self::Range) leaf holds every row of `reader`'s superfile, by the
+    /// file's statistics ([`SuperfileReader::range_holds_every_row`]): then no leaf needs rows,
+    /// and the plan can be evaluated in blob ids. `true` for a plan with no range leaf.
+    pub(crate) fn ranges_hold_every_row(&self, reader: &SuperfileReader) -> bool {
+        match self {
+            CandidatePlan::Range {
+                field,
+                data_type,
+                lo,
+                hi,
+            } => reader.range_holds_every_row(*field, data_type, *lo, *hi),
+            CandidatePlan::And(children) | CandidatePlan::Or(children) => children
+                .iter()
+                .all(|child| child.ranges_hold_every_row(reader)),
+            CandidatePlan::TermsAll { .. }
+            | CandidatePlan::TermsAny { .. }
+            | CandidatePlan::TermsLike { .. }
+            | CandidatePlan::Unbounded => true,
         }
     }
 
@@ -1977,7 +1998,12 @@ impl ExactFilter {
         has_positions: &dyn Fn(&str) -> bool,
     ) -> (ExactFilter, bool) {
         match self {
-            ExactFilter::Text(text) if !has_positions(&text.column) => (text.superset(), false),
+            // Only a phrase needs positions: a fuzzy leaf reads none.
+            ExactFilter::Text(text)
+                if !text.query.phrases.is_empty() && !has_positions(&text.column) =>
+            {
+                (text.superset(), false)
+            }
             ExactFilter::And(children) => {
                 let (children, exact) = read_children(children, has_positions);
                 (ExactFilter::And(children), exact)
@@ -2038,6 +2064,9 @@ fn exact_text_match(
     if resolve(&column)?.name() != analyzer.as_str() {
         return None;
     }
+    if !query.fuzzies.is_empty() {
+        return Some(fuzzy_text_tree(column, query, mode));
+    }
     if !query.phrases.is_empty() {
         return Some(ExactFilter::Text(ExactText {
             column,
@@ -2057,6 +2086,102 @@ fn exact_text_match(
             TextMatchMode::All => ExactFilter::And(leaves),
             TextMatchMode::Any => ExactFilter::Or(leaves),
         }),
+    }
+}
+
+/// A `text_match` query holding fuzzy words as a tree: its words and phrases
+/// (one [`ExactText`], or whole-term leaves) beside one [`ExactText`] per fuzzy
+/// word holding that word alone, under `OR` for `'or'` and `AND` for `'and'`.
+/// A fuzzy word's rows are those of the terms it expands to over the whole
+/// table, which only a scan can read: the scan replaces each fuzzy leaf with
+/// those terms' leaves ([`ExactFilter::expand_fuzzies`]) before reading a row.
+fn fuzzy_text_tree(column: String, query: TextQuery, mode: TextMatchMode) -> ExactFilter {
+    let bool_mode = BoolMode::from(mode);
+    let mut children: Vec<ExactFilter> = Vec::new();
+    let TextQuery {
+        words,
+        phrases,
+        fuzzies,
+        ..
+    } = query;
+    if !phrases.is_empty() {
+        let base = TextQuery::of_parts(words, phrases, Vec::new());
+        children.push(ExactFilter::Text(ExactText {
+            column: column.clone(),
+            query: base,
+            mode: bool_mode,
+        }));
+    } else {
+        children.extend(
+            words
+                .into_iter()
+                .map(|word| whole_token_leaf(&column, word)),
+        );
+    }
+    for fuzzy in fuzzies {
+        children.push(ExactFilter::Text(ExactText {
+            column: column.clone(),
+            query: TextQuery::of_parts(Vec::new(), Vec::new(), vec![fuzzy]),
+            mode: bool_mode,
+        }));
+    }
+    match (children.len(), mode) {
+        (1, _) => children.pop().unwrap_or(ExactFilter::Or(Vec::new())),
+        (_, TextMatchMode::All) => ExactFilter::And(children),
+        (_, TextMatchMode::Any) => ExactFilter::Or(children),
+    }
+}
+
+impl ExactFilter {
+    /// This tree with each fuzzy leaf (an [`ExactText`] holding one fuzzy word,
+    /// see [`fuzzy_text_tree`]) replaced by an `OR` of whole-term leaves over
+    /// the terms `expansion` gives for it. `None` when `expansion` has not
+    /// read one of them.
+    pub(crate) fn expand_fuzzies(
+        self,
+        expansion: &dyn Fn(&str, &FuzzyTerm) -> Option<Vec<String>>,
+    ) -> Option<ExactFilter> {
+        Some(match self {
+            ExactFilter::Text(text) => match text.query.fuzzies.as_slice() {
+                [fuzzy] => ExactFilter::Or(
+                    expansion(&text.column, fuzzy)?
+                        .into_iter()
+                        .map(|term| whole_token_leaf(&text.column, term))
+                        .collect(),
+                ),
+                _ => ExactFilter::Text(text),
+            },
+            ExactFilter::And(children) => ExactFilter::And(
+                children
+                    .into_iter()
+                    .map(|c| c.expand_fuzzies(expansion))
+                    .collect::<Option<_>>()?,
+            ),
+            ExactFilter::Or(children) => ExactFilter::Or(
+                children
+                    .into_iter()
+                    .map(|c| c.expand_fuzzies(expansion))
+                    .collect::<Option<_>>()?,
+            ),
+            ExactFilter::Not(child) => ExactFilter::Not(Box::new(child.expand_fuzzies(expansion)?)),
+            leaf @ ExactFilter::Contains(_) => leaf,
+        })
+    }
+
+    /// Each fuzzy word of the tree's fuzzy leaves, with its column.
+    pub(crate) fn fuzzies(&self) -> Vec<(String, FuzzyTerm)> {
+        let mut out = Vec::new();
+        self.for_each_leaf(&mut |leaf| {
+            if let ExactFilter::Text(text) = leaf {
+                out.extend(
+                    text.query
+                        .fuzzies
+                        .iter()
+                        .map(|f| (text.column.clone(), f.clone())),
+                );
+            }
+        });
+        out
     }
 }
 

@@ -92,7 +92,10 @@ use rayon::ThreadPool;
 use roaring::RoaringBitmap;
 #[cfg(test)]
 use tokio::sync::mpsc::channel;
-use tokio::sync::{OnceCell, Semaphore, mpsc::Sender};
+use tokio::{
+    sync::{OnceCell, Semaphore, mpsc::Sender},
+    task::AbortHandle,
+};
 use tracing::{Instrument, debug, warn};
 use uuid::Uuid;
 
@@ -131,6 +134,7 @@ use crate::{
         fts::{
             bm25,
             bm25::Bm25Params,
+            fuzzy_term::FuzzyTerm,
             reader::{
                 Bm25SearchOptions, CANDIDATE_MAX_CELLS, CANDIDATE_MAX_POSTINGS, CandidateNorms,
                 ClauseLists, ColumnLengthStats, ColumnNorms, FEW_NORMS_MAX_DOCS, FetchedTermMemo,
@@ -689,6 +693,31 @@ impl UnrankedNegatives {
 /// anchor (e.g. `-foo`). Shared by the scored and unranked FTS paths so
 /// both reject the case identically.
 const NEGATION_ONLY_QUERY_MSG: &str = "only negated terms; at least one positive term is required";
+
+/// Message for a ranked query with a required fuzzy term (`+word~N`, or
+/// `word~N` under `'and'`) beside another required or optional clause, which
+/// the search does not serve yet.
+const REQUIRED_FUZZY_BESIDE_CLAUSES_MSG: &str = "a required fuzzy term (`+word~N`, or `word~N` \
+     under 'and') can only stand beside negated clauses; make it optional or search it alone";
+
+/// Message for a ranked query whose fuzzy term expands to a word of one of
+/// its phrases.
+const FUZZY_PHRASE_WORD_MSG: &str =
+    "a fuzzy term may not expand to a word of a phrase in the same query";
+
+/// A ranked query's fuzzy terms by polarity, as parsed.
+#[derive(Debug, Default)]
+struct FuzzyClauses {
+    must: Vec<FuzzyTerm>,
+    should: Vec<FuzzyTerm>,
+    negative: Vec<FuzzyTerm>,
+}
+
+impl FuzzyClauses {
+    fn is_empty(&self) -> bool {
+        self.must.is_empty() && self.should.is_empty() && self.negative.is_empty()
+    }
+}
 
 /// Message for a bm25 / token query naming a column that carries no
 /// full-text index. Names the requested column and the searchable set so the
@@ -1318,6 +1347,75 @@ struct ScoredClauses {
     must_phrases: Vec<Phrase<String>>,
     should_phrases: Vec<Phrase<String>>,
     negative_phrases: Vec<Phrase<String>>,
+    /// How the expansions of the query's fuzzy terms score (see
+    /// [`FuzzyWeights`]); empty for a query with none.
+    fuzzy: FuzzyWeights,
+}
+
+/// The scoring of a query's fuzzy terms, as Lucene's fuzzy rewrite scores
+/// them: each fuzzy term's kept expansions, already among the clauses'
+/// terms, with their boosts. Within one fuzzy term every expansion takes the
+/// largest document count among them, so the smallest idf (`blended`), and
+/// scores `blended × boost`; the expansions a document holds add up. A term
+/// the query also names on its own adds that score to its own, once however
+/// often the query names the term.
+#[derive(Debug, Default)]
+struct FuzzyWeights {
+    /// Each fuzzy term's kept expansions and their boosts.
+    groups: Vec<Vec<(String, f32)>>,
+    /// The terms the query names on its own, outside any fuzzy term, each
+    /// with how many times it names them.
+    plain: HashMap<String, usize>,
+}
+
+impl FuzzyWeights {
+    fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    /// How a query's shoulds combine when nothing is required: under `mode`,
+    /// unless they hold fuzzy expansions, which are any-of. A fuzzy term under
+    /// `And` is required and stands alone (beside negations only), so its
+    /// expansions are then the only shoulds.
+    fn should_mode(&self, mode: BoolMode) -> BoolMode {
+        match self.is_empty() {
+            true => mode,
+            false => BoolMode::Or,
+        }
+    }
+
+    /// `idf` with each fuzzy expansion's weight in place of its idf: its
+    /// fuzzy terms' `blended × boost`, plus its own idf where the query also
+    /// names it on its own. The kernels score a term the query names `n` times
+    /// `n` times its weight, so the fuzzy part is split over the `n`: the
+    /// clauses add up as Lucene sums them, `n × own + fuzzy`.
+    fn reweigh(&self, idf: HashMap<String, f32>) -> HashMap<String, f32> {
+        if self.is_empty() {
+            return idf;
+        }
+        let mut weights: HashMap<&str, f32> = HashMap::new();
+        for group in &self.groups {
+            let blended = group
+                .iter()
+                .filter_map(|(term, _)| idf.get(term).copied())
+                .fold(f32::INFINITY, f32::min);
+            if !blended.is_finite() {
+                continue;
+            }
+            for (term, boost) in group {
+                *weights.entry(term.as_str()).or_default() += blended * boost;
+            }
+        }
+        let mut out = idf.clone();
+        for (term, weight) in weights {
+            let weight = match self.plain.get(term) {
+                Some(&named) => idf.get(term).copied().unwrap_or(0.0) + weight / named as f32,
+                None => weight,
+            };
+            out.insert(term.to_owned(), weight);
+        }
+        out
+    }
 }
 
 impl SupertableReader {
@@ -1497,6 +1595,7 @@ impl SupertableReader {
             mode,
             bm25: bm25_params,
             score_tolerance,
+            rows_after,
         } = opts;
         if let Some(p) = bm25_params {
             Self::validate_bm25_params(p)?;
@@ -1535,6 +1634,27 @@ impl SupertableReader {
         let must_phrases = own_phrases(clauses.must_phrases);
         let should_phrases = own_phrases(clauses.should_phrases);
         let negative_phrases = own_phrases(clauses.negative_phrases);
+        let (mut shoulds, mut negatives) = (shoulds, negatives);
+        let fuzzy = match self
+            .expand_query_fuzzies(
+                column,
+                &FuzzyClauses {
+                    must: clauses.must_fuzzies,
+                    should: clauses.should_fuzzies,
+                    negative: clauses.negative_fuzzies,
+                },
+                &musts,
+                &mut shoulds,
+                &mut negatives,
+                &must_phrases,
+                &should_phrases,
+            )
+            .await?
+        {
+            Some(fuzzy) => fuzzy,
+            // A fuzzy term with no expansion, standing alone, matches nothing.
+            None => return Ok((Vec::new(), 0)),
+        };
         let has_musts = !musts.is_empty() || !must_phrases.is_empty();
 
         if !has_musts && shoulds.is_empty() && should_phrases.is_empty() {
@@ -1561,7 +1681,12 @@ impl SupertableReader {
         // must exists, since they only affect scores.
         let prune_leaf = match has_musts {
             true => presence_leaf(&column_owned, &musts, &must_phrases, BoolMode::And),
-            false => presence_leaf(&column_owned, &shoulds, &should_phrases, mode),
+            false => presence_leaf(
+                &column_owned,
+                &shoulds,
+                &should_phrases,
+                fuzzy.should_mode(mode),
+            ),
         };
         let kept = self.select_scored(column, &prune_leaf, scope).await?;
         self.bm25_search_clauses(
@@ -1573,6 +1698,7 @@ impl SupertableReader {
                 must_phrases,
                 should_phrases,
                 negative_phrases,
+                fuzzy,
             },
             kept,
             k,
@@ -1581,8 +1707,167 @@ impl SupertableReader {
             scope,
             check,
             exact_count,
+            rows_after,
         )
         .await
+    }
+
+    /// Expand a ranked query's fuzzy terms over the whole table and fold them
+    /// into its clauses, as Lucene's fuzzy rewrite does: a should or required
+    /// fuzzy term's kept expansions join `shoulds` (a term already named once),
+    /// a negated one's join `negatives`. Returns how the expansions score, or
+    /// `None` when the query matches nothing: a required fuzzy term has no
+    /// expansion, or the query's only positive clauses are fuzzy terms and
+    /// none has one.
+    ///
+    /// The expansions of one fuzzy term are alternatives, so the shoulds they
+    /// join are matched as a union whatever the query's mode (see
+    /// [`FuzzyWeights::should_mode`]).
+    ///
+    /// A required fuzzy term asks for any one of its expansions. The kernels
+    /// take each required term as required on its own, so a required fuzzy
+    /// term is served only as the query's one positive clause, where "any of
+    /// the expansions" is the union the shoulds already give; beside another
+    /// required or optional clause the query is refused. An expansion that is
+    /// a word of a scored phrase is refused too: the phrase scores its words at
+    /// their own idf, which the fuzzy weight would replace.
+    #[allow(clippy::too_many_arguments)]
+    async fn expand_query_fuzzies(
+        &self,
+        column: &str,
+        fuzzies: &FuzzyClauses,
+        musts: &[String],
+        shoulds: &mut Vec<String>,
+        negatives: &mut Vec<String>,
+        must_phrases: &[Phrase<String>],
+        should_phrases: &[Phrase<String>],
+    ) -> Result<Option<FuzzyWeights>, QueryError> {
+        if fuzzies.is_empty() {
+            return Ok(Some(FuzzyWeights::default()));
+        }
+        let required = &fuzzies.must;
+        if !required.is_empty()
+            && (required.len() > 1
+                || !musts.is_empty()
+                || !must_phrases.is_empty()
+                || !shoulds.is_empty()
+                || !should_phrases.is_empty()
+                || !fuzzies.should.is_empty())
+        {
+            return Err(QueryError::InvalidQuery(
+                REQUIRED_FUZZY_BESIDE_CLAUSES_MSG.to_owned(),
+            ));
+        }
+        let mut plain: HashMap<String, usize> = HashMap::new();
+        for term in musts.iter().chain(shoulds.iter()) {
+            *plain.entry(term.clone()).or_default() += 1;
+        }
+        let positive_before = !musts.is_empty()
+            || !must_phrases.is_empty()
+            || !shoulds.is_empty()
+            || !should_phrases.is_empty();
+        let phrase_words: HashSet<&str> = must_phrases
+            .iter()
+            .chain(should_phrases)
+            .flat_map(|phrase| phrase.iter().map(String::as_str))
+            .collect();
+        let mut groups = Vec::new();
+        for fuzzy in required.iter().chain(&fuzzies.should) {
+            let kept = self.expand_fuzzy(column, fuzzy).await?;
+            if kept.is_empty() && !required.is_empty() {
+                return Ok(None);
+            }
+            if kept
+                .iter()
+                .any(|(term, _)| phrase_words.contains(term.as_str()))
+            {
+                return Err(QueryError::InvalidQuery(FUZZY_PHRASE_WORD_MSG.to_owned()));
+            }
+            for (term, _) in &kept {
+                if !plain.contains_key(term) && !shoulds.contains(term) {
+                    shoulds.push(term.clone());
+                }
+            }
+            groups.push(kept);
+        }
+        // Positive fuzzy terms, none of which expanded, beside nothing else
+        // positive: the query matches nothing, as a lone fuzzy term with no
+        // expansion does, rather than reading as negations alone.
+        if !positive_before && !groups.is_empty() && groups.iter().all(Vec::is_empty) {
+            return Ok(None);
+        }
+        for fuzzy in &fuzzies.negative {
+            for (term, _) in self.expand_fuzzy(column, fuzzy).await? {
+                if !negatives.contains(&term) {
+                    negatives.push(term);
+                }
+            }
+        }
+        Ok(Some(FuzzyWeights { groups, plain }))
+    }
+
+    /// The terms `fuzzy` expands to over the whole table, with their boosts,
+    /// highest first: Lucene's top-terms rewrite ([`FuzzyTerm::top_terms`])
+    /// over every superfile holding the column, so every superfile scores the
+    /// same terms. The term index answers for the superfiles it covers; the
+    /// dictionaries of the rest are walked.
+    pub(crate) async fn expand_fuzzy(
+        &self,
+        column: &str,
+        fuzzy: &FuzzyTerm,
+    ) -> Result<Vec<(String, f32)>, QueryError> {
+        // Every superfile holding the column, unpruned: routing them through
+        // the term index by the empty prefix would walk, and read, every
+        // slice of the column whole, the cost the walk below avoids.
+        let kept = select_fts_superfiles(self.manifest().as_ref(), &[], column).await?;
+        let column_field_id = self.manifest().field_id(column);
+        let index = self
+            .manifest()
+            .term_index()
+            .await
+            .map_err(QueryError::from)?;
+        let mut candidates: Vec<(String, u32)> = Vec::new();
+        let rest: Vec<Arc<SuperfileEntry>> = match (&index, column_field_id) {
+            (Some(index), Some(field)) => {
+                let (covered, rest): (Vec<_>, Vec<_>) = kept
+                    .into_iter()
+                    .partition(|entry| index.is_indexed(&entry.superfile_id));
+                let live: HashSet<Uuid> = covered.iter().map(|e| e.superfile_id).collect();
+                if !live.is_empty() {
+                    candidates = index
+                        .similar_terms(field, fuzzy, &live)
+                        .await
+                        .map_err(QueryError::from)?;
+                }
+                rest
+            }
+            _ => kept,
+        };
+        let column_arc: Arc<str> = Arc::from(column);
+        let fuzzy_arc = Arc::new(fuzzy.clone());
+        let pool = Arc::clone(&self.manifest().options.reader_pool);
+        let units = rest.into_iter().map(|entry| (entry, ())).collect();
+        let per_superfile: Vec<Vec<(String, u32)>> = dispatch::fanout_with(
+            self,
+            units,
+            false,
+            self.open_intent(),
+            move |r, _entry, _sidecars, _now, ()| {
+                let column_arc = Arc::clone(&column_arc);
+                let fuzzy_arc = Arc::clone(&fuzzy_arc);
+                let pool = Arc::clone(&pool);
+                async move {
+                    let fts = r
+                        .fts()
+                        .ok_or_else(|| QueryError::Internal("superfile has no FTS index".into()))?;
+                    let column = r.fts_column(column_field_id, &column_arc)?;
+                    Ok(fts.similar_terms(column, &fuzzy_arc, Some(&pool)).await?)
+                }
+            },
+        )
+        .await?;
+        candidates.extend(per_superfile.into_iter().flatten());
+        Ok(fuzzy.top_terms(candidates))
     }
 
     /// The superfiles `leaf` keeps for `column`. A pushed-down `WHERE`
@@ -1636,6 +1921,7 @@ impl SupertableReader {
         scope: Option<&RankScope>,
         check: Option<Arc<RowCheck>>,
         exact_count: bool,
+        rows_after: bool,
     ) -> Result<(Vec<SuperfileHit>, u64), QueryError> {
         let ScoredClauses {
             musts,
@@ -1644,9 +1930,21 @@ impl SupertableReader {
             must_phrases,
             should_phrases,
             negative_phrases,
+            fuzzy,
         } = clauses;
         let has_phrases =
             !must_phrases.is_empty() || !should_phrases.is_empty() || !negative_phrases.is_empty();
+        // A sloppy phrase scores its sloppy frequency, which can pass every
+        // member's tf, so the bounds the index derives for a phrase from its
+        // members (the tiers' heads, the ceilings, the candidate scores) do
+        // not hold for it; a fuzzy term's expansions score at weights the
+        // index's impacts were not stored at. Such a query skips them and
+        // runs on each superfile's own walk, whose bounds hold for both.
+        let skip_index_bounds = !fuzzy.is_empty()
+            || must_phrases
+                .iter()
+                .chain(&should_phrases)
+                .any(|phrase| phrase.slop > 0);
         let manifest = self.manifest();
         let pool_threads = manifest.options.reader_pool.current_num_threads();
         let column_owned = column.to_owned();
@@ -1706,7 +2004,7 @@ impl SupertableReader {
                 tiered_span!("fts.global_idf", terms = scored.len())
             }))
             .await?;
-        let global_idf = Arc::new(global_idf);
+        let global_idf = Arc::new(fuzzy.reweigh(global_idf));
 
         // Build the work-unit list. When the reader pool has more
         // threads than there are kept superfiles AND we're on the
@@ -1943,6 +2241,7 @@ impl SupertableReader {
             if let Some(params) = column_params(manifest, column)
                 && !repeated
                 && deny_known
+                && !skip_index_bounds
             {
                 tier_query = Some(tier::TierQuery {
                     column: column_id,
@@ -1972,7 +2271,9 @@ impl SupertableReader {
                 });
             }
         }
-        if let Some((index, column_id)) = index_column {
+        if let Some((index, column_id)) = index_column
+            && !skip_index_bounds
+        {
             // Ceilings rescale by each term's table idf, so they order and
             // skip only when the map holds every scored term.
             let terms: Vec<&str> = musts
@@ -2072,6 +2373,7 @@ impl SupertableReader {
         // A multi-term or phrase query with nothing negated and no exact
         // count scores only what can reach the floor.
         let candidate_shape = !exact_count
+            && !skip_index_bounds
             && neg_arc.is_empty()
             && neg_ph_arc.is_empty()
             && (must_arc.len() + should_arc.len() >= 2
@@ -2146,10 +2448,26 @@ impl SupertableReader {
             None => HashSet::new(),
         });
         let merge_in_unit = exact_count || ceilings.is_none();
+        // A search whose caller reads its hits' rows reads their pages through each file's page
+        // index, which a cold reader has not read: after the search, one more round trip. Each
+        // opened file reads it beside the search instead, on a search over few enough files that
+        // the ones without a hit cost little. A caller taking only ids and scores reads no page
+        // index, so none is read for it.
+        let page_index_ahead =
+            rows_after && !exact_count && kept.len() <= PAGE_INDEX_AHEAD_MAX_FILES;
         // What the merge, started at the fan-out below, scores and seeds.
         let merge_idf = global_idf.clone();
         let merge_floor = Arc::clone(&shared);
         let kernel = move |r: Arc<SuperfileReader>, params: UnitParams| {
+            // A failed read is left to the take that needs it, which reads again and reports.
+            let page_index = (page_index_ahead
+                && r.loaded_parquet_metadata_with_page_index().is_none())
+            .then(|| {
+                let reader = Arc::clone(&r);
+                PageIndexAhead::spawn(async move {
+                    let _ = reader.parquet_metadata_with_page_index().await;
+                })
+            });
             let UnitParams {
                 range,
                 superfile_id: suid,
@@ -2188,7 +2506,7 @@ impl SupertableReader {
                     .cloned()
                     .unwrap_or_else(|| Admitted::BlobIds(Arc::new(RoaringBitmap::new())))
             });
-            async move {
+            let unit = async move {
                 // A file written before a rename labels the column as it was
                 // then, and its dictionary is keyed by that label; the id is
                 // what finds the column in either file.
@@ -2738,6 +3056,13 @@ impl SupertableReader {
                     }
                 }
                 Ok(rows_as_local_ids(hits))
+            };
+            async move {
+                let out = unit.await;
+                if out.is_ok() {
+                    page_index.into_iter().for_each(PageIndexAhead::keep);
+                }
+                out
             }
         };
         let fanout_span = trace::phase(phases, || {
@@ -3306,7 +3631,9 @@ impl SupertableReader {
         // Prefix search takes no search options, so columns score with the
         // parameters they declared.
         let (hits, _) = self
-            .bm25_search_clauses(column, clauses, kept, k, None, 0.0, None, None, false)
+            .bm25_search_clauses(
+                column, clauses, kept, k, None, 0.0, None, None, false, false,
+            )
             .await?;
         Ok(hits)
     }
@@ -3588,8 +3915,8 @@ impl SupertableReader {
             out
         };
         let musts: Vec<String> = dedup(clauses.musts);
-        let shoulds: Vec<String> = dedup(clauses.shoulds);
-        let negatives: Vec<String> = dedup(clauses.negatives);
+        let mut shoulds: Vec<String> = dedup(clauses.shoulds);
+        let mut negatives: Vec<String> = dedup(clauses.negatives);
         // `Phrase::map` keeps each term's offset, which is what a
         // phrase on a stopworded column needs: its terms were not
         // adjacent in the query and must not be required adjacent here.
@@ -3599,6 +3926,28 @@ impl SupertableReader {
         let must_phrases = own_phrases(clauses.must_phrases);
         let should_phrases = own_phrases(clauses.should_phrases);
         let negative_phrases = own_phrases(clauses.negative_phrases);
+        // A fuzzy term matches the rows holding any of its expansions, folded
+        // in as the ranked search folds them; the weights do not matter here.
+        let expanded = self
+            .expand_query_fuzzies(
+                column,
+                &FuzzyClauses {
+                    must: clauses.must_fuzzies,
+                    should: clauses.should_fuzzies,
+                    negative: clauses.negative_fuzzies,
+                },
+                &musts,
+                &mut shoulds,
+                &mut negatives,
+                &must_phrases,
+                &should_phrases,
+            )
+            .await?;
+        let Some(fuzzy) = expanded else {
+            // A fuzzy term with no expansion, standing alone, matches nothing.
+            let negs = UnrankedNegatives::default();
+            return Ok((UnrankedMatchSet::default(), negs, Vec::new()));
+        };
         let negs = UnrankedNegatives {
             terms: negatives,
             phrases: negative_phrases,
@@ -3625,7 +3974,7 @@ impl SupertableReader {
             false => UnrankedMatchSet {
                 terms: shoulds,
                 phrases: should_phrases,
-                mode,
+                mode: fuzzy.should_mode(mode),
             },
         };
         let manifest = self.manifest();
@@ -4964,6 +5313,34 @@ fn build_work_units(
 /// Ties at the k-th score more than this many times the places left for
 /// them are narrowed by `_id` before every tie's `_id` is resolved.
 const TIE_NARROW_MIN_FACTOR: usize = 4;
+/// Most files a ranked search may cover for each to read its page index beside the search: past
+/// this, the files without a hit would read more than the round trip saves.
+const PAGE_INDEX_AHEAD_MAX_FILES: usize = 64;
+
+/// A file's page index read beside its unit of a ranked search, on a task of its own in the
+/// search's span. It is aborted if the unit fails or is dropped (a failed or cancelled search),
+/// and kept, left to finish for the take that reads the hits' rows, once the unit has succeeded.
+struct PageIndexAhead(Option<AbortHandle>);
+
+impl PageIndexAhead {
+    fn spawn(read: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(Some(tokio::spawn(read.in_current_span()).abort_handle()))
+    }
+
+    /// Leave the read to finish.
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PageIndexAhead {
+    fn drop(&mut self) {
+        if let Some(read) = self.0.take() {
+            read.abort();
+        }
+    }
+}
+
 /// Superfiles of tied candidates whose `_id`s one step resolves together.
 pub(crate) const TIE_NARROW_BATCH: usize = 16;
 
@@ -5459,8 +5836,9 @@ impl TermCounts {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::{HashMap, HashSet},
+        collections::{BTreeSet, HashMap, HashSet},
         future::Future,
+        iter::once,
         ops::Range,
         sync::{
             Arc,
@@ -5896,7 +6274,7 @@ mod tests {
 
     use super::{
         BoolMode, CHECKED_UNIT_GROWTH, CHECKED_UNIT_MAX_ROWS, FEW_NORMS_MAX_DOCS, FanOut,
-        LocatedTerms, SharedTopK, SuperfileHit, SupertableReader, build_work_units,
+        FuzzyWeights, LocatedTerms, SharedTopK, SuperfileHit, SupertableReader, build_work_units,
         ceilings_at_table_avgdl, fanout_for, next_checked_want, walk_dict,
     };
     use crate::{
@@ -5909,6 +6287,7 @@ mod tests {
             builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
             fts::{
                 bm25,
+                fuzzy_term::MAX_EXPANSIONS,
                 posting::BLOCK_LEN,
                 reader::{
                     Bm25SearchOptions, ColumnLengthStats, FetchedTermMemo, top_k_initial_capacity,
@@ -6978,6 +7357,117 @@ mod tests {
         assert_eq!(by_location(prefix), by_location(expansion));
     }
 
+    /// A fuzzy term keeps Lucene's top terms over the whole table, from the
+    /// term index where it covers the superfiles and from their dictionaries
+    /// where it does not. The corpus holds the target, more one-edit variants
+    /// than the cap, spread over three superfiles (each variant in one only),
+    /// and words further away. Every variant ties on its boost, so the kept
+    /// terms are the target and the lowest variants in byte order, whichever
+    /// superfile holds them; ranked search and unranked `token_match` both
+    /// match exactly those rows, on either path.
+    /// Idf of the fuzzy-weight test's expansions: unequal, so the blend's
+    /// choice shows.
+    const NEAR_IDF: f32 = 1.0;
+    const FAR_IDF: f32 = 3.0;
+    /// Boost of the farther expansion in the fuzzy-weight test.
+    const FAR_BOOST: f32 = 0.5;
+    /// Times the fuzzy-weight test's query names the nearer expansion itself.
+    const NEAR_NAMED: usize = 2;
+
+    /// A fuzzy term's expansions share the smallest idf among them (the
+    /// largest document count, as Lucene's blended rewrite takes it), each
+    /// times its boost; a term the query also names on its own keeps its idf
+    /// for each naming and adds the fuzzy weight once over them all.
+    #[test]
+    fn fuzzy_weights_blend_at_the_smallest_idf_and_add_the_word_once() {
+        let idf: HashMap<String, f32> = [("near", NEAR_IDF), ("far", FAR_IDF)]
+            .into_iter()
+            .map(|(t, w)| (t.to_owned(), w))
+            .collect();
+        let groups = vec![vec![
+            ("near".to_owned(), 1.0),
+            ("far".to_owned(), FAR_BOOST),
+        ]];
+        let alone = FuzzyWeights {
+            groups: groups.clone(),
+            plain: HashMap::new(),
+        }
+        .reweigh(idf.clone());
+        assert_eq!(alone["near"], NEAR_IDF);
+        assert_eq!(alone["far"], NEAR_IDF * FAR_BOOST);
+        let named = FuzzyWeights {
+            groups,
+            plain: [("near".to_owned(), NEAR_NAMED)].into_iter().collect(),
+        }
+        .reweigh(idf);
+        // The kernels score the named term NEAR_NAMED times this weight.
+        assert_eq!(
+            named["near"] * NEAR_NAMED as f32,
+            NEAR_NAMED as f32 * NEAR_IDF + NEAR_IDF
+        );
+        assert_eq!(named["far"], NEAR_IDF * FAR_BOOST);
+    }
+
+    #[test]
+    fn a_fuzzy_term_keeps_the_table_wide_top_terms_on_either_path() {
+        let target = "abcde";
+        let mut variants: Vec<String> = Vec::new();
+        for at in 0..target.len() {
+            for c in 'a'..='z' {
+                let mut chars: Vec<char> = target.chars().collect();
+                if chars[at] != c {
+                    chars[at] = c;
+                    variants.push(chars.into_iter().collect());
+                }
+            }
+        }
+        assert!(variants.len() > MAX_EXPANSIONS);
+        // Spread over the files so the lowest variants are not in one file.
+        let mut files: Vec<Vec<String>> = vec![
+            vec![target.to_owned(), "azzze".to_owned()],
+            Vec::new(),
+            Vec::new(),
+        ];
+        for (i, v) in variants.iter().rev().enumerate() {
+            files[i % 3].push(v.clone());
+        }
+        let commits: Vec<Vec<&str>> = files
+            .iter()
+            .map(|f| f.iter().map(String::as_str).collect())
+            .collect();
+        let commit_refs: Vec<&[&str]> = commits.iter().map(Vec::as_slice).collect();
+        let mut sorted = variants.clone();
+        sorted.sort();
+        let expected: BTreeSet<String> = once(target.to_owned())
+            .chain(sorted.into_iter().take(MAX_EXPANSIONS - 1))
+            .collect();
+
+        let memory = Supertable::create(options_one_superfile_per_commit()).expect("create");
+        let mut w = memory.writer().expect("writer");
+        for titles in &commit_refs {
+            w.append(&build_batch(0, titles)).expect("append");
+            w.commit().expect("commit");
+        }
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        commit_each(&storage, &commit_refs);
+        let indexed = Supertable::open(eager_options(&storage)).expect("open");
+
+        for (label, st) in [("dictionaries", &memory), ("term index", &indexed)] {
+            let ranked: BTreeSet<String> = all_scored(st, "abcde~1")
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            assert_eq!(ranked, expected, "ranked, {label}");
+            let reader = st.reader().expect("reader");
+            let matched = reader
+                .token_match("title", "abcde~1", BoolMode::Or)
+                .expect("token_match");
+            assert_eq!(matched.len(), expected.len(), "unranked, {label}");
+        }
+    }
+
     /// Score slack between the ranked and the exact-count paths: the
     /// kernels add a doc's term scores in different orders.
     const SUM_ORDER_EPS: f32 = 1e-4;
@@ -7241,8 +7731,9 @@ mod tests {
     }
 
     /// A delete committed while a ranked query is between its plan and its
-    /// reads, the plan having seen no deleted rows, leaves the query
-    /// answering rather than failing on the row count it did not gather.
+    /// reads leaves the query answering, from the deletes of the snapshot
+    /// it planned over: the reader's manifest predates the delete, so its
+    /// reads see none, as its plan did.
     #[test]
     fn a_delete_committed_mid_query_does_not_fail_it() {
         let dir = tempfile::TempDir::new().expect("tempdir");
@@ -7269,10 +7760,16 @@ mod tests {
             .join()
             .expect("join the query")
             .expect("the query answers");
-        assert_eq!(hits.len(), 2, "the live rows are the hits");
+        assert_eq!(hits.len(), 3, "the reader's snapshot holds every row");
+        let after = st
+            .reader()
+            .expect("reader")
+            .bm25_hits("title", "alpha", K_EVERY_MATCH, Bm25SearchOptions::new())
+            .expect("a reader after the delete answers");
+        assert_eq!(after.len(), 2, "a reader after the delete sees it");
         assert!(
-            hits.iter().all(|h| h.local_doc_id != 1),
-            "the deleted row is not a hit"
+            after.iter().all(|h| h.local_doc_id != 1),
+            "the deleted row is not a hit after the delete"
         );
     }
 
