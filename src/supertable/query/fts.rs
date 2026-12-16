@@ -86,9 +86,7 @@ use std::{
 
 use arrow::record_batch::RecordBatch;
 use arrow_array::{Array, LargeStringArray};
-use datafusion::{
-    common::runtime::SpawnedTask, error::Result as DfResult, logical_expr::Expr,
-};
+use datafusion::{error::Result as DfResult, logical_expr::Expr};
 use futures::future::{join, join_all};
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
@@ -1909,44 +1907,6 @@ impl SupertableReader {
         Ok(kept)
     }
 
-    /// `kept`'s readers, each opening on a task of its own, when the ranked fan-out opens every
-    /// one of them at once whatever the term index decides: they fit its open window. Their
-    /// open reads then overlap the index's reads rather than follow them, and the fan-out
-    /// finds each reader kept. `None` past the window, where the index may leave some
-    /// unopened. A file that fails to open here is opened again by the fan-out, which reports
-    /// the error. Dropped, the tasks are aborted.
-    fn open_ahead(
-        &self,
-        manifest: &ManifestSnapshot,
-        kept: &[Arc<SuperfileEntry>],
-    ) -> Option<Vec<SpawnedTask<()>>> {
-        let options = &manifest.options;
-        (kept.len() <= options.ordered_open_window()).then(|| {
-            kept.iter()
-                .map(|entry| {
-                    let store = Arc::clone(&options.store);
-                    let disk_cache = options.disk_cache.clone();
-                    let storage = options.storage.clone();
-                    let entry = Arc::clone(entry);
-                    let intent = self.open_intent();
-                    SpawnedTask::spawn(
-                        async move {
-                            let _ = dispatch::open_reader(
-                                &store,
-                                disk_cache.as_ref(),
-                                storage.as_ref(),
-                                &entry,
-                                intent,
-                            )
-                            .await;
-                        }
-                        .in_current_span(),
-                    )
-                })
-                .collect()
-        })
-    }
-
     /// Ranks `clauses` over the superfiles in `kept`, with idf from the
     /// whole table: the shared core of term and prefix search. With
     /// `exact_count` nothing is pruned and no superfile is skipped, and
@@ -2012,9 +1972,6 @@ impl SupertableReader {
         if kept.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        // Opened now, the kept files' open reads overlap the term index's; the fan-out finds
-        // their readers kept.
-        let opening_ahead = self.open_ahead(manifest.as_ref(), &kept);
 
         // Corpus-wide idf per scored term comes from an
         // OPEN WAVE fused with the query's own reads: each kept superfile
@@ -3356,9 +3313,6 @@ impl SupertableReader {
                     None => {}
                 }
             }
-        }
-        if let Some(opening) = opening_ahead {
-            join_all(opening.into_iter().map(SpawnedTask::join)).await;
         }
         let per_unit = match !exact_count && ceilings.is_some() {
             // Units are in descending ceiling order. A unit whose ceiling is
@@ -6330,11 +6284,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use async_trait::async_trait;
     use bytes::Bytes;
-    use datafusion::{
-        common::runtime::SpawnedTask,
-        prelude::{col, lit},
-    };
-    use futures::future::join_all;
+    use datafusion::prelude::{col, lit};
     use object_store::MultipartUpload;
     use tempfile::TempDir;
     use tokio::runtime::Builder;
@@ -6373,7 +6323,6 @@ mod tests {
                 part::{self, ContentHash},
                 term_index::Location,
             },
-            query::superfile_reader::superfile_reader_in_memory,
             schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
         },
         test_helpers::{brute_force_bm25::BruteForceBm25, default_tokenizer},
@@ -7022,73 +6971,6 @@ mod tests {
         for q in ["alpha", "zebra gamma", "one x"] {
             assert_eq!(all_scored(&lazy, q), all_scored(&after, q), "{q:?}");
         }
-    }
-
-    /// Files in the open-ahead test, and an open window too narrow to hold them.
-    const OPEN_AHEAD_FILES: usize = 2;
-    const NARROW_OPEN_WINDOW: usize = 1;
-
-    /// Kept files the ranked fan-out's open window holds are opened ahead, each reader kept for
-    /// the fan-out to find, even where the manifest does not carry a file's open bytes; past the
-    /// window none is.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn kept_files_within_the_open_window_are_opened_ahead() {
-        // OPEN_AHEAD_FILES files, each kept as a manifest without its open bytes records it, so an
-        // open reads them from storage.
-        //  - with a window of OPEN_AHEAD_FILES, both are opened ahead and their readers kept;
-        //  - with a window of NARROW_OPEN_WINDOW, none is opened ahead.
-        // This test pins which files a ranked query opens before the fan-out.
-        let dir = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        commit_each(&storage, &[&["alpha one"], &["alpha two"]]);
-        let table = Supertable::open(
-            eager_options(&storage).with_bound_ordered_open_window(OPEN_AHEAD_FILES),
-        )
-        .expect("open");
-        let reader = table.reader().expect("reader");
-        let manifest = reader.manifest();
-        let kept: Vec<Arc<SuperfileEntry>> = manifest
-            .superfiles
-            .iter()
-            .map(|entry| {
-                let mut entry = entry.as_ref().clone();
-                if let Some(offsets) = entry.subsection_offsets.as_mut() {
-                    offsets.open_blob.clear();
-                }
-                Arc::new(entry)
-            })
-            .collect();
-        assert_eq!(kept.len(), OPEN_AHEAD_FILES);
-        let kept_reader = |entry: &SuperfileEntry| {
-            superfile_reader_in_memory(
-                &manifest.options.store,
-                manifest.options.disk_cache.as_ref(),
-                manifest.options.storage.as_ref(),
-                &entry.uri,
-                &entry.storage_path(),
-                reader.open_intent(),
-            )
-        };
-        assert!(kept.iter().all(|entry| kept_reader(entry).is_none()));
-        let opening = reader
-            .open_ahead(manifest.as_ref(), &kept)
-            .expect("the window holds every kept file");
-        join_all(opening.into_iter().map(SpawnedTask::join)).await;
-        assert!(
-            kept.iter().all(|entry| kept_reader(entry).is_some()),
-            "every kept file's reader is kept for the fan-out"
-        );
-
-        let narrow = Supertable::open(
-            eager_options(&storage).with_bound_ordered_open_window(NARROW_OPEN_WINDOW),
-        )
-        .expect("open");
-        let narrow = narrow.reader().expect("reader");
-        assert!(
-            narrow.open_ahead(narrow.manifest().as_ref(), &kept).is_none(),
-            "past the window the fan-out may leave files unopened"
-        );
     }
 
     /// Liveness for the term index's postings loads only the parts whose id
