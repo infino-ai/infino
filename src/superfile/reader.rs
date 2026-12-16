@@ -2898,15 +2898,25 @@ impl SuperfileReader {
         &self,
         loc: IdSidecarLocation,
     ) -> Result<Bytes, LazyByteSourceError> {
-        self.id_directory
+        if let Some(kept) = self.id_directory.get() {
+            return Ok(kept.clone());
+        }
+        let mut read_here = false;
+        let kept = self
+            .id_directory
             .get_or_try_init(|| async {
                 let dir_len = (ids::directory_len(self.n_docs as usize) as u64).min(loc.len);
                 let bytes = self.byte_source().range(loc.offset, dir_len).await?;
-                self.loads.loaded();
+                read_here = true;
                 Ok::<_, LazyByteSourceError>(bytes)
             })
-            .await
-            .cloned()
+            .await?
+            .clone();
+        // Reported once the cell holds the directory, so the listener weighs it.
+        if read_here {
+            self.loads.loaded();
+        }
+        Ok(kept)
     }
 
     /// The `_id` column over `ids`, typed as the table declares it.
@@ -4678,7 +4688,11 @@ fn schema_heap_bytes(schema: &Schema) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, thread};
+    use std::{
+        collections::HashSet,
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+    };
 
     use arrow::compute::cast;
     use arrow_array::{Decimal128Array, Int64Array, LargeStringArray, RecordBatch};
@@ -5192,12 +5206,26 @@ mod tests {
         let (bytes, ids) = build_shuffled_id_superfile();
         let source = Superfile::new(bytes, false);
         let src: Arc<dyn LazyByteSource> = Arc::clone(&source) as _;
-        let lazy = SuperfileReader::open_lazy(src).await.expect("open_lazy");
+        let lazy = Arc::new(SuperfileReader::open_lazy(src).await.expect("open_lazy"));
         let held_before = lazy.held_bytes();
+        let weighed = Arc::new(AtomicUsize::new(0));
+        let listener: LoadListener = {
+            let (reader, weighed) = (Arc::downgrade(&lazy), Arc::clone(&weighed));
+            Arc::new(move || {
+                let held = reader.upgrade().expect("the test holds it").held_bytes();
+                weighed.store(held, Ordering::SeqCst);
+            })
+        };
+        lazy.watch_loads(listener);
         source.clear();
         lazy.prewarm_id_directory().await;
         assert_eq!(source.reads().len(), 1, "the directory, once");
         assert!(lazy.held_bytes() > held_before, "the directory is kept");
+        assert_eq!(
+            weighed.load(Ordering::SeqCst),
+            lazy.held_bytes(),
+            "the load was reported with the directory kept"
+        );
         source.clear();
         let got = lazy
             .ids_from_sidecar_blocks(&[5], 0)

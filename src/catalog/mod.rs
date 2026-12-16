@@ -3047,7 +3047,7 @@ mod tests {
         Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
         Float64Array, Int64Array, LargeStringArray, StringViewArray, TimestampNanosecondArray,
         cast::AsArray,
-        types::{Float32Type, Int64Type},
+        types::{Decimal128Type, Float32Type, Int64Type},
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use chrono::{Duration as ChronoDuration, Utc};
@@ -7061,6 +7061,177 @@ mod tests {
         assert_eq!(groups, expected);
         assert!(
             (1..=GROUPED_COUNT_MOST_ROUNDS).contains(&rounds),
+            "the file's reads took {rounds} rounds"
+        );
+    }
+
+    /// Rows in the ranked-search round tests' table: enough that its postings, page index and id
+    /// sidecar lie past the tail of the file its manifest entry carries.
+    const RANKED_ROUNDS_ROWS: usize = 200_000;
+    /// Appends the reordered ranked-search table merges, so its rows' `_id` are not its row
+    /// order and resolving them reads the id sidecar.
+    const RANKED_ROUNDS_APPENDS: usize = 4;
+    /// Hits each ranked search of the round tests asks for.
+    const RANKED_ROUNDS_HITS: usize = 10;
+    /// Most rounds of superfile reads a prefix search whose rows are read takes on the single
+    /// file: the search with its page index beside it, then the rows. The page index read after
+    /// the search is a third.
+    const PREFIX_ROWS_MOST_ROUNDS: usize = 2;
+    /// Most rounds of superfile reads an `_id`-only ranked search takes on the merged file: the
+    /// term's dictionary, its postings with the id directory beside them, then the hits' id
+    /// blocks. The directory read after the postings is a fourth.
+    const RANKED_IDS_MOST_ROUNDS: usize = 3;
+
+    /// A table `logs_ranked` in a fresh directory of RANKED_ROUNDS_ROWS rows, `body` full-text
+    /// with `error` on every third row and a distinct word on each, and `svc` a plain column:
+    /// one file, or RANKED_ROUNDS_APPENDS appends merged into one reordered file.
+    fn ranked_rounds_table(merged: bool) -> tempfile::TempDir {
+        let (conn, dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("svc", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs_ranked",
+                Arc::clone(&schema),
+                IndexSpec::new().fts("body"),
+            )
+            .expect("create");
+        let all: Vec<usize> = (0..RANKED_ROUNDS_ROWS).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(LargeStringArray::from(
+                    all.iter()
+                        .map(|&r| format!("svc{}", r % 7))
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    all.iter()
+                        .map(|&r| match r % 3 {
+                            0 => format!("error s{r}"),
+                            _ => format!("ok s{r}"),
+                        })
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        if !merged {
+            table.append(&batch, None).expect("append");
+            return dir;
+        }
+        let part = RANKED_ROUNDS_ROWS / RANKED_ROUNDS_APPENDS;
+        for at in 0..RANKED_ROUNDS_APPENDS {
+            table
+                .append(&batch.slice(at * part, part), None)
+                .expect("append");
+        }
+        table
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        let files = table
+            .local_handle()
+            .reader()
+            .expect("reader")
+            .n_superfiles();
+        assert_eq!(files, 1, "the compaction merged every file");
+        dir
+    }
+
+    /// `sql`'s rows over `dir`'s `logs_ranked`, reopened over slowed, logged storage with no
+    /// cache, and the most rounds of superfile reads any store took for it.
+    fn ranked_rounds_of(dir: &tempfile::TempDir, sql: &str) -> (Vec<RecordBatch>, usize) {
+        let stores = Arc::new(SlowStores::default());
+        let wrapping = Arc::clone(&stores);
+        let conn = connect_with(
+            dir.path().to_str().expect("utf8 path"),
+            ConnectOptions::new().with_storage_wrapper(move |inner| wrapping.wrap(inner)),
+        )
+        .expect("connect");
+        conn.open_table("logs_ranked").expect("open");
+        let marks = store_marks(&stores);
+        let batches = conn.query_sql(sql).expect("sql");
+        let rounds = marks
+            .iter()
+            .map(|(store, mark)| store.busy_periods_of_since(SUPERFILE_PATH_FRAGMENT, *mark))
+            .max()
+            .unwrap_or_default();
+        (batches, rounds)
+    }
+
+    /// A SQL prefix search whose rows are read reads each file's page index beside the search,
+    /// not after it.
+    #[test]
+    fn a_sql_prefix_search_reads_the_page_index_beside_it() {
+        // One file of RANKED_ROUNDS_ROWS rows, searched cold for the prefix `err` with `svc`
+        // read:
+        //  - RANKED_ROUNDS_HITS rows, each a row holding `error`;
+        //  - the file's reads take at most PREFIX_ROWS_MOST_ROUNDS rounds.
+        // This test pins the SQL search passing on that rows follow it.
+        let dir = ranked_rounds_table(false);
+        let sql = format!(
+            "SELECT svc, body FROM bm25_search_prefix('logs_ranked', 'body', 'err', \
+             {RANKED_ROUNDS_HITS})"
+        );
+        let (batches, rounds) = ranked_rounds_of(&dir, &sql);
+        let bodies: Vec<String> = batches
+            .iter()
+            .flat_map(|batch| {
+                let body = batch.column(1).as_string::<i64>();
+                (0..batch.num_rows())
+                    .map(|i| body.value(i).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(bodies.len(), RANKED_ROUNDS_HITS);
+        assert!(
+            bodies.iter().all(|body| body.starts_with("error ")),
+            "{bodies:?}"
+        );
+        assert!(
+            (1..=PREFIX_ROWS_MOST_ROUNDS).contains(&rounds),
+            "the file's reads took {rounds} rounds"
+        );
+    }
+
+    /// A ranked search for `_id` alone reads the id sidecar's directory beside its postings, so
+    /// resolving the hits reads only their blocks after them.
+    #[test]
+    fn a_ranked_search_reads_the_id_directory_beside_its_postings() {
+        // RANKED_ROUNDS_APPENDS appends merged into one reordered file, so its rows' `_id` come
+        // from the id sidecar, searched for `error` with `_id` alone:
+        //  - the ids equal the same search's over a warm connection;
+        //  - the file's reads, searched cold, take at most RANKED_IDS_MOST_ROUNDS rounds.
+        // This test pins the search's read of the id directory ahead of the resolve that needs it.
+        let dir = ranked_rounds_table(true);
+        let sql = format!(
+            "SELECT _id FROM bm25_search('logs_ranked', 'body', 'error', {RANKED_ROUNDS_HITS}) \
+             ORDER BY _id"
+        );
+        let ids = |batches: &[RecordBatch]| -> Vec<i128> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let ids = batch.column(0).as_primitive::<Decimal128Type>();
+                    (0..batch.num_rows())
+                        .map(|i| ids.value(i))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let (batches, rounds) = ranked_rounds_of(&dir, &sql);
+        let warm = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        warm.open_table("logs_ranked").expect("open");
+        let expected = ids(&warm.query_sql(&sql).expect("sql"));
+        assert_eq!(expected.len(), RANKED_ROUNDS_HITS);
+        assert_eq!(ids(&batches), expected);
+        assert!(
+            (1..=RANKED_IDS_MOST_ROUNDS).contains(&rounds),
             "the file's reads took {rounds} rounds"
         );
     }

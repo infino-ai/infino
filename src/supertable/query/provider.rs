@@ -12371,8 +12371,8 @@ pub(crate) mod tests {
         //  - a file holding no row of the selection is not read, for the term or its keys'
         //    postings;
         //  - the term and the keys' values are located in one round of the term index.
-        // This test pins the keys' postings read after the selection, per file, and their
-        // locations found with the selection's.
+        // This test pins the keys' postings read only in files the selection may hold rows of,
+        // beside the selection, and their locations found with the selection's.
         let schema = Arc::new(Schema::new(vec![
             Field::new("sev", DataType::LargeUtf8, false),
             Field::new("body", DataType::LargeUtf8, false),
