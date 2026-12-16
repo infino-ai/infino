@@ -166,7 +166,7 @@ use crate::{
             prune::{PruneLeaf, select_superfiles},
             tier,
         },
-        reader_cache::disk::ForegroundQueryGuard,
+        reader_cache::disk::{ForegroundQueryGuard, open_batch_inline},
         schema::FieldId,
         tombstones::SidecarCache,
     },
@@ -2129,8 +2129,10 @@ impl SupertableReader {
         // call as tiers: on a table whose opens are cheap — warm, or few
         // superfiles — reading a level per term and layer can cost more
         // than the opens it saves, and only the measured walls say which.
-        let merge_now =
-            tiers_serve && (forced || !learned || self.tier_policy().merge(policy_class));
+        // The policy is asked only when neither the window nor the gate
+        // decides, and only then are the kept entries walked for `opens_free`.
+        let merge_now = tiers_serve
+            && (forced || !learned || self.tier_policy().merge(policy_class, opens_free(&kept)));
         // A term index with level heads for every term the query scores
         // serves a merge from them. A query whose scope admits only some
         // rows keeps the ceilings' path, as it does without heads: the k-th
@@ -5833,6 +5835,18 @@ impl TermCounts {
     }
 }
 
+/// Whether every superfile in `kept` opens with no read: its manifest entry carries its whole
+/// open batch ([`open_batch_inline`]). A cold first query then gains no open round from the tier
+/// merge, so its class measures without the merge first.
+fn opens_free(kept: &[Arc<SuperfileEntry>]) -> bool {
+    kept.iter().all(|entry| {
+        entry
+            .subsection_offsets
+            .as_ref()
+            .is_some_and(open_batch_inline)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -5847,7 +5861,9 @@ mod tests {
         time::Instant,
     };
 
-    use super::{APPROXIMATE_BUDGET_NS, ApproximateCut, UNMEASURED_OPEN_COST_NS, approximate_cut};
+    use super::{
+        APPROXIMATE_BUDGET_NS, ApproximateCut, UNMEASURED_OPEN_COST_NS, approximate_cut, opens_free,
+    };
     use crate::supertable::manifest::ScalarStats;
 
     /// The tolerance an over-budget query takes in the cuts below.
@@ -6299,7 +6315,7 @@ mod tests {
             Supertable, SupertableOptions,
             error::QueryError,
             manifest::{
-                FtsSummaryAgg, SuperfileEntry, SuperfileUri,
+                FtsSummaryAgg, SubsectionOffsets, SuperfileEntry, SuperfileUri,
                 commit::{MANIFEST_PARTS_DIR, part_uri, read_pointer},
                 list,
                 part::{self, ContentHash},
@@ -6331,6 +6347,48 @@ mod tests {
             vector_layout: VectorLayout::Ivf,
             subsection_offsets: None,
         })
+    }
+
+    /// Size of the objects in the open-cost test: small enough that the parquet tail is the
+    /// whole object.
+    const OPEN_COST_TEST_SIZE: u64 = 1024;
+
+    /// `entry` with offsets for an object of OPEN_COST_TEST_SIZE whose open batch the manifest
+    /// carries inline (`inline`) or not.
+    fn with_open_batch(entry: &Arc<SuperfileEntry>, inline: bool) -> Arc<SuperfileEntry> {
+        let open_blob = match inline {
+            true => vec![(0, vec![0u8; OPEN_COST_TEST_SIZE as usize])],
+            false => Vec::new(),
+        };
+        Arc::new(SuperfileEntry {
+            subsection_offsets: Some(SubsectionOffsets {
+                total_size: OPEN_COST_TEST_SIZE,
+                vec: None,
+                fts: None,
+                vec_open_ranges: Vec::new(),
+                fts_open_ranges: Vec::new(),
+                open_blob,
+            }),
+            ..entry.as_ref().clone()
+        })
+    }
+
+    /// Opens are free only when every kept entry carries its whole open batch.
+    #[test]
+    fn opens_are_free_only_when_every_kept_entry_carries_its_open_batch() {
+        let (a, b) = (manifest_entry(1), manifest_entry(1));
+        assert!(opens_free(&[
+            with_open_batch(&a, true),
+            with_open_batch(&b, true)
+        ]));
+        assert!(
+            !opens_free(&[with_open_batch(&a, true), with_open_batch(&b, false)]),
+            "one entry's open reads its file"
+        );
+        assert!(
+            !opens_free(&[a]),
+            "an entry with no offsets reads its file to open"
+        );
     }
 
     /// Drive an async future to completion on a throwaway current-thread

@@ -188,13 +188,8 @@ impl FtsReader {
             let len = len.min(postings_length);
             let range = base..base + len;
             async move {
-                self.source
-                    .get_ranges_parallel_async(from_ref(&range))
-                    .await
-                    .map_err(|e| FtsError::RangeFetch {
-                        what: "fts/postings term probe head",
-                        source: e,
-                    })?
+                self.fetch_kept(from_ref(&range), "fts/postings term probe head", false)
+                    .await?
                     .pop()
                     .ok_or_else(|| malformed("head read"))
             }
