@@ -667,7 +667,62 @@ impl DiskCacheStore {
         entry: &CachedEntry,
         storage: Option<&Arc<dyn StorageProvider>>,
     ) {
-        if skip_background_fill() || entry.has_whole_file() {
+        if entry.has_whole_file() {
+            return;
+        }
+        // A Stream-opened (SourceOwned) entry charges only its filled blocks, so `size_bytes` is
+        // not the file size. Take the size from the block source.
+        let size = entry
+            .block_source()
+            .map(|bs| bs.size())
+            .filter(|&s| s > 0)
+            .unwrap_or_else(|| entry.size_bytes.load(Ordering::Acquire));
+        // The vector blob stays in the block cache, so the download writes only the rest.
+        let skip_vec = vector_blob_range(&entry.reader);
+        self.spawn_fill(uri, storage_key, size, skip_vec, storage, FillFrom::Entry);
+    }
+
+    /// Start the background download of `uri`, as a Warm read would, for a file a statement read
+    /// without one. With its entry cached, that entry's download starts. With none, it starts from
+    /// the manifest's `offsets` and opens no reader: it reserves the whole file from free space
+    /// only, so it evicts nothing. Eviction can't cancel it while there is no entry; once an open
+    /// caches one, evicting that entry cancels it, and erase, a load or a dropped store cancel it
+    /// either way.
+    pub(crate) fn start_fill(
+        self: &Arc<Self>,
+        uri: &SuperfileUri,
+        storage_key: &str,
+        offsets: &SubsectionOffsets,
+        storage: Option<&Arc<dyn StorageProvider>>,
+    ) {
+        let entry = self.cached.get(uri).map(|entry| Arc::clone(entry.value()));
+        match entry {
+            Some(entry) => self.maybe_spawn_background_fill(uri, storage_key, &entry, storage),
+            None => {
+                let skip_vec = offsets.vec.filter(|&(_, len)| len > 0);
+                self.spawn_fill(
+                    uri,
+                    storage_key,
+                    offsets.total_size,
+                    skip_vec,
+                    storage,
+                    FillFrom::Manifest,
+                );
+            }
+        }
+    }
+
+    /// Register and spawn `uri`'s background download of `size` bytes, leaving out `skip_vec`.
+    fn spawn_fill(
+        self: &Arc<Self>,
+        uri: &SuperfileUri,
+        storage_key: &str,
+        size: u64,
+        skip_vec: Option<(u64, u64)>,
+        storage: Option<&Arc<dyn StorageProvider>>,
+        from: FillFrom,
+    ) {
+        if skip_background_fill() {
             return;
         }
         // Most Warm reads find the download already there, so look under a read lock first.
@@ -692,21 +747,12 @@ impl DiskCacheStore {
         // Built before the task is spawned, so the download is unregistered even if the task never
         // runs.
         let exit = FillExit::new(self, *uri, fill);
-        // The file may have been evicted since `entry` was looked up. Eviction cancels under the
+        // The file may have been evicted since its entry was looked up. Eviction cancels under the
         // entry's lock (see [`Self::remove_entry_cancelling_fill`]): either it cancelled this
         // download, or the entry is gone here.
-        if !self.cached.contains_key(uri) {
+        if from == FillFrom::Entry && !self.cached.contains_key(uri) {
             return;
         }
-        // A Stream-opened (SourceOwned) entry charges only its filled blocks, so `size_bytes` is
-        // not the file size. Take the size from the block source.
-        let size = entry
-            .block_source()
-            .map(|bs| bs.size())
-            .filter(|&s| s > 0)
-            .unwrap_or_else(|| entry.size_bytes.load(Ordering::Acquire));
-        // The vector blob stays in the block cache, so the download writes only the rest.
-        let skip_vec = vector_blob_range(&entry.reader);
 
         // The defer window opens now, not when the task is scheduled, so a queued task cannot
         // extend it.
@@ -1699,6 +1745,15 @@ impl Drop for FillExit {
         }
         let _ = fs::remove_file(&self.tmp);
     }
+}
+
+/// What a background download was started from (see [`DiskCacheStore::start_fill`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FillFrom {
+    /// The file's cached entry.
+    Entry,
+    /// The manifest's offsets, with no entry cached.
+    Manifest,
 }
 
 /// The background download of a file (see [`BackgroundFill`]), step by step:
@@ -2894,6 +2949,33 @@ mod tests {
             warm_open(&store, uri).await;
         }
         assert_eq!(recording.n_ranges(), after, "a third pass makes no GET");
+    }
+
+    /// A download started for a file with no entry, from its manifest offsets, opens no reader: it
+    /// lands the whole file on disk, caches no entry, and the next read maps it with no GET.
+    #[tokio::test]
+    async fn a_download_started_with_no_entry_lands_the_file_without_opening_it() {
+        let (_dir, store, recording) = recording_store(None);
+        let (uri, size) = put_tiny_superfile(&recording).await;
+        store.start_fill(
+            &uri,
+            &uri.storage_path(),
+            &offsets_without_open_blob(size),
+            None,
+        );
+        assert!(store.fills.contains_key(&uri), "a download starts");
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("the download finishes");
+        assert!(store.cache_path(&uri).exists(), "the whole file lands");
+        assert!(!store.cached.contains_key(&uri), "opening no reader");
+        assert_eq!(store.stats().n_cold_fetches, 0);
+        store.assert_budget_consistent();
+
+        let from = recording.n_ranges();
+        warm_open(&store, &uri).await;
+        assert_eq!(recording.n_ranges(), from, "the next read makes no GET");
     }
 
     /// A failed download stays registered, so the next Warm read does not download the file again;

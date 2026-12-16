@@ -127,6 +127,7 @@ use tracing::{Instrument, debug, warn};
 use uuid::Uuid;
 
 use crate::{
+    runtime_bridge::shared_io_runtime,
     storage::StorageProvider,
     superfile::{
         ReadError, SuperfileReader,
@@ -569,6 +570,56 @@ struct PreparedFiles {
     planned_bytes: atomic::AtomicU64,
     /// The cache whose budget the statement end checks; `None` without a disk cache.
     disk_cache: Option<Arc<DiskCacheStore>>,
+    /// The files planning opened past its share and let go, shared with a provider planning
+    /// prepares in on its own (see `with_manifest`), so they download once the statement ends.
+    dropped: Arc<DroppedOpens>,
+}
+
+/// A file planning opened past its share and let go (see `download_after_statement`).
+struct DroppedOpen {
+    entry: Arc<SuperfileEntry>,
+    cache: Arc<DiskCacheStore>,
+    storage: Option<Arc<dyn StorageProvider>>,
+}
+
+/// The files a statement's planning opened past its share and let go. They start their downloads
+/// when the last of the statement's providers lets this go, after the statement end's pass over
+/// the budget, and wait, as the held files' downloads do, until no query holds the file. A
+/// statement refused for memory starts none. No reader opens here: a file whose entry is gone
+/// downloads from its offsets.
+#[derive(Default)]
+struct DroppedOpens(Mutex<Vec<DroppedOpen>>);
+
+impl DroppedOpens {
+    fn push(&self, open: DroppedOpen) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(open);
+    }
+}
+
+impl Drop for DroppedOpens {
+    fn drop(&mut self) {
+        let mut dropped = mem::take(self.0.get_mut().unwrap_or_else(PoisonError::into_inner));
+        dropped.retain(|open| !open.cache.heap_budget().short_of_memory());
+        if dropped.is_empty() {
+            return;
+        }
+        // On a task, as a drop may run off the runtime.
+        drop(shared_io_runtime().spawn(async move {
+            for DroppedOpen {
+                entry,
+                cache,
+                storage,
+            } in dropped
+            {
+                if let Some(offsets) = &entry.subsection_offsets {
+                    cache.start_fill(&entry.uri, &entry.storage_path(), offsets, storage.as_ref());
+                }
+            }
+        }));
+    }
 }
 
 impl PreparedFiles {
@@ -878,6 +929,7 @@ impl SupertableProvider {
                 fallback_prepared: atomic::AtomicBool::new(false),
                 planned_bytes: atomic::AtomicU64::new(0),
                 disk_cache: options.disk_cache.clone(),
+                dropped: Arc::default(),
             }),
             scan_store: Arc::new(SuperfileObjectStore::new()),
             scan_footers: Arc::new(DashMap::new()),
@@ -1202,6 +1254,40 @@ impl SupertableProvider {
         }
     }
 
+    /// The cache that downloads the files planning opens, as a Warm open of them would: `None`
+    /// without a disk cache, or when the table is too big for it (a `Stream` statement).
+    fn warms_files(&self) -> Option<Arc<DiskCacheStore>> {
+        self.disk_cache
+            .clone()
+            .filter(|_| self.open_intent == ReadIntent::Warm)
+    }
+
+    /// Download `entry`, opened by planning past its share and let go, once the statement ends:
+    /// opened Warm, its download would run beside the scan reading it.
+    fn download_after_statement(&self, entry: &Arc<SuperfileEntry>) {
+        if let Some(cache) = self.warms_files() {
+            self.prepared_scan_files.dropped.push(DroppedOpen {
+                entry: Arc::clone(entry),
+                cache,
+                storage: self.manifest.options.storage.clone(),
+            });
+        }
+    }
+
+    /// Start `entry`'s download, as the Warm open it got as a `Stream` one would have.
+    fn start_fill(&self, entry: &SuperfileEntry) {
+        if let Some(cache) = self.warms_files()
+            && let Some(offsets) = &entry.subsection_offsets
+        {
+            cache.start_fill(
+                &entry.uri,
+                &entry.storage_path(),
+                offsets,
+                self.manifest.options.storage.as_ref(),
+            );
+        }
+    }
+
     /// A clone sharing this provider's snapshot and caches, with its own
     /// object-store registry key so the clone's scan registration cannot
     /// collide with the parent's.
@@ -1250,6 +1336,7 @@ impl SupertableProvider {
                 fallback_prepared: atomic::AtomicBool::new(false),
                 planned_bytes: atomic::AtomicU64::new(0),
                 disk_cache: None,
+                dropped: Arc::clone(&self.prepared_scan_files.dropped),
             }),
             scan_store: Arc::new(SuperfileObjectStore::new()),
             scan_footers: Arc::default(),
@@ -4102,17 +4189,20 @@ impl SupertableProvider {
         }
     }
 
-    /// `entry` opened for planning as `prepared_scan_file` opens it, but neither registered with
-    /// the scan nor counted toward the statement's planning: a plain scan sees what the file's
-    /// metadata weighs before it decides to hold it (see `scan`). Dropped, the statement holds
-    /// nothing of it.
+    /// `entry` opened for planning, but neither registered with the scan nor counted toward the
+    /// statement's planning: a plain scan sees what the file's metadata weighs before it decides
+    /// to hold it (see `scan`). Dropped, the statement holds nothing of it.
+    ///
+    /// The open is a [`ReadIntent::Stream`] one, so a file planning lets go starts no download
+    /// that would run while the scan reads it. A file planning keeps starts its download then
+    /// (`start_fill`), and one it lets go once the statement ends (`download_after_statement`).
     fn opened_scan_file(
         &self,
         entry: Arc<SuperfileEntry>,
     ) -> impl Future<Output = DfResult<PreparedScanFile>> + Send + 'static {
         let store = Arc::clone(&self.store);
         let disk_cache = self.disk_cache.clone();
-        let open_intent = self.open_intent;
+        let open_intent = ReadIntent::Stream;
         let storage = self.manifest.options.storage.clone();
         let statistics = self.manifest.statistics_loaded();
         async move {
@@ -5759,19 +5849,22 @@ impl TableProvider for SupertableProvider {
                     let bytes = opened.metadata_bytes();
                     let pending = reserved_bytes.fetch_add(bytes, atomic::Ordering::AcqRel);
                     let prepared = match held_before(pending) < share {
-                        true => Ok(PlanningOpen::Held(
-                            self.planned_scan_file(&entry, opened).await,
-                            None,
-                        )),
-                        false => self
-                            .deleted_rows(entry.superfile_id, now)
-                            .map(|tombstones| PlanningOpen::Left {
-                                opened: Some(opened.tier),
-                                deletes: (!tombstones.is_empty()).then(|| LeftDeletes {
-                                    row_counts: Arc::clone(&opened.shape.row_counts),
-                                    tombstones,
-                                }),
-                            }),
+                        true => {
+                            let held = self.planned_scan_file(&entry, opened).await;
+                            self.start_fill(&entry);
+                            Ok(PlanningOpen::Held(held, None))
+                        }
+                        false => {
+                            self.download_after_statement(&entry);
+                            self.deleted_rows(entry.superfile_id, now)
+                                .map(|tombstones| PlanningOpen::Left {
+                                    opened: Some(opened.tier),
+                                    deletes: (!tombstones.is_empty()).then(|| LeftDeletes {
+                                        row_counts: Arc::clone(&opened.shape.row_counts),
+                                        tombstones,
+                                    }),
+                                })
+                        }
                     };
                     // Released before an error returns, so a failed read of deletes holds nothing.
                     reserved_bytes.fetch_sub(bytes, atomic::Ordering::AcqRel);
@@ -7717,7 +7810,7 @@ pub(crate) mod tests {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use rayon::ThreadPoolBuilder;
     use tempfile::TempDir;
-    use tokio::runtime;
+    use tokio::{runtime, time::sleep};
 
     use super::*;
     use crate::{
@@ -11194,6 +11287,292 @@ pub(crate) mod tests {
         drop(provider);
         assert_eq!(cache.stats().n_entries, 0, "the statement end lets them go");
         assert_eq!(budget.charged(), 0);
+    }
+
+    /// How long a download test waits for a download to land.
+    const DOWNLOAD_LANDS_WITHIN: Duration = Duration::from_secs(10);
+
+    /// How often a download test looks for a landed download.
+    const DOWNLOAD_POLL: Duration = Duration::from_millis(10);
+
+    /// How long a download test waits before it says a download never started: past the two
+    /// ticks a parked download waits for its file to be let go.
+    const DOWNLOAD_WOULD_HAVE_STARTED: Duration = Duration::from_millis(200);
+
+    /// Whether `uri`'s download was started: registered, or already landed.
+    fn download_started(cache: &DiskCacheStore, uri: &SuperfileUri) -> bool {
+        cache.fill_registered(uri) || cache.cache_path(uri).exists()
+    }
+
+    /// Whether `uri`'s download lands whole on disk within [`DOWNLOAD_LANDS_WITHIN`].
+    async fn download_lands(cache: &DiskCacheStore, uri: &SuperfileUri) -> bool {
+        let deadline = Instant::now() + DOWNLOAD_LANDS_WITHIN;
+        while !cache.cache_path(uri).exists() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            sleep(DOWNLOAD_POLL).await;
+        }
+        true
+    }
+
+    /// A plain scan's statement over [`BUDGET_TEST_FILES`] cold files behind a lazy disk cache,
+    /// planned but not run.
+    struct PlannedShareScan {
+        _storage_dir: TempDir,
+        _cache_dir: TempDir,
+        cache: Arc<DiskCacheStore>,
+        budget: &'static HeapBudget,
+        provider: Arc<SupertableProvider>,
+        ctx: SessionContext,
+        plan: Arc<dyn ExecutionPlan>,
+    }
+
+    impl PlannedShareScan {
+        /// `sql`, planned over a table opened `in_flight` files at a time, with or without its
+        /// `statistics`, whose planning share holds `held` files.
+        async fn new(held: u64, in_flight: usize, statistics: bool, sql: &str) -> Self {
+            let (storage_dir, _measured_dir, _measured_cache, measured, storage) =
+                table_charged_to(HeapBudget::with_budget(None));
+            let measuring = provider_of(&measured);
+            let first = Arc::clone(&measuring.manifest().superfiles[0]);
+            let first_bytes = measuring
+                .prepared_scan_file(first)
+                .await
+                .expect("prepare")
+                .metadata_bytes();
+            // The first file is counted, then each other one holds while what it finds held is
+            // under the share.
+            let share = first_bytes * (held - 1) + 1;
+            let budget = HeapBudget::with_budget(Some(share * BUDGET_PER_PLANNING_SHARE));
+            let mut options = default_supertable_options()
+                .with_storage(storage)
+                .with_superfiles_in_flight(in_flight);
+            if !statistics {
+                options = options.without_statistics();
+            }
+            let (cache_dir, cache, table) = opened_charged_to(options, budget);
+            budget.set_short_of_memory(false);
+            let reader = table.reader().expect("reader");
+            let provider = Arc::new(SupertableProvider::new(
+                reader.sql_schemas().scan().clone(),
+                &reader,
+            ));
+            let ctx =
+                sql_session_context(&table.options().connection_memory_budget, None).expect("ctx");
+            ctx.register_table(TABLE_NAME, Arc::clone(&provider) as Arc<dyn TableProvider>)
+                .expect("register");
+            let plan = ctx
+                .sql(sql)
+                .await
+                .expect("plan")
+                .create_physical_plan()
+                .await
+                .expect("physical plan");
+            Self {
+                _storage_dir: storage_dir,
+                _cache_dir: cache_dir,
+                cache,
+                budget,
+                provider,
+                ctx,
+                plan,
+            }
+        }
+
+        /// The table's files planning held, and those it left to the scan.
+        fn held_and_left(&self) -> (Vec<SuperfileUri>, Vec<SuperfileUri>) {
+            let (held, left): (Vec<_>, Vec<_>) = self
+                .provider
+                .manifest()
+                .superfiles
+                .iter()
+                .partition(|entry| {
+                    self.provider
+                        .prepared_scan_files
+                        .files
+                        .contains_key(&entry.superfile_id)
+                });
+            let uris = |entries: Vec<&Arc<SuperfileEntry>>| {
+                entries.into_iter().map(|entry| entry.uri).collect()
+            };
+            (uris(held), uris(left))
+        }
+
+        /// The rows the plan returns.
+        async fn run(&self) -> usize {
+            collect(Arc::clone(&self.plan), self.ctx.task_ctx())
+                .await
+                .expect("run")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum()
+        }
+    }
+
+    /// A plain scan past its planning share downloads no file while it runs: a file planning
+    /// holds starts its download parked until the statement lets it go, and a file planning
+    /// opened and let go starts its own once the statement ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scan_past_its_planning_share_downloads_its_files_only_once_it_ends() {
+        // Three cold files, all opened at once, and a share that holds two:
+        //  - planned: both held files have their download started; the third, opened in
+        //    planning and let go, has none;
+        //  - run, and its plan dropped: every row, and still no download of the third;
+        //  - the statement ended: all three download, opening no reader and evicting nothing.
+        // This test pins that nothing downloads beside the scan, and that the files planning
+        // opened still download after it, as when their downloads ran during it.
+        let scan = PlannedShareScan::new(
+            2,
+            BUDGET_TEST_FILES,
+            true,
+            &format!("SELECT title FROM {TABLE_NAME}"),
+        )
+        .await;
+        let (held, left) = scan.held_and_left();
+        assert_eq!(held.len(), 2, "planning holds two files");
+        for uri in &held {
+            assert!(
+                download_started(&scan.cache, uri),
+                "a held file's download starts"
+            );
+        }
+        for uri in &left {
+            assert!(scan.cache.is_cached(uri), "planning opened the third");
+            assert!(
+                !download_started(&scan.cache, uri),
+                "and started no download"
+            );
+        }
+
+        assert_eq!(scan.run().await, BUDGET_TEST_FILES);
+        let PlannedShareScan {
+            cache,
+            provider,
+            ctx,
+            plan,
+            ..
+        } = scan;
+        drop(plan);
+        sleep(DOWNLOAD_WOULD_HAVE_STARTED).await;
+        for uri in &left {
+            assert!(
+                !download_started(&cache, uri),
+                "nothing downloads it while the statement lasts"
+            );
+        }
+
+        let cold_fetches = cache.stats().n_cold_fetches;
+        drop(ctx);
+        drop(provider);
+        for uri in held.iter().chain(&left) {
+            assert!(
+                download_lands(&cache, uri).await,
+                "it downloads once it ends"
+            );
+        }
+        assert_eq!(
+            cache.stats().n_cold_fetches,
+            cold_fetches,
+            "opening no reader"
+        );
+        assert_eq!(cache.stats().n_evictions, 0, "making room evicts nothing");
+    }
+
+    /// A filtered scan of a handle opened without statistics plans in a provider of its own, which
+    /// goes when planning ends, while its plan runs: the file it let go still downloads only once
+    /// the statement ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_planning_let_go_without_statistics_downloads_only_once_the_statement_ends() {
+        // Three cold files on a handle without statistics, all opened at once, a share that holds
+        // two, and a filter no index serves, so planning reads the statistics and prepares in a
+        // provider of its own:
+        //  - planned and run: all three opened, the two held started their downloads, and the
+        //    third has none;
+        //  - the statement ended: all three download.
+        // This test pins that the file let go waits for the statement, not for that provider.
+        let scan = PlannedShareScan::new(
+            2,
+            BUDGET_TEST_FILES,
+            false,
+            &format!("SELECT title FROM {TABLE_NAME} WHERE length(title) > 0"),
+        )
+        .await;
+        assert_eq!(scan.run().await, BUDGET_TEST_FILES);
+        sleep(DOWNLOAD_WOULD_HAVE_STARTED).await;
+        let uris: Vec<SuperfileUri> = scan
+            .provider
+            .manifest()
+            .superfiles
+            .iter()
+            .map(|entry| entry.uri)
+            .collect();
+        assert!(
+            uris.iter().all(|uri| scan.cache.is_cached(uri)),
+            "planning opened every file"
+        );
+        let started = uris
+            .iter()
+            .filter(|uri| download_started(&scan.cache, uri))
+            .count();
+        assert_eq!(
+            started, 2,
+            "the file planning let go has no download while the statement lasts"
+        );
+
+        let PlannedShareScan {
+            cache,
+            provider,
+            ctx,
+            plan,
+            ..
+        } = scan;
+        drop(plan);
+        drop(ctx);
+        drop(provider);
+        for uri in &uris {
+            assert!(
+                download_lands(&cache, uri).await,
+                "it downloads once it ends"
+            );
+        }
+    }
+
+    /// A statement that ends short of memory starts no download of the files planning let go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_statement_ending_short_of_memory_starts_no_download_of_files_planning_let_go() {
+        // Three cold files, all opened at once, and a share that holds two. Run, then short of
+        // memory, as a refused statement leaves it, the statement ended: the file planning let go
+        // starts no download.
+        // This test pins that a refusal does not end in a wave of downloads.
+        let scan = PlannedShareScan::new(
+            2,
+            BUDGET_TEST_FILES,
+            true,
+            &format!("SELECT title FROM {TABLE_NAME}"),
+        )
+        .await;
+        let (_, left) = scan.held_and_left();
+        assert!(!left.is_empty(), "planning lets a file go");
+        assert_eq!(scan.run().await, BUDGET_TEST_FILES);
+
+        let PlannedShareScan {
+            cache,
+            budget,
+            provider,
+            ctx,
+            plan,
+            ..
+        } = scan;
+        budget.set_short_of_memory(true);
+        drop(plan);
+        drop(ctx);
+        drop(provider);
+        sleep(DOWNLOAD_WOULD_HAVE_STARTED).await;
+        for uri in &left {
+            assert!(!download_started(&cache, uri), "no download starts");
+        }
+        budget.set_short_of_memory(false);
     }
 
     /// Planning counts what it holds as it opens, and stops at its share, not before.
