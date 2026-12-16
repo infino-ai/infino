@@ -463,6 +463,14 @@ impl StorageProvider for LocalFsStorageProvider {
         Ok(out)
     }
 
+    async fn list_first_key(&self, prefix: &str) -> Result<Option<String>, StorageError> {
+        let path = ObjPath::from(prefix);
+        let mut stream = self.store.list(Some(&path));
+        self.meter.record_list();
+        let first = stream.try_next().await.map_err(|e| translate(prefix, e))?;
+        Ok(first.map(|meta| meta.location.to_string()))
+    }
+
     async fn list_child_prefixes(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
         let path = Self::path(prefix)?;
         self.meter.record_list();
@@ -853,6 +861,28 @@ mod tests {
             .await
             .expect("list empty");
         assert!(none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_first_key_is_none_when_empty_and_some_after_a_put() {
+        let (_dir, p) = provider();
+        assert_eq!(p.list_first_key("").await.expect("list empty root"), None);
+
+        p.put_atomic("seg/a.parquet", Bytes::from_static(b"x"))
+            .await
+            .expect("put");
+        assert_eq!(
+            p.list_first_key("").await.expect("list root"),
+            Some("seg/a.parquet".to_string())
+        );
+        assert_eq!(
+            p.list_first_key("seg").await.expect("list prefix"),
+            Some("seg/a.parquet".to_string())
+        );
+        assert_eq!(
+            p.list_first_key("other").await.expect("list other prefix"),
+            None
+        );
     }
 
     #[tokio::test]
