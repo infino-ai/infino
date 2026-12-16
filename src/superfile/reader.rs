@@ -331,6 +331,11 @@ pub struct SuperfileReader {
     /// read from the headers on the first read in `_id` order and kept for
     /// the reader's life ([`id_blocks`](Self::id_blocks)): 40 bytes a block.
     id_blocks: OnceCell<Arc<IdBlocks>>,
+    /// The packed sidecar's directory, where each block lies, fetched on the first read of
+    /// sidecar blocks, or by [`prewarm_id_directory`](Self::prewarm_id_directory) beside a
+    /// search, and kept for the reader's life: a lazy reader's byte source keeps nothing, so a
+    /// directory read ahead and not kept is read again, a round trip after the search.
+    id_directory: OnceCell<Bytes>,
     /// Where the range index region sits, when the superfile carries one
     /// (`superfile::range`): absent on a table with no range-indexed column
     /// and on superfiles written before the region existed.
@@ -1050,6 +1055,7 @@ impl SuperfileReader {
             id_blocks: OnceCell::new(),
             range_region,
             range_directory: OnceCell::new(),
+            id_directory: OnceCell::new(),
             resident_hole: None,
             loads: LoadWatch::default(),
         })
@@ -1206,6 +1212,7 @@ impl SuperfileReader {
             id_blocks: OnceCell::new(),
             range_region,
             range_directory: OnceCell::new(),
+            id_directory: OnceCell::new(),
             resident_hole: None,
             loads: LoadWatch::default(),
         })
@@ -1275,6 +1282,7 @@ impl SuperfileReader {
                 .range_directory
                 .get()
                 .map_or(0, |directory| directory.held_bytes())
+            + self.id_directory.get().map_or(0, Bytes::len)
     }
 
     /// Call `listener` after each read that loads something this reader
@@ -2782,9 +2790,8 @@ impl SuperfileReader {
         let fetch = |what: &'static str| {
             move |source: LazyByteSourceError| ReadError::RangeFetch { what, source }
         };
-        let dir_len = (ids::directory_len(n_docs) as u64).min(loc.len);
-        let dir_bytes = source
-            .range(loc.offset, dir_len)
+        let dir_bytes = self
+            .id_directory_bytes(loc)
             .await
             .map_err(fetch("stable-id sidecar directory fetch"))?;
         let malformed = |what: String| {
@@ -2869,8 +2876,8 @@ impl SuperfileReader {
         self.id_array(ids).map(Some)
     }
 
-    /// Read the packed sidecar's directory into the byte source's cache, so a
-    /// later [`Self::ids_from_sidecar_blocks`] costs one round trip for its
+    /// Read the packed sidecar's directory and keep it, so a later
+    /// [`Self::ids_from_sidecar_blocks`] costs one round trip for its
     /// blocks. Nothing to do without a packed sidecar; a failed read is left
     /// to that later read to report.
     pub(crate) async fn prewarm_id_directory(&self) {
@@ -2883,8 +2890,23 @@ impl SuperfileReader {
         if !loc.packed || self.bytes.is_some() {
             return;
         }
-        let dir_len = (ids::directory_len(self.n_docs as usize) as u64).min(loc.len);
-        let _ = self.byte_source().range(loc.offset, dir_len).await;
+        let _ = self.id_directory_bytes(loc).await;
+    }
+
+    /// The packed sidecar at `loc`'s directory: kept from the first read, which fetches it.
+    async fn id_directory_bytes(
+        &self,
+        loc: IdSidecarLocation,
+    ) -> Result<Bytes, LazyByteSourceError> {
+        self.id_directory
+            .get_or_try_init(|| async {
+                let dir_len = (ids::directory_len(self.n_docs as usize) as u64).min(loc.len);
+                let bytes = self.byte_source().range(loc.offset, dir_len).await?;
+                self.loads.loaded();
+                Ok::<_, LazyByteSourceError>(bytes)
+            })
+            .await
+            .cloned()
     }
 
     /// The `_id` column over `ids`, typed as the table declares it.
@@ -5155,6 +5177,44 @@ mod tests {
                 .expect("read")
                 .is_none(),
             "a sidecar found broken is not read again"
+        );
+    }
+
+    /// A lazy reader keeps the sidecar directory it read ahead: resolving rows' `_id` after it
+    /// reads only their blocks, and the kept directory counts in what the reader holds.
+    #[tokio::test]
+    async fn a_prewarmed_id_directory_is_kept_for_the_block_read() {
+        // A lazily opened superfile with a packed sidecar, its reads counted:
+        //  - prewarming the directory is one read, and the reader then holds more;
+        //  - resolving a row's `_id` then is one read, its block's, and right;
+        //  - a second prewarm reads nothing.
+        // This test pins the directory read beside a search being the one the resolve uses.
+        let (bytes, ids) = build_shuffled_id_superfile();
+        let source = Superfile::new(bytes, false);
+        let src: Arc<dyn LazyByteSource> = Arc::clone(&source) as _;
+        let lazy = SuperfileReader::open_lazy(src).await.expect("open_lazy");
+        let held_before = lazy.held_bytes();
+        source.clear();
+        lazy.prewarm_id_directory().await;
+        assert_eq!(source.reads().len(), 1, "the directory, once");
+        assert!(lazy.held_bytes() > held_before, "the directory is kept");
+        source.clear();
+        let got = lazy
+            .ids_from_sidecar_blocks(&[5], 0)
+            .await
+            .expect("read")
+            .expect("a packed sidecar serves");
+        let got = got
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("decimal ids");
+        assert_eq!(got.value(0), ids[5]);
+        assert_eq!(source.reads().len(), 1, "the row's block alone");
+        source.clear();
+        lazy.prewarm_id_directory().await;
+        assert!(
+            source.reads().is_empty(),
+            "a kept directory is not read again"
         );
     }
 
