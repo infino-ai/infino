@@ -3588,6 +3588,10 @@ impl SupertableReader {
     /// Empty supertable (no superfiles) and `k == 0` short-circuit to an
     /// empty `Vec`.
     ///
+    /// With `rows_after`, the caller reads the hits' rows next, so each file
+    /// reads its page index beside the search (see
+    /// [`Bm25SearchOptions::rows_after`]).
+    ///
     /// `pub(crate)` async kernel — the public surface is the sync
     /// [`SupertableReader::bm25_search_prefix`].
     pub(crate) async fn bm25_search_prefix_async(
@@ -3595,6 +3599,7 @@ impl SupertableReader {
         column: &str,
         prefix: &str,
         k: usize,
+        rows_after: bool,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
         if k == 0 {
             return Ok(Vec::new());
@@ -3636,7 +3641,7 @@ impl SupertableReader {
         // parameters they declared.
         let (hits, _) = self
             .bm25_search_clauses(
-                column, clauses, kept, k, None, 0.0, None, None, false, false,
+                column, clauses, kept, k, None, 0.0, None, None, false, rows_after,
             )
             .await?;
         Ok(hits)
@@ -5083,7 +5088,7 @@ impl SupertableReader {
         k: usize,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
         let _foreground = ForegroundQueryGuard::enter();
-        self.block_on(self.bm25_search_prefix_async(column, prefix, k))
+        self.block_on(self.bm25_search_prefix_async(column, prefix, k, false))
     }
 
     /// Unranked token match over this reader's pinned snapshot. Returns
