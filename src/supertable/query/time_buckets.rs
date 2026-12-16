@@ -17,9 +17,11 @@
 //! index's rows of each bucket but the one whose rows the index spends the most
 //! bytes on, which holds the rest. No column is read for it either, and the
 //! range index's rows are read beside the selection's postings, not after them:
-//! the buckets come from the file's statistics, and which files to split from
-//! the pruning the selection itself starts with, so nothing the selection reads
-//! is waited for.
+//! the buckets come from the file's statistics, so the count's own task for
+//! each file it keeps reads them on the reader it opened for the selection, and
+//! splits the file's rows as soon as both are in. A spanning file is read so
+//! even when its selection turns out empty: a round saved for a few reads that
+//! may go unused.
 //!
 //! The covered-aggregate rewrite plans the grouping as a sum, by bucket, over
 //! this table's rows (one per bucket of the superfiles it counts) and the
@@ -52,10 +54,12 @@ use crate::{
     supertable::{
         SuperfileEntry,
         error::QueryError,
-        query::{exec::common::take_file_columns, provider::SupertableProvider},
+        query::{
+            exec::common::take_file_columns,
+            provider::{RowsWork, SupertableProvider},
+        },
         schema::FieldId,
     },
-    utils::join::try_join_bounded,
 };
 
 /// Most buckets a superfile may span and still be counted from the index ([`Truncation::spans`]):
@@ -175,7 +179,7 @@ impl Truncation {
     /// when they are from two to [`MAX_SPANNED_BUCKETS`]: it holds no NULL there, and its lowest
     /// and highest values truncate to buckets that far apart. `None` otherwise, or when the
     /// statistics cannot say.
-    pub(crate) fn spans(&self, entry: &Arc<SuperfileEntry>, field: FieldId) -> Option<Spanned> {
+    pub(crate) fn spans(&self, entry: &SuperfileEntry, field: FieldId) -> Option<Spanned> {
         let stats = entry.scalar_stats.column(field)?;
         if stats.null_count() != Some(0) {
             return None;
@@ -192,10 +196,7 @@ impl Truncation {
         let buckets: Vec<i64> = (0..spanned)
             .map(|at| low.checked_add(at * self.length))
             .collect::<Option<_>>()?;
-        Some(Spanned {
-            entry: Arc::clone(entry),
-            buckets,
-        })
+        Some(Spanned { buckets })
     }
 
     /// The keys of `bucket`'s values in a range index over the column: the
@@ -210,8 +211,6 @@ impl Truncation {
 /// A superfile whose rows span buckets ([`Truncation::spans`]).
 #[derive(Debug)]
 pub(crate) struct Spanned {
-    /// Its manifest entry, so its reader opens beside the selection.
-    entry: Arc<SuperfileEntry>,
     /// The buckets its rows fall in, ascending.
     buckets: Vec<i64>,
 }
@@ -271,15 +270,15 @@ impl TimeBuckets {
 impl TimeBuckets {
     /// The range index's rows of each of `spanned`'s buckets but the rest, the bucket whose rows
     /// the index spends the most bytes on (the earliest of a tie), so the costliest is the one not
-    /// read: its reader opened, the index's directory read, then every other bucket read at once,
-    /// with nothing the selection reads awaited, so the count runs this beside the selection
-    /// rather than after it.
-    async fn bucket_rows(&self, spanned: &Spanned) -> DfResult<BucketRows> {
+    /// read: from `reader`, its directory read, then every other bucket read at once, with nothing
+    /// the selection reads awaited, so the count runs this beside the selection rather than after
+    /// it.
+    async fn bucket_rows(
+        &self,
+        reader: &Arc<SuperfileReader>,
+        spanned: &Spanned,
+    ) -> DfResult<BucketRows> {
         let (_, field, data_type) = &self.column;
-        let reader = self
-            .table
-            .reader_opening(Arc::clone(&spanned.entry))
-            .await?;
         let keys: Vec<(u64, u64)> = spanned
             .buckets
             .iter()
@@ -296,17 +295,14 @@ impl TimeBuckets {
             .max_by_key(|&at| (spent[at], Reverse(at)))
             .ok_or_else(|| DataFusionError::Internal("a spanning file has buckets".into()))?;
         let pool = &self.table.manifest().options.reader_pool;
-        let rows = try_join_all(keys.iter().enumerate().map(|(at, &(lo, hi))| {
-            let reader = &reader;
-            async move {
-                if at == rest {
-                    return Ok(Some(None));
-                }
-                reader
-                    .range_rows(*field, data_type, lo, hi, Some(pool))
-                    .await
-                    .map(|rows| rows.map(Some))
+        let rows = try_join_all(keys.iter().enumerate().map(|(at, &(lo, hi))| async move {
+            if at == rest {
+                return Ok(Some(None));
             }
+            reader
+                .range_rows(*field, data_type, lo, hi, Some(pool))
+                .await
+                .map(|rows| rows.map(Some))
         }))
         .await
         .map_err(QueryError::from)?;
@@ -384,6 +380,47 @@ impl TimeBuckets {
     }
 }
 
+/// The split of each spanning file a count by time bucket keeps ([`RowsWork`]): its bucket rows
+/// read beside its selection, then its rows counted by bucket.
+struct BucketSplit<'a> {
+    buckets: &'a TimeBuckets,
+}
+
+impl RowsWork for BucketSplit<'_> {
+    type Beside = BucketRows;
+    type Out = Vec<(i64, u64)>;
+
+    async fn beside(
+        &self,
+        entry: &Arc<SuperfileEntry>,
+        reader: &Arc<SuperfileReader>,
+    ) -> DfResult<BucketRows> {
+        match self.buckets.spanned.get(&entry.superfile_id) {
+            Some(spanned) => self.buckets.bucket_rows(reader, spanned).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn finish(
+        &self,
+        entry: &Arc<SuperfileEntry>,
+        reader: &Arc<SuperfileReader>,
+        rows: RoaringBitmap,
+        beside: BucketRows,
+    ) -> DfResult<Vec<(i64, u64)>> {
+        let spanned = self
+            .buckets
+            .spanned
+            .get(&entry.superfile_id)
+            .ok_or_else(|| {
+                DataFusionError::Internal("a split file does not span buckets".into())
+            })?;
+        self.buckets
+            .split(&self.buckets.table, reader, &rows, spanned, beside)
+            .await
+    }
+}
+
 #[async_trait]
 impl TableProvider for TimeBuckets {
     fn schema(&self) -> SchemaRef {
@@ -405,45 +442,25 @@ impl TableProvider for TimeBuckets {
         // whole count.
         let table = self.table.reading_tombstones_once();
         let spanning: HashSet<Uuid> = self.spanned.keys().copied().collect();
-        let in_flight = table.manifest().options.superfiles_in_flight;
-        // The spanning files the selection keeps, from the same pruning it starts with (the
-        // manifest and the term index, no superfile read), so a file it rules out is not read.
-        let survivors: HashSet<Uuid> = table
-            .select_survivors(&self.filters)
-            .await?
-            .iter()
-            .map(|entry| entry.superfile_id)
-            .collect();
-        // Their bucket rows are read beside the selection, `superfiles_in_flight` files at a
-        // time: the buckets come from statistics, so nothing waits on the selection's postings.
-        let ahead: Vec<_> = self
-            .spanned
-            .iter()
-            .filter(|(id, _)| survivors.contains(*id))
-            .map(|(id, spanned)| async move {
-                Ok::<_, DataFusionError>((*id, self.bucket_rows(spanned).await?))
-            })
-            .collect();
-        let (per_file, ahead) = tokio::try_join!(
-            table.exact_counts_by_file(&self.filters, state.config().batch_size(), &spanning),
-            try_join_bounded(ahead, in_flight),
-        )?;
-        let mut ahead: HashMap<Uuid, BucketRows> = ahead.into_iter().collect();
+        // Each spanning file is split within the count's own task for it: its bucket rows read
+        // beside its selection, on the same reader, then its rows split, so the files are pruned
+        // and opened once and only each file's counts are kept.
+        let per_file = table
+            .exact_counts_by_file(
+                &self.filters,
+                state.config().batch_size(),
+                &spanning,
+                &BucketSplit { buckets: self },
+            )
+            .await?;
         let mut totals: HashMap<i64, u64> = HashMap::new();
-        // The spanning files are split concurrently, `superfiles_in_flight` at a time as the
-        // count's own per-file work is: each split is a read or two of the file's range index, a
-        // round trip to a cold store, and none depends on another. A file's own reads are bounded
-        // by `MAX_SPANNED_BUCKETS`.
-        let mut spanning = Vec::new();
         for file in per_file {
-            if let Some(spanned) = self.spanned.get(&file.superfile) {
-                let (reader, rows) = file.rows.ok_or_else(|| {
-                    DataFusionError::Internal("a spanning file's count came without rows".into())
-                })?;
-                let in_buckets = ahead.remove(&file.superfile).ok_or_else(|| {
-                    DataFusionError::Internal("a spanning file's bucket rows went unread".into())
-                })?;
-                spanning.push((reader, rows, spanned, in_buckets));
+            if let Some(split) = file.out {
+                for (bucket, rows) in split {
+                    if rows > 0 {
+                        *totals.entry(bucket).or_default() += rows;
+                    }
+                }
                 continue;
             }
             let bucket = self.buckets.get(&file.superfile).ok_or_else(|| {
@@ -451,19 +468,6 @@ impl TableProvider for TimeBuckets {
             })?;
             if file.count > 0 {
                 *totals.entry(*bucket).or_default() += file.count;
-            }
-        }
-        let table = &table;
-        let splits: Vec<_> = spanning
-            .into_iter()
-            .map(|(reader, rows, spanned, in_buckets)| async move {
-                self.split(table, &reader, &rows, spanned, in_buckets).await
-            })
-            .collect();
-        let splits = try_join_bounded(splits, in_flight).await?;
-        for (bucket, rows) in splits.into_iter().flatten() {
-            if rows > 0 {
-                *totals.entry(bucket).or_default() += rows;
             }
         }
         let (starts, counts): (Vec<i64>, Vec<u64>) = totals.into_iter().unzip();

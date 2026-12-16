@@ -2129,18 +2129,10 @@ impl SupertableReader {
         // call as tiers: on a table whose opens are cheap — warm, or few
         // superfiles — reading a level per term and layer can cost more
         // than the opens it saves, and only the measured walls say which.
-        // Opens that read nothing: every kept superfile's manifest entry
-        // carries its whole open batch (see `open_batch_inline`). A cold first
-        // query then gains no open round from the merge, and the class
-        // measures without it first.
-        let opens_free = kept.iter().all(|entry| {
-            entry
-                .subsection_offsets
-                .as_ref()
-                .is_some_and(open_batch_inline)
-        });
+        // The policy is asked only when neither the window nor the gate
+        // decides, and only then are the kept entries walked for `opens_free`.
         let merge_now = tiers_serve
-            && (forced || !learned || self.tier_policy().merge(policy_class, opens_free));
+            && (forced || !learned || self.tier_policy().merge(policy_class, opens_free(&kept)));
         // A term index with level heads for every term the query scores
         // serves a merge from them. A query whose scope admits only some
         // rows keeps the ceilings' path, as it does without heads: the k-th
@@ -5843,6 +5835,18 @@ impl TermCounts {
     }
 }
 
+/// Whether every superfile in `kept` opens with no read: its manifest entry carries its whole
+/// open batch ([`open_batch_inline`]). A cold first query then gains no open round from the tier
+/// merge, so its class measures without the merge first.
+fn opens_free(kept: &[Arc<SuperfileEntry>]) -> bool {
+    kept.iter().all(|entry| {
+        entry
+            .subsection_offsets
+            .as_ref()
+            .is_some_and(open_batch_inline)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -5857,7 +5861,9 @@ mod tests {
         time::Instant,
     };
 
-    use super::{APPROXIMATE_BUDGET_NS, ApproximateCut, UNMEASURED_OPEN_COST_NS, approximate_cut};
+    use super::{
+        APPROXIMATE_BUDGET_NS, ApproximateCut, UNMEASURED_OPEN_COST_NS, approximate_cut, opens_free,
+    };
     use crate::supertable::manifest::ScalarStats;
 
     /// The tolerance an over-budget query takes in the cuts below.
@@ -6309,7 +6315,7 @@ mod tests {
             Supertable, SupertableOptions,
             error::QueryError,
             manifest::{
-                FtsSummaryAgg, SuperfileEntry, SuperfileUri,
+                FtsSummaryAgg, SubsectionOffsets, SuperfileEntry, SuperfileUri,
                 commit::{MANIFEST_PARTS_DIR, part_uri, read_pointer},
                 list,
                 part::{self, ContentHash},
@@ -6341,6 +6347,48 @@ mod tests {
             vector_layout: VectorLayout::Ivf,
             subsection_offsets: None,
         })
+    }
+
+    /// Size of the objects in the open-cost test: small enough that the parquet tail is the
+    /// whole object.
+    const OPEN_COST_TEST_SIZE: u64 = 1024;
+
+    /// `entry` with offsets for an object of OPEN_COST_TEST_SIZE whose open batch the manifest
+    /// carries inline (`inline`) or not.
+    fn with_open_batch(entry: &Arc<SuperfileEntry>, inline: bool) -> Arc<SuperfileEntry> {
+        let open_blob = match inline {
+            true => vec![(0, vec![0u8; OPEN_COST_TEST_SIZE as usize])],
+            false => Vec::new(),
+        };
+        Arc::new(SuperfileEntry {
+            subsection_offsets: Some(SubsectionOffsets {
+                total_size: OPEN_COST_TEST_SIZE,
+                vec: None,
+                fts: None,
+                vec_open_ranges: Vec::new(),
+                fts_open_ranges: Vec::new(),
+                open_blob,
+            }),
+            ..entry.as_ref().clone()
+        })
+    }
+
+    /// Opens are free only when every kept entry carries its whole open batch.
+    #[test]
+    fn opens_are_free_only_when_every_kept_entry_carries_its_open_batch() {
+        let (a, b) = (manifest_entry(1), manifest_entry(1));
+        assert!(opens_free(&[
+            with_open_batch(&a, true),
+            with_open_batch(&b, true)
+        ]));
+        assert!(
+            !opens_free(&[with_open_batch(&a, true), with_open_batch(&b, false)]),
+            "one entry's open reads its file"
+        );
+        assert!(
+            !opens_free(&[a]),
+            "an entry with no offsets reads its file to open"
+        );
     }
 
     /// Drive an async future to completion on a throwaway current-thread
@@ -7741,8 +7789,9 @@ mod tests {
     }
 
     /// A delete committed while a ranked query is between its plan and its
-    /// reads, the plan having seen no deleted rows, leaves the query
-    /// answering rather than failing on the row count it did not gather.
+    /// reads leaves the query answering, from the deletes of the snapshot
+    /// it planned over: the reader's manifest predates the delete, so its
+    /// reads see none, as its plan did.
     #[test]
     fn a_delete_committed_mid_query_does_not_fail_it() {
         let dir = tempfile::TempDir::new().expect("tempdir");
@@ -7769,10 +7818,16 @@ mod tests {
             .join()
             .expect("join the query")
             .expect("the query answers");
-        assert_eq!(hits.len(), 2, "the live rows are the hits");
+        assert_eq!(hits.len(), 3, "the reader's snapshot holds every row");
+        let after = st
+            .reader()
+            .expect("reader")
+            .bm25_hits("title", "alpha", K_EVERY_MATCH, Bm25SearchOptions::new())
+            .expect("a reader after the delete answers");
+        assert_eq!(after.len(), 2, "a reader after the delete sees it");
         assert!(
-            hits.iter().all(|h| h.local_doc_id != 1),
-            "the deleted row is not a hit"
+            after.iter().all(|h| h.local_doc_id != 1),
+            "the deleted row is not a hit after the delete"
         );
     }
 

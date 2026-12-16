@@ -54,6 +54,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     future::Future,
+    mem,
     ops::Range,
     slice,
     sync::{Arc, Mutex, PoisonError, atomic},
@@ -147,8 +148,9 @@ use crate::{
         error::QueryError,
         handle::WeakReader,
         manifest::{
-            ColumnStats, ManifestSnapshot, add_sum_arrays, hll::HllSketch, list::ScalarValueCounts,
-            load_section_groups, load_section_groups_blocking, term_index::postings_of,
+            ColumnStats, ManifestSnapshot, ScalarStats, SectionWalkHold, add_sum_arrays,
+            hll::HllSketch, list::ScalarValueCounts, term_index::postings_of, warm_section_groups,
+            warm_section_groups_blocking,
         },
         query::{
             SuperfileHit,
@@ -178,7 +180,7 @@ use crate::{
                 memos_from_plan_locations_except, plan_locations_for,
             },
             group_counts::GroupCounts,
-            nan_bounds::without_nan_blind_bounds,
+            nan_bounds::{float_columns, without_nan_blind_bounds},
             prune::{PruneLeaf, select_superfiles},
             range_counts::{RangeBucket, RangeCounts},
             read_ahead::{ReadAhead, ScanReadAhead},
@@ -342,11 +344,6 @@ fn register_scan_file(
 /// Work out what a scan needs from `parquet_meta`, the page-indexed footer of `reader`'s file:
 /// rows per row group, where the row groups end, data pages per column and bytes per column part.
 fn scan_shape(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> ScanShape {
-    let row_counts = parquet_meta
-        .row_groups()
-        .iter()
-        .map(|row_group| row_group.num_rows() as u32)
-        .collect();
     let mut pages: HashMap<String, u64> = HashMap::new();
     if let Some(offsets) = parquet_meta.offset_index() {
         let leaves = parquet_meta.file_metadata().schema_descr();
@@ -359,12 +356,20 @@ fn scan_shape(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> ScanS
         }
     }
     ScanShape {
-        row_counts,
+        row_counts: row_counts(parquet_meta),
         rows_end: rows_end(reader, parquet_meta),
         pages,
         leaf_bytes: leaf_bytes(parquet_meta),
         footer_bytes: parquet_meta.memory_size() as u64,
     }
+}
+
+/// Rows per row group of the file `meta` describes.
+fn row_counts(meta: &ParquetMetaData) -> Arc<[u32]> {
+    meta.row_groups()
+        .iter()
+        .map(|row_group| row_group.num_rows() as u32)
+        .collect()
 }
 
 /// Bytes of each column part of `meta` before compression, summed over its row groups.
@@ -402,11 +407,26 @@ fn scan_footer_of(
     Ok(if !statistics {
         parquet_meta
     } else if entry.scalar_stats.is_unavailable() {
+        // Derived here, not kept on the reader: a group that could not be
+        // read gives no bounds.
         without_nan_blind_bounds(parquet_meta, bounds)?
     } else {
-        reader.scan_footer(parquet_meta, |indexed| {
-            without_nan_blind_bounds(indexed, bounds)
-        })?
+        reader.scan_footer(
+            parquet_meta,
+            |indexed| {
+                // Held for the derive, which reads every float column's bounds: past the group
+                // line no group is kept, and each read would decode the part's groups again.
+                let _held = match &entry.scalar_stats {
+                    ScalarStats::Section { section, .. } => {
+                        Some(section.hold_groups_of(&float_columns(&indexed)))
+                    }
+                    _ => None,
+                };
+                without_nan_blind_bounds(indexed, bounds)
+            },
+            // A group read while deriving that failed: the same.
+            || !entry.scalar_stats.is_unavailable(),
+        )?
     })
 }
 
@@ -508,6 +528,30 @@ fn rows_end(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> Option<
     Some(end)
 }
 
+/// What a scan's planning did with one file that survived pruning.
+enum PlanningOpen {
+    /// Opened and held to the statement end, with the rows its exact conjuncts select when they
+    /// were read as it opened.
+    Held(Arc<PreparedScanFile>, Option<EarlyRows>),
+    /// Left to the scan to open when it reaches it. The row selection that skips its deleted
+    /// rows is made at planning.
+    Left {
+        /// The tier of planning's open of the file, when planning opened it.
+        opened: Option<OpenTier>,
+        /// What skipping its deleted rows needs, when it has some.
+        deletes: Option<LeftDeletes>,
+    },
+}
+
+/// What the row selection that skips a left file's deleted rows needs, read once at planning, so
+/// the selection the scan gets is over the deletes planning saw.
+struct LeftDeletes {
+    /// Rows per row group, from the file's footer.
+    row_counts: Arc<[u32]>,
+    /// The file's deleted rows.
+    tombstones: Arc<RoaringBitmap>,
+}
+
 /// Concurrent first-open coalescing for one immutable superfile.
 type PreparedScanCell = Arc<OnceCell<Arc<PreparedScanFile>>>;
 
@@ -528,32 +572,12 @@ struct PreparedFiles {
 }
 
 impl PreparedFiles {
-    /// Count `prepared`, just prepared for `entry`, toward what the statement's planning holds.
-    /// Not a file mapped whole from local disk: its reader stays cached, footer and all, whether a
-    /// statement holds it or not, so leaving later files to the scan for its sake frees nothing.
-    /// Every other file counts, cached or streamed uncached, as the statement keeps its footer.
-    fn count_planned(
-        &self,
-        cache: Option<&Arc<DiskCacheStore>>,
-        entry: &SuperfileEntry,
-        prepared: &PreparedScanFile,
-    ) {
-        self.planned_bytes.fetch_add(
-            Self::planned_bytes_of(cache, entry, prepared),
-            atomic::Ordering::AcqRel,
-        );
-    }
-
-    /// What `count_planned` counts for `prepared`, opened for `entry`.
-    fn planned_bytes_of(
-        cache: Option<&Arc<DiskCacheStore>>,
-        entry: &SuperfileEntry,
-        prepared: &PreparedScanFile,
-    ) -> u64 {
-        match cache.is_some_and(|cache| cache.holds_mapped(&entry.uri, &prepared.reader)) {
-            true => 0,
-            false => prepared.metadata_bytes(),
-        }
+    /// Count `prepared`, just prepared, toward what the statement's planning holds: every file
+    /// counts, mapped from disk, cached or streamed uncached, as the statement keeps its footer
+    /// and the cache can let it go only once no statement holds it.
+    fn count_planned(&self, prepared: &PreparedScanFile) {
+        self.planned_bytes
+            .fetch_add(prepared.metadata_bytes(), atomic::Ordering::AcqRel);
     }
 }
 
@@ -1099,17 +1123,69 @@ impl SupertableProvider {
     }
 
     /// Whether a plain scan may open `entry` itself when it reaches it: no provider of the
-    /// statement prepared it yet, the manifest records its size, and it has no deleted rows (a
-    /// file with some needs its row counts at planning, for its row selection).
-    fn left_to_scan(&self, entry: &SuperfileEntry, now: Instant) -> DfResult<bool> {
+    /// statement prepared it yet, and the manifest records its size. A file with deleted rows may
+    /// be left too: planning reads its row group sizes for the row selection that skips them (see
+    /// `left_file`), and holds nothing of it.
+    fn left_to_scan(&self, entry: &SuperfileEntry) -> bool {
         let prepared = self
             .prepared_scan_files
             .files
             .get(&entry.superfile_id)
             .is_some_and(|cell| cell.initialized());
-        Ok(!prepared
-            && entry.subsection_offsets.is_some()
-            && self.deleted_rows(entry.superfile_id, now)?.is_empty())
+        !prepared && entry.subsection_offsets.is_some()
+    }
+
+    /// `entry`'s file left to its scan by planning, opened only when it has deleted rows: the row
+    /// selection that skips them (`build_access_plan`) is made at planning and needs the file's
+    /// rows per row group, from the footer its reader parses at open, without the page index. The
+    /// open is a [`ReadIntent::Stream`] one, as the scan's own open of the file is, so it starts no
+    /// download of the whole file. A reader already in memory is read on this task; any other
+    /// opens on a task of its own, as `prepared_scan_file` opens one, so the footers of many files
+    /// decode in parallel.
+    ///
+    /// The reader is let go once read, so the cache drops it with the other files no query holds
+    /// once it keeps more than its cap of them. Its footer is not charged to the heap budget: the
+    /// budget counts a reader once, at its first charge, so charging this footer would leave
+    /// uncounted the page index the scan's open of the same reader loads.
+    async fn left_file(&self, entry: &Arc<SuperfileEntry>, now: Instant) -> DfResult<PlanningOpen> {
+        let tombstones = self.deleted_rows(entry.superfile_id, now)?;
+        if tombstones.is_empty() {
+            return Ok(PlanningOpen::Left {
+                opened: None,
+                deletes: None,
+            });
+        }
+        let resident = superfile_reader_in_memory(
+            &self.store,
+            self.disk_cache.as_ref(),
+            self.manifest.options.storage.as_ref(),
+            &entry.uri,
+            &entry.storage_path(),
+            ReadIntent::Stream,
+        );
+        let (counts, tier) = match resident {
+            Some((reader, tier)) => (row_counts(&reader.parquet_metadata()), tier),
+            None => {
+                let open = self.reader_opening(Arc::clone(entry), ReadIntent::Stream);
+                SpawnedTask::spawn(
+                    async move {
+                        let (reader, tier) = open.await?;
+                        Ok::<_, DataFusionError>((row_counts(&reader.parquet_metadata()), tier))
+                    }
+                    .in_current_span(),
+                )
+                .join_unwind()
+                .await
+                .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??
+            }
+        };
+        Ok(PlanningOpen::Left {
+            opened: Some(tier),
+            deletes: Some(LeftDeletes {
+                row_counts: counts,
+                tombstones,
+            }),
+        })
     }
 
     /// The opens of `files` this provider's scan leaves to its partitions, at most
@@ -1216,9 +1292,10 @@ impl SupertableProvider {
                 let stored = self.manifest.stored_schema();
                 let data_type = stored.field_with_name(column).ok()?.data_type();
                 // The counts are the heaviest statistics a section holds;
-                // the sum reads them in place, so they are read and decoded
-                // off the runtime's queue first, as a scan's are.
-                load_section_groups_blocking(entries, &[id]);
+                // the sum reads them in place a part at a time, so they are
+                // read and decoded off the runtime's queue first, as a
+                // scan's are.
+                warm_section_groups_blocking(entries, &[id]);
                 self.value_count_carry
                     .sum(id, data_type, entries)
                     .map(Arc::new)
@@ -1949,9 +2026,12 @@ impl SupertableProvider {
         self.manifest
             .complete_flat_superfiles()
             .is_some_and(|files| {
-                files
-                    .iter()
-                    .all(|entry| range_covers(entry, field, &data_type, lo, hi))
+                // A part's statistics groups at a time (see `SectionWalkHold`).
+                let mut walk = SectionWalkHold::default();
+                files.iter().all(|entry| {
+                    walk.enter(entry, &[field]);
+                    range_covers(entry, field, &data_type, lo, hi)
+                })
             })
     }
 
@@ -2716,10 +2796,12 @@ impl SupertableProvider {
             .take(self.manifest.options.superfiles_in_flight.max(1))
             .map(|entry| {
                 let id = entry.superfile_id;
-                let open =
-                    SpawnedTask::spawn(self.reader_opening(Arc::clone(entry)).in_current_span());
+                let open = SpawnedTask::spawn(
+                    self.reader_opening(Arc::clone(entry), self.open_intent)
+                        .in_current_span(),
+                );
                 async move {
-                    let reader = open
+                    let (reader, _) = open
                         .await
                         .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
                     Ok::<_, DataFusionError>((id, reader))
@@ -2767,10 +2849,33 @@ impl SupertableProvider {
         batch_size: usize,
         in_rows: bool,
     ) -> DfResult<(Arc<SuperfileReader>, Selected)> {
-        let reader = match plan.opened.get(&entry.superfile_id) {
-            Some(reader) => Arc::clone(reader),
-            None => self.scan_reader(entry).await?,
-        };
+        let reader = self.plan_reader(plan, entry).await?;
+        self.selection_in(plan, entry, reader, batch_size, in_rows)
+            .await
+    }
+
+    /// `entry`'s reader for `plan`: the one it opened while the term index was read, or one
+    /// opened now.
+    async fn plan_reader(
+        &self,
+        plan: &ExactPlan,
+        entry: &Arc<SuperfileEntry>,
+    ) -> DfResult<Arc<SuperfileReader>> {
+        match plan.opened.get(&entry.superfile_id) {
+            Some(reader) => Ok(Arc::clone(reader)),
+            None => self.scan_reader(entry).await,
+        }
+    }
+
+    /// [`Self::exact_file_selection`] with `entry`'s reader already open.
+    async fn selection_in(
+        &self,
+        plan: &ExactPlan,
+        entry: &Arc<SuperfileEntry>,
+        reader: Arc<SuperfileReader>,
+        batch_size: usize,
+        in_rows: bool,
+    ) -> DfResult<(Arc<SuperfileReader>, Selected)> {
         let tombstones = self.deleted_rows(entry.superfile_id, plan.now)?;
         let space = match !in_rows
             && reader.has_doc_map()
@@ -2813,19 +2918,23 @@ impl SupertableProvider {
     /// Parquet read, so no footer page index either.
     async fn exact_count(&self, filters: &[Expr], batch_size: usize) -> DfResult<u64> {
         let per_file = self
-            .exact_counts_by_file(filters, batch_size, &HashSet::new())
+            .exact_counts_by_file(filters, batch_size, &HashSet::new(), &NoRowsWork)
             .await?;
         Ok(per_file.into_iter().map(|file| file.count).sum())
     }
 
     /// [`Self::exact_count`] of each superfile that may hold rows of the selection, by id; for
-    /// those `in_rows` names, with the selection's live rows there and the file's reader.
-    pub(crate) async fn exact_counts_by_file(
+    /// those `in_rows` names, `work` done on the file's reader beside its selection
+    /// ([`RowsWork::beside`]) and then on the selection's live rows ([`RowsWork::finish`]). Each
+    /// file is pruned and opened once, its work runs within its own task, `superfiles_in_flight`
+    /// files at a time, and only what `finish` makes of a file is kept, not its rows.
+    pub(crate) async fn exact_counts_by_file<W: RowsWork>(
         &self,
         filters: &[Expr],
         batch_size: usize,
         in_rows: &HashSet<Uuid>,
-    ) -> DfResult<Vec<FileCount>> {
+        work: &W,
+    ) -> DfResult<Vec<FileCount<W::Out>>> {
         let plan = self.exact_plan(filters, "a count").await?;
         let in_flight = self.manifest.options.superfiles_in_flight;
         try_join_bounded(
@@ -2833,14 +2942,30 @@ impl SupertableProvider {
                 let plan = &plan;
                 async move {
                     let rows_wanted = in_rows.contains(&entry.superfile_id);
-                    let (reader, selected) = self
-                        .exact_file_selection(plan, &entry, batch_size, rows_wanted)
-                        .await?;
+                    let reader = self.plan_reader(plan, &entry).await?;
+                    if !rows_wanted {
+                        let (_, selected) = self
+                            .selection_in(plan, &entry, reader, batch_size, false)
+                            .await?;
+                        return Ok::<_, DataFusionError>(FileCount {
+                            superfile: entry.superfile_id,
+                            count: selected.len(),
+                            out: None,
+                        });
+                    }
+                    let (selection, beside) = tokio::try_join!(
+                        self.selection_in(plan, &entry, Arc::clone(&reader), batch_size, true),
+                        work.beside(&entry, &reader),
+                    )?;
+                    let (reader, selected) = selection;
                     let count = selected.len();
-                    Ok::<_, DataFusionError>(FileCount {
+                    let out = work
+                        .finish(&entry, &reader, selected.into_rows(), beside)
+                        .await?;
+                    Ok(FileCount {
                         superfile: entry.superfile_id,
                         count,
-                        rows: rows_wanted.then(|| (reader, selected.into_rows())),
+                        out: Some(out),
                     })
                 }
             }),
@@ -3880,7 +4005,7 @@ impl SupertableProvider {
                                 &prepared.footer,
                                 || prepared.shape.footer_bytes,
                             );
-                            prepared_files.count_planned(disk_cache.as_ref(), &entry, prepared);
+                            prepared_files.count_planned(prepared);
                         })
                     })
                     .await?;
@@ -3915,7 +4040,7 @@ impl SupertableProvider {
                                 &prepared.footer,
                                 || prepared.shape.footer_bytes,
                             );
-                            prepared_files.count_planned(disk_cache.as_ref(), &entry, prepared);
+                            prepared_files.count_planned(prepared);
                         })
                     })
                     .await?;
@@ -3932,19 +4057,26 @@ impl SupertableProvider {
     /// indexes, kept by the same cache, so a later `prepared_scan_file` of the file finds it rather
     /// than opening the file again. A file whose manifest entry carries its open batch opens with
     /// no read.
-    async fn scan_reader(&self, entry: &Arc<SuperfileEntry>) -> DfResult<Arc<SuperfileReader>> {
-        self.reader_opening(Arc::clone(entry)).await
+    pub(crate) async fn scan_reader(
+        &self,
+        entry: &Arc<SuperfileEntry>,
+    ) -> DfResult<Arc<SuperfileReader>> {
+        let (reader, _) = self
+            .reader_opening(Arc::clone(entry), self.open_intent)
+            .await?;
+        Ok(reader)
     }
 
-    /// [`Self::scan_reader`] as a future that owns what it needs, for a task of its own.
-    pub(crate) fn reader_opening(
+    /// `entry`'s reader opened with `open_intent`, with the tier it came from, as a future that
+    /// owns what it needs, for a task of its own.
+    fn reader_opening(
         &self,
         entry: Arc<SuperfileEntry>,
-    ) -> impl Future<Output = DfResult<Arc<SuperfileReader>>> + Send + 'static {
+        open_intent: ReadIntent,
+    ) -> impl Future<Output = DfResult<(Arc<SuperfileReader>, OpenTier)>> + Send + 'static {
         let store = Arc::clone(&self.store);
         let disk_cache = self.disk_cache.clone();
         let storage = self.manifest.options.storage.clone();
-        let open_intent = self.open_intent;
         async move {
             let resident = superfile_reader_in_memory(
                 &store,
@@ -3954,8 +4086,8 @@ impl SupertableProvider {
                 &entry.storage_path(),
                 open_intent,
             );
-            let (reader, _) = match resident {
-                Some(resident) => resident,
+            match resident {
+                Some(resident) => Ok(resident),
                 None => {
                     open_tiered(
                         &store,
@@ -3964,10 +4096,9 @@ impl SupertableProvider {
                         &entry,
                         open_intent,
                     )
-                    .await?
+                    .await
                 }
-            };
-            Ok(reader)
+            }
         }
     }
 
@@ -4054,8 +4185,7 @@ impl SupertableProvider {
         let prepared = cell
             .get_or_init(|| async {
                 register_scan_file(&self.scan_store, &self.scan_footers, &opened);
-                self.prepared_scan_files
-                    .count_planned(self.disk_cache.as_ref(), entry, &opened);
+                self.prepared_scan_files.count_planned(&opened);
                 Arc::new(opened)
             })
             .await;
@@ -4136,16 +4266,55 @@ impl SupertableProvider {
             }
         };
         let id_column = self.manifest.options.id_column.as_str();
-        let column_statistics = self
+        // The columns whose statistics are folded across the superfiles.
+        // Every statistic is value-derived, so each is only true while it
+        // describes the type the table reads the column as today. After a
+        // retype the recorded bounds are the old type's and do not survive
+        // the cast (a string column holding "7" and "10" records min "10",
+        // max "7"), and a sum or null count is no better. Report nothing
+        // rather than something false; the scan derives the answer from the
+        // data, and compaction re-derives the statistics in the new type
+        // when it rewrites the file.
+        let folded: Vec<Option<FieldId>> = self
             .schema
             .fields()
             .iter()
             .map(|field| {
                 let name = field.name().as_str();
-                if !wanted(name) {
-                    return ColumnStatistics::new_unknown();
+                if !wanted(name) || name == id_column {
+                    return None;
                 }
-                if name == id_column {
+                let column = self.manifest.field_id(name)?;
+                let guard = ColumnTypeGuard::new(&self.manifest, column);
+                let stale = guard.aggregates_mix_types()
+                    || entries.iter().any(|entry| guard.stats_are_stale(entry));
+                (!stale).then_some(column)
+            })
+            .collect();
+        let columns: Vec<FieldId> = folded.iter().flatten().copied().collect();
+        let mut folds: Vec<ColumnFold> = folded.iter().map(|_| ColumnFold::default()).collect();
+        if !columns.is_empty() {
+            // Superfile by superfile, a part's statistics groups at a time:
+            // a wide table's groups over every part would not fit at once.
+            let mut walk = SectionWalkHold::default();
+            for entry in entries {
+                walk.enter(entry, &columns);
+                for (fold, column) in folds.iter_mut().zip(&folded) {
+                    if let Some(column) = column {
+                        fold.add(entry.scalar_stats.column(*column));
+                    }
+                }
+            }
+        }
+        let column_statistics = self
+            .schema
+            .fields()
+            .iter()
+            .zip(folds)
+            .zip(&folded)
+            .map(|((field, fold), column)| {
+                let name = field.name().as_str();
+                if wanted(name) && name == id_column {
                     // `_id` is engine-injected: non-null and unique by
                     // construction, range tracked in the manifest.
                     let mut stats = ColumnStatistics::new_unknown();
@@ -4158,46 +4327,30 @@ impl SupertableProvider {
                     return stats;
                 }
                 let mut stats = ColumnStatistics::new_unknown();
-                let Some(column) = self.manifest.field_id(name) else {
-                    return stats;
-                };
-                // Every statistic below is value-derived, so each is only
-                // true while it describes the type the table reads the
-                // column as today. After a retype the recorded bounds are
-                // the old type's and do not survive the cast — a string
-                // column holding "7" and "10" records min "10", max "7" —
-                // and a sum or null count is no better. Report nothing
-                // rather than something false; the scan derives the answer
-                // from the data, and compaction re-derives the statistics
-                // in the new type when it rewrites the file.
-                let guard = ColumnTypeGuard::new(&self.manifest, column);
-                if guard.aggregates_mix_types() || entries.iter().any(|e| guard.stats_are_stale(e))
-                {
+                if column.is_none() {
                     return stats;
                 }
-                // One read of the column's statistics per superfile; the
-                // four folds below share it.
-                let reads = read_column(entries, column);
+                let folded = fold.finish();
                 // A range covering the column type's whole domain is
-                // withheld rather than reported — see `spans_full_domain`.
-                if let Some((min, max)) = scalar_min_max(&reads)
+                // withheld rather than reported (see `spans_full_domain`).
+                if let Some((min, max)) = folded.min_max
                     && !spans_full_domain(&min, &max)
                 {
                     stats.min_value = wrap(min);
                     stats.max_value = wrap(max);
                 }
-                if let Some(nulls) = scalar_null_count(&reads) {
+                if let Some(nulls) = folded.null_count {
                     stats.null_count = if clean {
                         Precision::Exact(nulls as usize)
                     } else {
                         Precision::Inexact(nulls as usize)
                     };
                 }
-                if let Some(sum) = scalar_sum(&reads) {
+                if let Some(sum) = folded.sum {
                     stats.sum_value = wrap(sum);
                 }
-                if let Some(distinct) = scalar_distinct(&reads) {
-                    // A sketch estimate — never exact.
+                if let Some(distinct) = folded.distinct {
+                    // A sketch estimate, never exact.
                     stats.distinct_count = Precision::Inexact(distinct);
                 }
                 stats
@@ -4223,105 +4376,213 @@ fn id_min_max(entries: &[Arc<SuperfileEntry>]) -> Option<(ScalarValue, ScalarVal
     ))
 }
 
-/// One column's statistics across `entries`, read once per superfile:
-/// what the folds below share, so a column costs one read per superfile
-/// however many statistics the planner asks for. `None` where a
-/// superfile carries nothing for the column.
-pub(crate) fn read_column(
-    entries: &[Arc<SuperfileEntry>],
-    column: FieldId,
-) -> Vec<Option<ColumnStats<'_>>> {
+/// A fold across superfiles every one must contribute to: unknown once one
+/// cannot.
+#[derive(Default)]
+enum Every<T> {
+    /// No superfile yet.
+    #[default]
+    Nothing,
+    /// What every superfile so far contributed.
+    Folded(T),
+    /// A superfile had nothing to contribute, or the fold failed.
+    Unknown,
+}
+
+impl<T> Every<T> {
+    /// Fold in `part`, one superfile's, with `merge`; once unknown, `part`
+    /// is not taken.
+    fn add(&mut self, part: impl FnOnce() -> Option<T>, merge: impl FnOnce(T, T) -> Option<T>) {
+        let folded = match mem::replace(self, Self::Unknown) {
+            Self::Unknown => None,
+            Self::Nothing => part(),
+            Self::Folded(acc) => part().and_then(|part| merge(acc, part)),
+        };
+        *self = folded.map_or(Self::Unknown, Self::Folded);
+    }
+
+    /// What every superfile contributed, `None` with none or with one
+    /// that could not.
+    fn folded(self) -> Option<T> {
+        match self {
+            Self::Folded(folded) => Some(folded),
+            Self::Nothing | Self::Unknown => None,
+        }
+    }
+}
+
+/// One column's statistics folded across superfiles a superfile at a time,
+/// so a fold holds no superfile's statistics past its own turn.
+#[derive(Default)]
+struct ColumnFold {
+    min_max: Every<(ScalarValue, ScalarValue)>,
+    null_count: Every<u64>,
+    sum: Every<ArrayRef>,
+    distinct: DistinctFold,
+}
+
+/// A [`ColumnFold`]'s answers.
+struct FoldedColumn {
+    /// The column's range; `None` unless every superfile carries one with
+    /// no null bound.
+    min_max: Option<(ScalarValue, ScalarValue)>,
+    /// The total null count; `None` unless every superfile carries one.
+    null_count: Option<u64>,
+    /// The exact sum; `None` unless every superfile carries one and it does
+    /// not overflow.
+    sum: Option<ScalarValue>,
+    /// The distinct-count estimate (see [`DistinctFold`]).
+    distinct: Option<usize>,
+}
+
+impl ColumnFold {
+    /// Fold in one superfile's statistics of the column, `None` where it
+    /// carries none.
+    fn add(&mut self, stats: Option<ColumnStats<'_>>) {
+        let Some(stats) = stats else {
+            self.min_max = Every::Unknown;
+            self.null_count = Every::Unknown;
+            self.sum = Every::Unknown;
+            self.distinct.add(None);
+            return;
+        };
+        let bounds = || {
+            stats
+                .min_max_values()
+                .filter(|(min, max)| !min.is_null() && !max.is_null())
+        };
+        self.min_max.add(bounds, |(cur_min, cur_max), (min, max)| {
+            let min = match min.partial_cmp(&cur_min)? {
+                cmp::Ordering::Less => min,
+                _ => cur_min,
+            };
+            let max = match max.partial_cmp(&cur_max)? {
+                cmp::Ordering::Greater => max,
+                _ => cur_max,
+            };
+            Some((min, max))
+        });
+        self.null_count.add(|| stats.null_count(), u64::checked_add);
+        self.sum
+            .add(|| stats.sum(), |total, part| add_sum_arrays(&total, &part));
+        self.distinct.add(Some(&stats));
+    }
+
+    /// The folded statistics.
+    fn finish(self) -> FoldedColumn {
+        FoldedColumn {
+            min_max: self.min_max.folded(),
+            // No superfile has no nulls.
+            null_count: match self.null_count {
+                Every::Nothing => Some(0),
+                other => other.folded(),
+            },
+            sum: self
+                .sum
+                .folded()
+                .and_then(|sum| ScalarValue::try_from_array(&sum, 0).ok()),
+            distinct: self.distinct.finish(),
+        }
+    }
+}
+
+/// An HLL distinct-count estimate folded across superfiles one at a time;
+/// `None` unless every one carries a sketch, an exact value table (a column
+/// counted exactly carries no sketch; its table's values are sketched in
+/// its place, hashed as the column sketch hashes them) or no value at all.
+/// Sketch unions are exact, so the merged estimate has single-sketch
+/// accuracy. A column null throughout every superfile has no distinct
+/// value: zero, not unknown.
+#[derive(Default)]
+pub(crate) struct DistinctFold {
+    merged: Every<HllSketch>,
+    null_throughout: bool,
+}
+
+impl DistinctFold {
+    /// Fold in one superfile's statistics of the column, `None` where it
+    /// carries none.
+    pub(crate) fn add(&mut self, stats: Option<&ColumnStats<'_>>) {
+        let merge = |mut acc: HllSketch, sketch: HllSketch| {
+            acc.merge(&sketch);
+            Some(acc)
+        };
+        // Once unknown, no further sketch is taken: a value table's sketch
+        // is built and kept with its group.
+        if matches!(self.merged, Every::Unknown) {
+            return;
+        }
+        let Some(stats) = stats else {
+            self.merged = Every::Unknown;
+            return;
+        };
+        match stats.sketch() {
+            Some(bytes) => self.merged.add(|| HllSketch::from_bytes(bytes), merge),
+            None => match stats.values_sketch() {
+                Some(sketch) => self.merged.add(|| Some(sketch), merge),
+                // Null throughout the superfile: nothing to add to the
+                // estimate.
+                None if stats.all_null() => self.null_throughout = true,
+                None => self.merged = Every::Unknown,
+            },
+        }
+    }
+
+    /// The estimate.
+    pub(crate) fn finish(self) -> Option<usize> {
+        match self.merged {
+            Every::Folded(sketch) => Some(sketch.estimate().round() as usize),
+            Every::Nothing if self.null_throughout => Some(0),
+            Every::Nothing | Every::Unknown => None,
+        }
+    }
+}
+
+/// [`DistinctFold`] over one column's statistics, read for each superfile.
+#[cfg(test)]
+fn scalar_distinct(reads: &[Option<ColumnStats<'_>>]) -> Option<usize> {
+    let mut fold = DistinctFold::default();
+    for stats in reads {
+        fold.add(stats.as_ref());
+    }
+    fold.finish()
+}
+
+/// [`ColumnFold`] over one column's statistics, read for each superfile.
+#[cfg(test)]
+fn fold_reads(reads: &[Option<ColumnStats<'_>>]) -> FoldedColumn {
+    let mut fold = ColumnFold::default();
+    for stats in reads {
+        fold.add(stats.clone());
+    }
+    fold.finish()
+}
+
+/// The folded null count of `reads`.
+#[cfg(test)]
+fn scalar_null_count(reads: &[Option<ColumnStats<'_>>]) -> Option<u64> {
+    fold_reads(reads).null_count
+}
+
+/// The folded sum of `reads`.
+#[cfg(test)]
+fn scalar_sum(reads: &[Option<ColumnStats<'_>>]) -> Option<ScalarValue> {
+    fold_reads(reads).sum
+}
+
+/// The folded range of `reads`.
+#[cfg(test)]
+fn scalar_min_max(reads: &[Option<ColumnStats<'_>>]) -> Option<(ScalarValue, ScalarValue)> {
+    fold_reads(reads).min_max
+}
+
+/// One column's statistics across `entries`, one read per superfile.
+#[cfg(test)]
+fn read_column(entries: &[Arc<SuperfileEntry>], column: FieldId) -> Vec<Option<ColumnStats<'_>>> {
     entries
         .iter()
         .map(|entry| entry.scalar_stats.column(column))
         .collect()
-}
-
-/// Total null count across the superfiles read; `None` unless every one
-/// carries the stat (a missing side makes the total unknowable).
-fn scalar_null_count(reads: &[Option<ColumnStats<'_>>]) -> Option<u64> {
-    reads.iter().try_fold(0u64, |acc, stats| {
-        acc.checked_add(stats.as_ref()?.null_count()?)
-    })
-}
-
-/// Exact sum across the superfiles read; `None` unless every one carries
-/// it and the fold doesn't overflow.
-fn scalar_sum(reads: &[Option<ColumnStats<'_>>]) -> Option<ScalarValue> {
-    let mut acc: Option<ArrayRef> = None;
-    for stats in reads {
-        let part = stats.as_ref()?.sum()?;
-        acc = Some(match acc {
-            None => part,
-            Some(total) => add_sum_arrays(&total, &part)?,
-        });
-    }
-    ScalarValue::try_from_array(&acc?, 0).ok()
-}
-
-/// HLL distinct-count estimate across the superfiles read; `None` unless
-/// every one carries a sketch, an exact value table (a column counted
-/// exactly carries no sketch; its table's values are sketched in its
-/// place, hashed as the column sketch hashes them) or no value at all.
-/// Sketch unions are exact, so the merged estimate has single-sketch
-/// accuracy. A column null throughout every superfile has no distinct
-/// value: zero, not unknown.
-pub(crate) fn scalar_distinct(reads: &[Option<ColumnStats<'_>>]) -> Option<usize> {
-    let mut merged: Option<HllSketch> = None;
-    let mut null_throughout = false;
-    for stats in reads {
-        let stats = stats.as_ref()?;
-        let sketch = match stats.sketch() {
-            Some(bytes) => HllSketch::from_bytes(bytes)?,
-            None => match stats.values_sketch() {
-                Some(sketch) => sketch,
-                // Null throughout the superfile: nothing to add to the
-                // estimate.
-                None if stats.all_null() => {
-                    null_throughout = true;
-                    continue;
-                }
-                None => return None,
-            },
-        };
-        merged = Some(match merged {
-            None => sketch,
-            Some(mut acc) => {
-                acc.merge(&sketch);
-                acc
-            }
-        });
-    }
-    match merged {
-        Some(sketch) => Some(sketch.estimate().round() as usize),
-        None if null_throughout => Some(0),
-        None => None,
-    }
-}
-
-fn scalar_min_max(reads: &[Option<ColumnStats<'_>>]) -> Option<(ScalarValue, ScalarValue)> {
-    let mut acc: Option<(ScalarValue, ScalarValue)> = None;
-    for stats in reads {
-        let (min, max) = stats.as_ref()?.min_max_values()?;
-        if min.is_null() || max.is_null() {
-            return None;
-        }
-        acc = match acc {
-            None => Some((min, max)),
-            Some((cur_min, cur_max)) => {
-                let new_min = match min.partial_cmp(&cur_min)? {
-                    cmp::Ordering::Less => min,
-                    _ => cur_min,
-                };
-                let new_max = match max.partial_cmp(&cur_max)? {
-                    cmp::Ordering::Greater => max,
-                    _ => cur_max,
-                };
-                Some((new_min, new_max))
-            }
-        };
-    }
-    acc
 }
 
 /// Whether `[min, max]` covers the column type's entire domain, the one
@@ -4535,12 +4796,62 @@ fn walks_every_term(needle: &str) -> bool {
 /// The survivors of an exact scan and where its terms sit in them. See
 /// [`SupertableProvider::exact_plan`].
 /// One superfile's count of an exact selection ([`SupertableProvider::exact_counts_by_file`]).
-pub(crate) struct FileCount {
+pub(crate) struct FileCount<O = ()> {
     pub(crate) superfile: Uuid,
     /// The selection's live rows in the file.
     pub(crate) count: u64,
-    /// Those rows and the file's reader, when asked for.
-    pub(crate) rows: Option<(Arc<SuperfileReader>, RoaringBitmap)>,
+    /// What the caller's [`RowsWork`] made of those rows, when it asked for them.
+    pub(crate) out: Option<O>,
+}
+
+/// Work a count from the index does on the files whose rows its caller wants
+/// ([`SupertableProvider::exact_counts_by_file`]): first beside the file's selection, on its
+/// reader, then on the selection's live rows.
+pub(crate) trait RowsWork: Sync {
+    /// What [`Self::beside`] reads.
+    type Beside: Send;
+    /// What [`Self::finish`] makes of a file.
+    type Out: Send;
+    /// Run on `entry`'s `reader` while its selection is read.
+    fn beside(
+        &self,
+        entry: &Arc<SuperfileEntry>,
+        reader: &Arc<SuperfileReader>,
+    ) -> impl Future<Output = DfResult<Self::Beside>> + Send;
+    /// Run once the selection's live `rows` of `entry` are known, with what `beside` read.
+    fn finish(
+        &self,
+        entry: &Arc<SuperfileEntry>,
+        reader: &Arc<SuperfileReader>,
+        rows: RoaringBitmap,
+        beside: Self::Beside,
+    ) -> impl Future<Output = DfResult<Self::Out>> + Send;
+}
+
+/// The [`RowsWork`] of a count that wants no file's rows.
+pub(crate) struct NoRowsWork;
+
+impl RowsWork for NoRowsWork {
+    type Beside = ();
+    type Out = ();
+
+    async fn beside(
+        &self,
+        _entry: &Arc<SuperfileEntry>,
+        _reader: &Arc<SuperfileReader>,
+    ) -> DfResult<()> {
+        Ok(())
+    }
+
+    async fn finish(
+        &self,
+        _entry: &Arc<SuperfileEntry>,
+        _reader: &Arc<SuperfileReader>,
+        _rows: RoaringBitmap,
+        _beside: (),
+    ) -> DfResult<()> {
+        Ok(())
+    }
 }
 
 struct ExactPlan {
@@ -5192,8 +5503,10 @@ impl TableProvider for SupertableProvider {
         self.prefetch_tombstones(&survivor_entries, now).await;
 
         // The projected columns' statistics, read and decoded off the
-        // runtime, before the scan node's statistics read them in place
-        // below. No projection reads every column.
+        // runtime and kept while memory allows, before the scan node's
+        // statistics read them in place below a part at a time. Nothing is
+        // held: past the group line the reads below decode as they go. No
+        // projection reads every column.
         let statistics_columns: Vec<FieldId> = match projection {
             Some(indices) => indices
                 .iter()
@@ -5207,7 +5520,7 @@ impl TableProvider for SupertableProvider {
                 .filter_map(|field| self.manifest.field_id(field.name()))
                 .collect(),
         };
-        load_section_groups(&survivor_entries, &statistics_columns).await;
+        warm_section_groups(&survivor_entries, &statistics_columns).await;
 
         // A counting scan reads no row where a range index counts it (see
         // `range_count_exec`).
@@ -5322,9 +5635,11 @@ impl TableProvider for SupertableProvider {
         // of tens of thousands of files, holding every footer to the statement end is more than
         // the process has. Plain means planning needs no reader from the files it leaves: no
         // index lookup, dictionary walk, exact check, kept columns or range index, which work out
-        // row selections and row group ends from every file's reader below. The first file is
-        // always opened here: a scan under a `LIMIT` or a top-k decides its row filter from the
-        // column sizes of the files planning opened.
+        // row selections and row group ends from every file's reader below. Of a file with deleted
+        // rows it leaves, planning reads only its row group sizes, for the row selection that
+        // skips them, and lets its reader go. The first file is always opened here: a scan under a
+        // `LIMIT` or a top-k decides its row filter from the column sizes of the files planning
+        // opened.
         let planning_share = (self.read_rows.is_none()
             && top_k_rows.is_none()
             && self.manifest.options.decoded_columns.is_none()
@@ -5408,7 +5723,7 @@ impl TableProvider for SupertableProvider {
         let early_exact_rows = &early_exact_rows;
         let reserved_bytes = &atomic::AtomicU64::new(0);
         let held_before = |pending: u64| planned_bytes.load(atomic::Ordering::Acquire) + pending;
-        let opened: Vec<Option<(Arc<PreparedScanFile>, Option<EarlyRows>)>> = try_join_bounded(
+        let opened: Vec<PlanningOpen> = try_join_bounded(
             survivor_entries
                 .iter()
                 .cloned()
@@ -5416,7 +5731,10 @@ impl TableProvider for SupertableProvider {
                 .map(|(place, entry)| async move {
                     let Some(share) = planning_share.filter(|_| place > 0) else {
                         if early_exact.is_none() {
-                            return Ok(Some((self.prepared_scan_file(entry).await?, None)));
+                            return Ok(PlanningOpen::Held(
+                                self.prepared_scan_file(entry).await?,
+                                None,
+                            ));
                         }
                         // Opened once, before the two reads that share it: two
                         // opens at once would each fetch what the manifest does not
@@ -5426,24 +5744,38 @@ impl TableProvider for SupertableProvider {
                             self.prepared_scan_file(Arc::clone(&entry)),
                             early_exact_rows(entry, reader),
                         )?;
-                        return Ok(Some((prepared, rows)));
+                        return Ok(PlanningOpen::Held(prepared, rows));
                     };
-                    if !self.left_to_scan(&entry, now)? {
-                        return Ok(Some((self.prepared_scan_file(entry).await?, None)));
+                    if !self.left_to_scan(&entry) {
+                        return Ok(PlanningOpen::Held(
+                            self.prepared_scan_file(entry).await?,
+                            None,
+                        ));
                     }
                     if held_before(reserved_bytes.load(atomic::Ordering::Acquire)) >= share {
-                        return Ok(None);
+                        return self.left_file(&entry, now).await;
                     }
                     let opened = self.opened_scan_file(Arc::clone(&entry)).await?;
-                    let bytes =
-                        PreparedFiles::planned_bytes_of(self.disk_cache.as_ref(), &entry, &opened);
+                    let bytes = opened.metadata_bytes();
                     let pending = reserved_bytes.fetch_add(bytes, atomic::Ordering::AcqRel);
                     let prepared = match held_before(pending) < share {
-                        true => Some((self.planned_scan_file(&entry, opened).await, None)),
-                        false => None,
+                        true => Ok(PlanningOpen::Held(
+                            self.planned_scan_file(&entry, opened).await,
+                            None,
+                        )),
+                        false => self
+                            .deleted_rows(entry.superfile_id, now)
+                            .map(|tombstones| PlanningOpen::Left {
+                                opened: Some(opened.tier),
+                                deletes: (!tombstones.is_empty()).then(|| LeftDeletes {
+                                    row_counts: Arc::clone(&opened.shape.row_counts),
+                                    tombstones,
+                                }),
+                            }),
                     };
+                    // Released before an error returns, so a failed read of deletes holds nothing.
                     reserved_bytes.fetch_sub(bytes, atomic::Ordering::AcqRel);
-                    Ok::<_, DataFusionError>(prepared)
+                    Ok::<_, DataFusionError>(prepared?)
                 }),
             in_flight,
         )
@@ -5453,16 +5785,33 @@ impl TableProvider for SupertableProvider {
         // is `none` and would drop the counts, so skip the pass too.
         if cfg!(feature = "detailed-tracing") {
             let tiers = OpenTierCounts::default();
-            for (file, _) in opened.iter().flatten() {
-                tiers.add(file.tier);
+            for open in &opened {
+                match open {
+                    PlanningOpen::Held(file, _) => tiers.add(file.tier),
+                    PlanningOpen::Left {
+                        opened: Some(tier), ..
+                    } => tiers.add(*tier),
+                    PlanningOpen::Left { opened: None, .. } => {}
+                }
             }
             tiers.record_on(&open_span);
         }
-        // In survivor order, whether the scan opens the file. The passes below work on the files
-        // planning opened; the file list and the statistics cover every survivor.
-        let scan_opens: Vec<bool> = opened.iter().map(Option::is_none).collect();
-        let (prepared_files, early_rows): (Vec<Arc<PreparedScanFile>>, Vec<Option<EarlyRows>>) =
-            opened.into_iter().flatten().unzip();
+        // In survivor order, `Some` when the scan opens the file, with what skips its deleted rows
+        // when it has some. The passes below work on the files planning opened; the file list and
+        // the statistics cover every survivor.
+        let mut scan_opens: Vec<Option<Option<LeftDeletes>>> = Vec::with_capacity(opened.len());
+        let mut prepared_files: Vec<Arc<PreparedScanFile>> = Vec::new();
+        let mut early_rows: Vec<Option<EarlyRows>> = Vec::new();
+        for open in opened {
+            match open {
+                PlanningOpen::Held(file, rows) => {
+                    scan_opens.push(None);
+                    prepared_files.push(file);
+                    early_rows.push(rows);
+                }
+                PlanningOpen::Left { deletes, .. } => scan_opens.push(Some(deletes)),
+            }
+        }
         let deferred = scan_opens.len() - prepared_files.len();
         open_span.record("deferred", deferred);
         trace::end(open_span);
@@ -5471,7 +5820,7 @@ impl TableProvider for SupertableProvider {
             all_survivors
                 .iter()
                 .zip(&scan_opens)
-                .filter(|(_, scan_opens)| !**scan_opens)
+                .filter(|(_, scan_opens)| scan_opens.is_none())
                 .map(|(entry, _)| Arc::clone(entry))
                 .collect()
         });
@@ -5749,15 +6098,23 @@ impl TableProvider for SupertableProvider {
         let mut deferred_files: HashMap<ObjPath, Arc<SuperfileEntry>> = HashMap::new();
         let mut planned = superfiles.iter();
         for (entry, scan_opens) in all_survivors.iter().zip(&scan_opens) {
-            // A file the scan opens is handed whole, sized from the manifest.
-            if *scan_opens {
+            // A file the scan opens is handed whole, sized from the manifest, with the row
+            // selection that skips its deleted rows when it has some.
+            if let Some(deletes) = scan_opens {
                 let Some(offsets) = entry.subsection_offsets.as_ref() else {
                     return Err(DataFusionError::Internal(
                         "a scan was left a file whose size the manifest does not record".into(),
                     ));
                 };
                 let path = ObjPath::from(entry.storage_path());
-                files.push(PartitionedFile::new(path.to_string(), offsets.total_size));
+                let mut file = PartitionedFile::new(path.to_string(), offsets.total_size);
+                if let Some(deletes) = deletes
+                    && let Some(plan) =
+                        build_access_plan(&deletes.row_counts, &None, &deletes.tombstones)
+                {
+                    file = file.with_extension(plan);
+                }
+                files.push(file);
                 deferred_files.insert(path, Arc::clone(entry));
                 continue;
             }
@@ -6234,8 +6591,11 @@ impl DeferredOpens {
             resident,
         )
         .await?;
+        // Derived in the slot too: a derive decodes the part's float groups, so the slot caps the
+        // derives at once as it does the reads.
+        let footer = scan_footer_of(entry, &reader, Arc::clone(&indexed), self.statistics);
         drop(open_slot);
-        let footer = scan_footer_of(entry, &reader, Arc::clone(&indexed), self.statistics)?;
+        let footer = footer?;
         charge_footer(self.disk_cache.as_ref(), entry, &reader, &footer, || {
             indexed.memory_size() as u64
         });
@@ -7388,7 +7748,8 @@ pub(crate) mod tests {
             reader_cache::disk::{
                 HeapBudget,
                 test_support::{
-                    PROMOTE_TIMEOUT, cache_buffered, lazy_entries, reclaimable_lazy_entries,
+                    PROMOTE_TIMEOUT, RecordingStorage, cache_buffered, lazy_entries,
+                    reclaimable_lazy_entries,
                 },
             },
             schema::change::{FieldPatch, SchemaPatch},
@@ -8670,9 +9031,14 @@ pub(crate) mod tests {
         w.commit().expect("commit the delete");
         let all = |_: &str| true;
         assert_eq!(
-            provider.statistics_for(&entries, &all).num_rows,
+            provider_of(&st).statistics_for(&entries, &all).num_rows,
             Precision::Exact(2),
-            "a fresh read sees the delete"
+            "a read of the table after the delete sees it"
+        );
+        assert_eq!(
+            provider.statistics_for(&entries, &all).num_rows,
+            Precision::Exact(3),
+            "a read of the snapshot before the delete does not"
         );
         assert_eq!(
             residual.statistics_for(&entries, &all).num_rows,
@@ -8684,8 +9050,9 @@ pub(crate) mod tests {
     /// Under [`SupertableProvider::reading_tombstones_once`] a superfile's
     /// deleted rows are those its first read found, for every provider
     /// derived from it: a delete committed later in the call is not seen, so
-    /// the counts one call makes agree with each other. A plain provider
-    /// asks the cache each time and sees it.
+    /// the counts one call makes agree with each other. A provider reads
+    /// deletes as of its own snapshot, so one made before the delete never
+    /// sees it, and one made after does.
     #[test]
     fn a_call_reading_tombstones_once_sees_one_set_of_deletes() {
         let dir = TempDir::new().expect("tempdir");
@@ -8708,7 +9075,21 @@ pub(crate) mod tests {
         w.delete(col("title").eq(lit("bravo"))).expect("delete");
         w.commit().expect("commit the delete");
         let now = Instant::now();
-        assert_eq!(provider.deleted_rows(id, now).expect("plain read").len(), 1);
+        assert!(
+            provider
+                .deleted_rows(id, now)
+                .expect("plain read")
+                .is_empty(),
+            "the snapshot before the delete"
+        );
+        assert_eq!(
+            provider_of(&st)
+                .deleted_rows(id, now)
+                .expect("read after the delete")
+                .len(),
+            1,
+            "a snapshot after the delete"
+        );
         assert!(
             once.deleted_rows(id, now).expect("second read").is_empty(),
             "a later read in the call takes the first read's rows"
@@ -10732,9 +11113,24 @@ pub(crate) mod tests {
             reader.sql_schemas().scan().clone(),
             &reader,
         ));
+        let (ctx, titles) = titles_from(table, Arc::clone(&provider), &[], sql).await;
+        (provider, ctx, titles)
+    }
+
+    /// Run `sql` over `table` through `provider`, after the session `settings`. Returns the session
+    /// holding the statement open and the sorted `title`s it returned.
+    async fn titles_from(
+        table: &Supertable,
+        provider: Arc<SupertableProvider>,
+        settings: &[&str],
+        sql: &str,
+    ) -> (SessionContext, Vec<String>) {
         let ctx =
             sql_session_context(&table.options().connection_memory_budget, None).expect("ctx");
-        ctx.register_table(TABLE_NAME, Arc::clone(&provider) as Arc<dyn TableProvider>)
+        for setting in settings {
+            ctx.sql(setting).await.expect("setting");
+        }
+        ctx.register_table(TABLE_NAME, provider as Arc<dyn TableProvider>)
             .expect("register");
         let batches = ctx
             .sql(sql)
@@ -10756,7 +11152,7 @@ pub(crate) mod tests {
             })
             .collect();
         titles.sort();
-        (provider, ctx, titles)
+        (ctx, titles)
     }
 
     /// Every title [`table_charged_to`] writes, sorted.
@@ -11206,6 +11602,32 @@ pub(crate) mod tests {
     /// The test table's options with `title` recording positions, so a phrase reads them.
     fn positioned_title_options() -> SupertableOptions {
         title_supertable_options(FtsConfig::new("title").positions(true))
+    }
+
+    /// A table over a local directory keeps no ranges: the page cache already keeps its reads.
+    #[test]
+    fn a_table_over_a_local_directory_keeps_no_ranges() {
+        // One file of alpha/beta titles; a handle over storage that reports the local paths of
+        // its files, as a local directory does, and logs its reads; a count asked twice:
+        //  - the second asking reads the file's postings again.
+        // This test pins that only readers over an object store keep their ranges.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage = alpha_beta_storage(&storage_dir, default_supertable_options);
+        let slow = SlowStorage::wrap_local(Arc::clone(&storage), Duration::ZERO);
+        let table = Supertable::open(
+            default_supertable_options()
+                .with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>),
+        )
+        .expect("open");
+        let reader = table.reader().expect("reader");
+        let sql = "SELECT count(*) FROM supertable WHERE text_match(title, 'beta')";
+        reader.query_sql(sql).expect("sql");
+        let read_before = slow.reads_of(SUPERFILE_PATH_FRAGMENT);
+        reader.query_sql(sql).expect("sql");
+        assert!(
+            slow.reads_of(SUPERFILE_PATH_FRAGMENT) > read_before,
+            "asked again over a local directory, the count reads its postings again"
+        );
     }
 
     /// A query asked again on a table over storage with no disk cache reads none of the postings
@@ -12150,16 +12572,19 @@ pub(crate) mod tests {
     /// Files in the table the mixed-deletes test reads, two rows each.
     const MIXED_DELETE_FILES: usize = 3;
 
-    /// A file with deleted rows is opened in planning even past the share; the scan opens the rest.
+    /// Past its share, a plain scan leaves files with deleted rows to the scan as it does the rest,
+    /// and their deleted rows stay out of the answer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_plain_scan_past_its_share_still_opens_files_with_deleted_rows_in_planning() {
+    async fn a_plain_scan_past_its_share_leaves_files_with_deleted_rows_to_the_scan() {
         // Three files of two rows; one row deleted from the second file; a planning share of
         // nothing. A plain scan:
-        //  - planning opens the first file, and the second for its deleted row (its row selection
-        //    needs row counts);
-        //  - the scan opens the third;
-        //  - the answer leaves out the deleted row.
-        // This test pins that deletes in some files send only those files to planning.
+        //  - planning opens the first file only;
+        //  - the scan opens the second and third, the second with the row selection planning made
+        //    from its row group sizes;
+        //  - the answer leaves out the deleted row;
+        //  - planning's open of the second file for its row group sizes starts no download of it.
+        // This test pins that deletes hold no file in planning: on a table where most files have
+        // some, planning would hold every footer, past what the process has.
         let storage_dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
@@ -12180,10 +12605,10 @@ pub(crate) mod tests {
             writer.commit().expect("commit the delete");
         }
         let budget = HeapBudget::with_budget(Some(NO_PLANNING_SHARE_BUDGET));
-        let (_cache_dir, _cache, table) = opened_charged_to(options(), budget);
+        let (_cache_dir, cache, table) = opened_charged_to(options(), budget);
         budget.set_short_of_memory(false);
         let plain = format!("SELECT title FROM {TABLE_NAME}");
-        let (provider, _ctx, titles) = titles_of(&table, &plain).await;
+        let (provider, ctx, titles) = titles_of(&table, &plain).await;
         assert_eq!(
             titles,
             ["a0", "a1", "a2", "b0", "b2"],
@@ -12191,8 +12616,344 @@ pub(crate) mod tests {
         );
         assert_eq!(
             provider.prepared_scan_files.files.len(),
+            1,
+            "planning opened the first file only"
+        );
+        // A download waits while a statement holds its file.
+        drop(ctx);
+        drop(provider);
+        cache
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("downloads settle");
+        assert_eq!(
+            lazy_entries(&cache),
+            MIXED_DELETE_FILES - 1,
+            "only the file planning held was downloaded"
+        );
+    }
+
+    /// A file whose open at planning pushes it past its share is left to the scan with the row
+    /// group sizes that open read, so its deleted rows stay out of the answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_opened_past_the_share_keeps_its_deleted_rows_out() {
+        // Three files of two rows, one row deleted from each, all opened at once, and a share one
+        // byte past the first file's metadata. Every open starts before any finishes, so each
+        // finds the share empty: the two whose metadata fits are held, and the third is left to
+        // the scan after its open.
+        // This test pins that a file left that way keeps the row selection that skips its
+        // deleted row.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let options = || {
+            default_supertable_options()
+                .with_storage(Arc::clone(&storage))
+                .with_superfiles_in_flight(MIXED_DELETE_FILES)
+        };
+        {
+            let table = Supertable::create(options()).expect("create");
+            let mut writer = table.writer().expect("writer");
+            for file in 0..MIXED_DELETE_FILES {
+                writer
+                    .append(&build_title_batch(&[
+                        &format!("a{file}"),
+                        &format!("b{file}"),
+                    ]))
+                    .expect("append");
+                writer.commit().expect("commit");
+            }
+            writer.delete(col("title").gt_eq(lit("b"))).expect("delete");
+            writer.commit().expect("commit the delete");
+        }
+        let first_bytes = {
+            let (_cache_dir, _cache, measured) =
+                opened_charged_to(options(), HeapBudget::with_budget(None));
+            let provider = provider_of(&measured);
+            let first = Arc::clone(&provider.manifest().superfiles[0]);
+            provider
+                .prepared_scan_file(first)
+                .await
+                .expect("prepare")
+                .metadata_bytes()
+        };
+        let budget = HeapBudget::with_budget(Some((first_bytes + 1) * BUDGET_PER_PLANNING_SHARE));
+        let (_cache_dir, _cache, table) = opened_charged_to(options(), budget);
+        budget.set_short_of_memory(false);
+        let plain = format!("SELECT title FROM {TABLE_NAME}");
+        let (provider, _ctx, titles) = titles_of(&table, &plain).await;
+        assert_eq!(
+            provider.prepared_scan_files.files.len(),
             2,
-            "planning opened the first file and the one with a delete"
+            "planning held two files and left the third after opening it"
+        );
+        assert_eq!(titles, ["a0", "a1", "a2"], "every deleted row is left out");
+    }
+
+    /// A file left to the scan skips its deleted rows in every row group, for any statement over
+    /// it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_left_to_the_scan_skip_deleted_rows_in_every_row_group() {
+        // Three files of two rows per row group, a planning share of nothing, and three
+        // statements over them.
+        //  - the first file, which planning holds, has no deletes;
+        //  - the second has three row groups, with a row deleted from the second and the third;
+        //  - the third has every row deleted.
+        // This test pins that the row selection of a file the scan opens covers each of its row
+        // groups, and that a count and an aggregate see the rows a plain scan does.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let options = || {
+            let mut options = default_supertable_options().with_storage(Arc::clone(&storage));
+            options.row_group_size = Some(2);
+            options
+        };
+        {
+            let table = Supertable::create(options()).expect("create");
+            let mut writer = table.writer().expect("writer");
+            for file in [
+                &["a0", "b0"][..],
+                &["a1", "b1", "c1", "d1", "e1", "f1"],
+                &["a2", "b2"],
+            ] {
+                writer.append(&build_title_batch(file)).expect("append");
+                writer.commit().expect("commit");
+            }
+            let deleted = ["c1", "f1", "a2", "b2"].map(lit).to_vec();
+            writer
+                .delete(col("title").in_list(deleted, false))
+                .expect("delete");
+            writer.commit().expect("commit the delete");
+        }
+        let budget = HeapBudget::with_budget(Some(NO_PLANNING_SHARE_BUDGET));
+        let (_cache_dir, _cache, table) = opened_charged_to(options(), budget);
+        budget.set_short_of_memory(false);
+        let left = ["a0", "a1", "b0", "b1", "d1", "e1"];
+        let plain = format!("SELECT title FROM {TABLE_NAME}");
+        let (provider, _ctx, titles) = titles_of(&table, &plain).await;
+        assert_eq!(provider.prepared_scan_files.files.len(), 1);
+        assert_eq!(titles, left, "every deleted row is left out");
+        // A filter on no index, past the share too.
+        let filtered = format!("SELECT title FROM {TABLE_NAME} WHERE right(title, 1) = '1'");
+        let (provider, _ctx, titles) = titles_of(&table, &filtered).await;
+        assert_eq!(provider.prepared_scan_files.files.len(), 1);
+        assert_eq!(
+            titles,
+            ["a1", "b1", "d1", "e1"],
+            "the filter over the left rows"
+        );
+        let count = format!(
+            "SELECT arrow_cast(COUNT(*), 'LargeUtf8') FROM {TABLE_NAME} WHERE length(title) = 2"
+        );
+        assert_eq!(titles_of(&table, &count).await.2, ["6"], "the count");
+        let last = format!("SELECT MAX(title) FROM {TABLE_NAME}");
+        assert_eq!(titles_of(&table, &last).await.2, ["e1"], "the last title");
+        // Each file split into ranges across partitions, each range keeping the row selection.
+        let reader = table.reader().expect("reader");
+        let split = [
+            "SET datafusion.execution.target_partitions = 4",
+            "SET datafusion.optimizer.repartition_file_min_size = 1",
+        ];
+        let provider = Arc::new(SupertableProvider::new(
+            reader.sql_schemas().scan().clone(),
+            &reader,
+        ));
+        assert_eq!(
+            titles_from(&table, provider, &split, &plain).await.1,
+            left,
+            "split across partitions"
+        );
+        // With deletes read once per statement, as a count over ranges reads them.
+        let once = Arc::new(
+            SupertableProvider::new(reader.sql_schemas().scan().clone(), &reader)
+                .reading_tombstones_once(),
+        );
+        assert_eq!(
+            titles_from(&table, once, &[], &plain).await.1,
+            left,
+            "deletes read once"
+        );
+    }
+
+    /// Planning opens a file it leaves to the scan only when the file has deleted rows, and then
+    /// keeps its row group sizes and deletes, and the tier of the open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_left_file_is_opened_only_for_its_deletes() {
+        // Two files of two rows, a row deleted from the second.
+        // This test pins what `left_file` returns for each.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let options = || default_supertable_options().with_storage(Arc::clone(&storage));
+        {
+            let table = Supertable::create(options()).expect("create");
+            let mut writer = table.writer().expect("writer");
+            for file in [["a0", "b0"], ["a1", "b1"]] {
+                writer.append(&build_title_batch(&file)).expect("append");
+                writer.commit().expect("commit");
+            }
+            writer.delete(col("title").eq(lit("b1"))).expect("delete");
+            writer.commit().expect("commit the delete");
+        }
+        let (_cache_dir, _cache, table) =
+            opened_charged_to(options(), HeapBudget::with_budget(None));
+        let provider = provider_of(&table);
+        let now = Instant::now();
+        let mut kept = 0;
+        for entry in &provider.manifest().superfiles {
+            let deleted = provider
+                .deleted_rows(entry.superfile_id, now)
+                .expect("deletes");
+            match provider.left_file(entry, now).await.expect("left") {
+                PlanningOpen::Left {
+                    opened: None,
+                    deletes: None,
+                } => assert!(deleted.is_empty(), "a file with deletes is opened"),
+                PlanningOpen::Left {
+                    opened: Some(_),
+                    deletes: Some(deletes),
+                } => {
+                    assert_eq!(&*deletes.row_counts, [2], "its row group sizes");
+                    assert_eq!(deletes.tombstones, deleted, "its deletes");
+                    kept += 1;
+                }
+                _ => panic!("a left file is opened, and tallied, exactly when it has deletes"),
+            }
+        }
+        assert_eq!(kept, 1, "one file has deletes");
+    }
+
+    /// Three files of two rows, a row deleted from each, read through storage that records each
+    /// ranged read.
+    fn table_of_left_files() -> (TempDir, TempDir, Arc<RecordingStorage>, Supertable) {
+        let storage_dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let recording = RecordingStorage::over(local);
+        let storage: Arc<dyn StorageProvider> = recording.clone();
+        let options = || default_supertable_options().with_storage(Arc::clone(&storage));
+        {
+            let table = Supertable::create(options()).expect("create");
+            let mut writer = table.writer().expect("writer");
+            for file in 0..MIXED_DELETE_FILES {
+                writer
+                    .append(&build_title_batch(&[
+                        &format!("a{file}"),
+                        &format!("b{file}"),
+                    ]))
+                    .expect("append");
+                writer.commit().expect("commit");
+            }
+            writer.delete(col("title").gt_eq(lit("b"))).expect("delete");
+            writer.commit().expect("commit the delete");
+        }
+        let (cache_dir, _cache, table) =
+            opened_charged_to(options(), HeapBudget::with_budget(None));
+        (storage_dir, cache_dir, recording, table)
+    }
+
+    /// `entry` as a manifest that does not carry the file's open bytes records it, so opening the
+    /// file reads them from storage.
+    fn without_open_bytes(entry: &SuperfileEntry) -> Arc<SuperfileEntry> {
+        let mut entry = entry.clone();
+        if let Some(offsets) = entry.subsection_offsets.as_mut() {
+            offsets.open_blob.clear();
+        }
+        Arc::new(entry)
+    }
+
+    /// Planning's open of a left file reads nothing from storage when the manifest carries the
+    /// file's open bytes, and only those bytes when it does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_left_file_reads_from_storage_only_what_the_manifest_lacks() {
+        // Two files with a deleted row each: one opened as the manifest records it, the other as a
+        // manifest without its open bytes records it.
+        // This test pins the requests a left file costs planning: none, or its open ranges.
+        let (_storage_dir, _cache_dir, recording, table) = table_of_left_files();
+        let provider = provider_of(&table);
+        let now = Instant::now();
+        let entries = provider.manifest().superfiles.clone();
+        let reads_of =
+            |entry: &SuperfileEntry, from| recording.ranges_of_since(&entry.storage_path(), from);
+        let from = recording.n_ranges();
+        provider.left_file(&entries[0], now).await.expect("left");
+        assert!(
+            reads_of(&entries[0], from).is_empty(),
+            "the manifest's open bytes serve the open"
+        );
+        let bare = without_open_bytes(&entries[1]);
+        let offsets = bare.subsection_offsets.as_ref().expect("offsets");
+        let open_ranges = 1 + offsets.fts_open_ranges.len() + offsets.vec_open_ranges.len();
+        let from = recording.n_ranges();
+        provider.left_file(&bare, now).await.expect("left");
+        assert_eq!(
+            reads_of(&bare, from).len(),
+            open_ranges,
+            "the open reads its tail and its open ranges, once each"
+        );
+    }
+
+    /// A left file whose open fails fails planning, rather than leaving its deleted rows in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_left_file_whose_open_fails_fails_planning() {
+        // A file with a deleted row whose object is gone, opened as a manifest without its open
+        // bytes records it, so the open has to read the object.
+        let (_storage_dir, _cache_dir, recording, table) = table_of_left_files();
+        let provider = provider_of(&table);
+        let bare = without_open_bytes(&provider.manifest().superfiles[0]);
+        recording
+            .delete(&bare.storage_path())
+            .await
+            .expect("remove the object");
+        assert!(
+            provider.left_file(&bare, Instant::now()).await.is_err(),
+            "the failed open is an error"
+        );
+    }
+
+    /// A statement dropped while planning opens a left file stops that open: nothing of the file
+    /// is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_left_file_open_stops_with_its_statement() {
+        // A file with a deleted row opened as a manifest without its open bytes records it, its
+        // first read held until the open is dropped, and then let go.
+        // This test pins that the open runs only while planning waits for it: run on, it would
+        // keep the file's reader.
+        let (_storage_dir, _cache_dir, recording, table) = table_of_left_files();
+        let provider = provider_of(&table);
+        let bare = without_open_bytes(&provider.manifest().superfiles[0]);
+        let now = Instant::now();
+        provider
+            .deleted_rows(bare.superfile_id, now)
+            .expect("deletes read first, so the held read is the open's");
+        recording.pause_next_read();
+        {
+            let open = provider.left_file(&bare, now);
+            tokio::pin!(open);
+            let paused = async {
+                while !recording.is_paused() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                _ = &mut open => panic!("the open waits on its held read"),
+                () = paused => {}
+            }
+        }
+        recording.resume();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let resident = superfile_reader_in_memory(
+            &provider.store,
+            provider.disk_cache.as_ref(),
+            provider.manifest.options.storage.as_ref(),
+            &bare.uri,
+            &bare.storage_path(),
+            ReadIntent::Stream,
+        );
+        assert!(
+            resident.is_none(),
+            "the dropped open kept the file's reader"
         );
     }
 
@@ -12205,29 +12966,22 @@ pub(crate) mod tests {
         //  - once prepared, it is not: the scan would open it a second time;
         //  - a file from an older writer, with no size in the manifest, is not: the scan is handed
         //    each file it opens with its size.
-        // This test pins the two checks the deleted-rows test does not reach.
+        // This test pins the two checks that keep a file in planning past its share.
         let (_storage, _cache_dir, _cache, table, _) =
             table_charged_to(HeapBudget::with_budget(None));
         let provider = provider_of(&table);
-        let now = Instant::now();
         let first = Arc::clone(&provider.manifest().superfiles[0]);
-        assert!(provider.left_to_scan(&first, now).expect("check"));
+        assert!(provider.left_to_scan(&first));
         provider
             .prepared_scan_file(Arc::clone(&first))
             .await
             .expect("prepare");
-        assert!(
-            !provider.left_to_scan(&first, now).expect("check"),
-            "prepared"
-        );
+        assert!(!provider.left_to_scan(&first), "prepared");
         let no_size = SuperfileEntry {
             subsection_offsets: None,
             ..provider.manifest().superfiles[1].as_ref().clone()
         };
-        assert!(
-            !provider.left_to_scan(&no_size, now).expect("check"),
-            "size unknown"
-        );
+        assert!(!provider.left_to_scan(&no_size), "size unknown");
     }
 
     /// A table that keeps decoded columns opens every file in planning, whatever its share.
@@ -12278,14 +13032,17 @@ pub(crate) mod tests {
         );
     }
 
-    /// A file already on disk whole costs planning nothing, so it does not count toward the share.
+    /// A file already on disk whole counts toward the share as any other does: the cache lets its
+    /// reader go once no statement holds it, so a statement holding it keeps its footer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn files_already_on_disk_whole_do_not_count_toward_the_planning_share() {
-        // Three files, a share one byte past the first file's metadata.
+    async fn files_already_on_disk_whole_count_toward_the_planning_share() {
+        // Three files, a share one byte past the first file's metadata, one open at a time.
         //  - an index statement opens all three in planning, and their downloads land;
-        //  - a plain scan then prepares all three: mapped whole, none counts.
-        // Counted, the second file would fill the share and the scan would open the third.
-        // This test pins that mapped files stay out of the count.
+        //  - a plain scan then prepares the first two, the second filling the share, and leaves
+        //    the third to its scan;
+        //  - the answer has every row.
+        // This test pins that mapped files count: uncounted, planning would hold every footer of
+        // a table whose files all fit the disk.
         let (_storage, _cache_dir, _cache, measured, storage) =
             table_charged_to(HeapBudget::with_budget(None));
         let provider = provider_of(&measured);
@@ -12311,7 +13068,11 @@ pub(crate) mod tests {
         let plain = format!("SELECT title FROM {TABLE_NAME}");
         let (provider, _ctx, titles) = titles_of(&table, &plain).await;
         assert_eq!(titles, budget_test_titles());
-        assert_eq!(provider.prepared_scan_files.files.len(), BUDGET_TEST_FILES);
+        assert_eq!(
+            provider.prepared_scan_files.files.len(),
+            BUDGET_TEST_FILES - 1,
+            "the scan opened the third"
+        );
     }
 
     /// Short of memory, a long scan lets go of the files it finished as it opens later ones, not
@@ -12473,16 +13234,19 @@ pub(crate) mod tests {
         assert_eq!(charged, parsed_bytes(&prepared), "the parsed footer alone");
     }
 
-    /// A file mapped whole from local disk is not counted at its scan: this budget never drops it.
+    /// A file mapped whole from local disk is counted at its scan: memory pressure can let its
+    /// metadata go, keeping its copy on disk.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_file_mapped_whole_is_not_counted_at_its_scan() {
+    async fn a_file_mapped_whole_is_counted_at_its_scan() {
         // Three files loaded whole, so mapped from local disk, then one scan that finds them.
-        // This test pins that only files that can leave count against the budget.
+        // This test pins that the files that can leave count against the budget, mapped ones
+        // included.
         let budget = HeapBudget::with_budget(None);
         let (_storage, _cache_dir, cache, table, storage) = table_charged_to(budget);
         let reader = table.reader().expect("reader");
+        let mut files = Vec::new();
         for entry in &reader.manifest().superfiles {
-            cache
+            let file = cache
                 .reader_synchronous_with_storage(
                     &entry.uri,
                     &entry.storage_path(),
@@ -12490,9 +13254,15 @@ pub(crate) mod tests {
                 )
                 .await
                 .expect("load whole");
+            files.push(file);
         }
+        assert_eq!(budget.charged(), 0, "nothing counted before SQL");
         let _done = scan_all(statement_over(&table, &reader)).await;
-        assert_eq!(budget.charged(), 0, "nothing counted");
+        let footers: u64 = files
+            .iter()
+            .map(|file| file.parquet_metadata().memory_size() as u64)
+            .sum();
+        assert_eq!(budget.charged(), footers, "counted at the scan");
     }
 
     /// A file held whole in memory, found resident by its first scan, is counted then: it can leave.
@@ -12769,7 +13539,7 @@ pub(crate) mod tests {
 
         // Its block writes done first, so its end's pass keeps only files still downloading:
         // their reservations cover the downloads, and once they land the files are mapped whole,
-        // which is not counted.
+        // in entries no statement has counted yet.
         cache.block_jobs_settled().await;
         drop(ctx);
         assert_eq!(
@@ -13023,5 +13793,262 @@ pub(crate) mod tests {
             "SELECT seq FROM supertable WHERE text_match(title, 'even') LIMIT 100",
         );
         assert!(even.iter().all(|s| s % 2 == 0), "{even:?}");
+    }
+
+    /// Commits of the keyword table, a file each.
+    const KEYWORD_FILES: usize = 3;
+    /// Rows in each file of the keyword table.
+    const KEYWORD_FILE_ROWS: usize = 12;
+    /// The keyword column's values, a row each in turn, but for [`KEYWORD_ASKED_ROW`].
+    const KEYWORD_VALUES: [&str; 3] = ["info", "warn", "error"];
+    /// The value the keyword equality asks for: rare, so that without the column's value counts
+    /// the equality is answered exactly from the postings ([`POSTINGS_MAX_ROW_SHARE`]).
+    const KEYWORD_ASKED: &str = "rare";
+    /// The one row holding [`KEYWORD_ASKED`].
+    const KEYWORD_ASKED_ROW: i64 = 7;
+
+    /// The keyword table's options over `storage`: `kw` a keyword column.
+    fn keyword_options(storage: Arc<dyn StorageProvider>) -> SupertableOptions {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("kw", DataType::LargeUtf8, false),
+        ]));
+        SupertableOptions::new(
+            schema,
+            vec![FtsConfig::new("kw").analyzer(Analyzer::Keyword)],
+            vec![],
+        )
+        .expect("options")
+        .with_storage(storage)
+    }
+
+    /// Write the keyword table to `storage`, a part per file, and return the `n` of the rows
+    /// whose `kw` is [`KEYWORD_ASKED`], in order.
+    fn write_keyword_table(storage: &Arc<dyn StorageProvider>) -> Vec<i64> {
+        let table = Supertable::create(keyword_options(Arc::clone(storage))).expect("create");
+        let schema = table.schema();
+        let mut expected = Vec::new();
+        for file in 0..KEYWORD_FILES {
+            let first = (file * KEYWORD_FILE_ROWS) as i64;
+            let rows: Vec<i64> = (first..first + KEYWORD_FILE_ROWS as i64).collect();
+            let values: Vec<&str> = rows
+                .iter()
+                .map(|&n| match n {
+                    KEYWORD_ASKED_ROW => KEYWORD_ASKED,
+                    n => KEYWORD_VALUES[n as usize % KEYWORD_VALUES.len()],
+                })
+                .collect();
+            expected.extend(
+                rows.iter()
+                    .zip(&values)
+                    .filter(|&(_, &value)| value == KEYWORD_ASKED)
+                    .map(|(&n, _)| n),
+            );
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(rows)),
+                    Arc::new(LargeStringArray::from(values)),
+                ],
+            )
+            .expect("batch");
+            let mut writer = table.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        }
+        expected
+    }
+
+    /// The pushdown and the scan judge a keyword equality alike when its value counts cannot be
+    /// read at the pushdown and can again by the scan. Whether the equality is exact turns on
+    /// those counts: if the scan judged it apart, the pushdown would drop the filter as exact
+    /// while the scan leaves it to a filter that is not there. The provider keeps the pushdown's
+    /// answer, so the scan reuses it rather than read the counts again.
+    #[test]
+    fn pushdown_and_scan_agree_on_a_keyword_equality_whose_counts_read_failed() {
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let expected = write_keyword_table(&local);
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let table = Supertable::open(keyword_options(
+            Arc::clone(&faults) as Arc<dyn StorageProvider>
+        ))
+        .expect("open");
+        let rt = query_runtime();
+        let provider = provider_of(&table);
+        let entries = rt
+            .block_on(provider.manifest().get_all_superfiles_loaded())
+            .expect("entries");
+        let filter = col("kw").eq(lit(KEYWORD_ASKED));
+
+        // Pushed down while no statistics group reads.
+        faults.fail(FaultOp::Get, MANIFEST_SUMMARIES_DIR, usize::MAX);
+        faults.fail(FaultOp::GetRange, MANIFEST_SUMMARIES_DIR, usize::MAX);
+        let pushed = rt
+            .block_on(async { provider.supports_filters_pushdown(&[&filter]) })
+            .expect("pushdown");
+        assert!(faults.fired() > 0, "the counts' read failed");
+        assert!(
+            provider.scalar_value_counts.contains_key("kw"),
+            "the pushdown's answer is kept for the scan"
+        );
+        // Scanned once they read again, as after the retry wait.
+        faults.clear();
+        assert!(
+            entries.iter().all(|entry| entry.scalar_stats.readable()),
+            "storage serves them again"
+        );
+        let ctx = SessionContext::new();
+        let n = provider.schema().index_of("n").expect("n");
+        let mut got: Vec<i64> = rt.block_on(async {
+            let plan = provider
+                .scan(&ctx.state(), Some(&vec![n]), from_ref(&filter), None)
+                .await
+                .expect("scan");
+            // What the pushdown left inexact, the plan filters above the scan.
+            let rows = collect(plan, ctx.task_ctx()).await.expect("rows");
+            let exact = matches!(pushed[0], TableProviderFilterPushDown::Exact);
+            rows.iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("n")
+                        .values()
+                        .to_vec()
+                })
+                .filter(|n| exact || expected.contains(n))
+                .collect()
+        });
+        got.sort_unstable();
+        assert_eq!(got, expected, "pushdown {:?}", pushed[0]);
+        assert!(
+            provider
+                .scalar_value_counts
+                .get("kw")
+                .is_some_and(|counts| counts.is_none()),
+            "the scan reused the pushdown's answer"
+        );
+        assert!(
+            matches!(pushed[0], TableProviderFilterPushDown::Exact),
+            "a rare value with no counts is pushed down exact"
+        );
+    }
+
+    /// A scan footer derived while a statistics group read from storage failed is not kept on
+    /// the superfile's reader: once the group reads again, the next provider derives the footer
+    /// from the bounds and keeps that one, rather than share the footer derived without them.
+    #[test]
+    fn a_scan_footer_derived_over_an_unreadable_group_is_not_kept() {
+        let dir = TempDir::new().expect("tempdir");
+        drop(nan_table(&dir));
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let faults = FaultStorage::wrap(local);
+        let st = Supertable::open(nan_options(Arc::clone(&faults) as Arc<dyn StorageProvider>))
+            .expect("open");
+        let rt = query_runtime();
+        let nan_superfile = |provider: &SupertableProvider| {
+            provider
+                .manifest()
+                .superfiles
+                .iter()
+                .find(|entry| entry.n_docs == NAN_FILE_ROWS as u64)
+                .cloned()
+                .expect("the NaN superfile")
+        };
+        let failed = provider_of(&st);
+        let entry = nan_superfile(&failed);
+        assert!(!entry.scalar_stats.is_unavailable(), "nothing read yet");
+        faults.fail(FaultOp::GetRange, MANIFEST_SUMMARIES_DIR, usize::MAX);
+        faults.fail(FaultOp::Get, MANIFEST_SUMMARIES_DIR, usize::MAX);
+        let first = rt
+            .block_on(failed.prepared_scan_file(Arc::clone(&entry)))
+            .expect("prepare");
+        assert!(faults.fired() > 0, "the bounds' group read failed");
+        assert!(entry.scalar_stats.is_unavailable());
+        faults.clear();
+        assert!(entry.scalar_stats.readable(), "storage serves it again");
+
+        let second = rt
+            .block_on(provider_of(&st).prepared_scan_file(Arc::clone(&entry)))
+            .expect("prepare");
+        assert!(Arc::ptr_eq(&first.reader, &second.reader), "one reader");
+        assert!(
+            !Arc::ptr_eq(&first.footer, &second.footer),
+            "the footer derived without the bounds was kept"
+        );
+        let third = rt
+            .block_on(provider_of(&st).prepared_scan_file(entry))
+            .expect("prepare");
+        assert!(
+            Arc::ptr_eq(&second.footer, &third.footer),
+            "this one is kept"
+        );
+    }
+
+    /// Storage latency of the single-flight test's table: slow enough that every statement asks
+    /// while the first still reads.
+    const SLOW_READ: Duration = Duration::from_millis(20);
+    /// Statements per runtime worker the single-flight test runs at once.
+    const STATEMENTS_PER_WORKER: usize = 2;
+    /// Longest those statements may take, all together.
+    const STATEMENTS_FINISH_WITHIN: Duration = Duration::from_secs(30);
+
+    /// Twice as many cold statements as the runtime has workers ask at once for one keyword
+    /// column's value counts, over slow storage the handle reads its statistics from: one sum is
+    /// read while the rest wait for it, and the waits must not hold every worker the read needs.
+    /// All finish, with the same counts.
+    #[test]
+    fn concurrent_cold_value_counts_of_one_column_all_finish() {
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        write_keyword_table(&local);
+        let slow = SlowStorage::wrap(local, SLOW_READ);
+        let table =
+            Supertable::open(keyword_options(slow as Arc<dyn StorageProvider>)).expect("open");
+        let provider = provider_of(&table);
+        // Past the group line, so the warm-up keeps nothing and the sum reads each group from
+        // storage in place, while the others wait for it.
+        let budget = HeapBudget::with_budget(None);
+        budget.set_past_run_line(true);
+        let entries = query_runtime()
+            .block_on(provider.manifest().get_all_superfiles_loaded())
+            .expect("entries");
+        for section in entries
+            .iter()
+            .filter_map(|entry| entry.scalar_stats.section())
+        {
+            section.count_groups_against(budget);
+        }
+        let workers = thread::available_parallelism().map_or(1, |n| n.get());
+        let (sent, finished) = channel();
+        thread::spawn(move || {
+            let rt = runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let statements: Vec<_> = (0..STATEMENTS_PER_WORKER * workers)
+                .map(|_| {
+                    let provider = provider.share();
+                    rt.spawn(async move { provider.exact_value_counts("kw") })
+                })
+                .collect();
+            let _ = sent.send(rt.block_on(try_join_all(statements)).expect("a statement"));
+        });
+        let counts = finished
+            .recv_timeout(STATEMENTS_FINISH_WITHIN)
+            .expect("every statement finishes");
+        let first = counts[0].clone().expect("exact counts");
+        assert!(
+            counts
+                .iter()
+                .all(|c| c.as_ref().is_some_and(|c| c.entries() == first.entries())),
+            "every statement has the same counts"
+        );
     }
 }

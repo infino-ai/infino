@@ -413,16 +413,22 @@ pub struct CacheStats {
     pub metadata_bytes: u64,
 }
 
-/// A cache file found on disk at open but not opened yet. Its bytes already count against the budget.
+/// A cache file on disk that no entry holds: one found at open, a download no entry took, a copy
+/// the metadata budget let go, or a block file. Its bytes already count against the budget.
 #[derive(Debug, Clone, Copy)]
 struct UnindexedFile {
     size_bytes: u64,
     /// File mtime in microseconds since the unix epoch; eviction drops the oldest first. mtime and
     /// not atime: relatime/noatime mounts make atime undependable, and for a file no read has
     /// opened the two match anyway, so oldest-mtime is oldest-copy, the likeliest dead one. Reads
-    /// move a `.blocks` file's mtime to within a minute of the last read, and a release up to its
-    /// last use, so a restart ranks it the same, even after a crash.
+    /// move a `.blocks` file's mtime to within a minute of the last read, so a restart ranks it
+    /// the same, even after a crash. A copy the metadata budget let go records its last use here;
+    /// its file's mtime stays its download's.
     mtime_us: u64,
+    /// For a copy the metadata budget let go, its entry's last use on this store's clock: it was
+    /// in use, so eviction ranks it with the opened entries rather than first. `None` for every
+    /// other file.
+    released_us: Option<u64>,
 }
 
 /// Pulls superfile bytes through a [`StorageProvider`] and caches them locally as mmap-backed
@@ -541,8 +547,10 @@ mod sources;
 mod store_files;
 
 pub(crate) use budget::{Reservation, ScratchCharge, ScratchRoom};
-pub(crate) use fetch::{open_batch_inline, open_batch_overlay, skip_background_fill};
-pub(crate) use heap::{CachedSessions, HeapBudget, HeapReservation};
+pub(crate) use fetch::{
+    open_batch_inline, open_batch_overlay, skip_background_fill, vector_blob_range,
+};
+pub(crate) use heap::{CachedSessions, HeapBudget, HeapReservation, RunCharge};
 pub(crate) use live::{CachedAheadOfCommit, LiveSuperfiles};
 use live::{LiveSets, LiveTables};
 pub(crate) use scratch::RunScratch;
@@ -1122,7 +1130,7 @@ pub(crate) mod test_support {
     /// and no inode.
     pub(crate) const OLDER_BUILD_BLOCK_BYTES: [u64; 2] = [CACHE_BLOCK_BYTES, 512 * 1024];
 
-    /// Entries `store` holds lazily read, not mapped whole: the ones the metadata budget counts.
+    /// Entries `store` holds lazily read, not mapped whole.
     pub(crate) fn lazy_entries(store: &DiskCacheStore) -> usize {
         store
             .cached

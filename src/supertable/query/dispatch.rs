@@ -183,11 +183,11 @@ pub(crate) fn verify_superfile_vector_codecs(
 ///
 /// Compaction's Sq8 IVF merge reads each input's centroid/code subsection via
 /// `VectorReader::try_get_range_sync` and its id column via
-/// `SuperfileReader::record_batches` — both resolve straight off
+/// `SuperfileReader::record_batches_of` — both resolve straight off
 /// locally-present bytes, never async I/O. The lazy query reader returned by
 /// [`open_reader`] only exposes its bytes synchronously after a *background*
 /// mmap promotion, so a compaction that races that promotion sees a reader
-/// with no resident bytes (`record_batches` → `LazyReaderUnsupported`, and
+/// with no resident bytes (`record_batches_of` → `LazyReaderUnsupported`, and
 /// `try_get_range_sync` → `None`) and fails. An input on this host's disk is
 /// mapped where it lies, under the cache's `Load` checksum policy; any other
 /// goes through the disk cache, which mmap-promotes it first via

@@ -19,6 +19,7 @@ use std::{
     fmt::{Debug, Formatter, Result as FmtResult},
     mem,
     ops::Range,
+    path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicUsize, Ordering},
@@ -48,6 +49,9 @@ pub struct SlowStorage {
     /// Which reads are parked before they reach the inner provider: those of an object whose path
     /// contains this fragment (an empty one parks all), or none.
     held: watch::Sender<Option<String>>,
+    /// Whether it reports the inner provider's local paths, as a local directory does; by
+    /// default it reports none, as an object store does.
+    local_paths: bool,
 }
 
 impl SlowStorage {
@@ -61,7 +65,16 @@ impl SlowStorage {
             max_in_flight: AtomicUsize::new(0),
             read_log: Mutex::new(Vec::new()),
             held: watch::Sender::new(None),
+            local_paths: false,
         })
+    }
+
+    /// [`Self::wrap`], reporting `inner`'s local paths, so a table over it reads as one over a
+    /// local directory.
+    pub fn wrap_local(inner: Arc<dyn StorageProvider>, delay: Duration) -> Arc<Self> {
+        let mut slow = Arc::into_inner(Self::wrap(inner, delay)).expect("just made");
+        slow.local_paths = true;
+        Arc::new(slow)
     }
 
     /// Park reads, those in flight and those to come, until
@@ -257,6 +270,12 @@ impl Debug for SlowStorage {
 
 #[async_trait]
 impl StorageProvider for SlowStorage {
+    fn local_path(&self, uri: &str) -> Option<PathBuf> {
+        self.local_paths
+            .then(|| self.inner.local_path(uri))
+            .flatten()
+    }
+
     async fn head(&self, uri: &str) -> Result<ObjectMeta, StorageError> {
         self.inner.head(uri).await
     }

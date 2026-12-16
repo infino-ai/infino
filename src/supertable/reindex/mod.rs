@@ -727,7 +727,8 @@ impl Supertable {
                 Err(
                     CompactionError::SidecarConflict { .. }
                     | CompactionError::SidecarChangedUnderSeal { .. }
-                    | CompactionError::SealRetriesExhausted { .. },
+                    | CompactionError::SealRetriesExhausted { .. }
+                    | CompactionError::UnpublishedUpdate { .. },
                 ) => {
                     report.held_by_another_run += 1;
                     continue;

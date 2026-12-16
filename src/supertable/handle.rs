@@ -1094,9 +1094,10 @@ impl Supertable {
         &self,
         op_stats: Option<Arc<OpStatsCollector>>,
     ) -> SupertableReader {
+        let manifest = self.inner.manifest.load_full();
         SupertableReader {
-            manifest: self.inner.manifest.load_full(),
-            tombstone_cache: self.inner.tombstone_cache.clone(),
+            tombstone_cache: pinned_cache(self.inner.tombstone_cache.as_ref(), &manifest),
+            manifest,
             inner: Arc::clone(&self.inner),
             op_stats,
         }
@@ -2846,6 +2847,15 @@ fn build_tombstone_cache(
     )))
 }
 
+/// `cache` for a reader of `manifest`: its deletes are read as of that
+/// manifest (see [`SidecarCache::pinned_to`]).
+pub(crate) fn pinned_cache(
+    cache: Option<&Arc<SidecarCache>>,
+    manifest: &Arc<ManifestSnapshot>,
+) -> Option<Arc<SidecarCache>> {
+    cache.map(|c| Arc::new(c.pinned_to(Arc::clone(manifest))))
+}
+
 /// The tombstone-seq view of `manifest`, in the shape the sidecar
 /// cache validates against. An in-process-only manifest (no
 /// persisted list) has no sidecars, so its view is empty.
@@ -2955,6 +2965,7 @@ impl WeakReader {
     /// This handle over `manifest`, another snapshot of the same table.
     pub(crate) fn over(&self, manifest: Arc<ManifestSnapshot>) -> Self {
         Self {
+            tombstone_cache: pinned_cache(self.tombstone_cache.as_ref(), &manifest),
             manifest,
             ..self.clone()
         }
@@ -7463,6 +7474,7 @@ mod tests {
             drained_ranges: None,
             global_vector_index: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -7669,6 +7681,7 @@ mod tests {
             drained_ranges: None,
             global_vector_index: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -7752,6 +7765,7 @@ mod tests {
             drained_ranges: None,
             global_vector_index: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -7960,6 +7974,7 @@ mod tests {
             drained_ranges: None,
             global_vector_index: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,
@@ -8147,6 +8162,7 @@ mod tests {
             drained_ranges: None,
             global_vector_index: None,
             superseded_cells_additions: None,
+            tombstone_stamps: None,
             split_checks_additions: None,
             graph_ref: None,
             schema: None,

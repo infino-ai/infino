@@ -490,6 +490,42 @@ mod tests {
         Arc::new(SuperfileReader::open(minimal_superfile_bytes()).expect("open"))
     }
 
+    /// Bytes the kept-ranges tests keep for a file.
+    const KEPT_RANGE_TEST_BYTES: usize = 100;
+
+    /// Removing a file forgets the ranges its reader kept, and the table's ranges are charged to
+    /// the budget it attaches.
+    #[test]
+    fn a_removed_file_forgets_its_ranges_and_kept_ranges_charge_the_budget() {
+        let store = InMemoryReaderCache::new();
+        let budget = ConnectionMemoryBudget::with_limit(ROOMY_BUDGET_BYTES);
+        store.attach_memory_budget(&budget);
+        let (kept_file, other_file) = (fresh_uri(), fresh_uri());
+        store.keep_lazy(kept_file, reader(), true);
+        let readers_only = store.kept_lazy_bytes();
+        let used_before = budget.used();
+        let range = 0..KEPT_RANGE_TEST_BYTES;
+        let bytes = vec![1u8; KEPT_RANGE_TEST_BYTES];
+        for file in [kept_file, other_file] {
+            KeptRangesHandle::new(Arc::clone(&store.kept_ranges), file).insert(&range, &bytes);
+        }
+        let with_ranges = store.kept_lazy_bytes();
+        assert!(with_ranges > readers_only, "the ranges are counted");
+        assert_eq!(
+            budget.used() - used_before,
+            with_ranges - readers_only,
+            "and charged to the attached budget"
+        );
+        store.remove(&kept_file);
+        let other = KeptRangesHandle::new(Arc::clone(&store.kept_ranges), other_file);
+        let removed = KeptRangesHandle::new(Arc::clone(&store.kept_ranges), kept_file);
+        assert!(
+            removed.get(&range).is_none(),
+            "the removed file's range is forgotten"
+        );
+        assert!(other.get(&range).is_some(), "another file's range stays");
+    }
+
     /// Kept readers are weighed by what they hold and bounded by bytes:
     /// past the bound the least recently used goes, and a hit makes a
     /// reader the newest. The first reader kept for a superfile wins.
@@ -568,9 +604,11 @@ mod tests {
     fn load_a_scan_footer(reader: &SuperfileReader) -> usize {
         let before = reader.held_bytes();
         reader
-            .scan_footer(reader.parquet_metadata(), |footer| {
-                Ok::<_, ()>(Arc::new((*footer).clone()))
-            })
+            .scan_footer(
+                reader.parquet_metadata(),
+                |footer| Ok::<_, ()>(Arc::new((*footer).clone())),
+                || true,
+            )
             .expect("derived");
         let added = reader.held_bytes() - before;
         assert!(added > 0, "a scan footer of its own adds to what it holds");
