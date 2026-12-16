@@ -180,8 +180,9 @@ pub struct MemorySettings {
     /// Process-wide limit for SQL, in bytes of anonymous resident memory: a
     /// running statement is refused once the process passes it. Unset (the
     /// default) takes 90% of the process's cgroup memory limit, the lower of
-    /// `memory.high` and `memory.max` up its cgroup v2 hierarchy, and sets no
-    /// limit where there is none; `0` sets no limit; a positive value is the
+    /// `memory.high` and `memory.max` up its cgroup v2 hierarchy, or less under
+    /// 5 GiB, to leave 512 MiB free or a quarter of it, whichever is smaller.
+    /// It sets no limit where the cgroup has none; `0` sets no limit; a positive value is the
     /// limit. Read once per process.
     pub process_limit_bytes: Option<u64>,
     /// Bytes of decoded columns the SQL scan keeps across statements, for

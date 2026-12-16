@@ -50,7 +50,7 @@ use datafusion::{
     execution::{TaskContext, context::ExecutionProps},
     logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableType},
     physical_expr::{PhysicalExpr, create_physical_expr},
-    physical_plan::{ExecutionPlan, collect},
+    physical_plan::{ExecutionPlan, execute_stream},
     scalar::ScalarValue,
 };
 use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream};
@@ -83,8 +83,8 @@ use tracing::{Instrument, Span, warn};
 use crate::{
     error::{capped_column_list, closest_name},
     memory::{
-        ConnectionMemoryBudget, StatementMemory, kept_covers, let_go_since, metered,
-        over_process_limit, process_limit, process_limit_exceeded, process_over_limit,
+        ConnectionMemoryBudget, StatementMemory, collect_unless_stopped, kept_covers, let_go_since,
+        metered, over_process_limit, process_limit, process_limit_exceeded, process_over_limit,
         release_kept, stopped_lately, tolerance,
     },
     runtime_bridge::{run_on_pool, run_on_pool_unless_blocking},
@@ -375,7 +375,8 @@ pub(crate) async fn collect_plan_metered(
 ) -> DfResult<Vec<RecordBatch>> {
     let metered_plan: Arc<dyn ExecutionPlan> =
         Arc::new(MeteredExec::new(Arc::clone(plan), op_stats.clone()));
-    let batches = collect(metered_plan, metered(task_ctx)).await?;
+    let stream = execute_stream(metered_plan, metered(task_ctx))?;
+    let batches = collect_unless_stopped(stream).await?;
     // Harvesting the unwrapped plan and the wrapped one reach the same
     // leaves — the walk dedupes by node identity and sums childless nodes
     // only, and the meter delegates `execute` to this same tree.

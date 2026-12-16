@@ -622,8 +622,9 @@ memory:
   # room. The batches a plan streams between operators are not reserved against
   # the connection budget above; this is what bounds them. Unset (default)
   # takes 90% of the process's cgroup memory limit (the lower of memory.high
-  # and memory.max up its cgroup v2 hierarchy), and no limit where there is
-  # none. 0 sets no limit; a positive value is the limit.
+  # and memory.max up its cgroup v2 hierarchy), or less in a container under
+  # 5 GiB, to leave 512 MiB free or a quarter of it, whichever is smaller. No
+  # limit where the cgroup has none. 0 sets no limit; a positive value is the limit.
   # process_limit_bytes: 6442450944
 
   # Bytes of decoded columns the SQL scan keeps across statements, for the

@@ -13,7 +13,8 @@
 //!
 //! The limit is resolved once per process: `memory.process_limit_bytes` from
 //! config when it is set (`0` sets none), otherwise [`CGROUP_LIMIT_PERCENT`]
-//! of the process's cgroup memory limit — the lowest `memory.high` or
+//! of the process's cgroup memory limit, less where that leaves too little
+//! room ([`LEAST_ROOM`]) — the lowest `memory.high` or
 //! `memory.max` from its cgroup v2 directory up to the root
 //! (`runtime_metrics::rss::cgroup_memory_limit_bytes`). With neither, there
 //! is no limit.
@@ -92,6 +93,13 @@ const SAMPLER_THREAD_NAME: &str = "infino-rss-sampler";
 /// statement is refused.
 const CGROUP_LIMIT_PERCENT: u64 = 90;
 
+/// The least that is left. What a refused statement still takes before it stops is the batches its
+/// tasks are building, whatever the limit: up to 236 MiB was measured on 8 cores.
+const LEAST_ROOM: u64 = 512 << 20;
+
+/// The least room is never more than this fraction of the cgroup's limit.
+const LEAST_ROOM_DIVISOR: u64 = 4;
+
 /// Divisor turning a percent into a fraction.
 const PERCENT: u64 = 100;
 
@@ -147,14 +155,15 @@ fn configured_or_cgroup_limit() -> Option<u64> {
 }
 
 /// The SQL limit for a cgroup limit of `bytes`: [`CGROUP_LIMIT_PERCENT`] of
-/// it, exact across the whole range, and never 0, which would read as no
+/// it, or less where that leaves under [`LEAST_ROOM`]. Exact across the whole range, and never 0, which would read as no
 /// limit. The whole hundreds and the remainder are scaled apart: scaling all
 /// of `bytes` first would overflow near `u64::MAX`, and dividing first would
 /// round a limit under 100 bytes away.
 fn share_of_cgroup_limit(bytes: u64) -> u64 {
     let share =
         bytes / PERCENT * CGROUP_LIMIT_PERCENT + bytes % PERCENT * CGROUP_LIMIT_PERCENT / PERCENT;
-    share.max(1)
+    let room = LEAST_ROOM.min(bytes / LEAST_ROOM_DIVISOR);
+    share.min(bytes - room).max(1)
 }
 
 /// The shared sampler: the channel its readings go out on, and its thread, to
@@ -401,8 +410,9 @@ mod tests {
     const START_TAKES: Duration = Duration::from_millis(50);
     /// The worker unit's throttle (`memory.high`).
     const WORKER_HIGH: u64 = 7_516_192_768;
-    /// A limit that is not a whole number of hundreds, so the remainder counts.
-    const NOT_WHOLE_HUNDREDS: u64 = 199;
+    /// Cgroup limits the least room decides for: a small one, and the most it does.
+    const SMALL_CGROUP: u64 = 1 << 30;
+    const ROOM_DECIDES_UP_TO: u64 = 5 << 30;
     /// Anonymous memory the first and a later reading report.
     const FIRST_ANON: u64 = 1 << 30;
     const LATER_ANON: u64 = 2 << 30;
@@ -418,11 +428,20 @@ mod tests {
 
     #[test]
     fn the_sql_limit_is_ninety_percent_of_the_cgroups_and_never_rounds_to_none() {
-        for bytes in [WORKER_HIGH, NOT_WHOLE_HUNDREDS, u64::MAX - 1, u64::MAX] {
+        for bytes in [ROOM_DECIDES_UP_TO, WORKER_HIGH, u64::MAX - 1, u64::MAX] {
             assert_eq!(share_of_cgroup_limit(bytes), wide_share(bytes), "{bytes}");
         }
         // Below 100 bytes the exact share is 0, which would read as no limit.
         assert_eq!(share_of_cgroup_limit(1), 1);
+    }
+
+    #[test]
+    fn a_small_cgroup_keeps_room_for_what_is_in_flight() {
+        // What a refused statement still takes does not shrink with the cgroup.
+        let two_gib = 2 * SMALL_CGROUP;
+        assert_eq!(share_of_cgroup_limit(two_gib), two_gib - LEAST_ROOM);
+        // Never more than a quarter of it, so a small one still runs SQL.
+        assert_eq!(share_of_cgroup_limit(SMALL_CGROUP), SMALL_CGROUP / 4 * 3);
     }
 
     #[test]

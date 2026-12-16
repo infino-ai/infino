@@ -15,7 +15,7 @@ use std::{
     fs,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -32,7 +32,6 @@ use infino::{
 use tempfile::TempDir;
 
 const MIB: u64 = 1024 * 1024;
-/// `/proc/self/status` reports `RssAnon` in kB.
 const KIB: u64 = 1024;
 /// Rows of text, and bytes of text in each.
 const DOC_ROWS: usize = 4096;
@@ -43,7 +42,6 @@ const HEAVY_QUERY: &str = "SELECT b.name || a.body AS v FROM docs a CROSS JOIN d
 const LIGHT_QUERY: &str = "SELECT count(*) FROM docs a JOIN docs b ON a.name < b.name";
 /// A statement that reads almost nothing.
 const SMALL_QUERY: &str = "SELECT name FROM docs WHERE name = 'doc 7'";
-const POLL: Duration = Duration::from_millis(1);
 
 /// Held by each test for as long as it runs.
 static TURN: Mutex<()> = Mutex::new(());
@@ -52,15 +50,26 @@ fn alone() -> MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn rss_anon_bytes() -> u64 {
+/// A field of `/proc/self/status`, which reports memory in kB, in bytes.
+fn status_bytes(field: &str) -> u64 {
     let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
     let kb: u64 = status
         .lines()
-        .find_map(|line| line.strip_prefix("RssAnon:"))
+        .find_map(|line| line.strip_prefix(field))
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|kb| kb.parse().ok())
-        .expect("RssAnon in /proc/self/status");
+        .expect("the field in /proc/self/status");
     kb * KIB
+}
+
+fn rss_anon_bytes() -> u64 {
+    status_bytes("RssAnon:")
+}
+
+/// The most anonymous memory the process has held since [`RESET_PEAK`]. The kernel keeps it, so it
+/// has the spikes that reading every so often misses.
+fn peak_anon_bytes() -> u64 {
+    status_bytes("VmHWM:") - status_bytes("RssFile:") - status_bytes("RssShmem:")
 }
 
 /// The process's memory once everything freed is back with the OS.
@@ -174,9 +183,10 @@ fn a_cancel_stops_a_statement_when_there_is_no_memory_limit() {
 
 /// How far above the resting memory the limit sits for a statement that grows past it.
 const HEAVY_HEADROOM: u64 = 512 * MIB;
-/// How far past it the process may get. The statement grows by several times this in the longest
-/// time between two samples.
-const OVERSHOOT_BOUND: u64 = 160 * MIB;
+/// How far past it the process may get: half of what the default limit leaves free.
+const OVERSHOOT_BOUND: u64 = 256 * MIB;
+/// Written to `/proc/self/clear_refs`, starts the kernel's count of the peak again.
+const RESET_PEAK: &str = "5";
 /// When its memory has peaked, after it is refused.
 const DRAINED_AFTER: Duration = Duration::from_millis(200);
 const OVERSHOOT_RUNS: usize = 5;
@@ -200,24 +210,12 @@ fn a_growing_statement_is_stopped_soon_after_the_limit() {
         }
         let limit = resting_bytes() + HEAVY_HEADROOM;
         set_process_memory_limit(Some(limit));
-        let peak = Arc::new(AtomicU64::new(0));
-        let done = Arc::new(AtomicBool::new(false));
-        let watcher = thread::spawn({
-            let (peak, done) = (Arc::clone(&peak), Arc::clone(&done));
-            move || {
-                while !done.load(Ordering::Relaxed) {
-                    peak.fetch_max(rss_anon_bytes(), Ordering::Relaxed);
-                    thread::sleep(POLL);
-                }
-            }
-        });
+        fs::write("/proc/self/clear_refs", RESET_PEAK).expect("reset the peak");
         let err = db.query_sql(HEAVY_QUERY).expect_err("passes the limit");
         assert!(is_process_limit_refusal(&err), "got {err:?}");
-        // Work it had already started runs to its end.
+        // Work it had already started goes on until it next waits.
         thread::sleep(DRAINED_AFTER);
-        done.store(true, Ordering::Relaxed);
-        watcher.join().expect("watcher");
-        past.push(peak.load(Ordering::Relaxed).saturating_sub(limit) / MIB);
+        past.push(peak_anon_bytes().saturating_sub(limit) / MIB);
     }
     assert!(
         past.iter().all(|&mib| mib * MIB <= OVERSHOOT_BOUND),

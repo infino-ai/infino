@@ -51,7 +51,7 @@
 //! gives back what no statement uses.
 //! It reads the process, not the reservations, so it sees every
 //! batch whichever operator allocated it. The limit is 90% of the process's
-//! cgroup memory limit, or `memory.process_limit_bytes` in config; with
+//! cgroup memory limit (less in a small one), or `memory.process_limit_bytes` in config; with
 //! neither, there is none.
 //!
 //! # When the budget is full
@@ -138,7 +138,7 @@ pub(crate) use resident::{
     let_go_since, over_process_limit, process_limit, process_limit_exceeded, process_over_limit,
     recent_anon_rss_bytes, recent_anon_rss_reading, stopped_lately, tolerance,
 };
-pub(crate) use statement::{StatementMemory, metered};
+pub(crate) use statement::{StatementMemory, collect_unless_stopped, metered};
 
 test_visible! {
     /// Replace this process's SQL memory limit — resolved from config or the

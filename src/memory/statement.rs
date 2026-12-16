@@ -11,22 +11,28 @@
 
 use std::{
     fmt,
-    future::Future,
+    future::{Future, ready},
     sync::{
         Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
+use arrow_array::RecordBatch;
 use datafusion::{
-    error::Result as DfResult,
+    error::{DataFusionError, Result as DfResult},
     execution::{
         TaskContext,
         memory_pool::{MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation},
     },
+    physical_plan::SendableRecordBatchStream,
 };
+use futures::TryStreamExt;
 
 use super::resident::{statement_stopped, stopped_memory_let_go};
+
+/// What a stopped statement's work ends with. Its caller already has the refusal or the cancel.
+const STOPPED: &str = "the statement was stopped";
 
 /// The statements that run, or were stopped and still hold memory.
 static STATEMENTS: Mutex<Vec<Weak<StatementMemory>>> = Mutex::new(Vec::new());
@@ -45,6 +51,7 @@ pub(crate) struct StatementMemory {
     /// on its way back.
     held_at_stop: AtomicUsize,
     finished: AtomicBool,
+    stopped: AtomicBool,
 }
 
 impl StatementMemory {
@@ -74,7 +81,17 @@ impl StatementMemory {
         }
         self.held_at_stop
             .store(self.reserved.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.stopped.store(true, Ordering::Relaxed);
         statement_stopped();
+    }
+
+    /// An error once the statement is stopped. Aborting its tasks ends each only where it next
+    /// waits, and one sorting ready batches can take in a gigabyte before it does.
+    fn still_runs(&self) -> DfResult<()> {
+        if self.stopped.load(Ordering::Relaxed) {
+            return Err(DataFusionError::ResourcesExhausted(STOPPED.to_owned()));
+        }
+        Ok(())
     }
 
     /// Whether another statement accounts for the `excess` bytes the process is over its limit by,
@@ -121,6 +138,21 @@ pub(crate) fn metered(task_ctx: Arc<TaskContext>) -> Arc<TaskContext> {
     Arc::new(task_ctx.with_runtime(Arc::new(runtime)))
 }
 
+/// Every batch of `stream`, ending with an error once the statement this task runs is stopped. A
+/// plan over cached data can have every batch ready, and a task that never waits is not aborted.
+pub(crate) async fn collect_unless_stopped(
+    stream: SendableRecordBatchStream,
+) -> DfResult<Vec<RecordBatch>> {
+    let statement = CURRENT.try_with(Arc::clone).ok();
+    stream
+        .and_then(|batch| {
+            let runs = statement.as_ref().map_or(Ok(()), |it| it.still_runs());
+            ready(runs.map(|()| batch))
+        })
+        .try_collect()
+        .await
+}
+
 /// The connection's pool, with what is reserved through it counted to one statement.
 #[derive(Debug)]
 struct StatementPool {
@@ -160,6 +192,7 @@ impl MemoryPool for StatementPool {
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DfResult<()> {
+        self.statement.still_runs()?;
         self.pool.try_grow(reservation, additional)?;
         self.statement
             .reserved
@@ -178,13 +211,21 @@ impl MemoryPool for StatementPool {
 
 #[cfg(test)]
 mod tests {
-    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use arrow_schema::Schema;
+    use datafusion::{
+        execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool},
+        physical_plan::stream::RecordBatchStreamAdapter,
+    };
+    use futures::{StreamExt, stream};
     use tokio::runtime::Runtime;
 
     use super::*;
 
     const HELD: usize = 1000;
     const EXCESS: u64 = 100;
+    /// Batches a plan has ready, and the one during which its statement is stopped.
+    const BATCHES: usize = 10;
+    const STOPPED_AT: usize = 3;
 
     #[test]
     fn only_a_larger_statement_that_accounts_for_the_excess_outweighs() {
@@ -228,6 +269,45 @@ mod tests {
         statement.stop_unless_finished();
         statement.reserved.store(0, Ordering::Relaxed);
         assert_eq!(statement.held(), HELD, "still giving it back");
+    }
+
+    #[test]
+    fn a_stopped_statement_is_refused_more_memory() {
+        let statement = StatementMemory::start();
+        let pool: Arc<dyn MemoryPool> = Arc::new(StatementPool {
+            pool: Arc::new(UnboundedMemoryPool::default()),
+            statement: Arc::clone(&statement),
+        });
+        let reservation = MemoryConsumer::new("sort").register(&pool);
+        reservation.try_grow(HELD).expect("running");
+        statement.stop_unless_finished();
+        assert!(reservation.try_grow(HELD).is_err());
+        assert_eq!(pool.reserved(), HELD, "what it was refused is not reserved");
+    }
+
+    #[test]
+    fn a_stopped_statement_collects_no_more_batches() {
+        // Every batch is ready, so nothing but the stop ends the task's only poll early.
+        let statement = StatementMemory::start();
+        let schema = Arc::new(Schema::empty());
+        let made = Arc::new(AtomicUsize::new(0));
+        let batches = stream::iter(0..BATCHES).map({
+            let (statement, made) = (Arc::clone(&statement), Arc::clone(&made));
+            let batch = RecordBatch::new_empty(Arc::clone(&schema));
+            move |at| {
+                made.fetch_add(1, Ordering::Relaxed);
+                if at == STOPPED_AT {
+                    statement.stop_unless_finished();
+                }
+                Ok(batch.clone())
+            }
+        });
+        let batches = Box::pin(RecordBatchStreamAdapter::new(schema, batches));
+        let collected = Runtime::new()
+            .expect("runtime")
+            .block_on(Arc::clone(&statement).scope(collect_unless_stopped(batches)));
+        assert!(collected.is_err());
+        assert_eq!(made.load(Ordering::Relaxed), STOPPED_AT + 1);
     }
 
     #[test]
