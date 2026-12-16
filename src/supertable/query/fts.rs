@@ -86,9 +86,7 @@ use std::{
 
 use arrow::record_batch::RecordBatch;
 use arrow_array::{Array, LargeStringArray};
-use datafusion::{
-    common::runtime::SpawnedTask, error::Result as DfResult, logical_expr::Expr,
-};
+use datafusion::{common::runtime::SpawnedTask, error::Result as DfResult, logical_expr::Expr};
 use futures::future::{join, join_all};
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
@@ -7086,7 +7084,9 @@ mod tests {
         .expect("open");
         let narrow = narrow.reader().expect("reader");
         assert!(
-            narrow.open_ahead(narrow.manifest().as_ref(), &kept).is_none(),
+            narrow
+                .open_ahead(narrow.manifest().as_ref(), &kept)
+                .is_none(),
             "past the window the fan-out may leave files unopened"
         );
     }
