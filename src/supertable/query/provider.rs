@@ -123,11 +123,12 @@ use tokio::{
     sync::{OnceCell, Semaphore},
     try_join,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, warn};
 use uuid::Uuid;
 
 use crate::{
-    memory::stop::{StatementStop, current as current_stop},
+    memory::stop::current as current_stop,
     storage::StorageProvider,
     superfile::{
         ReadError, SuperfileReader,
@@ -297,7 +298,7 @@ fn prepare_scan_file(
     tier: OpenTier,
     parquet_meta: Arc<ParquetMetaData>,
     statistics: bool,
-    stop: Option<&StatementStop>,
+    stop: Option<&CancellationToken>,
 ) -> DfResult<Arc<PreparedScanFile>> {
     let prepared = describe_scan_file(entry, reader, tier, parquet_meta, statistics, stop)?;
     register_scan_file(scan_store, scan_footers, &prepared);
@@ -312,7 +313,7 @@ fn describe_scan_file(
     tier: OpenTier,
     parquet_meta: Arc<ParquetMetaData>,
     statistics: bool,
-    stop: Option<&StatementStop>,
+    stop: Option<&CancellationToken>,
 ) -> DfResult<PreparedScanFile> {
     let path = ObjPath::from(entry.storage_path());
     let size = reader.byte_source().size();
@@ -403,7 +404,7 @@ fn scan_footer_of(
     reader: &SuperfileReader,
     parquet_meta: Arc<ParquetMetaData>,
     statistics: bool,
-    stop: Option<&StatementStop>,
+    stop: Option<&CancellationToken>,
 ) -> DfResult<Arc<ParquetMetaData>> {
     let bounds = |column| {
         entry
@@ -4009,7 +4010,7 @@ impl SupertableProvider {
                             *tier,
                             parquet_meta,
                             statistics,
-                            stop.as_deref(),
+                            stop.as_ref(),
                         )
                         .inspect(|prepared| {
                             charge_footer(
@@ -4045,7 +4046,7 @@ impl SupertableProvider {
                             tier,
                             parquet_meta,
                             statistics,
-                            stop.as_deref(),
+                            stop.as_ref(),
                         )
                         .inspect(|prepared| {
                             charge_footer(
@@ -4147,7 +4148,7 @@ impl SupertableProvider {
                     tier,
                     parquet_meta,
                     statistics,
-                    stop.as_deref(),
+                    stop.as_ref(),
                 )
                 .inspect(|opened: &PreparedScanFile| {
                     charge_footer(
@@ -6571,7 +6572,7 @@ struct DeferredOpens {
     statistics: bool,
     /// The stop of the statement that planned the scan: once it is refused or cancelled, an open
     /// still running derives no footer.
-    stop: Option<Arc<StatementStop>>,
+    stop: Option<CancellationToken>,
     /// Opens running at once, across the scan's partitions: `superfiles_in_flight`, so a scan
     /// holds no more opens' requests and buffers together than planning does.
     open_slots: Semaphore,
@@ -6623,7 +6624,7 @@ impl DeferredOpens {
             &reader,
             Arc::clone(&indexed),
             self.statistics,
-            self.stop.as_deref(),
+            self.stop.as_ref(),
         );
         drop(open_slot);
         let footer = footer?;
@@ -14090,8 +14091,8 @@ pub(crate) mod tests {
 
         // Each way a statement's scan opens a file: prepared while planning, opened while planning,
         // and opened later by a partition.
-        let stop = StatementStop::new();
-        stop.raise();
+        let stop = CancellationToken::new();
+        stop.cancel();
         let path = ObjPath::from(entry.storage_path());
         let (prepared, opened, deferred) = rt.block_on(stopping(Some(stop), async {
             let deferred = Arc::new(

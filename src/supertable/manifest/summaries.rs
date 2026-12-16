@@ -92,11 +92,12 @@ use bytes::Bytes;
 use datafusion::{logical_expr::type_coercion::binary::comparison_coercion, scalar::ScalarValue};
 use futures::stream::{self, StreamExt};
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::{
-    memory::stop::{StatementStop, Stopped},
+    memory::stop::Stopped,
     runtime_bridge::bridge_sync_to_async_send,
     storage::StorageProvider,
     supertable::{
@@ -1412,20 +1413,21 @@ struct GroupCells {
 #[must_use = "the groups not kept are freed as soon as this drops"]
 pub(crate) struct HeldGroups(Vec<Arc<Group>>);
 
-/// What ends a read-and-decode of groups early, checked before the read and between groups: the
-/// load's own flag, raised by its owner or by the load itself once it stops warming (a healthy end,
-/// whose groups are read on first use instead), and the stop of the statement it reads for. Only
-/// the statement's stop makes the result [`Stopped`].
+/// What ends a read-and-decode of groups early, checked before the read and between groups: a
+/// warm-up that is done (raised by its owner, or by the warm-up itself once it stops warming: a
+/// healthy end, whose groups are read on first use instead), and the stop of the statement it reads
+/// for. Only the statement's stop makes the result [`Stopped`].
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DecodeStop<'a> {
-    pub(crate) load: Option<&'a AtomicBool>,
-    pub(crate) statement: Option<&'a StatementStop>,
+    pub(crate) warm_done: Option<&'a AtomicBool>,
+    pub(crate) statement: Option<&'a CancellationToken>,
 }
 
 impl DecodeStop<'_> {
     fn raised(&self) -> bool {
-        self.load.is_some_and(|load| load.load(Ordering::Acquire))
-            || self.statement.is_some_and(StatementStop::is_raised)
+        self.warm_done
+            .is_some_and(|done| done.load(Ordering::Acquire))
+            || self.statement.is_some_and(CancellationToken::is_cancelled)
     }
 }
 
@@ -1932,22 +1934,26 @@ impl SummariesSection {
         self.hold_groups_until(columns, DecodeStop::default())
     }
 
-    /// [`Self::hold_groups_of`] for a statement: once its `stop` is raised it reads and decodes
-    /// no further group and returns [`Stopped`], holding none, so its caller reads no statistics
-    /// of the section after it (each read would decode the group on first use).
+    /// [`Self::hold_groups_of`] for a statement: once its `stop` is cancelled it decodes no
+    /// further group and returns [`Stopped`], holding none, so its caller reads no statistics of
+    /// the section after it (each read would decode the group on first use). The groups are read
+    /// in one batch before any decodes, so a stop during that read lets it finish: only the
+    /// decoding stops.
     pub(crate) fn hold_groups_for(
         &self,
         columns: &[FieldId],
-        stop: Option<&StatementStop>,
+        stop: Option<&CancellationToken>,
     ) -> Result<HeldGroups, Stopped> {
         let held = self.hold_groups_until(
             columns,
             DecodeStop {
-                load: None,
+                warm_done: None,
                 statement: stop,
             },
         );
-        stop.map_or(Ok(()), StatementStop::check)?;
+        if stop.is_some_and(CancellationToken::is_cancelled) {
+            return Err(Stopped);
+        }
         Ok(held)
     }
 
@@ -1960,16 +1966,16 @@ impl SummariesSection {
         )
     }
 
-    /// Read and decode the groups of `columns` not decoded, until `stop` is
-    /// raised, holding none of them: what a load ahead of a statement does,
+    /// Read and decode the groups of `columns` not decoded, until `warm_done`
+    /// is raised, holding none of them: what a load ahead of a statement does,
     /// so the statement's reads find them kept. Whether every one is kept,
     /// so the load can stop once the process is past the group line.
-    pub(crate) fn decode_groups_of(&self, columns: &[FieldId], stop: &AtomicBool) -> bool {
+    pub(crate) fn decode_groups_of(&self, columns: &[FieldId], warm_done: &AtomicBool) -> bool {
         drop(self.hold_group_indices(
             self.unkept_groups_of(columns).collect(),
             columns,
             DecodeStop {
-                load: Some(stop),
+                warm_done: Some(warm_done),
                 statement: None,
             },
         ));
@@ -2116,7 +2122,8 @@ impl SummariesSection {
         stop: DecodeStop<'_>,
     ) -> Vec<(usize, Arc<Group>)> {
         let mut decoded = Vec::with_capacity(indices.len());
-        if indices.is_empty() {
+        // A stopped statement reads nothing, so it never waits on a group another one is reading.
+        if indices.is_empty() || stop.raised() {
             return decoded;
         }
         let reading: Vec<MutexGuard<'_, ()>> = indices
@@ -3028,7 +3035,10 @@ mod tests {
         fs,
         iter::repeat_n,
         slice,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
         thread,
         time::Duration,
     };
@@ -3059,6 +3069,8 @@ mod tests {
     const SLOW_READ: Duration = Duration::from_millis(200);
     /// Loads a test starts at once.
     const LOADS_TOGETHER: usize = 2;
+    /// Far longer than a stopped hold takes to return when it waits on nothing.
+    const STOPPED_HOLD_RETURNS_WITHIN: Duration = Duration::from_secs(5);
 
     /// Build the statistics of one column from an array, as the writer
     /// does.
@@ -4520,8 +4532,8 @@ mod tests {
         let (_cache, section) = budgeted_section(&bytes, budget).await;
         let decodes = section.group_decodes();
 
-        let stopped = StatementStop::new();
-        stopped.raise();
+        let stopped = CancellationToken::new();
+        stopped.cancel();
         assert_eq!(
             section.hold_groups_for(&every_column, Some(&stopped)).err(),
             Some(Stopped),
@@ -4537,13 +4549,45 @@ mod tests {
             "a stop is not a failed read"
         );
 
-        let running = StatementStop::new();
+        let running = CancellationToken::new();
         let held = section
             .hold_groups_for(&every_column, Some(&running))
             .expect("a statement still running holds its groups");
         assert_eq!(section.kept_groups(), whole.groups.len(), "held, passing");
         drop(held);
         assert_reads_as_written(&section, &whole, &owned);
+    }
+
+    /// A stopped statement never waits on a group another statement is reading: it reads nothing,
+    /// so it returns its stop at once and leaves the group to the statement reading it.
+    #[tokio::test]
+    async fn a_stopped_statement_never_waits_on_a_group_another_is_reading() {
+        let (_owned, bytes) = two_superfiles_section();
+        let every_column = [AMOUNT, KIND, FLAG, RATIO, EMPTY, ONLY_SECOND];
+        let (_cache, section) = budgeted_section(&bytes, test_budget(1)).await;
+        let section = Arc::new(section);
+        // Another statement's read of the first group, in flight.
+        let in_flight = section.cells.cells[0]
+            .reading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (returned, answer) = mpsc::channel();
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        // A thread of its own, not joined: one that waits must not hang the test.
+        thread::spawn({
+            let section = Arc::clone(&section);
+            move || {
+                let _ = returned.send(section.hold_groups_for(&every_column, Some(&stopped)).err());
+            }
+        });
+        let answer = answer.recv_timeout(STOPPED_HOLD_RETURNS_WITHIN);
+        drop(in_flight);
+        assert_eq!(
+            answer,
+            Ok(Some(Stopped)),
+            "a stopped statement returns its stop without waiting on the read in flight"
+        );
     }
 
     /// Between two memory readings, what was kept since the reading counts on top of it: keeps

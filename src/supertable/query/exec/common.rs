@@ -74,6 +74,7 @@ use parquet::{
 use rayon::{ThreadPool, prelude::*};
 use roaring::RoaringBitmap;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, warn};
 
 use crate::{
@@ -81,7 +82,7 @@ use crate::{
     memory::{
         ConnectionMemoryBudget, over_process_limit, process_limit, process_limit_exceeded,
         process_over_limit_after_hand_back,
-        stop::{RaiseOnDrop, StatementStop, stopping},
+        stop::{current as current_stop, stopping},
     },
     runtime_bridge::{run_on_pool, run_on_pool_unless_blocking},
     runtime_metrics::{
@@ -394,7 +395,7 @@ pub(crate) async fn collect_plan_metered(
 ///    that poll first.
 ///  - `biased`: a reading over the limit wins even if the result lands in the same wakeup.
 ///
-/// The statement runs with a stop of its own (see [`StatementStop`]), raised unless it succeeds:
+/// The statement runs with a stop of its own (see `memory::stop`), cancelled unless it succeeds:
 /// when it is refused, fails, panics or is dropped before it finishes, with a limit or without.
 /// The statistics work it started inside a poll then ends at its next group instead of running on
 /// for a result no one reads.
@@ -402,8 +403,8 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
     collector: Option<Arc<OpStatsCollector>>,
     statement: impl Future<Output = Result<T, E>> + Send + 'static,
 ) -> DfResult<Result<T, E>> {
-    let stop = StatementStop::new();
-    let unfinished = RaiseOnDrop::new(&stop);
+    let stop = CancellationToken::new();
+    let unfinished = stop.clone().drop_guard();
     let statement = stopping(Some(stop), statement);
     let finished = match process_limit() {
         None => Ok(statement.await),
@@ -422,12 +423,24 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
             }
         }
     };
-    // A failure or a panic leaves the stop raised: what the statement started has no one left to
-    // answer.
+    // A failure or a panic leaves the stop cancelled: what the statement started has no one left
+    // to answer.
     if matches!(finished, Ok(Ok(_))) {
         unfinished.disarm();
     }
     finished
+}
+
+/// Run part of a statement (its planning, or a mutation's predicate resolve) on a task of its own.
+/// A `SpawnedTask` aborts the task when dropped, so a refusal or a cancel stops the file opens it
+/// is making instead of leaving them to run on, detached. The task carries the query's collector,
+/// as the prune counts the superfiles it weighed into it, and the statement's stop, which the scan
+/// opens it starts take with them.
+pub(crate) fn spawn_for_statement<T: Send + 'static>(
+    op_stats: Option<Arc<OpStatsCollector>>,
+    work: impl Future<Output = T> + Send + 'static,
+) -> SpawnedTask<T> {
+    SpawnedTask::spawn(stopping(current_stop(), attached_to_future(op_stats, work)))
 }
 
 /// Fold DataFusion's row instrumentation into the per-query stats after a
@@ -3006,7 +3019,6 @@ mod tests {
 
     use super::*;
     use crate::{
-        memory::stop::current as current_stop,
         runtime_bridge::shared_io_runtime,
         storage::{LocalFsStorageProvider, StorageProvider},
         superfile::{
@@ -5405,10 +5417,10 @@ mod tests {
     }
 
     /// A statement runs with a stop of its own. Dropped before it finishes (a cancel) or failed,
-    /// it raises the stop, so the statistics work it started ends at its next group; one that
+    /// it cancels the stop, so the statistics work it started ends at its next group; one that
     /// succeeds leaves it down.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_dropped_or_failed_statement_raises_its_stop_and_a_finished_one_does_not() {
+    async fn a_dropped_or_failed_statement_cancels_its_stop_and_a_finished_one_does_not() {
         let (sent, seen) = oneshot::channel();
         let running = tokio::spawn(run_within_process_limit(None, async move {
             let _ = sent.send(current_stop());
@@ -5418,17 +5430,20 @@ mod tests {
             .await
             .expect("the statement started")
             .expect("a statement runs with a stop");
-        assert!(!parked.is_raised(), "running, not stopped");
+        assert!(!parked.is_cancelled(), "running, not stopped");
         running.abort();
         assert!(
             running.await.expect_err("dropped").is_cancelled(),
             "the statement was dropped before it finished"
         );
-        assert!(parked.is_raised(), "a dropped statement raises its stop");
+        assert!(
+            parked.is_cancelled(),
+            "a dropped statement cancels its stop"
+        );
 
         for (succeeds, stopped, says) in [
             (true, false, "a statement that succeeds stops nothing"),
-            (false, true, "a failed statement raises its stop"),
+            (false, true, "a failed statement cancels its stop"),
         ] {
             let (sent, seen) = oneshot::channel();
             let ran = run_within_process_limit(None, async move {
@@ -5442,7 +5457,7 @@ mod tests {
                 .await
                 .expect("the statement ran")
                 .expect("a statement runs with a stop");
-            assert_eq!(stop.is_raised(), stopped, "{says}");
+            assert_eq!(stop.is_cancelled(), stopped, "{says}");
         }
     }
 }

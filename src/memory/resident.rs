@@ -22,8 +22,6 @@
 //! runtime timer: a statement's CPU-bound partitions can hold every runtime
 //! worker for a whole batch, and a timer needs a free worker to fire.
 
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
 use std::{
     future::pending,
     sync::{
@@ -35,17 +33,12 @@ use std::{
 };
 
 use datafusion::error::DataFusionError;
-use tokio::{
-    runtime::{Handle, RuntimeFlavor},
-    sync::{Mutex as AsyncMutex, watch},
-    task::block_in_place,
-};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tracing::{info, warn};
 
-#[cfg(feature = "test-helpers")]
-use crate::test_helpers::hand_back_probe;
 use crate::{
     config,
+    runtime_bridge::off_the_worker,
     runtime_metrics::rss::{cgroup_memory_limit_bytes, purge_allocator, status_anon_rss_bytes},
 };
 
@@ -63,7 +56,9 @@ const HAND_BACK_EVERY: Duration = SAMPLE_EVERY;
 static HAND_BACK: HandBack = HandBack::new(HAND_BACK_EVERY);
 
 /// Whether a start over the limit hands back first: only where [`purge_allocator`] collects
-/// mimalloc's heaps. Elsewhere the start reads the process once.
+/// mimalloc's heaps, the build the hand-back was measured on. Elsewhere the start reads the process
+/// once: glibc's `malloc_trim` (the language bindings) locks and walks each heap, at a cost
+/// not measured here.
 const HANDS_BACK: bool = cfg!(all(not(miri), feature = "mimalloc"));
 
 /// The sampler thread's name, as a stack dump shows it.
@@ -275,26 +270,11 @@ pub(crate) async fn process_over_limit_after_hand_back(limit: u64) -> Option<u64
         .await
 }
 
-/// Runs `work`, which blocks: a purge after a refusal can take tens of milliseconds. On a
-/// multi-thread runtime the runtime is told the worker blocks, so its other tasks move to the
-/// worker's siblings; anywhere else (no runtime, or a current-thread one) it runs in place.
-fn off_the_worker<T>(work: impl FnOnce() -> T) -> T {
-    match Handle::try_current() {
-        Ok(handle) if matches!(handle.runtime_flavor(), RuntimeFlavor::MultiThread) => {
-            block_in_place(work)
-        }
-        _ => work(),
-    }
-}
-
 /// One hand-back at a time, and at most one per `every`.
 struct HandBack {
     /// When the last hand-back ran, held while one runs.
     last: AsyncMutex<Option<Instant>>,
     every: Duration,
-    /// Starts that reached the hand-back.
-    #[cfg(test)]
-    entered: AtomicUsize,
 }
 
 impl HandBack {
@@ -302,30 +282,24 @@ impl HandBack {
         Self {
             last: AsyncMutex::const_new(None),
             every,
-            #[cfg(test)]
-            entered: AtomicUsize::new(0),
         }
     }
 
     /// `over`'s reading of a process over its limit, if it is still over after `purge` hands back
-    /// what the allocator holds freed. One caller purges at a time, at most once per `every`: the
-    /// others wait for it, then read again.
+    /// what the allocator holds freed. One caller purges at a time, at most once per `every`, and
+    /// only while the process still reads over: the others wait for it, then read again.
     async fn over_after(
         &self,
         over: impl Fn() -> Option<u64>,
         purge: impl FnOnce(),
     ) -> Option<u64> {
         over()?;
-        #[cfg(test)]
-        self.entered.fetch_add(1, Ordering::AcqRel);
         {
             let mut last = self.last.lock().await;
             if last.is_none_or(|at| at.elapsed() >= self.every) {
-                #[cfg(feature = "test-helpers")]
-                let started = Instant::now();
+                // A start that waited may find the hand-back it waited on brought the process under.
+                over()?;
                 purge();
-                #[cfg(feature = "test-helpers")]
-                hand_back_probe::record(started.elapsed());
                 *last = Some(Instant::now());
             }
         }
@@ -368,13 +342,14 @@ pub(crate) fn over_process_limit(anon: u64, limit: u64) -> DataFusionError {
 mod tests {
     use std::{
         cell::Cell,
+        pin::pin,
         sync::{
             Barrier,
             atomic::{AtomicBool, AtomicUsize},
-            mpsc,
         },
     };
 
+    use futures::{join, poll};
     use tokio::{
         runtime::{Builder, Runtime},
         sync::Barrier as AsyncBarrier,
@@ -537,9 +512,8 @@ mod tests {
     const HAND_BACK_TAKES: Duration = Duration::from_millis(50);
     /// A window no test outlives.
     const NEVER_AGAIN: Duration = Duration::from_secs(3600);
-    /// How long a hand-back waits for the task beside it: far longer than a spawned task takes to
-    /// run on a free worker.
-    const BESIDE_WAITS: Duration = Duration::from_secs(5);
+    /// How long a start that must not wait on a hand-back is given: far longer than one read takes.
+    const NEVER_WAITS: Duration = Duration::from_secs(5);
 
     /// A start over the limit hands back what the allocator holds freed before it is refused: it
     /// goes ahead once the process reads under the limit again, and is refused only if it still
@@ -563,86 +537,121 @@ mod tests {
     async fn a_start_under_the_limit_never_reaches_the_hand_back() {
         let hand_back = HandBack::new(Duration::ZERO);
         let purges = Cell::new(0);
-        let read = hand_back
-            .over_after(|| None, || purges.set(purges.get() + 1))
-            .await;
+        let _in_flight = hand_back.last.lock().await;
+        let read = timeout(
+            NEVER_WAITS,
+            hand_back.over_after(|| None, || purges.set(purges.get() + 1)),
+        )
+        .await
+        .expect("an under-limit start never waits on a hand-back in flight");
         assert_eq!(read, None, "the start goes ahead");
-        assert_eq!(
-            hand_back.entered.load(Ordering::Acquire),
-            0,
-            "an under-limit start never reaches the hand-back"
-        );
         assert_eq!(purges.get(), 0, "and hands nothing back");
     }
 
+    /// A start over the limit that waited on another's hand-back reads the process again before
+    /// it hands back: once the one it waited on brought the process under, it goes ahead without
+    /// one of its own, even with the window passed.
+    #[tokio::test]
+    async fn a_start_that_waited_hands_back_only_if_still_over() {
+        let hand_back = HandBack::new(Duration::ZERO);
+        let purges = Cell::new(0);
+        let freed = Cell::new(false);
+        let in_flight = hand_back.last.lock().await;
+        let mut start = pin!(hand_back.over_after(
+            || (!freed.get()).then_some(OVER),
+            || purges.set(purges.get() + 1),
+        ));
+        assert!(
+            poll!(start.as_mut()).is_pending(),
+            "the start waits on the hand-back in flight"
+        );
+        freed.set(true);
+        drop(in_flight);
+        assert_eq!(
+            start.await,
+            None,
+            "it reads the process the hand-back freed"
+        );
+        assert_eq!(purges.get(), 0, "and hands nothing back itself");
+    }
+
+    /// Two starts queued on a hand-back in flight share one: the first purges and the second, inside
+    /// the window, only reads again. This pins that a start reads the window under the same guard
+    /// its purge runs under; reading it under a guard of its own lets the second in between.
+    #[tokio::test]
+    async fn two_starts_queued_on_a_hand_back_in_flight_purge_once() {
+        let hand_back = HandBack::new(NEVER_AGAIN);
+        let purges = Cell::new(0);
+        let in_flight = hand_back.last.lock().await;
+        let mut first = pin!(hand_back.over_after(|| Some(OVER), || purges.set(purges.get() + 1)));
+        let mut second = pin!(hand_back.over_after(|| Some(OVER), || purges.set(purges.get() + 1)));
+        assert!(
+            poll!(first.as_mut()).is_pending(),
+            "the first waits on the hand-back in flight"
+        );
+        assert!(
+            poll!(second.as_mut()).is_pending(),
+            "and the second behind it"
+        );
+        drop(in_flight);
+        assert_eq!(join!(first, second), (Some(OVER), Some(OVER)));
+        assert_eq!(purges.get(), 1, "one hand-back for both");
+    }
+
     /// Starts over the limit at once share one hand-back: the first runs it, the others wait for
-    /// it and only read again, so every start reads the process after it.
+    /// it and only read again, so every start reads the process after it. That holds whether the
+    /// hand-back brings the process under or leaves it over, when every start is refused.
     #[test]
     fn starts_over_the_limit_at_once_share_one_hand_back() {
         let runtime = Builder::new_multi_thread()
             .worker_threads(RACERS)
             .build()
             .expect("runtime");
-        let hand_back = Arc::new(HandBack::new(NEVER_AGAIN));
-        let purges = Arc::new(AtomicUsize::new(0));
-        let handed_back = Arc::new(AtomicBool::new(false));
-        let together = Arc::new(AsyncBarrier::new(RACERS));
-        let starts: Vec<_> = (0..RACERS)
-            .map(|_| {
-                let (hand_back, purges, handed_back, together) = (
-                    Arc::clone(&hand_back),
-                    Arc::clone(&purges),
-                    Arc::clone(&handed_back),
-                    Arc::clone(&together),
-                );
-                runtime.spawn(async move {
-                    together.wait().await;
-                    hand_back
-                        .over_after(
-                            || (!handed_back.load(Ordering::Acquire)).then_some(OVER),
-                            || {
-                                purges.fetch_add(1, Ordering::AcqRel);
-                                thread::sleep(HAND_BACK_TAKES);
-                                handed_back.store(true, Ordering::Release);
-                            },
-                        )
-                        .await
+        for stays_over in [false, true] {
+            let hand_back = Arc::new(HandBack::new(NEVER_AGAIN));
+            let purges = Arc::new(AtomicUsize::new(0));
+            let handed_back = Arc::new(AtomicBool::new(false));
+            let together = Arc::new(AsyncBarrier::new(RACERS));
+            let starts: Vec<_> = (0..RACERS)
+                .map(|_| {
+                    let (hand_back, purges, handed_back, together) = (
+                        Arc::clone(&hand_back),
+                        Arc::clone(&purges),
+                        Arc::clone(&handed_back),
+                        Arc::clone(&together),
+                    );
+                    runtime.spawn(async move {
+                        together.wait().await;
+                        hand_back
+                            .over_after(
+                                || {
+                                    (stays_over || !handed_back.load(Ordering::Acquire))
+                                        .then_some(OVER)
+                                },
+                                || {
+                                    purges.fetch_add(1, Ordering::AcqRel);
+                                    thread::sleep(HAND_BACK_TAKES);
+                                    handed_back.store(true, Ordering::Release);
+                                },
+                            )
+                            .await
+                    })
                 })
-            })
-            .collect();
-        for start in starts {
+                .collect();
+            let after = stays_over.then_some(OVER);
+            for start in starts {
+                assert_eq!(
+                    runtime.block_on(start).expect("start"),
+                    after,
+                    "stays over {stays_over}: every start reads after the hand-back"
+                );
+            }
             assert_eq!(
-                runtime.block_on(start).expect("start"),
-                None,
-                "every start reads after the hand-back"
+                purges.load(Ordering::Acquire),
+                1,
+                "stays over {stays_over}: one hand-back for them all"
             );
         }
-        assert_eq!(
-            purges.load(Ordering::Acquire),
-            1,
-            "one hand-back for them all"
-        );
-    }
-
-    /// A hand-back on a runtime worker leaves the worker's other tasks running: with one worker,
-    /// a task spawned beside it still runs while the hand-back waits on it.
-    #[test]
-    fn a_hand_back_on_a_worker_lets_its_other_tasks_run() {
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .expect("runtime");
-        let handing_back = runtime.spawn(async {
-            off_the_worker(|| {
-                let (ran, beside_ran) = mpsc::channel();
-                drop(Handle::current().spawn(async move { ran.send(()) }));
-                beside_ran.recv_timeout(BESIDE_WAITS).is_ok()
-            })
-        });
-        assert!(
-            runtime.block_on(handing_back).expect("hand-back"),
-            "the task beside the hand-back ran while it waited"
-        );
     }
 
     /// Under a limit the process stays over, a start hands back at most once per window: one
