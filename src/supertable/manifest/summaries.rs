@@ -814,6 +814,135 @@ impl ColumnStats<'_> {
             Self::Section(row) => row.stats(),
         }
     }
+
+    /// What the planner's statistics fold reads of the column, copied out, so it outlives the
+    /// group it was read from. `None` when a bound doesn't copy out whole: a nested value is a
+    /// slice that would keep the group's arrays alive.
+    pub(crate) fn slim(&self) -> Option<SlimColumnStats> {
+        let min_max = self.min_max_values();
+        if min_max
+            .as_ref()
+            .is_some_and(|(min, max)| !owns_its_value(min) || !owns_its_value(max))
+        {
+            return None;
+        }
+        let sum = self
+            .sum()
+            .map(|sum| make_array(copied(sum.as_ref(), 0, sum.len())));
+        let sketch = self.sketch().map(Box::<[u8]>::from);
+        let values_sketch = match sketch {
+            Some(_) => None,
+            None => self.values_sketch(),
+        };
+        Some(SlimColumnStats {
+            min_max,
+            null_count: self.null_count(),
+            sum,
+            sketch,
+            values_sketch,
+            all_null: self.all_null(),
+        })
+    }
+}
+
+/// Whether `value` holds its data itself rather than a slice of an array.
+fn owns_its_value(value: &ScalarValue) -> bool {
+    match value {
+        ScalarValue::Dictionary(_, inner) => owns_its_value(inner),
+        other => !other.data_type().is_nested(),
+    }
+}
+
+/// One column's statistics for one superfile as the planner folds them, owned: bounds, null
+/// count, sum and the distinct-count sketch, with nothing borrowed from a decoded group.
+#[derive(Clone, Debug)]
+pub(crate) struct SlimColumnStats {
+    min_max: Option<(ScalarValue, ScalarValue)>,
+    null_count: Option<u64>,
+    sum: Option<ArrayRef>,
+    sketch: Option<Box<[u8]>>,
+    values_sketch: Option<HllSketch>,
+    all_null: bool,
+}
+
+impl SlimColumnStats {
+    /// The bytes it holds.
+    pub(crate) fn size(&self) -> usize {
+        size_of::<Self>()
+            + self
+                .min_max
+                .as_ref()
+                .map_or(0, |(min, max)| min.size() + max.size())
+            + self
+                .sum
+                .as_ref()
+                .map_or(0, |sum| sum.get_array_memory_size())
+            + self.sketch.as_ref().map_or(0, |sketch| sketch.len())
+            + self.values_sketch.as_ref().map_or(0, |_| HLL_REGISTERS)
+    }
+}
+
+/// The statistics a fold of one column across superfiles reads of each superfile, from a
+/// decoded group or from a copy of them.
+pub(crate) trait FoldedStats {
+    fn min_max_values(&self) -> Option<(ScalarValue, ScalarValue)>;
+    fn null_count(&self) -> Option<u64>;
+    fn sum(&self) -> Option<ArrayRef>;
+    fn sketch(&self) -> Option<&[u8]>;
+    fn values_sketch(&self) -> Option<HllSketch>;
+    fn all_null(&self) -> bool;
+}
+
+impl FoldedStats for ColumnStats<'_> {
+    fn min_max_values(&self) -> Option<(ScalarValue, ScalarValue)> {
+        ColumnStats::min_max_values(self)
+    }
+
+    fn null_count(&self) -> Option<u64> {
+        ColumnStats::null_count(self)
+    }
+
+    fn sum(&self) -> Option<ArrayRef> {
+        ColumnStats::sum(self)
+    }
+
+    fn sketch(&self) -> Option<&[u8]> {
+        ColumnStats::sketch(self)
+    }
+
+    fn values_sketch(&self) -> Option<HllSketch> {
+        ColumnStats::values_sketch(self)
+    }
+
+    fn all_null(&self) -> bool {
+        ColumnStats::all_null(self)
+    }
+}
+
+impl FoldedStats for SlimColumnStats {
+    fn min_max_values(&self) -> Option<(ScalarValue, ScalarValue)> {
+        self.min_max.clone()
+    }
+
+    fn null_count(&self) -> Option<u64> {
+        self.null_count
+    }
+
+    fn sum(&self) -> Option<ArrayRef> {
+        self.sum.clone()
+    }
+
+    fn sketch(&self) -> Option<&[u8]> {
+        self.sketch.as_deref()
+    }
+
+    fn values_sketch(&self) -> Option<HllSketch> {
+        self.values_sketch.clone()
+    }
+
+    fn all_null(&self) -> bool {
+        self.all_null
+    }
 }
 
 /// The sketch of an exact value table's values, hashed as the column
@@ -4572,7 +4701,7 @@ mod tests {
             &tables.iter().map(Vec::as_slice).collect::<Vec<_>>(),
         ));
         let mut fold = DistinctFold::default();
-        fold.add(None);
+        fold.add(None::<&ColumnStats<'_>>);
         for index in 0..tables.len() {
             let row = ColumnRow {
                 group: GroupRef::Passing(Arc::clone(&group)),
