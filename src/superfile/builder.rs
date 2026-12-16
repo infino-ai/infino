@@ -312,7 +312,8 @@ struct DecodedBytes {
 #[derive(Default)]
 struct DecodedBytesState {
     in_flight: u64,
-    /// `in_flight`, charged to the merge's budget.
+    /// The most `in_flight` has reached, charged to the merge's budget: a
+    /// high-water, so the charge does not move down and up with each batch.
     held: Charge,
     closed: bool,
     /// The takers parked on the bound, so a test can tell one is waiting.
@@ -362,11 +363,11 @@ impl DecodedBytes {
         true
     }
 
-    /// Give back `bytes` of a batch that has been encoded.
+    /// Give back `bytes` of a batch that has been encoded. The charge, a
+    /// high-water, stays.
     fn give_back(&self, bytes: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.in_flight = state.in_flight.saturating_sub(bytes);
-        state.charge();
         self.changed.notify_all();
     }
 
@@ -395,10 +396,10 @@ impl DecodedBytes {
 }
 
 impl DecodedBytesState {
-    /// Charge what is in flight now.
+    /// Charge what is in flight now, if more than ever before.
     fn charge(&mut self) {
         self.held
-            .to(usize::try_from(self.in_flight).unwrap_or(usize::MAX));
+            .at_least(usize::try_from(self.in_flight).unwrap_or(usize::MAX));
     }
 }
 
@@ -4460,6 +4461,14 @@ impl SuperfileBuilder {
             )
         });
         #[cfg(test)]
+        if let Some(budget) = reorder_budget.as_ref() {
+            tests::record_reorder_charges(
+                budget,
+                _order_held.as_ref().map_or(0, |order| order.size()),
+                maps_held.as_ref().map_or(0, |maps| maps.size()),
+            );
+        }
+        #[cfg(test)]
         if merge == PostingMerge::Accumulator && new_of_row.is_some() {
             // A feed that is not ascending per term is only sorted by the
             // spilled accumulator. One byte is the smallest threshold that
@@ -6435,10 +6444,40 @@ mod tests {
         io::empty,
         iter::once,
         slice,
-        sync::Arc,
+        sync::{Arc, Mutex, PoisonError},
         thread::{self, LocalKey},
         time::{Duration, UNIX_EPOCH},
     };
+
+    /// The order and per-row map charges of each reordering merge, keyed by
+    /// its budget's address, so a test reads them whichever thread merged.
+    static REORDER_CHARGES: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+
+    /// Note what a reordering merge charging `budget` charged for its order
+    /// and for its per-row maps.
+    pub(super) fn record_reorder_charges(
+        budget: &Arc<ConnectionMemoryBudget>,
+        order: usize,
+        maps: usize,
+    ) {
+        REORDER_CHARGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((Arc::as_ptr(budget) as usize, order, maps));
+    }
+
+    /// The order and map charges of the last reordering merge that charged
+    /// `budget`, which is alive, so a stale entry at its address is older.
+    fn reorder_charges_of(budget: &Arc<ConnectionMemoryBudget>) -> Option<(usize, usize)> {
+        let at = Arc::as_ptr(budget) as usize;
+        REORDER_CHARGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|&&(key, ..)| key == at)
+            .map(|&(_, order, maps)| (order, maps))
+    }
 
     thread_local! {
         /// Set by [`with_reorder_budget`] for the thread running a merge.
@@ -9860,6 +9899,73 @@ mod tests {
             assert!(!waiter.join().expect("waiter"), "closing stops it");
         });
         assert!(!bytes.take(0), "nothing is taken once closed");
+    }
+
+    /// The bytes in flight are charged as a high-water: giving a batch back
+    /// keeps the charge, so the budget does not move down and up (waking
+    /// waiting reads) with each batch, and all of it is given back at the end.
+    #[test]
+    fn decoded_bytes_charge_their_high_water_until_dropped() {
+        const LIMIT: u64 = 100;
+        let budget = ConnectionMemoryBudget::measured();
+        let bytes = DecodedBytes::new(LIMIT, Some(&budget));
+        assert!(bytes.take(LIMIT));
+        bytes.give_back(LIMIT);
+        assert_eq!(
+            budget.used(),
+            LIMIT as usize,
+            "a batch given back stays charged"
+        );
+        assert!(bytes.take(LIMIT / 2));
+        assert_eq!(
+            budget.used(),
+            LIMIT as usize,
+            "a smaller batch charges nothing more"
+        );
+        drop(bytes);
+        assert_eq!(budget.used(), 0, "all of it is given back at the end");
+    }
+
+    /// A merge large enough to choose its own doc order charges the order,
+    /// and separately its per-row maps, while it holds them, and gives
+    /// everything back.
+    #[test]
+    fn a_reordering_merge_charges_its_order_and_maps() {
+        /// A doc's entry in the order: one `u32`.
+        const ORDER_BYTES_PER_DOC: usize = size_of::<u32>();
+        /// A doc's entries in the maps: its inverse and one column's doc
+        /// length, a `u32` each, and its row.
+        const MAPS_BYTES_PER_DOC: usize = 2 * size_of::<u32>() + size_of::<Option<RowId>>();
+        let sizes = [2_600, 2_600];
+        let docs: usize = sizes.iter().map(|&n| n as usize).sum();
+        assert!(docs > REORDER_MIN_DOCS, "premise: the merge reorders");
+        let inputs = same_shape_inputs(&merge_inputs_of_sizes(
+            &sizes,
+            false,
+            &[],
+            sorted_merge_docs,
+        ));
+        let budget = ConnectionMemoryBudget::measured();
+        let opts = BuilderOptions::new_from_reader(&inputs[0].reader)
+            .with_merge_budget(Arc::clone(&budget));
+        let mut merged = Vec::new();
+        SuperfileBuilder::fts_merge_to(&inputs, opts, &mut merged, PostingMerge::TermByTerm, None)
+            .expect("merge");
+        assert!(
+            SuperfileReader::open(Bytes::from(merged))
+                .expect("open")
+                .fts()
+                .expect("fts")
+                .has_doc_map(),
+            "premise: the merge chose its own order"
+        );
+        let (order, maps) = reorder_charges_of(&budget).expect("the merge charged its order");
+        assert!(
+            order >= docs * ORDER_BYTES_PER_DOC,
+            "order charged: {order}"
+        );
+        assert!(maps >= docs * MAPS_BYTES_PER_DOC, "maps charged: {maps}");
+        assert_eq!(budget.used(), 0, "and given back");
     }
 
     #[tokio::test]

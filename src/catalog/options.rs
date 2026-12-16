@@ -201,10 +201,10 @@ impl ConnectOptions {
     /// the host: the compaction runner admits merges against free memory, and
     /// `compaction.max_merge_input_mb` caps the input bytes one merge packs.
     /// Not counted yet: a merge's input dictionaries, per-term encode state and
-    /// full-text document lengths; the vector-index buffers a merge holds; the
-    /// full-text index a merge rebuilds from rows when an input's index no
-    /// longer matches the table's; and the rest of `optimize` (the term-index
-    /// fold and vector index builds).
+    /// the document lengths its full-text index builds; the vector-index
+    /// buffers a merge holds; the full-text index a merge rebuilds from rows
+    /// when an input's index no longer matches the table's; and the rest of
+    /// `optimize` (the term-index fold and vector index builds).
     pub fn with_connection_memory_budget_bytes(mut self, bytes: u64) -> Self {
         self.connection_memory_budget_bytes = Some(bytes);
         self
