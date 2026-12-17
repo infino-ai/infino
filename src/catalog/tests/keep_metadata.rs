@@ -164,18 +164,20 @@ fn write_table() -> tempfile::TempDir {
     dir
 }
 
+/// Row `s`'s body text.
+fn body_of(s: i64) -> String {
+    match s % 3 {
+        0 => format!("host error connection timeout s{s}"),
+        1 => format!("host ok request served s{s}"),
+        _ => format!("host warn disk usage high s{s}"),
+    }
+}
+
 /// The `file`th batch of ROWS_PER_FILE rows, continuing the ones before.
 fn rows_batch(schema: &Arc<Schema>, file: i64) -> RecordBatch {
     let rows = file * ROWS_PER_FILE..(file + 1) * ROWS_PER_FILE;
     let ts: Vec<i64> = rows.clone().map(|s| s * STEP_NANOS).collect();
-    let bodies: Vec<String> = rows
-        .clone()
-        .map(|s| match s % 3 {
-            0 => format!("host error connection timeout s{s}"),
-            1 => format!("host ok request served s{s}"),
-            _ => format!("host warn disk usage high s{s}"),
-        })
-        .collect();
+    let bodies: Vec<String> = rows.clone().map(body_of).collect();
     let services: Vec<&str> = rows
         .map(|s| SERVICES[s as usize % SERVICES.len()])
         .collect();
@@ -684,7 +686,8 @@ fn each_table_call<'a>(
                 let row = 3 * ROWS_PER_FILE + 1;
                 let one = rows_batch(&schema, row / ROWS_PER_FILE)
                     .slice((row % ROWS_PER_FILE) as usize, 1);
-                logs.update(col("ts").eq(ts(row)), &one).expect("update");
+                logs.update(col("body").like(lit(body_of(row))), &one)
+                    .expect("update");
             }),
         ),
         (
@@ -700,7 +703,7 @@ fn each_table_call<'a>(
             "delete",
             TABLE,
             Box::new(move || {
-                logs.delete(col("ts").eq(ts(3 * ROWS_PER_FILE + 2)))
+                logs.delete(col("body").like(lit(body_of(3 * ROWS_PER_FILE + 2))))
                     .expect("delete");
             }),
         ),
@@ -766,6 +769,8 @@ fn every_table_call_ends_its_query() {
         "sorted_search",
         "vector_search",
         "hybrid_search",
+        "update",
+        "delete",
     ] {
         assert!(
             filled_by_default.iter().any(|(call, _)| *call == name),
@@ -778,6 +783,27 @@ fn every_table_call_ends_its_query() {
             "SupertableOptions::gapped_id_placement_cache"
         ),
         "keeping everything, a vector search keeps its id placements: {filled_by_default:?}"
+    );
+    // The hidden vector index keeps nothing of these searches over so few
+    // rows, so a session its own statement path keeps stands in: the table's
+    // drop reaches the index too.
+    let index = vecs
+        .local_handle()
+        .reader()
+        .expect("reader")
+        .vector_index_table()
+        .expect("a hidden vector index")
+        .clone();
+    index.__debug_cached_session();
+    assert!(
+        held(&conn, VECTOR_TABLE).contains(&("SupertableInner::sql_session_cache", 1)),
+        "the index kept a session"
+    );
+    vecs.local_handle().forget_query_data();
+    let left = held(&conn, VECTOR_TABLE);
+    assert!(
+        left.is_empty(),
+        "the table's drop left the index holding {left:?}"
     );
 }
 
@@ -853,6 +879,9 @@ fn tables_created_and_hidden_on_a_connection_keep_only_metadata() {
     }
 }
 
+/// A ranked search that loads norms into every reader.
+const RANKED_SEARCH: &str = "SELECT _id, score FROM bm25_search('keep_logs', 'body', 'served', 10)";
+
 /// Whether `read`, of an object, covers any of `range` of `object`.
 fn overlaps(read: &Read, object: &str, range: &Range<u64>) -> bool {
     read.0.ends_with(object)
@@ -893,11 +922,28 @@ fn metadata_a_query_loaded_is_not_read_again() {
             kept.iter().any(|(_, what, _)| *what == wanted),
             "{shape}: the readers keep the {wanted}: {kept:?}"
         );
+        // A ranked search loads norms into every reader, so the drop after it
+        // replaces each with its metadata alone: what the second run finds
+        // kept is what that replacement kept.
+        let table = conn.open_table_handle(TABLE).expect("open");
+        let before = table.kept_readers_by_path();
+        run(&conn, &stores, RANKED_SEARCH);
+        let replaced: Vec<String> = table
+            .kept_readers_by_path()
+            .into_iter()
+            .filter(|reader| !before.contains(reader))
+            .map(|(path, _)| path)
+            .collect();
+        let checked: Vec<_> = kept
+            .iter()
+            .filter(|(object, what, _)| *what == wanted && replaced.contains(object))
+            .collect();
+        assert!(
+            !checked.is_empty(),
+            "{shape}: the ranked search replaced a reader keeping the {wanted}: {replaced:?}"
+        );
         let (_, second) = run(&conn, &stores, sql);
-        for (object, what, range) in &kept {
-            if *what != wanted {
-                continue;
-            }
+        for (object, what, range) in checked {
             assert!(
                 first.iter().any(|read| overlaps(read, object, range)),
                 "{shape}: the first run read the {what} of {object}"

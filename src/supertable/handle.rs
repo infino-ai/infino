@@ -360,6 +360,19 @@ impl Supertable {
             .collect()
     }
 
+    /// Each kept reader's address, by its file's storage path.
+    pub(crate) fn kept_readers_by_path(&self) -> Vec<(String, usize)> {
+        let manifest = self.inner.manifest.load();
+        manifest
+            .get_all_superfiles()
+            .iter()
+            .filter_map(|entry| {
+                let reader = self.inner.options.store.lazy(&entry.uri)?;
+                Some((entry.storage_path(), Arc::as_ptr(&reader) as usize))
+            })
+            .collect()
+    }
+
     /// The readers the table keeps, by address, sorted.
     pub(crate) fn kept_reader_addresses(&self) -> Vec<usize> {
         self.inner.options.store.kept_reader_addresses()
