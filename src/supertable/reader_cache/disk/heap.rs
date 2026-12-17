@@ -148,7 +148,11 @@ impl FreeQueue {
 }
 
 /// The process's freeing thread.
-static FREE: FreeQueue = FreeQueue::new(|| give_back_if_short(&PROCESS, hand_back_freed));
+static FREE: FreeQueue = FreeQueue::new(|| {
+    give_back_if_short(&PROCESS, || {
+        hand_back_freed();
+    })
+});
 
 /// Free each batch as it comes, and call `give_back` `after` that, once for all the batches freed
 /// by then, and no sooner than [`GIVE_BACK_EVERY`] after the last call. Runs for as

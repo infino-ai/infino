@@ -22,7 +22,9 @@ const UNPAID_BACKOFF: Duration = Duration::from_secs(10);
 /// A release paid off if the process shrank by at least this fraction of it.
 const PAID_DIVISOR: u64 = 2;
 
-/// When the last release that did not pay off was.
+/// When the last release that did not pay off was. On an allocator `purge_allocator` cannot purge
+/// (the bindings on musl and macOS) a release rarely pays off, so at most one is tried per
+/// [`UNPAID_BACKOFF`].
 static UNPAID: Unpaid = Unpaid::new(UNPAID_BACKOFF);
 
 /// A cache that can give back part of what it keeps.
