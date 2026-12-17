@@ -98,6 +98,37 @@ pub(crate) struct TermHead {
 /// [`FtsReader::term_blob_id_bitmap`] ORs a term's postings into a bitset rather than listing them.
 const DENSE_TERM_SHARE: u64 = 256;
 
+/// The documents of a term's `cursors` (one, or none for an absent term) in a blob of `n_docs`
+/// documents, as blob ids: a bitset for a term in a large share of them, else a merge.
+fn cursors_blob_id_bitmap(
+    cursors: Vec<TermCursor>,
+    n_docs: u32,
+) -> Result<RoaringBitmap, FtsError> {
+    match cursors.as_slice() {
+        [cursor] if cursor.df.saturating_mul(DENSE_TERM_SHARE) >= u64::from(n_docs) => {
+            // The bitset spans this blob's documents; a list reaching past them is a
+            // damaged blob, refused before it can index out of the bitset.
+            let last = match cursor.predecoded {
+                true => cursor.block_doc_ids[..cursor.block_n].iter().max().copied(),
+                false => cursor.blocks.last().map(|block| block.last_doc_id),
+            };
+            if last.is_some_and(|doc| doc >= n_docs) {
+                return Err(FtsError::Read(ReadError::Malformed(
+                    "fts posting names a document past the blob's end".into(),
+                )));
+            }
+            let mut bits = vec![0u64; n_docs as usize / u64::BITS as usize + 1];
+            or_cursors_into_bitset(&mut bits, &cursors);
+            Ok(bitset_bitmap(&bits))
+        }
+        _ => {
+            let docs = or_merge_unranked(cursors);
+            Ok(RoaringBitmap::from_sorted_iter(docs.iter().copied())
+                .unwrap_or_else(|_| docs.into_iter().collect()))
+        }
+    }
+}
+
 impl FtsReader {
     /// Unranked doc-at-a-time walk over heterogeneous atoms, calling
     /// `on_doc` for every matching doc in ascending order. `And` walks
@@ -551,34 +582,18 @@ impl FtsReader {
         term: &str,
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
+        pool: Option<&ThreadPool>,
     ) -> Result<(RoaringBitmap, MatchWork), FtsError> {
         let (cursors, mut work) = self
             .term_cursors_prefetched(column, &[term], prefetched, dict)
             .await?;
         let n_docs = self.n_docs;
-        let (docs, walk_ns) = timed_section(|| match cursors.as_slice() {
-            [cursor] if cursor.df.saturating_mul(DENSE_TERM_SHARE) >= u64::from(n_docs) => {
-                // The bitset spans this blob's documents; a list reaching past them is a
-                // damaged blob, refused before it can index out of the bitset.
-                let last = match cursor.predecoded {
-                    true => cursor.block_doc_ids[..cursor.block_n].iter().max().copied(),
-                    false => cursor.blocks.last().map(|block| block.last_doc_id),
-                };
-                if last.is_some_and(|doc| doc >= n_docs) {
-                    return Err(FtsError::Read(ReadError::Malformed(
-                        "fts posting names a document past the blob's end".into(),
-                    )));
-                }
-                let mut bits = vec![0u64; n_docs as usize / u64::BITS as usize + 1];
-                or_cursors_into_bitset(&mut bits, &cursors);
-                Ok(bitset_bitmap(&bits))
-            }
-            _ => {
-                let docs = or_merge_unranked(cursors);
-                Ok(RoaringBitmap::from_sorted_iter(docs.iter().copied())
-                    .unwrap_or_else(|_| docs.into_iter().collect()))
-            }
-        });
+        // The walk is CPU over the term's whole list: on the pool, so a caller running many
+        // files' walks at once runs them on as many threads.
+        let (docs, walk_ns) = on_pool_or_here(pool, "term bitmap", move || {
+            timed_section(|| cursors_blob_id_bitmap(cursors, n_docs))
+        })
+        .await?;
         work.kernel_cpu_ns = walk_ns;
         Ok((docs?, work))
     }
@@ -2439,7 +2454,7 @@ mod tests {
                     .expect("listed");
                 let listed: RoaringBitmap = listed.iter().map(|id| id.get()).collect();
                 let (bitmap, _) = r
-                    .term_blob_id_bitmap("body", term, None, &QueryDict::default())
+                    .term_blob_id_bitmap("body", term, None, &QueryDict::default(), None)
                     .await
                     .expect("bitmap");
                 assert_eq!(bitmap, listed, "{term}, reordered: {}", order.is_some());
@@ -2463,7 +2478,7 @@ mod tests {
         let mut r = FtsReader::open(blob, &json).expect("open");
         r.n_docs = DAMAGED_CLAIMED_DOCS;
         let refused = r
-            .term_blob_id_bitmap("body", "all", None, &QueryDict::default())
+            .term_blob_id_bitmap("body", "all", None, &QueryDict::default(), None)
             .await;
         assert!(
             matches!(refused, Err(FtsError::Read(ReadError::Malformed(_)))),

@@ -3515,12 +3515,13 @@ impl SuperfileReader {
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
         space: SetSpace,
+        pool: Option<&ThreadPool>,
     ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts
-            .term_rows(column, analyzer, terms, prefetched, dict, space)
+            .term_rows(column, analyzer, terms, prefetched, dict, space, pool)
             .await?)
     }
 

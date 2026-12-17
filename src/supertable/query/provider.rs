@@ -2354,6 +2354,7 @@ impl SupertableProvider {
                         memos.get(&leaf.column).map(Arc::as_ref),
                         &dict,
                         space,
+                        Some(self.manifest.options.reader_pool.as_ref()),
                     )
                     .await;
                 match read {
@@ -2450,6 +2451,7 @@ impl SupertableProvider {
                             memos.get(column).map(Arc::as_ref),
                             &dict,
                             space,
+                            Some(self.manifest.options.reader_pool.as_ref()),
                         )
                         .await
                 }
@@ -2595,6 +2597,7 @@ impl SupertableProvider {
                             memos.get(&text.column).map(Arc::as_ref),
                             &dict,
                             space,
+                            Some(self.manifest.options.reader_pool.as_ref()),
                         )
                         .await
                         .map_err(QueryError::from)?;
@@ -3322,6 +3325,7 @@ impl SupertableProvider {
                     memos.get(key).map(Arc::as_ref),
                     &dict,
                     space,
+                    Some(self.manifest.options.reader_pool.as_ref()),
                 )
                 .await;
             match read {
