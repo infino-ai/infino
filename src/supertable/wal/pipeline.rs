@@ -808,10 +808,14 @@ async fn append_replacement_rows(
     let uri = SuperfileUri(preallocated_superfile_id);
     let entry = Arc::new(SuperfileEntry {
         stem: None,
-        physical_schema: Some(Arc::new(PhysicalSchema::of_reader(
-            &reader,
-            &manifest.options.legacy_names(),
-        ))),
+        physical_schema: Some(Arc::new(
+            PhysicalSchema::of_reader(&reader, &manifest.options.legacy_names())
+                .with_constant_false(|id| {
+                    scalar_stats
+                        .get(&id)
+                        .is_some_and(ScalarStatsAgg::is_all_false)
+                }),
+        )),
         // Stamped to the winning commit version later, in `ManifestSnapshot::update`.
         birth_version: 0,
         superfile_id: preallocated_superfile_id,

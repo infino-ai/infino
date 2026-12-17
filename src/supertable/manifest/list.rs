@@ -1483,6 +1483,19 @@ impl ScalarStatsAgg {
         }
     }
 
+    /// Whether the column is a boolean false in every row: no nulls, and
+    /// both bounds `false`. Such a column is recorded on its file's entry by
+    /// id alone ([`crate::supertable::schema::PhysicalSchema::with_constant_false`]).
+    pub(crate) fn is_all_false(&self) -> bool {
+        let is_false = |bound: &ArrayRef| {
+            matches!(
+                ScalarValue::try_from_array(bound.as_ref(), 0),
+                Ok(ScalarValue::Boolean(Some(false)))
+            )
+        };
+        self.null_count == Some(0) && is_false(&self.min) && is_false(&self.max)
+    }
+
     /// Whether the column had no non-null value: the min bound is null
     /// only when nothing fed it.
     pub(crate) fn all_null(&self) -> bool {

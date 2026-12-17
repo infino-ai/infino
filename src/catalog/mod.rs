@@ -9652,6 +9652,78 @@ mod tests {
         assert!(!scans(&plan), "answered from manifest stats, no scan");
     }
 
+    /// A file whose rows all hold `false` in a flag column records the flag on its manifest entry
+    /// by id alone, and every question about the flag still answers as if it were listed: the
+    /// file holds it (it is not taken for a file that leaves it out, whose rows read null), and
+    /// filters and counts over it are right on a fresh connection that reads the entries back.
+    #[test]
+    fn an_all_false_flag_is_recorded_by_id_and_still_answers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("quiet", DataType::Boolean, true),
+        ]));
+        let rows = |titles: &[&str], quiet: Vec<Option<bool>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(titles.to_vec())),
+                    Arc::new(BooleanArray::from(quiet)),
+                ],
+            )
+            .expect("batch")
+        };
+        {
+            let conn = connect(&uri).expect("connect");
+            let table = conn
+                .create_table("flags", Arc::clone(&schema), IndexSpec::new())
+                .expect("create");
+            table
+                .append(&rows(&["a", "b", "c"], vec![Some(false); 3]), None)
+                .expect("append all false");
+            table
+                .append(&rows(&["d", "e"], vec![Some(true), None]), None)
+                .expect("append mixed");
+            let reader = table.local_handle().reader().expect("reader");
+            let quiet = reader.manifest().field_id("quiet").expect("quiet");
+            let entries = reader.manifest().get_all_superfiles().to_vec();
+            let physical = |n_docs: u64| {
+                let entry = entries
+                    .iter()
+                    .find(|e| e.n_docs == n_docs)
+                    .expect("one entry per append");
+                Arc::clone(entry.physical_schema.as_ref().expect("stamped"))
+            };
+            let all_false = physical(3);
+            assert_eq!(all_false.constant_false(), &[quiet]);
+            assert!(all_false.column_by_id(quiet).is_none() && all_false.holds(quiet));
+            let mixed = physical(2);
+            assert!(mixed.constant_false().is_empty() && mixed.column_by_id(quiet).is_some());
+        }
+        let conn = connect(&uri).expect("reconnect");
+        for (sql, want) in [
+            ("SELECT count(*) FROM flags WHERE quiet = true", 1),
+            ("SELECT count(*) FROM flags WHERE quiet = false", 3),
+            ("SELECT count(*) FROM flags WHERE NOT quiet", 3),
+            ("SELECT count(*) FROM flags WHERE quiet IS NULL", 1),
+            ("SELECT count(*) FROM flags WHERE quiet IS NOT NULL", 4),
+            ("SELECT count(quiet) FROM flags", 4),
+            (
+                "SELECT count(*) FROM flags WHERE quiet = false AND title = 'b'",
+                1,
+            ),
+        ] {
+            let n = conn.query_sql(sql).expect(sql)[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 count")
+                .value(0);
+            assert_eq!(n, want, "{sql}");
+        }
+    }
+
     /// Distinct values one append of the past-the-limits fixture holds: a table past what a
     /// superfile keeps, since each entry takes at least its 8-byte count.
     const PAST_THE_FILE_BUDGET: usize = VALUE_TABLES_BUDGET_BYTES / size_of::<u64>() + 1;

@@ -6081,10 +6081,15 @@ pub(super) fn prepare_superfile_named(
         superfile_id: shard.superfile_id,
         uri,
         stem: stem.map(str::to_owned),
-        physical_schema: Some(Arc::new(PhysicalSchema::of_reader(
-            &reader,
-            &manifest.options.legacy_names(),
-        ))),
+        physical_schema: Some(Arc::new(
+            PhysicalSchema::of_reader(&reader, &manifest.options.legacy_names())
+                .with_constant_false(|id| {
+                    shard
+                        .scalar_stats
+                        .get(&id)
+                        .is_some_and(ScalarStatsAgg::is_all_false)
+                }),
+        )),
         n_docs: shard.n_docs,
         id_min: shard.id_min,
         id_max: shard.id_max,

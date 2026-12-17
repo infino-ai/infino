@@ -44,7 +44,7 @@
 //! without yet committing to a specific early-termination
 //! algorithm.
 
-use std::{cmp::Ordering, slice, sync::Arc};
+use std::{borrow::Cow, cmp::Ordering, slice, sync::Arc};
 
 use arrow_schema::DataType;
 use datafusion::scalar::ScalarValue;
@@ -449,7 +449,9 @@ impl ColumnTypeGuard {
         };
         match entry.physical_schema.as_ref() {
             Some(physical) => Resolution {
-                physical: physical.column_by_id(current.id).cloned(),
+                physical: physical
+                    .column_named(current.id, &current.name)
+                    .map(Cow::into_owned),
                 ..current.clone()
             }
             .needs_cast(),
@@ -470,7 +472,7 @@ pub(crate) fn file_lacks_column(entry: &SuperfileEntry, column: FieldId) -> bool
         && entry
             .physical_schema
             .as_ref()
-            .is_some_and(|physical| physical.column_by_id(column).is_none())
+            .is_some_and(|physical| !physical.holds(column))
 }
 
 /// Whether a column's stats could still match `IS [NOT] NULL`, shared by
