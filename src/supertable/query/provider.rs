@@ -6253,7 +6253,15 @@ impl TableProvider for SupertableProvider {
         };
         let read_names: HashSet<&str> = read_columns.iter().copied().collect();
         // When each superfile's index is worth using. A range pays only by the pages it skips, so
-        // it is also capped at the read columns' page count, with no floor.
+        // it is also capped at the read columns' page count, with no floor. Dropping a
+        // selection leaves an exact conjunct to walk its column's whole dictionary, so where that
+        // walk does not pay, the plain floor keeps the selection.
+        let exact_walk_pays = exact_check.is_none_or(|check| {
+            check.filter.leaves().into_iter().all(|leaf| {
+                let walks = leaf.kind == LeafKind::Contains || walks_every_term_of(leaf);
+                !walks || self.dictionary_walk_pays(&leaf.column)
+            })
+        });
         let selection_gate = |plan: &CandidatePlan, prepared: &PreparedScanFile| {
             let n_docs = prepared.reader.n_docs();
             let index = match plan.only_ranges() {
@@ -6263,7 +6271,9 @@ impl TableProvider for SupertableProvider {
                         .pages_per_column(&read_columns)
                         .map_or(fraction, |pages| pages.min(fraction))
                 }
-                false if matches!(plan, CandidatePlan::Unbounded) => pushdown_rows(n_docs),
+                false if !exact_walk_pays || matches!(plan, CandidatePlan::Unbounded) => {
+                    pushdown_rows(n_docs)
+                }
                 false => selectable_rows(n_docs, || prepared.stored_bytes(&read_names)),
             };
             let density_cap = (n_docs as f64 * PUSHDOWN_MAX_DENSITY) as u64;
@@ -9734,6 +9744,12 @@ pub(crate) mod tests {
         );
     }
 
+    /// Rows of a file whose index may select up to the plain floor, or 1% of them.
+    const BESIDE_ILIKE_ROWS: usize = 20_000;
+    /// One row in this many holds the needle: over 1% of them, under the floor. Even, so each
+    /// ends in `w0`.
+    const BESIDE_ILIKE_NEEDLE_EVERY: usize = 20;
+
     #[test]
     fn a_lowercased_like_is_exact_only_where_the_walk_pays() {
         let (provider, _rt) = provider_over_mango_superfiles();
@@ -9742,6 +9758,53 @@ pub(crate) mod tests {
         assert!(provider.exact_filter(&filter, &fts_cols).is_some());
         provider.dictionary_walks.insert("title".to_owned(), false);
         assert!(provider.exact_filter(&filter, &fts_cols).is_none());
+    }
+
+    /// Beside an `ILIKE`, a narrow filter's rows have their text checked where walking the
+    /// dictionary costs more, and are left to the walk where it costs less.
+    #[test]
+    fn a_narrow_filter_beside_an_ilike_is_kept_where_the_walk_costs_more() {
+        let st = Supertable::create(cat_title_opts()).expect("create");
+        let titles: Vec<String> = (0..BESIDE_ILIKE_ROWS)
+            .map(|row| match row % BESIDE_ILIKE_NEEDLE_EVERY {
+                0 => format!("needle w{}", row % 2),
+                _ => format!("other w{}", row % 2),
+            })
+            .collect();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let mut writer = st.writer().expect("writer");
+        writer
+            .append(&cat_title_batch(&vec!["lang"; titles.len()], &titles))
+            .expect("append");
+        writer.commit().expect("commit");
+        let sql = format!(
+            "SELECT count(*) FROM {TABLE_NAME} WHERE title LIKE 'needle %' AND title ILIKE '%W1%'"
+        );
+        let checked = |walk_pays: bool| {
+            let (count, stats) = with_op_stats(|| {
+                let provider = provider_of(&st);
+                provider
+                    .dictionary_walks
+                    .insert("title".to_owned(), walk_pays);
+                let ctx =
+                    sql_session_context(&st.options().connection_memory_budget, None).expect("ctx");
+                ctx.register_table(TABLE_NAME, Arc::new(provider) as Arc<dyn TableProvider>)
+                    .expect("register");
+                query_runtime().block_on(async {
+                    let batches = ctx.sql(&sql).await.expect("plan").collect().await;
+                    batches.expect("run")[0]
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("a count")
+                        .value(0)
+                })
+            });
+            (count, stats.rows_materialized)
+        };
+        assert_eq!(checked(true), (0, 0));
+        let needles = (BESIDE_ILIKE_ROWS / BESIDE_ILIKE_NEEDLE_EVERY) as u64;
+        assert_eq!(checked(false), (0, needles));
     }
 
     #[test]
