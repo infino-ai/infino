@@ -3146,6 +3146,7 @@ mod tests {
                 },
                 value_count_carry::MAX_TABLE_VALUE_COUNTS,
             },
+            schema::FieldId,
             wal::{
                 WalStore,
                 lease::DEFAULT_LEASE_DURATION,
@@ -9650,6 +9651,201 @@ mod tests {
         assert_eq!((column(0), column(1)), (2, 5));
         let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
         assert!(!scans(&plan), "answered from manifest stats, no scan");
+    }
+
+    /// The titles `sql` selects from `conn`, sorted.
+    fn titles_of(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut out: Vec<String> = conn
+            .query_sql(sql)
+            .expect(sql)
+            .iter()
+            .flat_map(|b| {
+                let titles = b.column(0).as_string::<i64>();
+                (0..b.num_rows())
+                    .map(|i| titles.value(i).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// A filter of boolean columns tested true (`a`, `a = true`, `a IS TRUE`, and `AND` / `OR`
+    /// of them) is answered from the flag index, the rows where each column is true kept as
+    /// the postings of its id: the scan applies it whole, so no row filter is left above it, and
+    /// it gives the rows the row filter would, NULLs included. A `NOT` of a flag stays a row
+    /// filter, which keeps no row where the flag is NULL. A compaction carries the index.
+    #[test]
+    fn flag_filters_are_answered_from_the_flag_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("a", DataType::Boolean, true),
+            Field::new("b", DataType::Boolean, true),
+        ]));
+        let table = conn
+            .create_table("flags", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let rows = |titles: &[&str], a: Vec<Option<bool>>, b: Vec<Option<bool>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(titles.to_vec())),
+                    Arc::new(BooleanArray::from(a)),
+                    Arc::new(BooleanArray::from(b)),
+                ],
+            )
+            .expect("batch")
+        };
+        table
+            .append(
+                &rows(
+                    &["p", "q", "r"],
+                    vec![Some(true), Some(true), Some(false)],
+                    vec![Some(true), Some(false), Some(true)],
+                ),
+                None,
+            )
+            .expect("append");
+        table
+            .append(
+                &rows(
+                    &["s", "t", "u"],
+                    vec![Some(false), Some(true), None],
+                    vec![Some(false), None, Some(false)],
+                ),
+                None,
+            )
+            .expect("append");
+        let indexed: &[(&str, &[&str])] = &[
+            ("a", &["p", "q", "t"]),
+            ("a = true", &["p", "q", "t"]),
+            ("a IS TRUE", &["p", "q", "t"]),
+            ("a AND b", &["p"]),
+            ("a OR b", &["p", "q", "r", "t"]),
+            ("(a OR b) AND b", &["p", "r"]),
+        ];
+        let filtered: &[(&str, &[&str])] = &[
+            ("a AND NOT b", &["q"]),
+            ("a IS NOT TRUE", &["r", "s", "u"]),
+            ("NOT a", &["r", "s"]),
+            ("a AND title = 'q'", &["q"]),
+        ];
+        let check = |stage: &str| {
+            for &(filter, want) in indexed.iter().chain(filtered) {
+                let sql = format!("SELECT title FROM flags WHERE {filter}");
+                assert_eq!(titles_of(&conn, &sql), want, "{stage}: {sql}");
+                let count = format!("SELECT count(*) FROM flags WHERE {filter}");
+                let n = conn.query_sql(&count).expect(&count)[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64 count")
+                    .value(0);
+                assert_eq!(n as usize, want.len(), "{stage}: {count}");
+            }
+            for &(filter, _) in indexed {
+                let sql = format!("EXPLAIN SELECT title FROM flags WHERE {filter}");
+                let plan = pretty_format_batches(&conn.query_sql(&sql).expect(&sql))
+                    .expect("format plan")
+                    .to_string();
+                assert!(
+                    !plan.contains("Filter: "),
+                    "{stage}: the flag index answers {filter} whole:\n{plan}"
+                );
+            }
+        };
+        check("appended");
+        let flagged = || {
+            let reader = table.local_handle().reader().expect("reader");
+            let entries = reader.manifest().get_all_superfiles().to_vec();
+            entries
+                .iter()
+                .all(|e| e.fts_summary.contains_key(&FieldId::FLAGS))
+        };
+        assert!(flagged(), "every superfile holds the flag index");
+        table
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: 2,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        assert_eq!(
+            table
+                .local_handle()
+                .reader()
+                .expect("reader")
+                .n_superfiles(),
+            1,
+            "the compaction merged both files"
+        );
+        assert!(flagged(), "the merged superfile holds the flag index");
+        check("compacted");
+    }
+
+    /// A table's first boolean column, added after files without one were written, gives the
+    /// files written since a flag index the earlier ones lack: their merge derives it for every
+    /// row from the rows themselves, and a filter on the flag reads it.
+    #[test]
+    fn a_merge_derives_the_flag_index_a_file_lacks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let plain = Arc::new(Schema::new(vec![Field::new(
+            "title",
+            DataType::LargeUtf8,
+            false,
+        )]));
+        let table = conn
+            .create_table("late", Arc::clone(&plain), IndexSpec::new())
+            .expect("create");
+        let titles = RecordBatch::try_new(
+            Arc::clone(&plain),
+            vec![Arc::new(LargeStringArray::from(vec!["p", "q"]))],
+        )
+        .expect("batch");
+        table.append(&titles, None).expect("append without a flag");
+        table
+            .apply_schema(
+                &SchemaPatch::new(vec![FieldPatch::named("a").with_type(DataType::Boolean)]),
+                None,
+            )
+            .expect("add a flag");
+        let flagged = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("a", DataType::Boolean, true),
+        ]));
+        let with_flag = RecordBatch::try_new(
+            Arc::clone(&flagged),
+            vec![
+                Arc::new(LargeStringArray::from(vec!["r", "s", "t"])),
+                Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
+            ],
+        )
+        .expect("batch");
+        table.append(&with_flag, None).expect("append with a flag");
+        assert_eq!(titles_of(&conn, "SELECT title FROM late WHERE a"), ["r"]);
+        table
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: 2,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        let reader = table.local_handle().reader().expect("reader");
+        assert_eq!(reader.n_superfiles(), 1, "the compaction merged both files");
+        assert!(
+            reader
+                .manifest()
+                .get_all_superfiles()
+                .iter()
+                .all(|e| e.fts_summary.contains_key(&FieldId::FLAGS)),
+            "the merged superfile holds the flag index"
+        );
+        assert_eq!(titles_of(&conn, "SELECT title FROM late WHERE a"), ["r"]);
+        assert_eq!(
+            titles_of(&conn, "SELECT title FROM late WHERE a IS NOT TRUE"),
+            ["p", "q", "s", "t"]
+        );
     }
 
     /// Distinct values one append of the past-the-limits fixture holds: a table past what a

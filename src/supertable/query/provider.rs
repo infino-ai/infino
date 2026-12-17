@@ -1527,7 +1527,12 @@ impl SupertableProvider {
     /// sight), so the pushdown and the scan always decide the same way.
     fn exact_filter(&self, filter: &Expr, fts_cols: &HashSet<&str>) -> Option<ExactFilter> {
         let manifest = &self.manifest;
-        let exact = exact_filter(filter, fts_cols, &|col| manifest.try_fts_tokenizer_for(col))?;
+        let exact = exact_filter(
+            filter,
+            fts_cols,
+            &|col| manifest.try_fts_tokenizer_for(col),
+            &|col| manifest.flag_id(col),
+        )?;
         // A fuzzy word becomes the terms it expands to, once a scan has read
         // them; before that (the pushdown's judgement) it stays a fuzzy leaf,
         // exact all the same.
@@ -1735,16 +1740,20 @@ impl SupertableProvider {
                 if out[at].is_some() {
                     continue;
                 }
-                let keyword =
-                    exact_filter(filter, fts_cols, &|col| manifest.try_fts_tokenizer_for(col))
-                        .filter(|tree| {
-                            let leaves = tree.leaves();
-                            !leaves.is_empty()
-                                && tree.texts().is_empty()
-                                && leaves.iter().all(|leaf| {
-                                    leaf.whole() && is_keyword_column(manifest, &leaf.column)
-                                })
-                        });
+                let keyword = exact_filter(
+                    filter,
+                    fts_cols,
+                    &|col| manifest.try_fts_tokenizer_for(col),
+                    &|col| manifest.flag_id(col),
+                )
+                .filter(|tree| {
+                    let leaves = tree.leaves();
+                    !leaves.is_empty()
+                        && tree.texts().is_empty()
+                        && leaves
+                            .iter()
+                            .all(|leaf| leaf.whole() && is_keyword_column(manifest, &leaf.column))
+                });
                 if let Some(tree) = keyword {
                     out[at] = Some((tree, true));
                 }
@@ -2076,9 +2085,12 @@ impl SupertableProvider {
         let exact: Vec<ExactFilter> = filters
             .iter()
             .filter_map(|filter| {
-                exact_filter(filter, &fts_cols, &|col| {
-                    manifest.try_fts_tokenizer_for(col)
-                })
+                exact_filter(
+                    filter,
+                    &fts_cols,
+                    &|col| manifest.try_fts_tokenizer_for(col),
+                    &|col| manifest.flag_id(col),
+                )
             })
             .collect();
         for leaf in exact.iter().flat_map(ExactFilter::leaves) {

@@ -83,7 +83,7 @@ use crate::{
     },
     superfile::{
         OpenOptions,
-        builder::{BuilderOptions, FtsConfig, VectorConfig},
+        builder::{BuilderOptions, FLAGS_COLUMN, FtsConfig, VectorConfig},
         vector::layout::VectorLayout,
     },
     supertable::{
@@ -1719,10 +1719,10 @@ pub(crate) fn builder_options_for(
     options: &SupertableOptions,
 ) -> BuilderOptions {
     let vector_configs = schema.vector_configs();
-    let fts_configs = schema.fts_configs();
+    let mut fts_configs = schema.fts_configs();
     // Vector columns live in the vector blob and index-only FTS columns in
     // no body at all, so the builder's schema does not carry their ids.
-    let outside_schema: Vec<(String, FieldId)> = vector_configs
+    let mut outside_schema: Vec<(String, FieldId)> = vector_configs
         .iter()
         .map(|vc| vc.column.as_str())
         .chain(
@@ -1733,8 +1733,19 @@ pub(crate) fn builder_options_for(
         )
         .filter_map(|column| Some((column.to_owned(), schema.id_of(column)?)))
         .collect();
+    // A table with a boolean column keeps the flag index beside its
+    // full-text columns: the rows where each flag is true, under its id.
+    let scalar_schema = schema.scalar_schema(&options.id_column);
+    if scalar_schema
+        .fields()
+        .iter()
+        .any(|f| f.data_type() == &DataType::Boolean)
+    {
+        fts_configs.push(FtsConfig::flags());
+        outside_schema.push((FLAGS_COLUMN.to_owned(), FieldId::FLAGS));
+    }
     let builder = BuilderOptions::new(
-        schema.scalar_schema(&options.id_column),
+        scalar_schema,
         options.id_column.clone(),
         fts_configs,
         vector_configs,
