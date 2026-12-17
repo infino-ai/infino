@@ -152,6 +152,7 @@ use crate::{
             ManifestSnapshot, SuperfileEntry, SuperfileUri, encoding::FTS_SUMMARY_TOO_OLD_MSG,
             term_index,
         },
+        options::KeepBetweenQueries,
         query::{
             SuperfileHit,
             candidate::{CandidatePlan, CandidateScope, RankScope, TermMemos},
@@ -3314,8 +3315,13 @@ impl SupertableReader {
                     // opens, and the gate would spend samples on a plan that
                     // cannot act. Its first wave is read without waiting, for the
                     // next query of these terms, and nothing is reported.
+                    // A table keeping only metadata keeps nothing for a next
+                    // query, so it reads nothing for one either: a read left
+                    // running could land after the query's data was dropped.
                     Some(prepared) if units.len() <= window => {
-                        prepared.prefetch(Arc::clone(index));
+                        if manifest.options.keep_between_queries != KeepBetweenQueries::Metadata {
+                            prepared.prefetch(Arc::clone(index));
+                        }
                     }
                     Some(prepared) => {
                         replan = Some(Box::pin(async move {
