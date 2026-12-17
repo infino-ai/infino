@@ -2294,7 +2294,10 @@ fn exact_flag(filter: &Expr, flag_id: &dyn Fn(&str) -> Option<FieldId>) -> Optio
 /// tree's leaves are on ([`negation_covered`]). A row the positive conjunct
 /// holds for has a value in that column, so the negated tree is true or
 /// false there, never NULL, and the `AND` is the positive rows less the
-/// negated ones.
+/// negated ones. A negated tree of flags stands beside any positive
+/// conjunct: where a file may hold a NULL in a negated flag, that flag's
+/// rows are read with every other row of the file doubtful, so those rows
+/// are checked against their values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExactFilter {
     Contains(ExactContains),
@@ -2390,10 +2393,15 @@ pub(crate) fn negation_covered(negated: &ExactFilter, positives: &[&ExactFilter]
     let [column] = columns.iter().collect::<Vec<_>>()[..] else {
         return false;
     };
-    // The flag index holds many columns: a row another flag is true in may
-    // hold a NULL in the negated one, where `NOT` is NULL, not true.
+    // The flag index holds many columns, so no positive conjunct proves the
+    // negated flags hold a value. Each file says so instead: a negated flag
+    // its statistics count no NULL in is exact there, and one that may hold
+    // a NULL leaves the file's other rows doubtful (see
+    // `ExactCheck::negated_flags`).
     if *column == FLAGS_COLUMN {
-        return false;
+        return positives
+            .iter()
+            .any(|positive| !matches!(positive, ExactFilter::Not(_)));
     }
     positives.iter().any(|positive| {
         !matches!(positive, ExactFilter::Not(_)) && positive.columns() == HashSet::from([*column])
