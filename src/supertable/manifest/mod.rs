@@ -45,7 +45,7 @@ use crate::{
         fts::{analysis::chain_tokenizer, tokenize::Tokenizer},
         vector::builder::VectorConfig,
     },
-    supertable::options::builder_options_for,
+    supertable::options::{builder_options_for, keeps_flag_index},
 };
 
 pub mod term_range;
@@ -743,6 +743,16 @@ impl ManifestSnapshot {
         let field = schema.field_named(column)?;
         (field.data_type == DataType::Boolean && field.converting_from.is_none())
             .then_some(field.id)
+    }
+
+    /// Whether this table's superfiles keep the flag index
+    /// ([`FLAGS_COLUMN`]; see [`keeps_flag_index`]).
+    pub(crate) fn keeps_flag_index(&self) -> bool {
+        keeps_flag_index(
+            &self
+                .table_schema()
+                .scalar_schema(&self.superfile_list.options.id_column),
+        )
     }
 
     /// Every live column in declared order, unstamped.

@@ -1560,12 +1560,7 @@ impl SupertableProvider {
     /// sight), so the pushdown and the scan always decide the same way.
     fn exact_filter(&self, filter: &Expr, fts_cols: &HashSet<&str>) -> Option<ExactFilter> {
         let manifest = &self.manifest;
-        let exact = exact_filter(
-            filter,
-            fts_cols,
-            &|col| manifest.try_fts_tokenizer_for(col),
-            &|col| manifest.flag_id(col),
-        )?;
+        let exact = exact_filter_on(manifest, filter, fts_cols)?;
         // A fuzzy word becomes the terms it expands to, once a scan has read
         // them; before that (the pushdown's judgement) it stays a fuzzy leaf,
         // exact all the same.
@@ -1773,13 +1768,7 @@ impl SupertableProvider {
                 if out[at].is_some() {
                     continue;
                 }
-                let keyword = exact_filter(
-                    filter,
-                    fts_cols,
-                    &|col| manifest.try_fts_tokenizer_for(col),
-                    &|col| manifest.flag_id(col),
-                )
-                .filter(|tree| {
+                let keyword = exact_filter_on(manifest, filter, fts_cols).filter(|tree| {
                     let leaves = tree.leaves();
                     !leaves.is_empty()
                         && tree.texts().is_empty()
@@ -2117,14 +2106,7 @@ impl SupertableProvider {
         let mut wanted: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let exact: Vec<ExactFilter> = filters
             .iter()
-            .filter_map(|filter| {
-                exact_filter(
-                    filter,
-                    &fts_cols,
-                    &|col| manifest.try_fts_tokenizer_for(col),
-                    &|col| manifest.flag_id(col),
-                )
-            })
+            .filter_map(|filter| exact_filter_on(manifest, filter, &fts_cols))
             .collect();
         for leaf in exact.iter().flat_map(ExactFilter::leaves) {
             let key = (leaf.column.clone(), leaf.needle.clone());
@@ -2332,10 +2314,16 @@ impl SupertableProvider {
             let mut rows = RoaringBitmap::new();
             let mut every_leaf_read = true;
             for leaf in leaves {
-                // A file that holds none of the column has no row.
-                let Some(file_column) =
-                    reader.fts_label(self.manifest.field_id(&leaf.column), &leaf.column)
-                else {
+                let file_column =
+                    reader.fts_label(self.manifest.field_id(&leaf.column), &leaf.column);
+                let Some(file_column) = file_column else {
+                    // A file without the flag index: the general path below
+                    // checks its rows against the flags' columns.
+                    if leaf.column == FLAGS_COLUMN {
+                        every_leaf_read = false;
+                        break;
+                    }
+                    // A file that holds none of the column has no row.
                     continue;
                 };
                 let read = reader
@@ -2428,6 +2416,14 @@ impl SupertableProvider {
             // The file's label for the column, its old name after a rename.
             let file_column = reader.fts_label(self.manifest.field_id(column), column);
             let read = match file_column {
+                // A file written without the flag index (before it existed,
+                // or by an engine that drops it) holds its flags only in
+                // their columns: every live row is doubtful, and is checked
+                // against them.
+                None if column == FLAGS_COLUMN => Ok((
+                    vec![every_live_row_doubtful(reader, tombstones); needles.len()],
+                    MatchWork::default(),
+                )),
                 // A file that holds none of the column has no row.
                 None => Ok((
                     vec![ContainsRows::default(); needles.len()],
@@ -2627,17 +2623,14 @@ impl SupertableProvider {
             text_rows.push((text, rows));
         }
         drop(dict);
-        // A negated flag this file's statistics do not count free of NULLs
-        // may be NULL in any row it is not true in, where its `NOT` is NULL
-        // too: those rows are doubtful, so they are checked against their
-        // values rather than kept as the negation's.
-        let mut every_row: Option<RoaringBitmap> = None;
-        for leaf in check.negated_flags() {
-            let holds_no_null = leaf
-                .needle
-                .parse::<u32>()
-                .ok()
-                .and_then(|id| entry.scalar_stats.column(FieldId(id)))
+        // If this file may hold a NULL in a negated flag, a row where the
+        // flag is not true may be NULL, and NOT NULL drops the row: check
+        // those rows against their values.
+        let mut every_row: Option<ContainsRows> = None;
+        for (leaf, flag) in check.negated_flags() {
+            let holds_no_null = entry
+                .scalar_stats
+                .column(flag)
                 .is_some_and(|stats| stats.null_count() == Some(0));
             if holds_no_null {
                 continue;
@@ -2646,13 +2639,9 @@ impl SupertableProvider {
             let Some(rows) = leaf_rows.get_mut(&key) else {
                 continue;
             };
-            let every = every_row.get_or_insert_with(|| {
-                let mut every = RoaringBitmap::new();
-                every.insert_range(0..u32::try_from(reader.n_docs()).unwrap_or(u32::MAX));
-                every -= tombstones;
-                every
-            });
-            rows.doubtful |= &*every - &rows.proven;
+            let every =
+                every_row.get_or_insert_with(|| every_live_row_doubtful(reader, tombstones));
+            rows.doubtful |= &every.doubtful - &rows.proven;
         }
         // Every leaf the tree reads has its rows; checked up front so the
         // lookups below cannot miss.
@@ -5084,6 +5073,22 @@ fn exact_limit_rows(
     }
 }
 
+/// [`exact_filter`] under `manifest`: its columns' analysis, and which are
+/// flags the flag index answers. The one place the query path decides it,
+/// so the pushdown, the scan and the prune always decide alike.
+fn exact_filter_on(
+    manifest: &ManifestSnapshot,
+    filter: &Expr,
+    fts_cols: &HashSet<&str>,
+) -> Option<ExactFilter> {
+    exact_filter(
+        filter,
+        fts_cols,
+        &|col| manifest.try_fts_tokenizer_for(col),
+        &|col| manifest.flag_id(col),
+    )
+}
+
 fn every_live_row_doubtful(reader: &SuperfileReader, tombstones: &RoaringBitmap) -> ContainsRows {
     let total = reader.n_docs();
     let mut every = RoaringBitmap::new();
@@ -5354,9 +5359,10 @@ impl ExactCheck {
         }))
     }
 
-    /// The leaves of the conjunction's `NOT` conjuncts over the flag index:
-    /// the flags it asks to be false (see [`negation_covered`]).
-    fn negated_flags(&self) -> Vec<&ExactContains> {
+    /// Flag leaves under this conjunction's NOT conjuncts, each with its
+    /// column: the flags whose NULLs could make the NOT NULL (see
+    /// [`negation_covered`]).
+    fn negated_flags(&self) -> Vec<(&ExactContains, FieldId)> {
         let ExactFilter::And(conjuncts) = &self.filter else {
             return Vec::new();
         };
@@ -5367,7 +5373,7 @@ impl ExactCheck {
                 _ => None,
             })
             .flatten()
-            .filter(|leaf| leaf.column == FLAGS_COLUMN)
+            .filter_map(|leaf| Some((leaf, leaf.flag?)))
             .collect()
     }
 
