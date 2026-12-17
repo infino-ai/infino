@@ -74,13 +74,15 @@ use parquet::{
 use rayon::{ThreadPool, prelude::*};
 use roaring::RoaringBitmap;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, warn};
 
 use crate::{
     error::{capped_column_list, closest_name},
     memory::{
         ConnectionMemoryBudget, over_process_limit, process_limit, process_limit_exceeded,
-        process_over_limit,
+        process_over_limit_after_hand_back,
+        stop::{current as current_stop, stopping},
     },
     runtime_bridge::{run_on_pool, run_on_pool_unless_blocking},
     runtime_metrics::{
@@ -392,22 +394,53 @@ pub(crate) async fn collect_plan_metered(
 ///    partition tasks and the search fan-out while executing). Work already inside a poll finishes
 ///    that poll first.
 ///  - `biased`: a reading over the limit wins even if the result lands in the same wakeup.
-pub(crate) async fn run_within_process_limit<T: Send + 'static>(
+///
+/// The statement runs with a stop of its own (see `memory::stop`), cancelled unless it succeeds:
+/// when it is refused, fails, panics or is dropped before it finishes, with a limit or without.
+/// The statistics work it started inside a poll then ends at its next group instead of running on
+/// for a result no one reads.
+pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'static>(
     collector: Option<Arc<OpStatsCollector>>,
-    statement: impl Future<Output = T> + Send + 'static,
-) -> DfResult<T> {
-    let Some(limit) = process_limit() else {
-        return Ok(statement.await);
+    statement: impl Future<Output = Result<T, E>> + Send + 'static,
+) -> DfResult<Result<T, E>> {
+    let stop = CancellationToken::new();
+    let unfinished = stop.clone().drop_guard();
+    let statement = stopping(Some(stop), statement);
+    let finished = match process_limit() {
+        None => Ok(statement.await),
+        Some(limit) => {
+            if let Some(anon) = process_over_limit_after_hand_back(limit).await {
+                return Err(over_process_limit(anon, limit));
+            }
+            let running =
+                SpawnedTask::spawn(attached_to_future(collector, statement.in_current_span()));
+            tokio::select! {
+                biased;
+                anon = process_limit_exceeded(limit) => return Err(over_process_limit(anon, limit)),
+                joined = running => {
+                    joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join)))
+                }
+            }
+        }
     };
-    if let Some(anon) = process_over_limit(limit) {
-        return Err(over_process_limit(anon, limit));
+    // A failure or a panic leaves the stop cancelled: what the statement started has no one left
+    // to answer.
+    if matches!(finished, Ok(Ok(_))) {
+        unfinished.disarm();
     }
-    let running = SpawnedTask::spawn(attached_to_future(collector, statement.in_current_span()));
-    tokio::select! {
-        biased;
-        anon = process_limit_exceeded(limit) => Err(over_process_limit(anon, limit)),
-        joined = running => joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join))),
-    }
+    finished
+}
+
+/// Run part of a statement (its planning, or a mutation's predicate resolve) on a task of its own.
+/// A `SpawnedTask` aborts the task when dropped, so a refusal or a cancel stops the file opens it
+/// is making instead of leaving them to run on, detached. The task carries the query's collector,
+/// as the prune counts the superfiles it weighed into it, and the statement's stop, which the scan
+/// opens it starts take with them.
+pub(crate) fn spawn_for_statement<T: Send + 'static>(
+    op_stats: Option<Arc<OpStatsCollector>>,
+    work: impl Future<Output = T> + Send + 'static,
+) -> SpawnedTask<T> {
+    SpawnedTask::spawn(stopping(current_stop(), attached_to_future(op_stats, work)))
 }
 
 /// Fold DataFusion's row instrumentation into the per-query stats after a
@@ -2969,6 +3002,7 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use datafusion::prelude::{col, lit};
+    use futures::future::pending;
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory, path::Path as ObjPath};
     use parquet::{
         arrow::{ArrowSchemaConverter, ArrowWriter},
@@ -2981,6 +3015,7 @@ mod tests {
     };
     use rayon::ThreadPoolBuilder;
     use tempfile::TempDir;
+    use tokio::sync::oneshot;
 
     use super::*;
     use crate::{
@@ -5379,5 +5414,50 @@ mod tests {
 
         let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(rows, 0);
+    }
+
+    /// A statement runs with a stop of its own. Dropped before it finishes (a cancel) or failed,
+    /// it cancels the stop, so the statistics work it started ends at its next group; one that
+    /// succeeds leaves it down.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_or_failed_statement_cancels_its_stop_and_a_finished_one_does_not() {
+        let (sent, seen) = oneshot::channel();
+        let running = tokio::spawn(run_within_process_limit(None, async move {
+            let _ = sent.send(current_stop());
+            pending::<Result<(), ()>>().await
+        }));
+        let parked = seen
+            .await
+            .expect("the statement started")
+            .expect("a statement runs with a stop");
+        assert!(!parked.is_cancelled(), "running, not stopped");
+        running.abort();
+        assert!(
+            running.await.expect_err("dropped").is_cancelled(),
+            "the statement was dropped before it finished"
+        );
+        assert!(
+            parked.is_cancelled(),
+            "a dropped statement cancels its stop"
+        );
+
+        for (succeeds, stopped, says) in [
+            (true, false, "a statement that succeeds stops nothing"),
+            (false, true, "a failed statement cancels its stop"),
+        ] {
+            let (sent, seen) = oneshot::channel();
+            let ran = run_within_process_limit(None, async move {
+                let _ = sent.send(current_stop());
+                if succeeds { Ok(()) } else { Err(()) }
+            })
+            .await
+            .expect("the statement runs");
+            assert_eq!(ran.is_ok(), succeeds, "the statement's own result");
+            let stop = seen
+                .await
+                .expect("the statement ran")
+                .expect("a statement runs with a stop");
+            assert_eq!(stop.is_cancelled(), stopped, "{says}");
+        }
     }
 }

@@ -104,7 +104,7 @@ use datafusion::{
 };
 use futures::{
     FutureExt,
-    future::{BoxFuture, try_join_all},
+    future::{BoxFuture, join, try_join_all},
 };
 use object_store::ObjectStore as OsObjectStore;
 use parquet::{
@@ -123,10 +123,12 @@ use tokio::{
     sync::{OnceCell, Semaphore},
     try_join,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, warn};
 use uuid::Uuid;
 
 use crate::{
+    memory::stop::current as current_stop,
     storage::StorageProvider,
     superfile::{
         ReadError, SuperfileReader,
@@ -296,8 +298,9 @@ fn prepare_scan_file(
     tier: OpenTier,
     parquet_meta: Arc<ParquetMetaData>,
     statistics: bool,
+    stop: Option<&CancellationToken>,
 ) -> DfResult<Arc<PreparedScanFile>> {
-    let prepared = describe_scan_file(entry, reader, tier, parquet_meta, statistics)?;
+    let prepared = describe_scan_file(entry, reader, tier, parquet_meta, statistics, stop)?;
     register_scan_file(scan_store, scan_footers, &prepared);
     Ok(Arc::new(prepared))
 }
@@ -310,11 +313,12 @@ fn describe_scan_file(
     tier: OpenTier,
     parquet_meta: Arc<ParquetMetaData>,
     statistics: bool,
+    stop: Option<&CancellationToken>,
 ) -> DfResult<PreparedScanFile> {
     let path = ObjPath::from(entry.storage_path());
     let size = reader.byte_source().size();
     let shape = reader.scan_shape(|| scan_shape(&reader, &parquet_meta));
-    let footer = scan_footer_of(entry, &reader, parquet_meta, statistics)?;
+    let footer = scan_footer_of(entry, &reader, parquet_meta, statistics, stop)?;
     Ok(PreparedScanFile {
         reader,
         path,
@@ -392,11 +396,15 @@ fn leaf_bytes(meta: &ParquetMetaData) -> Arc<[u64]> {
 /// rather than keep that one for handles that can. A snapshot without `statistics` keeps the file's
 /// own footer and copies nothing: it serves only scans with no filter (`scan` reads them before any
 /// other).
+///
+/// A statement refused or cancelled while this derives (`stop`) ends it at the next group: the
+/// derive returns the stop, and nothing is kept.
 fn scan_footer_of(
     entry: &SuperfileEntry,
     reader: &SuperfileReader,
     parquet_meta: Arc<ParquetMetaData>,
     statistics: bool,
+    stop: Option<&CancellationToken>,
 ) -> DfResult<Arc<ParquetMetaData>> {
     let bounds = |column| {
         entry
@@ -414,15 +422,17 @@ fn scan_footer_of(
         reader.scan_footer(
             parquet_meta,
             |indexed| {
+                #[cfg(test)]
+                derive_stops::derived(entry.superfile_id, stop.is_some());
                 // Held for the derive, which reads every float column's bounds: past the group
                 // line no group is kept, and each read would decode the part's groups again.
                 let _held = match &entry.scalar_stats {
                     ScalarStats::Section { section, .. } => {
-                        Some(section.hold_groups_of(&float_columns(&indexed)))
+                        Some(section.hold_groups_for(&float_columns(&indexed), stop)?)
                     }
                     _ => None,
                 };
-                without_nan_blind_bounds(indexed, bounds)
+                Ok::<_, DataFusionError>(without_nan_blind_bounds(indexed, bounds)?)
             },
             // A group read while deriving that failed: the same.
             || !entry.scalar_stats.is_unavailable(),
@@ -1198,6 +1208,7 @@ impl SupertableProvider {
             storage: self.manifest.options.storage.clone(),
             scan_store: Arc::clone(&self.scan_store),
             statistics: self.manifest.statistics_loaded(),
+            stop: current_stop(),
             open_slots: Semaphore::new(self.manifest.options.superfiles_in_flight.max(1)),
         }
     }
@@ -2086,7 +2097,7 @@ impl SupertableProvider {
     /// the pages they fall in, to check them against their text. A caller
     /// asks for blob ids only with no `bound`, no tombstones and no range
     /// conjunct the file's statistics leave in doubt (see
-    /// [`Self::exact_file_selection`]), all of which are rows.
+    /// [`Self::selection_in`]), all of which are rows.
     async fn exact_rows(
         &self,
         reader: &Arc<SuperfileReader>,
@@ -2659,8 +2670,11 @@ impl SupertableProvider {
         filters: &[Expr],
         batch_size: usize,
     ) -> DfResult<Vec<(Vec<Option<String>>, u64)>> {
-        // The keys' values are located beside the selection's terms, in the same lookups, but
-        // their postings are read only in a file the selection holds rows of.
+        // The keys' values are located beside the selection's terms, in the same lookups. In a
+        // file the term index says may hold rows of the selection, the values' postings are read
+        // beside the selection's, one round trip on a cold store rather than one after the
+        // other; should the file turn out to hold none, they were read for nothing. In a file
+        // the index counts no row of the selection in, they are not read.
         let (plan, key_locations) = self
             .exact_plan_locating(filters, "a grouped count", keys.to_vec())
             .await?;
@@ -2680,19 +2694,38 @@ impl SupertableProvider {
                 let (plan, key_locations, key_names, key_schema) =
                     (&plan, &key_locations, &key_names, &key_schema);
                 async move {
-                    let (reader, selected) = self
-                        .exact_file_selection(plan, &entry, batch_size, false)
-                        .await?;
+                    let reader = self.plan_reader(plan, &entry).await?;
+                    let keys_beside = plan.may_select(entry.superfile_id).then(|| {
+                        memos_from_plan_locations(
+                            reader.as_ref(),
+                            key_locations,
+                            entry.superfile_id,
+                        )
+                    });
+                    let selecting =
+                        self.selection_in(plan, &entry, Arc::clone(&reader), batch_size, false);
+                    let ((reader, selected), key_memos) = match keys_beside {
+                        Some(keys) => {
+                            let (selection, memos) = join(selecting, keys).await;
+                            (selection?, Some(memos))
+                        }
+                        None => (selecting.await?, None),
+                    };
                     let mut counts: HashMap<Vec<Option<String>>, u64> = HashMap::new();
                     if selected.len() == 0 {
                         return Ok::<_, DataFusionError>(counts);
                     }
-                    let key_memos = memos_from_plan_locations(
-                        reader.as_ref(),
-                        key_locations,
-                        entry.superfile_id,
-                    )
-                    .await;
+                    let key_memos = match key_memos {
+                        Some(memos) => memos,
+                        None => {
+                            memos_from_plan_locations(
+                                reader.as_ref(),
+                                key_locations,
+                                entry.superfile_id,
+                            )
+                            .await
+                        }
+                    };
                     // The proven documents are grouped by the values' postings, in the space they
                     // were found in; the rows checked against their text, and any document no
                     // value's postings hold (a NULL, a value the statistics do not list), have
@@ -2833,27 +2866,6 @@ impl SupertableProvider {
         ))
     }
 
-    /// `entry`'s reader and the live documents of `plan`'s selection in it, from the index.
-    ///
-    /// A file that numbers its text index's documents in an order of its own is read in blob
-    /// ids when nothing needs rows: no deleted rows to leave out, and every range conjunct
-    /// holding every row of the file by its statistics. A count of the selection is then a count
-    /// of the postings, and no doc-id map is read for it. Any other file is read in rows; a file
-    /// stored in row order has the same numbers either way.
-    ///
-    /// With `in_rows`, the file is read in rows whatever it holds, for a caller that needs them.
-    async fn exact_file_selection(
-        &self,
-        plan: &ExactPlan,
-        entry: &Arc<SuperfileEntry>,
-        batch_size: usize,
-        in_rows: bool,
-    ) -> DfResult<(Arc<SuperfileReader>, Selected)> {
-        let reader = self.plan_reader(plan, entry).await?;
-        self.selection_in(plan, entry, reader, batch_size, in_rows)
-            .await
-    }
-
     /// `entry`'s reader for `plan`: the one it opened while the term index was read, or one
     /// opened now.
     async fn plan_reader(
@@ -2867,7 +2879,16 @@ impl SupertableProvider {
         }
     }
 
-    /// [`Self::exact_file_selection`] with `entry`'s reader already open.
+    /// The live documents of `plan`'s selection in `entry`, from the index, with its `reader`
+    /// (see [`Self::plan_reader`]) returned beside them.
+    ///
+    /// A file that numbers its text index's documents in an order of its own is read in blob
+    /// ids when nothing needs rows: no deleted rows to leave out, and every range conjunct
+    /// holding every row of the file by its statistics. A count of the selection is then a count
+    /// of the postings, and no doc-id map is read for it. Any other file is read in rows; a file
+    /// stored in row order has the same numbers either way.
+    ///
+    /// With `in_rows`, the file is read in rows whatever it holds, for a caller that needs them.
     async fn selection_in(
         &self,
         plan: &ExactPlan,
@@ -3966,6 +3987,9 @@ impl SupertableProvider {
         let scan_footers = Arc::clone(&self.scan_footers);
         let statistics = self.manifest.statistics_loaded();
         let prepared_files = Arc::clone(&self.prepared_scan_files);
+        // A stopped statement's open leaves the cell empty: the error is not cached, so the next
+        // statement prepares the file itself.
+        let stop = current_stop();
         async move {
             if let Some(prepared) = cell.get() {
                 return Ok(Arc::clone(prepared));
@@ -3996,6 +4020,7 @@ impl SupertableProvider {
                             *tier,
                             parquet_meta,
                             statistics,
+                            stop.as_ref(),
                         )
                         .inspect(|prepared| {
                             charge_footer(
@@ -4031,6 +4056,7 @@ impl SupertableProvider {
                             tier,
                             parquet_meta,
                             statistics,
+                            stop.as_ref(),
                         )
                         .inspect(|prepared| {
                             charge_footer(
@@ -4115,6 +4141,7 @@ impl SupertableProvider {
         let open_intent = self.open_intent;
         let storage = self.manifest.options.storage.clone();
         let statistics = self.manifest.statistics_loaded();
+        let stop = current_stop();
         async move {
             let resident = superfile_reader_in_memory(
                 &store,
@@ -4125,17 +4152,23 @@ impl SupertableProvider {
                 open_intent,
             );
             let describe = |reader, tier, parquet_meta| {
-                describe_scan_file(&entry, reader, tier, parquet_meta, statistics).inspect(
-                    |opened: &PreparedScanFile| {
-                        charge_footer(
-                            disk_cache.as_ref(),
-                            &entry,
-                            &opened.reader,
-                            &opened.footer,
-                            || opened.shape.footer_bytes,
-                        );
-                    },
+                describe_scan_file(
+                    &entry,
+                    reader,
+                    tier,
+                    parquet_meta,
+                    statistics,
+                    stop.as_ref(),
                 )
+                .inspect(|opened: &PreparedScanFile| {
+                    charge_footer(
+                        disk_cache.as_ref(),
+                        &entry,
+                        &opened.reader,
+                        &opened.footer,
+                        || opened.shape.footer_bytes,
+                    );
+                })
             };
             if let Some((reader, tier)) = &resident
                 && let Some(parquet_meta) = reader.loaded_parquet_metadata_with_page_index()
@@ -4863,6 +4896,15 @@ struct ExactPlan {
     /// The first survivors' readers, opened while the term index was read, by superfile; the
     /// rest are opened as they are reached.
     opened: HashMap<Uuid, Arc<SuperfileReader>>,
+}
+
+impl ExactPlan {
+    /// Whether `superfile` may hold rows of the selection, by the term index's counts of its
+    /// whole terms there: `false` only when they bound its rows at none.
+    fn may_select(&self, superfile: Uuid) -> bool {
+        let df = |column: &str, term: &str| self.locations.get(column)?.held(superfile)?.df(term);
+        rows_bound(&self.check.filter, &df) != Some(0)
+    }
 }
 
 /// A `WHERE`'s conjuncts as the scan reads them (see
@@ -6547,6 +6589,9 @@ struct DeferredOpens {
     scan_store: Arc<SuperfileObjectStore>,
     /// Whether the snapshot has statistics: without them a file keeps its own footer.
     statistics: bool,
+    /// The stop of the statement that planned the scan: once it is refused or cancelled, an open
+    /// still running derives no footer.
+    stop: Option<CancellationToken>,
     /// Opens running at once, across the scan's partitions: `superfiles_in_flight`, so a scan
     /// holds no more opens' requests and buffers together than planning does.
     open_slots: Semaphore,
@@ -6593,7 +6638,13 @@ impl DeferredOpens {
         .await?;
         // Derived in the slot too: a derive decodes the part's float groups, so the slot caps the
         // derives at once as it does the reads.
-        let footer = scan_footer_of(entry, &reader, Arc::clone(&indexed), self.statistics);
+        let footer = scan_footer_of(
+            entry,
+            &reader,
+            Arc::clone(&indexed),
+            self.statistics,
+            self.stop.as_ref(),
+        );
         drop(open_slot);
         let footer = footer?;
         charge_footer(self.disk_cache.as_ref(), entry, &reader, &footer, || {
@@ -7462,6 +7513,52 @@ fn walk_fell_back(
     Err(cause)
 }
 
+/// Counts the scan footer derives of watched superfiles, by whether each ran with a statement's
+/// stop.
+#[cfg(test)]
+pub(crate) mod derive_stops {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, PoisonError},
+    };
+
+    use uuid::Uuid;
+
+    /// Each watched superfile's derives so far: with a statement's stop, and without one.
+    static WATCHED: Mutex<Option<HashMap<Uuid, (usize, usize)>>> = Mutex::new(None);
+
+    /// Count `superfiles`' derives from now on.
+    pub(crate) fn watch(superfiles: impl IntoIterator<Item = Uuid>) {
+        WATCHED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .extend(superfiles.into_iter().map(|superfile| (superfile, (0, 0))));
+    }
+
+    /// Count a derive of `superfile`, when it is watched.
+    pub(crate) fn derived(superfile: Uuid, with_stop: bool) {
+        let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((stopped, unstopped)) = watched
+            .as_mut()
+            .and_then(|watched| watched.get_mut(&superfile))
+        {
+            *if with_stop { stopped } else { unstopped } += 1;
+        }
+    }
+
+    /// `superfiles`' derives so far: with a statement's stop, and without one.
+    pub(crate) fn of(superfiles: &[Uuid]) -> (usize, usize) {
+        let watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+        superfiles
+            .iter()
+            .filter_map(|superfile| watched.as_ref()?.get(superfile))
+            .fold((0, 0), |(stopped, unstopped), (with, without)| {
+                (stopped + with, unstopped + without)
+            })
+    }
+}
+
 /// Test hooks into the top-k over one table, named by one of its files: run an action between the
 /// walk and its deletes check, make the walk or the id read fail, count walks and why they fell
 /// back, and record the rows the top-k handed its scan.
@@ -7722,7 +7819,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         config::{CompactionSettings, OptimizeOptions},
-        memory::{ConnectionMemoryBudget, Reclaim},
+        memory::{ConnectionMemoryBudget, Reclaim, stop::stopping},
         runtime_metrics::op_stats::{current, with_op_stats},
         storage::{LocalFsStorageProvider, StorageProvider},
         superfile::{
@@ -12352,8 +12449,8 @@ pub(crate) mod tests {
         //  - a file holding no row of the selection is not read, for the term or its keys'
         //    postings;
         //  - the term and the keys' values are located in one round of the term index.
-        // This test pins the keys' postings read after the selection, per file, and their
-        // locations found with the selection's.
+        // This test pins the keys' postings read only in files the selection may hold rows of,
+        // beside the selection, and their locations found with the selection's.
         let schema = Arc::new(Schema::new(vec![
             Field::new("sev", DataType::LargeUtf8, false),
             Field::new("body", DataType::LargeUtf8, false),
@@ -13986,6 +14083,85 @@ pub(crate) mod tests {
         assert!(
             Arc::ptr_eq(&second.footer, &third.footer),
             "this one is kept"
+        );
+    }
+
+    /// A statement refused or cancelled before a file's scan footer is derived: preparing the file
+    /// returns the stop, decodes none of its statistics and marks none unreadable, and the cell
+    /// stays empty, so the next statement on the same provider prepares the file in full, its
+    /// footer derived from the bounds and kept.
+    #[test]
+    fn a_stopped_statement_derives_no_scan_footer_and_the_next_one_does() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = nan_table(&dir);
+        let rt = query_runtime();
+        let provider = provider_of(&st);
+        let entry = provider
+            .manifest()
+            .superfiles
+            .iter()
+            .find(|entry| entry.n_docs == NAN_FILE_ROWS as u64)
+            .cloned()
+            .expect("the NaN superfile");
+        let ScalarStats::Section { section, .. } = &entry.scalar_stats else {
+            panic!("the NaN superfile has a statistics section");
+        };
+        let decodes = section.group_decodes();
+
+        // Each way a statement's scan opens a file: prepared while planning, opened while planning,
+        // and opened later by a partition.
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let path = ObjPath::from(entry.storage_path());
+        let (prepared, opened, deferred) = rt.block_on(stopping(Some(stop), async {
+            let deferred = Arc::new(
+                provider.deferred_opens(HashMap::from([(path.clone(), Arc::clone(&entry))])),
+            );
+            (
+                provider
+                    .prepared_scan_file(Arc::clone(&entry))
+                    .await
+                    .map(|_| ()),
+                provider
+                    .opened_scan_file(Arc::clone(&entry))
+                    .await
+                    .map(|_| ()),
+                deferred.open(path).await.map(|_| ()),
+            )
+        }));
+        for (open, ended) in [
+            ("prepared", prepared),
+            ("opened", opened),
+            ("deferred", deferred),
+        ] {
+            assert!(
+                matches!(ended, Err(DataFusionError::ResourcesExhausted(_))),
+                "a stopped statement's {open} open derives nothing: got {ended:?}"
+            );
+        }
+        assert_eq!(
+            section.group_decodes(),
+            decodes,
+            "a stopped statement decodes no statistics"
+        );
+        assert!(
+            !entry.scalar_stats.is_unavailable(),
+            "a stop is not a failed read"
+        );
+
+        let prepared = rt
+            .block_on(provider.prepared_scan_file(Arc::clone(&entry)))
+            .expect("the next statement prepares the file");
+        assert!(
+            section.group_decodes() > decodes,
+            "its footer is derived from the bounds"
+        );
+        let again = rt
+            .block_on(provider_of(&st).prepared_scan_file(entry))
+            .expect("prepare");
+        assert!(
+            Arc::ptr_eq(&prepared.footer, &again.footer),
+            "and kept for the next provider"
         );
     }
 

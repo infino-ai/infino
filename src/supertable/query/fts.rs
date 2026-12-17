@@ -87,7 +87,7 @@ use std::{
 use arrow::record_batch::RecordBatch;
 use arrow_array::{Array, LargeStringArray};
 use datafusion::{error::Result as DfResult, logical_expr::Expr};
-use futures::future::join;
+use futures::future::{join, join_all};
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
 #[cfg(test)]
@@ -1116,14 +1116,16 @@ pub(crate) async fn memos_from_plan_locations_except(
     superfile: Uuid,
     skip: &(dyn Fn(&str, &str) -> bool + Sync),
 ) -> TermMemos {
-    let mut memos = TermMemos::new();
-    for (column, locations) in locations {
+    // Each column's postings are their own reads: on a cold store one column's round trip does
+    // not wait for another's.
+    let columns = join_all(locations.iter().map(|(column, locations)| async move {
         let skip = |term: &str| skip(column, term);
-        if let Some(memo) = memo_from_locations_except(r, locations, superfile, &skip).await {
-            memos.insert(column.clone(), memo);
-        }
-    }
-    memos
+        memo_from_locations_except(r, locations, superfile, &skip)
+            .await
+            .map(|memo| (column.clone(), memo))
+    }))
+    .await;
+    columns.into_iter().flatten().collect()
 }
 
 /// A prefetched-term memo for `superfile` built from the index's
@@ -3586,6 +3588,10 @@ impl SupertableReader {
     /// Empty supertable (no superfiles) and `k == 0` short-circuit to an
     /// empty `Vec`.
     ///
+    /// With `rows_after`, the caller reads the hits' rows next, so each file
+    /// reads its page index beside the search (see
+    /// [`Bm25SearchOptions::rows_after`]).
+    ///
     /// `pub(crate)` async kernel — the public surface is the sync
     /// [`SupertableReader::bm25_search_prefix`].
     pub(crate) async fn bm25_search_prefix_async(
@@ -3593,6 +3599,7 @@ impl SupertableReader {
         column: &str,
         prefix: &str,
         k: usize,
+        rows_after: bool,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
         if k == 0 {
             return Ok(Vec::new());
@@ -3634,7 +3641,7 @@ impl SupertableReader {
         // parameters they declared.
         let (hits, _) = self
             .bm25_search_clauses(
-                column, clauses, kept, k, None, 0.0, None, None, false, false,
+                column, clauses, kept, k, None, 0.0, None, None, false, rows_after,
             )
             .await?;
         Ok(hits)
@@ -5081,7 +5088,7 @@ impl SupertableReader {
         k: usize,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
         let _foreground = ForegroundQueryGuard::enter();
-        self.block_on(self.bm25_search_prefix_async(column, prefix, k))
+        self.block_on(self.bm25_search_prefix_async(column, prefix, k, false))
     }
 
     /// Unranked token match over this reader's pinned snapshot. Returns
