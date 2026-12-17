@@ -557,6 +557,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "side_dict",
         Dropped("the side dictionary's terms; not carried over"),
     ),
+    c("FtsReader", "word_index_read", NotACache),
     c("FtsReader", "norms_reads", NotACache),
     c("FtsReader", "postings_range", NotACache),
     c("FtsReader", "positions_range", NotACache),

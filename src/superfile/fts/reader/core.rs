@@ -34,7 +34,7 @@ use std::{
 use bytes::Bytes;
 use rayon::ThreadPool;
 use rustc_hash::FxHashMap;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
 use tracing::debug;
 
 use super::{
@@ -730,6 +730,10 @@ pub struct FtsReader {
     /// The side dictionary's body, read once with the dictionary's index by the first word
     /// pattern that needs it. Shared by every view cloned from this reader.
     pub(super) side_dict: Arc<OnceCell<Bytes>>,
+    /// Held across a read of the dictionary's index or the side dictionary, so the first word
+    /// patterns on a cold reader wait on one read rather than each making their own. Shared by
+    /// every view cloned from this reader.
+    pub(super) word_index_read: Arc<AsyncMutex<()>>,
     /// One gate per column around reading its length array into its norms: concurrent scored
     /// queries (or one query's cursors) on a cold column wait on the read in flight, not issue
     /// their own. Held across the read's `await`, never across a thread: a waiter parks a task.
@@ -961,7 +965,18 @@ impl FtsReader {
         let loads = LoadWatch::default();
         fresh.block_tables = Arc::new(BlockTableCache::new(loads.clone()));
         fresh.loads = loads;
+        // The index was read in one range with the side dictionary, so it is a slice of the
+        // buffer they share: copied out, the index alone stays and the buffer goes with the side
+        // dictionary. An index read on its own, or copied before, is kept as it is.
+        if self.side_dict.get().is_some() {
+            fresh.dict_index = Arc::new(OnceCell::new_with(
+                self.dict_index
+                    .get()
+                    .map(|index| Bytes::copy_from_slice(index)),
+            ));
+        }
         fresh.side_dict = Arc::default();
+        fresh.word_index_read = Arc::default();
         fresh.norms_reads = self.columns.iter().map(|_| NormsGate::default()).collect();
         for column in &mut fresh.columns {
             column.base_norms = Arc::default();
@@ -1596,6 +1611,7 @@ impl FtsReader {
             dict_keys_at,
             dict_index: Arc::default(),
             side_dict: Arc::default(),
+            word_index_read: Arc::default(),
             norms_reads: columns.iter().map(|_| NormsGate::default()).collect(),
             postings_range,
             positions_range,

@@ -893,7 +893,8 @@ impl FtsReader {
     /// The term dictionary's index (key area, table and footer, from `keys_at`) and the side
     /// dictionary's body (`side`, CRC checked for a reader that checks), each read once per reader.
     /// Read together, in one range, when neither is held; a reader that kept only the index (see
-    /// [`FtsReader::without_query_data`]) reads the side dictionary alone.
+    /// [`FtsReader::without_query_data`]) reads the side dictionary alone. Callers arriving
+    /// together share the read.
     async fn dict_index_and_side(
         &self,
         keys_at: usize,
@@ -911,6 +912,11 @@ impl FtsReader {
             }
             Ok(body)
         };
+        if let (Some(index), Some(side_body)) = (self.dict_index.get(), self.side_dict.get()) {
+            return Ok((index.clone(), side_body.clone()));
+        }
+        // One read at a time: callers arriving together find what the first read and take it.
+        let _reading = self.word_index_read.lock().await;
         if self.dict_index.get().is_none() && self.side_dict.get().is_none() {
             work.planned_ranges += 1;
             // The side dictionary's CRC comes with it, for a reader that checks.
@@ -1445,6 +1451,7 @@ mod tests {
     };
     use async_trait::async_trait;
     use bytes::Bytes;
+    use futures::future::join_all;
     use tokio::{runtime::Runtime, time::sleep};
 
     use super::{
@@ -1482,6 +1489,8 @@ mod tests {
         most: AtomicUsize,
         /// Bytes every read asked for, added up.
         bytes: AtomicUsize,
+        /// Reads made.
+        reads: AtomicUsize,
     }
 
     impl OverlapSource {
@@ -1491,6 +1500,7 @@ mod tests {
                 in_flight: AtomicUsize::new(0),
                 most: AtomicUsize::new(0),
                 bytes: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
             }
         }
     }
@@ -1503,6 +1513,7 @@ mod tests {
 
         async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
             self.bytes.fetch_add(len as usize, Ordering::SeqCst);
+            self.reads.fetch_add(1, Ordering::SeqCst);
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
             sleep(OVERLAP_READ_DELAY).await;
@@ -1958,6 +1969,8 @@ mod tests {
     /// Distinct filler words in the word-prefix test's corpus, so its dictionary is far bigger
     /// than the slice a prefix reads.
     const PREFIX_TEST_WORDS: usize = 20_000;
+    /// First word patterns arriving at once on a cold reader.
+    const WORD_INDEX_CALLERS: usize = 8;
 
     /// The most of the dictionary a word-prefix walk may read in the test: a small part of it.
     const PREFIX_READ_SHARE: usize = 8;
@@ -1995,19 +2008,9 @@ mod tests {
         docs
     }
 
-    /// On a blob with a side dictionary, a word pattern that starts a word with a literal is
-    /// answered from that prefix's dictionary blocks and the side dictionary.
-    #[tokio::test]
-    async fn a_word_prefix_reads_its_blocks_and_the_side_dictionary_only() {
-        // A `split_by_non_alpha` blob of [`word_prefix_docs`], read lazily, and word patterns
-        // with a prefix (`charg`, `sharg`, `kharg`, `filler123[0-9]`) and without one.
-        //  - each pattern's rows bracket the regex over the lowercased text: proven rows
-        //    match, and every matching row is proven or doubtful;
-        //  - a pattern with a prefix reads a small share of the dictionary; one without reads
-        //    all of it.
-        //  - the reader's held bytes count the index and side dictionary it keeps.
-        // This test pins the prefix walk's rows against the regex, and what it reads and keeps.
-        let docs = word_prefix_docs(PREFIX_TEST_WORDS);
+    /// A `split_by_non_alpha` blob of `docs` with a side dictionary, read lazily over a source
+    /// that counts its reads, and the reader.
+    async fn side_dict_reader(docs: &[String]) -> (Arc<OverlapSource>, FtsReader) {
         let mut b = FtsBuilder::new();
         b.register_column_with_tokenizer(
             "body".into(),
@@ -2029,6 +2032,94 @@ mod tests {
             r.side_dict_range.is_some(),
             "the blob carries a side dictionary"
         );
+        (source, r)
+    }
+
+    /// `callers` first word patterns at once on `r`: each one's index and side dictionary.
+    async fn read_word_index_together(r: &FtsReader, callers: usize) -> Vec<(Bytes, Bytes)> {
+        let side = r.side_dict_range.clone().expect("a side dictionary");
+        join_all((0..callers).map(|_| {
+            let side = side.clone();
+            async move {
+                r.dict_index_and_side(r.dict_keys_at, side, &mut MatchWork::default())
+                    .await
+                    .expect("read")
+            }
+        }))
+        .await
+    }
+
+    #[tokio::test]
+    async fn first_word_patterns_together_share_one_read() {
+        // A lazily read blob with a side dictionary; WORD_INDEX_CALLERS first callers at once.
+        //  - They make one read, and all get the same index and side dictionary.
+        //  - The reader keeping only metadata, asked the same way, makes one read again: the
+        //    side dictionary's, the index being kept.
+        // This test pins that callers share the read of the index and side dictionary, whether
+        // both are read or only the side dictionary.
+        let docs = word_prefix_docs(PREFIX_TEST_WORDS);
+        let (source, r) = side_dict_reader(&docs).await;
+        source.reads.store(0, Ordering::SeqCst);
+        let got = read_word_index_together(&r, WORD_INDEX_CALLERS).await;
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1, "one read");
+        assert!(got.windows(2).all(|pair| pair[0] == pair[1]));
+        let stripped = r.without_query_data();
+        source.reads.store(0, Ordering::SeqCst);
+        let again = read_word_index_together(&stripped, WORD_INDEX_CALLERS).await;
+        assert_eq!(
+            source.reads.load(Ordering::SeqCst),
+            1,
+            "one read of the side dictionary"
+        );
+        assert_eq!(again[0], got[0], "the same index and side dictionary");
+    }
+
+    #[tokio::test]
+    async fn a_reader_keeping_only_metadata_holds_its_index_apart_from_the_read() {
+        // A lazily read blob with a side dictionary, its index and side dictionary read together;
+        // then the reader keeping only metadata, twice over.
+        //  - The kept index is a copy: it lies outside the buffer the read filled, which the side
+        //    dictionary held, so dropping that frees the buffer.
+        //  - Stripped again, with no side dictionary read since, the index is not copied again.
+        // This test pins that keeping the index does not keep the buffer it was read in.
+        let docs = word_prefix_docs(PREFIX_TEST_WORDS);
+        let (_, r) = side_dict_reader(&docs).await;
+        let (index, side) = read_word_index_together(&r, 1).await.remove(0);
+        let buffer = index.as_ptr() as usize..side.as_ptr() as usize + side.len();
+        let stripped = r.without_query_data();
+        let kept = stripped
+            .dict_index
+            .get()
+            .expect("the index is kept")
+            .clone();
+        assert_eq!(kept, index, "the same index");
+        assert!(
+            !buffer.contains(&(kept.as_ptr() as usize)),
+            "the kept index is apart from the read's buffer"
+        );
+        assert!(stripped.side_dict.get().is_none());
+        let twice = stripped.without_query_data();
+        assert_eq!(
+            twice.dict_index.get().expect("kept").as_ptr(),
+            kept.as_ptr(),
+            "an index kept apart is not copied again"
+        );
+    }
+
+    /// On a blob with a side dictionary, a word pattern that starts a word with a literal is
+    /// answered from that prefix's dictionary blocks and the side dictionary.
+    #[tokio::test]
+    async fn a_word_prefix_reads_its_blocks_and_the_side_dictionary_only() {
+        // A `split_by_non_alpha` blob of [`word_prefix_docs`], read lazily, and word patterns
+        // with a prefix (`charg`, `sharg`, `kharg`, `filler123[0-9]`) and without one.
+        //  - each pattern's rows bracket the regex over the lowercased text: proven rows
+        //    match, and every matching row is proven or doubtful;
+        //  - a pattern with a prefix reads a small share of the dictionary; one without reads
+        //    all of it.
+        //  - the reader's held bytes count the index and side dictionary it keeps.
+        // This test pins the prefix walk's rows against the regex, and what it reads and keeps.
+        let docs = word_prefix_docs(PREFIX_TEST_WORDS);
+        let (source, r) = side_dict_reader(&docs).await;
         let lowered = StringArray::from_iter_values(docs.iter().map(|doc| doc.to_lowercase()));
         let dictionary = r.dict_range.len();
         let held = r.held_bytes();
