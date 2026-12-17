@@ -111,7 +111,7 @@ use crate::{
                 term_counts_worth_reading, value_counts_from_statistics,
             },
             exec::{
-                common::{collect_plan_metered, run_within_process_limit, spawn_for_statement},
+                common::{collect_plan_metered, run_within_process_limit},
                 fields_exec::register_bm25_fields,
                 fts_exec::register_bm25,
                 hybrid_exec::register_hybrid_search,
@@ -1434,33 +1434,23 @@ impl SupertableReader {
         let ctx = self.metered_session_context()?;
         let id_column = self.options().id_column.clone();
 
-        // Resolve on this runtime's 16 MiB workers, not the calling thread `block_on` polls on:
-        // predicate planning depth must not hang on a caller's stack. A panic surfaces through the
-        // join as a query error. A refusal by the process memory limit aborts the resolve instead
-        // of detaching it, and the task carries this op's collector for the prune's counts and the
-        // statement's stop for the scan opens it starts.
-        let resolving = op_stats.clone();
+        // Runs on this runtime's 16 MiB workers, as every statement does: predicate planning depth
+        // must not hang on a caller's stack. The statement's task carries this op's collector for
+        // the prune's counts and the statement's stop for the scan opens it starts.
         let drive = async move {
-            let resolve = async move {
-                let df = ctx
-                    .table(TABLE_NAME)
-                    .await
-                    .map_err(QueryError::DataFusion)?
-                    .filter(expr)
-                    .map_err(QueryError::DataFusion)?
-                    .select_columns(&[id_column.as_str()])
-                    .map_err(QueryError::DataFusion)?;
-                // Same three steps as `query_sql`, and for the same reason: this scan's rows are
-                // real decoded rows. Collecting the DataFrame directly reported CPU, page bytes and
-                // ranges for a mutation's predicate resolve while leaving its row count at zero.
-                let batches = Self::collect_metered_df(df, ctx.task_ctx(), &op_stats).await?;
-                extract_id_column(&batches)
-            };
-            spawn_for_statement(resolving, resolve)
+            let df = ctx
+                .table(TABLE_NAME)
                 .await
-                .map_err(|join| {
-                    QueryError::Internal(format!("predicate resolve task failed: {join}"))
-                })?
+                .map_err(QueryError::DataFusion)?
+                .filter(expr)
+                .map_err(QueryError::DataFusion)?
+                .select_columns(&[id_column.as_str()])
+                .map_err(QueryError::DataFusion)?;
+            // Same three steps as `query_sql`, and for the same reason: this scan's rows are
+            // real decoded rows. Collecting the DataFrame directly reported CPU, page bytes and
+            // ranges for a mutation's predicate resolve while leaving its row count at zero.
+            let batches = Self::collect_metered_df(df, ctx.task_ctx(), &op_stats).await?;
+            extract_id_column(&batches)
         };
 
         self.block_on_statement(collector, drive)

@@ -1327,9 +1327,10 @@ impl Connection {
     /// already fired returns at once, without reading anything.
     ///
     /// What a cancel does not cut short:
-    /// - Work already handed off, which finishes after the call returns: a
-    ///   table being opened or checked for a newer manifest (the table is
-    ///   ready for the next query), an object-store read a search function is
+    /// - Work already handed off, which finishes after the call returns: the
+    ///   batch each of the plan's tasks is computing, a table being opened or
+    ///   checked for a newer manifest (the table is ready for the next
+    ///   query), an object-store read a search function is
     ///   waiting on, CPU work on the reader pool, a manifest part being loaded
     ///   (it lands in the cache for the next query), and the background
     ///   download of a file the query opened, as after any query. Until a
@@ -1341,9 +1342,6 @@ impl Connection {
     ///   would be.
     /// - A table open while many others are in flight across the process: it
     ///   runs on the calling thread, and the call waits for it.
-    /// - Execution on the calling thread: the result is gathered there, so a
-    ///   plan over cached data that does its work without yielding (one
-    ///   partition, no read to wait on) sees the cancel only once it yields.
     /// - A hosted connection's request: the handle is checked only before it
     ///   is sent.
     ///
