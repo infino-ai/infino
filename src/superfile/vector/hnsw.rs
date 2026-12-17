@@ -1740,8 +1740,8 @@ impl Hnsw {
     /// and a seed past the graph is skipped. Ties within a hop keep the order
     /// the walk reached them, which follows each node's neighbour order. The
     /// visited set is the vector search's epoch-stamped one, kept per thread,
-    /// so a walk over a graph up to [`WALK_VISITED_KEEP_NODES`] allocates
-    /// nothing per call; a larger graph's set is dropped after the walk, so
+    /// so a walk over a graph up to [`WALK_VISITED_KEEP_NODES`] allocates it
+    /// only on a thread's first walk; a larger graph's set is dropped after the walk, so
     /// a worker thread that once walked a huge graph does not hold its
     /// stamps for the life of the process.
     #[cfg(feature = "graph-index")]
