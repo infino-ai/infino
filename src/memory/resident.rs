@@ -562,11 +562,25 @@ mod tests {
 
     #[test]
     fn a_small_cgroup_keeps_room_for_what_is_in_flight() {
-        // What a refused statement still takes does not shrink with the cgroup.
-        let two_gib = 2 * SMALL_CGROUP;
-        assert_eq!(share_of_cgroup_limit(two_gib), two_gib - LEAST_ROOM);
+        // What a refused statement still takes does not shrink with the cgroup: from where a
+        // quarter of it reaches the least room up to where the tenth left by the share does.
+        let quarter_reaches = LEAST_ROOM * LEAST_ROOM_DIVISOR;
+        for bytes in [
+            quarter_reaches,
+            quarter_reaches + 1,
+            3 * SMALL_CGROUP,
+            ROOM_DECIDES_UP_TO - 1,
+            ROOM_DECIDES_UP_TO,
+        ] {
+            assert_eq!(share_of_cgroup_limit(bytes), bytes - LEAST_ROOM, "{bytes}");
+        }
+        // Past it the share leaves more than the least room.
+        let past = ROOM_DECIDES_UP_TO + PERCENT;
+        assert_eq!(share_of_cgroup_limit(past), wide_share(past));
         // Never more than a quarter of it, so a small one still runs SQL.
-        assert_eq!(share_of_cgroup_limit(SMALL_CGROUP), SMALL_CGROUP / 4 * 3);
+        for bytes in [SMALL_CGROUP, quarter_reaches - LEAST_ROOM_DIVISOR] {
+            assert_eq!(share_of_cgroup_limit(bytes), bytes - bytes / 4, "{bytes}");
+        }
     }
 
     #[test]

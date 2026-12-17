@@ -7,15 +7,22 @@
 //! The process memory limit reads the whole process. The share of it that can be put to one
 //! statement is the result it has collected ([`collect_unless_stopped`]) and what its sorts, joins
 //! and aggregates reserve, through the memory pool their task context carries. [`metered`] puts a
-//! pool in between that counts it. The batches on their way through a plan are not counted.
+//! pool in between that counts it. The batches on their way through a plan are not held by it, so
+//! they are counted apart, as how much the statement has read ([`StatementMemory::batch_passed`]).
+//!
+//! Scans, search and batches reserve nothing, so the statement holding the most is often not the
+//! one filling the process. Over the limit, the statements are told apart by what each grew since
+//! the previous reading ([`StatementMemory::is_outweighed`]).
 
 use std::{
     fmt,
     future::{Future, ready},
+    ptr,
     sync::{
         Arc, Mutex, PoisonError, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use arrow_array::RecordBatch;
@@ -36,8 +43,52 @@ use super::{
 };
 use crate::runtime_metrics::ingest::visible_array_bytes;
 
-/// The statements that run, or were stopped and still hold memory.
-static STATEMENTS: Mutex<Vec<Weak<StatementMemory>>> = Mutex::new(Vec::new());
+/// Readings over the limit closer together than this weigh the growth the earlier one measured,
+/// so the statements that see the same reading weigh the same growth.
+const GROWTH_WINDOW: Duration = Duration::from_millis(20);
+
+/// Readings over the limit further apart than this are not one stretch over it: the growth since
+/// the earlier one is not weighed. Twice the interval between readings under the limit.
+const STALE_READING: Duration = Duration::from_millis(200);
+
+/// The statements that run, or were stopped and still hold memory, and when their growth was
+/// last measured.
+static STATEMENTS: Mutex<Statements> = Mutex::new(Statements {
+    list: Vec::new(),
+    measured_at: None,
+    measured: false,
+});
+
+struct Statements {
+    list: Vec<Weak<StatementMemory>>,
+    /// When the statements' growth was last measured, or a stretch over the limit started.
+    measured_at: Option<Instant>,
+    /// Whether the statements' growth since the previous reading is known: false for the first
+    /// window of a stretch over the limit.
+    measured: bool,
+}
+
+impl Statements {
+    fn live(&self) -> impl Iterator<Item = Arc<StatementMemory>> + '_ {
+        self.list.iter().filter_map(Weak::upgrade)
+    }
+
+    /// Measures what each statement grew since the previous reading over the limit, at most once
+    /// per [`GROWTH_WINDOW`]. A reading after [`STALE_READING`] starts a stretch over the limit,
+    /// with nothing measured yet.
+    fn measure(&mut self, now: Instant) {
+        let since = self.measured_at.map(|at| now.saturating_duration_since(at));
+        if since.is_some_and(|since| since < GROWTH_WINDOW) {
+            return;
+        }
+        let fresh = since.is_some_and(|since| since <= STALE_READING);
+        for statement in self.live() {
+            statement.measure(fresh);
+        }
+        self.measured_at = Some(now);
+        self.measured = fresh;
+    }
+}
 
 tokio::task_local! {
     /// The statement this task runs.
@@ -50,6 +101,17 @@ tokio::task_local! {
 pub(crate) struct StatementMemory {
     /// Also counts the result's batches.
     reserved: AtomicUsize,
+    /// The bytes of the batches its plan has passed on, at every meter in it, the root's too: a
+    /// result's bytes count here and in [`Self::reserved`] both. A measure of how fast it moves
+    /// data, not of what it holds.
+    read: AtomicU64,
+    /// [`Self::reserved`] and [`Self::read`] at the last reading over the limit.
+    reserved_then: AtomicUsize,
+    read_then: AtomicU64,
+    /// What its reservations grew by between the last two readings over the limit, and what it
+    /// read between them.
+    reserved_lately: AtomicU64,
+    read_lately: AtomicU64,
     /// What it held when it was stopped. It is weighed at that until it is gone, as its memory is
     /// on its way back.
     held_at_stop: AtomicUsize,
@@ -64,8 +126,10 @@ impl StatementMemory {
     pub(crate) fn start() -> Arc<Self> {
         let statement = Arc::new(Self::default());
         let mut statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
-        statements.retain(|statement| statement.strong_count() > 0);
-        statements.push(Arc::downgrade(&statement));
+        statements
+            .list
+            .retain(|statement| statement.strong_count() > 0);
+        statements.list.push(Arc::downgrade(&statement));
         statement
     }
 
@@ -103,17 +167,70 @@ impl StatementMemory {
         Ok(())
     }
 
-    /// Whether another statement accounts for the `excess` bytes the process is over its limit by,
-    /// and holds more than this one: stopping that one is enough.
+    /// An error once the statement is stopped, so `batch` never reaches the operator above;
+    /// otherwise `batch` is counted to what the statement has read.
+    pub(crate) fn batch_passed(&self, batch: &RecordBatch) -> DfResult<()> {
+        self.still_runs()?;
+        self.read.fetch_add(batch_bytes(batch), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether another statement is the one to stop, the process being over its limit by `excess`
+    /// bytes. Weighed by what each grew since the previous reading over the limit, not by what it
+    /// holds:
+    ///  - one that grew less than another is spared. Growth is what its reservations grew by
+    ///    plus what it read: scans, search and batches reserve nothing, so what a statement reads
+    ///    stands in for what they hold. A guess, as a statement can read much and keep little;
+    ///  - when none grew, one is spared while another holds more, and the excess.
+    ///
+    /// In the first window of a stretch over the limit nothing is measured yet, so each statement
+    /// with another beside it is spared for that window. The caller refuses it anyway past its
+    /// tolerance.
     pub(crate) fn is_outweighed(&self, excess: u64) -> bool {
-        let statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
-        let others = statements.iter().filter_map(Weak::upgrade);
-        outweighs(others.map(|other| other.held()), self.held(), excess)
+        let mut statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        statements.measure(Instant::now());
+        let others: Vec<Growth> = statements
+            .live()
+            .filter(|other| !ptr::eq(Arc::as_ptr(other), self))
+            .map(|other| other.growth())
+            .collect();
+        if others.is_empty() {
+            return false;
+        }
+        !statements.measured || outweighs(&others, self.growth(), excess)
     }
 
     fn held(&self) -> usize {
         let reserved = self.reserved.load(Ordering::Relaxed);
         reserved.max(self.held_at_stop.load(Ordering::Relaxed))
+    }
+
+    /// Takes what it grew since the last reading over the limit, if that reading was `fresh`, and
+    /// marks this one.
+    fn measure(&self, fresh: bool) {
+        let reserved = self.reserved.load(Ordering::Relaxed);
+        let read = self.read.load(Ordering::Relaxed);
+        let reserved_then = self.reserved_then.swap(reserved, Ordering::Relaxed);
+        let read_then = self.read_then.swap(read, Ordering::Relaxed);
+        let (reserved_lately, read_lately) = if fresh {
+            (
+                reserved.saturating_sub(reserved_then) as u64,
+                read.saturating_sub(read_then),
+            )
+        } else {
+            (0, 0)
+        };
+        self.reserved_lately
+            .store(reserved_lately, Ordering::Relaxed);
+        self.read_lately.store(read_lately, Ordering::Relaxed);
+    }
+
+    fn growth(&self) -> Growth {
+        Growth {
+            reserved: self.reserved_lately.load(Ordering::Relaxed),
+            read: self.read_lately.load(Ordering::Relaxed),
+            held: self.held(),
+        }
     }
 }
 
@@ -122,8 +239,7 @@ impl StatementMemory {
 pub(crate) fn a_running_statement_accounts_for(excess: u64) -> bool {
     let statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
     statements
-        .iter()
-        .filter_map(Weak::upgrade)
+        .live()
         .any(|statement| !statement.stop.is_cancelled() && statement.held() as u64 >= excess)
 }
 
@@ -135,8 +251,38 @@ impl Drop for StatementMemory {
     }
 }
 
-fn outweighs(mut others: impl Iterator<Item = usize>, mine: usize, excess: u64) -> bool {
-    others.any(|held| held > mine && held as u64 >= excess)
+/// What a statement grew between the last two readings over the limit, and what it holds.
+#[derive(Clone, Copy, Debug, Default)]
+struct Growth {
+    reserved: u64,
+    read: u64,
+    held: usize,
+}
+
+impl Growth {
+    fn grew(&self) -> u64 {
+        self.reserved.saturating_add(self.read)
+    }
+}
+
+/// Whether one of `others` is the statement to stop rather than `mine`, over the limit by `excess`
+/// ([`StatementMemory::is_outweighed`]).
+fn outweighs(others: &[Growth], mine: Growth, excess: u64) -> bool {
+    if mine.grew() > 0 || others.iter().any(|other| other.grew() > 0) {
+        return others.iter().any(|other| other.grew() > mine.grew());
+    }
+    others
+        .iter()
+        .any(|other| other.held > mine.held && other.held as u64 >= excess)
+}
+
+/// The bytes of `batch`'s columns.
+fn batch_bytes(batch: &RecordBatch) -> u64 {
+    batch
+        .columns()
+        .iter()
+        .map(|column| visible_array_bytes(column.as_ref()))
+        .sum()
 }
 
 /// `task_ctx` with its memory pool counting to the statement this task runs, if it runs one.
@@ -152,9 +298,15 @@ pub(crate) fn metered(task_ctx: Arc<TaskContext>) -> Arc<TaskContext> {
     let mut runtime = task_ctx.runtime_env().as_ref().clone();
     runtime.memory_pool = Arc::new(StatementPool {
         pool: runtime.memory_pool,
-        statement,
+        statement: Arc::clone(&statement),
     });
-    Arc::new(task_ctx.with_runtime(Arc::new(runtime)))
+    // Partition tasks don't carry this task's statement, so its plans find it in their context.
+    let config = task_ctx.session_config().clone().with_extension(statement);
+    Arc::new(
+        task_ctx
+            .with_runtime(Arc::new(runtime))
+            .with_session_config(config),
+    )
 }
 
 /// Every batch of `stream`, counted to the statement this task runs, ending with an error once
@@ -167,14 +319,9 @@ pub(crate) async fn collect_unless_stopped(
     stream
         .and_then(|batch| {
             let runs = statement.as_ref().map_or(Ok(()), |statement| {
-                let bytes: u64 = batch
-                    .columns()
-                    .iter()
-                    .map(|column| visible_array_bytes(column.as_ref()))
-                    .sum();
                 statement
                     .reserved
-                    .fetch_add(bytes as usize, Ordering::Relaxed);
+                    .fetch_add(batch_bytes(&batch) as usize, Ordering::Relaxed);
                 statement.still_runs()
             });
             ready(runs.map(|()| batch))
@@ -241,6 +388,7 @@ impl MemoryPool for StatementPool {
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::Int64Array;
     use arrow_schema::Schema;
     use datafusion::{
         execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool},
@@ -257,8 +405,69 @@ mod tests {
     const BATCHES: usize = 10;
     const STOPPED_AT: usize = 3;
 
+    /// A statement that reserves `HELD` and has stopped growing, as a sort waiting on its input.
+    const WAITING_SORT: Growth = Growth {
+        reserved: 0,
+        read: 0,
+        held: HELD,
+    };
+    /// A wide scan filling the process: it reserves nothing, and reads on.
+    const GROWING_SCAN: Growth = Growth {
+        reserved: 0,
+        read: 10 * HELD as u64,
+        held: 0,
+    };
+
     #[test]
-    fn only_a_larger_statement_that_accounts_for_the_excess_outweighs() {
+    fn a_statement_that_reads_on_is_stopped_before_one_holding_more_that_waits() {
+        assert!(
+            !outweighs(&[WAITING_SORT], GROWING_SCAN, EXCESS),
+            "the scan is stopped"
+        );
+        assert!(
+            outweighs(&[GROWING_SCAN], WAITING_SORT, EXCESS),
+            "the sort is spared"
+        );
+    }
+
+    #[test]
+    fn a_small_result_beside_a_scan_reading_more_is_spared() {
+        // A dashboard statement returning a few rows reserves its result as it collects it.
+        let dashboard = Growth {
+            reserved: EXCESS,
+            read: EXCESS,
+            held: EXCESS as usize,
+        };
+        assert!(
+            outweighs(&[GROWING_SCAN], dashboard, EXCESS),
+            "the small result is spared"
+        );
+        assert!(
+            !outweighs(&[dashboard], GROWING_SCAN, EXCESS),
+            "the scan is stopped"
+        );
+    }
+
+    #[test]
+    fn of_two_growing_statements_the_one_that_grew_more_is_stopped() {
+        let sorting = Growth {
+            reserved: 20 * HELD as u64,
+            read: HELD as u64,
+            held: HELD,
+        };
+        assert!(
+            outweighs(&[sorting], GROWING_SCAN, EXCESS),
+            "reading less than the sort reserves: spared"
+        );
+        assert!(!outweighs(&[GROWING_SCAN], sorting, EXCESS));
+        assert!(
+            !outweighs(&[sorting], sorting, EXCESS),
+            "growing as much: neither spared"
+        );
+    }
+
+    #[test]
+    fn with_nothing_growing_only_a_larger_statement_that_accounts_for_the_excess_outweighs() {
         // (another's, mine, whether it outweighs mine)
         let cases = [
             (HELD, 0, true),
@@ -268,11 +477,95 @@ mod tests {
             (EXCESS as usize, 0, true),
             (EXCESS as usize - 1, 0, false),
         ];
+        let still = |held| Growth {
+            held,
+            ..Growth::default()
+        };
         for (other, mine, want) in cases {
-            let got = outweighs([0, other].into_iter(), mine, EXCESS);
+            let got = outweighs(&[still(0), still(other)], still(mine), EXCESS);
             assert_eq!(got, want, "another holds {other}, this one {mine}");
         }
-        assert!(!outweighs([].into_iter(), 0, EXCESS), "nothing else runs");
+        assert!(!outweighs(&[], still(0), EXCESS), "nothing else runs");
+    }
+
+    #[test]
+    fn growth_is_what_changed_between_two_readings_in_one_stretch() {
+        let statement = StatementMemory::default();
+        statement.reserved.store(HELD, Ordering::Relaxed);
+        statement.read.store(HELD as u64, Ordering::Relaxed);
+        statement.measure(false);
+        let first = statement.growth();
+        assert_eq!(
+            (first.reserved, first.read),
+            (0, 0),
+            "a stretch's first reading"
+        );
+        statement.read.fetch_add(EXCESS, Ordering::Relaxed);
+        statement.measure(true);
+        let growth = statement.growth();
+        assert_eq!(growth.reserved, 0, "reservations stayed put");
+        assert_eq!(growth.read, EXCESS, "read since the previous reading");
+        statement.reserved.fetch_add(1, Ordering::Relaxed);
+        statement.measure(true);
+        let growth = statement.growth();
+        assert_eq!((growth.reserved, growth.read), (1, 0));
+        statement.reserved.store(0, Ordering::Relaxed);
+        statement.measure(true);
+        assert_eq!(statement.growth().reserved, 0, "given back is not grown");
+    }
+
+    #[test]
+    fn readings_measure_growth_once_per_window_and_start_over_after_a_gap() {
+        let mut statements = Statements {
+            list: Vec::new(),
+            measured_at: None,
+            measured: false,
+        };
+        let statement = Arc::new(StatementMemory::default());
+        statements.list.push(Arc::downgrade(&statement));
+        let start = Instant::now();
+        statements.measure(start);
+        assert!(!statements.measured, "the stretch's first reading");
+        statement.read.store(EXCESS, Ordering::Relaxed);
+        statements.measure(start + GROWTH_WINDOW / 2);
+        assert!(
+            !statements.measured,
+            "within the window: not measured again"
+        );
+        statements.measure(start + GROWTH_WINDOW);
+        assert!(statements.measured);
+        assert_eq!(statement.growth().read, EXCESS);
+        statements.measure(start + GROWTH_WINDOW * 2 + STALE_READING);
+        assert!(!statements.measured, "after a gap, a new stretch");
+        assert_eq!(statement.growth().read, 0);
+    }
+
+    #[test]
+    fn a_plans_context_carries_its_statement_and_each_batch_is_counted_to_it() {
+        let statement = StatementMemory::start();
+        let task_ctx = Runtime::new().expect("runtime").block_on(
+            Arc::clone(&statement).scope(async { metered(Arc::new(TaskContext::default())) }),
+        );
+        let carried = task_ctx
+            .session_config()
+            .get_extension::<StatementMemory>()
+            .expect("carried");
+        assert!(Arc::ptr_eq(&carried, &statement));
+        let batch =
+            RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from(vec![1; 8])) as _)])
+                .expect("batch");
+        carried.batch_passed(&batch).expect("running");
+        assert_eq!(statement.read.load(Ordering::Relaxed), batch_bytes(&batch));
+        statement.stop().cancel();
+        assert!(
+            carried.batch_passed(&batch).is_err(),
+            "stopped: not passed on"
+        );
+        assert_eq!(
+            statement.read.load(Ordering::Relaxed),
+            batch_bytes(&batch),
+            "nor counted"
+        );
     }
 
     #[test]

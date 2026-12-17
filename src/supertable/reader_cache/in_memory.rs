@@ -222,6 +222,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        memory::KeptMemory,
         superfile::builder::{BuilderOptions, SuperfileBuilder},
         test_helpers::{decimal128_id_field, decimal128_ids},
     };
@@ -563,6 +564,29 @@ mod tests {
         assert!(Arc::ptr_eq(&small.keep(ua, Arc::clone(&a)), &a));
         assert_eq!(small.len(), 0);
         assert_eq!(small.bytes(), 0);
+    }
+
+    /// Memory asked of the kept readers comes from the least recently used
+    /// first, and only as much as was asked.
+    #[test]
+    fn released_memory_comes_from_the_least_recently_used_readers() {
+        let (a, b, c) = (reader(), reader(), reader());
+        let (ua, ub, uc) = (fresh_uri(), fresh_uri(), fresh_uri());
+        let weight = a.held_bytes();
+        let kept = Arc::new(KeptLazyReaders::new(weight * 4));
+        for (uri, reader) in [(ua, &a), (ub, &b), (uc, &c)] {
+            kept.keep(uri, Arc::clone(reader));
+        }
+        // `a` is used again, so `b` is the least recently used.
+        assert!(kept.get(&ua).is_some());
+        kept.release_oldest(b.held_bytes());
+        assert!(kept.get(&ub).is_none(), "the least recently used goes");
+        assert!(kept.get(&ua).is_some() && kept.get(&uc).is_some());
+        assert_eq!(kept.kept_bytes(), a.held_bytes() + c.held_bytes());
+        kept.release_oldest(0);
+        assert_eq!(kept.len(), 2, "nothing asked: nothing goes");
+        kept.release_oldest(weight * 4);
+        assert_eq!((kept.len(), kept.kept_bytes()), (0, 0), "all of it");
     }
 
     /// The kept readers are charged to the connection's budget once the

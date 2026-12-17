@@ -440,6 +440,35 @@ mod tests {
     }
 
     #[test]
+    fn released_memory_comes_from_the_least_recently_used_ranges() {
+        let kept = Arc::new(KeptRanges::new(ROOM_FOR_THREE));
+        let handle = KeptRangesHandle::new(Arc::clone(&kept), file(1));
+        for at in 0..3 {
+            handle.insert(&range(at), &bytes_for(at as u8));
+        }
+        // Range 0 is used again, so range 1 is now the oldest.
+        assert!(handle.get(&range(0)).is_some());
+        kept.release_oldest(RANGE_WEIGHT);
+        assert_eq!(kept.kept_bytes(), 2 * RANGE_WEIGHT);
+        assert!(handle.get(&range(1)).is_none(), "the oldest went");
+        for at in [0, 2] {
+            assert!(handle.get(&range(at)).is_some(), "range {at} stays");
+        }
+        kept.release_oldest(0);
+        assert_eq!(
+            kept.kept_bytes(),
+            2 * RANGE_WEIGHT,
+            "nothing asked: nothing goes"
+        );
+        kept.release_oldest(ROOM_FOR_THREE);
+        assert_eq!(
+            kept.kept_bytes(),
+            0,
+            "asked for more than is kept: all of it"
+        );
+    }
+
+    #[test]
     fn a_range_longer_than_the_limit_is_not_kept() {
         let kept = Arc::new(KeptRanges::with_range_limit(
             ROOM_FOR_THREE,
