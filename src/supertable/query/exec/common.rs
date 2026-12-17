@@ -113,6 +113,7 @@ use crate::{
                 fields_exec::Bm25FieldsTable, fts_exec::Bm25Table, hybrid_exec::HybridSearchTable,
                 match_exec::MatchTable, metered_exec::MeteredExec, vector_exec::VectorSearchTable,
             },
+            provider::dictionary_walk_pays,
             read_ahead::BUDGET_SHARE_PERCENT,
             superfile_reader::superfile_reader,
             vector::row_id_from_manifest_entry,
@@ -739,6 +740,68 @@ impl SupertableReader {
             &output_schema,
         )?;
         Ok(())
+    }
+}
+
+/// The most hits a search checks against a `LIKE` before it may walk dictionaries instead. A word
+/// one hit in a hundred holds fills a `k` of 10 within it. It is under 16 times the second round of
+/// 160, so a search with no match by then stops there.
+const BEFORE_WALK_MAX_HITS: usize = 2_500;
+
+/// What a ranked text search narrows by. A `LIKE` that takes a walk of whole dictionaries is left
+/// out of `first`: checking the text of the search's own rows is cheaper when a common word fills
+/// `k` early, or when the search matches few rows.
+pub(crate) struct SearchPlans {
+    pub(crate) first: CandidatePlan,
+    /// The plan with those walks, for a search that comes back short. `None` when there are none.
+    walked: Option<CandidatePlan>,
+}
+
+impl SearchPlans {
+    /// `defers` is whether the caller checks the predicate on the rows themselves when the search
+    /// comes back short; without that the index alone bounds the search, so every walk is taken.
+    pub(crate) fn new(manifest: &ManifestSnapshot, filters: &[Expr], defers: bool) -> Self {
+        let plan = candidate_plan_for_filters(manifest, filters);
+        if !defers {
+            return Self {
+                first: plan,
+                walked: None,
+            };
+        }
+        let first = plan.without_dictionary_walks(&|_| true);
+        Self {
+            walked: (plan != first).then_some(plan),
+            first,
+        }
+    }
+
+    /// The most hits a round of the first search asks for. A walk left to take ends it sooner.
+    pub(crate) fn ceiling(&self, reader: &SupertableReader, k: usize) -> usize {
+        let ceiling = fill_ceiling(reader, k);
+        match self.walked {
+            Some(_) => ceiling.min(BEFORE_WALK_MAX_HITS.max(k)),
+            None => ceiling,
+        }
+    }
+
+    /// Whether a walk was left out of `first`.
+    pub(crate) fn defers_walk(&self) -> bool {
+        self.walked.is_some()
+    }
+
+    /// The plan to narrow by once the search came back short, its terms matching `matched`: the
+    /// walks that cost less than reading the text of those rows. `None` when no walk does.
+    pub(crate) fn walk_for(
+        &self,
+        manifest: &ManifestSnapshot,
+        matched: &CandidateScope,
+    ) -> Option<CandidatePlan> {
+        let rows = matched.n_rows();
+        let plan = self
+            .walked
+            .as_ref()?
+            .without_dictionary_walks(&|column| !dictionary_walk_pays(manifest, column, rows));
+        (plan != self.first).then_some(plan)
     }
 }
 

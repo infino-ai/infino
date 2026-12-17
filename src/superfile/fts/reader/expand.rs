@@ -144,6 +144,11 @@ impl TermPattern<'_> {
         }
     }
 
+    /// Whether resolving this pattern visits every term of the column.
+    pub(crate) fn walks_every_term(&self, fold: bool) -> bool {
+        self.walk(fold) == Walk::Full
+    }
+
     /// Which walk resolves this pattern. Under `fold` (`ILIKE`) an exact
     /// or prefix token holding `s` may be spelled with `ſ`, which sorts
     /// elsewhere in the dictionary, so its subtree bound is lost and it

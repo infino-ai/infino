@@ -520,9 +520,10 @@ impl ColumnRow<'_> {
             .and_then(|item| value_counts_of(&item))
     }
 
-    /// The rows the value table counts for `literals`, searched where it sits in the section (see
-    /// [`ColumnStats::literal_count`]).
-    fn literal_count(&self, literals: &ExactLiterals) -> Option<u64> {
+    /// The value table where it sits in the section: its values, its counts, and where the
+    /// superfile's own start and how many there are. `None` without one that can be searched
+    /// ([`table_searchable`]).
+    fn searchable_table(&self) -> Option<(&ArrayRef, &UInt64Array, usize, usize)> {
         let list = self.group.value_counts.as_ref()?;
         if !list.is_valid(self.index) {
             return None;
@@ -531,9 +532,6 @@ impl ColumnRow<'_> {
             return None;
         };
         let counts = counts.as_primitive_opt::<UInt64Type>()?;
-        if values.data_type() != &literals.column_type {
-            return None;
-        }
         let start = list.value_offsets()[self.index] as usize;
         let len = list.value_length(self.index) as usize;
         // Two readers may both check an unchecked table; they store the same answer.
@@ -552,6 +550,16 @@ impl ColumnRow<'_> {
             state => state == TABLE_SEARCHABLE,
         };
         if !searchable {
+            return None;
+        }
+        Some((values, counts, start, len))
+    }
+
+    /// The rows the value table counts for `literals`, searched where it sits in the section (see
+    /// [`ColumnStats::literal_count`]).
+    fn literal_count(&self, literals: &ExactLiterals) -> Option<u64> {
+        let (values, counts, start, len) = self.searchable_table()?;
+        if values.data_type() != &literals.column_type {
             return None;
         }
         let order = make_comparator(values, &literals.array, SortOptions::default()).ok()?;
@@ -786,6 +794,33 @@ impl ColumnStats<'_> {
         match self {
             Self::Inline(agg) => agg.value_counts.clone(),
             Self::Section(row) => row.value_counts(),
+        }
+    }
+
+    /// Whether `test` holds for a value of the exact value table; `None` when the superfile has no
+    /// table or its values are not text.
+    pub(crate) fn any_text_value(&self, mut test: impl FnMut(&str) -> bool) -> Option<bool> {
+        match self {
+            Self::Inline(agg) => {
+                for (value, _) in agg.value_counts.as_ref()?.entries() {
+                    if test(value.try_as_str().flatten()?) {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            Self::Section(row) => {
+                let (values, _, start, len) = row.searchable_table()?;
+                let values = values.slice(start, len);
+                match values.data_type() {
+                    DataType::Utf8 => Some(values.as_string::<i32>().iter().flatten().any(test)),
+                    DataType::LargeUtf8 => {
+                        Some(values.as_string::<i64>().iter().flatten().any(test))
+                    }
+                    DataType::Utf8View => Some(values.as_string_view().iter().flatten().any(test)),
+                    _ => None,
+                }
+            }
         }
     }
 

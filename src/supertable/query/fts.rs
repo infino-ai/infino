@@ -628,7 +628,13 @@ impl RowFilter {
         };
         let estimated = self
             .plan
-            .estimate(r, Some(&self.pool), Some(located), &QueryDict::default())
+            .estimate(
+                r,
+                Some(&self.pool),
+                Some(located),
+                &QueryDict::default(),
+                hits / ROW_FILTER_MIN_HITS_RATIO + 1,
+            )
             .await;
         let (estimate, work) = match estimated {
             Ok(estimated) => estimated,

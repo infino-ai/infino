@@ -58,8 +58,8 @@ use crate::{
         },
         query::skip::{
             ColumnTypeGuard, ScalarOp, ScalarPredicate, fts_bloom_skip, fts_prefix_skip,
-            null_check_may_match, null_check_skip, scalar_skip, scalar_value_may_match,
-            scalar_value_set_skip,
+            lowercased_value_set_skip, null_check_may_match, null_check_skip, scalar_skip,
+            scalar_value_may_match, scalar_value_set_skip,
         },
         reader_cache::disk::HeapBudget,
         schema::FieldId,
@@ -86,6 +86,12 @@ pub(crate) enum PruneLeaf {
     ScalarValueSet {
         column: String,
         values: Vec<ScalarValue>,
+    },
+    /// `lower(column) IN (values)` → keep if the exact value table, where the
+    /// superfile has one, holds a value that lowercases to one of them.
+    LowercasedValueSet {
+        column: String,
+        values: HashSet<String>,
     },
     /// `column IS NULL` (`want_null`) / `IS NOT NULL` → keep via the
     /// per-column null count and all-null check.
@@ -144,6 +150,7 @@ impl PruneLeaf {
             PruneLeaf::AnyOf(branches) => branches.iter().flatten().any(Self::reads_term_index),
             PruneLeaf::Scalar(_)
             | PruneLeaf::ScalarValueSet { .. }
+            | PruneLeaf::LowercasedValueSet { .. }
             | PruneLeaf::NullCheck { .. } => false,
         }
     }
@@ -204,6 +211,8 @@ impl PruneLeaf {
                     values,
                 ))
             }
+            // A part carries no value table.
+            PruneLeaf::LowercasedValueSet { .. } => Some(all()),
             PruneLeaf::NullCheck { column, want_null } => {
                 let Some(id) = manifest.field_id(column) else {
                     return Some(all());
@@ -669,9 +678,9 @@ fn statistics_columns<'a>(leaves: &'a [PruneLeaf], found: &mut dyn FnMut(&'a str
     for leaf in leaves {
         match leaf {
             PruneLeaf::Scalar(predicate) => found(&predicate.column),
-            PruneLeaf::ScalarValueSet { column, .. } | PruneLeaf::NullCheck { column, .. } => {
-                found(column)
-            }
+            PruneLeaf::ScalarValueSet { column, .. }
+            | PruneLeaf::LowercasedValueSet { column, .. }
+            | PruneLeaf::NullCheck { column, .. } => found(column),
             PruneLeaf::AnyOf(branches) => {
                 for branch in branches {
                     statistics_columns(branch, found);
@@ -745,6 +754,12 @@ fn keep_mask<'a>(
                         &mut mask,
                         &scalar_value_set_skip(manifest, superfiles, column_id, values),
                     );
+                }
+                PruneLeaf::LowercasedValueSet { column, values } => {
+                    let Some(column_id) = manifest.field_id(column) else {
+                        continue;
+                    };
+                    lowercased_value_set_skip(manifest, superfiles, column_id, values, &mut mask);
                 }
                 PruneLeaf::NullCheck { column, want_null } => {
                     let Some(column_id) = manifest.field_id(column) else {

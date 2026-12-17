@@ -233,6 +233,14 @@ impl From<CandidateScope> for RankScope {
     }
 }
 
+impl CandidateScope {
+    /// The rows this scope admits; `None` when no index bounds them.
+    pub(crate) fn n_rows(&self) -> Option<u64> {
+        let allow = self.allow.as_ref()?;
+        Some(allow.values().map(|rows| rows.len()).sum())
+    }
+}
+
 impl<S> CandidateScope<S> {
     /// A scope that admits nothing: no superfile can hold a match.
     pub(crate) fn empty() -> Self {
@@ -691,6 +699,11 @@ pub(crate) struct SelectionGate {
 }
 
 impl SelectionGate {
+    /// The smallest estimate this gate turns down.
+    fn turned_down_at(self) -> u64 {
+        self.density_cap.min(self.index.saturating_add(1))
+    }
+
     fn pays(self, estimate: u64) -> bool {
         estimate <= self.index && estimate < self.density_cap
     }
@@ -873,7 +886,13 @@ impl CandidatePlan {
             superfile,
         };
         let (estimate, mut work) = self
-            .estimate(&reader, pool.map(|(pool, _)| pool), Some(located), &dict)
+            .estimate(
+                &reader,
+                pool.map(|(pool, _)| pool),
+                Some(located),
+                &dict,
+                gate.turned_down_at(),
+            )
             .await?;
         if !gate.pays(estimate) {
             return Ok(Resolved { rows: None, work });
@@ -1032,12 +1051,15 @@ impl CandidatePlan {
     /// `located` is the term index's view of this superfile. A leaf whose
     /// words it lists takes their `df` from it and reads nothing; other
     /// leaves read the superfile as before.
+    ///
+    /// Counting stops at `enough`: an estimate that reaches it may be short of the full one.
     pub(crate) fn estimate<'a>(
         &'a self,
         reader: &'a SuperfileReader,
         pool: Option<&'a ThreadPool>,
         located: Option<IndexedSuperfile<'a>>,
         dict: &'a QueryDict,
+        enough: u64,
     ) -> BoxFuture<'a, Result<(u64, MatchWork), ReadError>> {
         Box::pin(async move {
             let n_docs = reader.n_docs();
@@ -1097,7 +1119,8 @@ impl CandidatePlan {
                     let (expanded, mut work) =
                         expand_like(reader, column, *field, tokens, *fold, true, pool, dict)
                             .await?;
-                    let (rows, est_work) = expanded.estimate(reader, pool, None, dict).await?;
+                    let (rows, est_work) =
+                        expanded.estimate(reader, pool, None, dict, enough).await?;
                     work.merge(est_work);
                     Ok((rows, work))
                 }
@@ -1118,7 +1141,8 @@ impl CandidatePlan {
                     let mut m = n_docs;
                     let mut work = MatchWork::default();
                     for c in children {
-                        let (child, child_work) = c.estimate(reader, pool, located, dict).await?;
+                        let (child, child_work) =
+                            c.estimate(reader, pool, located, dict, enough).await?;
                         work.merge(child_work);
                         m = m.min(child);
                     }
@@ -1128,9 +1152,13 @@ impl CandidatePlan {
                     let mut sum: u64 = 0;
                     let mut work = MatchWork::default();
                     for c in children {
-                        let (child, child_work) = c.estimate(reader, pool, located, dict).await?;
+                        let (child, child_work) =
+                            c.estimate(reader, pool, located, dict, enough).await?;
                         work.merge(child_work);
                         sum = sum.saturating_add(child);
+                        if sum >= enough {
+                            break;
+                        }
                     }
                     Ok((sum.min(n_docs), work))
                 }
@@ -1187,6 +1215,43 @@ impl CandidatePlan {
             | CandidatePlan::TermsAny { .. }
             | CandidatePlan::Range { .. }
             | CandidatePlan::Unbounded => false,
+        }
+    }
+
+    /// This plan without the `LIKE` tokens that take a walk of every term of a column `skip`
+    /// names. It bounds less, so it still admits every matching row.
+    pub(crate) fn without_dictionary_walks(&self, skip: &dyn Fn(&str) -> bool) -> CandidatePlan {
+        let each = |children: &[CandidatePlan]| {
+            children
+                .iter()
+                .map(|child| child.without_dictionary_walks(skip))
+                .collect()
+        };
+        match self {
+            CandidatePlan::TermsLike {
+                column,
+                field,
+                tokens,
+                fold,
+            } if skip(column) => {
+                let tokens: Vec<LikeToken> = tokens
+                    .iter()
+                    .filter(|token| !token.pattern().walks_every_term(*fold))
+                    .cloned()
+                    .collect();
+                if tokens.is_empty() {
+                    return CandidatePlan::Unbounded;
+                }
+                CandidatePlan::TermsLike {
+                    column: column.clone(),
+                    field: *field,
+                    tokens,
+                    fold: *fold,
+                }
+            }
+            CandidatePlan::And(children) => and_combine(each(children)),
+            CandidatePlan::Or(children) => or_combine(each(children)),
+            other => other.clone(),
         }
     }
 
@@ -1707,7 +1772,7 @@ fn equals_leaf(
 }
 
 /// The column of a `lower(column)` call.
-fn lowercased_column(expr: &Expr) -> Option<&Column> {
+pub(crate) fn lowercased_column(expr: &Expr) -> Option<&Column> {
     match expr {
         Expr::ScalarFunction(call) if call.func.name() == LOWER_UDF => match call.args.as_slice() {
             [Expr::Column(column)] => Some(column),
@@ -2744,7 +2809,7 @@ fn lowercased_terms_all(
 }
 
 /// Extract a UTF-8 string from a scalar literal, if it is one.
-fn scalar_str(v: &ScalarValue) -> Option<&str> {
+pub(crate) fn scalar_str(v: &ScalarValue) -> Option<&str> {
     match v {
         ScalarValue::Utf8(Some(s))
         | ScalarValue::LargeUtf8(Some(s))
@@ -4614,6 +4679,44 @@ mod tests {
                 gate,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn an_estimate_stops_once_it_holds_enough_rows() {
+        // "rust" is in 2 rows and "python" in 1.
+        let reader = resident_reader();
+        let plan = CandidatePlan::Or(vec![terms_all(&["rust"]), terms_all(&["python"])]);
+        let dict = QueryDict::default();
+        let estimate = |enough| plan.estimate(&reader, None, None, &dict, enough);
+        let (all, _) = estimate(u64::MAX).await.expect("estimate");
+        assert_eq!(all, 3);
+        let (stopped, _) = estimate(2).await.expect("estimate");
+        assert_eq!(stopped, 2, "the second word is never counted");
+    }
+
+    #[test]
+    fn leaving_out_dictionary_walks_only_widens_a_plan() {
+        let like = |pattern: &str| plan(col("title").like(lit(pattern)));
+        let all = |plan: &CandidatePlan| plan.without_dictionary_walks(&|_| true);
+        let infix = like("%rust%");
+        assert_eq!(all(&infix), CandidatePlan::Unbounded);
+        assert_eq!(
+            infix.without_dictionary_walks(&|column| column != "title"),
+            infix,
+            "a column not named keeps its walk"
+        );
+        // A word prefix is found by a seek, so it stays.
+        let prefix = like("% rust%");
+        assert_eq!(all(&prefix), prefix);
+        let word = terms_all(&["rust"]);
+        assert_eq!(
+            all(&CandidatePlan::And(vec![word.clone(), infix.clone()])),
+            word
+        );
+        assert_eq!(
+            all(&CandidatePlan::Or(vec![word, infix])),
+            CandidatePlan::Unbounded
+        );
     }
 
     #[tokio::test]

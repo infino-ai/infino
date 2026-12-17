@@ -161,7 +161,8 @@ use crate::{
             candidate::{
                 CandidatePlan, ExactContains, ExactFilter, ExactText, LeafKind, PoolFile,
                 RangeColumns, Resolved, SelectionGate, SetSpace, TermMemos, exact_filter,
-                exact_range, like_prune_leaves, negation_covered, range_covers, single_range,
+                exact_range, like_prune_leaves, lowercased_column, negation_covered, range_covers,
+                scalar_str, single_range,
             },
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
@@ -282,6 +283,26 @@ impl PreparedScanFile {
     fn metadata_bytes(&self) -> u64 {
         let copies = 1 + u64::from(self.reader.keeps_scan_footer(&self.footer));
         self.shape.footer_bytes * copies
+    }
+
+    /// The bytes `columns` take in this file before compression; `None` when the file stores one
+    /// of them under another name, or not at all.
+    fn stored_bytes(&self, columns: &HashSet<&str>) -> Option<u64> {
+        let mut found = HashSet::with_capacity(columns.len());
+        let leaves = self.footer.file_metadata().schema_descr().columns();
+        let mut bytes = 0;
+        for (leaf, leaf_bytes) in leaves.iter().zip(self.shape.leaf_bytes.iter()) {
+            if let Some(column) = leaf
+                .path()
+                .parts()
+                .first()
+                .and_then(|c| columns.get(c.as_str()))
+            {
+                found.insert(*column);
+                bytes += leaf_bytes;
+            }
+        }
+        (found.len() == columns.len()).then_some(bytes)
     }
 
     /// The average data pages of `columns` in this file; `None` when the
@@ -759,6 +780,12 @@ const PUSHDOWN_MAX_FRACTION: f64 = 0.01;
 /// tradeoff to lose anyway).
 const PUSHDOWN_MIN_ROWS: u64 = 4096;
 
+/// The stored bytes a scan must read per row an index selects for [`PUSHDOWN_MIN_ROWS`] to hold.
+/// At this many, selecting scattered rows adds under a tenth to the scan. Measured on 64 warm
+/// superfiles of 16,000 rows, a list keeping 3,840 rows of each: 100 ms through the index against
+/// 25 ms scanning a column of a few bytes a row, 420 ms against 355 ms scanning one of 1 KiB a row.
+const PUSHDOWN_MIN_BYTES_PER_ROW: u64 = 16 * 1024;
+
 /// Density ceiling that binds even under [`PUSHDOWN_MIN_ROWS`]: when
 /// the estimate covers at least this fraction of a superfile's rows, a
 /// selection can't skip anything no matter how small the superfile is,
@@ -771,6 +798,17 @@ const PUSHDOWN_MAX_DENSITY: f64 = 0.5;
 /// Most rows an index may select: [`PUSHDOWN_MAX_FRACTION`] of all, at least [`PUSHDOWN_MIN_ROWS`].
 fn pushdown_rows(n_docs: u64) -> u64 {
     ((n_docs as f64 * PUSHDOWN_MAX_FRACTION) as u64).max(PUSHDOWN_MIN_ROWS)
+}
+
+/// [`pushdown_rows`] for a scan that reads `stored_bytes` of a superfile, with at most one row per
+/// [`PUSHDOWN_MIN_BYTES_PER_ROW`] under the floor. Unknown bytes leave the floor as it is.
+fn selectable_rows(n_docs: u64, stored_bytes: impl FnOnce() -> Option<u64>) -> u64 {
+    let fraction = (n_docs as f64 * PUSHDOWN_MAX_FRACTION) as u64;
+    if fraction >= PUSHDOWN_MIN_ROWS {
+        return fraction;
+    }
+    let worth_selecting = stored_bytes().map_or(u64::MAX, |b| b / PUSHDOWN_MIN_BYTES_PER_ROW);
+    fraction.max(PUSHDOWN_MIN_ROWS.min(worth_selecting))
 }
 
 /// Gate for a `LIKE` token that needs a superfile's whole dictionary
@@ -786,7 +824,8 @@ fn pushdown_rows(n_docs: u64) -> u64 {
 const LIKE_WALK_MIN_BYTES_PER_TERM: u64 = 128;
 
 /// Gate for a word pattern, a fuzzy word or a `lower(col) LIKE '%word%'` the index would answer
-/// by walking every term of a column's dictionaries: it is answered from the index only while the column's files hold at
+/// by walking every term of a column's dictionaries, and for the walks of a ranked search's
+/// `WHERE`: the index answers it only while the column's files hold at
 /// least this many tokens per distinct term, summed over the table, as the manifest counts
 /// them; past that it stays a row filter. [`LIKE_WALK_MIN_BYTES_PER_TERM`] in tokens, which the
 /// manifest counts where it does not count bytes: log text runs about 7 bytes a token (7.0 to
@@ -795,6 +834,12 @@ const LIKE_WALK_MIN_BYTES_PER_TERM: u64 = 128;
 /// walk ran at a third of the scan; with three ids a line, about 12, and the walk ran at seven
 /// times the scan.
 const WORD_WALK_MIN_TOKENS_PER_TERM: u64 = 18;
+
+/// Tokens in a data page of text: 1 MiB, at about 7 bytes a token.
+const TOKENS_PER_TEXT_PAGE: u64 = 150_000;
+
+/// Rows whose text is read rather than walking dictionaries of unknown size.
+const UNCOUNTED_WALK_MAX_ROWS: u64 = 100;
 
 /// Distinct terms, summed over a column's files, under which [`WORD_WALK_MIN_TOKENS_PER_TERM`]
 /// does not apply: a walk of fewer keys costs, at about 45 bytes of scan a key, under 3 MiB of
@@ -1575,33 +1620,12 @@ impl SupertableProvider {
         (!common).then_some(exact)
     }
 
-    /// Whether walking every term of `column`'s dictionaries pays against scanning its text:
-    /// the column's files hold at least [`WORD_WALK_MIN_TOKENS_PER_TERM`] tokens per distinct
-    /// term, summed over the table. A walk visits each file's distinct terms, and a scan its
-    /// tokens. Judged once per column and kept (see `dictionary_walks`). A column of fewer than
-    /// [`WORD_WALK_GATED_MIN_TERMS`] distinct terms passes, and so does a table whose
-    /// statistics do not count a file's tokens or terms, as before the gate.
+    /// [`dictionary_walk_pays`] for `column`, judged once and kept (see `dictionary_walks`).
     fn dictionary_walk_pays(&self, column: &str) -> bool {
         if let Some(pays) = self.dictionary_walks.get(column) {
             return *pays.value();
         }
-        let counted = || -> Option<(u64, u64)> {
-            let id = self.manifest.field_id(column)?;
-            let mut tokens: u64 = 0;
-            let mut terms: u64 = 0;
-            for entry in self.manifest.complete_flat_superfiles()? {
-                let summary = entry.fts_summary.get(&id)?;
-                tokens = tokens.saturating_add(summary.length_stats?.total_tokens);
-                terms = terms.saturating_add(summary.n_terms_distinct);
-            }
-            Some((tokens, terms))
-        };
-        let pays = match counted() {
-            Some((tokens, terms)) if terms >= WORD_WALK_GATED_MIN_TERMS => {
-                tokens >= terms.saturating_mul(WORD_WALK_MIN_TOKENS_PER_TERM)
-            }
-            _ => true,
-        };
+        let pays = dictionary_walk_pays(&self.manifest, column, None);
         *self
             .dictionary_walks
             .entry(column.to_owned())
@@ -5079,6 +5103,49 @@ struct DecodedConjuncts {
     read: Vec<usize>,
 }
 
+/// Whether walking every term of `column`'s dictionaries pays against scanning its text:
+/// the column's files hold at least [`WORD_WALK_MIN_TOKENS_PER_TERM`] tokens per distinct
+/// term, summed over the table. A walk visits each file's distinct terms, and a scan its
+/// tokens. A column of fewer than [`WORD_WALK_GATED_MIN_TERMS`] distinct terms passes. `rows` is
+/// how many rows the scan would read, each taken to cost a data page; `None` reads them all. See
+/// [`walk_pays`] for a table whose statistics do not count a file's tokens or terms.
+pub(crate) fn dictionary_walk_pays(
+    manifest: &ManifestSnapshot,
+    column: &str,
+    rows: Option<u64>,
+) -> bool {
+    let counted = || -> Option<(u64, u64)> {
+        let id = manifest.field_id(column)?;
+        let mut tokens: u64 = 0;
+        let mut terms: u64 = 0;
+        for entry in manifest.complete_flat_superfiles()? {
+            let summary = entry.fts_summary.get(&id)?;
+            tokens = tokens.saturating_add(summary.length_stats?.total_tokens);
+            terms = terms.saturating_add(summary.n_terms_distinct);
+        }
+        Some((tokens, terms))
+    };
+    walk_pays(counted(), rows)
+}
+
+/// [`dictionary_walk_pays`] for a column of `counted` `(tokens, terms)`. With no counts, only a
+/// scan of [`UNCOUNTED_WALK_MAX_ROWS`] rows or fewer is known to cost less than the walk.
+fn walk_pays(counted: Option<(u64, u64)>, rows: Option<u64>) -> bool {
+    if rows == Some(0) {
+        return false;
+    }
+    match counted {
+        Some((_, terms)) if terms < WORD_WALK_GATED_MIN_TERMS => true,
+        Some((tokens, terms)) => {
+            let read = rows.map_or(tokens, |rows| {
+                tokens.min(rows.saturating_mul(TOKENS_PER_TEXT_PAGE))
+            });
+            read >= terms.saturating_mul(WORD_WALK_MIN_TOKENS_PER_TERM)
+        }
+        None => rows.is_none_or(|rows| rows > UNCOUNTED_WALK_MAX_ROWS),
+    }
+}
+
 /// Whether `leaf` is exact only where walking every term of its column's dictionaries pays: a
 /// word pattern no word prefix narrows, a fuzzy word, and a `lower(column) LIKE '%needle%'`.
 fn walks_every_term_of(leaf: &ExactContains) -> bool {
@@ -6184,6 +6251,7 @@ impl TableProvider for SupertableProvider {
                 .map(|field| field.name().as_str())
                 .collect(),
         };
+        let read_names: HashSet<&str> = read_columns.iter().copied().collect();
         // When each superfile's index is worth using. A range pays only by the pages it skips, so
         // it is also capped at the read columns' page count, with no floor.
         let selection_gate = |plan: &CandidatePlan, prepared: &PreparedScanFile| {
@@ -6195,7 +6263,8 @@ impl TableProvider for SupertableProvider {
                         .pages_per_column(&read_columns)
                         .map_or(fraction, |pages| pages.min(fraction))
                 }
-                false => pushdown_rows(n_docs),
+                false if matches!(plan, CandidatePlan::Unbounded) => pushdown_rows(n_docs),
+                false => selectable_rows(n_docs, || prepared.stored_bytes(&read_names)),
             };
             let density_cap = (n_docs as f64 * PUSHDOWN_MAX_DENSITY) as u64;
             SelectionGate { index, density_cap }
@@ -7353,12 +7422,16 @@ pub(crate) fn prune_leaves_for_filters(
     let fts_configs = manifest.fts_configs();
     let fts_cols: HashSet<&str> = fts_configs.iter().map(|c| c.column.as_str()).collect();
     let resolve = |col: &str| manifest.try_fts_tokenizer_for(col);
-    PruneLowering {
+    let mut leaves = PruneLowering {
         schema,
         fts_cols: &fts_cols,
         resolve: &resolve,
     }
-    .leaves(filters)
+    .leaves(filters);
+    for filter in filters {
+        collect_lowercased_value_sets(filter, schema, &fts_cols, &mut leaves);
+    }
+    leaves
 }
 
 /// What lowering a `WHERE` to prune leaves needs about the table, looked
@@ -7645,6 +7718,70 @@ fn collect_null_leaves(expr: &Expr, schema: &SchemaRef, out: &mut Vec<PruneLeaf>
         Expr::IsNotNull(inner) => push_null_leaf(inner, false, schema, out),
         _ => {}
     }
+}
+
+/// Push a [`PruneLeaf::LowercasedValueSet`] for each conjunct of `expr` that lists the values of
+/// `lower(column)`. One value on a text-indexed column adds none: the term index answers it
+/// without reading the column's statistics.
+fn collect_lowercased_value_sets(
+    expr: &Expr,
+    schema: &SchemaRef,
+    fts_cols: &HashSet<&str>,
+    out: &mut Vec<PruneLeaf>,
+) {
+    if let Expr::Alias(a) = expr {
+        return collect_lowercased_value_sets(&a.expr, schema, fts_cols, out);
+    }
+    if let Expr::BinaryExpr(be) = expr
+        && be.op == Operator::And
+    {
+        collect_lowercased_value_sets(&be.left, schema, fts_cols, out);
+        return collect_lowercased_value_sets(&be.right, schema, fts_cols, out);
+    }
+    let mut values = HashSet::new();
+    if let Some(column) = lowercased_values(expr, &mut values)
+        && schema.field_with_name(column).is_ok()
+        && (values.len() != 1 || !fts_cols.contains(column))
+    {
+        out.push(PruneLeaf::LowercasedValueSet {
+            column: column.to_owned(),
+            values,
+        });
+    }
+}
+
+/// Add to `values` the texts `expr` lists for one `lower(column)`, and return the column: an
+/// equality, an `IN` list, or an `OR` of them. `None` for any other shape.
+fn lowercased_values<'a>(expr: &'a Expr, values: &mut HashSet<String>) -> Option<&'a str> {
+    let (text, listed) = match expr {
+        Expr::BinaryExpr(be) if be.op == Operator::Or => {
+            let left = lowercased_values(&be.left, values)?;
+            let right = lowercased_values(&be.right, values)?;
+            return (left == right).then_some(left);
+        }
+        Expr::BinaryExpr(be) if be.op == Operator::Eq => {
+            match (be.left.as_ref(), be.right.as_ref()) {
+                (text, value @ Expr::Literal(..)) | (value @ Expr::Literal(..), text) => {
+                    (text, slice::from_ref(value))
+                }
+                _ => return None,
+            }
+        }
+        Expr::InList(il) if !il.negated => (il.expr.as_ref(), il.list.as_slice()),
+        _ => return None,
+    };
+    let column = lowercased_column(text)?;
+    for value in listed {
+        match value {
+            // A NULL matches no row.
+            Expr::Literal(value, _) if value.is_null() => {}
+            Expr::Literal(value, _) => {
+                values.insert(scalar_str(value)?.to_owned());
+            }
+            _ => return None,
+        }
+    }
+    Some(&column.name)
 }
 
 /// Push a `NullCheck` leaf when `inner` is a bare column in the schema;
@@ -9525,6 +9662,8 @@ pub(crate) mod tests {
             lowered().like(lit("% mango %")),
             lowered().in_list(vec![lit("mango"), lit("zzq")], false),
             lowered().eq(lit("mango")).or(lowered().eq(lit("zzq"))),
+            // No token the index could require, but no superfile holds an empty title.
+            lowered().in_list(vec![lit("mango"), lit("")], false),
         ] {
             assert_eq!(
                 rt.block_on(provider.surviving_superfile_count(from_ref(&filter))),
@@ -9537,7 +9676,6 @@ pub(crate) mod tests {
             lowered().in_list(vec![lit("mango")], true),
             // No token the index could require.
             lowered().eq(lit("")),
-            lowered().in_list(vec![lit("mango"), lit("")], false),
             lower(col("category")).eq(lit("lang")),
         ] {
             assert_eq!(
@@ -9546,6 +9684,54 @@ pub(crate) mod tests {
                 "{filter}"
             );
         }
+        // `category` has no text index: the stored values alone rule the superfiles out.
+        for filter in [
+            lower(col("category")).eq(lit("none")),
+            lower(col("category"))
+                .eq(lit("none"))
+                .or(lower(col("category")).eq(lit("other"))),
+            lower(col("category")).eq(lit("LANG")),
+            lower(col("category")).in_list(vec![lit("none"), lit("other")], false),
+        ] {
+            assert_eq!(
+                rt.block_on(provider.surviving_superfile_count(from_ref(&filter))),
+                0,
+                "{filter}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_walk_pays_against_the_text_of_the_rows_it_saves() {
+        // 1M distinct terms: the walk costs about 18M tokens, the text of 120 pages.
+        let counted = Some((u64::MAX, 1_000_000));
+        assert!(walk_pays(counted, None));
+        assert!(walk_pays(counted, Some(121)));
+        assert!(!walk_pays(counted, Some(119)));
+        assert!(!walk_pays(Some((17_999_999, 1_000_000)), None));
+        assert!(walk_pays(Some((1, WORD_WALK_GATED_MIN_TERMS - 1)), Some(1)));
+        assert!(!walk_pays(Some((1, 1)), Some(0)), "no row to check");
+        // No counts: few rows are read, more are walked for.
+        assert!(walk_pays(None, None));
+        assert!(!walk_pays(None, Some(UNCOUNTED_WALK_MAX_ROWS)));
+        assert!(walk_pays(None, Some(UNCOUNTED_WALK_MAX_ROWS + 1)));
+    }
+
+    #[test]
+    fn a_small_superfile_uses_its_index_only_when_the_scan_reads_enough() {
+        // 1% of the rows always may be selected; the floor takes a page of reading per row.
+        let page = PUSHDOWN_MIN_BYTES_PER_ROW;
+        assert_eq!(selectable_rows(16_000, || Some(0)), 160);
+        assert_eq!(selectable_rows(16_000, || Some(1_000 * page)), 1_000);
+        assert_eq!(
+            selectable_rows(16_000, || Some(16_000 * page)),
+            PUSHDOWN_MIN_ROWS
+        );
+        assert_eq!(selectable_rows(16_000, || None), PUSHDOWN_MIN_ROWS);
+        assert_eq!(
+            selectable_rows(1_000_000, || unreachable!("the fraction is past the floor")),
+            10_000
+        );
     }
 
     #[test]

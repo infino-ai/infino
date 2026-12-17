@@ -74,6 +74,7 @@ use futures::{StreamExt, TryStreamExt, future::try_join_all, stream};
 use level_head::decode_segment;
 pub(crate) use level_head::{BucketMaxTf, LevelBlock, LevelRef};
 use rayon::{ThreadPool, ThreadPoolBuilder};
+use rustc_hash::FxHashSet;
 use tempfile::TempDir;
 use thiserror::Error;
 pub(crate) use tier::{BLOCK_ENTRIES, ColumnScoring, TierChunkRef, TierDirectory, TierEntry};
@@ -3382,16 +3383,16 @@ fn term_leaf<'a>(
 
 /// `sets` joined under `mode`: their union for `Or`, their intersection
 /// for `And`. Empty when there are no sets.
-fn combine<'a>(sets: impl IntoIterator<Item = &'a HashSet<Uuid>>, mode: BoolMode) -> HashSet<Uuid> {
+fn combine<'a>(
+    sets: impl IntoIterator<Item = &'a FxHashSet<u32>>,
+    mode: BoolMode,
+) -> FxHashSet<u32> {
     let mut sets = sets.into_iter();
-    let Some(first) = sets.next() else {
-        return HashSet::new();
-    };
-    let mut out = first.clone();
+    let mut out = sets.next().cloned().unwrap_or_default();
     for set in sets {
         match mode {
             BoolMode::Or => out.extend(set),
-            BoolMode::And => out.retain(|id| set.contains(id)),
+            BoolMode::And => out.retain(|ordinal| set.contains(ordinal)),
         }
     }
     out
@@ -3603,13 +3604,13 @@ impl TermIndex {
                     let mut kept: Option<HashSet<Uuid>> = None;
                     for leaf in branch {
                         let routed = match term_leaf(leaf, snapshot) {
-                            Some((column, terms, mode)) => Some(combine(
-                                terms.iter().map(|term| {
+                            Some((column, terms, mode)) => {
+                                let found = terms.iter().map(|term| {
                                     sets.get(&column.term_key(term))
                                         .expect("every branch term was looked up")
-                                }),
-                                mode,
-                            )),
+                                });
+                                Some(self.superfile_ids(combine(found, mode)))
+                            }
                             None => Box::pin(self.route_leaf(leaf, snapshot)).await?,
                         };
                         let Some(routed) = routed else {
@@ -3646,29 +3647,35 @@ impl TermIndex {
         terms: &[&str],
         mode: BoolMode,
     ) -> Result<HashSet<Uuid>, TermIndexError> {
-        Ok(combine(&self.term_sets(column, terms).await?, mode))
+        let sets = self.term_sets(column, terms).await?;
+        Ok(self.superfile_ids(combine(&sets, mode)))
     }
 
-    /// For each of `terms` in `column`, in order, the superfiles that hold
-    /// it. Ordinals that no longer resolve are skipped.
+    /// The superfiles `ordinals` name. Those that no longer resolve are
+    /// skipped.
+    fn superfile_ids(&self, ordinals: FxHashSet<u32>) -> HashSet<Uuid> {
+        ordinals
+            .into_iter()
+            .filter_map(|ordinal| self.superfile_id(ordinal))
+            .collect()
+    }
+
+    /// For each of `terms` in `column`, in order, the ordinals of the
+    /// superfiles that hold it.
     async fn term_sets(
         &self,
         column: FieldId,
         terms: &[&str],
-    ) -> Result<Vec<HashSet<Uuid>>, TermIndexError> {
+    ) -> Result<Vec<FxHashSet<u32>>, TermIndexError> {
         Ok(self
             .runs_many(column, terms)
             .await?
             .iter()
-            .map(|runs| {
-                postings_of(runs)
-                    .filter_map(|p| self.superfile_id(p.superfile))
-                    .collect()
-            })
+            .map(|runs| postings_of(runs).map(|p| p.superfile).collect())
             .collect())
     }
 
-    /// The superfiles holding each term that the term leaves of `branches`
+    /// The ordinals of the superfiles holding each term that the term leaves of `branches`
     /// name, keyed by term key: one [`Self::runs_many`] per column, so the
     /// slice reads of every branch go out together. Leaves nested inside a
     /// branch's own `OR` are left to that `OR`.
@@ -3676,7 +3683,7 @@ impl TermIndex {
         &self,
         branches: &[Vec<PruneLeaf>],
         snapshot: &ManifestSnapshot,
-    ) -> Result<HashMap<Vec<u8>, HashSet<Uuid>>, TermIndexError> {
+    ) -> Result<HashMap<Vec<u8>, FxHashSet<u32>>, TermIndexError> {
         let mut by_column: BTreeMap<FieldId, BTreeSet<&str>> = BTreeMap::new();
         for (column, terms, _) in branches
             .iter()
@@ -9440,7 +9447,7 @@ mod tests {
                 superfile: e.superfile_id,
             });
             let estimate = |plan: &CandidatePlan, located| {
-                rt.block_on(plan.estimate(&sf, None, located, &QueryDict::default()))
+                rt.block_on(plan.estimate(&sf, None, located, &QueryDict::default(), u64::MAX))
                     .expect("estimate")
             };
             let (from_dict, dict_work) = estimate(&plan, None);

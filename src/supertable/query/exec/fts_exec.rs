@@ -47,7 +47,10 @@
 //! top `k` among matching rows however deep they rank, and the predicate
 //! is decoded only for rows that could place. A predicate that
 //! cannot be evaluated before ranking (one on `score`) keeps what the
-//! widening found. `bm25_search_prefix` takes the widening alone.
+//! widening found. A `LIKE` that takes a walk of whole dictionaries bounds
+//! nothing at first ([`SearchPlans`]): the search's best hits are checked
+//! against its text, and the walk runs only when they come back short and
+//! the search matches more rows than are cheap to read. `bm25_search_prefix` takes the widening alone.
 
 use std::{fmt, sync::Arc};
 
@@ -78,8 +81,8 @@ use crate::{
             SuperfileHit,
             candidate::RankScope,
             exec::common::{
-                Arity, PushedPredicate, RowCheck, SCORE_COLUMN, arg_to_string, arg_to_usize,
-                candidate_plan_for_filters, fill_ceiling, fill_top_k_within, live_reader,
+                Arity, PushedPredicate, RowCheck, SCORE_COLUMN, SearchPlans, arg_to_string,
+                arg_to_usize, fill_ceiling, fill_top_k_within, live_reader,
                 output_schema_with_score, scope_to_call, top_k_statistics, traced_tvf,
                 widening_ended_short,
             },
@@ -432,30 +435,30 @@ impl ExecutionPlan for Bm25Exec {
             // keeps and, under an index-bounded predicate, the documents in each.
             // Prefix search has no scoped kernel (its term set is only known per
             // superfile), so it fills its `k` under the exact predicate alone.
+            let predicate = PushedPredicate::compile(&filters, &output_schema);
+            // A term search under a `WHERE` that bounds superfiles and can be
+            // checked from stored columns ranks within the checked rows once
+            // widening comes back short.
+            let check = match (&predicate, &query) {
+                (Some(predicate), Bm25Query::Terms { .. }) => {
+                    RowCheck::new(&reader, predicate, &output_schema)?.map(Arc::new)
+                }
+                _ => None,
+            };
+            let checked_when_short = check.is_some() && widening_ended_short(&reader, k, 0);
+            let plans = SearchPlans::new(reader.manifest(), &filters, checked_when_short);
             let scope = match &query {
                 Bm25Query::Terms { query: text, mode } if !filters.is_empty() => {
-                    let plan = candidate_plan_for_filters(reader.manifest(), &filters);
                     // The search's terms are looked up in the term index while the `WHERE`
                     // resolves, which reads other terms: the two rounds of lookups overlap.
                     let (scope, ()) = tokio::join!(
-                        reader.rank_scope(&filters, &plan),
+                        reader.rank_scope(&filters, &plans.first),
                         reader.prefetch_term_runs(&column, text, *mode),
                     );
                     Some(scope?)
                 }
                 Bm25Query::Terms { .. } | Bm25Query::Prefix { .. } => None,
             };
-            let predicate = PushedPredicate::compile(&filters, &output_schema);
-            // A term search under a `WHERE` that bounds superfiles and can be
-            // checked from stored columns ranks within the checked rows once
-            // widening comes back short.
-            let check = match (&scope, &predicate, &query) {
-                (Some(_), Some(predicate), Bm25Query::Terms { .. }) => {
-                    RowCheck::new(&reader, predicate, &output_schema)?.map(Arc::new)
-                }
-                _ => None,
-            };
-            let checked_when_short = check.is_some() && widening_ended_short(&reader, k, 0);
             let call = RankedCall {
                 reader: &reader,
                 column: &column,
@@ -470,7 +473,13 @@ impl ExecutionPlan for Bm25Exec {
             // rounds stop as soon as `k` of the kernel's best pass the
             // predicate, which for a predicate most top-ranked rows satisfy
             // is a round or two of the search alone.
-            let widened = call.rows(scope.as_ref(), checked_when_short).await?;
+            let widened = call
+                .rows(
+                    scope.as_ref(),
+                    checked_when_short,
+                    plans.ceiling(&reader, k),
+                )
+                .await?;
             let (Some(scope), Some(check), Bm25Query::Terms { query: text, mode }) =
                 (scope.as_ref(), check, &query)
             else {
@@ -483,8 +492,19 @@ impl ExecutionPlan for Bm25Exec {
             // every hit the widening looked at. Rank once within the rows the
             // query's terms match, checking the predicate on each superfile's
             // best rows as the search reaches them.
-            let matched = RankScope::from(reader.match_scope(&column, text, *mode, scope).await?);
-            call.checked_rows(&matched, check, text, *mode).await
+            let mut matched = reader.match_scope(&column, text, *mode, scope).await?;
+            if let Some(walked) = plans.walk_for(reader.manifest(), &matched) {
+                let scope = reader.rank_scope(&filters, &walked).await?;
+                let widened = call
+                    .rows(Some(&scope), true, fill_ceiling(&reader, k))
+                    .await?;
+                if !widening_ended_short(&reader, k, widened.num_rows()) {
+                    return Ok(widened);
+                }
+                matched = reader.match_scope(&column, text, *mode, &scope).await?;
+            }
+            call.checked_rows(&RankScope::from(matched), check, text, *mode)
+                .await
         };
 
         let span = match &self.query {
@@ -606,14 +626,14 @@ impl RankedCall<'_> {
     }
 
     /// The call's `k` rows within `scope` under the predicate, widening up to
-    /// the fill's ceiling ([`fill_ceiling`]). With `checked_when_short` the
+    /// `ceiling` hits a round. With `checked_when_short` the
     /// caller checks the predicate exactly if the rows come back short.
     async fn rows(
         &self,
         scope: Option<&RankScope>,
         checked_when_short: bool,
+        ceiling: usize,
     ) -> DfResult<RecordBatch> {
-        let ceiling = fill_ceiling(self.reader, self.k);
         fill_top_k_within(
             self.reader,
             self.k,
@@ -670,8 +690,10 @@ mod tests {
             Supertable, SupertableOptions,
             handle::PausePoint,
             query::{
-                candidate::CandidatePlan, dispatch::open_reader,
-                exec::common::OVER_FETCH_MIN_CEILING,
+                candidate::CandidatePlan,
+                dispatch::open_reader,
+                exec::common::{OVER_FETCH_MIN_CEILING, candidate_plan_for_filters},
+                provider::dictionary_walk_pays,
             },
             reader_cache::ReadIntent,
         },
@@ -1132,6 +1154,89 @@ mod tests {
             .expect("count is int64")
             .value(0);
         assert_eq!(n, N_WEAK_PAST_THE_CEILING as i64);
+    }
+
+    /// Words only one row holds, per row: enough over the table that walking its dictionary
+    /// costs more than reading its text.
+    const OWN_WORDS: usize = 7;
+
+    #[test]
+    fn bm25_search_tvf_where_like_is_the_same_whether_or_not_it_walks() {
+        // Every row holds "rust"; "Common" is in each, "Rarely" in the weak rows alone, which
+        // rank below the ceiling, and "few" in three rows.
+        // - "common" fills `k` from the best hits; "rarely" and "few" come back short.
+        // - Without words of their own the rows' dictionary is small, so it is walked. With them
+        //   it is not, and the text of the rows the search matches is read.
+        // This test pins that each path returns every live row it should.
+        for own_words in [0, OWN_WORDS] {
+            let dir = TempDir::new().expect("tempdir");
+            let storage: Arc<dyn StorageProvider> =
+                Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+            let st =
+                Supertable::create(options_title_bucket().with_storage(storage)).expect("create");
+            let mut titles = vec!["rust rust Common"; N_STRONG_PAST_THE_CEILING];
+            titles.extend(vec![
+                "rust four words Common Rarely";
+                N_WEAK_PAST_THE_CEILING
+            ]);
+            titles.extend([
+                "few rust Common",
+                "few rust Common Rarely",
+                "few rust Common",
+            ]);
+            let n = titles.len() as i64;
+            let titles = titles.iter().enumerate().map(|(row, title)| {
+                let own: String = (0..own_words).map(|w| format!(" w{row}x{w}")).collect();
+                format!("{title}{own}")
+            });
+            let batch = RecordBatch::try_new(
+                st.options().schema.clone(),
+                vec![
+                    Arc::new(LargeStringArray::from_iter_values(titles)),
+                    Arc::new(Int64Array::from_iter_values(0..n)),
+                ],
+            )
+            .expect("batch");
+            let mut w = st.writer().expect("writer");
+            w.append(&batch).expect("append");
+            w.commit().expect("commit");
+            drop(w);
+            // The last row holds "few" and "common".
+            st.delete(col("bucket").eq(lit(n - 1))).expect("delete");
+            let reader = st.reader().expect("reader");
+            let walks = |rows| dictionary_walk_pays(reader.manifest(), "title", rows);
+            assert_eq!(walks(Some(3)), own_words == 0);
+            assert_eq!(walks(None), own_words == 0);
+            for (search, word, k, want) in [
+                ("rust", "common", 10, 10),
+                ("rust", "rarely", 3, 3),
+                ("rust", "rarely", 10, N_WEAK_PAST_THE_CEILING + 1),
+                ("rust", "absent", 10, 0),
+                ("few", "rarely", 10, 1),
+                ("few", "common", 10, 2),
+            ] {
+                for predicate in [
+                    format!("lower(title) LIKE '%{word}%'"),
+                    format!("title ILIKE '%{word}%'"),
+                    format!("lower(title) LIKE '%{word}%' OR title LIKE '%nowhere%'"),
+                ] {
+                    let what = format!("{own_words} own words, {search} {k} {predicate}");
+                    let rows = reader
+                        .query_sql(&format!(
+                            "SELECT title, score FROM bm25_search('title', '{search}', {k}) \
+                             WHERE {predicate}"
+                        ))
+                        .expect("filtered query_sql");
+                    assert_eq!(rows_of(&rows), want, "{what}");
+                    assert!(
+                        titles_of(&rows)
+                            .iter()
+                            .all(|title| title.to_lowercase().contains(word)),
+                        "{what}"
+                    );
+                }
+            }
+        }
     }
 
     /// Weak rows in the first superfile of the spread case below.

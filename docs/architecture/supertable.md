@@ -114,7 +114,9 @@ case folding places in an ASCII letter's class (the long s `ſ` with
 `s`, the Kelvin sign U+212A with `k`) folded to that letter; non-ASCII
 tokens under `ILIKE`, and `NOT LIKE`, scan. On a plain `standard`
 column, `=`, `IN`, `LIKE` and `ILIKE` on `lower(column)` are bounded like
-the same filter on the column, by their ASCII tokens. Search is
+the same filter on the column, by their ASCII tokens. On any text column,
+`=` and `IN` on `lower(column)` also skip a superfile whose stored list of
+distinct values, when it has one, holds none of them. Search is
 also reachable from SQL through table-valued functions, so a query can
 filter, project, join, and order search results alongside scalar
 columns:
@@ -723,7 +725,10 @@ predicate is on an FTS-indexed column, the candidate plan resolves it
 per superfile to the rows that can match, and the kernel admits only
 those rows into its top-k heap — `hybrid_search` hands one such scope
 to both of its retrievers, so they rank within the same rows before
-fusion. Whatever the index could not bound (a scalar column, a
+fusion. `bm25_search` and `bm25_search_fields` first leave out a `LIKE`
+that takes a walk of whole dictionaries: they check it against the text
+of their best hits, and walk only when those come back short and the
+query matches more rows than are cheap to read. Whatever the index could not bound (a scalar column, a
 negation, a token superset that the exact predicate trims), the
 function makes up by applying the exact predicate to its own resolved
 rows and widening the search — doubling k each round — until k rows
