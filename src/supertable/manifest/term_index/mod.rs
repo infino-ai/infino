@@ -47,6 +47,7 @@ use std::{
     future::Future,
     io,
     iter::repeat_n,
+    mem,
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -745,17 +746,46 @@ fn utf8_prefix(bytes: &[u8]) -> &str {
     }
 }
 
-/// The runs of `keys[i]` for each of `wanted` in a whole slice's `bytes`.
-fn runs_in(
-    bytes: &[u8],
-    keys: &[Vec<u8>],
-    wanted: &[usize],
-) -> Result<Vec<(usize, Option<Run>)>, TermIndexError> {
-    let slice = Slice::open(bytes)?;
-    wanted
-        .iter()
-        .map(|&i| Ok((i, slice.run(&keys[i])?)))
-        .collect()
+/// Terms looked up in one slice from which the lookup runs on the pool: that many take tens of
+/// microseconds, more than the hop to a pool thread and back.
+const POOLED_LOOKUP_MIN_TERMS: usize = 128;
+
+/// The runs of `keys[i]` for each of `wanted`, by ascending key, in a whole slice's `bytes`. A
+/// term the slice lacks is left out.
+async fn runs_in(
+    bytes: Bytes,
+    keys: &Arc<Vec<Vec<u8>>>,
+    wanted: Vec<usize>,
+    pool: Option<&ThreadPool>,
+) -> Result<Vec<(usize, Run)>, TermIndexError> {
+    let look_up = |bytes: &[u8], keys: &[Vec<u8>], wanted: Vec<usize>| {
+        let asked = wanted.iter().map(|&i| keys[i].as_slice());
+        let runs = Slice::open(bytes)?.runs_ascending(asked)?;
+        Ok(wanted
+            .into_iter()
+            .zip(runs)
+            .filter_map(|(i, run)| Some((i, run?)))
+            .collect())
+    };
+    if wanted.len() < POOLED_LOOKUP_MIN_TERMS {
+        return look_up(&bytes, keys, wanted);
+    }
+    let keys = Arc::clone(keys);
+    run_on_pool(pool, "term-index lookup", move || {
+        look_up(&bytes, &keys, wanted)
+    })
+    .await
+    .map_err(|e| TermIndexError::Build(e.to_string()))?
+}
+
+/// The terms one batched lookup wants of a slice.
+struct WantedOfSlice {
+    /// The position of the slice's layer in the root.
+    layer: usize,
+    tier_object: Option<ContentHash>,
+    span: SliceSpan,
+    /// Indexes of the terms, by ascending key.
+    terms: Vec<usize>,
 }
 
 /// Limits on what one batched lookup has in flight: slice bytes, requests
@@ -3212,6 +3242,8 @@ pub(crate) struct TermIndex {
     /// Requests each batched lookup has in flight at most; see
     /// [`SLICE_REQUESTS_AT_ONCE`].
     requests_at_once: usize,
+    /// Where long lookups decode slices; `None` is the global pool.
+    lookup_pool: Option<Arc<ThreadPool>>,
 }
 
 /// The first tick a use of a [`Resident`] entry takes. Entries taken in
@@ -3432,7 +3464,14 @@ impl TermIndex {
             promote,
             fetch_budget_bytes: SLICE_FETCH_BUDGET_BYTES,
             requests_at_once: SLICE_REQUESTS_AT_ONCE,
+            lookup_pool: None,
         }
+    }
+
+    /// This index decoding long lookups on `pool`.
+    pub(crate) fn with_lookup_pool(mut self, pool: Arc<ThreadPool>) -> Self {
+        self.lookup_pool = Some(pool);
+        self
     }
 
     /// Whether a slice of length `len` is small enough to read whole in one
@@ -4139,10 +4178,10 @@ impl TermIndex {
         &self,
         hash: &ContentHash,
         span: SliceSpan,
-        keys: &[Vec<u8>],
-        wanted: &[usize],
+        keys: &Arc<Vec<Vec<u8>>>,
+        wanted: Vec<usize>,
         budget: &FetchBudget,
-    ) -> Result<Vec<(usize, Option<Run>)>, TermIndexError> {
+    ) -> Result<Vec<(usize, Run)>, TermIndexError> {
         let (resident, read_whole) = {
             let mut chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
             (
@@ -4151,7 +4190,7 @@ impl TermIndex {
             )
         };
         if let Some(ResidentSlice::Whole(bytes)) = &resident {
-            return runs_in(bytes, keys, wanted);
+            return runs_in(bytes.clone(), keys, wanted, self.lookup_pool.as_deref()).await;
         }
         let small = self.is_small(span.len);
         if let Some(index_end) = span.index_end
@@ -4171,11 +4210,11 @@ impl TermIndex {
                 .is_some();
             let (ranged, reused) = match &resident {
                 Some(ResidentSlice::Index(index)) => (
-                    self.ranged_runs(hash, index, keys, wanted, budget).await,
+                    self.ranged_runs(hash, index, keys, &wanted, budget).await,
                     !preloaded,
                 ),
                 _ => (
-                    self.first_read_runs(hash, span.len, index_end, keys, wanted, budget)
+                    self.first_read_runs(hash, span.len, index_end, keys, &wanted, budget)
                         .await,
                     false,
                 ),
@@ -4190,7 +4229,10 @@ impl TermIndex {
                             .remove(hash);
                     }
                     self.promote_slice(hash, span.len, reused);
-                    return Ok(runs);
+                    return Ok(runs
+                        .into_iter()
+                        .filter_map(|(i, run)| Some((i, run?)))
+                        .collect());
                 }
                 Err(error @ (TermIndexError::Malformed(_) | TermIndexError::HashMismatch)) => {
                     warn!(
@@ -4209,7 +4251,7 @@ impl TermIndex {
             }
         }
         let (bytes, _decoding) = self.whole_slice(hash, span.len, budget).await?;
-        runs_in(&bytes, keys, wanted)
+        runs_in(bytes, keys, wanted, self.lookup_pool.as_deref()).await
     }
 
     /// [`Self::slice_runs`] for checked slice `hash` with nothing resident:
@@ -4404,10 +4446,8 @@ impl TermIndex {
             self.read_merged(hash, &block_ranges, budget, |k, bytes| {
                 let (b, _, terms) = &blocks[k];
                 let block = index.block(*b, bytes)?;
-                terms
-                    .iter()
-                    .map(|&i| Ok((i, block.run_range(&keys[i])?)))
-                    .collect::<Result<Vec<_>, TermIndexError>>()
+                let runs = block.run_ranges(terms.iter().map(|&i| keys[i].as_slice()))?;
+                Ok(terms.iter().copied().zip(runs).collect::<Vec<_>>())
             }),
             self.read_merged(hash, &spans, budget, |_, bytes| {
                 Ok(Bytes::copy_from_slice(bytes))
@@ -4420,10 +4460,12 @@ impl TermIndex {
                 out.push((i, None));
                 continue;
             };
-            let within = spans
-                .iter()
-                .zip(&span_bytes)
-                .find(|(span, _)| span.start <= range.start && range.end <= span.end);
+            // Blocks ascend, and so do the runs of their terms.
+            let at = spans.partition_point(|span| span.start <= range.start);
+            let within = at
+                .checked_sub(1)
+                .map(|at| (&spans[at], &span_bytes[at]))
+                .filter(|(span, _)| range.end <= span.end);
             match within {
                 Some((span, bytes)) => {
                     let at = (range.start - span.start) as usize..(range.end - span.start) as usize;
@@ -4739,84 +4781,77 @@ impl TermIndex {
             let mut resident = self.runs.lock().expect("resident runs lock");
             keys.iter().map(|k| resident.get(k)).collect()
         };
-        // Per missing term, the slices that can hold it in layer order,
-        // each with its tier object; per distinct slice, the missing terms
-        // it can hold.
-        let mut wanted: Vec<(usize, Vec<(ContentHash, u32)>)> = Vec::new();
-        // Keyed by the slice and its layer's base: two layers whose content
-        // is the same relative to their bases share one object, and each
-        // layer's run of it names different superfiles.
-        let mut by_slice: HashMap<
-            (ContentHash, u32),
-            (Option<ContentHash>, SliceSpan, Vec<usize>),
-        > = HashMap::new();
-        for (i, key) in keys.iter().enumerate() {
-            if out[i].is_some() {
-                continue;
+        // Per distinct slice, its layer's position and the missing terms it can hold. Keyed by
+        // the slice and its layer's base: two layers whose content is the same relative to their
+        // bases share one object, and each layer's run of it names different superfiles.
+        let mut by_slice: HashMap<(ContentHash, u32), WantedOfSlice> = HashMap::new();
+        // By key, so each slice is read in one pass over its terms.
+        let mut missing: Vec<usize> = (0..keys.len()).filter(|&i| out[i].is_none()).collect();
+        missing.sort_unstable_by(|&a, &b| keys[a].cmp(&keys[b]));
+        for &i in &missing {
+            for (layer, base, r) in self.root.based_slices_for_key(&keys[i]) {
+                let of_slice =
+                    by_slice
+                        .entry((r.content_hash, base))
+                        .or_insert_with(|| WantedOfSlice {
+                            layer,
+                            tier_object: r.tier,
+                            span: SliceSpan::of(r),
+                            terms: Vec::new(),
+                        });
+                if of_slice.terms.last() != Some(&i) {
+                    of_slice.terms.push(i);
+                }
             }
-            let mut hashes = Vec::new();
-            for (base, r) in self.root.based_slices_for_key(key) {
-                by_slice
-                    .entry((r.content_hash, base))
-                    .or_insert_with(|| (r.tier, SliceSpan::of(r), Vec::new()))
-                    .2
-                    .push(i);
-                hashes.push((r.content_hash, base));
-            }
-            wanted.push((i, hashes));
         }
-        if wanted.is_empty() {
+        if missing.is_empty() {
             // Every term was resident: nothing to fetch, decode or cache.
             return Ok(out
                 .into_iter()
                 .map(|run| run.expect("every term was resident"))
                 .collect());
         }
-        let keys = &keys;
+        let keys = &Arc::new(keys);
         let budget = &FetchBudget::new(self.fetch_budget_bytes, self.requests_at_once);
-        let mut decoded: HashMap<(usize, ContentHash, u32), SliceRun> = stream::iter(by_slice)
-            .map(
-                |((hash, base), (tier_object, span, terms_here))| async move {
-                    let runs = self
-                        .slice_runs(&hash, span, keys, &terms_here, budget)
-                        .await?;
-                    let mut found = Vec::new();
-                    for (i, run) in runs {
-                        if let Some(mut run) = run {
-                            rebase_run(&mut run, base);
-                            let chunked = run.tier.as_ref().is_some_and(|t| !t.chunks.is_empty());
-                            if chunked && tier_object.is_none() {
-                                return Err(TermIndexError::Malformed(
-                                    "a run has tier chunks but its slice names no tier object"
-                                        .into(),
-                                ));
-                            }
-                            found.push((
-                                (i, hash, base),
-                                SliceRun {
-                                    tier_object,
-                                    run,
-                                    base,
-                                },
-                            ));
-                        }
+        let mut found: Vec<(usize, Vec<(usize, SliceRun)>)> = stream::iter(by_slice)
+            .map(|((hash, base), wanted)| async move {
+                let WantedOfSlice {
+                    layer,
+                    tier_object,
+                    span,
+                    terms,
+                } = wanted;
+                let runs = self.slice_runs(&hash, span, keys, terms, budget).await?;
+                let mut found = Vec::with_capacity(runs.len());
+                for (i, mut run) in runs {
+                    rebase_run(&mut run, base);
+                    let chunked = run.tier.as_ref().is_some_and(|t| !t.chunks.is_empty());
+                    if chunked && tier_object.is_none() {
+                        return Err(TermIndexError::Malformed(
+                            "a run has tier chunks but its slice names no tier object".into(),
+                        ));
                     }
-                    Ok::<_, TermIndexError>(found)
-                },
-            )
-            .buffer_unordered(SLICE_LOOKUP_CONCURRENCY)
-            .try_fold(HashMap::new(), |mut acc, found| async move {
-                acc.extend(found);
-                Ok(acc)
+                    let run = SliceRun {
+                        tier_object,
+                        run,
+                        base,
+                    };
+                    found.push((i, run));
+                }
+                Ok::<_, TermIndexError>((layer, found))
             })
+            .buffer_unordered(SLICE_LOOKUP_CONCURRENCY)
+            .try_collect()
             .await?;
+        // Slices in layer order leave each term's runs in layer order.
+        found.sort_unstable_by_key(|(layer, _)| *layer);
+        let mut runs_of: Vec<Vec<SliceRun>> = keys.iter().map(|_| Vec::new()).collect();
+        for (i, run) in found.into_iter().flat_map(|(_, found)| found) {
+            runs_of[i].push(run);
+        }
         let mut resident = self.runs.lock().expect("resident runs lock");
-        for (i, hashes) in wanted {
-            let runs: Vec<SliceRun> = hashes
-                .into_iter()
-                .filter_map(|(hash, base)| decoded.remove(&(i, hash, base)))
-                .collect();
-            let runs = Arc::new(runs);
+        for i in missing {
+            let runs = Arc::new(mem::take(&mut runs_of[i]));
             resident.insert(keys[i].clone(), Arc::clone(&runs));
             out[i] = Some(runs);
         }
@@ -12207,7 +12242,7 @@ mod tests {
         // superfiles.
         let (local, root, terms, _store) = two_layer_checked_index().await;
         let key = fid("body").term_key(&terms[0]);
-        let (_, slice) = root.based_slices_for_key(&key).next().expect("a slice");
+        let (_, _, slice) = root.based_slices_for_key(&key).next().expect("a slice");
         let uri = slice_uri(&slice.content_hash);
         let (sound, _) = local.get(&uri).await.expect("slice");
         let header = SliceHeader::decode(&sound).expect("header");
