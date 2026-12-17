@@ -3351,7 +3351,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> Resident<K, V> {
 /// Whether the term index can answer `leaf`: a non-empty term list or a
 /// UTF-8 prefix on a column the table has, or an `OR` whose every branch
 /// holds such a leaf. A branch without one could match anywhere.
-fn routable(leaf: &PruneLeaf, snapshot: &ManifestSnapshot) -> bool {
+pub(crate) fn routable(leaf: &PruneLeaf, snapshot: &ManifestSnapshot) -> bool {
     match leaf {
         PruneLeaf::TermPresence { column, terms, .. } => {
             !terms.is_empty() && snapshot.field_id(column).is_some()
@@ -3382,11 +3382,15 @@ fn term_leaf<'a>(
 }
 
 /// `sets` joined under `mode`: their union for `Or`, their intersection
-/// for `And`. Empty when there are no sets.
+/// for `And`. Empty when there are no sets. The sets hold ordinals of one
+/// column: a superfile listed twice posts all its terms there at each listing.
 fn combine<'a>(
     sets: impl IntoIterator<Item = &'a FxHashSet<u32>>,
     mode: BoolMode,
 ) -> FxHashSet<u32> {
+    let mut sets: Vec<_> = sets.into_iter().collect();
+    // An intersection is no larger than its smallest set.
+    sets.sort_unstable_by_key(|set| set.len());
     let mut sets = sets.into_iter();
     let mut out = sets.next().cloned().unwrap_or_default();
     for set in sets {
