@@ -146,6 +146,22 @@ impl SlowStorage {
             .len()
     }
 
+    /// The reads of objects whose path contains `fragment` that started after `mark` (see
+    /// [`Self::log_mark`]), each as its object and the bytes it read (`None` for a whole read),
+    /// sorted: the same reads in any order compare equal.
+    pub fn reads_of_since(&self, fragment: &str, mark: usize) -> Vec<(String, Option<Range<u64>>)> {
+        let mut reads: Vec<(String, Option<Range<u64>>)> = self.log()[mark..]
+            .iter()
+            .filter(|event| event.started && event.uri.contains(fragment))
+            .map(|event| (event.uri.clone(), event.range.clone()))
+            .collect();
+        reads.sort_by(|a, b| {
+            (&a.0, a.1.as_ref().map(|r| (r.start, r.end)))
+                .cmp(&(&b.0, b.1.as_ref().map(|r| (r.start, r.end))))
+        });
+        reads
+    }
+
     /// How many reads each object whose path contains `fragment` had, fewest first.
     pub fn reads_per_object_of(&self, fragment: &str) -> Vec<usize> {
         let mut reads: HashMap<String, usize> = HashMap::new();
@@ -222,10 +238,11 @@ impl SlowStorage {
 
     /// Count a read in for as long as the returned guard lives, so a read
     /// whose future is dropped midway still counts out.
-    fn start_read(&self, uri: &str) -> InFlight<'_> {
+    fn start_read(&self, uri: &str, range: Option<Range<u64>>) -> InFlight<'_> {
         self.log().push(ReadEvent {
             uri: uri.to_owned(),
             started: true,
+            range,
         });
         self.reads.fetch_add(1, Ordering::SeqCst);
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -241,6 +258,9 @@ impl SlowStorage {
 struct ReadEvent {
     uri: String,
     started: bool,
+    /// The bytes a range read started for; `None` for a whole read and for a
+    /// finish.
+    range: Option<Range<u64>>,
 }
 
 /// One read in flight; see [`SlowStorage::start_read`].
@@ -255,6 +275,7 @@ impl Drop for InFlight<'_> {
         self.storage.log().push(ReadEvent {
             uri: mem::take(&mut self.uri),
             started: false,
+            range: None,
         });
     }
 }
@@ -281,13 +302,13 @@ impl StorageProvider for SlowStorage {
     }
 
     async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
-        let _read = self.start_read(uri);
+        let _read = self.start_read(uri, None);
         self.wait(uri).await;
         self.inner.get(uri).await
     }
 
     async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError> {
-        let _read = self.start_read(uri);
+        let _read = self.start_read(uri, Some(range.clone()));
         self.wait(uri).await;
         self.inner.get_range(uri, range).await
     }

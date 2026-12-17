@@ -60,7 +60,7 @@ use std::{
     ops::Deref,
     ptr,
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, PoisonError,
         atomic::{self, AtomicBool},
     },
     thread::available_parallelism,
@@ -87,6 +87,7 @@ use rustc_hash::FxHashSet;
 /// One column's statistics read in place, from a decoded map or a section
 /// row: the one access path the pruner, the planner and the commit share.
 pub use summaries::ColumnStats;
+pub(crate) use summaries::{FoldedStats, SlimColumnStats};
 use tokio::{
     join,
     runtime::{Handle, RuntimeFlavor},
@@ -97,7 +98,7 @@ use tracing::{Instrument, warn};
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
 
-use super::options::SupertableOptions;
+use super::options::{KeepBetweenQueries, SupertableOptions};
 use crate::{
     runtime_bridge::{carry_span, off_the_worker},
     runtime_metrics::op_stats::{self, attached},
@@ -467,6 +468,12 @@ impl Deref for ManifestSnapshot {
 }
 
 impl ManifestSnapshot {
+    /// The loader of this snapshot's parts and term index, when it has
+    /// storage to load from.
+    pub(crate) fn part_loader(&self) -> Option<&Arc<ManifestPartLoader>> {
+        self.loader.as_ref()
+    }
+
     pub fn new(
         manifest_id: u64,
         options: Arc<SupertableOptions>,
@@ -485,13 +492,16 @@ impl ManifestSnapshot {
             && let Some(list) = list
         {
             let manifest_cache = superfile_list.options.metadata_disk_cache.clone();
-            let loader = Arc::new(ManifestPartLoader::new_with_legacy_names(
-                Arc::clone(&storage),
-                &list,
-                manifest_cache,
-                false,
-                superfile_list.options.legacy_names(),
-            ));
+            let loader = Arc::new(
+                ManifestPartLoader::new_with_legacy_names(
+                    Arc::clone(&storage),
+                    &list,
+                    manifest_cache,
+                    false,
+                    superfile_list.options.legacy_names(),
+                )
+                .keeping(superfile_list.options.keep_between_queries),
+            );
             Self {
                 superfile_list,
                 list: Some(list),
@@ -595,13 +605,16 @@ impl ManifestSnapshot {
             BTreeMap::new(),
         );
         let loader = options.storage.as_ref().map(|storage| {
-            Arc::new(ManifestPartLoader::new_with_legacy_names(
-                storage.clone(),
-                &list,
-                options.metadata_disk_cache.clone(),
-                false,
-                options.legacy_names(),
-            ))
+            Arc::new(
+                ManifestPartLoader::new_with_legacy_names(
+                    storage.clone(),
+                    &list,
+                    options.metadata_disk_cache.clone(),
+                    false,
+                    options.legacy_names(),
+                )
+                .keeping(options.keep_between_queries),
+            )
         });
         Self {
             superfile_list: SuperfileList::empty_with_vector_index_prefix(
@@ -1204,7 +1217,8 @@ impl ManifestSnapshot {
             options.metadata_disk_cache.clone(),
             options.summary_centroids_from_superfiles,
             options.legacy_names(),
-        );
+        )
+        .keeping(options.keep_between_queries);
         // A load keeps the snapshot it loads over as it is, with or without statistics (a statistics
         // read swaps the handle's snapshot in place, `with_statistics`); a first load follows the
         // open. Without them it reads no rollups and no summaries section.
@@ -3442,13 +3456,16 @@ impl ManifestSnapshot {
             next_manifest_id_floor: self.superfile_list.next_manifest_id_floor,
         };
         let loader = opts.storage.as_ref().map(|storage| {
-            Arc::new(ManifestPartLoader::new_with_legacy_names(
-                storage.clone(),
-                &new_list,
-                opts.metadata_disk_cache.clone(),
-                false,
-                opts.legacy_names(),
-            ))
+            Arc::new(
+                ManifestPartLoader::new_with_legacy_names(
+                    storage.clone(),
+                    &new_list,
+                    opts.metadata_disk_cache.clone(),
+                    false,
+                    opts.legacy_names(),
+                )
+                .keeping(opts.keep_between_queries),
+            )
         });
         // Inherit only the cached parts the new list still references —
         // entries for rewritten/removed parts are dropped rather than
@@ -3907,6 +3924,11 @@ pub struct ManifestPartLoader {
     /// Whether a part load also reads its summaries section; `false` on a handle opened without
     /// statistics ([`SupertableOptions::load_statistics`]).
     statistics: bool,
+    /// What the table keeps between queries
+    /// ([`SupertableOptions::keep_between_queries`]): under
+    /// [`KeepBetweenQueries::Metadata`] the term index reads no slice whole in
+    /// the background, and [`Self::forget_query_data`] runs after each query.
+    keep: KeepBetweenQueries,
 }
 
 impl ManifestPartLoader {
@@ -3986,7 +4008,47 @@ impl ManifestPartLoader {
             tier_chunks: term_index::new_tier_chunk_cache(),
             legacy: Arc::new(legacy),
             statistics: true,
+            keep: KeepBetweenQueries::All,
         }
+    }
+
+    /// This loader keeping between queries what `keep` says.
+    pub(crate) fn keeping(mut self, keep: KeepBetweenQueries) -> Self {
+        self.keep = keep;
+        self
+    }
+
+    /// Drop what the term index looked up for earlier queries: its tier
+    /// chunks, the slices it kept whole and its decoded runs. The root, the
+    /// head levels and the slices' block indexes stay. An index a query is
+    /// loading right now holds no runs yet, so it is skipped.
+    pub(crate) fn forget_query_data(&self) {
+        self.tier_chunks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forget_query_data();
+        if let Ok(slot) = self.term_index.try_lock()
+            && let Some(TermIndexSlot::Loaded(index)) = slot.as_ref()
+        {
+            index.forget_runs();
+        }
+    }
+
+    /// Bytes of tier chunks and of whole slices kept, and the decoded runs
+    /// kept, for a test that a table keeping only metadata keeps
+    /// none.
+    #[cfg(test)]
+    pub(crate) fn query_data_held(&self) -> (usize, usize, usize) {
+        let (tiers, whole) = self
+            .tier_chunks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .query_data_bytes();
+        let runs = match self.term_index.try_lock().ok().as_deref() {
+            Some(Some(TermIndexSlot::Loaded(index))) => index.kept_runs(),
+            _ => 0,
+        };
+        (tiers, whole, runs)
     }
 
     /// The term index `reference` names, loaded on first use and reused
@@ -4014,7 +4076,11 @@ impl ManifestPartLoader {
         .await
         {
             Ok(index) => {
-                let index = Arc::new(index.with_tier_chunk_cache(Arc::clone(&self.tier_chunks)));
+                let mut index = index.with_tier_chunk_cache(Arc::clone(&self.tier_chunks));
+                if self.keep == KeepBetweenQueries::Metadata {
+                    index = index.without_promotion();
+                }
+                let index = Arc::new(index);
                 *slot = Some(TermIndexSlot::Loaded(Arc::clone(&index)));
                 Ok(index)
             }
@@ -5341,6 +5407,9 @@ pub(crate) struct SectionWalkHold {
     /// while the walk lasts; holding it would contend on its count.
     section: usize,
     held: HeldGroups,
+    /// The columns held in this section, for [`Self::enter_more`] only: a set, as a statement
+    /// on a wide table may ask for thousands at each entry.
+    columns: FxHashSet<FieldId>,
 }
 
 impl SectionWalkHold {
@@ -5362,6 +5431,33 @@ impl SectionWalkHold {
             // A read blocks: on a runtime worker, the runtime is told so its
             // other tasks move to the worker's siblings.
             self.held = off_the_worker(|| section.hold_groups_of(columns));
+        }
+    }
+
+    /// [`Self::enter`] for a walk whose entries each need different columns: within a section
+    /// it holds every column asked so far, taking the new hold before the old one goes, so
+    /// entries that alternate between few and many columns decode each group once. Moving to
+    /// another section lets the last one's groups go, even when `entry` needs none. A walk uses
+    /// either this or [`Self::enter`], not both.
+    pub(crate) fn enter_more(&mut self, entry: &SuperfileEntry, columns: &[FieldId]) {
+        let ScalarStats::Section { section, .. } = &entry.scalar_stats else {
+            return;
+        };
+        let address = Arc::as_ptr(section) as usize;
+        if self.section != address {
+            self.section = address;
+            self.held = HeldGroups::default();
+            self.columns.clear();
+        } else if columns.iter().all(|column| self.columns.contains(column)) {
+            return;
+        }
+        self.columns.extend(columns);
+        if self.columns.is_empty() {
+            return;
+        }
+        let union: Vec<FieldId> = self.columns.iter().copied().collect();
+        if !section.groups_kept_of(&union) {
+            self.held = off_the_worker(|| section.hold_groups_of(&union));
         }
     }
 }
@@ -7159,7 +7255,7 @@ mod tests {
     };
 
     use arrow_array::{
-        Array, Date32Array, Date64Array, Int64Array, Time64MicrosecondArray,
+        Array, Date32Array, Date64Array, Float64Array, Int64Array, Time64MicrosecondArray,
         TimestampMicrosecondArray,
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
@@ -11450,6 +11546,75 @@ mod tests {
             })
             .collect();
         sectioned_through(cache, &plain).await
+    }
+
+    /// [`REBUILT_SUPERFILES`] entries carrying `amount`, an integer, and `price`, a float, so
+    /// their rows sit in two groups, as one section read through `cache`.
+    async fn amount_and_price_part(
+        cache: &Arc<MetadataDiskCache>,
+    ) -> (Vec<Arc<SuperfileEntry>>, Arc<SummariesSection>) {
+        let plain: Vec<Arc<SuperfileEntry>> = (0..REBUILT_SUPERFILES)
+            .map(|i| {
+                let mut entry = (*make_new_entry(2)).clone();
+                let price: ArrayRef = Arc::new(Float64Array::from(vec![i as f64]));
+                entry.scalar_stats = ScalarStats::Inline(HashMap::from([
+                    (fid("amount"), sectioned_stats(vec![i])),
+                    (
+                        fid("price"),
+                        ScalarStatsAgg::from_column(&price).expect("float statistics"),
+                    ),
+                ]));
+                Arc::new(entry)
+            })
+            .collect();
+        sectioned_through(cache, &plain).await
+    }
+
+    /// Past the group line, a walk whose entries ask for one column, then another, then the first
+    /// again decodes each of the section's groups once: within a section it holds every column
+    /// asked, not only the last entry's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_walk_entering_more_columns_decodes_each_group_once() {
+        let budget = HeapBudget::with_budget(None);
+        budget.set_past_group_line(true);
+        let cache = budgeted_cache(budget);
+        let (entries, section) = amount_and_price_part(&cache.cache).await;
+        let (amount, price) = (fid("amount"), fid("price"));
+        assert!(entries.len() > 2, "the first column is asked again");
+        let mut walk = SectionWalkHold::default();
+        for (at, entry) in entries.iter().enumerate() {
+            let column = if at % 2 == 0 { price } else { amount };
+            walk.enter_more(entry, &[column]);
+            assert!(entry.scalar_stats.column(column).is_some());
+        }
+        assert_eq!(section.group_decodes(), 2, "each group once");
+        assert_eq!(
+            section.held_groups(),
+            2,
+            "both held while the walk is on the section"
+        );
+        drop(walk);
+        assert_eq!(section.held_groups(), 0);
+    }
+
+    /// Moving to another section lets the last one's groups go, even when the new entry asks for
+    /// no column.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_walk_entering_another_section_lets_the_last_one_go() {
+        let budget = HeapBudget::with_budget(None);
+        budget.set_past_group_line(true);
+        let cache = budgeted_cache(budget);
+        let (first, first_section) = amount_and_price_part(&cache.cache).await;
+        let (second, _) = amount_part(&cache.cache, REBUILT_SUPERFILES).await;
+        let mut walk = SectionWalkHold::default();
+        walk.enter_more(&first[0], &[fid("amount"), fid("price")]);
+        assert_eq!(first_section.held_groups(), 2);
+        walk.enter_more(&second[0], &[]);
+        assert_eq!(
+            first_section.held_groups(),
+            0,
+            "the first section's groups go"
+        );
     }
 
     /// Parts a dropped load is over: two per thread a warm-up reads on, so each of its tasks has

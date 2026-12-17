@@ -16,14 +16,14 @@ contract for how their versions relate.
 
 ## The rules
 
-1. **Pre-1.0 for now.** The engine stays on major version `0` for roughly the
-   first year while the public API settles. Under semver, while major is `0` a
-   **breaking change bumps the minor** (`0.1 → 0.2`), not the major. We do not
-   bump to `1.0` until we deliberately declare the API stable.
+1. **The public API is stable since 1.0.** A **breaking change bumps the
+   major** (`1.4 → 2.0`), and is a deliberate, coordinated decision. The public
+   API is what `public-api.txt` lists for the crate, and what the Node and
+   Python packages export.
 
 2. **`major.minor` is locked in sync across all three packages.** A release line
-   is `0.<minor>`, and every package shares it: Rust `0.3.x`, Node `0.3.y`,
-   Python `0.3.z` all sit on the `0.3` line. Never publish a binding on a
+   is `<major>.<minor>`, and every package shares it: Rust `1.3.x`, Node `1.3.y`,
+   Python `1.3.z` all sit on the `1.3` line. Never publish a binding on a
    different `major.minor` than the engine.
 
 3. **`patch` is independent per package.** Each package bumps its own patch for
@@ -42,13 +42,12 @@ contract for how their versions relate.
   package, independently, whenever that package needs a fix. Registries are
   immutable (you can never republish a version), so **every publish needs a
   fresh patch.**
-- **Minor** (`0.3.x → 0.4.0`) — a new feature **or** a breaking API change
-  (breaking changes are minor bumps while we are pre-1.0). This is a
+- **Minor** (`1.3.x → 1.4.0`) — a new feature that breaks nothing. This is a
   **coordinated** event: bump the Rust crate's minor first, then bring Node and
   Python onto the same minor (resetting their patch to `0`). All three publish
   on the new line.
-- **Major** (`0 → 1`) — deferred until we declare the API stable (~a year out).
-  A single coordinated release across all three.
+- **Major** (`1.x → 2.0.0`) — a breaking API change. A single coordinated
+  release across all three.
 
 ## How to release
 
@@ -105,14 +104,16 @@ is kept in sync across the three.
 | Python wheel fix (Python only)          | 0.1.0 | 0.1.1 | 0.1.1  |
 | Engine bug fix (Rust only)              | 0.1.1 | 0.1.1 | 0.1.1  |
 | New feature → coordinated minor         | 0.2.0 | 0.2.0 | 0.2.0  |
-| Breaking API change (still pre-1.0)     | 0.3.0 | 0.3.0 | 0.3.0  |
+| Breaking API change before 1.0          | 0.3.0 | 0.3.0 | 0.3.0  |
+| Public API declared stable              | 1.0.0 | 1.0.0 | 1.0.0  |
+| Breaking API change since 1.0           | 2.0.0 | 2.0.0 | 2.0.0  |
 
 Patches diverge between coordinated minors; a minor bump realigns everything on
-`0.<minor>.0`.
+`<major>.<minor>.0`.
 
 ## Don'ts
 
-- **Don't bump major** before the deliberate `1.0` stability declaration.
+- **Don't ship a breaking change** in a minor or a patch.
 - **Don't publish a binding on a `major.minor` the engine isn't on.** Bindings
   never lead the engine's release line.
 - **Don't let bindings differ on `major.minor`** from each other.

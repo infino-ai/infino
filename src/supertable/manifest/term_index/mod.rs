@@ -534,6 +534,42 @@ pub(crate) struct TierChunks {
 }
 
 impl TierChunks {
+    /// Drop what lookups read from the index's data for earlier queries: the
+    /// tier chunks, and the slices kept whole (the per-term entries they
+    /// hold). The head levels and the slices' block indexes stay, as do the
+    /// records of slices that failed a check; a slice an open preloaded the
+    /// index of counts as first read again, which it is.
+    pub(crate) fn forget_query_data(&mut self) {
+        let budget = self.resident.budget;
+        self.resident = Resident::new(budget, TierChunkData::weight);
+        let whole: Vec<ContentHash> = self
+            .slices
+            .map
+            .iter()
+            .filter(|(_, (slice, _))| matches!(slice, ResidentSlice::Whole(_)))
+            .map(|(hash, _)| *hash)
+            .collect();
+        for hash in whole {
+            self.slices.remove(&hash);
+        }
+    }
+
+    /// Bytes of tier chunks kept, and of slices kept whole, which
+    /// [`Self::forget_query_data`] drops.
+    #[cfg(test)]
+    pub(crate) fn query_data_bytes(&self) -> (usize, usize) {
+        let whole: usize = self
+            .slices
+            .map
+            .values()
+            .filter_map(|(slice, _)| match slice {
+                ResidentSlice::Whole(bytes) => Some(bytes.len().max(1)),
+                ResidentSlice::Index(_) => None,
+            })
+            .sum();
+        (self.resident.total + self.resident.map.len(), whole)
+    }
+
     /// The slice `hash` resident whole, if it is.
     fn whole(&mut self, hash: &ContentHash) -> Option<Bytes> {
         match self.slices.get(hash) {
@@ -787,8 +823,9 @@ enum Promote {
     /// hot slice ends up whole in memory, as when every slice was read whole,
     /// and the resident budget bounds what stays, whatever the index's size.
     Resident,
-    /// None, so a test counts a lookup's reads without background ones.
-    #[cfg(test)]
+    /// None: for a test that counts a lookup's reads without background
+    /// ones, and for a table that keeps only metadata between queries, where
+    /// a slice read whole and kept would serve later queries' lookups.
     Never,
 }
 
@@ -3455,6 +3492,32 @@ impl TermIndex {
         self
     }
 
+    /// This index reading no slice whole in the background, for a table that
+    /// keeps only metadata between queries.
+    pub(crate) fn without_promotion(mut self) -> Self {
+        self.promote = Promote::Never;
+        self
+    }
+
+    /// Drop the decoded runs this index kept: each term's postings per
+    /// superfile and their document counts, looked up for earlier queries.
+    pub(crate) fn forget_runs(&self) {
+        let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        let budget = runs.budget;
+        let weigh = runs.weigh;
+        *runs = Resident::new(budget, weigh);
+    }
+
+    /// How many decoded runs this index keeps.
+    #[cfg(test)]
+    pub(crate) fn kept_runs(&self) -> usize {
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map
+            .len()
+    }
+
     /// This index reading tier chunks through `cache`, shared with the
     /// indexes of the roots before and after it.
     pub(crate) fn with_tier_chunk_cache(mut self, cache: TierChunkCache) -> Self {
@@ -4546,7 +4609,6 @@ impl TermIndex {
         let wanted = match self.promote {
             Promote::Disk => true,
             Promote::Resident => reused,
-            #[cfg(test)]
             Promote::Never => false,
         };
         if !wanted {

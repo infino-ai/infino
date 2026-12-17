@@ -24,10 +24,11 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, PoisonError, Weak},
+    time::Instant,
 };
 
 use crate::{
-    memory::{ConnectionMemoryBudget, Reclaim, Reservation},
+    memory::{ConnectionMemoryBudget, KeptMemory, Reclaim, Reservation},
     superfile::SuperfileReader,
     supertable::manifest::SuperfileUri,
 };
@@ -52,6 +53,8 @@ struct State {
     clock: u64,
     /// Sum of the kept readers' weights.
     bytes: usize,
+    /// When a reader was last kept or handed out.
+    last_used: Option<Instant>,
     /// The budget the readers are charged to, once the table attached one.
     budget: Option<Arc<ConnectionMemoryBudget>>,
 }
@@ -152,15 +155,8 @@ impl KeptLazyReaders {
         }
         state.reweigh(&uri, reader.held_bytes(), self.max_bytes);
         if state.readers.contains_key(&uri) {
-            // Weak both ways: the reader must not keep its holder alive, nor
-            // the listener the reader.
-            let holder = Arc::downgrade(self);
-            let loaded_into = Arc::downgrade(&reader);
-            reader.watch_loads(Arc::new(move || {
-                if let Some(holder) = holder.upgrade() {
-                    holder.loaded(&uri, &loaded_into);
-                }
-            }));
+            drop(state);
+            self.watch(uri, &reader);
         }
         reader
     }
@@ -178,6 +174,60 @@ impl KeptLazyReaders {
         }
         let bytes = kept.reader.held_bytes();
         state.reweigh(uri, bytes, self.max_bytes);
+    }
+
+    /// Swap every kept reader holding something a query loaded from its
+    /// file's data for one holding only the file's metadata
+    /// ([`SuperfileReader::without_query_data`]), weighed again, so nothing a
+    /// query loaded into a reader reaches the next. A reader holding no such
+    /// data, as after a query that never read its file, stays as it is. A
+    /// caller still holding a replaced reader keeps it until it is done; its
+    /// later loads land in it, not in the reader kept now.
+    pub(super) fn keep_only_metadata(self: &Arc<Self>) {
+        let uris: Vec<SuperfileUri> = self.state().readers.keys().copied().collect();
+        for uri in uris {
+            let (fresh, dropped) = {
+                let mut state = self.state();
+                let Some(kept) = state.readers.get_mut(&uri) else {
+                    continue;
+                };
+                if kept.reader.query_data_bytes() == 0 {
+                    continue;
+                }
+                let fresh = Arc::new(kept.reader.without_query_data());
+                let dropped = std::mem::replace(&mut kept.reader, Arc::clone(&fresh));
+                state.reweigh(&uri, fresh.held_bytes(), self.max_bytes);
+                (fresh, dropped)
+            };
+            // The old reader drops outside the lock.
+            drop(dropped);
+            if self.state().readers.contains_key(&uri) {
+                self.watch(uri, &fresh);
+            }
+        }
+    }
+
+    /// Weigh `reader`, kept for `uri`, again after each load into it.
+    fn watch(self: &Arc<Self>, uri: SuperfileUri, reader: &Arc<SuperfileReader>) {
+        // Weak both ways: the reader must not keep its holder alive, nor
+        // the listener the reader.
+        let holder = Arc::downgrade(self);
+        let loaded_into = Arc::downgrade(reader);
+        reader.watch_loads(Arc::new(move || {
+            if let Some(holder) = holder.upgrade() {
+                holder.loaded(&uri, &loaded_into);
+            }
+        }));
+    }
+
+    /// The kept readers, for a test that looks at what they hold.
+    #[cfg(test)]
+    pub(super) fn readers(&self) -> Vec<Arc<SuperfileReader>> {
+        self.state()
+            .readers
+            .values()
+            .map(|kept| Arc::clone(&kept.reader))
+            .collect()
     }
 
     /// Drop the reader kept for `uri`, if any.
@@ -201,6 +251,7 @@ impl KeptLazyReaders {
 impl State {
     fn tick(&mut self) -> u64 {
         self.clock += 1;
+        self.last_used = Some(Instant::now());
         self.clock
     }
 
@@ -239,20 +290,52 @@ impl State {
             self.drop_reader(uri);
             return;
         }
-        while self.bytes > max_bytes {
-            let Some((_, oldest)) = self.recency.first_key_value().map(|(t, u)| (*t, *u)) else {
+        drop(self.drop_oldest_to(max_bytes));
+    }
+
+    /// Stop keeping the least recently used readers until the rest weigh at most `target`, handing
+    /// them back to be freed, outside the lock where the caller can.
+    fn drop_oldest_to(&mut self, target: usize) -> Vec<Kept> {
+        let mut dropped = Vec::new();
+        while self.bytes > target {
+            let Some(oldest) = self.recency.first_key_value().map(|(_, uri)| *uri) else {
                 break;
             };
-            self.drop_reader(&oldest);
+            dropped.extend(self.take_reader(&oldest));
         }
+        dropped
     }
 
     /// Stop keeping `uri`'s reader, giving its charge back.
     fn drop_reader(&mut self, uri: &SuperfileUri) {
-        if let Some(kept) = self.readers.remove(uri) {
-            self.recency.remove(&kept.used);
-            self.bytes -= kept.bytes;
-        }
+        drop(self.take_reader(uri));
+    }
+
+    fn take_reader(&mut self, uri: &SuperfileUri) -> Option<Kept> {
+        let kept = self.readers.remove(uri)?;
+        self.recency.remove(&kept.used);
+        self.bytes -= kept.bytes;
+        Some(kept)
+    }
+}
+
+impl KeptMemory for KeptLazyReaders {
+    fn kept_bytes(&self) -> usize {
+        self.state().bytes
+    }
+
+    fn last_used(&self) -> Option<Instant> {
+        self.state().last_used
+    }
+
+    fn release_oldest(&self, bytes: usize) {
+        let dropped = {
+            let mut state = self.state();
+            let target = state.bytes.saturating_sub(bytes);
+            state.drop_oldest_to(target)
+        };
+        // Freed outside the lock.
+        drop(dropped);
     }
 }
 

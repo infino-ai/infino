@@ -44,10 +44,6 @@ impl Supertable {
         )
     )]
     pub fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
-        // Optimize phase timers ([optphase]); gated, off by default. A measuring
-        // stick for compaction scaling — see DiagnosticsSettings.
-        let phase_timers = crate::config::global().diagnostics.optimize_phase_timers;
-        let mut __t = Instant::now();
         // The edge columns are checked against the schema first: a wrong
         // spec is the caller's error, and it fails here with nothing
         // committed rather than after the compaction below.
@@ -62,6 +58,22 @@ impl Supertable {
         self.ensure_fresh_strong()
             .map_err(|e| OptimizeError::Refresh(e.to_string()))?;
 
+        // Gc runs whether or not the steps before it succeed: a table whose
+        // merges keep failing still loses the files nothing reads, rather
+        // than grow with every commit until they succeed. The first error is
+        // the one returned.
+        let maintained = self.optimize_before_gc(opts);
+        let collected = self.optimize_gc(opts);
+        maintained.and(collected)
+    }
+
+    /// The steps of [`Self::optimize`] before gc: drain, compact, and the
+    /// caches and indexes built over the result.
+    fn optimize_before_gc(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
+        // Optimize phase timers ([optphase]); gated, off by default. A measuring
+        // stick for compaction scaling — see DiagnosticsSettings.
+        let phase_timers = crate::config::global().diagnostics.optimize_phase_timers;
+        let mut __t = Instant::now();
         if opts.steps.drain_hidden_cells {
             match self.drain_hidden_vector_cells_sync() {
                 Ok(()) => {}
@@ -130,7 +142,12 @@ impl Supertable {
                  later optimize republishes"
             );
         }
+        Ok(())
+    }
 
+    /// The gc steps of [`Self::optimize`]: the storage sweep, then the WAL
+    /// sweep.
+    fn optimize_gc(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
         if opts.steps.gc {
             match self.gc(opts.gc.safety_gap) {
                 Ok(_) | Err(GcError::NoStorage) => {}

@@ -1368,6 +1368,105 @@ impl SuperfileReader {
         }
     }
 
+    /// A reader of the same file holding only what describes it: the parsed
+    /// footer with its page index, what a scan derived from them, the
+    /// open's buffers (the file's tail and the index headers and directories
+    /// read at open), the full-text dictionaries' block indexes, the vector
+    /// columns' open-time structures, and the directories of the id sidecar
+    /// and the range index. Nothing a read loaded from the file's data comes
+    /// along: the doc-id map and its pages, norms, block tables, side
+    /// dictionaries, the scored view, the id sidecar's block bounds, the
+    /// vector norms, transposed codes and stashed id region. For a table
+    /// that keeps only metadata between queries
+    /// ([`KeepBetweenQueries::Metadata`](crate::supertable::KeepBetweenQueries)):
+    /// the next query reads those again. A caller still holding this reader
+    /// keeps what it loaded until it lets go; nothing it loads from now on
+    /// reaches the new one.
+    pub(crate) fn without_query_data(&self) -> Self {
+        // Flag before footer, as `loaded_parquet_metadata_with_page_index` reads them: a load
+        // stores the indexed footer before it sets the flag, so a flag copied set comes with
+        // an indexed footer.
+        let page_index_loaded = self.page_index_loaded.clone();
+        let footer = ArcSwap::new(self.footer.load_full());
+        Self {
+            bytes: self.bytes.clone(),
+            footer,
+            page_index_loaded,
+            scan_footer: self.scan_footer.clone(),
+            scan_shape: self.scan_shape.clone(),
+            footer_counted: AtomicU64::new(0),
+            footer_counted_indexed: AtomicBool::new(false),
+            scan_footer_heap_counted: AtomicBool::new(false),
+            source: self.source.clone(),
+            schema: Arc::clone(&self.schema),
+            id_column: self.id_column.clone(),
+            n_docs: self.n_docs,
+            fts: self.fts.as_ref().map(FtsReader::without_query_data),
+            scored_fts: RwLock::new(None),
+            vec: self.vec.as_ref().map(VectorReader::without_query_data),
+            id_sidecar: self.id_sidecar,
+            id_sidecar_broken: AtomicBool::new(self.id_sidecar_broken.load(Ordering::Relaxed)),
+            id_blocks: OnceCell::new(),
+            id_directory: self.id_directory.clone(),
+            range_region: self.range_region,
+            range_directory: self.range_directory.clone(),
+            resident_hole: self.resident_hole,
+            loads: LoadWatch::default(),
+        }
+    }
+
+    /// What reads have loaded into this reader from the file's data, which
+    /// [`Self::without_query_data`] leaves out, in bytes; a cache it does not
+    /// weigh counts as a byte when it holds anything. Zero for a reader no
+    /// query has loaded data into, which need not be replaced.
+    pub(crate) fn query_data_bytes(&self) -> usize {
+        let scored = self
+            .scored_fts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |(_, view)| view.held_bytes().max(1));
+        let id_blocks = self.id_blocks.get().map_or(0, |blocks| {
+            blocks.bounds.len().max(1) * size_of::<(i128, i128)>()
+        });
+        scored
+            + id_blocks
+            + self.fts.as_ref().map_or(0, FtsReader::query_data_bytes)
+            + self.vec.as_ref().map_or(0, VectorReader::query_data_bytes)
+    }
+
+    /// Where in the file the metadata this reader keeps after reads loaded it
+    /// lies, by what it is: the term dictionary's index and the range index's
+    /// directory, once loaded. For a test that a table keeping only metadata
+    /// does not read them again.
+    #[cfg(test)]
+    pub(crate) fn kept_metadata_ranges(&self) -> Vec<(&'static str, Range<u64>)> {
+        let mut ranges = Vec::new();
+        let fts_offset = self
+            .parquet_metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .and_then(|kvs| kvs.iter().find(|kv| kv.key == kv::FTS_OFFSET))
+            .and_then(|kv| kv.value.as_deref()?.parse::<u64>().ok());
+        if let (Some(fts), Some(offset)) = (&self.fts, fts_offset)
+            && let Some(index) = fts.kept_dict_index_range()
+        {
+            ranges.push((
+                "dictionary index",
+                offset + index.start as u64..offset + index.end as u64,
+            ));
+        }
+        if let Some(loc) = self.range_region
+            && self.range_directory.initialized()
+        {
+            ranges.push((
+                "range directory",
+                loc.offset..loc.offset + loc.directory_len,
+            ));
+        }
+        ranges
+    }
+
     /// The file's footer metadata: the parse made at open, or the
     /// page-indexed one once something has loaded it. The SQL scan path
     /// serves row-group counts and DataFusion's parquet opener from this
@@ -6405,6 +6504,24 @@ mod tests {
             sidecar.ids(&[last + 1]),
             Err(ReadError::DocIdOutOfRange { .. })
         ));
+    }
+
+    /// A lazy reader keeping only its file's metadata keeps the id sidecar's
+    /// directory, and not the block bounds it read from the whole sidecar.
+    #[tokio::test]
+    async fn a_reader_keeping_only_metadata_drops_the_id_block_bounds() {
+        let (bytes, _) = build_shuffled_id_superfile();
+        let lazy = lazy_shuffled_id_reader(bytes).await;
+        lazy.prewarm_id_directory().await;
+        assert!(lazy.id_blocks().await.is_some(), "the sidecar is packed");
+        assert!(lazy.query_data_bytes() > 0, "the bounds are kept");
+        let stripped = lazy.without_query_data();
+        assert_eq!(stripped.query_data_bytes(), 0);
+        assert_eq!(
+            stripped.id_directory.get(),
+            lazy.id_directory.get(),
+            "the directory stays"
+        );
     }
 
     /// A sidecar that does not decode on the cold path is marked broken, and
