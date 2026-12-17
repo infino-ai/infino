@@ -39,7 +39,7 @@ use super::{
     kept_lazy::{KEPT_LAZY_MAX_BYTES, KeptLazyReaders},
 };
 use crate::{
-    memory::ConnectionMemoryBudget,
+    memory::{ConnectionMemoryBudget, Reclaim},
     superfile::{
         SuperfileReader,
         fts::reader::kept_ranges::{KEPT_RANGES_MAX_BYTES, KeptRanges, KeptRangesHandle},
@@ -201,6 +201,44 @@ impl SuperfileReaderCache for InMemoryReaderCache {
     fn attach_memory_budget(&self, budget: &Arc<ConnectionMemoryBudget>) {
         self.kept_lazy.attach(budget);
         self.kept_ranges.attach(budget);
+    }
+
+    fn forget_query_data(&self) {
+        self.kept_lazy.keep_only_metadata();
+        self.kept_ranges.reclaim();
+    }
+
+    #[cfg(test)]
+    fn query_data_bytes(&self) -> usize {
+        self.kept_lazy
+            .readers()
+            .iter()
+            .map(|reader| reader.query_data_bytes())
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn kept_ranges_bytes(&self) -> usize {
+        self.kept_ranges.bytes()
+    }
+
+    #[cfg(test)]
+    fn kept_reader_addresses(&self) -> Vec<usize> {
+        let mut addresses: Vec<usize> = self
+            .kept_lazy
+            .readers()
+            .iter()
+            .map(|reader| Arc::as_ptr(reader) as usize)
+            .collect();
+        addresses.sort_unstable();
+        addresses
+    }
+
+    #[cfg(test)]
+    fn kept_readers(&self) -> (usize, usize) {
+        let readers = self.kept_lazy.readers();
+        let bytes = readers.iter().map(|reader| reader.held_bytes()).sum();
+        (readers.len(), bytes)
     }
 
     #[cfg(any(test, feature = "test-helpers"))]

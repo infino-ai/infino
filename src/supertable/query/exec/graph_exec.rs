@@ -604,6 +604,11 @@ fn list_literal_to_ids(list: &ListArray, what: &str) -> DfResult<Vec<i128>> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
     use arrow::compute::cast;
     use arrow_array::{Decimal128Array, RecordBatch, StringArray};
     use arrow_schema::{Field, Schema};
@@ -616,16 +621,24 @@ mod tests {
 
     use super::*;
     use crate::{
-        catalog::{Connection, IndexSpec, connect},
+        catalog::{
+            ConnectOptions, Connection, IndexSpec, KeepBetweenQueries, connect, connect_with,
+        },
         config::{CompactionSettings, OptimizeOptions},
         runtime_metrics::op_stats::with_op_stats,
-        supertable::schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE},
+        supertable::{
+            Consistency,
+            schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE},
+        },
+        test_helpers::slow_storage::SlowStorage,
     };
 
     /// The table whose rows are the nodes.
     const THINGS: &str = "things";
     /// The edge table.
     const EDGES: &str = "edges";
+    /// Times a walk is run to see what its repeats read.
+    const WALKS: usize = 3;
     /// A 32-digit id, as every `_id` of a real table is: past `u64`, so a
     /// statement's rewrite turns its literal into a `CAST` to a decimal.
     const WIDE_ID: i128 = 33_045_841_832_672_128_640_984_815_776_677;
@@ -871,6 +884,112 @@ mod tests {
             column_strings(&db.query_sql(&join).expect("join"), 0),
             vec!["one"]
         );
+    }
+
+    /// The stores a connection built, each counting its reads.
+    type Stores = Arc<Mutex<Vec<Arc<SlowStorage>>>>;
+
+    /// `sql` run `WALKS` times on `db`, with how many reads each run made on
+    /// `stores`.
+    fn reads_of_each_walk(db: &Connection, stores: &Stores, sql: &str) -> Vec<usize> {
+        let reads = || -> usize {
+            stores
+                .lock()
+                .expect("stores")
+                .iter()
+                .map(|store| store.reads())
+                .sum()
+        };
+        (0..WALKS)
+            .map(|_| {
+                let before = reads();
+                db.query_sql(sql).expect("walk");
+                reads() - before
+            })
+            .collect()
+    }
+
+    /// A connection to `dir` keeping `keep` between queries, never checking
+    /// for a newer manifest, over storage that counts its reads and reports
+    /// no local paths, so a graph is fetched rather than mapped.
+    fn reopened(dir: &TempDir, keep: KeepBetweenQueries) -> (Connection, Stores) {
+        let stores = Stores::default();
+        let built = Arc::clone(&stores);
+        let db = connect_with(
+            format!("file://{}", dir.path().display()),
+            ConnectOptions::new()
+                .with_keep_between_queries(keep)
+                .with_read_consistency(Consistency::Snapshot)
+                .with_storage_wrapper(move |inner| {
+                    let counted = SlowStorage::wrap(inner, Duration::ZERO);
+                    built.lock().expect("stores").push(Arc::clone(&counted));
+                    counted
+                }),
+        )
+        .expect("connect");
+        (db, stores)
+    }
+
+    #[test]
+    fn a_walk_repeated_keeping_only_metadata_reads_the_graph_again() {
+        // `things` and its indexed `edges`, reopened keeping only metadata; a
+        // walk run WALKS times.
+        //  - Each run after the first reads the same as the one before it,
+        //    and reads something: the graph is not kept between walks.
+        // Keeping everything, the runs after the first read nothing.
+        // This test pins that the resident graph is dropped after each query.
+        let dir = TempDir::new().expect("tempdir");
+        let ids = {
+            let db = connect(format!("file://{}", dir.path().display())).expect("connect");
+            let ids = things(&db);
+            edges(&db, &ids);
+            ids
+        };
+        let walk = format!(
+            "SELECT name FROM graph_walk('edges', 'things', 'things', [{}], 2, 10)",
+            ids[0]
+        );
+        let (db, stores) = reopened(&dir, KeepBetweenQueries::Metadata);
+        let reads = reads_of_each_walk(&db, &stores, &walk);
+        assert!(reads[1] > 0, "a repeated walk read the graph: {reads:?}");
+        assert_eq!(reads[1], reads[2], "{reads:?}");
+        let (all, all_stores) = reopened(&dir, KeepBetweenQueries::All);
+        let kept = reads_of_each_walk(&all, &all_stores, &walk);
+        assert_eq!(
+            kept[2], 0,
+            "keeping everything, a repeat reads nothing: {kept:?}"
+        );
+    }
+
+    #[test]
+    fn an_attached_graph_walked_keeping_only_metadata_is_read_again() {
+        // `things` on a connection keeping only metadata, walked through a
+        // graph attached from another catalog that keeps everything; a walk
+        // run WALKS times.
+        //  - The runs after the first read the same through the graph's
+        //    connection, and read something.
+        // This test pins that a query reading an attached graph drops what it
+        // read of it, though the graph lives on another connection.
+        let dir = TempDir::new().expect("tempdir");
+        let rows_db = connect_with(
+            "memory://",
+            ConnectOptions::new().with_keep_between_queries(KeepBetweenQueries::Metadata),
+        )
+        .expect("connect");
+        let ids = things(&rows_db);
+        {
+            let graph = connect(format!("file://{}", dir.path().display())).expect("connect");
+            edges(&graph, &ids);
+        }
+        let (graph, graph_stores) = reopened(&dir, KeepBetweenQueries::All);
+        rows_db.attach_graph(&graph, EDGES);
+        let walk = format!(
+            "SELECT name FROM graph_walk('things', 'things', [{}], 2, 10)",
+            ids[0]
+        );
+        let reads = reads_of_each_walk(&rows_db, &graph_stores, &walk);
+        assert!(reads[1] > 0, "a repeated walk read the graph: {reads:?}");
+        assert_eq!(reads[1], reads[2], "{reads:?}");
     }
 
     /// A graph attached from another catalog serves the functions without

@@ -60,7 +60,7 @@ use std::{
     ops::Deref,
     ptr,
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, PoisonError,
         atomic::{self, AtomicBool},
     },
     thread::available_parallelism,
@@ -98,7 +98,7 @@ use tracing::{Instrument, warn};
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
 
-use super::options::SupertableOptions;
+use super::options::{KeepBetweenQueries, SupertableOptions};
 use crate::{
     runtime_bridge::{carry_span, off_the_worker},
     runtime_metrics::op_stats::{self, attached},
@@ -468,6 +468,12 @@ impl Deref for ManifestSnapshot {
 }
 
 impl ManifestSnapshot {
+    /// The loader of this snapshot's parts and term index, when it has
+    /// storage to load from.
+    pub(crate) fn part_loader(&self) -> Option<&Arc<ManifestPartLoader>> {
+        self.loader.as_ref()
+    }
+
     pub fn new(
         manifest_id: u64,
         options: Arc<SupertableOptions>,
@@ -486,13 +492,16 @@ impl ManifestSnapshot {
             && let Some(list) = list
         {
             let manifest_cache = superfile_list.options.metadata_disk_cache.clone();
-            let loader = Arc::new(ManifestPartLoader::new_with_legacy_names(
-                Arc::clone(&storage),
-                &list,
-                manifest_cache,
-                false,
-                superfile_list.options.legacy_names(),
-            ));
+            let loader = Arc::new(
+                ManifestPartLoader::new_with_legacy_names(
+                    Arc::clone(&storage),
+                    &list,
+                    manifest_cache,
+                    false,
+                    superfile_list.options.legacy_names(),
+                )
+                .keeping(superfile_list.options.keep_between_queries),
+            );
             Self {
                 superfile_list,
                 list: Some(list),
@@ -596,13 +605,16 @@ impl ManifestSnapshot {
             BTreeMap::new(),
         );
         let loader = options.storage.as_ref().map(|storage| {
-            Arc::new(ManifestPartLoader::new_with_legacy_names(
-                storage.clone(),
-                &list,
-                options.metadata_disk_cache.clone(),
-                false,
-                options.legacy_names(),
-            ))
+            Arc::new(
+                ManifestPartLoader::new_with_legacy_names(
+                    storage.clone(),
+                    &list,
+                    options.metadata_disk_cache.clone(),
+                    false,
+                    options.legacy_names(),
+                )
+                .keeping(options.keep_between_queries),
+            )
         });
         Self {
             superfile_list: SuperfileList::empty_with_vector_index_prefix(
@@ -1205,7 +1217,8 @@ impl ManifestSnapshot {
             options.metadata_disk_cache.clone(),
             options.summary_centroids_from_superfiles,
             options.legacy_names(),
-        );
+        )
+        .keeping(options.keep_between_queries);
         // A load keeps the snapshot it loads over as it is, with or without statistics (a statistics
         // read swaps the handle's snapshot in place, `with_statistics`); a first load follows the
         // open. Without them it reads no rollups and no summaries section.
@@ -3443,13 +3456,16 @@ impl ManifestSnapshot {
             next_manifest_id_floor: self.superfile_list.next_manifest_id_floor,
         };
         let loader = opts.storage.as_ref().map(|storage| {
-            Arc::new(ManifestPartLoader::new_with_legacy_names(
-                storage.clone(),
-                &new_list,
-                opts.metadata_disk_cache.clone(),
-                false,
-                opts.legacy_names(),
-            ))
+            Arc::new(
+                ManifestPartLoader::new_with_legacy_names(
+                    storage.clone(),
+                    &new_list,
+                    opts.metadata_disk_cache.clone(),
+                    false,
+                    opts.legacy_names(),
+                )
+                .keeping(opts.keep_between_queries),
+            )
         });
         // Inherit only the cached parts the new list still references —
         // entries for rewritten/removed parts are dropped rather than
@@ -3908,6 +3924,11 @@ pub struct ManifestPartLoader {
     /// Whether a part load also reads its summaries section; `false` on a handle opened without
     /// statistics ([`SupertableOptions::load_statistics`]).
     statistics: bool,
+    /// What the table keeps between queries
+    /// ([`SupertableOptions::keep_between_queries`]): under
+    /// [`KeepBetweenQueries::Metadata`] the term index reads no slice whole in
+    /// the background, and [`Self::forget_query_data`] runs after each query.
+    keep: KeepBetweenQueries,
 }
 
 impl ManifestPartLoader {
@@ -3987,7 +4008,47 @@ impl ManifestPartLoader {
             tier_chunks: term_index::new_tier_chunk_cache(),
             legacy: Arc::new(legacy),
             statistics: true,
+            keep: KeepBetweenQueries::All,
         }
+    }
+
+    /// This loader keeping between queries what `keep` says.
+    pub(crate) fn keeping(mut self, keep: KeepBetweenQueries) -> Self {
+        self.keep = keep;
+        self
+    }
+
+    /// Drop what the term index looked up for earlier queries: its tier
+    /// chunks, the slices it kept whole and its decoded runs. The root, the
+    /// head levels and the slices' block indexes stay. An index a query is
+    /// loading right now holds no runs yet, so it is skipped.
+    pub(crate) fn forget_query_data(&self) {
+        self.tier_chunks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forget_query_data();
+        if let Ok(slot) = self.term_index.try_lock()
+            && let Some(TermIndexSlot::Loaded(index)) = slot.as_ref()
+        {
+            index.forget_runs();
+        }
+    }
+
+    /// Bytes of tier chunks and of whole slices kept, and the decoded runs
+    /// kept, for a test that a table keeping only metadata keeps
+    /// none.
+    #[cfg(test)]
+    pub(crate) fn query_data_held(&self) -> (usize, usize, usize) {
+        let (tiers, whole) = self
+            .tier_chunks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .query_data_bytes();
+        let runs = match self.term_index.try_lock().ok().as_deref() {
+            Some(Some(TermIndexSlot::Loaded(index))) => index.kept_runs(),
+            _ => 0,
+        };
+        (tiers, whole, runs)
     }
 
     /// The term index `reference` names, loaded on first use and reused
@@ -4015,7 +4076,11 @@ impl ManifestPartLoader {
         .await
         {
             Ok(index) => {
-                let index = Arc::new(index.with_tier_chunk_cache(Arc::clone(&self.tier_chunks)));
+                let mut index = index.with_tier_chunk_cache(Arc::clone(&self.tier_chunks));
+                if self.keep == KeepBetweenQueries::Metadata {
+                    index = index.without_promotion();
+                }
+                let index = Arc::new(index);
                 *slot = Some(TermIndexSlot::Loaded(Arc::clone(&index)));
                 Ok(index)
             }

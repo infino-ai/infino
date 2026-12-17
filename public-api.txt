@@ -1517,6 +1517,27 @@ impl core::marker::Unpin for infino::InfinoError
 impl core::marker::UnsafeUnpin for infino::InfinoError
 impl core::panic::unwind_safe::RefUnwindSafe for infino::InfinoError
 impl core::panic::unwind_safe::UnwindSafe for infino::InfinoError
+pub enum infino::KeepBetweenQueries
+pub infino::KeepBetweenQueries::All
+pub infino::KeepBetweenQueries::Metadata
+impl core::clone::Clone for infino::KeepBetweenQueries
+pub fn infino::KeepBetweenQueries::clone(&self) -> Self
+impl core::cmp::Eq for infino::KeepBetweenQueries
+impl core::cmp::PartialEq for infino::KeepBetweenQueries
+pub fn infino::KeepBetweenQueries::eq(&self, &Self) -> bool
+impl core::default::Default for infino::KeepBetweenQueries
+pub fn infino::KeepBetweenQueries::default() -> Self
+impl core::fmt::Debug for infino::KeepBetweenQueries
+pub fn infino::KeepBetweenQueries::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for infino::KeepBetweenQueries
+impl core::marker::StructuralPartialEq for infino::KeepBetweenQueries
+impl core::marker::Freeze for infino::KeepBetweenQueries
+impl core::marker::Send for infino::KeepBetweenQueries
+impl core::marker::Sync for infino::KeepBetweenQueries
+impl core::marker::Unpin for infino::KeepBetweenQueries
+impl core::marker::UnsafeUnpin for infino::KeepBetweenQueries
+impl core::panic::unwind_safe::RefUnwindSafe for infino::KeepBetweenQueries
+impl core::panic::unwind_safe::UnwindSafe for infino::KeepBetweenQueries
 pub enum infino::Metric
 pub infino::Metric::Cosine
 pub infino::Metric::L2Sq
@@ -2021,6 +2042,7 @@ pub fn infino::ConnectOptions::with_cache_budget_bytes(self, u64) -> Self
 pub fn infino::ConnectOptions::with_cache_dir(self, impl core::convert::Into<std::path::PathBuf>) -> Self
 pub fn infino::ConnectOptions::with_cold_fetch_mode(self, infino::ColdFetchMode) -> Self
 pub fn infino::ConnectOptions::with_connection_memory_budget_bytes(self, u64) -> Self
+pub fn infino::ConnectOptions::with_keep_between_queries(self, infino::KeepBetweenQueries) -> Self
 pub fn infino::ConnectOptions::with_read_consistency(self, infino::Consistency) -> Self
 pub fn infino::ConnectOptions::with_request_timeout(self, core::time::Duration) -> Self
 pub fn infino::ConnectOptions::with_storage_option(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self

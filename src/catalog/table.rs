@@ -176,6 +176,14 @@ pub(crate) trait Table: Send + Sync {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// `result`, once `table` has ended the query that produced it: a table that
+/// keeps only metadata between queries drops what the query read
+/// ([`SupertableHandle::forget_query_data`]).
+fn query_ended<T>(table: &SupertableHandle, result: T) -> T {
+    table.forget_query_data();
+    result
+}
+
 // The local (embedded) implementation forwards each operation to the engine
 // handle's inherent method. `SupertableHandle::method(self, …)` resolves to the
 // inherent method (inherent wins over the trait method of the same name), so
@@ -237,7 +245,10 @@ impl Table for SupertableHandle {
         batch: &RecordBatch,
         idempotency_token: Option<IdempotencyToken<'_>>,
     ) -> Result<MutationStats, InfinoError> {
-        SupertableHandle::update_idempotent(self, predicate, batch, idempotency_token)
+        query_ended(
+            self,
+            SupertableHandle::update_idempotent(self, predicate, batch, idempotency_token),
+        )
     }
     fn update_rows(
         &self,
@@ -245,14 +256,20 @@ impl Table for SupertableHandle {
         rows: &[Value],
         idempotency_token: Option<IdempotencyToken<'_>>,
     ) -> Result<MutationStats, InfinoError> {
-        SupertableHandle::update_rows_idempotent(self, predicate, rows, idempotency_token)
+        query_ended(
+            self,
+            SupertableHandle::update_rows_idempotent(self, predicate, rows, idempotency_token),
+        )
     }
     fn delete(
         &self,
         predicate: Expr,
         idempotency_token: Option<IdempotencyToken<'_>>,
     ) -> Result<MutationStats, InfinoError> {
-        SupertableHandle::delete_idempotent(self, predicate, idempotency_token)
+        query_ended(
+            self,
+            SupertableHandle::delete_idempotent(self, predicate, idempotency_token),
+        )
     }
     fn bm25_search(
         &self,
@@ -262,7 +279,10 @@ impl Table for SupertableHandle {
         opts: Bm25SearchOptions,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::bm25_search(self, column, query, k, opts, projection)
+        query_ended(
+            self,
+            SupertableHandle::bm25_search(self, column, query, k, opts, projection),
+        )
     }
     fn bm25_search_fields(
         &self,
@@ -271,7 +291,10 @@ impl Table for SupertableHandle {
         opts: &Bm25FieldsOptions,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::bm25_search_fields(self, clauses, k, opts, projection)
+        query_ended(
+            self,
+            SupertableHandle::bm25_search_fields(self, clauses, k, opts, projection),
+        )
     }
     fn token_match(
         &self,
@@ -280,7 +303,10 @@ impl Table for SupertableHandle {
         mode: BoolMode,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::token_match(self, column, query, mode, projection)
+        query_ended(
+            self,
+            SupertableHandle::token_match(self, column, query, mode, projection),
+        )
     }
     fn exact_match(
         &self,
@@ -288,7 +314,10 @@ impl Table for SupertableHandle {
         value: &str,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::exact_match(self, column, value, projection)
+        query_ended(
+            self,
+            SupertableHandle::exact_match(self, column, value, projection),
+        )
     }
     fn sorted_search(
         &self,
@@ -297,19 +326,22 @@ impl Table for SupertableHandle {
         k: usize,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::sorted_search(self, column, descending, k, projection)
+        query_ended(
+            self,
+            SupertableHandle::sorted_search(self, column, descending, k, projection),
+        )
     }
     fn count(&self, column: &str, query: &str, mode: BoolMode) -> Result<u64, InfinoError> {
-        SupertableHandle::count(self, column, query, mode)
+        query_ended(self, SupertableHandle::count(self, column, query, mode))
     }
     fn count_where(&self, predicates: &[Expr]) -> Result<Vec<u64>, InfinoError> {
-        SupertableHandle::count_where(self, predicates)
+        query_ended(self, SupertableHandle::count_where(self, predicates))
     }
     fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError> {
-        SupertableHandle::may_match(self, predicate)
+        query_ended(self, SupertableHandle::may_match(self, predicate))
     }
     fn value_counts(&self, column: &str) -> Result<RecordBatch, InfinoError> {
-        SupertableHandle::value_counts(self, column)
+        query_ended(self, SupertableHandle::value_counts(self, column))
     }
     fn tokenize(&self, column: &str, text: &str) -> Result<Vec<String>, InfinoError> {
         SupertableHandle::tokenize(self, column, text)
@@ -323,7 +355,10 @@ impl Table for SupertableHandle {
         filter: Option<VectorFilter<'_>>,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::vector_search(self, column, query, k, opts, filter, projection)
+        query_ended(
+            self,
+            SupertableHandle::vector_search(self, column, query, k, opts, filter, projection),
+        )
     }
     fn hybrid_search(
         &self,
@@ -336,16 +371,19 @@ impl Table for SupertableHandle {
         k: usize,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::hybrid_search(
+        query_ended(
             self,
-            text_column,
-            text_query,
-            mode,
-            vector_column,
-            vector_query,
-            opts,
-            k,
-            projection,
+            SupertableHandle::hybrid_search(
+                self,
+                text_column,
+                text_query,
+                mode,
+                vector_column,
+                vector_query,
+                opts,
+                k,
+                projection,
+            ),
         )
     }
     fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {

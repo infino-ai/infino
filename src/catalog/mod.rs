@@ -77,7 +77,7 @@ pub use index_spec::{FtsField, IndexSpec};
 use manifest::{
     TableEntry, VectorEntry, commit_catalog, read_catalog, schema_from_ipc, schema_to_ipc,
 };
-pub use options::{ColdFetchMode, ConnectOptions};
+pub use options::{ColdFetchMode, ConnectOptions, KeepBetweenQueries};
 pub use table::Supertable;
 use tokio::{
     runtime::Runtime,
@@ -227,6 +227,15 @@ pub fn connect_with(
     // local storage path below.
     if matches!(backend, Backend::Remote { .. }) {
         return connect_remote(backend, options);
+    }
+    // A disk cache keeps the data it downloads for later queries, which is
+    // what keeping only metadata rules out.
+    if options.keep_between_queries == KeepBetweenQueries::Metadata && options.cache_dir.is_some() {
+        return Err(InfinoError::Config(
+            "keeping only metadata between queries rules out a disk cache: \
+             unset the cache directory or keep everything"
+                .to_string(),
+        ));
     }
     let usage_meter = UsageMeter::new();
     let gcs_credential = match &backend {
@@ -569,7 +578,8 @@ impl Connection {
                     config::global(),
                 )
                 .map_err(|e| e.with_context("create_table", Some(name)))?
-                .with_range_indexes(indexes.range_columns());
+                .with_range_indexes(indexes.range_columns())
+                .with_keep_between_queries(self.inner.options.keep_between_queries);
                 let handle = SupertableHandle::create(opts)
                     .map_err(|e| InfinoError::from(e).with_context("create_table", Some(name)))?;
                 let mut map = map.lock().expect("catalog mutex poisoned");
@@ -689,6 +699,7 @@ impl Connection {
                 // BoundedStaleness); `open_table` applies the same.
                 opts = opts
                     .with_read_consistency(self.inner.options.read_consistency)
+                    .with_keep_between_queries(self.inner.options.keep_between_queries)
                     .with_companions(indexes.companion_specs());
 
                 // Create the physical table at its unique location, then
@@ -807,7 +818,9 @@ impl Connection {
                 // Honor the connection's read-consistency policy. Default is
                 // BoundedStaleness(1s): the per-query pointer re-check is
                 // amortized across the window rather than paid on every query.
-                options = options.with_read_consistency(self.inner.options.read_consistency);
+                options = options
+                    .with_read_consistency(self.inner.options.read_consistency)
+                    .with_keep_between_queries(self.inner.options.keep_between_queries);
                 if !statistics {
                     options = options.without_statistics();
                 }
@@ -1777,7 +1790,54 @@ impl Connection {
             Err(_) => close_out.finish_failed(),
         }
 
+        self.forget_query_data();
         result
+    }
+
+    /// End a query: under [`KeepBetweenQueries::Metadata`], every table this
+    /// connection holds open drops what the query read from its data
+    /// ([`SupertableHandle::forget_query_data`]). Every table rather than the
+    /// statement's own, since a search function opens its table by name as
+    /// the statement runs. A no-op on a connection that keeps everything.
+    fn forget_query_data(&self) {
+        if self.inner.options.keep_between_queries != KeepBetweenQueries::Metadata {
+            return;
+        }
+        let tables: Vec<SupertableHandle> = match &self.inner.store {
+            CatalogStore::Memory(map) => map
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect(),
+            CatalogStore::Storage { handles, .. } => {
+                handles.iter().map(|entry| entry.value().clone()).collect()
+            }
+            #[cfg(feature = "remote")]
+            CatalogStore::Remote(_) => Vec::new(),
+        };
+        for table in tables {
+            table.forget_query_data();
+        }
+        // A graph attached from another catalog was read on this connection's
+        // behalf, so what the query read of it goes too, whatever its own
+        // connection keeps.
+        #[cfg(feature = "graph-index")]
+        {
+            let attached = self
+                .inner
+                .graph
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some((graph, table)) = attached
+                && let Some(graph) = graph.upgrade()
+                && let CatalogStore::Storage { handles, .. } = &graph.store
+                && let Some(edges) = handles.get(&table)
+            {
+                edges.value().drop_query_data();
+            }
+        }
     }
 
     /// [`Self::open_and_register`] for one query, returning `Cancelled` as soon
@@ -3026,6 +3086,8 @@ fn now_unix() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    mod keep_metadata;
+
     use std::{
         collections::{BTreeMap, BTreeSet, HashSet},
         fs,
