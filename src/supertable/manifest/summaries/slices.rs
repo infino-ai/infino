@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
-//! Reads of a few rows of a statistics group straight from its cached file: only the 4 KiB
-//! blocks that hold those rows, each checked against a hash taken when the section was verified.
-//!
-//! ```text
-//!   group bytes:  | schema | batch header | superfile | min | max | ... | hll | value tables |
-//!   blocks:       |  0  |  1  |  2  |  3  |  4  |  5  | ... (4 KiB each, from the group start)
-//!   rows [s, e):        read the blocks under each array's rows only, check each, build arrays
-//! ```
+//! Reads of a few rows of a cached statistics group: only the 4 KiB blocks under those rows,
+//! each checked against a hash taken when the section was verified.
 
 use std::{fs::File, io, ops::Range, os::unix::fs::FileExt};
 
@@ -62,9 +56,8 @@ pub(crate) fn block_hashes(group: &[u8]) -> Box<[u64]> {
     group.chunks(BLOCK_BYTES).map(block_hash).collect()
 }
 
-/// Where each array of a group's one batch lies in the group's bytes, parsed from its first
-/// block. Any layout this does not read (a dictionary, compression, another version) is an error,
-/// and the group is then always read whole.
+/// Where each array of a group's batch lies, parsed from its first block; a layout it can't read
+/// (dictionary, compression, another version) is an error, and the group reads whole.
 #[derive(Debug)]
 pub(crate) struct GroupLayout {
     pub(crate) rows: usize,
@@ -561,74 +554,66 @@ mod tests {
 
     /// `rows` rows of every type a statistics group holds, each with nulls.
     fn every_type_batch(rows: usize) -> RecordBatch {
-        let null = |i: usize| i % 3 == 1;
-        let ints = |i: usize| (!null(i)).then_some(i as i64 * 7 - 300);
-        let texts: Vec<Option<String>> = (0..rows)
-            .map(|i| (!null(i)).then(|| "x".repeat(i % 11)))
+        let int = |i: usize| (i % 3 != 1).then_some(i as i64 * 7 - 300);
+        let ints = || (0..rows).map(int);
+        let texts: Vec<Option<String>> = ints()
+            .zip(0..)
+            .map(|(v, i)| v.map(|_| "x".repeat(i % 11)))
             .collect();
         let items: Vec<ArrayRef> = (0..rows)
             .map(|i| {
                 let values: Vec<String> = (0..i % 4).map(|v| format!("v{i}-{v}")).collect();
                 let counts: Vec<u64> = (0..i % 4).map(|v| v as u64 + 1).collect();
+                let children: Vec<ArrayRef> = vec![
+                    Arc::new(StringArray::from(values)),
+                    Arc::new(UInt64Array::from(counts)),
+                ];
                 Arc::new(StructArray::new(
                     value_table_fields(&DataType::Utf8),
-                    vec![
-                        Arc::new(StringArray::from(values)) as ArrayRef,
-                        Arc::new(UInt64Array::from(counts)),
-                    ],
+                    children,
                     None,
-                )) as ArrayRef
+                )) as _
             })
             .collect();
-        let (table_field, tables) = value_table_list(
-            &DataType::Utf8,
-            &items,
-            (0..rows).map(|i| i % 4).collect(),
-            (0..rows).map(|i| i % 5 != 2).collect(),
-        )
-        .expect("value tables");
+        let lengths = (0..rows).map(|i| i % 4).collect();
+        let valid = (0..rows).map(|i| i % 5 != 2).collect();
+        let (table_field, tables) =
+            value_table_list(&DataType::Utf8, &items, lengths, valid).expect("value tables");
+        let decimal = Decimal128Array::from_iter(ints().map(|v| v.map(i128::from)));
         let columns: Vec<(&str, ArrayRef)> = vec![
             (
                 "i8",
-                Arc::new(Int8Array::from_iter(
-                    (0..rows).map(|i| ints(i).map(|v| v as i8)),
-                )),
+                Arc::new(Int8Array::from_iter(ints().map(|v| v.map(|v| v as i8)))),
             ),
             (
                 "u16",
-                Arc::new(UInt16Array::from_iter(
-                    (0..rows).map(|i| ints(i).map(|v| v as u16)),
-                )),
+                Arc::new(UInt16Array::from_iter(ints().map(|v| v.map(|v| v as u16)))),
             ),
             (
                 "i32",
-                Arc::new(Int32Array::from_iter(
-                    (0..rows).map(|i| ints(i).map(|v| v as i32)),
-                )),
+                Arc::new(Int32Array::from_iter(ints().map(|v| v.map(|v| v as i32)))),
             ),
-            ("i64", Arc::new(Int64Array::from_iter((0..rows).map(ints)))),
+            ("i64", Arc::new(Int64Array::from_iter(ints()))),
             (
                 "u64",
-                Arc::new(UInt64Array::from_iter(
-                    (0..rows).map(|i| ints(i).map(|v| v as u64)),
-                )),
+                Arc::new(UInt64Array::from_iter(ints().map(|v| v.map(|v| v as u64)))),
             ),
             (
                 "f32",
                 Arc::new(Float32Array::from_iter(
-                    (0..rows).map(|i| ints(i).map(|v| v as f32 / 3.0)),
+                    ints().map(|v| v.map(|v| v as f32 / 3.0)),
                 )),
             ),
             (
                 "f64",
                 Arc::new(Float64Array::from_iter(
-                    (0..rows).map(|i| ints(i).map(|v| v as f64 / 3.0)),
+                    ints().map(|v| v.map(|v| v as f64 / 3.0)),
                 )),
             ),
             (
                 "bool",
                 Arc::new(BooleanArray::from_iter(
-                    (0..rows).map(|i| (!null(i)).then_some(i % 5 < 2)),
+                    ints().map(|v| v.map(|v| v % 5 < 2)),
                 )),
             ),
             ("utf8", Arc::new(StringArray::from(texts.clone()))),
@@ -636,51 +621,41 @@ mod tests {
             (
                 "binary",
                 Arc::new(BinaryArray::from_iter(
-                    texts.iter().map(|t| t.as_ref().map(|t| t.as_bytes())),
+                    texts.iter().map(|t| t.as_deref().map(str::as_bytes)),
                 )),
             ),
             (
                 "decimal",
-                Arc::new(
-                    Decimal128Array::from_iter((0..rows).map(|i| ints(i).map(i128::from)))
-                        .with_precision_and_scale(20, 3)
-                        .expect("decimal"),
-                ),
+                Arc::new(decimal.with_precision_and_scale(20, 3).expect("decimal")),
             ),
             (
                 "date",
-                Arc::new(Date32Array::from_iter(
-                    (0..rows).map(|i| ints(i).map(|v| v as i32)),
-                )),
+                Arc::new(Date32Array::from_iter(ints().map(|v| v.map(|v| v as i32)))),
             ),
             (
                 "ts",
-                Arc::new(
-                    TimestampMicrosecondArray::from_iter((0..rows).map(ints)).with_timezone("UTC"),
-                ),
+                Arc::new(TimestampMicrosecondArray::from_iter(ints()).with_timezone("UTC")),
             ),
             ("tables", tables),
         ];
-        let fields: Vec<Field> = columns
-            .iter()
-            .map(|(name, array)| match *name {
-                "tables" => Field::new(*name, table_field.data_type().clone(), true),
-                _ => Field::new(*name, array.data_type().clone(), true),
-            })
-            .collect();
-        RecordBatch::try_new(
-            Arc::new(Schema::new(fields)),
-            columns.into_iter().map(|(_, array)| array).collect(),
-        )
-        .expect("batch")
+        let field = |name: &str, array: &ArrayRef| match name {
+            "tables" => Field::new(name, table_field.data_type().clone(), true),
+            _ => Field::new(name, array.data_type().clone(), true),
+        };
+        let schema = Schema::new(
+            columns
+                .iter()
+                .map(|(name, array)| field(name, array))
+                .collect::<Vec<_>>(),
+        );
+        let arrays = columns.into_iter().map(|(_, array)| array).collect();
+        RecordBatch::try_new(Arc::new(schema), arrays).expect("batch")
     }
 
     #[test]
     fn rows_read_by_blocks_equal_the_rows_decoded() {
-        // A batch of every type a statistics group holds, with nulls, written as a group.
-        //  - rows are read by blocks: one row, the edges, and ranges across bitmap bytes;
-        //  - each read equals the same rows of the batch.
-        // This test pins slice reads to the decode, array by array.
+        // Every type a group holds, read by blocks over edge and bitmap-crossing row ranges,
+        // equals the decoded rows: the types the wide section test lacks.
         let batch = every_type_batch(ROWS);
         let bytes = group_bytes(&batch, MetadataVersion::V5);
         let layout = layout_of(&bytes).expect("a layout slices read");
@@ -722,7 +697,7 @@ mod tests {
 
     #[test]
     fn a_group_of_another_ipc_version_is_read_whole() {
-        // The same batch written as a group in IPC version 5, which slices read, and version 4.
+        // Slices read IPC version 5 groups only.
         let batch = every_type_batch(8);
         assert!(layout_of(&group_bytes(&batch, MetadataVersion::V5)).is_ok());
         assert!(layout_of(&group_bytes(&batch, MetadataVersion::V4)).is_err());
@@ -730,10 +705,8 @@ mod tests {
 
     #[test]
     fn an_offset_out_of_order_is_refused_though_its_blocks_check() {
-        // A text array written as a group, then one middle offset raised past the next, inside
-        // the text, the block hashes taken over the changed bytes so every block checks.
-        // This test pins the read to refuse what a decode refuses, past the first and last
-        // offsets' checks.
+        // A middle offset raised past the next, with hashes over the changed bytes so every
+        // block checks: the read refuses what a decode refuses.
         let texts: ArrayRef = Arc::new(StringArray::from(vec!["ab", "cd", "ef", "gh"]));
         let batch = RecordBatch::try_from_iter([("v", texts)]).expect("batch");
         let mut bytes = group_bytes(&batch, MetadataVersion::V5);

@@ -14684,20 +14684,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// Float columns, and rows per commit, of a table whose float groups read by slices: too many
-    /// distinct values for every column's table, so most carry a sketch.
+    /// A table whose float groups read by slices: most columns carry a sketch.
     const WIDE_DERIVED_FLOAT_COLUMNS: usize = 256;
     const WIDE_DERIVED_ROWS: usize = 64;
 
     #[test]
     fn past_the_line_a_cached_wide_part_derives_its_footers_from_bounds_alone() {
-        // Wide float files, their parts cached, past both lines, where no run is kept and a derive
-        // that decoded would copy for the fold.
-        //  - each group is read whole first, as a first read past the line reads it, and learns
-        //    its blocks;
-        //  - each file's footer derive then reads its float bounds by slices: no group is decoded
-        //    and nothing is copied for the fold;
-        //  - the fold's walk gives the statistics a walk under the line gives.
+        // Past both lines, learned groups' footer derives read bounds by slices: nothing
+        // decoded or copied, and the fold's statistics match a walk under the line.
         let derived_table = derived_stats_table_of(WIDE_DERIVED_FLOAT_COLUMNS, WIDE_DERIVED_ROWS);
         derived_table.budget.set_past_run_line(true);
         let provider = provider_of(&derived_table.table);
