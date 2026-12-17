@@ -116,7 +116,7 @@ jobs:
       corpus_dir: ${{ matrix.corpus_dir }}
       # Per-leg ceiling; legs without one keep the callee's default.
       timeout_minutes: ${{ matrix.timeout_minutes || '60' }}
-      ref: ${{ github.event.pull_request.head.sha }}
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
       # A push to main is compared with the commit main was at before it.
       base_ref: ${{ github.event_name == 'push' && github.event.before || 'main' }}
       name_suffix: -${{ matrix.suffix }}
