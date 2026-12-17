@@ -48,7 +48,6 @@ use dashmap::DashMap;
 use datafusion::{
     common::{
         SchemaError as DfSchemaError, TableReference,
-        runtime::SpawnedTask,
         tree_node::{TreeNode, TreeNodeRecursion},
     },
     error::DataFusionError,
@@ -164,7 +163,7 @@ use crate::{
         options::SupertableOptions,
         query::{
             covered_agg::prepare_aggregate_inputs,
-            exec::common::{collect_plan_metered, run_within_process_limit},
+            exec::common::{collect_plan_metered, run_within_process_limit, spawn_for_statement},
             sql::{KeptTables, NamedColumns, SessionTemplate, StatementPlans},
         },
         reader_cache::{DiskCacheConfig, DiskCacheError, DiskCacheStore},
@@ -1714,14 +1713,12 @@ impl Connection {
             }
             .instrument(detail_span!("sql.plan"))
             .in_current_span();
-            // A `SpawnedTask` aborts the task when dropped, so a cancel stops the file opens
-            // planning is making instead of leaving them to run on, detached. The task carries the
-            // query's collector, as the prune counts the superfiles it weighed into it.
-            let planning = op_stats::attached_to_future(op_stats.clone(), planning);
-            let (task_ctx, plan) = SpawnedTask::spawn(planning).await.map_err(|join| {
-                // A panic while planning is the engine's fault, never the query's.
-                InfinoError::Backend(format!("planning task failed: {join}"))
-            })??;
+            let (task_ctx, plan) = spawn_for_statement(op_stats.clone(), planning)
+                .await
+                .map_err(|join| {
+                    // A panic while planning is the engine's fault, never the query's.
+                    InfinoError::Backend(format!("planning task failed: {join}"))
+                })??;
             // The shared meter-collect-harvest step: the root wrapper
             // meters the whole plan (aggregation, sort and join work sits
             // above the scan and is this query's CPU too), the scan
@@ -3047,7 +3044,7 @@ mod tests {
         Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
         Float64Array, Int64Array, LargeStringArray, StringViewArray, TimestampNanosecondArray,
         cast::AsArray,
-        types::{Float32Type, Int64Type},
+        types::{Decimal128Type, Float32Type, Int64Type},
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use chrono::{Duration as ChronoDuration, Utc};
@@ -3063,12 +3060,14 @@ mod tests {
     use futures::executor::block_on;
     use proptest::prelude::*;
     use serde_json::{Map, Value, json};
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::{
         Analyzer, Bm25FieldsOptions, Bm25SearchOptions, BoolMode, CompactionSettings, Consistency,
         FieldClause, FieldPatch, Metric, OptimizeOptions, SchemaPatch, Stemmer, Stopwords,
         catalog::manifest::CATALOG_PATH,
+        memory::stop::{current as current_stop, stopping},
         runtime_metrics::{io::UriClass, op_stats::with_op_stats},
         superfile::fts::{fuzzy_term::MAX_EXPANSIONS, tokenize::MAX_TOKEN_CHARS},
         supertable::{
@@ -3080,7 +3079,7 @@ mod tests {
             },
             options::default_id_column,
             query::{
-                provider::TABLE_NAME,
+                provider::{TABLE_NAME, derive_stops},
                 sql::{
                     STATEMENT_PLAN_MAX_BYTES, sql_session_context, statement_bytes,
                     value_count_schema,
@@ -6968,6 +6967,272 @@ mod tests {
             "the first file's minutes: {from_index:?}"
         );
         assert_eq!(files_read, 1, "the count read the first file only");
+    }
+
+    /// Rows in the grouped-rounds test's file: enough distinct words that the postings lie past
+    /// the tail of the file its manifest entry carries, so the grouped count reads them.
+    const GROUPED_ROUNDS_ROWS: usize = 20_000;
+    /// Most rounds of superfile reads the grouped count takes: the selection's postings and both
+    /// keys' value postings, read together. Read after the selection, the value postings are a
+    /// round of their own, and each key's after the other's another.
+    const GROUPED_COUNT_MOST_ROUNDS: usize = 1;
+    /// The grouped-rounds test's `sev` values, one to a row in turn; and its `scope` values.
+    const GROUPED_SEVERITIES: [&str; 3] = ["ERROR", "INFO", "WARN"];
+    const GROUPED_SCOPES: [&str; 4] = ["db", "http", "cache", "queue"];
+
+    /// A grouped count of two `keyword` keys under a `text_match` reads each key's value postings
+    /// beside the selection's postings, and the two keys' beside each other.
+    #[test]
+    fn a_grouped_count_reads_the_value_postings_beside_the_selection() {
+        // One file of GROUPED_ROUNDS_ROWS rows, `sev` and `scope` keyword-indexed with a value on
+        // every row (a NULL is counted from its row, a read of its own), `body` full-text with a
+        // distinct word on every row, reopened over slowed, logged storage, no cache:
+        //  - grouped by `sev, scope` under `text_match(body, 'error')`, the groups the rows make,
+        //    counted from the postings;
+        //  - the file's reads for the count take at most GROUPED_COUNT_MOST_ROUNDS rounds.
+        // This test pins the overlap of the selection's reads with the keys' value postings.
+        let (conn, dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sev", DataType::LargeUtf8, true),
+            Field::new("scope", DataType::LargeUtf8, true),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs_grouped",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .fts("body")
+                    .fts(FtsField::new("sev").analyzer("keyword"))
+                    .fts(FtsField::new("scope").analyzer("keyword")),
+            )
+            .expect("create");
+        let all: Vec<usize> = (0..GROUPED_ROUNDS_ROWS).collect();
+        let keys = |row: usize| (GROUPED_SEVERITIES[row % 3], GROUPED_SCOPES[row % 4]);
+        let body = |row: usize| match row % 3 {
+            0 => format!("error s{row}"),
+            _ => format!("ok s{row}"),
+        };
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(LargeStringArray::from(
+                    all.iter().map(|&r| keys(r).0).collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    all.iter().map(|&r| keys(r).1).collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    all.iter().map(|&r| body(r)).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        table.append(&batch, None).expect("append");
+        drop(conn);
+        let stores = Arc::new(SlowStores::default());
+        let wrapping = Arc::clone(&stores);
+        let slow_conn = connect_with(
+            dir.path().to_str().expect("utf8 path"),
+            ConnectOptions::new().with_storage_wrapper(move |inner| wrapping.wrap(inner)),
+        )
+        .expect("connect");
+        slow_conn.open_table("logs_grouped").expect("open");
+        let sql = "SELECT sev, scope, count(*) FROM logs_grouped \
+                   WHERE text_match(body, 'error') GROUP BY sev, scope";
+        let marks = store_marks(&stores);
+        let groups = group_rows(&slow_conn.query_sql(sql).expect("sql"));
+        let rounds = marks
+            .iter()
+            .map(|(store, mark)| store.busy_periods_of_since(SUPERFILE_PATH_FRAGMENT, *mark))
+            .max()
+            .unwrap_or_default();
+        // Asked after the count, so its plan's own reads are not the count's.
+        assert!(grouped_from_postings(&slow_conn, sql), "{sql}");
+        let expected = expected_groups(
+            &all,
+            |row| row.is_multiple_of(3),
+            |row| {
+                let (sev, scope) = keys(row);
+                vec![Some(sev.to_string()), Some(scope.to_string())]
+            },
+        );
+        assert_eq!(groups, expected);
+        assert!(
+            (1..=GROUPED_COUNT_MOST_ROUNDS).contains(&rounds),
+            "the file's reads took {rounds} rounds"
+        );
+    }
+
+    /// Rows in the ranked-search round tests' table: enough that its postings, page index and id
+    /// sidecar lie past the tail of the file its manifest entry carries.
+    const RANKED_ROUNDS_ROWS: usize = 200_000;
+    /// Appends the reordered ranked-search table merges, so its rows' `_id` are not its row
+    /// order and resolving them reads the id sidecar.
+    const RANKED_ROUNDS_APPENDS: usize = 4;
+    /// Hits each ranked search of the round tests asks for.
+    const RANKED_ROUNDS_HITS: usize = 10;
+    /// Most rounds of superfile reads a prefix search whose rows are read takes on the single
+    /// file: the search with its page index beside it, then the rows. The page index read after
+    /// the search is a third.
+    const PREFIX_ROWS_MOST_ROUNDS: usize = 2;
+    /// Most rounds of superfile reads an `_id`-only ranked search takes on the merged file: the
+    /// term's dictionary, its postings with the id directory beside them, then the hits' id
+    /// blocks. The directory read after the postings is a fourth.
+    const RANKED_IDS_MOST_ROUNDS: usize = 3;
+
+    /// A table `logs_ranked` in a fresh directory of RANKED_ROUNDS_ROWS rows, `body` full-text
+    /// with `error` on every third row and a distinct word on each, and `svc` a plain column:
+    /// one file, or RANKED_ROUNDS_APPENDS appends merged into one reordered file.
+    fn ranked_rounds_table(merged: bool) -> tempfile::TempDir {
+        let (conn, dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("svc", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs_ranked",
+                Arc::clone(&schema),
+                IndexSpec::new().fts("body"),
+            )
+            .expect("create");
+        let all: Vec<usize> = (0..RANKED_ROUNDS_ROWS).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(LargeStringArray::from(
+                    all.iter()
+                        .map(|&r| format!("svc{}", r % 7))
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    all.iter()
+                        .map(|&r| match r % 3 {
+                            0 => format!("error s{r}"),
+                            _ => format!("ok s{r}"),
+                        })
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        if !merged {
+            table.append(&batch, None).expect("append");
+            return dir;
+        }
+        let part = RANKED_ROUNDS_ROWS / RANKED_ROUNDS_APPENDS;
+        for at in 0..RANKED_ROUNDS_APPENDS {
+            table
+                .append(&batch.slice(at * part, part), None)
+                .expect("append");
+        }
+        table
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        let files = table
+            .local_handle()
+            .reader()
+            .expect("reader")
+            .n_superfiles();
+        assert_eq!(files, 1, "the compaction merged every file");
+        dir
+    }
+
+    /// `sql`'s rows over `dir`'s `logs_ranked`, reopened over slowed, logged storage with no
+    /// cache, and the most rounds of superfile reads any store took for it.
+    fn ranked_rounds_of(dir: &tempfile::TempDir, sql: &str) -> (Vec<RecordBatch>, usize) {
+        let stores = Arc::new(SlowStores::default());
+        let wrapping = Arc::clone(&stores);
+        let conn = connect_with(
+            dir.path().to_str().expect("utf8 path"),
+            ConnectOptions::new().with_storage_wrapper(move |inner| wrapping.wrap(inner)),
+        )
+        .expect("connect");
+        conn.open_table("logs_ranked").expect("open");
+        let marks = store_marks(&stores);
+        let batches = conn.query_sql(sql).expect("sql");
+        let rounds = marks
+            .iter()
+            .map(|(store, mark)| store.busy_periods_of_since(SUPERFILE_PATH_FRAGMENT, *mark))
+            .max()
+            .unwrap_or_default();
+        (batches, rounds)
+    }
+
+    /// A SQL prefix search whose rows are read reads each file's page index beside the search,
+    /// not after it.
+    #[test]
+    fn a_sql_prefix_search_reads_the_page_index_beside_it() {
+        // One file of RANKED_ROUNDS_ROWS rows, searched cold for the prefix `err` with `svc`
+        // read:
+        //  - RANKED_ROUNDS_HITS rows, each a row holding `error`;
+        //  - the file's reads take at most PREFIX_ROWS_MOST_ROUNDS rounds.
+        // This test pins the SQL search passing on that rows follow it.
+        let dir = ranked_rounds_table(false);
+        let sql = format!(
+            "SELECT svc, body FROM bm25_search_prefix('logs_ranked', 'body', 'err', \
+             {RANKED_ROUNDS_HITS})"
+        );
+        let (batches, rounds) = ranked_rounds_of(&dir, &sql);
+        let bodies: Vec<String> = batches
+            .iter()
+            .flat_map(|batch| {
+                let body = batch.column(1).as_string::<i64>();
+                (0..batch.num_rows())
+                    .map(|i| body.value(i).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(bodies.len(), RANKED_ROUNDS_HITS);
+        assert!(
+            bodies.iter().all(|body| body.starts_with("error ")),
+            "{bodies:?}"
+        );
+        assert!(
+            (1..=PREFIX_ROWS_MOST_ROUNDS).contains(&rounds),
+            "the file's reads took {rounds} rounds"
+        );
+    }
+
+    /// A ranked search for `_id` alone reads the id sidecar's directory beside its postings, so
+    /// resolving the hits reads only their blocks after them.
+    #[test]
+    fn a_ranked_search_reads_the_id_directory_beside_its_postings() {
+        // RANKED_ROUNDS_APPENDS appends merged into one reordered file, so its rows' `_id` come
+        // from the id sidecar, searched for `error` with `_id` alone:
+        //  - the ids equal the same search's over a warm connection;
+        //  - the file's reads, searched cold, take at most RANKED_IDS_MOST_ROUNDS rounds.
+        // This test pins the search's read of the id directory ahead of the resolve that needs it.
+        let dir = ranked_rounds_table(true);
+        let sql = format!(
+            "SELECT _id FROM bm25_search('logs_ranked', 'body', 'error', {RANKED_ROUNDS_HITS}) \
+             ORDER BY _id"
+        );
+        let ids = |batches: &[RecordBatch]| -> Vec<i128> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let ids = batch.column(0).as_primitive::<Decimal128Type>();
+                    (0..batch.num_rows())
+                        .map(|i| ids.value(i))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let (batches, rounds) = ranked_rounds_of(&dir, &sql);
+        let warm = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        warm.open_table("logs_ranked").expect("open");
+        let expected = ids(&warm.query_sql(&sql).expect("sql"));
+        assert_eq!(expected.len(), RANKED_ROUNDS_HITS);
+        assert_eq!(ids(&batches), expected);
+        assert!(
+            (1..=RANKED_IDS_MOST_ROUNDS).contains(&rounds),
+            "the file's reads took {rounds} rounds"
+        );
     }
 
     /// Files merged into the reordered spanning file, rows in each (together past the 4,096
@@ -14148,6 +14413,75 @@ storage:
             "SHOW TABLES",
         ] {
             assert_eq!(named(sql), None, "{sql}");
+        }
+    }
+
+    /// The task a statement plans on carries the statement's stop, so the scan opens planning
+    /// starts end with the statement when it is refused or cancelled.
+    #[tokio::test]
+    async fn planning_carries_the_statements_stop() {
+        let stop = CancellationToken::new();
+        let seen = stopping(Some(stop.clone()), async {
+            spawn_for_statement(None, async { current_stop() })
+                .await
+                .expect("planned")
+        })
+        .await
+        .expect("the planning task carries the statement's stop");
+        assert!(!seen.is_cancelled(), "running, not stopped");
+        stop.cancel();
+        assert!(seen.is_cancelled(), "the statement's own stop");
+    }
+
+    /// Every scan footer a statement derives runs with the statement's stop: a query through a
+    /// connection or through a table's own reader, and the predicate resolve of a DELETE, alone
+    /// and inside the delete (an UPDATE resolves the same way). A task between the statement and
+    /// its scan opens that did not carry the stop would leave those derives running on after a
+    /// refusal.
+    #[test]
+    fn every_scan_footer_a_statement_derives_carries_its_stop() {
+        // On disk: a delete needs durable storage.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        for name in ["by_connection", "by_reader", "by_resolve", "by_delete"] {
+            create_fares(&conn, name);
+            let table = conn.open_table(name).expect("open");
+            let reader = table.local_handle().reader().expect("reader");
+            let superfiles: Vec<_> = reader
+                .manifest()
+                .get_all_superfiles()
+                .iter()
+                .map(|entry| entry.superfile_id)
+                .collect();
+            derive_stops::watch(superfiles.iter().copied());
+            match name {
+                "by_reader" => {
+                    reader
+                        .query_sql("SELECT title FROM supertable WHERE fare > 1.0")
+                        .expect("reader sql");
+                }
+                "by_resolve" => {
+                    reader
+                        .scan_ids_matching(col("fare").gt(lit(1.0)))
+                        .expect("resolve");
+                }
+                "by_delete" => {
+                    table.delete(col("fare").gt(lit(1.0))).expect("delete");
+                }
+                _ => {
+                    conn.query_sql(&format!("SELECT title FROM {name} WHERE fare > 1.0"))
+                        .expect("sql");
+                }
+            }
+            let (with_stop, without) = derive_stops::of(&superfiles);
+            assert!(
+                with_stop + without > 0,
+                "{name}: the statement derives its files' scan footers"
+            );
+            assert_eq!(
+                without, 0,
+                "{name}: every derive carries the statement's stop"
+            );
         }
     }
 }
