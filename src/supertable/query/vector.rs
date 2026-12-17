@@ -2555,17 +2555,14 @@ fn id_values_from_batch(batch: &RecordBatch) -> Result<Vec<i128>, QueryError> {
 ///
 /// The index's RESIDENT bytes are deliberately not charged to the connection
 /// memory budget, only its transient build scratch is. The budget gates
-/// MANDATORY work — ingest reserves through `reserve_build_scratch`
-/// (`writer.rs`) and compaction through `merge_superfiles`
-/// (`compaction/mod.rs`), and both HARD-FAIL when refused. A discretionary,
-/// rebuildable read cache that pins budget bytes for as long as its superfile
-/// stays live can push those two over the ceiling and keep them there: the only
-/// thing that evicts an entry is its superfile being superseded, which is
-/// exactly what compaction does, which is now the operation being denied. That
-/// deadlock does not clear without a process restart, so the cache stays out of
-/// the accounted set. Resident cost is bounded by the live gapped corpus
-/// (~20 B/row) — the same proportional-to-corpus class as the transposed-code
-/// cache — and every entry is reconstructible from immutable bytes.
+/// MANDATORY work: ingest reserves through `reserve_build_scratch`
+/// (`writer.rs`) and HARD-FAILS when refused. A discretionary, rebuildable read
+/// cache that pins budget bytes for as long as its superfile stays live can
+/// push ingest over the ceiling and keep it there until compaction supersedes
+/// that superfile, so the cache stays out of the accounted set. Resident cost
+/// is bounded by the live gapped corpus (~20 B/row), the same
+/// proportional-to-corpus class as the transposed-code cache, and every entry
+/// is reconstructible from immutable bytes.
 async fn build_gapped_placement_index(
     manifest: &ManifestSnapshot,
     entry: &SuperfileEntry,

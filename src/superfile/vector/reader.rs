@@ -4986,10 +4986,15 @@ impl TransposedCodeCache {
         // no lock held across the transpose.
         let transposed_len = cnt.div_ceil(LUT_BLOCK_ROWS) * cb * LUT_BLOCK_ROWS;
         let reservation = match budget {
-            Some(b) => match b.try_reserve(transposed_len) {
+            // What merges are charged is left out: this cache decides as without a merge.
+            Some(b) => match b.try_reserve_beside_charges(transposed_len) {
                 Ok(r) => Some(r),
                 Err(_) => {
-                    self.budget_denied.store(true, AtomicOrdering::Relaxed);
+                    // Latch only if it still doesn't fit when read again, never against a merge's
+                    // charge caught half-done.
+                    if !b.fits_beside_charges(transposed_len) {
+                        self.budget_denied.store(true, AtomicOrdering::Relaxed);
+                    }
                     tracing::warn!(
                         transposed_len,
                         "vector scan: connection memory budget declined the \
@@ -6867,7 +6872,7 @@ mod tests {
         hint::black_box,
         mem::take,
         path::{Path, PathBuf},
-        sync::Arc,
+        sync::{Arc, Weak},
         time::Duration,
     };
 
@@ -6878,6 +6883,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        memory::Reclaim,
         runtime_metrics::rss::purge_allocator,
         superfile::vector::{
             builder::{
@@ -12515,6 +12521,72 @@ mod tests {
             roomy.used() > 0,
             "admitted bytes stay reserved by the entry"
         );
+    }
+
+    /// A merge's charge leaves the transposed-code cache's decision as without a merge: built while
+    /// the merge holds the whole budget, and built after the caches give memory back.
+    #[test]
+    fn transposed_builds_leave_merges_out() {
+        /// What the caches leave under the ceiling: less than a build.
+        const LEFT: usize = 100;
+        struct Kept(Mutex<Option<Reservation>>);
+        impl Reclaim for Kept {
+            fn reclaim(&self) {
+                self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+            }
+        }
+        let (cnt, cb) = (70usize, 12usize);
+        let codes: Vec<u8> = (0..cnt * cb).map(|i| i as u8).collect();
+        let n = cnt.div_ceil(LUT_BLOCK_ROWS) * cb * LUT_BLOCK_ROWS;
+        let budget = ConnectionMemoryBudget::with_limit(1 << 20);
+        let room = budget.remaining().expect("a limit");
+        let _merge = budget.charge(room);
+        let cache = TransposedCodeCache::default();
+        assert!(
+            cache
+                .get_or_build(9, &codes, cnt, cb, Some(&budget))
+                .is_some(),
+            "built while the merge holds the whole budget"
+        );
+        let kept = Arc::new(Kept(Mutex::new(Some(
+            budget
+                .try_reserve_beside_charges(room - n - LEFT)
+                .expect("the cache fits beside the merge"),
+        ))));
+        let weak: Weak<Kept> = Arc::downgrade(&kept);
+        budget.register_reclaim(weak);
+        assert!(
+            cache
+                .get_or_build(10, &codes, cnt, cb, Some(&budget))
+                .is_some(),
+            "built once the caches give memory back"
+        );
+        assert!(
+            kept.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none(),
+            "the caches were asked back"
+        );
+        assert_eq!(budget.denials(), 0);
+
+        // Too big for the budget whatever merges hold: declined and latched as without a merge.
+        let declined = TransposedCodeCache::default();
+        let tiny = ConnectionMemoryBudget::with_limit(64);
+        let merge = tiny.charge(8);
+        assert!(
+            declined
+                .get_or_build(9, &codes, cnt, cb, Some(&tiny))
+                .is_none()
+        );
+        assert_eq!(tiny.denials(), 1, "declined as without a merge");
+        drop(merge);
+        assert!(
+            declined
+                .get_or_build(9, &codes, cnt, cb, Some(&tiny))
+                .is_none()
+        );
+        assert_eq!(tiny.denials(), 1, "latched: not asked again");
     }
 
     /// Keeps the `limit` highest-estimate rows; the survivor set matches
