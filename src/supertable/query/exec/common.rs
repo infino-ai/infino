@@ -5697,7 +5697,9 @@ mod tests {
             Arc::clone(&statement).scope(async { metered(Arc::new(TaskContext::default())) }),
         );
         let held = MemoryConsumer::new("sort").register(task_ctx.memory_pool());
-        held.grow(anon as usize);
+        // More than the process can be over by, however other tests grow it meanwhile. Under the
+        // `u64::MAX / 2` no running statement may hold in the statement tests.
+        held.grow(usize::MAX / 4);
         assert!(
             make_room(limit, Kept::MayGoUnlessHeld).is_some(),
             "the statement holds the excess"
