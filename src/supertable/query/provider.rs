@@ -195,7 +195,7 @@ use crate::{
             superfile_reader::{
                 OpenTierCounts, superfile_reader_in_memory, superfile_reader_tiered,
             },
-            text_match::{FuzzyExpansions, text_match_call},
+            text_match::{FuzzyExpansions, text_match_call, text_match_terms},
             value_count_carry::ValueCountCarry,
         },
         reader_cache::{
@@ -2132,6 +2132,21 @@ impl SupertableProvider {
         let mut ahead: Vec<(String, Vec<String>)> = also.to_vec();
         for filter in &exact {
             whole_terms_of(filter, &mut ahead);
+        }
+        // A `text_match` is bound to its column's analyzer only when the statement is analyzed,
+        // after this: until then one on a column of another analyzer is no exact filter here.
+        // Its terms are those it splits into under the column's analyzer, as the scan reads them.
+        let configs = manifest.fts_configs();
+        let analyzer_of = |column: &str| {
+            configs
+                .iter()
+                .find(|config| config.column == column)
+                .map(|config| config.analyzer)
+        };
+        for filter in filters {
+            if let Some((column, tokens)) = text_match_terms(filter, analyzer_of) {
+                add_terms(&mut ahead, &column, tokens);
+            }
         }
         for (column, needles) in &wanted {
             add_terms(&mut ahead, column, needles.iter().map(|n| (*n).to_owned()));

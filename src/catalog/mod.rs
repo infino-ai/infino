@@ -7419,8 +7419,10 @@ mod tests {
     /// the frequency's lookup and the plan's were two.
     #[test]
     fn a_grouped_count_looks_up_its_terms_beside_the_value_frequencies() {
-        // GROUPED_LOOKUP_ROWS rows, `svc` and `sev` keyword-indexed and `body` full-text, each
-        // body holding words no other row holds, so the term index's slices are read by range;
+        // GROUPED_LOOKUP_ROWS rows, `svc` and `sev` keyword-indexed and `body` full-text under
+        // `split_by_non_alpha`, which `text_match` is bound to only when the statement is
+        // analyzed, each body holding words no other row holds, so the term index's slices are
+        // read by range;
         // `error` on every third row. Counted cold per `sev` where `svc = 'svc3'` and the body
         // holds `error`:
         //  - the counts equal a warm connection's, and sum to the rows the filter holds;
@@ -7437,7 +7439,7 @@ mod tests {
                 "logs_grouped",
                 Arc::clone(&schema),
                 IndexSpec::new()
-                    .fts("body")
+                    .fts(FtsField::new("body").analyzer("split_by_non_alpha"))
                     .fts(FtsField::new("svc").analyzer("keyword"))
                     .fts(FtsField::new("sev").analyzer("keyword")),
             )
