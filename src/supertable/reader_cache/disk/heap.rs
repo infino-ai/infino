@@ -873,8 +873,9 @@ impl HeapBudget {
     }
 
     /// [`Self::release_over_budget`] for a scan that just opened a file while its earlier files
-    /// leave use as their streams end. It walks only once [`MID_STATEMENT_STEP_DIVISOR`] of the
-    /// budget more is counted since the last walk.
+    /// leave use as their streams end, or a download that just landed and counted its file. It
+    /// walks only once [`MID_STATEMENT_STEP_DIVISOR`] of the budget more is counted since the last
+    /// walk.
     pub(crate) fn release_over_budget_if_due(&self) {
         let Some(budget) = self.budget() else { return };
         if self.sql_bytes() < self.next_walk.load(Ordering::Acquire) {

@@ -8102,8 +8102,8 @@ pub(crate) mod tests {
             reader_cache::disk::{
                 HeapBudget,
                 test_support::{
-                    PROMOTE_TIMEOUT, RecordingStorage, cache_buffered, lazy_entries,
-                    reclaimable_lazy_entries,
+                    PROMOTE_TIMEOUT, RecordingStorage, cache_buffered, hold_every_fill_slot,
+                    lazy_entries, reclaimable_lazy_entries,
                 },
             },
             schema::change::{FieldPatch, SchemaPatch},
@@ -13904,9 +13904,12 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_filtered_statement_without_statistics_lets_its_files_go_when_it_ends() {
         // The NaN table opened without statistics behind a budget of one byte, short of memory,
-        // and one statement whose filter makes its scan read them first.
+        // and one statement whose filter makes its scan read them first. Its downloads wait until
+        // it ends, so no landing runs a pass of its own before.
         //  - after it runs, its files are still cached and counted;
-        //  - when it ends, every file goes and the count is back at zero, not past it.
+        //  - when it ends, every file goes but those still downloading;
+        //  - those land counted and their own pass lets them go: the count is back at zero, not
+        //    past it.
         // This test pins that the statement's own provider starts the pass at its end.
         let dir = TempDir::new().expect("tempdir");
         drop(nan_table(&dir));
@@ -13915,6 +13918,7 @@ pub(crate) mod tests {
         let budget = HeapBudget::with_budget(Some(1));
         let (_cache_dir, cache, table) =
             opened_charged_to(nan_options(storage).without_statistics(), budget);
+        let downloads = hold_every_fill_slot(&cache).await;
         let reader = table.reader().expect("reader");
         assert!(!reader.manifest().statistics_loaded());
         let ctx = statement_over(&table, &reader);
@@ -13938,6 +13942,7 @@ pub(crate) mod tests {
             0,
             "its end lets go of every file it can"
         );
+        drop(downloads);
         cache
             .wait_until_fills_settled(PROMOTE_TIMEOUT)
             .await

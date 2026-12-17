@@ -1904,10 +1904,12 @@ async fn lazy_background_fill(
     );
     // With no vector hole the mmap serves every range, and the block file is dead weight.
     if let Some(installed) = installed.filter(|_| !holed) {
-        // The footer the landing shared is counted now, not at a first scan that may never come,
-        // so a later pass over the metadata budget can let the file go.
+        // The footer the landing shared is counted now, not at a first scan that may never come;
+        // then, as a scan does after counting a file, a pass over budget lets go of what no query
+        // holds, this file included once its statement ended.
         store.count_footer(uri, &installed.reader);
         store.drop_block_file(uri);
+        store.heap_budget().release_over_budget_if_due();
     }
     Ok(())
 }
@@ -6434,17 +6436,19 @@ mod tests {
 
     /// A metadata budget nothing in these tests fills.
     const UNBOUNDED_HEAP: u64 = 1 << 40;
+    /// A metadata budget any counted file fills.
+    const ONE_BYTE_HEAP: u64 = 1;
     /// Gap between checks of the metadata budget while a landing finishes.
     const LANDING_POLL: Duration = Duration::from_millis(5);
 
     /// A store whose downloads start at once and land while a query holds the file, counting
-    /// decoded metadata against a budget of its own.
-    fn landing_store() -> (TempDir, Arc<DiskCacheStore>, &'static HeapBudget) {
+    /// decoded metadata against a budget of `budget_bytes` of its own.
+    fn landing_store(budget_bytes: u64) -> (TempDir, Arc<DiskCacheStore>, &'static HeapBudget) {
         let (dir, store) = test_store_with(|cfg| {
             cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
             cfg.promotion_defer_timeout = Duration::ZERO;
         });
-        let budget = HeapBudget::with_budget(Some(UNBOUNDED_HEAP));
+        let budget = HeapBudget::with_budget(Some(budget_bytes));
         store.use_heap_budget(budget);
         (dir, store, budget)
     }
@@ -6457,7 +6461,7 @@ mod tests {
     #[tokio::test]
     async fn a_landed_file_shares_the_lazy_footer_and_counts_it_unscanned() {
         for (held, scanned) in [(false, false), (true, false), (false, true), (true, true)] {
-            let (_dir, store, budget) = landing_store();
+            let (_dir, store, budget) = landing_store(UNBOUNDED_HEAP);
             let uri = SuperfileUri::new_v4();
             put_superfile(&store, &uri, tiny_superfile_bytes()).await;
             let lazy = store.reader(&uri).await.expect("lazy cold");
@@ -6506,5 +6510,25 @@ mod tests {
             );
             drop(lazy);
         }
+    }
+
+    /// Over its budget, a download that lands after its query let go of the file is counted and
+    /// let go by the landing's own pass, as a scan's pass lets go of the files it no longer holds.
+    #[tokio::test]
+    async fn a_file_landing_unheld_over_budget_is_let_go_by_its_landing() {
+        // One file read cold and let go, behind a budget of one byte, short of memory; then its
+        // download lands.
+        // This test pins that the landing runs the pass its count made due.
+        let (_dir, store, budget) = landing_store(ONE_BYTE_HEAP);
+        budget.set_short_of_memory(true);
+        let uri = SuperfileUri::new_v4();
+        put_superfile(&store, &uri, tiny_superfile_bytes()).await;
+        drop(store.reader(&uri).await.expect("lazy cold"));
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("the download lands");
+        assert_eq!(store.stats().n_entries, 0, "its landing lets it go");
+        assert_eq!(budget.charged(), 0, "and the count with it");
     }
 }
