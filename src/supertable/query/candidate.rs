@@ -131,6 +131,7 @@ use crate::{
     runtime_bridge::run_on_pool_while_awaited,
     superfile::{
         ReadError, SuperfileReader,
+        builder::FLAGS_COLUMN,
         fts::{
             fuzzy_term::FuzzyTerm,
             reader::{
@@ -2245,6 +2246,41 @@ fn exact_keyword_equality(
     }
 }
 
+/// `filter` as the [`ExactFilter`] of a boolean column tested true (`flag`,
+/// `flag = true`, `flag IS TRUE`; the planner simplifies the second to the
+/// first): one whole-term leaf of the flag index ([`FLAGS_COLUMN`]), the
+/// term the column's id. A row holds the term exactly when the column is
+/// true there, and neither a false nor a NULL row holds it, as none of the
+/// three keeps one. `None` for any other shape, or a column the flag index
+/// does not answer for (`flag_id`).
+fn exact_flag(filter: &Expr, flag_id: &dyn Fn(&str) -> Option<FieldId>) -> Option<ExactFilter> {
+    let is_true = |value: &ScalarValue| matches!(value, ScalarValue::Boolean(Some(true)));
+    let column = match filter {
+        Expr::Column(c) => c,
+        Expr::IsTrue(inner) => match inner.as_ref() {
+            Expr::Column(c) => c,
+            _ => return None,
+        },
+        Expr::BinaryExpr(be) if be.op == Operator::Eq => {
+            match (be.left.as_ref(), be.right.as_ref()) {
+                (Expr::Column(c), Expr::Literal(v, _)) | (Expr::Literal(v, _), Expr::Column(c))
+                    if is_true(v) =>
+                {
+                    c
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let id = flag_id(&column.name)?;
+    Some(ExactFilter::Contains(ExactContains {
+        column: FLAGS_COLUMN.to_owned(),
+        needle: id.to_string(),
+        kind: LeafKind::Term,
+    }))
+}
+
 /// An `AND` / `OR` tree of [`ExactContains`] and [`ExactText`] leaves, e.g.
 /// `title ILIKE '%japan%' OR title ILIKE '%japanese%'`.
 ///
@@ -2354,6 +2390,11 @@ pub(crate) fn negation_covered(negated: &ExactFilter, positives: &[&ExactFilter]
     let [column] = columns.iter().collect::<Vec<_>>()[..] else {
         return false;
     };
+    // The flag index holds many columns: a row another flag is true in may
+    // hold a NULL in the negated one, where `NOT` is NULL, not true.
+    if *column == FLAGS_COLUMN {
+        return false;
+    }
     positives.iter().any(|positive| {
         !matches!(positive, ExactFilter::Not(_)) && positive.columns() == HashSet::from([*column])
     })
@@ -2403,16 +2444,22 @@ fn combine_rows(
 
 /// `filter` as an [`ExactFilter`], or `None` when some part of it is not
 /// exact — then the whole conjunct stays a bounded, verified filter.
+///
+/// `flag_id` names the term under which the flag index holds the rows where
+/// a boolean column is true ([`ManifestSnapshot::flag_id`]).
+///
+/// [`ManifestSnapshot::flag_id`]: crate::supertable::manifest::ManifestSnapshot::flag_id
 pub(crate) fn exact_filter(
     filter: &Expr,
     fts_cols: &HashSet<&str>,
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+    flag_id: &dyn Fn(&str) -> Option<FieldId>,
 ) -> Option<ExactFilter> {
     match filter {
         Expr::BinaryExpr(be) if matches!(be.op, Operator::And | Operator::Or) => {
             let children = [&be.left, &be.right]
                 .into_iter()
-                .map(|side| exact_filter(side, fts_cols, resolve))
+                .map(|side| exact_filter(side, fts_cols, resolve, flag_id))
                 .collect::<Option<Vec<ExactFilter>>>()?;
             // Flatten a chain of the same operator into one node, as the
             // SQL planner nests `a OR b OR c` two at a time.
@@ -2431,6 +2478,7 @@ pub(crate) fn exact_filter(
             })
         }
         _ => exact_text_match(filter, resolve)
+            .or_else(|| exact_flag(filter, flag_id))
             .or_else(|| exact_keyword_equality(filter, resolve))
             .or_else(|| exact_contains(filter, fts_cols, resolve).map(ExactFilter::Contains))
             .or_else(|| exact_word_pattern(filter, resolve).map(ExactFilter::Contains))
@@ -3919,7 +3967,7 @@ mod tests {
     /// `exact_filter` over `title` and `body`, both standard.
     fn exact_tree(expr: Expr) -> Option<ExactFilter> {
         let cols: HashSet<&str> = HashSet::from(["title", "body"]);
-        exact_filter(&expr, &cols, &standard_resolver)
+        exact_filter(&expr, &cols, &standard_resolver, &|_| None)
     }
 
     fn leaf(column: &str, needle: &str) -> ExactFilter {

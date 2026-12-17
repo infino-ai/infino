@@ -41,8 +41,8 @@ use term_index::{PermanentLoadFailure, TermIndex, TermIndexError};
 
 use crate::{
     superfile::{
-        builder::{BuilderOptions, FtsConfig},
-        fts::tokenize::Tokenizer,
+        builder::{BuilderOptions, FLAGS_COLUMN, FtsConfig},
+        fts::{analysis::chain_tokenizer, tokenize::Tokenizer},
         vector::builder::VectorConfig,
     },
     supertable::options::builder_options_for,
@@ -726,9 +726,23 @@ impl ManifestSnapshot {
     pub(crate) fn field_id(&self, column: &str) -> Option<FieldId> {
         if column == self.superfile_list.options.id_column {
             Some(FieldId::ID_COLUMN)
+        } else if column == FLAGS_COLUMN {
+            Some(FieldId::FLAGS)
         } else {
             self.table_schema().id_of(column)
         }
+    }
+
+    /// The term under which the flag index ([`FLAGS_COLUMN`]) holds the rows
+    /// where `column` is true: its id, for a boolean column. `None` for any
+    /// other column, and for one being converted to boolean: a superfile
+    /// written before the conversion holds its old values, which have no
+    /// flag terms.
+    pub(crate) fn flag_id(&self, column: &str) -> Option<FieldId> {
+        let schema = self.table_schema();
+        let field = schema.field_named(column)?;
+        (field.data_type == DataType::Boolean && field.converting_from.is_none())
+            .then_some(field.id)
     }
 
     /// Every live column in declared order, unstamped.
@@ -768,6 +782,14 @@ impl ManifestSnapshot {
     /// The analyzer chain of the full-text column `column`, or `None` when
     /// the column carries no full-text index.
     pub(crate) fn try_fts_tokenizer_for(&self, column: &str) -> Option<Arc<dyn Tokenizer>> {
+        if column == FLAGS_COLUMN {
+            let flags = FtsConfig::flags();
+            return Some(chain_tokenizer(
+                flags.analyzer,
+                flags.stopwords,
+                flags.stemmer,
+            ));
+        }
         self.table_schema().fts_tokenizer_for(column)
     }
 

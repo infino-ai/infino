@@ -80,8 +80,8 @@ use std::{
 
 use arrow::buffer::NullBuffer;
 use arrow_array::{
-    Array, ArrayRef, Decimal128Array, LargeStringArray, RecordBatch, RecordBatchOptions,
-    RecordBatchReader, new_null_array,
+    Array, ArrayRef, BooleanArray, Decimal128Array, LargeStringArray, RecordBatch,
+    RecordBatchOptions, RecordBatchReader, new_null_array,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use parquet::{
@@ -1090,6 +1090,16 @@ pub struct FtsConfig {
 }
 
 impl FtsConfig {
+    /// The flag index's column ([`FLAGS_COLUMN`]): index-only, its terms the
+    /// decimal field ids the `pattern` analyzer splits the text into.
+    pub(crate) fn flags() -> Self {
+        Self {
+            analyzer: Analyzer::Pattern,
+            stored: false,
+            ..Self::new(FLAGS_COLUMN)
+        }
+    }
+
     /// Configuration with the defaults: no analysis filters, no
     /// positions, text stored.
     pub fn new(column: impl Into<String>) -> Self {
@@ -1923,11 +1933,37 @@ impl BuilderOptions {
             check_fts_column_pair(own, other)?;
             matched += 1;
         }
-        if matched == self.fts_columns.len() && matched == remote.len() {
+        if matched == self.fts_columns.len()
+            && matched == remote.len()
+            && !self.flags_missing_from(reader)
+        {
             Ok(FtsCarry::Copy)
         } else {
             Ok(FtsCarry::Reanalyze)
         }
+    }
+
+    /// Whether `reader`'s flag index lacks flags the output's holds: the
+    /// reader keeps one of the output's boolean columns under another type,
+    /// so its flag index has no terms for the column and its rows gain them
+    /// only as they are converted on read. A column all null in the reader
+    /// holds no flag to lack.
+    fn flags_missing_from(&self, reader: &SuperfileReader) -> bool {
+        if !self.fts_columns.iter().any(|c| c.column == FLAGS_COLUMN) {
+            return false;
+        }
+        let held: HashMap<FieldId, &DataType> = reader
+            .schema()
+            .fields()
+            .iter()
+            .filter_map(|f| Some((field_id_of(f)?, f.data_type())))
+            .collect();
+        self.schema
+            .fields()
+            .iter()
+            .filter(|f| f.data_type() == &DataType::Boolean)
+            .filter_map(|f| held.get(&field_id_of(f)?))
+            .any(|held| !matches!(held, DataType::Boolean | DataType::Null))
     }
 
     /// Whether `other`, a column of an input file, is `own`.
@@ -2072,6 +2108,20 @@ struct PassFeed {
     holds_ids: bool,
     fts_here: Option<Vec<Option<usize>>>,
     doc: u32,
+    flags: FlagFeed,
+}
+
+/// How a re-analyzed merge feeds the flag index ([`FLAGS_COLUMN`]) the rows
+/// it writes: not at all (a merge that carries the postings, or a build
+/// without the index); from each whole row as it is written; or, for a row
+/// group written a range of columns at a time, by collecting each row's
+/// flags pass by pass from the group's first doc id on, to index once the
+/// group is written.
+#[derive(Clone, Copy)]
+enum FlagFeed {
+    None,
+    Rows,
+    Pass { first_doc: u32 },
 }
 
 /// The stats of a batch a merge writes: with the rows counted and the id
@@ -2117,6 +2167,12 @@ pub struct SuperfileBuilder {
     /// Running local doc-id counter, increments with every row in
     /// every `add_batch`.
     next_local_doc_id: u32,
+    /// What feeds the flag index, when the build has one.
+    flags: Option<Arc<FlagIndex>>,
+    /// Each row's true flags, collected pass by pass while a re-analyzed
+    /// merge writes a row group a range of columns at a time, and indexed
+    /// once the group's last pass is written ([`Self::index_pending_flags`]).
+    pending_flags: Vec<Vec<FieldId>>,
 }
 
 impl SuperfileBuilder {
@@ -2196,7 +2252,9 @@ impl SuperfileBuilder {
         //    schema-name-vs-vector collision).
         let mut seen_logical: HashSet<&str> = HashSet::new();
         for fc in &opts.fts_columns {
-            check_user_column_name(&fc.column)?;
+            if fc.column != FLAGS_COLUMN {
+                check_user_column_name(&fc.column)?;
+            }
             if !seen_logical.insert(fc.column.as_str()) {
                 return Err(BuildError::DuplicateLogicalName(fc.column.clone()));
             }
@@ -2239,6 +2297,7 @@ impl SuperfileBuilder {
             (Some(vb), None)
         };
 
+        let flags = FlagIndex::of(&opts);
         Ok(Self {
             opts,
             fts_col_idxs,
@@ -2250,6 +2309,8 @@ impl SuperfileBuilder {
             cell_posting_builder,
             prebuilt_multi_cell: None,
             next_local_doc_id: 0,
+            flags,
+            pending_flags: Vec::new(),
         })
     }
 
@@ -2306,11 +2367,17 @@ impl SuperfileBuilder {
         self.fts_col_idxs.clone()
     }
 
+    /// What feeds this build's flag index, for [`index_fts_rows`] on a lane
+    /// of its rows; `None` when it has none.
+    pub(crate) fn flag_index(&self) -> Option<Arc<FlagIndex>> {
+        self.flags.clone()
+    }
+
     /// Append `batch`'s rows to the body without indexing them: their
     /// postings arrive by another route, the lanes of a build fed as its
     /// rows arrived.
     pub(crate) fn add_rows_unindexed(&mut self, batch: &RecordBatch) -> Result<(), BuildError> {
-        self.add_batch_inner(batch, &[], &[], false)
+        self.add_batch_inner(batch, &[], &[], false, false)
     }
 
     /// Hand the finish the commit's frozen lanes and which piece of them
@@ -2349,7 +2416,7 @@ impl SuperfileBuilder {
     /// buffer for `opts.vector_columns[i]`, length
     /// `batch.num_rows() * vector_columns[i].dim`.
     pub fn add_batch(&mut self, batch: &RecordBatch, vectors: &[&[f32]]) -> Result<(), BuildError> {
-        self.add_batch_inner(batch, vectors, &[], true)
+        self.add_batch_inner(batch, vectors, &[], true, true)
     }
 
     /// [`add_batch`](Self::add_batch) where a row may have no vector:
@@ -2370,7 +2437,7 @@ impl SuperfileBuilder {
                 self.opts.vector_columns.len()
             )));
         }
-        self.add_batch_inner(batch, vectors, nulls, true)
+        self.add_batch_inner(batch, vectors, nulls, true, true)
     }
 
     /// [`add_batch`](Self::add_batch) body with the FTS feed selectable:
@@ -2378,12 +2445,15 @@ impl SuperfileBuilder {
     /// reader-merge path feeds prebuilt postings out of band and skips
     /// tokenization here, so a merge never re-tokenizes — and never
     /// silently under-indexes a column whose text isn't in the batch.
+    /// `flags` derives the flag index ([`FLAGS_COLUMN`]) from the batch's
+    /// boolean columns too; a feed that carried its postings leaves it.
     fn add_batch_inner(
         &mut self,
         batch: &RecordBatch,
         vectors: &[&[f32]],
         nulls: &[Option<&NullBuffer>],
         index_fts: bool,
+        flags: bool,
     ) -> Result<(), BuildError> {
         if !same_shape(&batch.schema(), &self.opts.schema) {
             return Err(BuildError::BatchSchemaMismatch {
@@ -2438,7 +2508,7 @@ impl SuperfileBuilder {
 
         // Route FTS columns. Pull each column's LargeStringArray once.
         if index_fts {
-            self.index_fts_batch(batch, n_rows)?;
+            self.index_fts_batch(batch, n_rows, flags)?;
         }
 
         // Route vectors.
@@ -2508,11 +2578,17 @@ impl SuperfileBuilder {
 
     /// Index FTS text columns from `batch` starting at `self.next_local_doc_id`.
     /// Null cells index as empty strings so doc_lengths stay aligned with Parquet.
-    fn index_fts_batch(&mut self, batch: &RecordBatch, n_rows: u32) -> Result<(), BuildError> {
+    fn index_fts_batch(
+        &mut self,
+        batch: &RecordBatch,
+        n_rows: u32,
+        flags: bool,
+    ) -> Result<(), BuildError> {
         index_fts_batch_at(
             &mut self.fts_builder,
             &self.opts,
             &self.fts_col_idxs,
+            self.flags.as_deref().filter(|_| flags),
             batch,
             n_rows,
             self.next_local_doc_id,
@@ -3324,7 +3400,9 @@ impl SuperfileBuilder {
         self.opts
             .fts_columns
             .iter()
-            .filter(|c| !c.stored)
+            // The flag index is derived from the rows' boolean columns, so a
+            // re-analysis rebuilds it like any stored column.
+            .filter(|c| !c.stored && c.column != FLAGS_COLUMN)
             .find(|c| {
                 let id = self.opts.field_id_of_column(&c.column);
                 held.iter().any(|other| match (id, other.field_id) {
@@ -3439,8 +3517,10 @@ impl SuperfileBuilder {
         if scope != CarryScope::Reanalyze {
             self.carry_fts_from_reader_scoped(reader, deleted_docs_bitmap.as_deref(), scope)?;
         }
-        // Re-analyze exactly what the carry left behind.
+        // Re-analyze exactly what the carry left behind: the flag index is
+        // index-only, so only a re-analysis that carries nothing derives it.
         let index_fts = scope != CarryScope::AllColumns;
+        let flags = scope == CarryScope::Reanalyze;
         // Every vector column the output needs, even with no rows to add.
         if vectors.len() != self.opts.vector_columns.len() {
             return Err(BuildError::VectorCountMismatch {
@@ -3478,7 +3558,7 @@ impl SuperfileBuilder {
             let null_refs: Vec<Option<&NullBuffer>> =
                 batch_nulls.iter().map(Option::as_ref).collect();
             stats.merge(&SuperfileStats::try_compute_from_record_batch(&batch)?);
-            self.add_batch_inner(&batch, &slices, &null_refs, index_fts)?;
+            self.add_batch_inner(&batch, &slices, &null_refs, index_fts, flags)?;
             first_row = end_row;
         }
         // Each batch took only its own rows' vectors; any left over belong
@@ -4016,6 +4096,7 @@ impl SuperfileBuilder {
             body.write_row_group(&passes, |pass, writer| {
                 self.copy_pass(source, &pass, writer, first_doc, out)
             })?;
+            self.index_pending_flags(first_doc, out.reanalyze)?;
             for &(i, _) in &segments {
                 if starts[i] + kept[i].len() <= group_end {
                     open[i] = None;
@@ -4079,7 +4160,32 @@ impl SuperfileBuilder {
             holds_ids: fields.start == 0,
             fts_here: (reanalyze && fts_here.iter().any(Option::is_some)).then_some(fts_here),
             doc: first_doc,
+            flags: match reanalyze && self.flags.is_some() {
+                true => FlagFeed::Pass { first_doc },
+                false => FlagFeed::None,
+            },
         }
+    }
+
+    /// Index the flags a re-analyzed merge collected over the passes of the
+    /// row group whose first doc id is `first_doc`, now that every pass is
+    /// written and the rows are counted.
+    fn index_pending_flags(&mut self, first_doc: u32, reanalyze: bool) -> Result<(), BuildError> {
+        let (true, Some(flags), Some(fb)) = (reanalyze, &self.flags, self.fts_builder.as_mut())
+        else {
+            return Ok(());
+        };
+        let rows = (self.next_local_doc_id - first_doc) as usize;
+        if self.pending_flags.len() > rows {
+            return Err(BuildError::Io(std::io::Error::other(format!(
+                "a row group's passes collected flags for {} rows, but it holds {rows}",
+                self.pending_flags.len()
+            ))));
+        }
+        self.pending_flags.resize(rows, Vec::new());
+        flags.index(fb, &self.pending_flags, first_doc)?;
+        self.pending_flags.clear();
+        Ok(())
     }
 
     /// Where a merge writing whole rows from the next doc id on sends them
@@ -4090,6 +4196,10 @@ impl SuperfileBuilder {
             holds_ids: true,
             fts_here: reanalyze.then(|| self.fts_col_idxs.clone()),
             doc: self.next_local_doc_id,
+            flags: match reanalyze {
+                true => FlagFeed::Rows,
+                false => FlagFeed::None,
+            },
         }
     }
 
@@ -4117,7 +4227,19 @@ impl SuperfileBuilder {
             self.next_local_doc_id += rows;
         }
         if let (Some(fts_here), Some(fb)) = (&feed.fts_here, self.fts_builder.as_mut()) {
-            index_fts_rows(fb, fts_here, batch, feed.doc)?;
+            let flags = match feed.flags {
+                FlagFeed::Rows => self.flags.as_deref(),
+                FlagFeed::None | FlagFeed::Pass { .. } => None,
+            };
+            index_fts_rows(fb, fts_here, flags, batch, feed.doc)?;
+        }
+        if let (FlagFeed::Pass { first_doc }, Some(flags)) = (feed.flags, &self.flags) {
+            let at = (feed.doc - first_doc) as usize;
+            let end = at + batch.num_rows();
+            if self.pending_flags.len() < end {
+                self.pending_flags.resize(end, Vec::new());
+            }
+            flags.collect(batch, &mut self.pending_flags[at..end]);
         }
         // The pass that counts the rows records them once for the columns no
         // pass carries.
@@ -4229,6 +4351,7 @@ impl SuperfileBuilder {
                 }
                 Ok(())
             })?;
+            self.index_pending_flags(first_doc, out.reanalyze)?;
         }
         Ok(())
     }
@@ -4872,10 +4995,13 @@ impl SuperfileBuilder {
             let (batch, fts_col_idxs) =
                 shaped_fts_columns(&batch, &self.opts.schema, &self.fts_col_idxs)?;
             let n_rows = u32::try_from(batch.num_rows()).map_err(|_| BuildError::BatchReadError)?;
+            // The flag index is index-only, so its postings were carried
+            // with the other index-only columns above.
             index_fts_batch_at(
                 &mut self.fts_builder,
                 &self.opts,
                 &fts_col_idxs,
+                None,
                 &batch,
                 n_rows,
                 self.next_local_doc_id,
@@ -5462,9 +5588,15 @@ fn fts_builder_for(opts: &BuilderOptions) -> Result<Option<FtsBuilder>, BuildErr
 pub(crate) fn index_fts_rows(
     fb: &mut FtsBuilder,
     fts_col_idxs: &[Option<usize>],
+    flags: Option<&FlagIndex>,
     batch: &RecordBatch,
     first_doc: u32,
 ) -> Result<(), BuildError> {
+    if let Some(flags) = flags {
+        let mut rows = vec![Vec::new(); batch.num_rows()];
+        flags.collect(batch, &mut rows);
+        flags.index(fb, &rows, first_doc)?;
+    }
     for (col_id, idx) in fts_col_idxs.iter().enumerate() {
         let Some(schema_idx) = *idx else {
             continue;
@@ -5495,6 +5627,7 @@ fn index_fts_batch_at(
     fts_builder: &mut Option<FtsBuilder>,
     opts: &BuilderOptions,
     fts_col_idxs: &[Option<usize>],
+    flags: Option<&FlagIndex>,
     batch: &RecordBatch,
     n_rows: u32,
     first_doc: u32,
@@ -5503,8 +5636,99 @@ fn index_fts_batch_at(
         return Ok(());
     };
     debug_assert_eq!(n_rows as usize, batch.num_rows());
-    index_fts_rows(fb, fts_col_idxs, batch, first_doc)?;
+    index_fts_rows(fb, fts_col_idxs, flags, batch, first_doc)?;
     index_omitted_as_null(fb, opts, fts_col_idxs, first_doc, n_rows)
+}
+
+/// The index-only full-text column a superfile keeps of its boolean
+/// columns. Each row is one document whose terms are the field ids of the
+/// boolean columns true in that row, so the rows where a column is true are
+/// the postings of its id: a filter on flags, and a count of it, is a
+/// combination of bitmaps, and the table's term index sends a lookup only to
+/// the superfiles where the flag is ever true. No batch carries it: the
+/// build derives it from the rows wherever it tokenizes them.
+pub(crate) const FLAGS_COLUMN: &str = "inf.flags";
+
+/// What feeds a build's flag index ([`FLAGS_COLUMN`]): where that column
+/// sits among the build's full-text columns, and each boolean column's
+/// field id by name.
+#[derive(Debug)]
+pub(crate) struct FlagIndex {
+    column: u32,
+    ids: HashMap<String, FieldId>,
+}
+
+impl FlagIndex {
+    /// The flag index `opts` builds; `None` when it builds none.
+    fn of(opts: &BuilderOptions) -> Option<Arc<Self>> {
+        let column = opts
+            .fts_columns
+            .iter()
+            .position(|c| c.column == FLAGS_COLUMN)?;
+        let ids = opts
+            .schema
+            .fields()
+            .iter()
+            .filter(|f| f.data_type() == &DataType::Boolean)
+            .filter_map(|f| Some((f.name().clone(), opts.field_id_of_column(f.name())?)))
+            .collect();
+        Some(Arc::new(Self {
+            column: u32::try_from(column).expect("a build has far fewer than 2^32 columns"),
+            ids,
+        }))
+    }
+
+    /// Add to `rows[i]` the id of each boolean column of `batch` true in its
+    /// row `i`. A batch may hold any of the build's columns, so a merge that
+    /// writes a row group a range of columns at a time collects each row's
+    /// flags over its passes.
+    fn collect(&self, batch: &RecordBatch, rows: &mut [Vec<FieldId>]) {
+        debug_assert!(rows.len() >= batch.num_rows());
+        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+            let Some(&id) = self.ids.get(field.name()) else {
+                continue;
+            };
+            let Some(values) = column.as_any().downcast_ref::<BooleanArray>() else {
+                continue;
+            };
+            if values.true_count() == 0 {
+                continue;
+            }
+            let trues = match values.nulls() {
+                Some(nulls) => values.values() & nulls.inner(),
+                None => values.values().clone(),
+            };
+            for row in trues.set_indices() {
+                rows[row].push(id);
+            }
+        }
+    }
+
+    /// Index `rows`, the flags of documents `first_doc..`, into `fb`: a row
+    /// with none is an empty document.
+    fn index(
+        &self,
+        fb: &mut FtsBuilder,
+        rows: &[Vec<FieldId>],
+        first_doc: u32,
+    ) -> Result<(), BuildError> {
+        let mut text = String::new();
+        for (doc, ids) in (first_doc..).zip(rows) {
+            if ids.is_empty() {
+                fb.add_null_doc(self.column, doc)?;
+                continue;
+            }
+            text.clear();
+            for id in ids {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&id.to_string());
+            }
+            fb.add_doc(self.column, doc, &text)?;
+        }
+        Ok(())
+    }
 }
 
 /// Record `n_rows` rows from `first_doc` on as empty documents of each
