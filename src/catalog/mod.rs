@@ -3130,7 +3130,10 @@ mod tests {
         catalog::manifest::CATALOG_PATH,
         memory::stop::{current as current_stop, stopping},
         runtime_metrics::{io::UriClass, op_stats::with_op_stats},
-        superfile::fts::{fuzzy_term::MAX_EXPANSIONS, tokenize::MAX_TOKEN_CHARS},
+        superfile::{
+            builder::PASS_FIELDS,
+            fts::{fuzzy_term::MAX_EXPANSIONS, tokenize::MAX_TOKEN_CHARS},
+        },
         supertable::{
             manifest::{
                 ScalarStatsAgg,
@@ -10400,11 +10403,16 @@ mod tests {
         check("compacted");
     }
 
-    /// A table's first boolean column, added after files without one were written, gives the
+    /// A table's first boolean columns, added after files without one were written, give the
     /// files written since a flag index the earlier ones lack: their merge derives it for every
-    /// row from the rows themselves, and a filter on the flag reads it.
+    /// row from the rows themselves, and filters on the flags read it. The table is wider than a
+    /// merge writes at once, so the merge writes each row group a range of columns at a time and
+    /// collects each row's flags across the ranges: flags in the first, a middle and the last
+    /// range all answer, alone and together.
     #[test]
-    fn a_merge_derives_the_flag_index_a_file_lacks() {
+    fn a_wide_merge_derives_the_flag_index_a_file_lacks() {
+        const FLAGS: usize = PASS_FIELDS * 2 + 22;
+        const ROWS: usize = 40;
         let dir = tempfile::tempdir().expect("tempdir");
         let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
         let plain = Arc::new(Schema::new(vec![Field::new(
@@ -10415,32 +10423,77 @@ mod tests {
         let table = conn
             .create_table("late", Arc::clone(&plain), IndexSpec::new())
             .expect("create");
-        let titles = RecordBatch::try_new(
+        let early = RecordBatch::try_new(
             Arc::clone(&plain),
-            vec![Arc::new(LargeStringArray::from(vec!["p", "q"]))],
+            vec![Arc::new(LargeStringArray::from(vec!["early0", "early1"]))],
         )
         .expect("batch");
-        table.append(&titles, None).expect("append without a flag");
+        table.append(&early, None).expect("append without a flag");
+        let name = |f: usize| format!("f{f:03}");
         table
             .apply_schema(
-                &SchemaPatch::new(vec![FieldPatch::named("a").with_type(DataType::Boolean)]),
+                &SchemaPatch::new(
+                    (0..FLAGS)
+                        .map(|f| FieldPatch::named(name(f)).with_type(DataType::Boolean))
+                        .collect(),
+                ),
                 None,
             )
-            .expect("add a flag");
-        let flagged = Arc::new(Schema::new(vec![
-            Field::new("title", DataType::LargeUtf8, false),
-            Field::new("a", DataType::Boolean, true),
-        ]));
-        let with_flag = RecordBatch::try_new(
-            Arc::clone(&flagged),
-            vec![
-                Arc::new(LargeStringArray::from(vec!["r", "s", "t"])),
-                Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
-            ],
-        )
-        .expect("batch");
-        table.append(&with_flag, None).expect("append with a flag");
-        assert_eq!(titles_of(&conn, "SELECT title FROM late WHERE a"), ["r"]);
+            .expect("add the flags");
+        // Row `r` holds flag `f` true when `(r + f) % 7 == 0`, NULL when `(r + f) % 11 == 0`,
+        // and false otherwise.
+        let value = |r: usize, f: usize| match ((r + f) % 7, (r + f) % 11) {
+            (0, _) => Some(true),
+            (_, 0) => None,
+            _ => Some(false),
+        };
+        let mut fields = vec![Field::new("title", DataType::LargeUtf8, false)];
+        fields.extend((0..FLAGS).map(|f| Field::new(name(f), DataType::Boolean, true)));
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(LargeStringArray::from(
+            (0..ROWS).map(|r| format!("row{r:02}")).collect::<Vec<_>>(),
+        ))];
+        columns.extend((0..FLAGS).map(|f| {
+            Arc::new(BooleanArray::from(
+                (0..ROWS).map(|r| value(r, f)).collect::<Vec<_>>(),
+            )) as ArrayRef
+        }));
+        let wide = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("batch");
+        table.append(&wide, None).expect("append with the flags");
+        let rows_where = |keep: &dyn Fn(usize) -> bool| -> Vec<String> {
+            (0..ROWS)
+                .filter(|&r| keep(r))
+                .map(|r| format!("row{r:02}"))
+                .collect()
+        };
+        let (first, middle, last) = (0, PASS_FIELDS + 3, FLAGS - 1);
+        let check = |stage: &str| {
+            for f in [first, middle, last] {
+                let sql = format!("SELECT title FROM late WHERE {}", name(f));
+                let want = rows_where(&|r| value(r, f) == Some(true));
+                assert_eq!(titles_of(&conn, &sql), want, "{stage}: {sql}");
+            }
+            let sql = format!(
+                "SELECT title FROM late WHERE {} OR {}",
+                name(first),
+                name(last)
+            );
+            let want =
+                rows_where(&|r| value(r, first) == Some(true) || value(r, last) == Some(true));
+            assert_eq!(titles_of(&conn, &sql), want, "{stage}: {sql}");
+            let sql = format!(
+                "SELECT title FROM late WHERE {} AND {}",
+                name(middle),
+                name(middle + 7)
+            );
+            let want = rows_where(&|r| value(r, middle) == Some(true));
+            assert_eq!(titles_of(&conn, &sql), want, "{stage}: {sql}");
+            let sql = format!("SELECT title FROM late WHERE {} IS NOT TRUE", name(last));
+            let mut want = vec!["early0".to_string(), "early1".to_string()];
+            want.extend(rows_where(&|r| value(r, last) != Some(true)));
+            want.sort();
+            assert_eq!(titles_of(&conn, &sql), want, "{stage}: {sql}");
+        };
+        check("appended");
         table
             .optimize(&OptimizeOptions::compact(CompactionSettings {
                 min_superfiles_for_merge: 2,
@@ -10457,11 +10510,7 @@ mod tests {
                 .all(|e| e.fts_summary.contains_key(&FieldId::FLAGS)),
             "the merged superfile holds the flag index"
         );
-        assert_eq!(titles_of(&conn, "SELECT title FROM late WHERE a"), ["r"]);
-        assert_eq!(
-            titles_of(&conn, "SELECT title FROM late WHERE a IS NOT TRUE"),
-            ["p", "q", "s", "t"]
-        );
+        check("compacted");
     }
 
     /// Distinct values one append of the past-the-limits fixture holds: a table past what a
