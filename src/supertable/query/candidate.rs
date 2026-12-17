@@ -508,6 +508,31 @@ impl CandidatePlan {
         out
     }
 
+    /// The values of a plan that admits rows holding every word of any one of them, all in one
+    /// column, with that column; `None` for any other plan.
+    pub(crate) fn values_of_one_column(&self) -> Option<(&str, Vec<&[String]>)> {
+        match self {
+            CandidatePlan::TermsAll { column, tokens, .. } => Some((column, vec![tokens])),
+            CandidatePlan::Or(children) => {
+                let mut children = children.iter().map(CandidatePlan::values_of_one_column);
+                let (column, mut values) = children.next()??;
+                for child in children {
+                    let (of, more) = child?;
+                    if of != column {
+                        return None;
+                    }
+                    values.extend(more);
+                }
+                Some((column, values))
+            }
+            CandidatePlan::And(_)
+            | CandidatePlan::TermsAny { .. }
+            | CandidatePlan::TermsLike { .. }
+            | CandidatePlan::Range { .. }
+            | CandidatePlan::Unbounded => None,
+        }
+    }
+
     /// Evaluate against one superfile's reader. `Ok(None)` means "no bound,
     /// scan all rows"; `Ok(Some(bitmap))` is the candidate `local_doc_id`
     /// superset (possibly empty). `TermsAll` is one `token_match(.., And)`;
