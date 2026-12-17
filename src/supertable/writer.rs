@@ -134,7 +134,10 @@ use crate::{
     storage::{StorageError, StorageProvider, hedged},
     superfile::{
         BuildError as SuperfileBuildError, FtsError, ReadError, SuperfileReader,
-        builder::{BuilderOptions, SuperfileBuilder, VectorConfig, index_fts_rows, project_to},
+        builder::{
+            BuilderOptions, FLAGS_COLUMN, FlagIndex, SuperfileBuilder, VectorConfig,
+            index_fts_rows, project_to,
+        },
         format::{
             CRC_BYTES,
             footer::read_kv_metadata,
@@ -4726,6 +4729,8 @@ struct LiveLanes {
     manifest: Arc<ManifestSnapshot>,
     /// Where each text column sits in a batch, for the lanes.
     col_idxs: Vec<Option<usize>>,
+    /// What feeds the flag index, which the lanes derive from each batch.
+    flags: Option<Arc<FlagIndex>>,
     /// `Some` between feeds; `None` while a feed holds the lanes.
     lanes: Option<Vec<LiveLane>>,
     /// The feed in flight, returning the lanes (or the first error).
@@ -4853,6 +4858,7 @@ impl LiveLanes {
         Ok(Self {
             manifest,
             col_idxs: template.fts_column_indexes(),
+            flags: template.flag_index(),
             lanes: Some(lanes),
             pending: None,
             rows_fed: 0,
@@ -4932,10 +4938,11 @@ impl LiveLanes {
         let batches = Arc::new(batches);
         let parent = Span::current();
         for (i, mut lane) in lanes.into_iter().enumerate() {
-            let (tx, stats, col_idxs, batches, parent) = (
+            let (tx, stats, col_idxs, flags, batches, parent) = (
                 tx.clone(),
                 stats.clone(),
                 Arc::clone(&col_idxs),
+                self.flags.clone(),
                 Arc::clone(&batches),
                 parent.clone(),
             );
@@ -4963,6 +4970,7 @@ impl LiveLanes {
                                 index_fts_rows(
                                     &mut lane.builder,
                                     &col_idxs,
+                                    flags.as_deref(),
                                     &batch.slice(start, end - start),
                                     first_doc,
                                 )?;
@@ -5756,8 +5764,19 @@ pub(crate) fn build_fts_summary(
     let Some(fts_reader) = reader.fts() else {
         return Ok(out);
     };
-    for fc in &manifest.fts_configs() {
-        let terms = fts_reader.iter_column_terms(&fc.column)?;
+    // The flag index is summarised like any declared column, so a filter on
+    // a flag no row of the file holds true skips the file.
+    let flags = fts_reader
+        .fts_columns_config()
+        .any(|c| c.name == FLAGS_COLUMN)
+        .then(|| FLAGS_COLUMN.to_string());
+    let columns = manifest
+        .fts_configs()
+        .into_iter()
+        .map(|config| config.column)
+        .chain(flags);
+    for column in columns {
+        let terms = fts_reader.iter_column_terms(&column)?;
         let n_terms_distinct = terms.len() as u32;
         let (min_term, max_term) = match (terms.first(), terms.last()) {
             (Some(min), Some(max)) => (min.clone(), max.clone()),
@@ -5783,12 +5802,12 @@ pub(crate) fn build_fts_summary(
         // unreadable length array fails the summary rather than recording
         // zeros there.
         let length_stats = fts_reader
-            .column_length_stats(&fc.column)?
+            .column_length_stats(&column)?
             .expect("column just registered in this superfile's FTS index");
         let baked_avgdl = fts_reader
-            .column_baked_avgdl(&fc.column)
+            .column_baked_avgdl(&column)
             .expect("column just registered in this superfile's FTS index");
-        let Some(id) = manifest.field_id(&fc.column) else {
+        let Some(id) = manifest.field_id(&column) else {
             continue;
         };
         out.insert(

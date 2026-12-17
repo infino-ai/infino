@@ -117,6 +117,7 @@ use crate::{
     superfile::{
         BuildError,
         bits::PackScratch,
+        builder::FLAGS_COLUMN,
         format::{
             self, KEY_SEPARATOR,
             checksum::{crc32c, crc32c_append},
@@ -2234,7 +2235,9 @@ impl FtsBuilder {
         if !validate_column_name(&name) {
             return Err(BuildError::ReservedSeparatorInColumnName(name));
         }
-        if name.starts_with(format::RESERVED_PREFIX) {
+        // The flag index is the engine's own column, named in the reserved
+        // namespace so that no user column can take its name.
+        if name.starts_with(format::RESERVED_PREFIX) && name != FLAGS_COLUMN {
             return Err(BuildError::ReservedPrefixInColumnName(name));
         }
         if self.columns.iter().any(|c| c.name == name) {
