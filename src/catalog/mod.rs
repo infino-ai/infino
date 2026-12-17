@@ -10292,8 +10292,11 @@ mod tests {
     /// A filter of boolean columns tested true (`a`, `a = true`, `a IS TRUE`, and `AND` / `OR`
     /// of them) is answered from the flag index, the rows where each column is true kept as
     /// the postings of its id: the scan applies it whole, so no row filter is left above it, and
-    /// it gives the rows the row filter would, NULLs included. A `NOT` of a flag stays a row
-    /// filter, which keeps no row where the flag is NULL. A compaction carries the index.
+    /// it gives the rows the row filter would, NULLs included. A `NOT` (or `IS FALSE`) of a flag
+    /// beside a positive conjunct is answered there too: exactly in a file whose statistics count
+    /// no NULL in the flag (the first), and in one that holds a NULL in it (the second, and the
+    /// compacted file) by checking the positive rows the flag is not true in, so a row where it
+    /// is NULL is not kept. A `NOT` alone stays a row filter. A compaction carries the index.
     #[test]
     fn flag_filters_are_answered_from_the_flag_index() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10344,11 +10347,16 @@ mod tests {
             ("a AND b", &["p"]),
             ("a OR b", &["p", "q", "r", "t"]),
             ("(a OR b) AND b", &["p", "r"]),
+            ("a AND NOT b", &["q"]),
+            ("a AND b IS FALSE", &["q"]),
+            ("(a OR b) AND NOT a", &["r"]),
+            ("b AND NOT a", &["r"]),
         ];
         let filtered: &[(&str, &[&str])] = &[
-            ("a AND NOT b", &["q"]),
+            ("a AND b = false", &["q"]),
             ("a IS NOT TRUE", &["r", "s", "u"]),
             ("NOT a", &["r", "s"]),
+            ("a IS FALSE", &["r", "s"]),
             ("a AND title = 'q'", &["q"]),
         ];
         let check = |stage: &str| {
@@ -10491,6 +10499,15 @@ mod tests {
             let mut want = vec!["early0".to_string(), "early1".to_string()];
             want.extend(rows_where(&|r| value(r, last) != Some(true)));
             want.sort();
+            assert_eq!(titles_of(&conn, &sql), want, "{stage}: {sql}");
+            // A NULL in the negated flag keeps the row out, as the row filter would.
+            let sql = format!(
+                "SELECT title FROM late WHERE {} AND NOT {}",
+                name(first),
+                name(last)
+            );
+            let want =
+                rows_where(&|r| value(r, first) == Some(true) && value(r, last) == Some(false));
             assert_eq!(titles_of(&conn, &sql), want, "{stage}: {sql}");
         };
         check("appended");
