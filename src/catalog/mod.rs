@@ -48,7 +48,6 @@ use dashmap::DashMap;
 use datafusion::{
     common::{
         SchemaError as DfSchemaError, TableReference,
-        runtime::SpawnedTask,
         tree_node::{TreeNode, TreeNodeRecursion},
     },
     error::DataFusionError,
@@ -164,7 +163,7 @@ use crate::{
         options::SupertableOptions,
         query::{
             covered_agg::prepare_aggregate_inputs,
-            exec::common::{collect_plan_metered, run_within_process_limit},
+            exec::common::{collect_plan_metered, run_within_process_limit, spawn_for_statement},
             sql::{KeptTables, NamedColumns, SessionTemplate, StatementPlans},
         },
         reader_cache::{DiskCacheConfig, DiskCacheError, DiskCacheStore},
@@ -1714,14 +1713,12 @@ impl Connection {
             }
             .instrument(detail_span!("sql.plan"))
             .in_current_span();
-            // A `SpawnedTask` aborts the task when dropped, so a cancel stops the file opens
-            // planning is making instead of leaving them to run on, detached. The task carries the
-            // query's collector, as the prune counts the superfiles it weighed into it.
-            let planning = op_stats::attached_to_future(op_stats.clone(), planning);
-            let (task_ctx, plan) = SpawnedTask::spawn(planning).await.map_err(|join| {
-                // A panic while planning is the engine's fault, never the query's.
-                InfinoError::Backend(format!("planning task failed: {join}"))
-            })??;
+            let (task_ctx, plan) = spawn_for_statement(op_stats.clone(), planning)
+                .await
+                .map_err(|join| {
+                    // A panic while planning is the engine's fault, never the query's.
+                    InfinoError::Backend(format!("planning task failed: {join}"))
+                })??;
             // The shared meter-collect-harvest step: the root wrapper
             // meters the whole plan (aggregation, sort and join work sits
             // above the scan and is this query's CPU too), the scan
@@ -3063,12 +3060,14 @@ mod tests {
     use futures::executor::block_on;
     use proptest::prelude::*;
     use serde_json::{Map, Value, json};
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::{
         Analyzer, Bm25FieldsOptions, Bm25SearchOptions, BoolMode, CompactionSettings, Consistency,
         FieldClause, FieldPatch, Metric, OptimizeOptions, SchemaPatch, Stemmer, Stopwords,
         catalog::manifest::CATALOG_PATH,
+        memory::stop::{current as current_stop, stopping},
         runtime_metrics::{io::UriClass, op_stats::with_op_stats},
         superfile::fts::{fuzzy_term::MAX_EXPANSIONS, tokenize::MAX_TOKEN_CHARS},
         supertable::{
@@ -3080,7 +3079,7 @@ mod tests {
             },
             options::default_id_column,
             query::{
-                provider::TABLE_NAME,
+                provider::{TABLE_NAME, derive_stops},
                 sql::{
                     STATEMENT_PLAN_MAX_BYTES, sql_session_context, statement_bytes,
                     value_count_schema,
@@ -14414,6 +14413,75 @@ storage:
             "SHOW TABLES",
         ] {
             assert_eq!(named(sql), None, "{sql}");
+        }
+    }
+
+    /// The task a statement plans on carries the statement's stop, so the scan opens planning
+    /// starts end with the statement when it is refused or cancelled.
+    #[tokio::test]
+    async fn planning_carries_the_statements_stop() {
+        let stop = CancellationToken::new();
+        let seen = stopping(Some(stop.clone()), async {
+            spawn_for_statement(None, async { current_stop() })
+                .await
+                .expect("planned")
+        })
+        .await
+        .expect("the planning task carries the statement's stop");
+        assert!(!seen.is_cancelled(), "running, not stopped");
+        stop.cancel();
+        assert!(seen.is_cancelled(), "the statement's own stop");
+    }
+
+    /// Every scan footer a statement derives runs with the statement's stop: a query through a
+    /// connection or through a table's own reader, and the predicate resolve of a DELETE, alone
+    /// and inside the delete (an UPDATE resolves the same way). A task between the statement and
+    /// its scan opens that did not carry the stop would leave those derives running on after a
+    /// refusal.
+    #[test]
+    fn every_scan_footer_a_statement_derives_carries_its_stop() {
+        // On disk: a delete needs durable storage.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        for name in ["by_connection", "by_reader", "by_resolve", "by_delete"] {
+            create_fares(&conn, name);
+            let table = conn.open_table(name).expect("open");
+            let reader = table.local_handle().reader().expect("reader");
+            let superfiles: Vec<_> = reader
+                .manifest()
+                .get_all_superfiles()
+                .iter()
+                .map(|entry| entry.superfile_id)
+                .collect();
+            derive_stops::watch(superfiles.iter().copied());
+            match name {
+                "by_reader" => {
+                    reader
+                        .query_sql("SELECT title FROM supertable WHERE fare > 1.0")
+                        .expect("reader sql");
+                }
+                "by_resolve" => {
+                    reader
+                        .scan_ids_matching(col("fare").gt(lit(1.0)))
+                        .expect("resolve");
+                }
+                "by_delete" => {
+                    table.delete(col("fare").gt(lit(1.0))).expect("delete");
+                }
+                _ => {
+                    conn.query_sql(&format!("SELECT title FROM {name} WHERE fare > 1.0"))
+                        .expect("sql");
+                }
+            }
+            let (with_stop, without) = derive_stops::of(&superfiles);
+            assert!(
+                with_stop + without > 0,
+                "{name}: the statement derives its files' scan footers"
+            );
+            assert_eq!(
+                without, 0,
+                "{name}: every derive carries the statement's stop"
+            );
         }
     }
 }
