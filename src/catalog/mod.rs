@@ -7148,6 +7148,12 @@ mod tests {
     /// when no floor names candidates: their postings, located by the term index, with the length
     /// array beside them. The array read after the postings is a second.
     const RANKED_TERMS_MOST_ROUNDS: usize = 1;
+    /// Rows of the ranked-rows test that hold `error` a number of times of their own.
+    const RANKED_DISTINCT_ROWS: usize = 20;
+    /// Most rounds of superfile reads a SQL search for rows takes on the merged file: the
+    /// term's postings, the doc-id map's pages for the hits, then their rows. The hits' ids
+    /// read before their rows are a fourth.
+    const RANKED_ROWS_MOST_ROUNDS: usize = 3;
     /// Rows of the phrase-count round test: enough that its phrase's words take the long form,
     /// whose positions lie apart from their postings.
     const PHRASE_ROUNDS_ROWS: usize = 30_000;
@@ -7587,6 +7593,95 @@ mod tests {
         assert_eq!(got, expected);
         assert!(
             (1..=PHRASE_ROUNDS_MOST).contains(&rounds),
+            "the file's reads took {rounds} rounds"
+        );
+    }
+
+    /// A SQL search for rows, not `_id`, on a merged file whose ids are stored reads no id
+    /// before its rows: hits of distinct scores need no `_id` to order them.
+    #[test]
+    fn a_ranked_search_for_rows_reads_no_ids_before_them() {
+        // RANKED_ROUNDS_APPENDS appends of RANKED_ROUNDS_ROWS rows merged into one reordered file;
+        // rows 0 to RANKED_DISTINCT_ROWS - 1 hold `error` once more each than the one before, so
+        // the best RANKED_ROUNDS_HITS hits of `error` score apart. Searched cold for `svc` and
+        // `body`:
+        //  - the rows hold `error` and equal a warm connection's, best first;
+        //  - the file's reads take at most RANKED_ROWS_MOST_ROUNDS rounds.
+        // This test pins the search resolving no `_id` for hits it orders without one.
+        let (conn, dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("svc", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs_ranked",
+                Arc::clone(&schema),
+                IndexSpec::new().fts("body"),
+            )
+            .expect("create");
+        let all: Vec<usize> = (0..RANKED_ROUNDS_ROWS).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(LargeStringArray::from(
+                    all.iter()
+                        .map(|&r| format!("svc{}", r % 7))
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    all.iter()
+                        .map(|&r| match r < RANKED_DISTINCT_ROWS {
+                            true => format!("{}s{r}", "error ".repeat(r + 1)),
+                            false if r % 3 == 0 => format!("error s{r}"),
+                            false => format!("ok s{r}"),
+                        })
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        let part = RANKED_ROUNDS_ROWS / RANKED_ROUNDS_APPENDS;
+        for at in 0..RANKED_ROUNDS_APPENDS {
+            table
+                .append(&batch.slice(at * part, part), None)
+                .expect("append");
+        }
+        table
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        drop(table);
+        drop(conn);
+        let sql = format!(
+            "SELECT svc, body FROM bm25_search('logs_ranked', 'body', 'error', \
+             {RANKED_ROUNDS_HITS})"
+        );
+        let bodies = |batches: &[RecordBatch]| -> Vec<String> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let body = batch.column(1).as_string::<i64>();
+                    (0..batch.num_rows())
+                        .map(|i| body.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let (batches, rounds) = ranked_rounds_of(&dir, &sql);
+        let warm = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        warm.open_table("logs_ranked").expect("open");
+        let expected = bodies(&warm.query_sql(&sql).expect("sql"));
+        assert_eq!(expected.len(), RANKED_ROUNDS_HITS);
+        assert!(
+            expected.iter().all(|body| body.starts_with("error ")),
+            "{expected:?}"
+        );
+        assert_eq!(bodies(&batches), expected);
+        assert!(
+            (1..=RANKED_ROWS_MOST_ROUNDS).contains(&rounds),
             "the file's reads took {rounds} rounds"
         );
     }

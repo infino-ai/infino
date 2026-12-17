@@ -581,7 +581,8 @@ impl RankedCall<'_> {
                         want,
                         Bm25SearchOptions::new()
                             .with_mode(*mode)
-                            .reading_rows(self.reads_rows()),
+                            .reading_rows(self.reads_rows())
+                            .resolving_ids_after(),
                         scope,
                     )
                     .await
@@ -619,7 +620,8 @@ impl RankedCall<'_> {
                     want,
                     Bm25SearchOptions::new()
                         .with_mode(mode)
-                        .reading_rows(self.reads_rows()),
+                        .reading_rows(self.reads_rows())
+                        .resolving_ids_after(),
                     scope,
                     Arc::clone(&check),
                 )

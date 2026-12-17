@@ -1735,6 +1735,7 @@ impl SupertableReader {
             bm25: bm25_params,
             score_tolerance,
             rows_after,
+            ties_only_ids,
         } = opts;
         if let Some(p) = bm25_params {
             Self::validate_bm25_params(p)?;
@@ -1847,6 +1848,7 @@ impl SupertableReader {
             check,
             exact_count,
             rows_after,
+            ties_only_ids,
         )
         .await
     }
@@ -2061,6 +2063,7 @@ impl SupertableReader {
         check: Option<Arc<RowCheck>>,
         exact_count: bool,
         rows_after: bool,
+        ties_only_ids: bool,
     ) -> Result<(Vec<SuperfileHit>, u64), QueryError> {
         let ScoredClauses {
             musts,
@@ -3527,7 +3530,7 @@ impl SupertableReader {
         }
         let mut per_unit = per_unit;
         per_unit.extend(settled_before);
-        let hits = select_top_k_stable(self, per_unit, k, &id_mins).await?;
+        let hits = select_top_k_stable(self, per_unit, k, &id_mins, !ties_only_ids).await?;
         // Noted for the way the policy chose, whether or not the merge
         // then ran: a shape it declines every time is thereby measured as
         // the cost of asking, and the class settles on not asking. A merge
@@ -3797,7 +3800,7 @@ impl SupertableReader {
         // parameters they declared.
         let (hits, _) = self
             .bm25_search_clauses(
-                column, clauses, kept, k, None, 0.0, None, None, false, rows_after,
+                column, clauses, kept, k, None, 0.0, None, None, false, rows_after, false,
             )
             .await?;
         Ok(hits)
@@ -5599,6 +5602,7 @@ pub(crate) async fn select_top_k_stable(
     per_unit: Vec<Vec<SuperfileHit>>,
     k: usize,
     id_mins: &HashMap<SuperfileUri, i128>,
+    every_id: bool,
 ) -> Result<Vec<SuperfileHit>, QueryError> {
     let mut cands: Vec<SuperfileHit> = per_unit.into_iter().flatten().collect();
     // Narrow to the top-k *by score plus its boundary ties* before touching
@@ -5615,33 +5619,40 @@ pub(crate) async fn select_top_k_stable(
         cands.retain(|c| c.score >= kth_score);
         cands = narrow_ties_by_id(tr, cands, k, kth_score, id_mins).await?;
     }
-    dispatch::attach_stable_ids_to_hits(tr, &mut cands).await?;
-    // Total order: score desc, then stable `_id` asc — deterministic and
-    // invariant across compaction (unlike physical superfile/offset keys).
-    // Hits from a single unit already arrive by descending score, so only
-    // the runs of tied scores need reordering by `_id`; anything else is
-    // sorted whole. `total_cmp` orders a never-NaN score as `partial_cmp`
-    // does, with an integer compare.
-    let by_score_desc = cands.windows(2).all(|w| w[0].score >= w[1].score);
-    match by_score_desc {
-        true => {
-            let mut i = 0;
-            while i < cands.len() {
-                let mut j = i + 1;
-                while j < cands.len() && cands[j].score == cands[i].score {
-                    j += 1;
-                }
-                if j - i > 1 {
-                    cands[i..j].sort_unstable_by_key(|c| c.stable_id);
-                }
-                i = j;
+    // By score, descending: `total_cmp` orders a never-NaN score as `partial_cmp` does. The
+    // sort is stable, so hits of one score keep their order until their `_id`s order them.
+    cands.sort_by(|a, b| b.score.total_cmp(&a.score));
+    if every_id {
+        dispatch::attach_stable_ids_to_hits(tr, &mut cands).await?;
+    } else {
+        // Only the hits tied with another need an `_id`: the order among them is by it.
+        let tied: Vec<usize> = (0..cands.len())
+            .filter(|&i| {
+                (i > 0 && cands[i - 1].score == cands[i].score)
+                    || (i + 1 < cands.len() && cands[i + 1].score == cands[i].score)
+            })
+            .collect();
+        if !tied.is_empty() {
+            let mut stamped: Vec<SuperfileHit> = tied.iter().map(|&i| cands[i]).collect();
+            dispatch::attach_stable_ids_to_hits(tr, &mut stamped).await?;
+            for (&i, hit) in tied.iter().zip(stamped) {
+                cands[i] = hit;
             }
         }
-        false => cands.sort_unstable_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then(a.stable_id.cmp(&b.stable_id))
-        }),
+    }
+    // Total order: score desc, then stable `_id` asc — deterministic and
+    // invariant across compaction (unlike physical superfile/offset keys).
+    // Only the runs of tied scores need reordering by `_id`.
+    let mut i = 0;
+    while i < cands.len() {
+        let mut j = i + 1;
+        while j < cands.len() && cands[j].score == cands[i].score {
+            j += 1;
+        }
+        if j - i > 1 {
+            cands[i..j].sort_unstable_by_key(|c| c.stable_id);
+        }
+        i = j;
     }
     cands.truncate(k);
     Ok(cands)

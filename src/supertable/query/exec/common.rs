@@ -53,7 +53,11 @@ use datafusion::{
     physical_plan::{ExecutionPlan, collect},
     scalar::ScalarValue,
 };
-use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream};
+use futures::{
+    FutureExt, StreamExt, TryStreamExt,
+    future::{BoxFuture, try_join},
+    stream,
+};
 use object_store::{ObjectStore, path::Path as ObjPath};
 use parquet::{
     arrow::{
@@ -1243,14 +1247,25 @@ pub(crate) async fn resolve_hits(
             .copied()
             .filter(|name| *name != id_column)
             .collect();
-        let other_batch = resolve_columns(reader, hits, &other).await?;
-        let id_batch = resolve_ids_arithmetic(reader, hits).ok_or_else(|| {
-            QueryError::Internal(
-                "resolve_hits: hit set missing stable _id and span arithmetic \
-                 (cell-packed hits must carry stable_id from the search wave)"
-                    .into(),
-            )
-        })??;
+        // A hit whose `_id` neither the search stamped nor span arithmetic gives (a file whose
+        // ids are stored) has it read beside the other columns, not before them.
+        let (other_batch, id_batch) = match resolve_ids_arithmetic(reader, hits) {
+            Some(ids) => (resolve_columns(reader, hits, &other).await?, ids?),
+            None => {
+                let mut stamped = hits.to_vec();
+                let (other_batch, ()) = try_join(
+                    resolve_columns(reader, hits, &other),
+                    stamp_stable_ids(reader, &mut stamped),
+                )
+                .await?;
+                let ids = resolve_ids_arithmetic(reader, &stamped).ok_or_else(|| {
+                    QueryError::Internal(
+                        "resolve_hits: a hit is missing its stable _id after stamping".into(),
+                    )
+                })??;
+                (other_batch, ids)
+            }
+        };
         let mut fields = vec![id_batch.schema().field(0).as_ref().clone()];
         fields.extend(
             other_batch
