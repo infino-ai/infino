@@ -11568,6 +11568,21 @@ fn estimate_split_resident_bytes(physical_rows: u64, dim: u32) -> u64 {
         .saturating_mul(SPLIT_RESIDENT_BYTES_PER_ROW_DIM)
 }
 
+/// Report a cell the split pass leaves over cap because the connection
+/// budget refused even its lone split. The split is not run unreserved: its
+/// resident estimate can be many times the process memory (a cell of
+/// millions of rows), and running it anyway is how the process gets killed.
+/// The cell stays whole and queries still read it; the next optimize tries
+/// again, against whatever budget is free then.
+fn refuse_unreserved_split(cell: u32, physical_rows: u64, dim: u32) {
+    warn!(
+        cell,
+        rows = physical_rows,
+        estimated_mb = estimate_split_resident_bytes(physical_rows, dim) / (1024 * 1024),
+        "cell split: memory budget refused this cell's split; it stays over cap this optimize"
+    );
+}
+
 /// Pick the next split batch from the live physical counts: largest
 /// candidates first, packing smaller cells into whatever remains of the byte
 /// budget (an oversized candidate is skipped, not a stopper). The first
@@ -12590,8 +12605,8 @@ pub(in crate::supertable) async fn split_repack_bulk(
         }
         // Same refuse-and-shrink gate as the batched loop: reserve the wave
         // against the connection budget; on denial shrink to the largest
-        // cell alone (which proceeds unreserved — parity with the batched
-        // path's single-split fallback), re-queueing the rest.
+        // cell alone, re-queueing the rest. A lone cell the budget still
+        // denies is not split this pass (parity with the batched loop).
         let wave_reservation: Option<Reservation> = match inner
             .options
             .connection_memory_budget
@@ -12619,12 +12634,12 @@ pub(in crate::supertable) async fn split_repack_bulk(
             }
             Err(_) => None,
         };
-        if wave_reservation.is_none() {
-            debug!(
-                cell = wave_cells[0],
-                "repack: budget denied; single-cell wave proceeds unreserved"
-            );
-        }
+        let Some(_wave_reservation) = wave_reservation else {
+            let cell = wave_cells[0];
+            refuse_unreserved_split(cell, cell_bytes.get(&cell).copied().unwrap_or(0), dim);
+            noop_cells.push(cell);
+            continue;
+        };
 
         wave += 1;
         let jobs = live_split_extraction_jobs(&wave_cells, parents_by_cell, superseded_map);
@@ -13193,11 +13208,11 @@ pub(in crate::supertable) async fn split_overflow_cells(
             .sum();
         // Reserve the window against the connection budget — the same
         // refuse-only gate compaction's merge uses. On denial, shrink to a
-        // single cell; a single split proceeds unreserved (the pre-batch
-        // path never reserved, and failing the pass here would regress it).
+        // single cell; a single cell the budget still denies is not split
+        // this pass (left over cap, warned, retried by the next optimize):
+        // splitting it unreserved can need many times the process memory.
         // Fail closed on narrow targets: an estimate that doesn't fit usize
-        // reserves usize::MAX, which is always denied and takes the shrink
-        // path below instead of silently under-reserving.
+        // reserves usize::MAX, which is always denied.
         let reservation: Option<Reservation> = match inner
             .options
             .connection_memory_budget
@@ -13220,12 +13235,12 @@ pub(in crate::supertable) async fn split_overflow_cells(
                 }
             }
         };
-        if reservation.is_none() {
-            debug!(
-                cell = batch[0],
-                "cell split: budget denied; single split proceeds unreserved"
-            );
-        }
+        let Some(reservation) = reservation else {
+            let cell = batch[0];
+            refuse_unreserved_split(cell, cell_counts.get(&cell).copied().unwrap_or(0), dim);
+            unsplittable.insert(cell);
+            continue;
+        };
         // Freshest snapshot per batch — batch N+1 must see batch N's
         // commit; the incrementally-maintained parents index shares this
         // lineage.
