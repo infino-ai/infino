@@ -7142,6 +7142,12 @@ mod tests {
     /// term's dictionary, its postings with the id directory beside them, then the hits' id
     /// blocks. The directory read after the postings is a fourth.
     const RANKED_IDS_MOST_ROUNDS: usize = 3;
+    /// Rows the three-term ranked search of the round tests matches: one per term.
+    const RANKED_TERMS_HITS: usize = 3;
+    /// Most rounds of superfile reads a ranked search of rare terms takes on the appended file
+    /// when no floor names candidates: their postings, located by the term index, with the length
+    /// array beside them. The array read after the postings is a second.
+    const RANKED_TERMS_MOST_ROUNDS: usize = 1;
 
     /// A table `logs_ranked` in a fresh directory of RANKED_ROUNDS_ROWS rows, `body` full-text
     /// with `error` on every third row and a distinct word on each, and `svc` a plain column:
@@ -7293,6 +7299,44 @@ mod tests {
         assert_eq!(ids(&batches), expected);
         assert!(
             (1..=RANKED_IDS_MOST_ROUNDS).contains(&rounds),
+            "the file's reads took {rounds} rounds"
+        );
+    }
+
+    /// A ranked search of several terms that starts with no floor to name candidates by reads the
+    /// file's length array beside its postings, not after them.
+    #[test]
+    fn a_ranked_search_with_no_floor_yet_reads_the_norms_beside_its_postings() {
+        // One appended file of RANKED_ROUNDS_ROWS rows, searched cold for three terms each in one
+        // row, fewer than the hits asked for, so no floor is ever published:
+        //  - the three rows' `_id`s, equal to a warm connection's;
+        //  - the file's reads take at most RANKED_TERMS_MOST_ROUNDS rounds.
+        // This test pins the length array's read beside the postings when candidate norms cannot
+        // apply.
+        let dir = ranked_rounds_table(false);
+        let sql = format!(
+            "SELECT _id FROM bm25_search('logs_ranked', 'body', 's3 s5 s7', {RANKED_ROUNDS_HITS}, \
+             'or') ORDER BY _id"
+        );
+        let ids = |batches: &[RecordBatch]| -> Vec<i128> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let ids = batch.column(0).as_primitive::<Decimal128Type>();
+                    (0..batch.num_rows())
+                        .map(|i| ids.value(i))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let (batches, rounds) = ranked_rounds_of(&dir, &sql);
+        let warm = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        warm.open_table("logs_ranked").expect("open");
+        let expected = ids(&warm.query_sql(&sql).expect("sql"));
+        assert_eq!(expected.len(), RANKED_TERMS_HITS);
+        assert_eq!(ids(&batches), expected);
+        assert!(
+            (1..=RANKED_TERMS_MOST_ROUNDS).contains(&rounds),
             "the file's reads took {rounds} rounds"
         );
     }

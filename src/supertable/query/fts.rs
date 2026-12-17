@@ -2632,7 +2632,11 @@ impl SupertableReader {
                             (bare, phrases)
                         })
                     });
-                let candidate_cheap = candidate_terms.is_some();
+                // Candidate norms need a finite floor to name the candidates (see
+                // `candidate_norms`). A unit starting before any has been published, as every
+                // file of the first wave does, would read the whole length array anyway, after
+                // its postings: it reads the array beside them instead.
+                let candidate_cheap = candidate_terms.is_some() && shared.floor().is_finite();
                 let prewarm = async {
                     if r.parquet_bytes().is_some() {
                         return;
