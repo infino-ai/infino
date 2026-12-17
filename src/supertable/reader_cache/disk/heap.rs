@@ -30,7 +30,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak,
         atomic::{AtomicU64, Ordering},
-        mpsc::{SyncSender, sync_channel},
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -40,7 +40,9 @@ use tokio::sync::Notify;
 use tracing::debug;
 
 use crate::{
-    memory::{process_limit, recent_anon_rss_bytes, recent_anon_rss_reading},
+    memory::{
+        give_back_freed_memory, process_limit, recent_anon_rss_bytes, recent_anon_rss_reading,
+    },
     runtime_metrics::rss::total_memory_bytes,
     superfile::SuperfileReader,
     supertable::{
@@ -94,6 +96,14 @@ fn map_share(budget: u64) -> u64 {
 /// a burst of statements cannot pile up memory that is gone from the cache but not yet freed.
 const FREE_QUEUE_BATCHES: usize = 2;
 
+/// How long after it frees a batch the freeing thread calls `give_back` (see [`FreeQueue`]).
+/// Batches freed in that time share the call.
+const GIVE_BACK_AFTER: Duration = Duration::from_millis(100);
+
+/// The least time between two calls of `give_back`, as long as mimalloc itself keeps freed pages: a
+/// purge takes pages that running queries would use again.
+const GIVE_BACK_EVERY: Duration = Duration::from_secs(1);
+
 /// The freeing thread's name, as a stack dump shows it.
 const FREE_THREAD_NAME: &str = "infino-cache-free";
 
@@ -103,12 +113,16 @@ const FREE_THREAD_NAME: &str = "infino-cache-free";
 struct FreeQueue {
     /// The thread's end of the queue, started on first use; `None` if the thread could not start.
     sender: OnceLock<Option<SyncSender<Box<dyn Any + Send>>>>,
+    /// Called after batches are freed. The process's own queue gives the memory back to the OS,
+    /// only while the process is short of it ([`give_back_if_short`]).
+    give_back: fn(),
 }
 
 impl FreeQueue {
-    const fn new() -> Self {
+    const fn new(give_back: fn()) -> Self {
         Self {
             sender: OnceLock::new(),
+            give_back,
         }
     }
 
@@ -120,10 +134,11 @@ impl FreeQueue {
             return;
         }
         let sender = self.sender.get_or_init(|| {
-            let (sender, batches) = sync_channel::<Box<dyn Any + Send>>(FREE_QUEUE_BATCHES);
+            let (sender, batches) = sync_channel(FREE_QUEUE_BATCHES);
+            let give_back = self.give_back;
             thread::Builder::new()
                 .name(FREE_THREAD_NAME.into())
-                .spawn(move || batches.iter().for_each(drop))
+                .spawn(move || free_batches(&batches, GIVE_BACK_AFTER, give_back))
                 .ok()
                 .map(|_| sender)
         });
@@ -135,11 +150,40 @@ impl FreeQueue {
 }
 
 /// The process's freeing thread.
-static FREE: FreeQueue = FreeQueue::new();
+static FREE: FreeQueue = FreeQueue::new(|| give_back_if_short(&PROCESS, give_back_freed_memory));
 
-/// Free `released` on the process's freeing thread (see [`FreeQueue::free`]).
-pub(crate) fn free_elsewhere<T: Any + Send>(released: Vec<T>) {
-    FREE.free(released);
+/// Free each batch as it comes, and call `give_back` `after` that, once for all the batches freed
+/// by then, and no sooner than [`GIVE_BACK_EVERY`] after the last call. Runs for as
+/// long as the queue has a sender, which for the process's own is until it exits.
+fn free_batches(batches: &Receiver<Box<dyn Any + Send>>, after: Duration, give_back: impl Fn()) {
+    let mut next = Instant::now();
+    while let Ok(batch) = batches.recv() {
+        drop(batch);
+        let due = next.max(Instant::now() + after);
+        // Past `due` no batch is taken, even one already waiting, or a steady stream of them would
+        // put the call off for good.
+        while let Some(left) = due.checked_duration_since(Instant::now())
+            && let Ok(batch) = batches.recv_timeout(left)
+        {
+            drop(batch);
+        }
+        give_back();
+        next = Instant::now() + GIVE_BACK_EVERY;
+    }
+}
+
+/// Call `give_back` if the process is short of memory.
+fn give_back_if_short(budget: &HeapBudget, give_back: impl FnOnce()) {
+    if budget.short_of_memory() {
+        give_back();
+    }
+}
+
+test_visible! {
+    /// Free `released` on the process's freeing thread (see [`FreeQueue::free`]).
+    fn free_elsewhere<T: Any + Send>(released: Vec<T>) {
+        FREE.free(released);
+    }
 }
 
 /// The process's budget. Each test builds its own, so tests never share a total.
@@ -1093,11 +1137,13 @@ impl DiskCacheStore {
 #[cfg(test)]
 mod tests {
     use std::{
+        any::Any,
+        cell::RefCell,
         fs, mem,
         sync::{
             Arc, Barrier, Mutex, Weak,
-            atomic::{AtomicU64, Ordering},
-            mpsc::{Receiver, Sender, channel},
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+            mpsc::{Receiver, Sender, channel, sync_channel},
         },
         thread,
         time::{Duration, Instant},
@@ -1117,9 +1163,9 @@ mod tests {
             reader_cache::disk::{
                 DiskCacheStore, EntryAccounting, Residency,
                 heap::{
-                    CachedSessions, FREE_THREAD_NAME, FUTILE_MAP_WALK_BACKOFF, FreeQueue,
-                    HeapBudget, HeapReservation, RunCharge, UNHELD_FLOOR_DIVISOR,
-                    leaves_too_little_room,
+                    CachedSessions, FREE_QUEUE_BATCHES, FREE_THREAD_NAME, FUTILE_MAP_WALK_BACKOFF,
+                    FreeQueue, HeapBudget, HeapReservation, RunCharge, UNHELD_FLOOR_DIVISOR,
+                    free_batches, give_back_if_short, leaves_too_little_room,
                 },
                 sources,
                 test_support::*,
@@ -1772,7 +1818,7 @@ mod tests {
         //  - the drop then runs on the freeing thread.
         // This test pins that no query waits for freeing what the cache let go. Its own queue, so
         // other tests' batches cannot fill it and make the caller free this one.
-        static QUEUE: FreeQueue = FreeQueue::new();
+        static QUEUE: FreeQueue = FreeQueue::new(|| {});
         let (go, wait) = channel();
         let (ran_on, report) = channel();
         QUEUE.free(vec![Freed { go: wait, ran_on }]);
@@ -1783,6 +1829,98 @@ mod tests {
         go.send(()).expect("let it go");
         let name = report.recv_timeout(FREE_DEADLINE).expect("dropped");
         assert_eq!(name.as_deref(), Some(FREE_THREAD_NAME));
+    }
+
+    #[test]
+    fn batches_freed_together_are_given_back_once() {
+        // Two batches waiting, and no sender left, so the loop ends once it has freed both. The
+        // wait is far longer than the test, so a paused thread cannot split them.
+        const NEVER_DUE: Duration = Duration::from_secs(3600);
+        // This test pins that a burst of releases is given back once, after all of it is freed.
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let freed = Arc::new(AtomicUsize::new(0));
+        let (sender, batches) = sync_channel::<Box<dyn Any + Send>>(FREE_QUEUE_BATCHES);
+        for _ in 0..FREE_QUEUE_BATCHES {
+            sender
+                .send(Box::new(Counted(Arc::clone(&freed))))
+                .expect("room in the queue");
+        }
+        drop(sender);
+        let given_back = RefCell::new(Vec::new());
+        free_batches(&batches, NEVER_DUE, || {
+            given_back.borrow_mut().push(freed.load(Ordering::Acquire));
+        });
+        assert_eq!(*given_back.borrow(), [FREE_QUEUE_BATCHES], "once, for both");
+    }
+
+    #[test]
+    fn giving_back_waits_for_more_batches_and_keeps_its_pace() {
+        // One batch freed, and another once the first is given back.
+        //  - the first is given back no sooner than 100 ms after it is freed;
+        //  - the second no sooner than 1 s after that.
+        // This test pins how often the allocator is purged. Only least times are checked, so a
+        // paused thread cannot fail it.
+        const LEAST_WAIT: Duration = Duration::from_millis(100);
+        const LEAST_GAP: Duration = Duration::from_secs(1);
+        static GIVEN_BACK: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+        static QUEUE: FreeQueue =
+            FreeQueue::new(|| GIVEN_BACK.lock().expect("times").push(Instant::now()));
+        let free_one = |calls: usize| {
+            let queued = Instant::now();
+            QUEUE.free(vec![0u8]);
+            let deadline = queued + FREE_DEADLINE;
+            while GIVEN_BACK.lock().expect("times").len() < calls {
+                assert!(Instant::now() < deadline, "freed, and never given back");
+                thread::sleep(CLOCK_STEP);
+            }
+            queued
+        };
+        let queued = free_one(1);
+        free_one(2);
+        let times = GIVEN_BACK.lock().expect("times");
+        assert!(times[0] - queued >= LEAST_WAIT);
+        assert!(times[1] - times[0] >= LEAST_GAP);
+    }
+
+    #[test]
+    fn memory_is_given_back_only_when_short_of_it() {
+        // This test pins that with memory to spare, freed pages stay with the allocator for reuse.
+        let budget = HeapBudget::with_budget(Some(0));
+        for short in [false, true] {
+            budget.set_short_of_memory(short);
+            let mut given_back = false;
+            give_back_if_short(budget, || given_back = true);
+            assert_eq!(given_back, short);
+        }
+    }
+
+    #[test]
+    fn a_steady_stream_of_batches_does_not_put_giving_back_off() {
+        // Each batch is queued before the one ahead of it is freed, for several times the delay.
+        // This test pins that memory goes back during a run of releases, not only after it.
+        static GIVEN_BACK: AtomicUsize = AtomicUsize::new(0);
+        static QUEUE: FreeQueue = FreeQueue::new(|| {
+            GIVEN_BACK.fetch_add(1, Ordering::AcqRel);
+        });
+        struct Slow;
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                thread::sleep(CLOCK_STEP);
+            }
+        }
+        let deadline = Instant::now() + FREE_DEADLINE;
+        while GIVEN_BACK.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "put off while batches kept coming"
+            );
+            QUEUE.free(vec![Slow]);
+        }
     }
 
     #[test]

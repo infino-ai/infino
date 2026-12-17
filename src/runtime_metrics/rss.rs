@@ -538,6 +538,21 @@ mod tests {
     /// interference to recur on every attempt.
     const TEST_GROWTH_ATTEMPTS: usize = 5;
 
+    #[cfg(feature = "test-helpers")]
+    #[test]
+    fn a_purge_waits_for_the_one_running() {
+        // A purge started while another runs, as a statement's start does while the cache purges.
+        //  - it does not return while the other runs;
+        //  - it returns once the other is done.
+        // This test pins that no caller reads the process before its memory is given back.
+        let running = hold_purges();
+        let waiting = thread::spawn(purge_allocator);
+        thread::sleep(TEST_GROWTH_HOLD);
+        assert!(!waiting.is_finished(), "returned with nothing given back");
+        drop(running);
+        waiting.join().expect("purged");
+    }
+
     #[test]
     fn current_rss_is_nonzero_on_linux() {
         if let Some(rss) = current_rss_bytes() {
