@@ -2944,6 +2944,18 @@ impl SupertableProvider {
         what: &str,
         also: Vec<(String, Vec<String>)>,
     ) -> DfResult<(ExactPlan, PlanLocations)> {
+        let (check, survivors) = self.exact_scope(filters, what).await?;
+        self.exact_plan_over(check, survivors, also).await
+    }
+
+    /// The exact selection `filters` make and the files that may hold its rows, read from the
+    /// manifest alone: no file is opened. Errors, naming `what`, when the scan does not answer
+    /// every filter exactly.
+    async fn exact_scope(
+        &self,
+        filters: &[Expr],
+        what: &str,
+    ) -> DfResult<(ExactCheck, Vec<Arc<SuperfileEntry>>)> {
         self.prepare_fuzzies(filters).await?;
         let selection = self.exact_selection(filters)?;
         let (Some(check), true, true) = (
@@ -2956,6 +2968,16 @@ impl SupertableProvider {
             )));
         };
         let survivors = self.select_survivors(filters).await?;
+        Ok((check, survivors))
+    }
+
+    /// [`Self::exact_plan_locating`] over the selection and files [`Self::exact_scope`] found.
+    async fn exact_plan_over(
+        &self,
+        check: ExactCheck,
+        survivors: Vec<Arc<SuperfileEntry>>,
+        also: Vec<(String, Vec<String>)>,
+    ) -> DfResult<(ExactPlan, PlanLocations)> {
         let now = Instant::now();
         let terms = check.whole_terms();
         let (beside, after): (Vec<_>, Vec<_>) = also
@@ -3081,11 +3103,78 @@ impl SupertableProvider {
     /// `COUNT(*)` of the live rows `filters` hold, every conjunct of which the scan answers
     /// exactly ([`Self::answers_exactly`]): each file's selection from the index, with no
     /// Parquet read, so no footer page index either.
+    ///
+    /// A selection that is one whole term is counted from the term index alone where
+    /// [`Self::count_from_term_index`] can, and no file is opened.
     async fn exact_count(&self, filters: &[Expr], batch_size: usize) -> DfResult<u64> {
+        let (check, survivors) = self.exact_scope(filters, "a count").await?;
+        if let Some(total) = self.count_from_term_index(&check, &survivors).await? {
+            return Ok(total);
+        }
+        let (plan, _) = self.exact_plan_over(check, survivors, Vec::new()).await?;
         let per_file = self
-            .exact_counts_by_file(filters, batch_size, &HashSet::new(), &NoRowsWork)
+            .counts_by_file(&plan, batch_size, &HashSet::new(), &NoRowsWork)
             .await?;
         Ok(per_file.into_iter().map(|file| file.count).sum())
+    }
+
+    /// The count of `check`'s rows in `survivors`, summed from the document frequencies the term
+    /// index records for each file, or `None` when that sum may not be the count. Opens no file.
+    ///
+    /// The sum is the count only when all of these hold:
+    ///
+    /// - **One whole term on one column, and nothing else.** A phrase needs positions, several
+    ///   terms the union or intersection of their documents, a `NOT` takes documents away, and a
+    ///   range conjunct, a pattern or a fuzzy word matches rows the term's count does not
+    ///   describe; none of those is a sum.
+    /// - **No file may have deleted rows.** A recorded frequency counts every document written,
+    ///   deleted ones too. Whether a file may have any is read from the tombstone view, not from
+    ///   the deleted rows themselves.
+    /// - **The index lists every file, with a count of the term in it.** A file it does not list
+    ///   has no recorded count, and a term it lists with none it could not describe. A listed
+    ///   file without the term holds none of its rows, the same reading the prune routes by.
+    ///
+    /// The table API's count holds the same conditions (`count_from_term_index` in the full-text
+    /// reader) over its own parsed query and the index's postings; a scan holds a compiled check
+    /// and the index's per-file locations instead, so the two are not one function.
+    async fn count_from_term_index(
+        &self,
+        check: &ExactCheck,
+        survivors: &[Arc<SuperfileEntry>],
+    ) -> DfResult<Option<u64>> {
+        let Some(leaf) = check.lone_whole_term() else {
+            return Ok(None);
+        };
+        if let Some(cache) = self.tombstone_cache.as_ref()
+            && survivors
+                .iter()
+                .any(|entry| cache.may_have_tombstones(entry.superfile_id))
+        {
+            return Ok(None);
+        }
+        let located = self
+            .located_terms(
+                vec![(leaf.column.clone(), vec![leaf.needle.clone()])],
+                survivors,
+            )
+            .await?;
+        let Some(terms) = located.get(&leaf.column) else {
+            return Ok(None);
+        };
+        let mut total: u64 = 0;
+        for entry in survivors {
+            let Some(df) = terms
+                .held(entry.superfile_id)
+                .and_then(|held| held.df(&leaf.needle))
+            else {
+                return Ok(None);
+            };
+            let Some(sum) = total.checked_add(df) else {
+                return Ok(None);
+            };
+            total = sum;
+        }
+        Ok(Some(total))
     }
 
     /// [`Self::exact_count`] of each superfile that may hold rows of the selection, by id; for
@@ -3101,38 +3190,46 @@ impl SupertableProvider {
         work: &W,
     ) -> DfResult<Vec<FileCount<W::Out>>> {
         let plan = self.exact_plan(filters, "a count").await?;
+        self.counts_by_file(&plan, batch_size, in_rows, work).await
+    }
+
+    /// [`Self::exact_counts_by_file`] over `plan`'s files.
+    async fn counts_by_file<W: RowsWork>(
+        &self,
+        plan: &ExactPlan,
+        batch_size: usize,
+        in_rows: &HashSet<Uuid>,
+        work: &W,
+    ) -> DfResult<Vec<FileCount<W::Out>>> {
         let in_flight = self.manifest.options.superfiles_in_flight;
         try_join_bounded(
-            plan.survivors.iter().cloned().map(|entry| {
-                let plan = &plan;
-                async move {
-                    let rows_wanted = in_rows.contains(&entry.superfile_id);
-                    let reader = self.plan_reader(plan, &entry).await?;
-                    if !rows_wanted {
-                        let (_, selected) = self
-                            .selection_in(plan, &entry, reader, batch_size, false)
-                            .await?;
-                        return Ok::<_, DataFusionError>(FileCount {
-                            superfile: entry.superfile_id,
-                            count: selected.len(),
-                            out: None,
-                        });
-                    }
-                    let (selection, beside) = tokio::try_join!(
-                        self.selection_in(plan, &entry, Arc::clone(&reader), batch_size, true),
-                        work.beside(&entry, &reader),
-                    )?;
-                    let (reader, selected) = selection;
-                    let count = selected.len();
-                    let out = work
-                        .finish(&entry, &reader, selected.into_rows(), beside)
+            plan.survivors.iter().cloned().map(|entry| async move {
+                let rows_wanted = in_rows.contains(&entry.superfile_id);
+                let reader = self.plan_reader(plan, &entry).await?;
+                if !rows_wanted {
+                    let (_, selected) = self
+                        .selection_in(plan, &entry, reader, batch_size, false)
                         .await?;
-                    Ok(FileCount {
+                    return Ok::<_, DataFusionError>(FileCount {
                         superfile: entry.superfile_id,
-                        count,
-                        out: Some(out),
-                    })
+                        count: selected.len(),
+                        out: None,
+                    });
                 }
+                let (selection, beside) = tokio::try_join!(
+                    self.selection_in(plan, &entry, Arc::clone(&reader), batch_size, true),
+                    work.beside(&entry, &reader),
+                )?;
+                let (reader, selected) = selection;
+                let count = selected.len();
+                let out = work
+                    .finish(&entry, &reader, selected.into_rows(), beside)
+                    .await?;
+                Ok(FileCount {
+                    superfile: entry.superfile_id,
+                    count,
+                    out: Some(out),
+                })
             }),
             in_flight,
         )
@@ -5336,6 +5433,18 @@ impl ExactCheck {
             .filter(|c| !matches!(c, ExactFilter::Not(_)))
             .filter_map(|c| rows_bound(c, df))
             .min()
+    }
+
+    /// The one whole-term leaf of a check that is that leaf alone, with no range conjunct
+    /// beside it; `None` for any other shape.
+    fn lone_whole_term(&self) -> Option<&ExactContains> {
+        if !self.ranges.is_empty() {
+            return None;
+        }
+        match self.whole_or_leaves()?.as_slice() {
+            [leaf] => Some(*leaf),
+            _ => None,
+        }
     }
 
     /// The whole-term leaves of a conjunction that is one `OR` of them (or
@@ -11950,6 +12059,194 @@ pub(crate) mod tests {
         storage
     }
 
+    /// Files in the term-index count tests' table, one commit each.
+    const INDEX_COUNT_FILES: usize = 3;
+
+    /// Titles in each of those files: as many as the overlap test's, so a file's index lies past
+    /// the tail its manifest entry carries, and a count that reads postings reads the file.
+    const INDEX_COUNT_ROWS: usize = OVERLAP_TEST_ROWS;
+
+    /// Rows of the term-index count tests' files holding `beta`: one in two.
+    const INDEX_COUNT_BETA_EVERY: usize = 2;
+
+    /// Rows of those files holding `gamma` too, right after `beta`: one in four.
+    const INDEX_COUNT_GAMMA_EVERY: usize = 4;
+
+    /// `beta` rows in `files` of the term-index count tests' files.
+    fn index_count_betas(files: usize) -> i64 {
+        (files * INDEX_COUNT_ROWS / INDEX_COUNT_BETA_EVERY) as i64
+    }
+
+    /// `beta gamma` rows in `files` of the term-index count tests' files.
+    fn index_count_beta_gammas(files: usize) -> i64 {
+        (files * INDEX_COUNT_ROWS / INDEX_COUNT_GAMMA_EVERY) as i64
+    }
+
+    /// Append the term-index count tests' file `file` through `table`, in a commit of its own:
+    /// INDEX_COUNT_ROWS titles, `beta gamma f<file> w<row>` on every INDEX_COUNT_GAMMA_EVERY-th
+    /// row, `beta f<file> w<row>` on the other INDEX_COUNT_BETA_EVERY-th rows, `alpha
+    /// f<file> w<row>` on the rest.
+    fn append_index_count_file(table: &Supertable, file: usize) {
+        let titles: Vec<String> = (0..INDEX_COUNT_ROWS)
+            .map(|row| {
+                if row % INDEX_COUNT_GAMMA_EVERY == 0 {
+                    format!("beta gamma f{file} w{row}")
+                } else if row % INDEX_COUNT_BETA_EVERY == 0 {
+                    format!("beta f{file} w{row}")
+                } else {
+                    format!("alpha f{file} w{row}")
+                }
+            })
+            .collect();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let mut writer = table.writer().expect("writer");
+        writer.append(&build_title_batch(&titles)).expect("append");
+        writer.commit().expect("commit");
+    }
+
+    /// INDEX_COUNT_FILES files of [`append_index_count_file`] titles in `dir`, with positions
+    /// and a term index listing every one of them; the storage they are in.
+    fn index_count_storage(dir: &TempDir) -> Arc<dyn StorageProvider> {
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let table =
+            Supertable::create(positioned_title_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
+        for file in 0..INDEX_COUNT_FILES {
+            append_index_count_file(&table, file);
+        }
+        storage
+    }
+
+    /// The count `sql` answers over a fresh handle on `storage`, and how many reads of its
+    /// superfiles that took.
+    fn count_and_file_reads(storage: &Arc<dyn StorageProvider>, sql: &str) -> (i64, usize) {
+        let slow = SlowStorage::wrap(Arc::clone(storage), Duration::ZERO);
+        let table = Supertable::open(
+            positioned_title_options().with_storage(Arc::clone(&slow) as Arc<dyn StorageProvider>),
+        )
+        .expect("open");
+        let reader = table.reader().expect("reader");
+        let before = slow.reads_of(SUPERFILE_PATH_FRAGMENT);
+        let count = reader.query_sql(sql).expect("sql")[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count")
+            .value(0);
+        (count, slow.reads_of(SUPERFILE_PATH_FRAGMENT) - before)
+    }
+
+    /// A count of one whole term over files the term index lists, none with deleted rows, is the
+    /// sum of the term's counts the index records, and reads no file.
+    #[test]
+    fn a_single_term_count_reads_no_file_where_the_term_index_counts_it() {
+        // INDEX_COUNT_FILES files, every one listed by the term index, no deletes:
+        //  - `count(*)` of `beta` reads no superfile, and is every `beta` row, as a scan that
+        //    reads the rows counts them;
+        //  - so is `count(*)` of `gamma`, and of a word no row holds, which is 0.
+        // This test pins the count from the index's frequencies: without it each file is opened
+        // and its postings read.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage = index_count_storage(&storage_dir);
+        for (word, expected) in [
+            ("beta", index_count_betas(INDEX_COUNT_FILES)),
+            ("gamma", index_count_beta_gammas(INDEX_COUNT_FILES)),
+            ("zeta", 0),
+        ] {
+            let sql = format!("SELECT count(*) FROM supertable WHERE text_match(title, '{word}')");
+            let (count, reads) = count_and_file_reads(&storage, &sql);
+            assert_eq!(count, expected, "{sql}");
+            assert_eq!(reads, 0, "{sql}: no superfile is read");
+            // A case-sensitive `LIKE` is no term the index answers: the scan reads the rows.
+            let scanned = format!("SELECT count(*) FROM supertable WHERE title LIKE '%{word} %'");
+            let (oracle, oracle_reads) = count_and_file_reads(&storage, &scanned);
+            assert_eq!(count, oracle, "{sql}: the scan's count");
+            if oracle > 0 {
+                assert!(oracle_reads > 0, "{scanned}: the scan reads the files");
+            }
+        }
+    }
+
+    /// A count the term index's frequencies do not sum to is read from the files, and right.
+    #[test]
+    fn a_count_the_term_index_cannot_sum_reads_the_files() {
+        // The same files:
+        //  - a phrase, `beta` and not `gamma`, `beta` and `gamma`, and `beta` or `gamma` each
+        //    read superfiles, and count their rows;
+        //  - `beta` once a `beta` row of one file is deleted reads superfiles and counts the live
+        //    rows only;
+        //  - `beta` once a file the term index does not list is appended reads superfiles and
+        //    counts that file's rows too.
+        // This test pins the shortcut's conditions: a phrase, a negation, several terms, deleted
+        // rows or a file the index does not list each fall back to the files.
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage = index_count_storage(&storage_dir);
+        let betas = index_count_betas(INDEX_COUNT_FILES);
+        let beta_gammas = index_count_beta_gammas(INDEX_COUNT_FILES);
+        for (filter, expected) in [
+            ("text_match(title, '\"beta gamma\"')", beta_gammas),
+            (
+                "text_match(title, 'beta') AND NOT text_match(title, 'gamma')",
+                betas - beta_gammas,
+            ),
+            ("text_match(title, 'beta gamma', 'and')", beta_gammas),
+            ("text_match(title, 'beta gamma')", betas),
+        ] {
+            let sql = format!("SELECT count(*) FROM supertable WHERE {filter}");
+            let (count, reads) = count_and_file_reads(&storage, &sql);
+            assert_eq!(count, expected, "{sql}");
+            assert!(reads > 0, "{sql}: the files are read");
+        }
+
+        let sql = "SELECT count(*) FROM supertable WHERE text_match(title, 'beta')";
+        {
+            let table =
+                Supertable::open(positioned_title_options().with_storage(Arc::clone(&storage)))
+                    .expect("open");
+            table
+                .delete(col("title").eq(lit("beta f1 w2")))
+                .expect("delete");
+        }
+        let (count, reads) = count_and_file_reads(&storage, sql);
+        assert_eq!(count, betas - 1, "the deleted row is not counted");
+        assert!(reads > 0, "with a deleted row, the files are read");
+
+        // A fresh table with no deleted row, so only the unlisted file is in the way.
+        let unlisted_dir = TempDir::new().expect("tempdir");
+        let unlisted = index_count_storage(&unlisted_dir);
+        {
+            let peer = Supertable::open(
+                positioned_title_options()
+                    .with_storage(Arc::clone(&unlisted))
+                    .with_term_index(false),
+            )
+            .expect("open");
+            append_index_count_file(&peer, INDEX_COUNT_FILES);
+        }
+        let table =
+            Supertable::open(positioned_title_options().with_storage(Arc::clone(&unlisted)))
+                .expect("open");
+        assert!(
+            !table
+                .reader()
+                .expect("reader")
+                .manifest()
+                .term_index_complete(),
+            "the appended file is not listed"
+        );
+        let (count, reads) = count_and_file_reads(&unlisted, sql);
+        assert_eq!(
+            count,
+            index_count_betas(INDEX_COUNT_FILES + 1),
+            "the unlisted file's rows are counted"
+        );
+        assert!(
+            reads > 0,
+            "with a file the index does not list, the files are read"
+        );
+    }
+
     /// The test table's options with `title` recording positions, so a phrase reads them.
     fn positioned_title_options() -> SupertableOptions {
         title_supertable_options(FtsConfig::new("title").positions(true))
@@ -11959,7 +12256,8 @@ pub(crate) mod tests {
     #[test]
     fn a_table_over_a_local_directory_keeps_no_ranges() {
         // One file of alpha/beta titles; a handle over storage that reports the local paths of
-        // its files, as a local directory does, and logs its reads; a count asked twice:
+        // its files, as a local directory does, and logs its reads; a count of two words, which
+        // the term index's counts do not answer, asked twice:
         //  - the second asking reads the file's postings again.
         // This test pins that only readers over an object store keep their ranges.
         let storage_dir = TempDir::new().expect("tempdir");
@@ -11971,7 +12269,7 @@ pub(crate) mod tests {
         )
         .expect("open");
         let reader = table.reader().expect("reader");
-        let sql = "SELECT count(*) FROM supertable WHERE text_match(title, 'beta')";
+        let sql = "SELECT count(*) FROM supertable WHERE text_match(title, 'beta w2', 'and')";
         reader.query_sql(sql).expect("sql");
         let read_before = slow.reads_of(SUPERFILE_PATH_FRAGMENT);
         reader.query_sql(sql).expect("sql");
