@@ -3109,7 +3109,7 @@ impl SupertableProvider {
         let (mut selected, _) = self
             .exact_rows(
                 &reader,
-                &entry,
+                entry,
                 &plan.check,
                 &memos,
                 None,
