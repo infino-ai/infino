@@ -134,7 +134,7 @@ impl DiskCacheStore {
         verify_crc: bool,
     ) -> Result<Arc<CachedEntry>, DiskCacheError> {
         let (mmap, bytes) = mmap_readonly_with_handle(path).map_err(DiskCacheError::Io)?;
-        let reader = open_mapped_reader(&mmap, bytes, OpenOptions { verify_crc })?;
+        let reader = open_mapped_reader(&mmap, bytes, None, OpenOptions { verify_crc })?;
         Ok(self.build_mmap_entry(Arc::new(reader), mmap, size, None))
     }
 
@@ -1023,6 +1023,7 @@ impl DiskCacheStore {
         let reader = match open_mapped_reader(
             &mmap,
             bytes,
+            None,
             OpenOptions {
                 verify_crc: self.config.crc_verification.verifies_on_landing(),
             },
@@ -1162,6 +1163,7 @@ async fn finalize_to_mmap(
         let reader = open_mapped_reader(
             &mmap,
             bytes,
+            None,
             OpenOptions {
                 verify_crc: store.config.crc_verification.verifies_on_landing(),
             },
@@ -1838,11 +1840,11 @@ async fn lazy_background_fill(
     };
 
     // No entry holds the file: leave the download on disk, and the next read opens it from there.
-    let Some(block_source) = store
-        .cached
-        .get(uri)
-        .and_then(|entry| entry.block_source().cloned())
-    else {
+    // The lazy entry's footer is already decoded: the swapped-in reader shares it.
+    let Some((block_source, lazy_footer)) = store.cached.get(uri).and_then(|entry| {
+        let source = entry.block_source().cloned()?;
+        Some((source, entry.reader.decoded_footer()))
+    }) else {
         // Check the bytes as an install would: a file under the cache name has always passed.
         if !holed && store.config.crc_verification.verifies_on_landing() {
             let (_, mapped) = mmap_readonly_with_handle(tmp)?;
@@ -1872,6 +1874,7 @@ async fn lazy_background_fill(
             let reader = open_mapped_reader(
                 &mmap_arc,
                 mapped,
+                Some(lazy_footer),
                 OpenOptions {
                     verify_crc: store.config.crc_verification.verifies_on_landing(),
                 },
@@ -1900,7 +1903,12 @@ async fn lazy_background_fill(
         own_reservation,
     );
     // With no vector hole the mmap serves every range, and the block file is dead weight.
-    if installed.is_some() && !holed {
+    if let Some(installed) = installed.filter(|_| !holed) {
+        // The footer the landing shared is counted now, not at a first scan that may never come,
+        // so the metadata budget can let the file go.
+        if installed.reader.first_heap_count() {
+            store.charge_heap(uri, &installed.reader, installed.reader.footer_heap_bytes());
+        }
         store.drop_block_file(uri);
     }
     Ok(())
@@ -6424,5 +6432,81 @@ mod tests {
         assert_eq!(leftover_tempfiles(&store), 0, "the temp file is deleted");
         assert_eq!(store.stats().current_bytes, 0, "the reservation came back");
         store.assert_budget_consistent();
+    }
+
+    /// A metadata budget nothing in these tests fills.
+    const UNBOUNDED_HEAP: u64 = 1 << 40;
+    /// Gap between checks of the metadata budget while a landing finishes.
+    const LANDING_POLL: Duration = Duration::from_millis(5);
+
+    /// A store whose downloads start at once and land while a query holds the file, counting
+    /// decoded metadata against a budget of its own.
+    fn landing_store() -> (TempDir, Arc<DiskCacheStore>, &'static HeapBudget) {
+        let (dir, store) = test_store_with(|cfg| {
+            cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
+            cfg.promotion_defer_timeout = Duration::ZERO;
+        });
+        let budget = HeapBudget::with_budget(Some(UNBOUNDED_HEAP));
+        store.use_heap_budget(budget);
+        (dir, store, budget)
+    }
+
+    /// A download landing over a lazy entry shares the lazy reader's decoded footer, with the page
+    /// index a scan loaded, instead of parsing it again, whether or not a query still holds that
+    /// reader, and counts it against the metadata budget though no statement scanned the file. The repeat read finds it mapped, with
+    /// no fetch and no parse. (A held reader reads the landed copy with no GET: see
+    /// `a_replaced_block_source_reads_the_promoted_copy`.)
+    #[tokio::test]
+    async fn a_landed_file_shares_the_lazy_footer_and_counts_it_unscanned() {
+        for (held, scanned) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (_dir, store, budget) = landing_store();
+            let uri = SuperfileUri::new_v4();
+            put_superfile(&store, &uri, tiny_superfile_bytes()).await;
+            let lazy = store.reader(&uri).await.expect("lazy cold");
+            // A scan loads the page index into the lazy reader's footer; the landing shares that.
+            let footer = match scanned {
+                true => lazy
+                    .parquet_metadata_with_page_index()
+                    .await
+                    .expect("page index"),
+                false => lazy.parquet_metadata(),
+            };
+            let lazy = held.then_some(lazy);
+            assert!(
+                poll_until_mmap_promoted(&store, &uri, PROMOTE_TIMEOUT).await,
+                "held {held}"
+            );
+            let deadline = Instant::now() + PROMOTE_TIMEOUT;
+            while budget.charged() == 0 && Instant::now() < deadline {
+                sleep(LANDING_POLL).await;
+            }
+
+            let mapped = store.reader(&uri).await.expect("warm repeat");
+            assert!(
+                Arc::ptr_eq(&mapped.parquet_metadata(), &footer),
+                "the footer is not parsed again, held {held}, scanned {scanned}"
+            );
+            if scanned {
+                let indexed = mapped
+                    .parquet_metadata_with_page_index()
+                    .await
+                    .expect("page index");
+                assert!(
+                    Arc::ptr_eq(&indexed, &footer),
+                    "nor its page index, held {held}"
+                );
+            }
+            assert_eq!(
+                budget.charged(),
+                mapped.footer_heap_bytes(),
+                "the landed footer is counted, held {held}"
+            );
+            assert_eq!(
+                store.stats().n_cold_fetches,
+                1,
+                "no fetch after the landing, held {held}"
+            );
+            drop(lazy);
+        }
     }
 }

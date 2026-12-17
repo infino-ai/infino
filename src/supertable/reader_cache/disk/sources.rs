@@ -21,7 +21,7 @@ use tempfile::{NamedTempFile, TempPath};
 use tracing::debug;
 
 use crate::{
-    superfile::{OpenOptions, RangeHint, ReadError, SuperfileReader},
+    superfile::{OpenOptions, RangeHint, ReadError, SuperfileReader, reader::DecodedFooter},
     supertable::reader_cache::disk::ScratchCharge,
 };
 
@@ -169,13 +169,17 @@ impl RangeHint for MappedPages {
 }
 
 /// Open the superfile in `bytes`, a mapping of a whole cache file, with its vector reads advised
-/// on `mmap` ahead of the scan.
+/// on `mmap` ahead of the scan. A `footer` already decoded for the file is shared, not parsed again.
 pub(crate) fn open_mapped_reader(
     mmap: &Arc<Mmap>,
     bytes: Bytes,
+    footer: Option<DecodedFooter>,
     opts: OpenOptions,
 ) -> Result<SuperfileReader, ReadError> {
-    let mut reader = SuperfileReader::open_with(bytes, opts)?;
+    let mut reader = match footer {
+        Some(footer) => SuperfileReader::open_with_footer(bytes, footer, opts)?,
+        None => SuperfileReader::open_with(bytes, opts)?,
+    };
     reader.set_range_hint(Arc::new(MappedPages(Arc::clone(mmap))));
     Ok(reader)
 }

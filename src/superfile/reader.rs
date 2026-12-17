@@ -225,6 +225,13 @@ impl Deref for ScoredFts<'_> {
 /// row group twice, so the reader holds one `Footer` and swaps it whole:
 /// once the indexed one is installed, the footer-only parse is freed as
 /// soon as the callers still holding it let go.
+/// A footer a reader decoded, shared with another reader of the same file.
+pub(crate) struct DecodedFooter {
+    parquet: Arc<ParquetMetaData>,
+    /// Whether `parquet` carries the page index, loaded by a scan.
+    indexed: bool,
+}
+
 enum Footer {
     /// Opened over a byte source: the footer metadata alone.
     Lazy(Arc<ParquetMetaData>),
@@ -1077,7 +1084,52 @@ impl SuperfileReader {
     pub fn open_with(bytes: Bytes, opts: OpenOptions) -> Result<Self, ReadError> {
         // 1. Read all KV metadata via the footer module.
         let kv_map = footer::read_kv_metadata(&bytes)?;
+        Self::open_resident(bytes, kv_map, opts, |bytes| {
+            ArrowReaderMetadata::load(bytes, ArrowReaderOptions::new())
+                .map_err(|e| ReadError::Footer(footer::FooterError::Parquet(e)))
+        })
+    }
 
+    /// [`Self::open_with`] over `bytes` whose footer another reader of the same file already
+    /// decoded (see [`Self::decoded_footer`]): the footer is shared, not parsed again, and neither
+    /// is its page index when that one loaded it.
+    pub(crate) fn open_with_footer(
+        bytes: Bytes,
+        decoded: DecodedFooter,
+        opts: OpenOptions,
+    ) -> Result<Self, ReadError> {
+        let DecodedFooter { parquet, indexed } = decoded;
+        let kv_map = footer::extract_kv_map(&parquet).map_err(ReadError::Footer)?;
+        let mut reader = Self::open_resident(bytes, kv_map, opts, |_| resolve_arrow(parquet))?;
+        if indexed {
+            reader.page_index_loaded = OnceCell::new_with(Some(()));
+        }
+        Ok(reader)
+    }
+
+    /// The footer this reader has decoded, with its page index once loaded, for another reader of
+    /// the same file to open over (see [`Self::open_with_footer`]).
+    pub(crate) fn decoded_footer(&self) -> DecodedFooter {
+        match self.loaded_parquet_metadata_with_page_index() {
+            Some(parquet) => DecodedFooter {
+                parquet,
+                indexed: true,
+            },
+            None => DecodedFooter {
+                parquet: self.parquet_metadata(),
+                indexed: false,
+            },
+        }
+    }
+
+    /// The eager open after its key-value metadata is read; `parse_footer` gives the parsed footer
+    /// once the keys check out.
+    fn open_resident(
+        bytes: Bytes,
+        kv_map: footer::KvMap,
+        opts: OpenOptions,
+        parse_footer: impl FnOnce(&Bytes) -> Result<ArrowReaderMetadata, ReadError>,
+    ) -> Result<Self, ReadError> {
         // 2. Validate required keys + format version.
         for k in kv::REQUIRED {
             if !kv_map.contains_key(*k) {
@@ -1124,8 +1176,7 @@ impl SuperfileReader {
         //    on first use instead, from these same resident bytes, so the
         //    paths that need it see identical metadata and pay no I/O for
         //    it either way.
-        let arrow_meta = ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new())
-            .map_err(|e| ReadError::Footer(footer::FooterError::Parquet(e)))?;
+        let arrow_meta = parse_footer(&bytes)?;
         let schema = arrow_meta.schema().clone();
 
         // 4. If FTS keys present, slice + open FtsReader.
@@ -1415,6 +1466,12 @@ impl SuperfileReader {
             self.loads.loaded();
         }
         Ok(kept)
+    }
+
+    /// What its parsed footer and Arrow schema hold on the heap. A scan counts the footer alone
+    /// (see `ScanShape::footer_bytes`); the schema is as large on a wide table.
+    pub(crate) fn footer_heap_bytes(&self) -> u64 {
+        (self.footer.load().parquet().memory_size() + schema_heap_bytes(&self.schema)) as u64
     }
 
     /// True for the first caller only: the one that should count what this reader keeps decoded
