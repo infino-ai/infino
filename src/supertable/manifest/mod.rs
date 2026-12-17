@@ -87,6 +87,7 @@ use rustc_hash::FxHashSet;
 /// One column's statistics read in place, from a decoded map or a section
 /// row: the one access path the pruner, the planner and the commit share.
 pub use summaries::ColumnStats;
+pub(crate) use summaries::{FoldedStats, SlimColumnStats};
 use tokio::{
     join,
     runtime::{Handle, RuntimeFlavor},
@@ -5341,6 +5342,9 @@ pub(crate) struct SectionWalkHold {
     /// while the walk lasts; holding it would contend on its count.
     section: usize,
     held: HeldGroups,
+    /// The columns held in this section, for [`Self::enter_more`] only: a set, as a statement
+    /// on a wide table may ask for thousands at each entry.
+    columns: FxHashSet<FieldId>,
 }
 
 impl SectionWalkHold {
@@ -5362,6 +5366,33 @@ impl SectionWalkHold {
             // A read blocks: on a runtime worker, the runtime is told so its
             // other tasks move to the worker's siblings.
             self.held = off_the_worker(|| section.hold_groups_of(columns));
+        }
+    }
+
+    /// [`Self::enter`] for a walk whose entries each need different columns: within a section
+    /// it holds every column asked so far, taking the new hold before the old one goes, so
+    /// entries that alternate between few and many columns decode each group once. Moving to
+    /// another section lets the last one's groups go, even when `entry` needs none. A walk uses
+    /// either this or [`Self::enter`], not both.
+    pub(crate) fn enter_more(&mut self, entry: &SuperfileEntry, columns: &[FieldId]) {
+        let ScalarStats::Section { section, .. } = &entry.scalar_stats else {
+            return;
+        };
+        let address = Arc::as_ptr(section) as usize;
+        if self.section != address {
+            self.section = address;
+            self.held = HeldGroups::default();
+            self.columns.clear();
+        } else if columns.iter().all(|column| self.columns.contains(column)) {
+            return;
+        }
+        self.columns.extend(columns);
+        if self.columns.is_empty() {
+            return;
+        }
+        let union: Vec<FieldId> = self.columns.iter().copied().collect();
+        if !section.groups_kept_of(&union) {
+            self.held = off_the_worker(|| section.hold_groups_of(&union));
         }
     }
 }
@@ -7159,7 +7190,7 @@ mod tests {
     };
 
     use arrow_array::{
-        Array, Date32Array, Date64Array, Int64Array, Time64MicrosecondArray,
+        Array, Date32Array, Date64Array, Float64Array, Int64Array, Time64MicrosecondArray,
         TimestampMicrosecondArray,
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
@@ -11450,6 +11481,75 @@ mod tests {
             })
             .collect();
         sectioned_through(cache, &plain).await
+    }
+
+    /// [`REBUILT_SUPERFILES`] entries carrying `amount`, an integer, and `price`, a float, so
+    /// their rows sit in two groups, as one section read through `cache`.
+    async fn amount_and_price_part(
+        cache: &Arc<MetadataDiskCache>,
+    ) -> (Vec<Arc<SuperfileEntry>>, Arc<SummariesSection>) {
+        let plain: Vec<Arc<SuperfileEntry>> = (0..REBUILT_SUPERFILES)
+            .map(|i| {
+                let mut entry = (*make_new_entry(2)).clone();
+                let price: ArrayRef = Arc::new(Float64Array::from(vec![i as f64]));
+                entry.scalar_stats = ScalarStats::Inline(HashMap::from([
+                    (fid("amount"), sectioned_stats(vec![i])),
+                    (
+                        fid("price"),
+                        ScalarStatsAgg::from_column(&price).expect("float statistics"),
+                    ),
+                ]));
+                Arc::new(entry)
+            })
+            .collect();
+        sectioned_through(cache, &plain).await
+    }
+
+    /// Past the group line, a walk whose entries ask for one column, then another, then the first
+    /// again decodes each of the section's groups once: within a section it holds every column
+    /// asked, not only the last entry's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_walk_entering_more_columns_decodes_each_group_once() {
+        let budget = HeapBudget::with_budget(None);
+        budget.set_past_group_line(true);
+        let cache = budgeted_cache(budget);
+        let (entries, section) = amount_and_price_part(&cache.cache).await;
+        let (amount, price) = (fid("amount"), fid("price"));
+        assert!(entries.len() > 2, "the first column is asked again");
+        let mut walk = SectionWalkHold::default();
+        for (at, entry) in entries.iter().enumerate() {
+            let column = if at % 2 == 0 { price } else { amount };
+            walk.enter_more(entry, &[column]);
+            assert!(entry.scalar_stats.column(column).is_some());
+        }
+        assert_eq!(section.group_decodes(), 2, "each group once");
+        assert_eq!(
+            section.held_groups(),
+            2,
+            "both held while the walk is on the section"
+        );
+        drop(walk);
+        assert_eq!(section.held_groups(), 0);
+    }
+
+    /// Moving to another section lets the last one's groups go, even when the new entry asks for
+    /// no column.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_walk_entering_another_section_lets_the_last_one_go() {
+        let budget = HeapBudget::with_budget(None);
+        budget.set_past_group_line(true);
+        let cache = budgeted_cache(budget);
+        let (first, first_section) = amount_and_price_part(&cache.cache).await;
+        let (second, _) = amount_part(&cache.cache, REBUILT_SUPERFILES).await;
+        let mut walk = SectionWalkHold::default();
+        walk.enter_more(&first[0], &[fid("amount"), fid("price")]);
+        assert_eq!(first_section.held_groups(), 2);
+        walk.enter_more(&second[0], &[]);
+        assert_eq!(
+            first_section.held_groups(),
+            0,
+            "the first section's groups go"
+        );
     }
 
     /// Parts a dropped load is over: two per thread a warm-up reads on, so each of its tasks has
