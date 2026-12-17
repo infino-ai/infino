@@ -424,7 +424,7 @@ const REISSUE_WITHIN: Duration = Duration::from_secs(60);
 /// client's timeout, at worst about six minutes, as `object_store` checks [`RETRY_TIMEOUT`] only
 /// after a try fails, so its last try can start just inside it and run a full client timeout.
 /// Reads waiting for a permit keep racing their first request, so they are never slower than
-/// without hedging. A healthy store hedges about one read in twenty, those later than the 95th
+/// without hedging. A healthy store hedges about one read in ten, those later than the 90th
 /// percentile of its headers ([`HeaderLatency`]); one so slow that every read passes that gets
 /// this many at a time instead of one per read.
 const READ_HEDGES_IN_FLIGHT: usize = 16;
@@ -436,16 +436,21 @@ static READ_HEDGES: Semaphore = Semaphore::const_new(READ_HEDGES_IN_FLIGHT);
 const LATENCY_SAMPLES: usize = 256;
 /// Samples taken between recomputations of [`HeaderLatency`]'s hedge delay, and before the first.
 const LATENCY_RECOMPUTE_EVERY: usize = 32;
-/// The share of reads, in thousandths, whose headers come later than the hedge delay: their
-/// second request goes out then. A read whose headers are among the slowest 5% is usually one
-/// slow request, not a slow store, and a second one answers at the usual speed.
-const LATENCY_HEDGE_PERMILLE: usize = 950;
+/// The quantile of reads' header latencies, in thousandths, past which a read's second request
+/// goes out: one read in ten. A read whose headers are among the slowest tenth is usually one
+/// slow request, not a slow store, and a second one answers at the usual speed. A query waits for
+/// the slowest of the dozens of reads in each of its rounds, so a straggler at the store's 99th
+/// percentile (on S3 in region, about two and a half times its median) sets most rounds' length;
+/// hedged at the 95th, its second request answered after it.
+const LATENCY_HEDGE_PERMILLE: usize = 900;
 /// The hedge delay before enough samples are kept to estimate it: above a usual read's headers
 /// on any of the stores (tens of milliseconds in region), below the tail a hedge cuts.
 const LATENCY_HEDGE_PRIOR: Duration = Duration::from_millis(150);
 /// The earliest a second request goes out, however fast the store: below this a hedge saves
-/// little, and a burst of fast reads would otherwise send seconds for what is only jitter.
-const LATENCY_HEDGE_FLOOR: Duration = Duration::from_millis(50);
+/// little, and a burst of fast reads would otherwise send seconds for what is only jitter. Below
+/// a region-local read's tail (S3: about 25 ms at the median, 35 at the 90th percentile, 66 at
+/// the 99th), so the tail is what a hedge cuts.
+const LATENCY_HEDGE_FLOOR: Duration = Duration::from_millis(30);
 
 /// The header latencies of one store's reads, newest [`LATENCY_SAMPLES`], and the
 /// delay after which a read's first second request goes out: their [`LATENCY_HEDGE_PERMILLE`]th
@@ -1951,9 +1956,11 @@ mod tests {
     }
 
     #[test]
-    fn a_hedge_delay_follows_the_slowest_twentieth_of_reads_within_bounds() {
+    fn a_hedge_delay_follows_the_slowest_tenth_of_reads_within_bounds() {
         // - Before a recomputation's worth of samples: the prior.
-        // - Reads of 20 ms but for one in ten at 300 ms: the 95th percentile, 300 ms.
+        // - Reads of 20 ms but for one in eight at 300 ms: the 90th percentile, 300 ms.
+        // - Reads of 20 ms but for one in sixteen at 300 ms: the 90th percentile, 20 ms, at the
+        //   floor.
         // - Reads all of 5 ms: the floor; all of 10 s: the stuck bound.
         // - The newest LATENCY_SAMPLES only: a slow past is forgotten.
         // This test pins how the hedge delay is chosen.
@@ -1969,6 +1976,15 @@ mod tests {
         );
         latency.record(Duration::from_millis(20));
         assert_eq!(latency.hedge_after(), Duration::from_millis(300));
+        let rare = HeaderLatency::new();
+        for n in 0..LATENCY_RECOMPUTE_EVERY {
+            rare.record(Duration::from_millis(if n % 16 == 0 { 300 } else { 20 }));
+        }
+        assert_eq!(
+            rare.hedge_after(),
+            LATENCY_HEDGE_FLOOR,
+            "one read in sixteen slow is past the 90th percentile: the rest's 20 ms, at the floor"
+        );
         let fast = HeaderLatency::new();
         for _ in 0..LATENCY_RECOMPUTE_EVERY {
             fast.record(Duration::from_millis(5));
