@@ -1813,6 +1813,10 @@ pub(crate) struct ExactContains {
     pub(crate) needle: String,
     /// Which terms' rows the leaf's are.
     pub(crate) kind: LeafKind,
+    /// The boolean column a leaf of the flag index ([`FLAGS_COLUMN`]) asks
+    /// to be true, whose id `needle` spells; `None` for any other leaf. A
+    /// file without the flag index is read from this column instead.
+    pub(crate) flag: Option<FieldId>,
 }
 
 /// Which terms an [`ExactContains`] leaf reads the rows of. Ordered as a scan
@@ -1888,6 +1892,7 @@ pub(crate) fn exact_contains(
         column: parts.column.to_owned(),
         needle,
         kind: LeafKind::Contains,
+        flag: None,
     })
 }
 
@@ -1956,6 +1961,7 @@ fn exact_word_pattern(
         column: column.name.clone(),
         needle: pattern.source(),
         kind: LeafKind::Words,
+        flag: None,
     })
 }
 
@@ -1964,6 +1970,7 @@ fn whole_token_leaf(column: &str, needle: String) -> ExactFilter {
         column: column.to_owned(),
         needle,
         kind: LeafKind::Term,
+        flag: None,
     })
 }
 
@@ -2236,6 +2243,7 @@ fn exact_keyword_equality(
                 column: column.clone(),
                 needle: value.to_owned(),
                 kind: LeafKind::Term,
+                flag: None,
             })
         })
         .collect();
@@ -2278,6 +2286,7 @@ fn exact_flag(filter: &Expr, flag_id: &dyn Fn(&str) -> Option<FieldId>) -> Optio
         column: FLAGS_COLUMN.to_owned(),
         needle: id.to_string(),
         kind: LeafKind::Term,
+        flag: Some(id),
     }))
 }
 
@@ -2508,6 +2517,7 @@ fn exact_word_within(
         column: column.name.clone(),
         needle: fuzzy.source(),
         kind: LeafKind::Fuzzy,
+        flag: None,
     })
 }
 
@@ -3892,6 +3902,7 @@ mod tests {
             column: "title".into(),
             needle: text.into(),
             kind: LeafKind::Contains,
+            flag: None,
         })
     }
 
@@ -3982,6 +3993,7 @@ mod tests {
             column: column.into(),
             needle: needle.into(),
             kind: LeafKind::Contains,
+            flag: None,
         })
     }
 
