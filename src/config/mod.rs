@@ -1057,10 +1057,12 @@ pub struct VectorSettings {
     pub recal_growth_fraction: f64,
     /// How user-superfile clusters align to the global cell grid.
     pub user_centroids: CentroidAlignment,
-    /// User superfiles the hidden-index drain materializes per batch
-    /// before publishing that batch's cell superfiles. Bounds drain
-    /// RAM to O(batch). `-1` = unbounded (one merge, O(corpus) RAM);
-    /// `0` = skip the drain entirely.
+    /// Most user superfiles the hidden-index drain materializes per batch
+    /// before publishing that batch's cell superfiles. A batch also closes
+    /// at the rows a share of the process's free memory holds, so a few
+    /// superfiles with many rows each are not loaded together. `-1` = no
+    /// superfile count (batches bound by memory alone); `0` = skip the drain
+    /// entirely.
     pub drain_batch_superfiles: i64,
     /// Target storage amplification for boundary-only drain
     /// replication. `1.2` lets the drain add at most `0.2 × rows`
