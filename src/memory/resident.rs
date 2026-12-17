@@ -93,6 +93,10 @@ static CGROUP_LIMIT: OnceLock<Option<u64>> = OnceLock::new();
 /// hand-back.
 const HAND_BACK_EVERY: Duration = SAMPLE_EVERY;
 
+/// The next hand-back also waits at least this many times as long as the last one took. On a large
+/// heap each is slow and holds up allocation, so this keeps them to a fifth of the time.
+const FUTILE_REST: u32 = 4;
+
 /// The hand-back every statement over the limit shares.
 static HAND_BACK: LazyLock<HandBack> =
     LazyLock::new(|| HandBack::new(HAND_BACK_EVERY, let_go_since));
@@ -382,7 +386,8 @@ pub(crate) fn hand_back_freed() {
 }
 
 /// One hand-back at a time. After one that left the process over its limit, the next waits
-/// `every`, unless a stopped statement let memory go since that one started.
+/// `every`, or [`FUTILE_REST`] times as long as that one took if that is longer, unless a stopped
+/// statement let memory go since that one started.
 struct HandBack {
     /// When the last hand-back started and ended, if it left the process over its limit. Held
     /// while one runs, by the hand-back itself: it runs on if the statement that started it is
@@ -416,7 +421,8 @@ impl HandBack {
         // A start that waited may find the hand-back it waited on brought the process under.
         let anon = over()?;
         if last.is_some_and(|(started, ended)| {
-            ended.elapsed() < self.every && !(self.let_go_since)(started)
+            let rest = self.every.max((ended - started) * FUTILE_REST);
+            ended.elapsed() < rest && !(self.let_go_since)(started)
         }) {
             return Some(anon);
         }
@@ -525,7 +531,7 @@ mod tests {
     use tokio::{
         runtime::{Builder, Runtime},
         sync::Barrier as AsyncBarrier,
-        time::timeout,
+        time::{sleep, timeout},
     };
 
     use super::*;
@@ -928,6 +934,8 @@ mod tests {
                     .over_after(|| Some(OVER), counting(&purges, Some(OVER)))
                     .await;
                 assert_eq!(read, Some(OVER), "window {every:?}: each start reads again");
+                // Past the rest a hand-back this quick calls for.
+                sleep(SAMPLE_EVERY).await;
             }
             assert_eq!(
                 purges.load(Ordering::Acquire),
@@ -935,6 +943,30 @@ mod tests {
                 "window {every:?}"
             );
         }
+    }
+
+    /// A hand-back on a large heap takes a while even when it returns nothing, and holds up
+    /// allocation meanwhile. After one that did not help, the next waits longer the longer it took.
+    #[tokio::test]
+    async fn a_slow_futile_hand_back_holds_the_next_off_for_longer() {
+        const SLOW: Duration = Duration::from_millis(300);
+        let hand_back = HandBack::new(Duration::ZERO, never_let_go);
+        let purges = Arc::new(AtomicUsize::new(0));
+        let slow = || {
+            let purge = counting(&purges, Some(OVER));
+            move || {
+                thread::sleep(SLOW);
+                purge()
+            }
+        };
+        for _ in 0..2 {
+            let read = hand_back.over_after(|| Some(OVER), slow()).await;
+            assert_eq!(read, Some(OVER));
+        }
+        assert_eq!(purges.load(Ordering::Acquire), 1, "the second start waits");
+        sleep(SLOW * FUTILE_REST).await;
+        hand_back.over_after(|| Some(OVER), slow()).await;
+        assert_eq!(purges.load(Ordering::Acquire), 2, "and not for good");
     }
 
     /// Only a hand-back that left the process over holds the next one off, and only until a
