@@ -4785,6 +4785,7 @@ impl VectorReader {
 
     /// Decode vectors for superfile merge/rebuild. Fp32 columns use the stored
     /// rerank payload; Sq8+ε columns decode at the merge boundary only.
+    #[cfg(test)]
     pub(crate) fn get_vectors_for_merge(&self, column: &str) -> Result<Vec<Vec<f32>>, VectorError> {
         let n_docs = self
             .column_id_by_name
