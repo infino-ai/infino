@@ -542,15 +542,15 @@ pub(crate) struct TierChunks {
     prefix_walks: Resident<(ContentHash, Vec<u8>), PrefixTerms>,
 }
 
-/// A slice's terms under a prefix, each with its run's postings (ordinals relative to the slice's
-/// layer).
-type PrefixTerms = Arc<Vec<(Vec<u8>, Vec<Posting>)>>;
+/// A slice's terms under a prefix, in key order, each with its run (ordinals relative to the
+/// slice's layer).
+type PrefixTerms = Arc<Vec<(Vec<u8>, Run)>>;
 
 /// What a slice's terms under a prefix weigh against the resident budget.
 fn prefix_terms_weight(terms: &PrefixTerms) -> usize {
     terms
         .iter()
-        .map(|(key, run)| key.len() + run.len() * size_of::<Posting>())
+        .map(|(key, run)| key.len() + run.decoded_bytes())
         .sum::<usize>()
         .max(1)
 }
@@ -4046,15 +4046,20 @@ impl TermIndex {
                 },
             )
             .collect();
-        self.prefix_ranged(hash, index, key_prefix, &kept, budget, |key| {
-            term_of(key, head).and_then(|term| walker.edits(term))
-        })
-        .await
+        let found = self
+            .prefix_ranged(hash, index, key_prefix, &kept, budget, |key| {
+                term_of(key, head).and_then(|term| walker.edits(term))
+            })
+            .await?;
+        Ok(found
+            .into_iter()
+            .map(|(key, edits, run)| (key, edits, run.postings))
+            .collect())
     }
 
     /// The keys of checked slice `hash` starting with `key_prefix` in its blocks `blocks`, read
     /// together through its block `index`, each that `keep` takes with what `keep` gave and its
-    /// postings, read together after.
+    /// run, read together after.
     async fn prefix_ranged<T>(
         &self,
         hash: &ContentHash,
@@ -4063,7 +4068,7 @@ impl TermIndex {
         blocks: &[usize],
         budget: &FetchBudget,
         mut keep: impl FnMut(&[u8]) -> Option<T>,
-    ) -> Result<Vec<(Vec<u8>, T, Vec<Posting>)>, TermIndexError> {
+    ) -> Result<Vec<(Vec<u8>, T, Run)>, TermIndexError> {
         let block_ranges = blocks
             .iter()
             .map(|&b| {
@@ -4095,7 +4100,7 @@ impl TermIndex {
         Ok(matched
             .into_iter()
             .zip(runs)
-            .map(|((key, kept), run)| (key, kept, run.postings))
+            .map(|((key, kept), run)| (key, kept, run))
             .collect())
     }
 
@@ -4154,6 +4159,40 @@ impl TermIndex {
                 None
             }
         }
+    }
+
+    /// The runs of `wanted` of `keys` in slice `hash` from the prefix walks this query read of it
+    /// by range, when they cover every one: a key a walk under its prefix did not find is not in
+    /// the slice. `None` when some wanted key lies under no walk kept for the slice.
+    fn walked_runs(
+        &self,
+        hash: &ContentHash,
+        keys: &[Vec<u8>],
+        wanted: &[usize],
+    ) -> Option<Vec<(usize, Option<Run>)>> {
+        let chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
+        if chunks.prefix_walks.map.is_empty() {
+            return None;
+        }
+        let walks: Vec<(&[u8], &PrefixTerms)> = chunks
+            .prefix_walks
+            .map
+            .iter()
+            .filter(|((walked, _), _)| walked == hash)
+            .map(|((_, prefix), (terms, _))| (prefix.as_slice(), terms))
+            .collect();
+        wanted
+            .iter()
+            .map(|&at| {
+                let key = keys.get(at)?;
+                let (_, terms) = walks.iter().find(|(prefix, _)| key.starts_with(prefix))?;
+                let run = terms
+                    .binary_search_by(|(term, _)| term.as_slice().cmp(key))
+                    .ok()
+                    .map(|i| terms[i].1.clone());
+                Some((at, run))
+            })
+            .collect()
     }
 
     /// Mark slice `hash`, which failed its checks with `error`, to be read whole from now on.
@@ -4223,6 +4262,9 @@ impl TermIndex {
         };
         if let Some(ResidentSlice::Whole(bytes)) = &resident {
             return runs_in(bytes, keys, wanted);
+        }
+        if let Some(found) = self.walked_runs(hash, keys, wanted) {
+            return Ok(found);
         }
         let small = self.is_small(span.len);
         if let Some(index_end) = span.index_end
@@ -5183,7 +5225,7 @@ impl TermIndex {
                 }
                 PrefixRead::Ranged(found) => {
                     for (k, run) in found.iter() {
-                        let mut run = run.clone();
+                        let mut run = run.postings.clone();
                         for p in &mut run {
                             p.superfile += base;
                         }
@@ -11431,7 +11473,8 @@ mod tests {
     async fn a_prefix_walked_again_reads_nothing_until_the_query_data_goes() {
         // A two-layer index of checked slices read by range, walked for `conn` three times: twice
         // in a row, then once after the index forgets its query data.
-        //  - the second walk reads nothing and finds the first's terms;
+        //  - the second walk reads nothing and finds the first's terms, and a lookup of a term
+        //    under the prefix and of one the index lacks reads nothing and equals a whole read's;
         //  - the walks leave query data, which forgetting drops, and the third walk reads again.
         // This test pins the prefix walks kept within a query and dropped after it.
         let (local, root, _terms, _store) = fuzzy_index().await;
@@ -11455,6 +11498,22 @@ mod tests {
             read,
             "read nothing again"
         );
+        // A lookup of terms under the prefix, one held and one not, is answered from the walks.
+        let held_term =
+            String::from_utf8(first.iter().next().expect("a term").clone()).expect("utf8");
+        let asked = [held_term.as_str(), "connzzzz"];
+        let looked = index.runs_many(fid("body"), &asked).await.expect("lookup");
+        assert_eq!(
+            watched.total_bytes.load(Ordering::SeqCst),
+            read,
+            "the lookup read nothing"
+        );
+        let whole = TermIndex::new(root.clone(), String::new(), Arc::clone(&local), None)
+            .with_small_slice_bytes(u64::MAX)
+            .with_promote(Promote::Never);
+        let expected = whole.runs_many(fid("body"), &asked).await.expect("whole");
+        assert_eq!(found(&looked), found(&expected));
+        assert!(!looked[0].is_empty() && looked[1].is_empty());
         let held = |index: &TermIndex| index.tier_chunks.lock().expect("lock").query_data_bytes().2;
         assert!(held(&index) > 0, "the walks are query data");
         index.tier_chunks.lock().expect("lock").forget_query_data();
