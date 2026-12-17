@@ -1042,20 +1042,27 @@ impl FtsReader {
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
         space: SetSpace,
-        pool: Option<&ThreadPool>,
     ) -> Result<(Vec<ContainsRows>, MatchWork), FtsError> {
         self.ensure_analyzer(column, analyzer)?;
         let mut work = MatchWork::default();
         let mut out = Vec::with_capacity(terms.len());
         for term in terms {
-            let (blob_ids, term_work) = self
-                .term_blob_id_bitmap(column, term, prefetched, dict, pool)
-                .await?;
-            let proven = match space {
-                SetSpace::BlobIds => blob_ids,
+            let (proven, term_work) = match space {
+                SetSpace::BlobIds => {
+                    self.term_blob_id_bitmap(column, term, prefetched, dict)
+                        .await?
+                }
                 SetSpace::Rows => {
-                    let ids: Vec<FtsDocId> = blob_ids.iter().map(FtsDocId::new).collect();
-                    row_bitmap(&self.ids_to_rows_async(ids).await?)
+                    let (ids, term_work) = self
+                        .token_match_prefetched_in_blob_ids(
+                            column,
+                            &[term],
+                            BoolMode::Or,
+                            prefetched,
+                            dict,
+                        )
+                        .await?;
+                    (row_bitmap(&self.ids_to_rows_async(ids).await?), term_work)
                 }
             };
             work.merge(term_work);

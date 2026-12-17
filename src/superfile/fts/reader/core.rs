@@ -6101,7 +6101,6 @@ mod tests {
                 None,
                 &QueryDict::with_budget(&budget),
                 SetSpace::Rows,
-                None,
             )
             .await
             .expect("terms through a kept dictionary");
@@ -6120,7 +6119,6 @@ mod tests {
                 None,
                 &QueryDict::default(),
                 SetSpace::Rows,
-                None,
             )
             .await
             .expect("terms without a kept dictionary");
