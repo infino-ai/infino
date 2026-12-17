@@ -15,6 +15,8 @@
 //! one update or delete, and released via `Drop`.
 
 #[cfg(test)]
+use std::ops::Range;
+#[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 #[cfg(test)]
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -24,7 +26,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak,
-        atomic::{AtomicBool, AtomicU64},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -49,7 +51,7 @@ use super::{
         list::{CellRoutingParams, PartitionStrategy, decode as decode_list},
         part::ContentHash,
     },
-    options::SupertableOptions,
+    options::{KeepBetweenQueries, SupertableOptions},
     schema::LegacyNames,
 };
 #[cfg(test)]
@@ -153,6 +155,227 @@ impl Supertable {
     /// a handle holds.
     pub(crate) fn manifest_snapshot(&self) -> Arc<ManifestSnapshot> {
         self.inner.manifest.load_full()
+    }
+}
+
+impl Supertable {
+    /// What this table keeps between queries (see [`KeepBetweenQueries`]).
+    pub(crate) fn keep_between_queries(&self) -> KeepBetweenQueries {
+        self.inner.options.keep_between_queries
+    }
+
+    /// End a query on a table that keeps only metadata between queries
+    /// ([`KeepBetweenQueries::Metadata`]): drop everything the query read from
+    /// the table's data, or worked out from it, that would otherwise serve the
+    /// next. A no-op on a table that keeps everything. Called once a
+    /// top-level query (a statement, a search, a count) has returned, for
+    /// every table the connection holds; within a query nothing is dropped,
+    /// so what it reads is read once and shared.
+    ///
+    /// Every cache a query fills and how it fares here is listed in
+    /// `CROSS_QUERY_CACHES` (`supertable/keep.rs`), which a test holds to the
+    /// fields of the structs that keep caches.
+    /// What stays: the manifest and its parts and statistics, the term
+    /// index's root, head levels and slice block indexes, and each kept
+    /// reader's footer, page index, dictionary index and directories. A query
+    /// running beside the one that ended may lose what it shared with it and
+    /// read it again; its answer does not change.
+    pub(crate) fn forget_query_data(&self) {
+        if self.keep_between_queries() == KeepBetweenQueries::Metadata {
+            self.drop_query_data();
+        }
+    }
+
+    /// [`Self::forget_query_data`] whatever this table keeps: for a table a
+    /// query on a connection keeping only metadata read through another
+    /// connection, as a graph attached from another catalog is.
+    pub(crate) fn drop_query_data(&self) {
+        let inner = &self.inner;
+        inner.options.store.forget_query_data();
+        inner.global_idf_cache.clear();
+        inner.decoded_scalar_cache.clear();
+        inner.deleted_stats.clear();
+        *inner
+            .sql_session_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *inner
+            .sql_logical_plan_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        // A query building a placement holds the lock; what it builds is
+        // dropped after the query that follows.
+        if let Ok(mut placements) = inner.options.gapped_id_placement_cache.try_lock() {
+            placements.entries.clear();
+        }
+        // The resident graph bundle: a vector index's graph and rows, or an
+        // edge table's adjacency. A query hydrating it holds the lock; what it
+        // hydrates is dropped after the query that follows.
+        if let Ok(mut resident) = inner.options.resident_index_cache.try_lock() {
+            *resident = None;
+        }
+        inner.tier_policy.reset();
+        inner.open_cost_ns.store(0, Ordering::Relaxed);
+        inner.tier_entry_cost_ns.store(0, Ordering::Relaxed);
+        if let Some(loader) = inner.manifest.load().part_loader() {
+            loader.forget_query_data();
+        }
+        // A vector search reads the hidden vector index through this table.
+        // A companion is read only through its own handle, which drops what
+        // each of its queries read itself.
+        if let Some(index) = &inner.vector_index_table {
+            index.drop_query_data();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Supertable {
+    /// What each cache [`Self::forget_query_data`] drops holds now, in this
+    /// table and its hidden vector index together, by `owner::field` as
+    /// `CROSS_QUERY_CACHES` names it: bytes, entries, or a nonzero mark for one that holds
+    /// anything. The kept readers' own caches count together under
+    /// `InMemoryReaderCache::kept_lazy`.
+    pub(crate) fn query_data_held(&self) -> Vec<(&'static str, usize)> {
+        let mut held = self.own_query_data_held();
+        if let Some(index) = &self.inner.vector_index_table {
+            for ((_, total), (_, more)) in held.iter_mut().zip(index.query_data_held()) {
+                *total += more;
+            }
+        }
+        held
+    }
+
+    /// [`Self::query_data_held`] of this table alone, without its hidden
+    /// vector index.
+    fn own_query_data_held(&self) -> Vec<(&'static str, usize)> {
+        let inner = &self.inner;
+        let (tiers, whole, runs) = inner
+            .manifest
+            .load()
+            .part_loader()
+            .map_or((0, 0, 0), |loader| loader.query_data_held());
+        let held = |cache: bool| usize::from(cache);
+        vec![
+            (
+                "SupertableInner::open_cost_ns",
+                inner.open_cost_ns.load(Ordering::Relaxed) as usize,
+            ),
+            (
+                "SupertableInner::tier_entry_cost_ns",
+                inner.tier_entry_cost_ns.load(Ordering::Relaxed) as usize,
+            ),
+            (
+                "SupertableInner::tier_policy",
+                held(inner.tier_policy.measured_any()),
+            ),
+            (
+                "SupertableInner::sql_session_cache",
+                held(
+                    inner
+                        .sql_session_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some(),
+                ),
+            ),
+            (
+                "SupertableInner::sql_logical_plan_cache",
+                held(
+                    inner
+                        .sql_logical_plan_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some(),
+                ),
+            ),
+            (
+                "SupertableInner::decoded_scalar_cache",
+                inner.decoded_scalar_cache.bytes(),
+            ),
+            (
+                "SupertableInner::deleted_stats",
+                inner.deleted_stats.bytes(),
+            ),
+            (
+                "SupertableInner::global_idf_cache",
+                inner.global_idf_cache.len(),
+            ),
+            (
+                "SupertableOptions::gapped_id_placement_cache",
+                inner
+                    .options
+                    .gapped_id_placement_cache
+                    .try_lock()
+                    .map_or(1, |placements| placements.entries.len()),
+            ),
+            (
+                "SupertableOptions::resident_index_cache",
+                inner
+                    .options
+                    .resident_index_cache
+                    .try_lock()
+                    .map_or(1, |resident| usize::from(resident.is_some())),
+            ),
+            (
+                "InMemoryReaderCache::kept_lazy",
+                inner.options.store.query_data_bytes(),
+            ),
+            (
+                "InMemoryReaderCache::kept_ranges",
+                inner.options.store.kept_ranges_bytes(),
+            ),
+            ("TermIndex::runs", runs),
+            ("TierChunks::resident", tiers),
+            ("TierChunks::slices", whole),
+        ]
+    }
+
+    /// How many readers the table keeps, and what they hold together
+    /// ([`SuperfileReader::held_bytes`](crate::superfile::SuperfileReader)):
+    /// the metadata a table keeping only metadata keeps.
+    pub(crate) fn kept_reader_bytes(&self) -> (usize, usize) {
+        self.inner.options.store.kept_readers()
+    }
+
+    /// The metadata each kept reader keeps after reads loaded it, as the
+    /// file's storage path, what it is and where in the file it lies.
+    pub(crate) fn kept_metadata_ranges(&self) -> Vec<(String, &'static str, Range<u64>)> {
+        let manifest = self.inner.manifest.load();
+        manifest
+            .get_all_superfiles()
+            .iter()
+            .filter_map(|entry| {
+                Some((
+                    entry.storage_path(),
+                    self.inner.options.store.lazy(&entry.uri)?,
+                ))
+            })
+            .flat_map(|(path, reader)| {
+                reader
+                    .kept_metadata_ranges()
+                    .into_iter()
+                    .map(move |(what, range)| (path.clone(), what, range))
+            })
+            .collect()
+    }
+
+    /// Each kept reader's address, by its file's storage path.
+    pub(crate) fn kept_readers_by_path(&self) -> Vec<(String, usize)> {
+        let manifest = self.inner.manifest.load();
+        manifest
+            .get_all_superfiles()
+            .iter()
+            .filter_map(|entry| {
+                let reader = self.inner.options.store.lazy(&entry.uri)?;
+                Some((entry.storage_path(), Arc::as_ptr(&reader) as usize))
+            })
+            .collect()
+    }
+
+    /// The readers the table keeps, by address, sorted.
+    pub(crate) fn kept_reader_addresses(&self) -> Vec<usize> {
+        self.inner.options.store.kept_reader_addresses()
     }
 }
 
@@ -2424,6 +2647,7 @@ fn hidden_table_options(
         .with_reader_pool(Arc::clone(&user_opts.reader_pool))
         .with_writer_pool(Arc::clone(&user_opts.writer_pool))
         .with_read_consistency(user_opts.read_consistency)
+        .with_keep_between_queries(user_opts.keep_between_queries)
         .with_superfiles_in_flight(user_opts.superfiles_in_flight);
     opts.connection_memory_budget = Arc::clone(&user_opts.connection_memory_budget);
     if let Some(cache) = user_opts.disk_cache.as_ref() {

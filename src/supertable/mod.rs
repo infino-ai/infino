@@ -33,6 +33,9 @@ pub mod handle;
 pub(crate) mod hidden_deleted;
 pub(crate) mod hydrate;
 pub mod idempotency;
+/// The inventory of what a table keeps between queries, checked by tests.
+#[cfg(test)]
+pub(crate) mod keep;
 pub mod lazy_source;
 pub mod manifest;
 pub mod mutations;
@@ -61,7 +64,7 @@ pub use manifest::{
     SuperfileEntry, SuperfileList, SuperfileUri, VectorSummary,
 };
 pub use mutations::MutationStats;
-pub use options::{Consistency, SupertableOptions};
+pub use options::{Consistency, KeepBetweenQueries, SupertableOptions};
 pub use reader_cache::{InMemoryReaderCache, ReaderCacheError, SuperfileReaderCache};
 pub use stats::SupertableStats;
 pub use writer::SupertableWriter;

@@ -15,6 +15,6 @@ disclosure is appreciated — we will credit reporters who wish to be named.
 
 ## Supported versions
 
-infino is pre-1.0 and under active development. Security fixes are applied
+infino is under active development. Security fixes are applied
 to the latest release on the default branch; there are no long-term support
 branches yet.

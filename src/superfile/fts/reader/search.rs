@@ -5504,6 +5504,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reader_keeping_only_metadata_reads_its_pages_again() {
+        // Setup: a sparse translation keeps its pages; then the reader with only its blob's
+        // metadata, as a table keeping only metadata between queries keeps it.
+        //  - The stripped reader holds no page and no data.
+        //  - The same translation through it reads the pages again, and answers the same.
+        // This test pins that kept doc-id map pages never reach the next query under that option.
+        let (blob, json, order, _) = dense_translation();
+        let budget = roomy(None);
+        let r = open_charged(blob, &json, budget).await;
+        let hits = sparse_hits();
+        let want = rows_of(&order, &hits);
+        assert_eq!(
+            r.hits_to_rows_async(hits.clone()).await.expect("first"),
+            want
+        );
+        let reads = r.doc_map_reads();
+        assert!(r.kept_pages.page_count() > 0, "the pages are kept");
+        let stripped = r.without_query_data();
+        assert_eq!(stripped.kept_pages.page_count(), 0);
+        assert_eq!(stripped.query_data_bytes(), 0);
+        assert_eq!(
+            stripped.hits_to_rows_async(hits).await.expect("again"),
+            want
+        );
+        assert!(stripped.doc_map_reads() > reads, "the pages are read again");
+    }
+
+    #[tokio::test]
     async fn kept_pages_go_once_the_whole_map_is_kept() {
         // Setup: a sparse translation keeps its pages, then a dense one with room for the map.
         //  - The dense one keeps the whole map, and the pages drop and give back their reservation.

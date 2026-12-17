@@ -301,6 +301,17 @@ impl DecodedScalarCache {
         self.lru.len()
     }
 
+    /// Drop every kept batch.
+    pub(crate) fn clear(&self) {
+        self.lru.clear();
+    }
+
+    /// Bytes of the kept batches.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.lru.bytes()
+    }
+
     pub(crate) fn insert(
         &self,
         uri: SuperfileUri,
