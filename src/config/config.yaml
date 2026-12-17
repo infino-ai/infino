@@ -271,10 +271,17 @@ vector:
   # instead. A caller-set rerank_mult wins over both. Scoped to this path only.
   global_fine_rerank_mult: 0
 
-  # For ivf_router = centroid_graph: per-cluster rerank budget + rerank-all
-  # (grid-independent) vs the legacy per-cell budget + global 1-bit cut.
-  # On by default.
+  # For ivf_router = centroid_graph: per-cluster rerank budget (grid-independent),
+  # cut to global_fine_rerank_shortlist, vs the legacy per-cell budget + a
+  # proportional global 1-bit cut. On by default.
   global_fine_per_cluster_budget: true
+
+  # For ivf_router = centroid_graph with the per-cluster budget on: how many
+  # pooled candidates, best 1-bit estimate first, are exact-reranked per query.
+  # 0 (default) sizes it from the vector width and k: about 5,000 at 768 dims
+  # and k=10, four times that each time the width halves, never under k.
+  # A non-zero value is used as is.
+  global_fine_rerank_shortlist: 0
 
   # For ivf_router = centroid_graph: store the graph as a full copy plus one
   # small change per drain, instead of whole after every drain. Turn on only

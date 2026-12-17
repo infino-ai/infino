@@ -525,10 +525,14 @@ pub(crate) const DEFAULT_VECTOR_GLOBAL_FINE_FANOUT: usize = 1024;
 /// each scanned fine cluster's exact-rerank depth from the vector width and
 /// `k`. A non-zero value keeps `k·rerank_mult` rows per cluster instead.
 const DEFAULT_VECTOR_GLOBAL_FINE_RERANK_MULT: usize = 0;
+/// Default `global_fine_rerank_shortlist`: `0`, so the centroid-graph path
+/// sizes the per-query exact-rerank shortlist from the vector width and `k`.
+const DEFAULT_VECTOR_GLOBAL_FINE_RERANK_SHORTLIST: usize = 0;
 /// Default for `global_fine_per_cluster_budget`: the grid-independent
-/// per-cluster rerank budget + rerank-all is the centroid-graph serving
-/// default. `false` restores the legacy per-cell budget + global 1-bit
-/// shortlist cut (then set `global_fine_rerank_mult` toward ~128).
+/// per-cluster rerank budget, cut to `global_fine_rerank_shortlist`, is the
+/// centroid-graph serving default. `false` restores the legacy per-cell
+/// budget + global 1-bit shortlist cut (then set `global_fine_rerank_mult`
+/// toward ~128).
 const DEFAULT_VECTOR_GLOBAL_FINE_PER_CLUSTER_BUDGET: bool = true;
 /// Default for `centroid_graph_as_steps`: off, so the graph is stored whole
 /// until every reader can load the stored steps.
@@ -909,10 +913,16 @@ pub struct VectorSettings {
     pub global_fine_rerank_mult: usize,
     /// For `ivf_router = centroid_graph`: apply the rerank budget PER FINE
     /// CLUSTER (pool `fanout·k·rerank_mult`, independent of how clusters
-    /// group into coarse cells) and exact-rerank the whole pool, instead of
-    /// a per-cell budget cut down by a global 1-bit shortlist. On by
-    /// default; `false` restores the legacy per-cell + global-cut path.
+    /// group into coarse cells) and exact-rerank the pool's best 1-bit
+    /// estimates (`global_fine_rerank_shortlist`), instead of a per-cell
+    /// budget cut down by a proportional global 1-bit shortlist. On by
+    /// default; `false` restores the legacy per-cell + proportional-cut path.
     pub global_fine_per_cluster_budget: bool,
+    /// For `ivf_router = centroid_graph` with `global_fine_per_cluster_budget`
+    /// on: how many of the pooled candidates, best 1-bit estimate first, are
+    /// exact-reranked per query. `0` (default) sizes it from the vector width
+    /// and `k`; a non-zero value is used as is (never under `k`).
+    pub global_fine_rerank_shortlist: usize,
     /// For `ivf_router = centroid_graph`: store the graph as a full copy plus
     /// one small change per drain, instead of whole after every drain.
     pub centroid_graph_as_steps: bool,
@@ -1142,6 +1152,7 @@ impl Default for VectorSettings {
             global_fine_fanout: DEFAULT_VECTOR_GLOBAL_FINE_FANOUT,
             global_fine_rerank_mult: DEFAULT_VECTOR_GLOBAL_FINE_RERANK_MULT,
             global_fine_per_cluster_budget: DEFAULT_VECTOR_GLOBAL_FINE_PER_CLUSTER_BUDGET,
+            global_fine_rerank_shortlist: DEFAULT_VECTOR_GLOBAL_FINE_RERANK_SHORTLIST,
             centroid_graph_as_steps: DEFAULT_VECTOR_CENTROID_GRAPH_AS_STEPS,
             global_fine_coalesce: false,
             global_fine_graph_ef: 0,

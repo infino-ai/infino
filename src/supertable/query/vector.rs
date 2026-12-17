@@ -1559,6 +1559,9 @@ const GRAPH_RERANK_MIN_ROWS: usize = 30;
 /// Most rows one query keeps for exact rerank across all scanned clusters,
 /// unless the per-cluster minimum needs more.
 const GRAPH_RERANK_MAX_TOTAL_ROWS: usize = 500_000;
+/// Rows one query exact-reranks after the per-cluster pool is cut to the best
+/// 1-bit estimates, at the reference width and the reference `k`.
+const GRAPH_RERANK_REFERENCE_SHORTLIST: f64 = 5_000.0;
 
 /// Rows each scanned fine cluster keeps for exact rerank on the
 /// centroid-graph path. A 1-bit code ranks rows less accurately as the
@@ -1574,6 +1577,19 @@ fn graph_rerank_rows_per_cluster(dim: usize, k: usize, fanout: usize) -> usize {
     depth
         .min(GRAPH_RERANK_MAX_TOTAL_ROWS / fanout.max(1))
         .max(k.max(GRAPH_RERANK_MIN_ROWS))
+}
+
+/// Rows the centroid-graph path exact-reranks per query: the per-cluster
+/// pool is cut to this many best 1-bit estimates. Grows with the square of
+/// the width ratio and the square root of `k`, like the per-cluster depth,
+/// and is never under `k`. A non-zero `configured` value is used as is.
+fn graph_rerank_shortlist(configured: usize, dim: usize, k: usize) -> usize {
+    if configured > 0 {
+        return configured.max(k);
+    }
+    let width = GRAPH_RERANK_REFERENCE_DIM / dim.max(1) as f64;
+    let k_scale = (k.max(GRAPH_RERANK_REFERENCE_K) as f64 / GRAPH_RERANK_REFERENCE_K as f64).sqrt();
+    ((GRAPH_RERANK_REFERENCE_SHORTLIST * width * width * k_scale).ceil() as usize).max(k)
 }
 
 /// Rerank depth per scanned fine cluster as a multiple of `k`: the caller's
@@ -5289,8 +5305,9 @@ impl SupertableReader {
             fanout,
         );
         // With the per-cluster budget each scanned fine cluster keeps
-        // `k·rerank_mult` candidates and the whole pool is exact-reranked;
-        // `false` restores the per-cell budget cut by a global 1-bit
+        // `k·rerank_mult` candidates, and the pool's best 1-bit estimates
+        // (`graph_rerank_shortlist` of them) are exact-reranked; `false`
+        // restores the per-cell budget cut by a proportional global 1-bit
         // shortlist.
         let per_cluster = config::global().vector.global_fine_per_cluster_budget;
 
@@ -5473,22 +5490,23 @@ impl SupertableReader {
         // Phase C: single global exact rerank of the pooled warm survivors —
         // one cross-cell shortlist cut, reranked where the winners live.
         if !pooled.is_empty() {
-            // Size the exact-rerank shortlist to the pool: true neighbours sit within the
-            // top ~2-3% of the pool by the 1-bit estimate at billion scale, so a global cut
-            // proportional to the pool captures them, while a fixed k*rerank_mult (top
-            // ~0.05%) dropped them (the #821 warm-recall inversion). No per-cell floor:
-            // pooling everything and cutting once globally on the estimate is sufficient
-            // once the cut is wide enough, and far cheaper than a per-cell floor that
-            // exact-reranks ~the whole pool.
+            // Per-cluster budget: every scanned cluster already kept its best rows, so the
+            // pool is cut to a fixed number of best 1-bit estimates that grows with the
+            // width ratio and `k` (`graph_rerank_shortlist`). On 768-d data the final
+            // top-10 sit within the pool's best ~2,000 by estimate whatever the fanout, so
+            // the cut keeps the true neighbours while the exact rerank stops growing with
+            // the fanout.
             //
-            // Deliberately NOT capped by an absolute bound: recall needs the full ~3%, so
-            // capping the shortlist would re-open the inversion this fixes. The proportional
-            // term is self-limiting in practice because the pool itself is bounded by the
-            // fanout law (routed fanout x cluster size) — recall is the side we protect
-            // here, and latency is bounded by the fanout knob upstream, not by capping this
-            // shortlist.
+            // Per-cell budget: the cut is proportional to the pool (at least ~3%), because
+            // that pool's true neighbours sit within its top ~2-3% and a fixed
+            // k*rerank_mult (top ~0.05%) dropped them (the #821 warm-recall inversion).
             let shortlist_limit = if per_cluster {
-                pooled.len()
+                graph_rerank_shortlist(
+                    config::global().vector.global_fine_rerank_shortlist,
+                    query.len(),
+                    k,
+                )
+                .min(pooled.len())
             } else {
                 global_fine_shortlist_limit(k, rerank_mult, pooled.len())
             };
@@ -9353,7 +9371,7 @@ mod tests {
     use roaring::RoaringBitmap;
 
     use super::{
-        IndexOutcome, graph_rerank_mult, graph_rerank_rows_per_cluster,
+        IndexOutcome, graph_rerank_mult, graph_rerank_rows_per_cluster, graph_rerank_shortlist,
         publish_centroid_router_section,
     };
     use crate::{
@@ -9582,6 +9600,29 @@ mod tests {
         assert_eq!(graph_rerank_rows_per_cluster(96, 10, MAX_TOTAL), MIN_ROWS);
         // A zero width or fanout is treated as one, not a division by zero.
         assert!(graph_rerank_rows_per_cluster(0, 10, 0) > 0);
+    }
+
+    /// The per-query shortlist follows the width and `k` like the
+    /// per-cluster depth, never drops under `k`, and a configured size wins.
+    #[test]
+    fn graph_rerank_shortlist_follows_width_k_and_config() {
+        /// Shortlist at 768 dims and `k = 10`.
+        const SHORTLIST_768: usize = 5_000;
+        /// A configured shortlist size.
+        const CONFIGURED: usize = 1_234;
+
+        // Width: x4 per halving.
+        assert_eq!(graph_rerank_shortlist(0, 768, 10), SHORTLIST_768);
+        assert_eq!(graph_rerank_shortlist(0, 384, 10), SHORTLIST_768 * 4);
+        assert_eq!(graph_rerank_shortlist(0, 96, 10), SHORTLIST_768 * 64);
+        // A smaller `k` keeps the `k = 10` size; 100x `k` is 10x the size.
+        assert_eq!(graph_rerank_shortlist(0, 768, 1), SHORTLIST_768);
+        assert_eq!(graph_rerank_shortlist(0, 768, 1000), SHORTLIST_768 * 10);
+        // A configured size is used as is, but never under `k`.
+        assert_eq!(graph_rerank_shortlist(CONFIGURED, 96, 10), CONFIGURED);
+        assert_eq!(graph_rerank_shortlist(5, 768, 10), 10);
+        // A zero width is treated as one, not a division by zero.
+        assert!(graph_rerank_shortlist(0, 0, 10) >= 10);
     }
 
     /// A caller's `rerank_mult` beats the configured one, a non-zero
