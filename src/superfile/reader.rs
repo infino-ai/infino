@@ -1377,6 +1377,38 @@ impl SuperfileReader {
             + self.vec.as_ref().map_or(0, VectorReader::query_data_bytes)
     }
 
+    /// Where in the file the metadata this reader keeps after reads loaded it
+    /// lies, by what it is: the term dictionary's index and the range index's
+    /// directory, once loaded. For a test that a table keeping only metadata
+    /// does not read them again.
+    #[cfg(test)]
+    pub(crate) fn kept_metadata_ranges(&self) -> Vec<(&'static str, Range<u64>)> {
+        let mut ranges = Vec::new();
+        let fts_offset = self
+            .parquet_metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .and_then(|kvs| kvs.iter().find(|kv| kv.key == kv::FTS_OFFSET))
+            .and_then(|kv| kv.value.as_deref()?.parse::<u64>().ok());
+        if let (Some(fts), Some(offset)) = (&self.fts, fts_offset)
+            && let Some(index) = fts.kept_dict_index_range()
+        {
+            ranges.push((
+                "dictionary index",
+                offset + index.start as u64..offset + index.end as u64,
+            ));
+        }
+        if let Some(loc) = self.range_region
+            && self.range_directory.initialized()
+        {
+            ranges.push((
+                "range directory",
+                loc.offset..loc.offset + loc.directory_len,
+            ));
+        }
+        ranges
+    }
+
     /// The file's footer metadata: the parse made at open, or the
     /// page-indexed one once something has loaded it. The SQL scan path
     /// serves row-group counts and DataFusion's parquet opener from this

@@ -3314,14 +3314,16 @@ impl SupertableReader {
                     // way and change none; its reads would only compete with the
                     // opens, and the gate would spend samples on a plan that
                     // cannot act. Its first wave is read without waiting, for the
-                    // next query of these terms, and nothing is reported.
-                    // A table keeping only metadata keeps nothing for a next
+                    // next query of these terms, and nothing is reported. A
+                    // table keeping only metadata keeps nothing for a next
                     // query, so it reads nothing for one either: a read left
                     // running could land after the query's data was dropped.
+                    Some(_)
+                        if units.len() <= window
+                            && manifest.options.keep_between_queries
+                                == KeepBetweenQueries::Metadata => {}
                     Some(prepared) if units.len() <= window => {
-                        if manifest.options.keep_between_queries != KeepBetweenQueries::Metadata {
-                            prepared.prefetch(Arc::clone(index));
-                        }
+                        prepared.prefetch(Arc::clone(index));
                     }
                     Some(prepared) => {
                         replan = Some(Box::pin(async move {

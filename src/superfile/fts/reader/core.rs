@@ -989,6 +989,14 @@ impl FtsReader {
         fresh
     }
 
+    /// Where in the blob the term dictionary's index lies, once a read has kept it.
+    #[cfg(test)]
+    pub(crate) fn kept_dict_index_range(&self) -> Option<Range<usize>> {
+        self.dict_index
+            .get()
+            .map(|_| self.dict_keys_at..self.dict_range.end)
+    }
+
     /// What [`Self::without_query_data`] leaves behind, in bytes.
     pub(crate) fn query_data_bytes(&self) -> usize {
         let doc_map = match (self.doc_map.get(), &self.doc_map_region) {

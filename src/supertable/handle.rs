@@ -15,6 +15,8 @@
 //! one update or delete, and released via `Drop`.
 
 #[cfg(test)]
+use std::ops::Range;
+#[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 #[cfg(test)]
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -218,32 +220,35 @@ impl Supertable {
         if let Some(loader) = inner.manifest.load().part_loader() {
             loader.forget_query_data();
         }
+        // A vector search reads the hidden vector index through this table.
+        // A companion is read only through its own handle, which drops what
+        // each of its queries read itself.
         if let Some(index) = &inner.vector_index_table {
-            index.forget_query_data();
-        }
-        let companions: Vec<Arc<Supertable>> = inner
-            .companions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .filter_map(|slot| match slot {
-                CompanionSlot::Open { table, .. } => Some(Arc::clone(table)),
-                _ => None,
-            })
-            .collect();
-        for companion in companions {
-            companion.drop_query_data();
+            index.drop_query_data();
         }
     }
 }
 
 #[cfg(test)]
 impl Supertable {
-    /// What each cache [`Self::forget_query_data`] drops holds now, by
-    /// `owner::field` as `CROSS_QUERY_CACHES` names it: bytes, entries, or a nonzero mark for one that holds
+    /// What each cache [`Self::forget_query_data`] drops holds now, in this
+    /// table and its hidden vector index together, by `owner::field` as
+    /// `CROSS_QUERY_CACHES` names it: bytes, entries, or a nonzero mark for one that holds
     /// anything. The kept readers' own caches count together under
     /// `InMemoryReaderCache::kept_lazy`.
     pub(crate) fn query_data_held(&self) -> Vec<(&'static str, usize)> {
+        let mut held = self.own_query_data_held();
+        if let Some(index) = &self.inner.vector_index_table {
+            for ((_, total), (_, more)) in held.iter_mut().zip(index.query_data_held()) {
+                *total += more;
+            }
+        }
+        held
+    }
+
+    /// [`Self::query_data_held`] of this table alone, without its hidden
+    /// vector index.
+    fn own_query_data_held(&self) -> Vec<(&'static str, usize)> {
         let inner = &self.inner;
         let (tiers, whole, runs) = inner
             .manifest
@@ -331,6 +336,28 @@ impl Supertable {
     /// the metadata a table keeping only metadata keeps.
     pub(crate) fn kept_reader_bytes(&self) -> (usize, usize) {
         self.inner.options.store.kept_readers()
+    }
+
+    /// The metadata each kept reader keeps after reads loaded it, as the
+    /// file's storage path, what it is and where in the file it lies.
+    pub(crate) fn kept_metadata_ranges(&self) -> Vec<(String, &'static str, Range<u64>)> {
+        let manifest = self.inner.manifest.load();
+        manifest
+            .get_all_superfiles()
+            .iter()
+            .filter_map(|entry| {
+                Some((
+                    entry.storage_path(),
+                    self.inner.options.store.lazy(&entry.uri)?,
+                ))
+            })
+            .flat_map(|(path, reader)| {
+                reader
+                    .kept_metadata_ranges()
+                    .into_iter()
+                    .map(move |(what, range)| (path.clone(), what, range))
+            })
+            .collect()
     }
 
     /// The readers the table keeps, by address, sorted.

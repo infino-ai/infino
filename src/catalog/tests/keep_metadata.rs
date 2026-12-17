@@ -7,17 +7,21 @@
 
 use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
-use arrow_array::{LargeStringArray, RecordBatch, TimestampNanosecondArray};
+use arrow_array::{
+    FixedSizeListArray, Float32Array, LargeStringArray, RecordBatch, TimestampNanosecondArray,
+};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use datafusion::{
     prelude::{col, lit},
     scalar::ScalarValue,
 };
+use serde_json::json;
 
 use super::{SUPERFILE_PATH_FRAGMENT, SlowStores, store_marks};
 use crate::{
-    CompactionSettings, ConnectOptions, Connection, FtsField, IndexSpec, InfinoError,
-    KeepBetweenQueries, OptimizeOptions, connect_with, supertable::keep::dropped_outside_readers,
+    Bm25FieldsOptions, Bm25SearchOptions, BoolMode, CompactionSettings, ConnectOptions, Connection,
+    FieldClause, FtsField, IndexSpec, InfinoError, KeepBetweenQueries, Metric, OptimizeOptions,
+    Supertable, connect_with, supertable::keep::dropped_outside_readers,
 };
 
 /// The table the tests query.
@@ -433,4 +437,475 @@ fn a_query_that_reads_no_file_replaces_no_reader() {
             .sum::<usize>(),
         0
     );
+}
+
+/// The vector-indexed table.
+const VECTOR_TABLE: &str = "keep_vecs";
+/// The vector table's companion.
+const LEDGER: &str = "ledger";
+/// Dimension of the vector table's vectors.
+const VECTOR_DIM: usize = 16;
+/// Rows in each of the vector table's two appends, merged into one file, so
+/// the file's ids are not contiguous and a hit's row is looked up by id.
+const VECTOR_ROWS_PER_FILE: usize = 600;
+/// Vector table appends, merged into one file.
+const VECTOR_FILES: usize = 2;
+/// Hits a vector search returns.
+const VECTOR_K: usize = 10;
+
+/// Row `row`'s vector: one-hot at its dimension, plus a little of the next,
+/// so rows differ and every dimension is someone's nearest.
+fn vector_of(row: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; VECTOR_DIM];
+    v[row % VECTOR_DIM] = 1.0;
+    v[(row + 1) % VECTOR_DIM] = (row % 7) as f32 / 10.0;
+    v
+}
+
+/// Write the vector table to `dir`, on `conn`: `title` full-text, `emb` a
+/// cosine vector index, a `ledger` companion with a full-text `key`; two
+/// appends merged into one file, which drains the hidden vector index.
+fn write_vector_table(conn: &Connection) {
+    let item = Arc::new(Field::new("item", DataType::Float32, true));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("title", DataType::LargeUtf8, false),
+        Field::new(
+            "emb",
+            DataType::FixedSizeList(Arc::clone(&item), VECTOR_DIM as i32),
+            false,
+        ),
+    ]));
+    let ledger = Arc::new(Schema::new(vec![Field::new(
+        "key",
+        DataType::LargeUtf8,
+        false,
+    )]));
+    let table = conn
+        .create_table(
+            VECTOR_TABLE,
+            Arc::clone(&schema),
+            IndexSpec::new()
+                .fts("title")
+                .vector("emb", VECTOR_DIM, Metric::Cosine)
+                .companion(LEDGER, Arc::clone(&ledger), IndexSpec::new().fts("key")),
+        )
+        .expect("create");
+    for file in 0..VECTOR_FILES {
+        let rows = file * VECTOR_ROWS_PER_FILE..(file + 1) * VECTOR_ROWS_PER_FILE;
+        let titles: Vec<String> = rows.clone().map(|r| format!("item {r} rust")).collect();
+        let flat: Vec<f32> = rows.flat_map(vector_of).collect();
+        let list = FixedSizeListArray::new(
+            Arc::clone(&item),
+            VECTOR_DIM as i32,
+            Arc::new(Float32Array::from(flat)),
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(LargeStringArray::from(
+                    titles.iter().map(String::as_str).collect::<Vec<_>>(),
+                )),
+                Arc::new(list),
+            ],
+        )
+        .expect("batch");
+        table.append(&batch, None).expect("append");
+    }
+    table
+        .optimize(&OptimizeOptions::compact(CompactionSettings {
+            min_superfiles_for_merge: VECTOR_FILES as u64,
+            ..CompactionSettings::default()
+        }))
+        .expect("optimize");
+    let keys = RecordBatch::try_new(
+        ledger,
+        vec![Arc::new(LargeStringArray::from(vec!["k1", "k2"]))],
+    )
+    .expect("keys");
+    table
+        .companion(LEDGER)
+        .expect("companion")
+        .expect("declared")
+        .append(&keys, None)
+        .expect("append keys");
+}
+
+/// The logs table and the vector table in one fresh directory.
+fn write_both_tables() -> tempfile::TempDir {
+    let dir = write_table();
+    let conn = connect_with(
+        dir.path().to_str().expect("utf8 path"),
+        ConnectOptions::new(),
+    )
+    .expect("connect");
+    write_vector_table(&conn);
+    dir
+}
+
+/// Every cache a table drops after a query, summed: zero when nothing is held.
+fn held(conn: &Connection, table: &str) -> Vec<(&'static str, usize)> {
+    conn.open_table_handle(table)
+        .expect("open")
+        .query_data_held()
+        .into_iter()
+        .filter(|(_, bytes)| *bytes > 0)
+        .collect()
+}
+
+/// One call on a catalog table.
+type TableCall<'a> = Box<dyn Fn() + 'a>;
+
+/// One call of each read and mutation on a catalog table, by name: the logs
+/// table's `logs`, the vector table's `vecs`, its companion's `ledger`.
+fn each_table_call<'a>(
+    logs: &'a Supertable,
+    vecs: &'a Supertable,
+    ledger: &'a Supertable,
+) -> Vec<(&'static str, &'static str, TableCall<'a>)> {
+    let ts = |row: i64| {
+        lit(ScalarValue::TimestampNanosecond(
+            Some(row * STEP_NANOS),
+            None,
+        ))
+    };
+    let query = vector_of(0);
+    let schema = logs.schema();
+    vec![
+        (
+            "bm25_search",
+            TABLE,
+            Box::new(move || {
+                logs.bm25_search(
+                    "body",
+                    "timeout",
+                    10,
+                    Bm25SearchOptions::new(),
+                    Some(&["body"]),
+                )
+                .expect("bm25_search");
+            }),
+        ),
+        (
+            "bm25_search_fields",
+            TABLE,
+            Box::new(move || {
+                logs.bm25_search_fields(
+                    &[FieldClause::new("error", ["body"])],
+                    10,
+                    &Bm25FieldsOptions::new(),
+                    None,
+                )
+                .expect("bm25_search_fields");
+            }),
+        ),
+        (
+            "token_match",
+            TABLE,
+            Box::new(move || {
+                logs.token_match("body", "warn disk", BoolMode::And, Some(&["ts"]))
+                    .expect("token_match");
+            }),
+        ),
+        (
+            "exact_match",
+            TABLE,
+            Box::new(move || {
+                logs.exact_match("service", "db", Some(&["ts"]))
+                    .expect("exact_match");
+            }),
+        ),
+        (
+            "sorted_search",
+            TABLE,
+            Box::new(move || {
+                logs.sorted_search("ts", true, 10, Some(&["body"]))
+                    .expect("sorted_search");
+            }),
+        ),
+        (
+            "count",
+            TABLE,
+            Box::new(move || {
+                logs.count("body", "error", BoolMode::Or).expect("count");
+            }),
+        ),
+        (
+            "count_where",
+            TABLE,
+            Box::new(move || {
+                logs.count_where(&[col("ts").gt(ts(ROWS_PER_FILE))])
+                    .expect("count_where");
+            }),
+        ),
+        (
+            "may_match",
+            TABLE,
+            Box::new(move || {
+                logs.may_match(&col("ts").gt(ts(ROWS_PER_FILE)))
+                    .expect("may_match");
+            }),
+        ),
+        (
+            "value_counts",
+            TABLE,
+            Box::new(move || {
+                logs.value_counts("service").expect("value_counts");
+            }),
+        ),
+        (
+            "vector_search",
+            VECTOR_TABLE,
+            Box::new(move || {
+                vecs.vector_search("emb", &query, VECTOR_K, None, Some(&["title"]))
+                    .expect("vector_search");
+            }),
+        ),
+        (
+            "hybrid_search",
+            VECTOR_TABLE,
+            Box::new(move || {
+                vecs.hybrid_search(
+                    "title",
+                    "rust",
+                    BoolMode::Or,
+                    "emb",
+                    &vector_of(1),
+                    VECTOR_K,
+                    Some(&["title"]),
+                )
+                .expect("hybrid_search");
+            }),
+        ),
+        (
+            "update",
+            TABLE,
+            Box::new(move || {
+                let row = 3 * ROWS_PER_FILE + 1;
+                let one = rows_batch(&schema, row / ROWS_PER_FILE)
+                    .slice((row % ROWS_PER_FILE) as usize, 1);
+                logs.update(col("ts").eq(ts(row)), &one).expect("update");
+            }),
+        ),
+        (
+            "update_rows",
+            LEDGER,
+            Box::new(move || {
+                ledger
+                    .update_rows(col("key").eq(lit("k1")), &[json!({"key": "k1"})])
+                    .expect("update_rows");
+            }),
+        ),
+        (
+            "delete",
+            TABLE,
+            Box::new(move || {
+                logs.delete(col("ts").eq(ts(3 * ROWS_PER_FILE + 2)))
+                    .expect("delete");
+            }),
+        ),
+    ]
+}
+
+#[test]
+fn every_table_call_ends_its_query() {
+    // The logs and vector tables, reopened keeping only metadata; one call of
+    // each search, count, match and mutation on them and on the companion.
+    //  - After each, the table it ran on, with its hidden vector index,
+    //    holds nothing a query read.
+    // The same calls keeping everything leave the searches' tables holding
+    // something, the vector index's rows looked up by id among them.
+    // This test pins the end of a query on each table method, and the drop
+    // of the hidden vector index and of the id placements with it.
+    let dir = write_both_tables();
+    let all_dir = write_both_tables();
+    let (conn, _stores) = slow_conn(&dir, KeepBetweenQueries::Metadata);
+    let (all, _all_stores) = slow_conn(&all_dir, KeepBetweenQueries::All);
+    let tables = |conn: &Connection| {
+        let vecs = conn.open_table(VECTOR_TABLE).expect("open");
+        let ledger = vecs
+            .companion(LEDGER)
+            .expect("companion")
+            .expect("declared");
+        (conn.open_table(TABLE).expect("open"), vecs, ledger)
+    };
+    let (logs, vecs, ledger) = tables(&conn);
+    let (all_logs, all_vecs, all_ledger) = tables(&all);
+    let ledger_held = |ledger: &Supertable| -> Vec<(&'static str, usize)> {
+        ledger
+            .local_handle()
+            .query_data_held()
+            .into_iter()
+            .filter(|(_, bytes)| *bytes > 0)
+            .collect()
+    };
+    let mut filled_by_default = BTreeSet::new();
+    let calls = each_table_call(&logs, &vecs, &ledger);
+    let all_calls = each_table_call(&all_logs, &all_vecs, &all_ledger);
+    for ((name, table, call), (_, _, all_call)) in calls.iter().zip(&all_calls) {
+        call();
+        let left = match *table {
+            LEDGER => ledger_held(&ledger),
+            table => held(&conn, table),
+        };
+        assert!(left.is_empty(), "{name} left {left:?}");
+        all_call();
+        let kept = match *table {
+            LEDGER => ledger_held(&all_ledger),
+            table => held(&all, table),
+        };
+        for (cache, _) in kept {
+            filled_by_default.insert((*name, cache));
+        }
+    }
+    let filled = |name: &str, cache: &str| filled_by_default.contains(&(name, cache));
+    for name in [
+        "bm25_search",
+        "token_match",
+        "count",
+        "sorted_search",
+        "vector_search",
+        "hybrid_search",
+    ] {
+        assert!(
+            filled_by_default.iter().any(|(call, _)| *call == name),
+            "keeping everything, {name} kept nothing: {filled_by_default:?}"
+        );
+    }
+    assert!(
+        filled(
+            "vector_search",
+            "SupertableOptions::gapped_id_placement_cache"
+        ),
+        "keeping everything, a vector search keeps its id placements: {filled_by_default:?}"
+    );
+}
+
+#[test]
+fn a_query_that_fails_after_reading_drops_what_it_read() {
+    // A connection keeping only metadata; a statement that reads postings and
+    // rows, then fails casting a row's text to a number.
+    //  - It fails, and the table holds nothing the statement read.
+    // This test pins that a failed query ends like one that succeeds.
+    let dir = write_table();
+    let (conn, stores) = slow_conn(&dir, KeepBetweenQueries::Metadata);
+    run(&conn, &stores, SHAPES[0].1);
+    let failing = "SELECT CAST(body AS BIGINT) FROM keep_logs WHERE text_match(body, 'error')";
+    let marks = store_marks(&stores);
+    assert!(conn.query_sql(failing).is_err(), "the cast fails");
+    let read: usize = marks
+        .iter()
+        .map(|(store, mark)| store.reads_of_since(SUPERFILE_PATH_FRAGMENT, *mark).len())
+        .sum();
+    assert!(
+        read > 0,
+        "the statement read from the file before it failed"
+    );
+    let left = held(&conn, TABLE);
+    assert!(left.is_empty(), "a failed query left {left:?}");
+}
+
+#[test]
+fn tables_created_and_hidden_on_a_connection_keep_only_metadata() {
+    // A connection keeping only metadata creates the vector table.
+    //  - The table, its hidden vector index and its companion keep only
+    //    metadata, and none keeps decoded columns.
+    // This test pins that the option reaches a table created on the
+    // connection and every hidden table beside it.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let conn = connect_with(
+        dir.path().to_str().expect("utf8 path"),
+        ConnectOptions::new().with_keep_between_queries(KeepBetweenQueries::Metadata),
+    )
+    .expect("connect");
+    write_vector_table(&conn);
+    let table = conn.open_table(VECTOR_TABLE).expect("open");
+    let handle = table.local_handle();
+    let index = handle
+        .reader()
+        .expect("reader")
+        .vector_index_table()
+        .expect("a hidden vector index")
+        .clone();
+    let ledger = table
+        .companion(LEDGER)
+        .expect("companion")
+        .expect("declared");
+    for (what, keep, decoded) in [
+        (
+            "table",
+            handle.keep_between_queries(),
+            handle.options().decoded_columns.is_some(),
+        ),
+        (
+            "vector index",
+            index.keep_between_queries(),
+            index.options().decoded_columns.is_some(),
+        ),
+        (
+            "companion",
+            ledger.local_handle().keep_between_queries(),
+            ledger.local_handle().options().decoded_columns.is_some(),
+        ),
+    ] {
+        assert_eq!(keep, KeepBetweenQueries::Metadata, "{what}");
+        assert!(!decoded, "{what} keeps decoded columns");
+    }
+}
+
+/// Whether `read`, of an object, covers any of `range` of `object`.
+fn overlaps(read: &Read, object: &str, range: &Range<u64>) -> bool {
+    read.0.ends_with(object)
+        && read
+            .1
+            .as_ref()
+            .is_none_or(|bytes| bytes.start < range.end && range.start < bytes.end)
+}
+
+#[test]
+fn metadata_a_query_loaded_is_not_read_again() {
+    // Per shape, on a fresh connection keeping only metadata: a word pattern
+    // count, which loads each file's dictionary index, and a count by minute,
+    // which loads each file's range directory. Each runs twice.
+    //  - After the first run the readers keep that metadata, and the first
+    //    run read it.
+    //  - The second run reads none of it.
+    // This test pins that the drop after a query keeps what describes a file:
+    // a drop that took the dictionary index or the range directory too would
+    // read them on every query.
+    let dir = write_table();
+    for (shape, wanted) in [
+        ("word pattern count", "dictionary index"),
+        ("minute bucket count", "range directory"),
+    ] {
+        let sql = SHAPES
+            .iter()
+            .find(|(name, _, _)| *name == shape)
+            .map(|(_, sql, _)| *sql)
+            .expect("a shape");
+        let (conn, stores) = slow_conn(&dir, KeepBetweenQueries::Metadata);
+        let (_, first) = run(&conn, &stores, sql);
+        let kept = conn
+            .open_table_handle(TABLE)
+            .expect("open")
+            .kept_metadata_ranges();
+        assert!(
+            kept.iter().any(|(_, what, _)| *what == wanted),
+            "{shape}: the readers keep the {wanted}: {kept:?}"
+        );
+        let (_, second) = run(&conn, &stores, sql);
+        for (object, what, range) in &kept {
+            if *what != wanted {
+                continue;
+            }
+            assert!(
+                first.iter().any(|read| overlaps(read, object, range)),
+                "{shape}: the first run read the {what} of {object}"
+            );
+            assert!(
+                !second.iter().any(|read| overlaps(read, object, range)),
+                "{shape}: the second run read the {what} of {object} again"
+            );
+        }
+    }
 }

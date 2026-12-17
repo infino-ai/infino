@@ -2394,6 +2394,30 @@ supertable:
         assert_eq!(opts.effective_partition_strategy(), strat);
     }
 
+    /// Bytes of the decoded-column cache the keep tests hand a table.
+    const DECODED_COLUMN_TEST_BYTES: usize = 1 << 20;
+
+    #[test]
+    fn keeping_only_metadata_bypasses_the_decoded_columns() {
+        // Options with a decoded-column cache:
+        //  - keeping everything, the cache stays;
+        //  - keeping only metadata, the table keeps none, whatever the process holds.
+        // This test pins the bypass: the process's cache serves other tables, so a table keeping
+        // only metadata must not use it.
+        let with_cache = || {
+            let mut opts = plain_opts();
+            opts.decoded_columns =
+                Some(Arc::new(DecodedColumnCache::new(DECODED_COLUMN_TEST_BYTES)));
+            opts
+        };
+        let all = with_cache().with_keep_between_queries(KeepBetweenQueries::All);
+        assert!(all.decoded_columns.is_some());
+        assert_eq!(all.keep_between_queries, KeepBetweenQueries::All);
+        let metadata = with_cache().with_keep_between_queries(KeepBetweenQueries::Metadata);
+        assert!(metadata.decoded_columns.is_none());
+        assert_eq!(metadata.keep_between_queries, KeepBetweenQueries::Metadata);
+    }
+
     #[test]
     fn scalar_threshold_builders_set_their_fields() {
         let opts = plain_opts()
