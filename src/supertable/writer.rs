@@ -13331,6 +13331,14 @@ pub(in crate::supertable) async fn split_overflow_cells(
     Ok(())
 }
 
+/// Heap bytes one decoded hidden-index row ([`MaterializedIvfRow`]) holds:
+/// its 1-bit code and rerank codes, plus the row's own struct, its vector
+/// headers and allocator rounding.
+fn decoded_row_bytes(dim: usize, rerank_codec: RerankCodec) -> u64 {
+    const ROW_OVERHEAD_BYTES: usize = 224;
+    (dim.div_ceil(8) + rerank_codec.per_vector_bytes(dim) + ROW_OVERHEAD_BYTES) as u64
+}
+
 /// Re-measure both probe laws (width + fine depth) over the CURRENT cell
 /// geometry, from stored bytes, and stamp them into the manifest routing.
 ///
@@ -13375,33 +13383,41 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
     inner: &Arc<SupertableInner>,
 ) -> Result<bool, BuildError> {
     let manifest = inner.manifest.load_full();
-    let (clusters, column, routing, metric, rot_seed) = match manifest.get_partition_strategy() {
-        PartitionStrategy::VectorCell {
-            clusters,
-            column,
-            routing,
-        } => {
-            // Resolve the config by the strategy's OWN column name — a
-            // positional `first()` would silently calibrate with the wrong
-            // metric/rotation if a table ever carries several vector columns.
-            // A VectorCell manifest whose column is missing from the options
-            // is an invariant violation, not a nothing-to-do: silently
-            // skipping would leave stale routing in place, so fail the
-            // optimize loudly instead.
-            let Some(vec_col) = inner
-                .options
-                .vector_columns
-                .iter()
-                .find(|cfg| cfg.column == column)
-            else {
-                return Err(BuildError::Store(format!(
-                    "vector routing column {column:?} missing from table options"
-                )));
-            };
-            (clusters, column, routing, vec_col.metric, vec_col.rot_seed)
-        }
-        _ => return Ok(false),
-    };
+    let (clusters, column, routing, metric, rot_seed, rerank_codec) =
+        match manifest.get_partition_strategy() {
+            PartitionStrategy::VectorCell {
+                clusters,
+                column,
+                routing,
+            } => {
+                // Resolve the config by the strategy's OWN column name — a
+                // positional `first()` would silently calibrate with the wrong
+                // metric/rotation if a table ever carries several vector columns.
+                // A VectorCell manifest whose column is missing from the options
+                // is an invariant violation, not a nothing-to-do: silently
+                // skipping would leave stale routing in place, so fail the
+                // optimize loudly instead.
+                let Some(vec_col) = inner
+                    .options
+                    .vector_columns
+                    .iter()
+                    .find(|cfg| cfg.column == column)
+                else {
+                    return Err(BuildError::Store(format!(
+                        "vector routing column {column:?} missing from table options"
+                    )));
+                };
+                (
+                    clusters,
+                    column,
+                    routing,
+                    vec_col.metric,
+                    vec_col.rot_seed,
+                    vec_col.rerank_codec,
+                )
+            }
+            _ => return Ok(false),
+        };
     if clusters.n_cent == 0 || clusters.dim == 0 {
         return Ok(false);
     }
@@ -13445,6 +13461,64 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
         work.iter().map(|(_, cells)| cells.len()).sum::<usize>(),
     );
     record("docs", total_docs);
+
+    // Reserve what the passes below hold at once before any of them runs.
+    // The scoring passes decode a chunk of up to a pool's width of cells
+    // together (the sample pass one cell), every row of each; the router
+    // build and the depth observation open each superfile whole, which for
+    // a file not on this host's disk can be the whole file in memory. A cell
+    // of millions of rows needs many times the process memory either way, so
+    // when the budget refuses, the pass does not run: the stamped laws stay,
+    // with a warning, and the next optimize tries again.
+    let pool = maint_pool()?;
+    let chunk_cells = pool.current_num_threads().max(1);
+    let row_bytes = decoded_row_bytes(clusters.dim as usize, rerank_codec);
+    let decoded_peak = work
+        .iter()
+        .flat_map(|(_, cells)| {
+            cells
+                .chunks(chunk_cells)
+                .map(|chunk| chunk.iter().map(|&(_, n)| u64::from(n)).sum::<u64>())
+        })
+        .max()
+        .unwrap_or(0)
+        .saturating_mul(row_bytes);
+    let whole_peak = work
+        .iter()
+        .filter(|(entry, _)| storage.local_path(&entry.storage_path()).is_none())
+        .map(|(entry, cells)| {
+            entry.subsection_offsets.as_ref().map_or_else(
+                || {
+                    cells
+                        .iter()
+                        .map(|&(_, n)| u64::from(n))
+                        .sum::<u64>()
+                        .saturating_mul(row_bytes)
+                },
+                |offsets| offsets.total_size,
+            )
+        })
+        .max()
+        .unwrap_or(0);
+    let estimated_bytes = decoded_peak.max(whole_peak);
+    let Ok(_reservation) = inner
+        .options
+        .connection_memory_budget
+        .try_reserve(usize::try_from(estimated_bytes).unwrap_or(usize::MAX))
+    else {
+        let largest_cell = work
+            .iter()
+            .flat_map(|(_, cells)| cells.iter().map(|&(_, n)| n))
+            .max()
+            .unwrap_or(0);
+        warn!(
+            largest_cell_rows = largest_cell,
+            estimated_mb = estimated_bytes / (1024 * 1024),
+            "probe-law recalibration: memory budget refused this pass; the stamped laws stay \
+             this optimize"
+        );
+        return Ok(false);
+    };
 
     // Evidence basis for the width stamp below: the exact superfile set
     // this scan measures. A drain that commits between the scan and the
@@ -13531,7 +13605,6 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
     // unlike the drain's freeze, which rides the global pool). The grid
     // moves into the task and comes back with the frozen state: no
     // centroid clone.
-    let pool = maint_pool()?;
     // Pool from the entry stamp: recalibration always has the width law
     // in hand, so the distractor pool covers the geometry queries
     // actually sweep — the fix for the cleared-law default (a fixed
@@ -13680,7 +13753,6 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
     // loads stay sequential (async), the CPU fans out across the chunk on
     // the maintenance pool (`vector.maintenance_threads`), and transient
     // memory stays bounded at one chunk of materialized cells.
-    let chunk_cells = pool.current_num_threads().max(1);
     // Each pass alternates loading a chunk of cells here with scoring it on
     // the pool; `load_ms` and `pool_ms` split the pass's wall between them.
     let shortlist_span = detail_span!(
