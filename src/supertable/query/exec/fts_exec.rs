@@ -692,10 +692,7 @@ mod tests {
             query::{
                 candidate::CandidatePlan,
                 dispatch::open_reader,
-                exec::common::{
-                    OVER_FETCH_MIN_CEILING, candidate_plan_for_filters,
-                    candidate_plan_where_walks_pay,
-                },
+                exec::common::{OVER_FETCH_MIN_CEILING, candidate_plan_for_filters},
                 provider::dictionary_walk_pays,
             },
             reader_cache::ReadIntent,
@@ -1210,9 +1207,6 @@ mod tests {
             let walks = |rows| dictionary_walk_pays(reader.manifest(), "title", rows);
             assert_eq!(walks(Some(3)), own_words == 0);
             assert_eq!(walks(None), own_words == 0);
-            let filter = [col("title").ilike(lit("%rarely%"))];
-            let plan = candidate_plan_where_walks_pay(reader.manifest(), &filter);
-            assert_eq!(plan.has_like(), own_words == 0);
             for (search, word, k, want) in [
                 ("rust", "common", 10, 10),
                 ("rust", "rarely", 3, 3),

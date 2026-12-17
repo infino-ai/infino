@@ -809,8 +809,9 @@ impl SearchPlans {
 /// candidate plan its kernel ranks within: a token-match superset over
 /// the FTS-indexed columns and a range superset over the range-indexed
 /// ones, [`Unbounded`](CandidatePlan::Unbounded) when no filter is
-/// index-resolvable. One lowering for all three search functions; each
-/// then leaves out the dictionary walks that do not pay for it.
+/// index-resolvable. One lowering for all three search functions, so a
+/// predicate bounds `vector_search`, `bm25_search` and `hybrid_search`
+/// identically.
 pub(crate) fn candidate_plan_for_filters(
     manifest: &ManifestSnapshot,
     filters: &[Expr],
@@ -829,16 +830,6 @@ pub(crate) fn candidate_plan_for_filters(
         &|col| manifest.try_fts_tokenizer_for(col),
         &|col| manifest.field_id(col),
     )
-}
-
-/// [`candidate_plan_for_filters`] without the walks of a whole dictionary that cost more than
-/// reading the column's text: those conjuncts are checked on the search's own rows.
-pub(crate) fn candidate_plan_where_walks_pay(
-    manifest: &ManifestSnapshot,
-    filters: &[Expr],
-) -> CandidatePlan {
-    candidate_plan_for_filters(manifest, filters)
-        .without_dictionary_walks(&|column| !dictionary_walk_pays(manifest, column, None))
 }
 
 /// The exact `WHERE` a search table function was handed, ready to run

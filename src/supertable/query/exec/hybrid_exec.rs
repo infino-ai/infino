@@ -102,7 +102,7 @@ use crate::{
             exec::{
                 common::{
                     Arity, PushedPredicate, arg_to_string, arg_to_usize,
-                    candidate_plan_where_walks_pay, exact_scope, fill_ceiling, fill_top_k_within,
+                    candidate_plan_for_filters, exact_scope, fill_ceiling, fill_top_k_within,
                     live_reader, output_schema_with_score, resolve_hits_named, scope_to_call,
                     top_k_statistics, traced_tvf, widening_ended_short,
                 },
@@ -743,7 +743,7 @@ impl ExecutionPlan for HybridSearchExec {
             let scope = match filters.is_empty() {
                 true => None,
                 false => {
-                    let plan = candidate_plan_where_walks_pay(reader.manifest(), &filters);
+                    let plan = candidate_plan_for_filters(reader.manifest(), &filters);
                     Some(reader.candidate_scope(&filters, &plan).await?)
                 }
             };
@@ -949,7 +949,10 @@ mod tests {
         supertable::{
             Supertable, SupertableOptions,
             manifest::SuperfileUri,
-            query::exec::common::{OVER_FETCH_MIN_CEILING, test_support::sql_row_count},
+            query::{
+                exec::common::{OVER_FETCH_MIN_CEILING, test_support::sql_row_count},
+                provider::dictionary_walk_pays,
+            },
         },
     };
 
@@ -2328,6 +2331,37 @@ mod tests {
     fn hybrid_search_where_reaches_rows_past_the_fill_ceiling() {
         let st = supertable_of(options_title_emb(PAST_THE_CEILING_DIM), &common_then_rare());
         assert_hybrid_ranks_the_rare_rows(&st);
+    }
+
+    /// Words only one row holds, per row: enough over the table that walking its dictionary
+    /// costs more than reading its text.
+    const OWN_WORDS: usize = 7;
+
+    /// `score` is not stored, so a predicate on it cannot be checked before ranking: the `LIKE`
+    /// beside it must bound both legs, even where walking the dictionary costs more than the text.
+    #[test]
+    fn hybrid_search_where_like_and_score_reaches_rows_past_the_fill_ceiling() {
+        let mut rows = common_then_rare();
+        for (row, (title, _)) in rows.iter_mut().enumerate() {
+            title.extend((0..OWN_WORDS).map(|w| format!(" w{row}x{w}")));
+        }
+        let st = supertable_of(options_title_emb(PAST_THE_CEILING_DIM), &rows);
+        let reader = st.reader().expect("reader");
+        assert!(!dictionary_walk_pays(reader.manifest(), "title", None));
+        let q = csv_one_hot(PAST_THE_CEILING_DIM, 0);
+        for title in ["title", "lower(title)"] {
+            let found = reader
+                .query_sql(&format!(
+                    "SELECT title FROM hybrid_search('title', 'common', 'emb', '{q}', \
+                     {K_PAST_EVERY_MATCH}) WHERE {title} LIKE '%rare%' AND score >= 0"
+                ))
+                .expect("query_sql");
+            assert_eq!(
+                strings_of(&found, "title").len(),
+                N_FAR_PAST_THE_CEILING,
+                "{title}"
+            );
+        }
     }
 
     /// The same search on a table whose rows have been moved into the hidden
