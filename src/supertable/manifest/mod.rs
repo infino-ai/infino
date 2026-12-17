@@ -3791,7 +3791,7 @@ fn section_entries(
         .enumerate()
         .map(|(row, entry)| {
             Arc::new(SuperfileEntry {
-                scalar_stats: ScalarStats::section(Arc::clone(&section), row as u32, &entry),
+                scalar_stats: ScalarStats::in_section(Arc::clone(&section), row as u32, &entry),
                 ..(*entry).clone()
             })
         })
@@ -4429,7 +4429,7 @@ fn attach_summaries(
         return Ok(part);
     }
     for (row, entry) in part.superfiles.iter_mut().enumerate() {
-        let stats = ScalarStats::section(Arc::clone(&section), row as u32, entry);
+        let stats = ScalarStats::in_section(Arc::clone(&section), row as u32, entry);
         match Arc::get_mut(entry) {
             Some(entry) => entry.scalar_stats = stats,
             None => {
@@ -5019,7 +5019,7 @@ impl ScalarStats {
     /// `entry`'s statistics read from row `row` of `section`, its all-false
     /// boolean columns, which the section holds no row for, answered from
     /// its physical schema.
-    pub(crate) fn section(
+    pub(crate) fn in_section(
         section: Arc<SummariesSection>,
         row: u32,
         entry: &SuperfileEntry,

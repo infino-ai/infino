@@ -3158,7 +3158,7 @@ pub(crate) mod test_support {
             .enumerate()
             .map(|(row, entry)| {
                 Arc::new(SuperfileEntry {
-                    scalar_stats: ScalarStats::section(Arc::clone(section), row as u32, entry),
+                    scalar_stats: ScalarStats::in_section(Arc::clone(section), row as u32, entry),
                     ..(**entry).clone()
                 })
             })

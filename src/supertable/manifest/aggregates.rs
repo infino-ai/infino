@@ -461,7 +461,7 @@ mod tests {
             .enumerate()
             .map(|(row, seg)| {
                 Arc::new(SuperfileEntry {
-                    scalar_stats: ScalarStats::section(Arc::clone(&section), row as u32, seg),
+                    scalar_stats: ScalarStats::in_section(Arc::clone(&section), row as u32, seg),
                     ..(**seg).clone()
                 })
             })
@@ -515,7 +515,7 @@ mod tests {
         let section = Arc::new(SummariesSection::parse(Bytes::from(bytes)).expect("parse"));
         assert!(section.column(0, flag).is_none(), "no row for the flag");
         assert!(section.column(0, n).is_some());
-        let sectioned = ScalarStats::section(Arc::clone(&section), 0, &decoded[0]);
+        let sectioned = ScalarStats::in_section(Arc::clone(&section), 0, &decoded[0]);
         let read = sectioned.column(flag).expect("answered").stats();
         assert_eq!(read, ScalarStatsAgg::all_false(rows));
         assert!(read.is_all_false());
