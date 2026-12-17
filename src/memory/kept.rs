@@ -22,8 +22,7 @@ const UNPAID_BACKOFF: Duration = Duration::from_secs(10);
 /// A release paid off if the process shrank by at least this fraction of it.
 const PAID_DIVISOR: u64 = 2;
 
-/// When the last release that did not pay off was. Without mimalloc nothing hands freed memory
-/// back, so a release rarely pays off there, and at most one is tried per [`UNPAID_BACKOFF`].
+/// When the last release that did not pay off was.
 static UNPAID: Unpaid = Unpaid::new(UNPAID_BACKOFF);
 
 /// A cache that can give back part of what it keeps.

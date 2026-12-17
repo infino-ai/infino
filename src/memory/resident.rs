@@ -101,12 +101,6 @@ const FUTILE_REST: u32 = 4;
 static HAND_BACK: LazyLock<HandBack> =
     LazyLock::new(|| HandBack::new(HAND_BACK_EVERY, let_go_since));
 
-/// Whether a hand-back returns what the allocator holds freed to the OS: only where
-/// [`purge_allocator`] collects mimalloc's heaps, the build it was measured on. Elsewhere it only
-/// lets go of what is kept: glibc's `malloc_trim` (the language bindings) locks and walks each
-/// heap, at a cost not measured here.
-const HANDS_BACK: bool = cfg!(all(not(miri), feature = "mimalloc"));
-
 /// The sampler thread's name, as a stack dump shows it.
 const SAMPLER_THREAD_NAME: &str = "infino-rss-sampler";
 
@@ -334,7 +328,7 @@ pub(crate) fn recent_anon_rss_reading() -> Option<(Instant, u64)> {
 
 /// Give the memory the allocator holds freed back to the OS, and forget the last reading, which
 /// still counts it: the next [`recent_anon_rss_bytes`] reads the process again.
-pub(crate) fn give_back_freed_memory() {
+pub(crate) fn hand_back_freed() {
     purge_allocator();
     *RECENT.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
@@ -376,13 +370,6 @@ pub(crate) async fn process_over_limit_after_hand_back(
     HAND_BACK
         .over_after(|| process_over_limit(limit), make_room)
         .await
-}
-
-/// [`purge_allocator`], where a hand-back returns freed memory to the OS ([`HANDS_BACK`]).
-pub(crate) fn hand_back_freed() {
-    if HANDS_BACK {
-        purge_allocator();
-    }
 }
 
 /// One hand-back at a time. After one that left the process over its limit, the next waits
@@ -735,7 +722,7 @@ mod tests {
         // This test pins that the cache stops seeing the memory it gave back as still held.
         let taken = || reading_within(&RECENT, Instant::now(), status_anon_rss_bytes).0;
         let before = taken();
-        give_back_freed_memory();
+        hand_back_freed();
         assert!(taken() > before, "the old reading was kept");
     }
 

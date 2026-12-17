@@ -40,9 +40,7 @@ use tokio::sync::Notify;
 use tracing::debug;
 
 use crate::{
-    memory::{
-        give_back_freed_memory, process_limit, recent_anon_rss_bytes, recent_anon_rss_reading,
-    },
+    memory::{hand_back_freed, process_limit, recent_anon_rss_bytes, recent_anon_rss_reading},
     runtime_metrics::rss::total_memory_bytes,
     superfile::SuperfileReader,
     supertable::{
@@ -150,7 +148,7 @@ impl FreeQueue {
 }
 
 /// The process's freeing thread.
-static FREE: FreeQueue = FreeQueue::new(|| give_back_if_short(&PROCESS, give_back_freed_memory));
+static FREE: FreeQueue = FreeQueue::new(|| give_back_if_short(&PROCESS, hand_back_freed));
 
 /// Free each batch as it comes, and call `give_back` `after` that, once for all the batches freed
 /// by then, and no sooner than [`GIVE_BACK_EVERY`] after the last call. Runs for as
