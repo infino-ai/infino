@@ -2267,7 +2267,7 @@ mod tests {
     fn decode_superfile_rejects_non_record_value() {
         // A non-record Avro value where a SuperfileEntry record is
         // expected → SchemaMismatch.
-        let err = decode_superfile(AvroValue::Long(7), &OpenBlobBudget::unlimited(), None)
+        let err = decode_superfile(AvroValue::Long(7), &OpenBlobBudget::unlimited(), None, None)
             .expect_err("non-record");
         assert!(
             matches!(err, PartParseError::SchemaMismatch(_)),
@@ -2283,7 +2283,8 @@ mod tests {
             "superfile_id".into(),
             AvroValue::String("not-a-uuid".into()),
         )]);
-        let err = decode_superfile(rec, &OpenBlobBudget::unlimited(), None).expect_err("bad uuid");
+        let err =
+            decode_superfile(rec, &OpenBlobBudget::unlimited(), None, None).expect_err("bad uuid");
         assert!(
             matches!(err, PartParseError::BadSuperfileId(_)),
             "got {err:?}"
@@ -2673,8 +2674,8 @@ mod tests {
             ),
             ("uri".into(), AvroValue::String("not-a-uuid".into())),
         ]);
-        let err =
-            decode_superfile(rec, &OpenBlobBudget::unlimited(), None).expect_err("bad uri uuid");
+        let err = decode_superfile(rec, &OpenBlobBudget::unlimited(), None, None)
+            .expect_err("bad uri uuid");
         assert!(
             matches!(err, PartParseError::BadSuperfileId(_)),
             "got {err:?}"
