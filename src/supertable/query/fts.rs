@@ -1513,12 +1513,30 @@ impl SupertableReader {
     /// to the search, which reads the same runs itself.
     pub(crate) async fn prefetch_term_runs(&self, column: &str, query: &str, mode: BoolMode) {
         let manifest = self.manifest();
-        let (Some(tokenizer), Some(column_id)) = (
-            manifest.try_fts_tokenizer_for(column),
+        let (Some(terms), Some(column_id)) = (
+            self.query_terms(column, query, mode),
             manifest.field_id(column),
         ) else {
             return;
         };
+        let index = match manifest.term_index().await {
+            Ok(Some(index)) => index,
+            Ok(None) => return,
+            Err(error) => {
+                debug!(%error, "the term index did not load ahead of a search");
+                return;
+            }
+        };
+        let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
+        if let Err(error) = index.runs_many(column_id, &refs).await {
+            debug!(%error, "a search's term runs were not read ahead of it");
+        }
+    }
+
+    /// The distinct terms `query` searches `column` for under `mode`, phrase members included,
+    /// sorted; `None` for a column with no full-text index or a query with no term.
+    fn query_terms(&self, column: &str, query: &str, mode: BoolMode) -> Option<Vec<String>> {
+        let tokenizer = self.manifest().try_fts_tokenizer_for(column)?;
         let clauses = tokenizer.parse(query).into_clauses(mode);
         let mut terms: Vec<String> = clauses
             .musts
@@ -1535,20 +1553,81 @@ impl SupertableReader {
             .collect();
         terms.sort_unstable();
         terms.dedup();
-        if terms.is_empty() {
+        (!terms.is_empty()).then_some(terms)
+    }
+
+    /// Read ahead, for each of `superfiles` the term index says holds a term of `query`, what a
+    /// ranked search of `column` reads there besides scoring: the terms' postings, kept for the
+    /// query by the file's reader, the column's length array and the id sidecar's directory, and
+    /// with `rows_after` (the caller reads the hits' rows) the page index. Meant to run while a `WHERE`
+    /// resolves the search's scope, which reads other postings: the search then starts from
+    /// what this read. At most [`READ_AHEAD_MAX_FILES`] files; past that, files the search
+    /// would rule out by their ceilings would read more than the round trip saves. A failure
+    /// reads nothing ahead, and the search reads for itself.
+    pub(crate) async fn read_ahead_search(
+        &self,
+        column: &str,
+        query: &str,
+        mode: BoolMode,
+        superfiles: &[Arc<SuperfileEntry>],
+        rows_after: bool,
+    ) {
+        if superfiles.is_empty() || superfiles.len() > READ_AHEAD_MAX_FILES {
             return;
         }
-        let index = match manifest.term_index().await {
-            Ok(Some(index)) => index,
-            Ok(None) => return,
+        let Some(terms) = self.query_terms(column, query, mode) else {
+            return;
+        };
+        let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
+        let locations = match self.index_locations(column, &refs, superfiles).await {
+            Ok(locations) => locations,
             Err(error) => {
-                debug!(%error, "the term index did not load ahead of a search");
+                debug!(%error, "a search's postings were not read ahead of it");
                 return;
             }
         };
-        let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
-        if let Err(error) = index.runs_many(column_id, &refs).await {
-            debug!(%error, "a search's term runs were not read ahead of it");
+        let units: Vec<(Arc<SuperfileEntry>, ())> = superfiles
+            .iter()
+            .filter(|entry| locations.held(entry.superfile_id).is_some())
+            .map(|entry| (Arc::clone(entry), ()))
+            .collect();
+        let column: Arc<str> = Arc::from(column);
+        let read = dispatch::fanout_with(
+            self,
+            units,
+            false,
+            self.open_intent(),
+            move |r, entry, _sidecars, _now, ()| {
+                let (locations, column) = (Arc::clone(&locations), Arc::clone(&column));
+                async move {
+                    let norms = async {
+                        if let Some(fts) = r.fts()
+                            && r.parquet_bytes().is_none()
+                            && let Err(error) = fts.prewarm_scoring(&column).await
+                        {
+                            debug!(%error, "a search's length array was not read ahead of it");
+                        }
+                    };
+                    let page_index = async {
+                        if rows_after && r.loaded_parquet_metadata_with_page_index().is_none() {
+                            let _ = r.parquet_metadata_with_page_index().await;
+                        }
+                    };
+                    join(
+                        join(
+                            memo_from_locations(&r, &locations, entry.superfile_id),
+                            norms,
+                        ),
+                        join(r.prewarm_id_directory(), page_index),
+                    )
+                    .await;
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        if let Err(error) = read {
+            debug!(%error, "a search's files were not read ahead of it");
         }
     }
 
@@ -5353,6 +5432,8 @@ fn build_work_units(
 /// Ties at the k-th score more than this many times the places left for
 /// them are narrowed by `_id` before every tie's `_id` is resolved.
 const TIE_NARROW_MIN_FACTOR: usize = 4;
+/// Most files a search reads ahead of its scope ([`SupertableReader::read_ahead_search`]).
+const READ_AHEAD_MAX_FILES: usize = 64;
 /// Most files a ranked search may cover for each to read its page index beside the search: past
 /// this, the files without a hit would read more than the round trip saves.
 const PAGE_INDEX_AHEAD_MAX_FILES: usize = 64;

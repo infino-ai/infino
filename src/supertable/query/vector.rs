@@ -8435,19 +8435,30 @@ impl SupertableReader {
         .await
     }
 
-    /// [`Self::candidate_scope`] for a ranked text search, where a superfile's set may be in blob
-    /// ids, which the search checks without reading the doc-id map (hundreds of megabytes on a
-    /// large superfile). A set is in blob ids when all of these hold, and in rows otherwise:
-    /// - Every range leaf of `plan` holds every row of the superfile by its statistics, since a
-    ///   range index gives rows; such a leaf bounds nothing there.
-    /// - The blob reorders its documents; a blob in row order needs no map anyway.
-    /// - The superfile has no deleted row, since deletes are rows.
+    /// [`Self::rank_scope_over`] over the superfiles `filters` may match.
+    #[cfg(test)]
     pub(crate) async fn rank_scope(
         &self,
         filters: &[Expr],
         plan: &CandidatePlan,
     ) -> Result<RankScope, QueryError> {
         let superfiles = self.superfiles_a_where_may_match(filters, plan).await?;
+        self.rank_scope_over(superfiles, plan).await
+    }
+
+    /// [`Self::candidate_scope`] for a ranked text search over `superfiles`, the ones its `WHERE`
+    /// may match ([`Self::superfiles_a_where_may_match`]), where a superfile's set may be in blob
+    /// ids, which the search checks without reading the doc-id map (hundreds of megabytes on a
+    /// large superfile). A set is in blob ids when all of these hold, and in rows otherwise:
+    /// - Every range leaf of `plan` holds every row of the superfile by its statistics, since a
+    ///   range index gives rows; such a leaf bounds nothing there.
+    /// - The blob reorders its documents; a blob in row order needs no map anyway.
+    /// - The superfile has no deleted row, since deletes are rows.
+    pub(crate) async fn rank_scope_over(
+        &self,
+        superfiles: Vec<Arc<SuperfileEntry>>,
+        plan: &CandidatePlan,
+    ) -> Result<RankScope, QueryError> {
         if superfiles.is_empty() {
             return Ok(RankScope::empty());
         }

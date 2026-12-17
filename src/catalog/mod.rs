@@ -7148,22 +7148,27 @@ mod tests {
     /// when no floor names candidates: their postings, located by the term index, with the length
     /// array beside them. The array read after the postings is a second.
     const RANKED_TERMS_MOST_ROUNDS: usize = 1;
+    /// Most rounds of superfile reads a ranked search under a keyword `WHERE` takes on the
+    /// appended file: the `WHERE`'s postings with the search's postings and length array beside
+    /// them, then the hits' rows. The search's reads after the `WHERE`'s are a third.
+    const RANKED_SCOPED_MOST_ROUNDS: usize = 2;
 
     /// A table `logs_ranked` in a fresh directory of RANKED_ROUNDS_ROWS rows, `body` full-text
     /// with `error` on every third row and a distinct word on each, and `svc` a plain column:
     /// one file, or RANKED_ROUNDS_APPENDS appends merged into one reordered file.
     fn ranked_rounds_table(merged: bool) -> tempfile::TempDir {
+        ranked_rounds_table_indexed(merged, IndexSpec::new().fts("body"))
+    }
+
+    /// [`ranked_rounds_table`] indexed as `spec` says.
+    fn ranked_rounds_table_indexed(merged: bool, spec: IndexSpec) -> tempfile::TempDir {
         let (conn, dir) = storage_conn();
         let schema = Arc::new(Schema::new(vec![
             Field::new("svc", DataType::LargeUtf8, false),
             Field::new("body", DataType::LargeUtf8, false),
         ]));
         let table = conn
-            .create_table(
-                "logs_ranked",
-                Arc::clone(&schema),
-                IndexSpec::new().fts("body"),
-            )
+            .create_table("logs_ranked", Arc::clone(&schema), spec)
             .expect("create");
         let all: Vec<usize> = (0..RANKED_ROUNDS_ROWS).collect();
         let batch = RecordBatch::try_new(
@@ -7337,6 +7342,63 @@ mod tests {
         assert_eq!(ids(&batches), expected);
         assert!(
             (1..=RANKED_TERMS_MOST_ROUNDS).contains(&rounds),
+            "the file's reads took {rounds} rounds"
+        );
+    }
+
+    /// A ranked search under a `WHERE` its index bounds reads the search's postings and length
+    /// array while the `WHERE` reads its own, not after.
+    #[test]
+    fn a_scoped_ranked_search_reads_its_postings_beside_its_scope() {
+        // One appended file of RANKED_ROUNDS_ROWS rows, `svc` keyword-indexed, searched cold for
+        // `error` where `svc = 'svc3'`:
+        //  - RANKED_ROUNDS_HITS rows, each holding `error` and `svc3`, equal to a warm
+        //    connection's;
+        //  - the file's reads take at most RANKED_SCOPED_MOST_ROUNDS rounds.
+        // This test pins the search's reads ahead of the scope that admits its rows.
+        let dir = ranked_rounds_table_indexed(
+            false,
+            IndexSpec::new()
+                .fts("body")
+                .fts(FtsField::new("svc").analyzer("keyword")),
+        );
+        let sql = format!(
+            "SELECT _id, svc, body FROM bm25_search('logs_ranked', 'body', 'error', \
+             {RANKED_ROUNDS_HITS}) WHERE svc = 'svc3' ORDER BY _id"
+        );
+        let rows = |batches: &[RecordBatch]| -> Vec<(i128, String, String)> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let ids = batch.column(0).as_primitive::<Decimal128Type>();
+                    let svc = batch.column(1).as_string::<i64>();
+                    let body = batch.column(2).as_string::<i64>();
+                    (0..batch.num_rows())
+                        .map(|i| {
+                            (
+                                ids.value(i),
+                                svc.value(i).to_owned(),
+                                body.value(i).to_owned(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let (batches, rounds) = ranked_rounds_of(&dir, &sql);
+        let warm = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        warm.open_table("logs_ranked").expect("open");
+        let expected = rows(&warm.query_sql(&sql).expect("sql"));
+        assert_eq!(expected.len(), RANKED_ROUNDS_HITS);
+        assert!(
+            expected
+                .iter()
+                .all(|(_, svc, body)| svc == "svc3" && body.starts_with("error ")),
+            "{expected:?}"
+        );
+        assert_eq!(rows(&batches), expected);
+        assert!(
+            (1..=RANKED_SCOPED_MOST_ROUNDS).contains(&rounds),
             "the file's reads took {rounds} rounds"
         );
     }

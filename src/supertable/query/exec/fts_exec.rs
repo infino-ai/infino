@@ -436,10 +436,23 @@ impl ExecutionPlan for Bm25Exec {
                 Bm25Query::Terms { query: text, mode } if !filters.is_empty() => {
                     let plan = candidate_plan_for_filters(reader.manifest(), &filters);
                     // The search's terms are looked up in the term index while the `WHERE`
-                    // resolves, which reads other terms: the two rounds of lookups overlap.
-                    let (scope, ()) = tokio::join!(
-                        reader.rank_scope(&filters, &plan),
+                    // finds its files, and the files' postings and length arrays are read while
+                    // it resolves its rows, which reads other postings: each round of the search's
+                    // reads overlaps one of the scope's.
+                    let (superfiles, ()) = tokio::join!(
+                        reader.superfiles_a_where_may_match(&filters, &plan),
                         reader.prefetch_term_runs(&column, text, *mode),
+                    );
+                    let superfiles = superfiles?;
+                    let (scope, ()) = tokio::join!(
+                        reader.rank_scope_over(superfiles.clone(), &plan),
+                        reader.read_ahead_search(
+                            &column,
+                            text,
+                            *mode,
+                            &superfiles,
+                            reads_rows(&reader, &output_schema, projection.as_deref()),
+                        ),
                     );
                     Some(scope?)
                 }
@@ -512,6 +525,26 @@ impl ExecutionPlan for Bm25Exec {
     }
 }
 
+/// Whether a search's `projection` of `output_schema` takes columns beyond the id and the score,
+/// which its hits' rows are read for after the search.
+fn reads_rows(
+    reader: &SupertableReader,
+    output_schema: &SchemaRef,
+    projection: Option<&[usize]>,
+) -> bool {
+    let fields = output_schema.fields();
+    let id = reader.options().id_column.as_str();
+    let beyond = |at: usize| {
+        fields
+            .get(at)
+            .is_some_and(|field| field.name() != id && field.name() != SCORE_COLUMN)
+    };
+    match projection {
+        Some(projection) => projection.iter().any(|&at| beyond(at)),
+        None => (0..fields.len()).any(beyond),
+    }
+}
+
 /// One `bm25_search` call's fixed inputs, borrowed by each ranking round
 /// [`Bm25Exec::execute`] runs.
 struct RankedCall<'a> {
@@ -529,17 +562,7 @@ impl RankedCall<'_> {
     /// Whether the call returns columns beyond the id and the score, which its hits' rows are
     /// read for after the search.
     fn reads_rows(&self) -> bool {
-        let fields = self.output_schema.fields();
-        let id = self.reader.options().id_column.as_str();
-        let beyond = |at: usize| {
-            fields
-                .get(at)
-                .is_some_and(|field| field.name() != id && field.name() != SCORE_COLUMN)
-        };
-        match self.projection {
-            Some(projection) => projection.iter().any(|&at| beyond(at)),
-            None => (0..fields.len()).any(beyond),
-        }
+        reads_rows(self.reader, self.output_schema, self.projection)
     }
 
     /// The kernel's `want` best hits within `scope` (`None` searches the
