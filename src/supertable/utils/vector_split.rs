@@ -38,6 +38,7 @@ use crate::supertable::{error::BuildError, manifest::ManifestSnapshot};
 const MAX_NULL_OFFSETS_IN_ERROR: usize = 5;
 
 /// A batch split into its scalar columns and its vector columns.
+#[derive(Debug)]
 pub(crate) struct SplitBatch<'a> {
     /// The non-vector columns, in the batch's order.
     pub scalar: RecordBatch,
