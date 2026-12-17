@@ -9724,6 +9724,86 @@ mod tests {
         }
     }
 
+    /// A filter on a flag column alone (`flag`, `NOT flag`, `flag IS TRUE`), which the planner
+    /// simplifies `flag = true` to, is counted from the manifest's value counts with no scan, and
+    /// reads only the files that can hold a match.
+    #[test]
+    fn a_flag_filter_is_counted_from_stats() {
+        let conn = connect("memory://").expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("quiet", DataType::Boolean, true),
+        ]));
+        let table = conn
+            .create_table("flags", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let rows = |titles: &[&str], quiet: Vec<Option<bool>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(titles.to_vec())),
+                    Arc::new(BooleanArray::from(quiet)),
+                ],
+            )
+            .expect("batch")
+        };
+        table
+            .append(&rows(&["a", "b", "c"], vec![Some(false); 3]), None)
+            .expect("append all false");
+        table
+            .append(
+                &rows(&["d", "e", "f"], vec![Some(true), None, Some(false)]),
+                None,
+            )
+            .expect("append mixed");
+        let count = |sql: &str| {
+            conn.query_sql(sql).expect(sql)[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 count")
+                .value(0)
+        };
+        for (sql, want) in [
+            ("SELECT count(*) FROM flags WHERE quiet", 1),
+            ("SELECT count(*) FROM flags WHERE quiet = true", 1),
+            ("SELECT count(*) FROM flags WHERE quiet IS TRUE", 1),
+            ("SELECT count(*) FROM flags WHERE NOT quiet", 4),
+            ("SELECT count(*) FROM flags WHERE quiet IS FALSE", 4),
+        ] {
+            assert_eq!(count(sql), want, "{sql}");
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            assert!(
+                !scans(&plan),
+                "answered from manifest stats, no scan: {sql}"
+            );
+        }
+        let titles = |sql: &str| {
+            let mut out: Vec<String> = conn
+                .query_sql(sql)
+                .expect(sql)
+                .iter()
+                .flat_map(|b| {
+                    let t = b.column(0).as_string::<i64>();
+                    (0..b.num_rows())
+                        .map(|i| t.value(i).to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(titles("SELECT title FROM flags WHERE quiet"), vec!["d"]);
+        assert_eq!(
+            titles("SELECT title FROM flags WHERE NOT quiet"),
+            vec!["a", "b", "c", "f"]
+        );
+        assert_eq!(
+            titles("SELECT title FROM flags WHERE quiet IS NOT TRUE"),
+            vec!["a", "b", "c", "e", "f"]
+        );
+    }
+
     /// Distinct values one append of the past-the-limits fixture holds: a table past what a
     /// superfile keeps, since each entry takes at least its 8-byte count.
     const PAST_THE_FILE_BUDGET: usize = VALUE_TABLES_BUDGET_BYTES / size_of::<u64>() + 1;
