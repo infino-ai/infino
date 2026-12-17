@@ -93,9 +93,13 @@ static CGROUP_LIMIT: OnceLock<Option<u64>> = OnceLock::new();
 /// hand-back.
 const HAND_BACK_EVERY: Duration = SAMPLE_EVERY;
 
-/// The next hand-back also waits at least this many times as long as the last one took. On a large
-/// heap each is slow and holds up allocation, so this keeps them to a fifth of the time.
+/// After a hand-back that left the process over, the next also waits this many times as long as
+/// that one took, up to [`LONGEST_REST`]: on a large heap each is slow and holds up allocation.
 const FUTILE_REST: u32 = 4;
+
+/// Half the time a statement waits for room, so a second hand-back falls inside its wait: memory a
+/// statement that finished meanwhile freed is given back before the waiting one is refused.
+const LONGEST_REST: Duration = Duration::from_millis(500);
 
 /// The hand-back every statement over the limit shares.
 static HAND_BACK: LazyLock<HandBack> =
@@ -373,8 +377,8 @@ pub(crate) async fn process_over_limit_after_hand_back(
 }
 
 /// One hand-back at a time. After one that left the process over its limit, the next waits
-/// `every`, or [`FUTILE_REST`] times as long as that one took if that is longer, unless a stopped
-/// statement let memory go since that one started.
+/// `every`, or longer if that one was slow ([`futile_rest`]), unless a stopped statement let memory
+/// go since that one started.
 struct HandBack {
     /// When the last hand-back started and ended, if it left the process over its limit. Held
     /// while one runs, by the hand-back itself: it runs on if the statement that started it is
@@ -408,8 +412,8 @@ impl HandBack {
         // A start that waited may find the hand-back it waited on brought the process under.
         let anon = over()?;
         if last.is_some_and(|(started, ended)| {
-            let rest = self.every.max((ended - started) * FUTILE_REST);
-            ended.elapsed() < rest && !(self.let_go_since)(started)
+            let rest = futile_rest(ended - started);
+            ended.elapsed() < self.every.max(rest) && !(self.let_go_since)(started)
         }) {
             return Some(anon);
         }
@@ -422,6 +426,11 @@ impl HandBack {
         .await
         .unwrap_or(Some(anon))
     }
+}
+
+/// How long to leave the allocator alone after a hand-back that took `spent` and did not help.
+fn futile_rest(spent: Duration) -> Duration {
+    (spent * FUTILE_REST).min(LONGEST_REST)
 }
 
 /// Resolves with the process's anonymous resident bytes once a sample passes
@@ -522,6 +531,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::supertable::query::exec::common::ROOM_WAIT;
 
     /// Longer than several samples, so a limit that was going to trip would
     /// have.
@@ -936,7 +946,7 @@ mod tests {
     /// allocation meanwhile. After one that did not help, the next waits longer the longer it took.
     #[tokio::test]
     async fn a_slow_futile_hand_back_holds_the_next_off_for_longer() {
-        const SLOW: Duration = Duration::from_millis(300);
+        const SLOW: Duration = Duration::from_millis(100);
         let hand_back = HandBack::new(Duration::ZERO, never_let_go);
         let purges = Arc::new(AtomicUsize::new(0));
         let slow = || {
@@ -951,9 +961,15 @@ mod tests {
             assert_eq!(read, Some(OVER));
         }
         assert_eq!(purges.load(Ordering::Acquire), 1, "the second start waits");
-        sleep(SLOW * FUTILE_REST).await;
+        sleep(LONGEST_REST).await;
         hand_back.over_after(|| Some(OVER), slow()).await;
         assert_eq!(purges.load(Ordering::Acquire), 2, "and not for good");
+    }
+
+    /// However slow one was, a statement that starts waiting with it gets a second.
+    #[test]
+    fn a_waiting_statement_outlasts_the_longest_rest() {
+        assert!(futile_rest(ROOM_WAIT) * 2 <= ROOM_WAIT);
     }
 
     /// Only a hand-back that left the process over holds the next one off, and only until a

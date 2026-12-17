@@ -389,14 +389,14 @@ pub(crate) async fn collect_plan_metered(
 const ROOM_DIVISOR: u64 = 10;
 
 /// How long a statement waiting for room ([`ROOM_WAIT`]) waits between tries. The hand-back skips
-/// a try this soon after one that left the process over, unless a stopped statement let memory go
+/// a try too soon after one that left the process over, unless a stopped statement let memory go
 /// since.
 const FUTILE_ROOM_BACKOFF: Duration = Duration::from_millis(100);
 
 /// How long a statement that finds the process over its limit waits for room before it is refused:
 /// a stopped statement holds its memory until the work it had already started finishes. An update
 /// or delete holds its table's writer while its own scan waits.
-const ROOM_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const ROOM_WAIT: Duration = Duration::from_secs(1);
 
 /// While memory is given back for a running statement, the process may grow by [`tolerance`] over
 /// this before the statement is refused. Counted from where the process is, not from the limit: a
