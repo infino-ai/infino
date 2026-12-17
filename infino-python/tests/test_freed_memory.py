@@ -15,6 +15,8 @@ import pytest
 
 MIB = 1024 * 1024
 LIMIT_BYTES = 400 * MIB
+# The script takes about a second.
+TIMEOUT_S = 120
 
 # Its own process: the limit is read from the config once, and belongs to the whole process.
 SCRIPT = """
@@ -65,5 +67,6 @@ def test_a_query_gives_freed_memory_back_before_it_is_refused(tmp_path):
         env={**os.environ, "XDG_CONFIG_HOME": str(tmp_path / "config")},
         capture_output=True,
         text=True,
+        timeout=TIMEOUT_S,
     )
     assert done.returncode == 0, done.stderr
