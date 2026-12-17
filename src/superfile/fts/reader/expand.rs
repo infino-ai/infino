@@ -1048,7 +1048,13 @@ impl FtsReader {
         let mut out = Vec::with_capacity(terms.len());
         for term in terms {
             let (proven, term_work) = match space {
+                // A blob in row order stores each row under its own number: its ids are its rows,
+                // and the term's bitmap of them is the rows' bitmap, with no list between.
                 SetSpace::BlobIds => {
+                    self.term_blob_id_bitmap(column, term, prefetched, dict)
+                        .await?
+                }
+                SetSpace::Rows if !self.has_doc_map() => {
                     self.term_blob_id_bitmap(column, term, prefetched, dict)
                         .await?
                 }
