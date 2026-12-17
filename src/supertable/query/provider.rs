@@ -104,7 +104,7 @@ use datafusion::{
 };
 use futures::{
     FutureExt,
-    future::{BoxFuture, join, try_join_all},
+    future::{BoxFuture, join, join_all, try_join_all},
 };
 use object_store::ObjectStore as OsObjectStore;
 use parquet::{
@@ -2069,7 +2069,16 @@ impl SupertableProvider {
     /// Nothing is read without a term index; superfiles the index does not
     /// list are left out of both the value's rows and the rows it is
     /// measured against.
-    pub(crate) async fn read_value_frequencies(&self, filters: &[Expr]) {
+    ///
+    /// The lookups that read them are a round trip before the statement runs, and the statement
+    /// then looks up its own terms: the whole terms of `filters` and `also` (more terms by column,
+    /// such as the values a grouping counts). Those are looked up beside the frequencies' values,
+    /// in the same round, and the statement finds them in the index's kept runs.
+    pub(crate) async fn read_value_frequencies(
+        &self,
+        filters: &[Expr],
+        also: &[(String, Vec<String>)],
+    ) {
         let manifest = &self.manifest;
         let fts_cols = self.fts_cols_set();
         let mut wanted: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -2118,6 +2127,28 @@ impl SupertableProvider {
             .filter(|entry| live.contains(&entry.superfile_id))
             .map(|entry| entry.n_docs)
             .sum();
+        // Every column's terms at once: the frequencies' values, the filters' whole terms and
+        // `also`. Each column's lookup reads its own slices of the index.
+        let mut ahead: Vec<(String, Vec<String>)> = also.to_vec();
+        for filter in &exact {
+            whole_terms_of(filter, &mut ahead);
+        }
+        for (column, needles) in &wanted {
+            add_terms(&mut ahead, column, needles.iter().map(|n| (*n).to_owned()));
+        }
+        join_all(ahead.iter().map(|(column, terms)| {
+            let index = &index;
+            async move {
+                let Some(field) = manifest.field_id(column) else {
+                    return;
+                };
+                let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
+                if let Err(error) = index.runs_many(field, &refs).await {
+                    debug!(%error, column, "a statement's terms were not looked up ahead of it");
+                }
+            }
+        }))
+        .await;
         for (column, needles) in wanted {
             let Some(field) = manifest.field_id(column) else {
                 continue;
@@ -5311,6 +5342,37 @@ impl Selected {
     }
 }
 
+/// Add to `out`, by column, the whole terms `filter` looks up: its whole-term leaves' values and
+/// its texts' tokens, each once.
+fn whole_terms_of(filter: &ExactFilter, out: &mut Vec<(String, Vec<String>)>) {
+    for leaf in filter.leaves().into_iter().filter(|leaf| leaf.whole()) {
+        add_terms(out, &leaf.column, [leaf.needle.clone()]);
+    }
+    for text in filter.texts() {
+        add_terms(out, &text.column, text.query.tokens().iter().cloned());
+    }
+}
+
+/// Add `terms` to `column`'s list in `out`, each once.
+fn add_terms(
+    out: &mut Vec<(String, Vec<String>)>,
+    column: &str,
+    terms: impl IntoIterator<Item = String>,
+) {
+    let at = match out.iter().position(|(seen, _)| seen == column) {
+        Some(at) => at,
+        None => {
+            out.push((column.to_owned(), Vec::new()));
+            out.len() - 1
+        }
+    };
+    for term in terms {
+        if !out[at].1.contains(&term) {
+            out[at].1.push(term);
+        }
+    }
+}
+
 struct ExactCheck {
     /// The conjunction as the dictionary answers it: an `AND` of the
     /// conjuncts.
@@ -5474,29 +5536,7 @@ impl ExactCheck {
     /// for the term index to locate before the scan.
     fn whole_terms(&self) -> Vec<(String, Vec<String>)> {
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
-        for leaf in self.filter.leaves().into_iter().filter(|leaf| leaf.whole()) {
-            match out.iter_mut().find(|(column, _)| *column == leaf.column) {
-                Some((_, terms)) if !terms.contains(&leaf.needle) => {
-                    terms.push(leaf.needle.clone())
-                }
-                Some(_) => {}
-                None => out.push((leaf.column.clone(), vec![leaf.needle.clone()])),
-            }
-        }
-        for text in self.filter.texts() {
-            let at = match out.iter().position(|(column, _)| *column == text.column) {
-                Some(at) => at,
-                None => {
-                    out.push((text.column.clone(), Vec::new()));
-                    out.len() - 1
-                }
-            };
-            for token in text.query.tokens() {
-                if !out[at].1.contains(token) {
-                    out[at].1.push(token.clone());
-                }
-            }
-        }
+        whole_terms_of(&self.filter, &mut out);
         out
     }
 

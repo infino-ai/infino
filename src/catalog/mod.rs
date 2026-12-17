@@ -7148,6 +7148,17 @@ mod tests {
     /// when no floor names candidates: their postings, located by the term index, with the length
     /// array beside them. The array read after the postings is a second.
     const RANKED_TERMS_MOST_ROUNDS: usize = 1;
+    /// Rows of the grouped-lookup test: enough distinct words that its term index's slices are
+    /// past the size read whole.
+    const GROUPED_LOOKUP_ROWS: usize = 30_000;
+    /// Spreads each row's second word over many values, so no two rows share it.
+    const GROUPED_LOOKUP_SPREAD: usize = 7919;
+    /// Most rounds of term-index slice reads the grouped count takes: its own terms and the
+    /// values it groups by, beside the equality's value frequency. Looked up after, they are a
+    /// second.
+    const GROUPED_LOOKUP_MOST_ROUNDS: usize = 1;
+    /// What a term index slice's path holds.
+    const TERM_INDEX_SLICE_FRAGMENT: &str = "term-index/slice";
     /// Most rounds of superfile reads a ranked search under a keyword `WHERE` takes on the
     /// appended file: the `WHERE`'s postings with the search's postings and length array beside
     /// them, then the hits' rows. The search's reads after the `WHERE`'s are a third.
@@ -7400,6 +7411,103 @@ mod tests {
         assert!(
             (1..=RANKED_SCOPED_MOST_ROUNDS).contains(&rounds),
             "the file's reads took {rounds} rounds"
+        );
+    }
+
+    /// A grouped count under a `keyword` equality looks up its own terms, and the values it
+    /// groups by, beside the equality's value frequency: one round of term-index reads, where
+    /// the frequency's lookup and the plan's were two.
+    #[test]
+    fn a_grouped_count_looks_up_its_terms_beside_the_value_frequencies() {
+        // GROUPED_LOOKUP_ROWS rows, `svc` and `sev` keyword-indexed and `body` full-text, each
+        // body holding words no other row holds, so the term index's slices are read by range;
+        // `error` on every third row. Counted cold per `sev` where `svc = 'svc3'` and the body
+        // holds `error`:
+        //  - the counts equal a warm connection's, and sum to the rows the filter holds;
+        //  - the term index's slices are read in at most GROUPED_LOOKUP_MOST_ROUNDS rounds.
+        // This test pins the statement's lookups made beside the planning ones.
+        let (conn, dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("svc", DataType::LargeUtf8, false),
+            Field::new("sev", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs_grouped",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .fts("body")
+                    .fts(FtsField::new("svc").analyzer("keyword"))
+                    .fts(FtsField::new("sev").analyzer("keyword")),
+            )
+            .expect("create");
+        let rows: Vec<usize> = (0..GROUPED_LOOKUP_ROWS).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(LargeStringArray::from(
+                    rows.iter()
+                        .map(|&r| format!("svc{}", r % 7))
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    rows.iter()
+                        .map(|&r| format!("sev{}", r % 3))
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    rows.iter()
+                        .map(|&r| match r % 3 {
+                            0 => format!("error w{r} x{}", r * GROUPED_LOOKUP_SPREAD),
+                            _ => format!("ok w{r} x{}", r * GROUPED_LOOKUP_SPREAD),
+                        })
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        table.append(&batch, None).expect("append");
+        drop(table);
+        drop(conn);
+        let sql = "SELECT sev, count(*) AS n FROM logs_grouped WHERE svc = 'svc3' \
+                   AND text_match(body, 'error') GROUP BY sev ORDER BY sev";
+        let counts = |batches: &[RecordBatch]| -> Vec<(String, i64)> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let sev = batch.column(0).as_string::<i64>();
+                    let n = batch.column(1).as_primitive::<Int64Type>();
+                    (0..batch.num_rows())
+                        .map(|i| (sev.value(i).to_owned(), n.value(i)))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let stores = Arc::new(SlowStores::default());
+        let wrapping = Arc::clone(&stores);
+        let cold = connect_with(
+            dir.path().to_str().expect("utf8 path"),
+            ConnectOptions::new().with_storage_wrapper(move |inner| wrapping.wrap(inner)),
+        )
+        .expect("connect");
+        cold.open_table("logs_grouped").expect("open");
+        let marks = store_marks(&stores);
+        let got = counts(&cold.query_sql(sql).expect("sql"));
+        let rounds = marks
+            .iter()
+            .map(|(store, mark)| store.busy_periods_of_since(TERM_INDEX_SLICE_FRAGMENT, *mark))
+            .max()
+            .unwrap_or_default();
+        let warm = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        warm.open_table("logs_grouped").expect("open");
+        let expected = counts(&warm.query_sql(sql).expect("sql"));
+        let held = rows.iter().filter(|&&r| r % 7 == 3 && r % 3 == 0).count() as i64;
+        assert_eq!(expected.iter().map(|(_, n)| n).sum::<i64>(), held);
+        assert_eq!(got, expected);
+        assert!(
+            (1..=GROUPED_LOOKUP_MOST_ROUNDS).contains(&rounds),
+            "the term index's slices took {rounds} rounds"
         );
     }
 

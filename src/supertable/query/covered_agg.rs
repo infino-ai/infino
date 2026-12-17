@@ -396,12 +396,22 @@ pub(crate) async fn prepare_aggregate_inputs(
 /// For each table `plan` reads, how many rows hold the `keyword` values its
 /// filters compare to, read from the term index before the plan is
 /// optimized: the pushdown decides by them whether an equality is read from
-/// the postings (see [`SupertableProvider::read_value_frequencies`]).
+/// the postings (see [`SupertableProvider::read_value_frequencies`]). The
+/// values the statistics list for each `keyword` column the plan groups by,
+/// which a grouped count looks up, go in the same lookups.
 async fn read_value_frequencies(plan: &LogicalPlan) -> Result<(), QueryError> {
     let mut providers: Vec<SupertableProvider> = Vec::new();
     let mut filters: Vec<Expr> = Vec::new();
+    let mut grouped: HashSet<String> = HashSet::new();
     plan.apply_with_subqueries(|node| {
         match node {
+            LogicalPlan::Aggregate(aggregate) => {
+                for expr in &aggregate.group_expr {
+                    if let Expr::Column(column) = expr {
+                        grouped.insert(column.name.clone());
+                    }
+                }
+            }
             LogicalPlan::Filter(filter) => {
                 filters.extend(split_conjunction(&filter.predicate).into_iter().cloned());
             }
@@ -421,13 +431,40 @@ async fn read_value_frequencies(plan: &LogicalPlan) -> Result<(), QueryError> {
     if filters.is_empty() {
         return Ok(());
     }
-    join_all(
-        providers
-            .iter()
-            .map(|provider| provider.read_value_frequencies(&filters)),
-    )
+    join_all(providers.iter().map(|provider| {
+        let also = grouped_values(provider, &grouped);
+        let filters = &filters;
+        async move { provider.read_value_frequencies(filters, &also).await }
+    }))
     .await;
     Ok(())
+}
+
+/// Each of `grouped` that is a `keyword` column of `provider`, with the values its statistics
+/// list, when they are few enough for a grouped count to look them up
+/// ([`GROUP_POSTINGS_MAX_VALUES`]).
+fn grouped_values(
+    provider: &SupertableProvider,
+    grouped: &HashSet<String>,
+) -> Vec<(String, Vec<String>)> {
+    keyword_columns(provider.manifest())
+        .into_iter()
+        .filter(|column| grouped.contains(column))
+        .filter_map(|column| {
+            let counts = provider.exact_value_counts(&column)?;
+            let values = counts
+                .entries()
+                .iter()
+                .filter_map(|(value, _)| match value {
+                    ScalarValue::Utf8(Some(s))
+                    | ScalarValue::LargeUtf8(Some(s))
+                    | ScalarValue::Utf8View(Some(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<String>>();
+            (values.len() <= GROUP_POSTINGS_MAX_VALUES).then_some((column, values))
+        })
+        .collect()
 }
 
 /// A `keyword` column's live value counts read from its term index before
