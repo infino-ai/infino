@@ -1843,7 +1843,7 @@ async fn lazy_background_fill(
     // The lazy entry's footer is already decoded: the swapped-in reader shares it.
     let Some((block_source, lazy_footer)) = store.cached.get(uri).and_then(|entry| {
         let source = entry.block_source().cloned()?;
-        Some((source, entry.reader.decoded_footer()))
+        Some((source, (!holed).then(|| entry.reader.decoded_footer())))
     }) else {
         // Check the bytes as an install would: a file under the cache name has always passed.
         if !holed && store.config.crc_verification.verifies_on_landing() {
@@ -1874,7 +1874,7 @@ async fn lazy_background_fill(
             let reader = open_mapped_reader(
                 &mmap_arc,
                 mapped,
-                Some(lazy_footer),
+                lazy_footer,
                 OpenOptions {
                     verify_crc: store.config.crc_verification.verifies_on_landing(),
                 },
@@ -1905,10 +1905,8 @@ async fn lazy_background_fill(
     // With no vector hole the mmap serves every range, and the block file is dead weight.
     if let Some(installed) = installed.filter(|_| !holed) {
         // The footer the landing shared is counted now, not at a first scan that may never come,
-        // so the metadata budget can let the file go.
-        if installed.reader.first_heap_count() {
-            store.charge_heap(uri, &installed.reader, installed.reader.footer_heap_bytes());
-        }
+        // so a later pass over the metadata budget can let the file go.
+        store.count_footer(uri, &installed.reader);
         store.drop_block_file(uri);
     }
     Ok(())
@@ -6453,9 +6451,9 @@ mod tests {
 
     /// A download landing over a lazy entry shares the lazy reader's decoded footer, with the page
     /// index a scan loaded, instead of parsing it again, whether or not a query still holds that
-    /// reader, and counts it against the metadata budget though no statement scanned the file. The repeat read finds it mapped, with
-    /// no fetch and no parse. (A held reader reads the landed copy with no GET: see
-    /// `a_replaced_block_source_reads_the_promoted_copy`.)
+    /// reader, and counts it against the metadata budget though no statement scanned the file. The
+    /// repeat read finds it mapped, with no fetch and no parse. (A held reader reads the landed
+    /// copy with no GET: see `a_replaced_block_source_reads_the_promoted_copy`.)
     #[tokio::test]
     async fn a_landed_file_shares_the_lazy_footer_and_counts_it_unscanned() {
         for (held, scanned) in [(false, false), (true, false), (false, true), (true, true)] {

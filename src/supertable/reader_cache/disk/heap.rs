@@ -1088,6 +1088,16 @@ impl DiskCacheStore {
             .get_or_init(|| self.heap_budget().reserve(0))
             .add(bytes);
     }
+
+    /// Count `reader`'s footer as it stands now, with or without its page index, if it grew since
+    /// its last count: a scan that loads the page index after counts what that adds.
+    pub(crate) fn count_footer(&self, uri: &SuperfileUri, reader: &Arc<SuperfileReader>) {
+        let indexed = reader.loaded_parquet_metadata_with_page_index().is_some();
+        let grown = reader.footer_charge(reader.footer_heap_bytes(), indexed);
+        if grown > 0 {
+            self.charge_heap(uri, reader, grown);
+        }
+    }
 }
 
 #[cfg(test)]
