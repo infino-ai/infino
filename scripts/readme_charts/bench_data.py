@@ -237,9 +237,9 @@ VDB_META = {
 
 # (name, top-k search latency ratio vs Lucene, is_infino)
 SBG_ROWS: list[tuple[str, float, bool]] = [
-    ("Infino", 0.42, True),
+    ("Infino", 0.41, True),
     ("Lucene", 1.00, False),
-    ("Tantivy", 1.13, False),
+    ("Tantivy", 1.12, False),
 ]
 
 SBG_META = {
