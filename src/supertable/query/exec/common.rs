@@ -5690,8 +5690,8 @@ mod tests {
             releases: AtomicUsize::new(0),
         });
         crate::memory::register_kept(&cache);
-        let anon = status_anon_rss_bytes().expect("the process reads its memory");
-        let limit = anon / 2;
+        // The process stays over this whatever the tests beside this one free.
+        let limit = 1;
         let statement = StatementMemory::start();
         let task_ctx = shared_io_runtime().block_on(
             Arc::clone(&statement).scope(async { metered(Arc::new(TaskContext::default())) }),
