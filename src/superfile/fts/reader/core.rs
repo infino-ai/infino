@@ -989,8 +989,7 @@ impl FtsReader {
         fresh
     }
 
-    /// What [`Self::without_query_data`] leaves behind, in bytes, for a test that it was left.
-    #[cfg(test)]
+    /// What [`Self::without_query_data`] leaves behind, in bytes.
     pub(crate) fn query_data_bytes(&self) -> usize {
         let doc_map = match (self.doc_map.get(), &self.doc_map_region) {
             (Some(DocMap::Permuted(map)), Some(_)) => map.len().max(1),

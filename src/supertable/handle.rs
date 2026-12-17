@@ -312,6 +312,11 @@ impl Supertable {
     pub(crate) fn kept_reader_bytes(&self) -> (usize, usize) {
         self.inner.options.store.kept_readers()
     }
+
+    /// The readers the table keeps, by address, sorted.
+    pub(crate) fn kept_reader_addresses(&self) -> Vec<usize> {
+        self.inner.options.store.kept_reader_addresses()
+    }
 }
 
 /// Internal shared state. Every `Supertable` clone holds one Arc

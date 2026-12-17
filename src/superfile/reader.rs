@@ -1358,9 +1358,9 @@ impl SuperfileReader {
     }
 
     /// What reads have loaded into this reader from the file's data, which
-    /// [`Self::without_query_data`] leaves out, in bytes: for a test that a
-    /// table keeping only metadata kept none of it.
-    #[cfg(test)]
+    /// [`Self::without_query_data`] leaves out, in bytes; a cache it does not
+    /// weigh counts as a byte when it holds anything. Zero for a reader no
+    /// query has loaded data into, which need not be replaced.
     pub(crate) fn query_data_bytes(&self) -> usize {
         let scored = self
             .scored_fts

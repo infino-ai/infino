@@ -150,6 +150,13 @@ pub trait SuperfileReaderCache: Send + Sync {
         0
     }
 
+    /// The readers [`Self::keep_lazy`] kept, by address, so a test can tell
+    /// a reader kept as it was from one replaced. Default: nothing is kept.
+    #[cfg(test)]
+    fn kept_reader_addresses(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
     /// How many readers [`Self::keep_lazy`] kept, and what they hold
     /// together. Default: nothing is kept.
     #[cfg(test)]

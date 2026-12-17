@@ -279,7 +279,6 @@ impl ColumnReader {
     }
 
     /// What [`Self::without_query_data`] leaves behind, in bytes.
-    #[cfg(test)]
     fn query_data_bytes(&self) -> usize {
         let parsed = self.lazy_sq8_parsed.get().map_or(0, |parsed| {
             sq8_meta_bytes(
@@ -552,8 +551,7 @@ impl VectorReader {
         }
     }
 
-    /// What [`Self::without_query_data`] leaves behind, in bytes, for a test that it was left.
-    #[cfg(test)]
+    /// What [`Self::without_query_data`] leaves behind, in bytes.
     pub(crate) fn query_data_bytes(&self) -> usize {
         let stashed = self
             .cold_stable_id_region
@@ -4953,7 +4951,6 @@ struct TransposedCluster {
 
 impl TransposedCodeCache {
     /// Bytes of the transposed blocks built so far.
-    #[cfg(test)]
     fn held_bytes(&self) -> usize {
         self.clusters
             .lock()

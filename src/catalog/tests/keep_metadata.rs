@@ -400,3 +400,37 @@ fn keeping_only_metadata_refuses_a_disk_cache() {
     )
     .expect("keeping everything takes a disk cache");
 }
+
+#[test]
+fn a_query_that_reads_no_file_replaces_no_reader() {
+    // A connection keeping only metadata runs a count, which leaves its
+    // readers holding only metadata; then a statement that reads no table.
+    //  - The second leaves every kept reader as it was, the same readers.
+    // Then the count again, which loads data into the readers: after it they
+    // are replaced, with metadata only.
+    // This test pins that the drop after a query replaces only the readers
+    // that query loaded data into.
+    let dir = write_table();
+    let (conn, stores) = slow_conn(&dir, KeepBetweenQueries::Metadata);
+    let count = SHAPES[0].1;
+    run(&conn, &stores, count);
+    let table = conn.open_table_handle(TABLE).expect("open");
+    let kept = table.kept_reader_addresses();
+    assert_eq!(kept.len(), TABLE_FILES, "the count kept a reader per file");
+    run(&conn, &stores, "SELECT 1");
+    assert_eq!(
+        table.kept_reader_addresses(),
+        kept,
+        "a statement reading no file replaced a reader"
+    );
+    run(&conn, &stores, count);
+    let (readers, _) = table.kept_reader_bytes();
+    assert_eq!(readers, TABLE_FILES);
+    assert_eq!(
+        table.query_data_held()[..]
+            .iter()
+            .map(|(_, b)| b)
+            .sum::<usize>(),
+        0
+    );
+}

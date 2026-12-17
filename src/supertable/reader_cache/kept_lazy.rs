@@ -173,11 +173,13 @@ impl KeptLazyReaders {
         state.reweigh(uri, bytes, self.max_bytes);
     }
 
-    /// Swap every kept reader for one holding only its file's metadata
+    /// Swap every kept reader holding something a query loaded from its
+    /// file's data for one holding only the file's metadata
     /// ([`SuperfileReader::without_query_data`]), weighed again, so nothing a
-    /// query loaded into a reader reaches the next. A caller still holding a
-    /// replaced reader keeps it until it is done; its later loads land in it,
-    /// not in the reader kept now.
+    /// query loaded into a reader reaches the next. A reader holding no such
+    /// data, as after a query that never read its file, stays as it is. A
+    /// caller still holding a replaced reader keeps it until it is done; its
+    /// later loads land in it, not in the reader kept now.
     pub(super) fn keep_only_metadata(self: &Arc<Self>) {
         let uris: Vec<SuperfileUri> = self.state().readers.keys().copied().collect();
         for uri in uris {
@@ -186,6 +188,9 @@ impl KeptLazyReaders {
                 let Some(kept) = state.readers.get_mut(&uri) else {
                     continue;
                 };
+                if kept.reader.query_data_bytes() == 0 {
+                    continue;
+                }
                 let fresh = Arc::new(kept.reader.without_query_data());
                 let dropped = std::mem::replace(&mut kept.reader, Arc::clone(&fresh));
                 state.reweigh(&uri, fresh.held_bytes(), self.max_bytes);

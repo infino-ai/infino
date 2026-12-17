@@ -223,6 +223,18 @@ impl SuperfileReaderCache for InMemoryReaderCache {
     }
 
     #[cfg(test)]
+    fn kept_reader_addresses(&self) -> Vec<usize> {
+        let mut addresses: Vec<usize> = self
+            .kept_lazy
+            .readers()
+            .iter()
+            .map(|reader| Arc::as_ptr(reader) as usize)
+            .collect();
+        addresses.sort_unstable();
+        addresses
+    }
+
+    #[cfg(test)]
     fn kept_readers(&self) -> (usize, usize) {
         let readers = self.kept_lazy.readers();
         let bytes = readers.iter().map(|reader| reader.held_bytes()).sum();
