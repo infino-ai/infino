@@ -536,6 +536,23 @@ pub(crate) struct TierChunks {
     /// reuses: promotion reads a slice whole only once lookups come back to it.
     /// As many as [`READ_WHOLE_SLICES`], like the sets above.
     preloaded: Resident<ContentHash, ()>,
+    /// A slice's terms under a prefix read by range, with their runs, by slice and the prefix's
+    /// key: a query that routes by a prefix and then expands it walks the prefix twice, and the
+    /// second walk reads nothing. Query data, like the slices kept whole.
+    prefix_walks: Resident<(ContentHash, Vec<u8>), PrefixTerms>,
+}
+
+/// A slice's terms under a prefix, each with its run's postings (ordinals relative to the slice's
+/// layer).
+type PrefixTerms = Arc<Vec<(Vec<u8>, Vec<Posting>)>>;
+
+/// What a slice's terms under a prefix weigh against the resident budget.
+fn prefix_terms_weight(terms: &PrefixTerms) -> usize {
+    terms
+        .iter()
+        .map(|(key, run)| key.len() + run.len() * size_of::<Posting>())
+        .sum::<usize>()
+        .max(1)
 }
 
 impl TierChunks {
@@ -557,12 +574,14 @@ impl TierChunks {
         for hash in whole {
             self.slices.remove(&hash);
         }
+        let walks = self.prefix_walks.budget;
+        self.prefix_walks = Resident::new(walks, prefix_terms_weight);
     }
 
-    /// Bytes of tier chunks kept, and of slices kept whole, which
+    /// Bytes of tier chunks kept, of slices kept whole, and of prefix walks read by range, which
     /// [`Self::forget_query_data`] drops.
     #[cfg(test)]
-    pub(crate) fn query_data_bytes(&self) -> (usize, usize) {
+    pub(crate) fn query_data_bytes(&self) -> (usize, usize, usize) {
         let whole: usize = self
             .slices
             .map
@@ -572,7 +591,8 @@ impl TierChunks {
                 ResidentSlice::Index(_) => None,
             })
             .sum();
-        (self.resident.total + self.resident.map.len(), whole)
+        let walks = self.prefix_walks.total + self.prefix_walks.map.len();
+        (self.resident.total + self.resident.map.len(), whole, walks)
     }
 
     /// The slice `hash` resident whole, if it is.
@@ -918,6 +938,7 @@ fn tier_chunk_cache(budget: usize) -> TierChunkCache {
         disk_reads: HashMap::new(),
         index_reads: HashMap::new(),
         preloaded: Resident::new(READ_WHOLE_SLICES, |_| 1),
+        prefix_walks: Resident::new(budget, prefix_terms_weight),
     }))
 }
 
@@ -5161,11 +5182,12 @@ impl TermIndex {
                     })?;
                 }
                 PrefixRead::Ranged(found) => {
-                    for (k, (), mut run) in found {
+                    for (k, run) in found.iter() {
+                        let mut run = run.clone();
                         for p in &mut run {
                             p.superfile += base;
                         }
-                        keep_going = visit(&k, run);
+                        keep_going = visit(k, run);
                         if !keep_going {
                             break;
                         }
@@ -5179,7 +5201,8 @@ impl TermIndex {
     /// Slice `slice`'s terms starting with `key_prefix`: by range when `by_range` allows, the
     /// slice can be read that way ([`Self::try_ranged`]) and the prefix's blocks are at most
     /// [`PREFIX_RANGED_MAX_SHARE`] of the slice's bytes: its blocks, then their terms' runs, rather
-    /// than the whole slice in one read. Otherwise the slice whole.
+    /// than the whole slice in one read, kept for the query's next walk of the prefix. Otherwise
+    /// the slice whole.
     async fn prefix_in_slice<'b>(
         &self,
         slice: &SliceRef,
@@ -5188,6 +5211,17 @@ impl TermIndex {
         budget: &'b FetchBudget,
     ) -> Result<PrefixRead<'b>, TermIndexError> {
         let span = SliceSpan::of(slice);
+        let walked = (slice.content_hash, key_prefix.to_vec());
+        if by_range
+            && let Some(found) = self
+                .tier_chunks
+                .lock()
+                .expect("tier chunk cache lock")
+                .prefix_walks
+                .get(&walked)
+        {
+            return Ok(PrefixRead::Ranged(found));
+        }
         if by_range {
             let ranged = self
                 .try_ranged(slice, budget, |index| async move {
@@ -5219,6 +5253,15 @@ impl TermIndex {
                 })
                 .await;
             if let Some(found) = ranged {
+                let found: PrefixTerms =
+                    Arc::new(found.into_iter().map(|(key, (), run)| (key, run)).collect());
+                let evicted = self
+                    .tier_chunks
+                    .lock()
+                    .expect("tier chunk cache lock")
+                    .prefix_walks
+                    .insert(walked, Arc::clone(&found));
+                drop(evicted);
                 return Ok(PrefixRead::Ranged(found));
             }
         }
@@ -5233,7 +5276,7 @@ impl TermIndex {
 /// until it is walked, or the terms read by range with their postings.
 enum PrefixRead<'b> {
     Whole(Bytes, SemaphorePermit<'b>),
-    Ranged(Vec<(Vec<u8>, (), Vec<Posting>)>),
+    Ranged(PrefixTerms),
 }
 
 #[cfg(test)]
@@ -11382,6 +11425,49 @@ mod tests {
                 assert_eq!(got, expected, "read whole: {prefix}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_prefix_walked_again_reads_nothing_until_the_query_data_goes() {
+        // A two-layer index of checked slices read by range, walked for `conn` three times: twice
+        // in a row, then once after the index forgets its query data.
+        //  - the second walk reads nothing and finds the first's terms;
+        //  - the walks leave query data, which forgetting drops, and the third walk reads again.
+        // This test pins the prefix walks kept within a query and dropped after it.
+        let (local, root, _terms, _store) = fuzzy_index().await;
+        let every: HashSet<Uuid> = root.superfiles.iter().copied().collect();
+        let watched = WatchedReads::wrap(Arc::clone(&local), false);
+        let index = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>);
+        let first = index
+            .prefix_terms(fid("body"), "conn", &every)
+            .await
+            .expect("first");
+        assert!(!first.is_empty(), "the fixture has terms under the prefix");
+        let read = watched.total_bytes.load(Ordering::SeqCst);
+        assert!(read > 0);
+        let again = index
+            .prefix_terms(fid("body"), "conn", &every)
+            .await
+            .expect("again");
+        assert_eq!(again, first);
+        assert_eq!(
+            watched.total_bytes.load(Ordering::SeqCst),
+            read,
+            "read nothing again"
+        );
+        let held = |index: &TermIndex| index.tier_chunks.lock().expect("lock").query_data_bytes().2;
+        assert!(held(&index) > 0, "the walks are query data");
+        index.tier_chunks.lock().expect("lock").forget_query_data();
+        assert_eq!(held(&index), 0);
+        let third = index
+            .prefix_terms(fid("body"), "conn", &every)
+            .await
+            .expect("third");
+        assert_eq!(third, first);
+        assert!(
+            watched.total_bytes.load(Ordering::SeqCst) > read,
+            "read again"
+        );
     }
 
     #[tokio::test]

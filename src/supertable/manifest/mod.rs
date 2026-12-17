@@ -4034,12 +4034,12 @@ impl ManifestPartLoader {
         }
     }
 
-    /// Bytes of tier chunks and of whole slices kept, and the decoded runs
+    /// Bytes of tier chunks, of whole slices and of prefix walks kept, and the decoded runs
     /// kept, for a test that a table keeping only metadata keeps
     /// none.
     #[cfg(test)]
-    pub(crate) fn query_data_held(&self) -> (usize, usize, usize) {
-        let (tiers, whole) = self
+    pub(crate) fn query_data_held(&self) -> (usize, usize, usize, usize) {
+        let (tiers, whole, walks) = self
             .tier_chunks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -4048,7 +4048,7 @@ impl ManifestPartLoader {
             Some(Some(TermIndexSlot::Loaded(index))) => index.kept_runs(),
             _ => 0,
         };
-        (tiers, whole, runs)
+        (tiers, whole, walks, runs)
     }
 
     /// The term index `reference` names, loaded on first use and reused
