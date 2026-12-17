@@ -7148,6 +7148,12 @@ mod tests {
     /// when no floor names candidates: their postings, located by the term index, with the length
     /// array beside them. The array read after the postings is a second.
     const RANKED_TERMS_MOST_ROUNDS: usize = 1;
+    /// Rows of the phrase-count round test: enough that its phrase's words take the long form,
+    /// whose positions lie apart from their postings.
+    const PHRASE_ROUNDS_ROWS: usize = 30_000;
+    /// Most rounds of superfile reads the phrase count takes: its members' postings with their
+    /// positions beside them. The positions read after the postings are a second.
+    const PHRASE_ROUNDS_MOST: usize = 1;
     /// Rows of the grouped-lookup test: enough distinct words that its term index's slices are
     /// past the size read whole.
     const GROUPED_LOOKUP_ROWS: usize = 30_000;
@@ -7510,6 +7516,78 @@ mod tests {
         assert!(
             (1..=GROUPED_LOOKUP_MOST_ROUNDS).contains(&rounds),
             "the term index's slices took {rounds} rounds"
+        );
+    }
+
+    /// A phrase count reads its members' positions beside their postings, where the term index
+    /// says where they sit, not after the postings' headers name them.
+    #[test]
+    fn a_phrase_count_reads_its_positions_beside_its_postings() {
+        // One appended file of PHRASE_ROUNDS_ROWS rows, `body` full-text with positions, `error
+        // in` on every third row and `ok in` on the rest, each with a word of its own; counted
+        // cold for the phrase `"error in"`:
+        //  - the count is the rows holding the phrase, equal to a warm connection's;
+        //  - the file's reads take at most PHRASE_ROUNDS_MOST rounds.
+        // This test pins the positions read beside the postings.
+        let (conn, dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "body",
+            DataType::LargeUtf8,
+            false,
+        )]));
+        let table = conn
+            .create_table(
+                "logs_phrase",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(FtsField::new("body").positions(true)),
+            )
+            .expect("create");
+        let rows: Vec<usize> = (0..PHRASE_ROUNDS_ROWS).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(LargeStringArray::from(
+                rows.iter()
+                    .map(|&r| match r % 3 {
+                        0 => format!("error in s{r}"),
+                        _ => format!("ok in s{r}"),
+                    })
+                    .collect::<Vec<_>>(),
+            ))],
+        )
+        .expect("batch");
+        table.append(&batch, None).expect("append");
+        drop(table);
+        drop(conn);
+        let sql = "SELECT count(*) FROM logs_phrase WHERE text_match(body, '\"error in\"')";
+        let count = |batches: &[RecordBatch]| -> i64 {
+            batches[0].column(0).as_primitive::<Int64Type>().value(0)
+        };
+        let stores = Arc::new(SlowStores::default());
+        let wrapping = Arc::clone(&stores);
+        let cold = connect_with(
+            dir.path().to_str().expect("utf8 path"),
+            ConnectOptions::new().with_storage_wrapper(move |inner| wrapping.wrap(inner)),
+        )
+        .expect("connect");
+        cold.open_table("logs_phrase").expect("open");
+        let marks = store_marks(&stores);
+        let got = count(&cold.query_sql(sql).expect("sql"));
+        let rounds = marks
+            .iter()
+            .map(|(store, mark)| store.busy_periods_of_since(SUPERFILE_PATH_FRAGMENT, *mark))
+            .max()
+            .unwrap_or_default();
+        let warm = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        warm.open_table("logs_phrase").expect("open");
+        let expected = count(&warm.query_sql(sql).expect("sql"));
+        assert_eq!(
+            expected,
+            rows.iter().filter(|&&r| r % 3 == 0).count() as i64
+        );
+        assert_eq!(got, expected);
+        assert!(
+            (1..=PHRASE_ROUNDS_MOST).contains(&rounds),
+            "the file's reads took {rounds} rounds"
         );
     }
 

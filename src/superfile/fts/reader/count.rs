@@ -12,11 +12,9 @@ use bytes::Bytes;
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
 
-#[cfg(any(test, feature = "test-helpers"))]
-use super::cursor::TermMeta;
 use super::{
     core::*,
-    cursor::{CursorUse, TermCursor},
+    cursor::{CursorUse, TermCursor, TermMeta},
     filter::AtomExcludeFilter,
     metadata::NormTable,
     options::BoolMode,
@@ -74,6 +72,10 @@ pub(crate) struct TermIndexFact {
     pub(crate) entry: DictEntry,
     /// The term's best documents here, to the depth the caller asked for.
     pub(crate) head: TermHead,
+    /// Where a long-form term of a positional column keeps its positions here: their offset
+    /// within the positions region and their length, as its header records them. `None`
+    /// otherwise.
+    pub(crate) positions: Option<(u64, u32)>,
 }
 
 /// What one term contributes to the term index's tier from this
@@ -867,14 +869,21 @@ impl FtsReader {
             .zip(cursors)
             .map(|(entry, cursor)| {
                 let mut cursor = cursor?;
+                let entry = entry?;
+                let long = matches!(entry, DictEntry::Pfor { short: false, .. });
+                let positions = (long && col_meta.positions)
+                    .then(|| TermMeta::parse_head(&cursor.bytes, 0, true).ok())
+                    .flatten()
+                    .map(|(meta, _)| (meta.positions_offset, meta.positions_length));
                 // A depth of zero is read as one: an empty head would read
                 // as a term no document carries.
                 let (head, bound) = self.head_of(&mut cursor, norms, head_depth.max(1));
                 Some(TermIndexFact {
                     df: cursor.df,
                     bound,
-                    entry: entry?,
+                    entry,
                     head,
+                    positions,
                 })
             })
             .collect())
@@ -988,6 +997,7 @@ impl FtsReader {
                         bound,
                         entry,
                         head,
+                        positions: None,
                     })
                 }
                 DictEntry::Pfor { .. } => {

@@ -5422,6 +5422,7 @@ mod tests {
                 _ => Location::Pfor {
                     offset: i as u64 * 1000,
                     len: 800,
+                    positions: None,
                 },
             };
             w.push(key, *df, f32::INFINITY, location, 0.0, &[])
@@ -6370,7 +6371,7 @@ mod tests {
         let zed = slice.postings(&zed_key).expect("ok").expect("present");
         assert!(matches!(
             zed[0].location,
-            Location::Pfor { offset, len: 800 } if offset == zed_rank * 1000
+            Location::Pfor { offset, len: 800, .. } if offset == zed_rank * 1000
         ));
 
         assert_eq!(
@@ -9717,6 +9718,7 @@ mod tests {
                     Location::Pfor {
                         offset: 100 * i as u64,
                         len: 64,
+                        positions: None,
                     },
                     0.0,
                     &[],
@@ -9743,7 +9745,8 @@ mod tests {
                 p.location,
                 Location::Pfor {
                     offset: 100 * (i as u64 + 1),
-                    len: 64
+                    len: 64,
+                    positions: None,
                 },
                 "superfile {} keeps its location",
                 i + 1

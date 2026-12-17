@@ -2492,6 +2492,19 @@ impl FtsReader {
         self.fetch_kept(&ranges, "fts/positions term", false).await
     }
 
+    /// Read `terms`' positions (`(positions_offset, positions_length)` pairs, as their headers
+    /// record them) into the table's kept ranges, for a phrase that will read them: it then
+    /// finds them read. Nothing when the table keeps no ranges for this reader, as nothing would
+    /// keep them; a failed read is left to the phrase, which reads them again and reports.
+    pub(crate) async fn read_positions_ahead(&self, terms: &[(u64, u32)]) {
+        if self.kept_ranges.get().is_none() {
+            return;
+        }
+        if let Err(error) = self.fetch_term_positions(terms).await {
+            debug!(%error, "a phrase's positions were not read ahead of it");
+        }
+    }
+
     /// Build one [`AnyCursor`] per requested atom, preserving input
     /// order: first the `terms`, then the `phrases`. An atom whose
     /// term (or any phrase member) is absent from the column yields

@@ -173,8 +173,12 @@ pub(crate) const CHECKED_SLICE_FORMAT_VERSION: u32 = 4;
 /// term's block and that span of runs at once rather than one after the
 /// other.
 pub(crate) const RUN_STARTS_SLICE_FORMAT_VERSION: u32 = 5;
+/// `6` lets a long-form posting carry where the term's positions sit in the
+/// superfile ([`LOC_PFOR_POSITIONS`]), so a phrase reads them beside the
+/// postings rather than after the postings' header names them.
+pub(crate) const POSITIONS_SLICE_FORMAT_VERSION: u32 = 6;
 /// The slice version written.
-pub(crate) const SLICE_FORMAT_VERSION: u32 = RUN_STARTS_SLICE_FORMAT_VERSION;
+pub(crate) const SLICE_FORMAT_VERSION: u32 = POSITIONS_SLICE_FORMAT_VERSION;
 /// The slice version with level heads, no checks, and the block index at
 /// the dictionary's end.
 pub(crate) const HEADS_SLICE_FORMAT_VERSION: u32 = 3;
@@ -189,7 +193,8 @@ const HEAD_ABSENT: u8 = 0;
 /// Run tag after the tier reference: a level head follows.
 const HEAD_PRESENT: u8 = 1;
 /// Every slice version a reader accepts, the current one first.
-const SLICE_VERSIONS: [u32; 5] = [
+const SLICE_VERSIONS: [u32; 6] = [
+    POSITIONS_SLICE_FORMAT_VERSION,
     RUN_STARTS_SLICE_FORMAT_VERSION,
     CHECKED_SLICE_FORMAT_VERSION,
     HEADS_SLICE_FORMAT_VERSION,
@@ -231,6 +236,10 @@ const LOC_NONE: u8 = 0;
 const LOC_PFOR: u8 = 1;
 const LOC_SHORT: u8 = 2;
 const LOC_INLINE: u8 = 3;
+/// A long-form location followed by the term's positions' offset within the
+/// superfile's positions region and their length (from
+/// [`POSITIONS_SLICE_FORMAT_VERSION`]).
+const LOC_PFOR_POSITIONS: u8 = 4;
 
 /// Where a term's postings sit inside one superfile — the superfile
 /// dictionary's own value for the term, carried here so a routed query
@@ -246,6 +255,10 @@ pub(crate) enum Location {
         offset: u64,
         /// Byte length of the term's postings.
         len: u32,
+        /// The term's positions as their offset within the superfile's FTS
+        /// positions region and their byte length, on a column with
+        /// positions; `None` without, or when not carried.
+        positions: Option<(u64, u32)>,
     },
     /// Short form (`df ≤ 128`): `len` bytes at `offset`, decoded whole.
     Short {
@@ -283,7 +296,30 @@ impl Location {
             } => Self::Pfor {
                 offset: metadata_offset,
                 len,
+                positions: None,
             },
+        }
+    }
+
+    /// This location with the term's `positions` (offset within the positions region, length)
+    /// when it is long-form; any other location as it is.
+    pub(crate) fn with_positions(self, positions: Option<(u64, u32)>) -> Self {
+        match self {
+            Self::Pfor { offset, len, .. } => Self::Pfor {
+                offset,
+                len,
+                positions,
+            },
+            other => other,
+        }
+    }
+
+    /// Where the term's positions sit (offset within the positions region, length), when the
+    /// location carries them.
+    pub(crate) fn positions(self) -> Option<(u64, u32)> {
+        match self {
+            Self::Pfor { positions, .. } => positions,
+            _ => None,
         }
     }
 }
@@ -294,7 +330,7 @@ impl Location {
     pub(crate) fn to_dict_value(self) -> Option<DictEntry> {
         match self {
             Self::None => None,
-            Self::Pfor { offset, len } => Some(DictEntry::Pfor {
+            Self::Pfor { offset, len, .. } => Some(DictEntry::Pfor {
                 metadata_offset: offset,
                 postings_length: len,
                 short: false,
@@ -741,10 +777,25 @@ pub(crate) fn push_posting(out: &mut Vec<u8>, p: &Posting) {
     }
     match p.location {
         Location::None => out.push(LOC_NONE),
-        Location::Pfor { offset, len } => {
+        Location::Pfor {
+            offset,
+            len,
+            positions: None,
+        } => {
             out.push(LOC_PFOR);
             push_u64_varint(out, offset);
             push_varint(out, len);
+        }
+        Location::Pfor {
+            offset,
+            len,
+            positions: Some((at, positions_len)),
+        } => {
+            out.push(LOC_PFOR_POSITIONS);
+            push_u64_varint(out, offset);
+            push_varint(out, len);
+            push_u64_varint(out, at);
+            push_varint(out, positions_len);
         }
         Location::Short { offset, len } => {
             out.push(LOC_SHORT);
@@ -804,11 +855,26 @@ fn read_location(bytes: &[u8], at: &mut usize) -> Result<Location, TermIndexErro
     *at += 1;
     Ok(match tag {
         LOC_NONE => Location::None,
-        LOC_PFOR | LOC_SHORT => {
+        LOC_PFOR | LOC_SHORT | LOC_PFOR_POSITIONS => {
             let offset = read_u64_varint(bytes, at).ok_or_else(|| malformed("location offset"))?;
             let len = read_varint(bytes, at).ok_or_else(|| malformed("location len"))?;
             match tag {
-                LOC_PFOR => Location::Pfor { offset, len },
+                LOC_PFOR => Location::Pfor {
+                    offset,
+                    len,
+                    positions: None,
+                },
+                LOC_PFOR_POSITIONS => {
+                    let positions_at = read_u64_varint(bytes, at)
+                        .ok_or_else(|| malformed("location positions offset"))?;
+                    let positions_len = read_varint(bytes, at)
+                        .ok_or_else(|| malformed("location positions len"))?;
+                    Location::Pfor {
+                        offset,
+                        len,
+                        positions: Some((positions_at, positions_len)),
+                    }
+                }
                 _ => Location::Short { offset, len },
             }
         }
@@ -953,9 +1019,9 @@ fn decode_run_of(version: u32, run: &[u8]) -> Result<Run, TermIndexError> {
         LEGACY_SLICE_FORMAT_VERSION => decode_legacy_run(run),
         TIERED_SLICE_FORMAT_VERSION => decode_tiered_run(run, false),
         HEADS_SLICE_FORMAT_VERSION => decode_tiered_run(run, true),
-        CHECKED_SLICE_FORMAT_VERSION | RUN_STARTS_SLICE_FORMAT_VERSION => {
-            decode_tiered_run(checked(run, "slice run")?, true)
-        }
+        CHECKED_SLICE_FORMAT_VERSION
+        | RUN_STARTS_SLICE_FORMAT_VERSION
+        | POSITIONS_SLICE_FORMAT_VERSION => decode_tiered_run(checked(run, "slice run")?, true),
         _ => Err(TermIndexError::UnsupportedVersion {
             what: "slice",
             found: version,
@@ -1119,7 +1185,7 @@ pub(crate) fn encode_legacy_slice(terms: &[(Vec<u8>, Vec<(u32, u64, f32, Locatio
             bytes.extend_from_slice(&bound.to_le_bytes());
             match location {
                 Location::None => bytes.push(LOC_NONE),
-                Location::Pfor { offset, len } => {
+                Location::Pfor { offset, len, .. } => {
                     bytes.push(LOC_PFOR);
                     push_u64_varint(&mut bytes, offset);
                     push_varint(&mut bytes, len);
@@ -1336,11 +1402,15 @@ impl SliceHeader {
         let version = check_magic_version(&mut c, SLICE_MAGIC, &SLICE_VERSIONS, "slice")?;
         // Region lengths, in the order the regions follow the header.
         let lens = match version {
-            CHECKED_SLICE_FORMAT_VERSION | RUN_STARTS_SLICE_FORMAT_VERSION => SliceLens::Checked {
+            CHECKED_SLICE_FORMAT_VERSION
+            | RUN_STARTS_SLICE_FORMAT_VERSION
+            | POSITIONS_SLICE_FORMAT_VERSION => SliceLens::Checked {
                 index: c.u64("slice block index length")?,
                 checks: c.u64("slice checks length")?,
                 run_starts: match version {
-                    RUN_STARTS_SLICE_FORMAT_VERSION => Some(c.u64("slice run starts length")?),
+                    RUN_STARTS_SLICE_FORMAT_VERSION | POSITIONS_SLICE_FORMAT_VERSION => {
+                        Some(c.u64("slice run starts length")?)
+                    }
                     _ => None,
                 },
                 blocks: c.u64("slice blocks length")?,
@@ -1938,6 +2008,7 @@ mod tests {
                 location: Location::Pfor {
                     offset: 123_456_789_012,
                     len: u32::MAX - 1,
+                    positions: Some((98_765_432_101, u32::MAX - 2)),
                 },
             },
             Posting {
@@ -2060,7 +2131,8 @@ mod tests {
             }),
             Location::Pfor {
                 offset: 10,
-                len: 20
+                len: 20,
+                positions: None,
             }
         );
     }
@@ -2482,7 +2554,16 @@ mod tests {
             key.clone(),
             vec![
                 (0, 5, 2.5, Location::None),
-                (3, 40, 1.25, Location::Pfor { offset: 77, len: 9 }),
+                (
+                    3,
+                    40,
+                    1.25,
+                    Location::Pfor {
+                        offset: 77,
+                        len: 9,
+                        positions: None,
+                    },
+                ),
             ],
         )]);
         let slice = Slice::open(&bytes).expect("a legacy slice opens");
@@ -2499,7 +2580,11 @@ mod tests {
         );
         assert_eq!(
             run.postings[1].location,
-            Location::Pfor { offset: 77, len: 9 }
+            Location::Pfor {
+                offset: 77,
+                len: 9,
+                positions: None,
+            }
         );
         assert!(
             run.postings.iter().all(|p| p.tail == f32::INFINITY),

@@ -961,9 +961,29 @@ impl SharedTopK {
 pub(crate) struct LocatedTerms {
     terms: Vec<String>,
     by_superfile: HashMap<Uuid, Arc<Vec<(String, u64, term_index::Location)>>>,
+    /// The terms whose positions a superfile's memo reads beside their postings, where the
+    /// index carries where they sit: a phrase's members. Sorted.
+    positions_for: Vec<String>,
 }
 
 impl LocatedTerms {
+    /// `located` with `terms`' positions read beside their postings (see
+    /// [`memo_from_locations`]): for a phrase's members, whose positions a phrase reads after
+    /// their postings otherwise.
+    pub(crate) fn with_positions_for(located: &IndexLocations, terms: &[&str]) -> IndexLocations {
+        if terms.is_empty() {
+            return Arc::clone(located);
+        }
+        let mut positions_for: Vec<String> = terms.iter().map(|t| (*t).to_owned()).collect();
+        positions_for.sort_unstable();
+        positions_for.dedup();
+        Arc::new(LocatedTerms {
+            terms: located.terms.clone(),
+            by_superfile: located.by_superfile.clone(),
+            positions_for,
+        })
+    }
+
     /// What the index lists for `superfile`, which for a superfile it covers is every asked term
     /// the superfile holds, none perhaps; `None` for a superfile it does not cover (not indexed
     /// yet), whose dictionary the caller reads.
@@ -1061,6 +1081,7 @@ pub(crate) async fn index_locations_for(
         return Ok(Arc::new(LocatedTerms {
             terms: Vec::new(),
             by_superfile: HashMap::new(),
+            positions_for: Vec::new(),
         }));
     }
     let mut owned: Vec<String> = terms.iter().map(|t| (*t).to_owned()).collect();
@@ -1098,6 +1119,7 @@ pub(crate) async fn index_locations_for(
     Ok(Arc::new(LocatedTerms {
         terms: owned,
         by_superfile,
+        positions_for: Vec::new(),
     }))
 }
 
@@ -1178,7 +1200,23 @@ async fn memo_from_locations_except(
         .filter(|(t, _, _)| !skip(t))
         .filter_map(|(t, df, loc)| loc.to_dict_value().map(|v| (t.as_str(), *df, v)))
         .collect();
-    let mut memo = r.term_memo_from_dict_values(&pairs).await.ok()?;
+    // A phrase member's positions, where the index says where they sit, go beside its postings:
+    // the phrase finds them read rather than reading them after the postings' header.
+    let positions: Vec<(u64, u32)> = located
+        .held
+        .iter()
+        .filter(|(t, _, _)| !skip(t) && locations.positions_for.binary_search(t).is_ok())
+        .filter_map(|(_, _, loc)| loc.positions())
+        .collect();
+    let read_positions = async {
+        if let Some(fts) = r.fts()
+            && !positions.is_empty()
+        {
+            fts.read_positions_ahead(&positions).await;
+        }
+    };
+    let (memo, ()) = join(r.term_memo_from_dict_values(&pairs), read_positions).await;
+    let mut memo = memo.ok()?;
     for term in located.asked {
         if !skip(term) && located.entry(term).is_none() {
             memo.note_absent(term);
@@ -2425,6 +2463,14 @@ impl SupertableReader {
             .index_locations(column, &located, &kept)
             .instrument(term_span.clone())
             .await?;
+        // A phrase's members' positions are read beside their postings.
+        let members: Vec<&str> = must_phrases
+            .iter()
+            .chain(should_phrases.iter())
+            .chain(negative_phrases.iter())
+            .flat_map(|p| p.iter().map(String::as_str))
+            .collect();
+        let index_locations = LocatedTerms::with_positions_for(&index_locations, &members);
         term_span.record("terms", located.len());
         trace::end(term_span);
         let kept_refs: Vec<&Arc<SuperfileEntry>> = kept.iter().collect();
@@ -10072,6 +10118,7 @@ mod tests {
                     ("delta".to_owned(), 0, Location::None),
                 ]),
             )]),
+            positions_for: Vec::new(),
         };
         let held = located.held(listed).expect("a listed superfile");
         let dfs: Vec<Option<u64>> = ["beta", "absent", "alpha", "delta", "gamma"]

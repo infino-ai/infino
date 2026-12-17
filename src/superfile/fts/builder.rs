@@ -264,6 +264,9 @@ const HEADER_POSTINGS_OFFSET: Range<usize> = 4..12;
 /// [`HEADER_POSTINGS_OFFSET`].
 const HEADER_POSITIONS_OFFSET: Range<usize> = 20..28;
 
+/// Where a positional long term's header holds the length of its positions.
+const HEADER_POSITIONS_LENGTH: Range<usize> = 28..32;
+
 /// Largest document frequency at which a term's blocks may take the
 /// patched encoding. A patched block decodes about 15 ns slower than a
 /// plain one, and a common term's blocks are what every intersection
@@ -1926,6 +1929,9 @@ pub(crate) struct TermHeadFacts<'a> {
     /// The largest term frequency per length bucket over every document of
     /// the term in this blob, ascending by bucket.
     pub(crate) buckets: &'a [(u8, u32)],
+    /// Where a long-form term of a positional column keeps its positions: their offset within
+    /// the positions region and their length, as its header records them. `None` otherwise.
+    pub(crate) positions: Option<(u64, u32)>,
 }
 
 /// A term's head as the encoder gathers it.
@@ -5352,6 +5358,7 @@ fn write_term<W: Write>(
     sink.key_buf.push(KEY_SEPARATOR);
     sink.key_buf.extend_from_slice(term.as_bytes());
 
+    let mut positions_at: Option<(u64, u32)> = None;
     let dict_entry = match encoded {
         EncodedTerm::Inline(value) => value,
         EncodedTerm::Short | EncodedTerm::Long => {
@@ -5362,6 +5369,9 @@ fn write_term<W: Write>(
                 if sink.col_positions {
                     body[HEADER_POSITIONS_OFFSET]
                         .copy_from_slice(&sink.positions_sink.len.to_le_bytes());
+                    let mut length = [0u8; 4];
+                    length.copy_from_slice(&body[HEADER_POSITIONS_LENGTH]);
+                    positions_at = Some((sink.positions_sink.len, u32::from_le_bytes(length)));
                 }
             }
             let block_write_start = (profile.enabled && long).then(Instant::now);
@@ -5398,6 +5408,7 @@ fn write_term<W: Write>(
                 avgdl: head.avgdl,
                 params: head.params,
                 buckets: &head.buckets,
+                positions: positions_at,
             },
         )?;
     }

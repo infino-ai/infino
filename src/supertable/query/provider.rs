@@ -180,7 +180,7 @@ use crate::{
                 metered_exec::MeteredExec,
             },
             fts::{
-                PlanLocations, index_locations_for, memos_from_plan_locations,
+                LocatedTerms, PlanLocations, index_locations_for, memos_from_plan_locations,
                 memos_from_plan_locations_except, plan_locations_for,
             },
             group_counts::GroupCounts,
@@ -2019,10 +2019,12 @@ impl SupertableProvider {
 
     /// Where the term index says each of `terms`' postings sit in `survivors`,
     /// by column, so a superfile reads them from its postings rather than
-    /// through its dictionary.
+    /// through its dictionary. `phrase_terms` (by column) are a phrase's members, whose positions
+    /// a superfile reads beside their postings.
     async fn located_terms(
         &self,
         terms: Vec<(String, Vec<String>)>,
+        phrase_terms: &[(String, Vec<String>)],
         survivors: &[Arc<SuperfileEntry>],
     ) -> DfResult<PlanLocations> {
         #[cfg(test)]
@@ -2046,7 +2048,12 @@ impl SupertableProvider {
         let located = try_join_all(by_column.into_iter().map(|(column, terms)| async move {
             let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
             let at = index_locations_for(&self.manifest, &column, &refs, survivors).await?;
-            Ok::<_, DataFusionError>((column, at))
+            let members: Vec<&str> = phrase_terms
+                .iter()
+                .filter(|(of, _)| *of == column)
+                .flat_map(|(_, members)| members.iter().map(String::as_str))
+                .collect();
+            Ok::<_, DataFusionError>((column, LocatedTerms::with_positions_for(&at, &members)))
         }))
         .await?;
         Ok(located.into_iter().collect())
@@ -3026,6 +3033,7 @@ impl SupertableProvider {
     ) -> DfResult<(ExactPlan, PlanLocations)> {
         let now = Instant::now();
         let terms = check.whole_terms();
+        let phrase_terms = check.phrase_terms();
         let (beside, after): (Vec<_>, Vec<_>) = also
             .into_iter()
             .partition(|(column, _)| !terms.iter().any(|(own, _)| own == column));
@@ -3054,7 +3062,11 @@ impl SupertableProvider {
             })
             .collect();
         let (mut locations, opened, ()) = tokio::try_join!(
-            self.located_terms(terms.into_iter().chain(beside).collect(), &survivors),
+            self.located_terms(
+                terms.into_iter().chain(beside).collect(),
+                &phrase_terms,
+                &survivors,
+            ),
             try_join_all(opening),
             self.prefetch_tombstones(&survivors, now)
                 .map(Ok::<_, DataFusionError>),
@@ -3064,7 +3076,7 @@ impl SupertableProvider {
             .filter_map(|column| locations.remove_entry(column))
             .collect();
         if !after.is_empty() {
-            also_locations.extend(self.located_terms(after, &survivors).await?);
+            also_locations.extend(self.located_terms(after, &[], &survivors).await?);
         }
         Ok((
             ExactPlan {
@@ -3201,6 +3213,7 @@ impl SupertableProvider {
         let located = self
             .located_terms(
                 vec![(leaf.column.clone(), vec![leaf.needle.clone()])],
+                &[],
                 survivors,
             )
             .await?;
@@ -4034,7 +4047,9 @@ impl SupertableProvider {
         let ordered_by_index = self.selection_order_range(check, hint);
         let capped = ordered_by_index.is_none();
         let entries = survivors.clone();
-        let locations = self.located_terms(check.whole_terms(), &survivors).await?;
+        let locations = self
+            .located_terms(check.whole_terms(), &check.phrase_terms(), &survivors)
+            .await?;
         let in_flight = self.manifest.options.superfiles_in_flight;
         let selected_rows = &atomic::AtomicU64::new(0);
         let selected = try_join_bounded(
@@ -5555,6 +5570,18 @@ impl ExactCheck {
         out
     }
 
+    /// The members of the conjunction's texts' phrases, by column: the terms whose positions a
+    /// superfile reads to check a phrase.
+    fn phrase_terms(&self) -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for text in self.filter.texts() {
+            for phrase in &text.query.phrases {
+                add_terms(&mut out, &text.column, phrase.terms.iter().cloned());
+            }
+        }
+        out
+    }
+
     /// Of `rows` in `reader`'s superfile, the ones the conjunction holds
     /// for, read from their stored text `batch_size` rows at a time. The
     /// ids are drawn from `rows` one batch at a time, never copied out
@@ -6036,8 +6063,12 @@ impl TableProvider for SupertableProvider {
         // they are, rather than through its dictionary.
         let exact_locations = match exact_check {
             Some(check) => {
-                self.located_terms(check.whole_terms(), &survivor_entries)
-                    .await?
+                self.located_terms(
+                    check.whole_terms(),
+                    &check.phrase_terms(),
+                    &survivor_entries,
+                )
+                .await?
             }
             None => PlanLocations::new(),
         };
