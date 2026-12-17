@@ -20,6 +20,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     future::{Future, pending},
+    mem,
     ops::Range,
     sync::{
         Arc, OnceLock,
@@ -79,16 +80,17 @@ use tracing::{Instrument, Span, warn};
 use crate::{
     error::{capped_column_list, closest_name},
     memory::{
-        ConnectionMemoryBudget, StatementMemory, collect_unless_stopped, hand_back_freed,
-        kept_covers, metered, over_process_limit, process_limit, process_limit_exceeded,
-        process_over_limit, process_over_limit_after_hand_back, release_kept,
+        ConnectionMemoryBudget, StatementMemory, a_running_statement_accounts_for,
+        collect_unless_stopped, hand_back_freed, kept_covers, metered, over_process_limit,
+        process_limit, process_limit_exceeded, process_over_limit,
+        process_over_limit_after_hand_back, release_kept,
         stop::{current as current_stop, stopping},
         stopped_lately, tolerance,
     },
     runtime_bridge::{run_on_pool, run_on_pool_unless_blocking},
     runtime_metrics::{
         op_stats::{OpStatsCollector, attached_to_future, timed_section},
-        rss::total_memory_bytes,
+        rss::{status_anon_rss_bytes, total_memory_bytes},
     },
     superfile::{
         ReadError, SuperfileReader,
@@ -433,7 +435,8 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
     let limit = process_limit();
     if let Some(limit) = limit
         && process_over_limit(limit).is_some()
-        && let Some(anon) = still_over_after_waiting(limit).await
+        && let Some(anon) =
+            still_over_after_waiting(|kept| still_over_after_making_room(limit, kept)).await
     {
         return Err(over_process_limit(anon, limit));
     }
@@ -464,7 +467,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                     let over = tokio::select! {
                         biased;
                         anon = process_limit_exceeded(anon + tolerance / GROWTH_DIVISOR) => Some(anon),
-                        over = still_over_after_making_room(limit) => over,
+                        over = still_over_after_making_room(limit, Kept::MayGo) => over,
                         joined = &mut task => return finished(&running.0, joined),
                     };
                     // A larger statement may have grown meanwhile, and be the one to stop.
@@ -523,12 +526,16 @@ impl Drop for NoteIfStopped {
     }
 }
 
-/// [`still_over_after_making_room`], tried again for up to [`ROOM_WAIT`]. Only for a statement not
-/// yet started, which holds no memory while it waits.
-async fn still_over_after_waiting(limit: u64) -> Option<u64> {
+/// `make_room`'s reading of the process, tried again for up to [`ROOM_WAIT`]. Only for a statement
+/// not yet started, which holds no memory while it waits. Only the first try may let go of what is
+/// kept: the later ones wait for stopped statements to let theirs go.
+async fn still_over_after_waiting<F: Future<Output = Option<u64>>>(
+    mut try_room: impl FnMut(Kept) -> F,
+) -> Option<u64> {
     let give_up = Instant::now() + ROOM_WAIT;
+    let mut kept = Kept::MayGoUnlessHeld;
     loop {
-        let over = still_over_after_making_room(limit).await?;
+        let over = try_room(mem::replace(&mut kept, Kept::Stays)).await?;
         if Instant::now() >= give_up {
             return Some(over);
         }
@@ -539,21 +546,45 @@ async fn still_over_after_waiting(limit: u64) -> Option<u64> {
 /// [`make_room`] through the hand-back every statement over the limit shares (see
 /// `memory::resident`): one at a time, off the runtime's workers, as returning gigabytes to the OS
 /// takes a while. Returns the process's memory if it is still over `limit`.
-async fn still_over_after_making_room(limit: u64) -> Option<u64> {
-    process_over_limit_after_hand_back(limit, move || make_room(limit)).await
+async fn still_over_after_making_room(limit: u64, kept: Kept) -> Option<u64> {
+    process_over_limit_after_hand_back(limit, move || make_room(limit, kept)).await
+}
+
+/// Whether making room may let go of what is kept between queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    /// It may: a running statement over the limit makes room for itself.
+    MayGo,
+    /// Unless a running statement holds the excess: that one is stopped instead, which frees it. A
+    /// waiting statement's first try.
+    MayGoUnlessHeld,
+    /// It stays: a waiting statement's later tries wait for stopped statements to let theirs go.
+    Stays,
 }
 
 /// Bring the process back under `limit` by giving back memory no statement uses: first what is
 /// freed but still held by the allocator, as a stopped statement leaves behind, then what is kept
-/// between queries, least recently used first, if it can cover the rest. Returns the process's
-/// memory if it is still over.
-fn make_room(limit: u64) -> Option<u64> {
+/// between queries, least recently used first, if `kept` allows and it can cover the rest. Returns
+/// the process's memory if it is still over.
+fn make_room(limit: u64, kept: Kept) -> Option<u64> {
     hand_back_freed();
     let anon = process_over_limit(limit)?;
-    if !release_kept(anon - limit, limit / ROOM_DIVISOR) {
+    let excess = anon - limit;
+    let may_go = match kept {
+        Kept::MayGo => true,
+        Kept::MayGoUnlessHeld => !a_running_statement_accounts_for(excess),
+        Kept::Stays => false,
+    };
+    if !may_go {
         return Some(anon);
     }
-    hand_back_freed();
+    let shrank = || {
+        hand_back_freed();
+        status_anon_rss_bytes().map_or(0, |after| anon.saturating_sub(after))
+    };
+    if !release_kept(excess, limit / ROOM_DIVISOR, shrank) {
+        return Some(anon);
+    }
     process_over_limit(limit)
 }
 
@@ -3119,7 +3150,7 @@ mod tests {
         execution::memory_pool::MemoryConsumer,
         prelude::{col, lit},
     };
-    use futures::future::pending;
+    use futures::future::{pending, ready};
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory, path::Path as ObjPath};
     use parquet::{
         arrow::{ArrowSchemaConverter, ArrowWriter},
@@ -5600,5 +5631,88 @@ mod tests {
                 "succeeds: {succeeds}"
             );
         }
+    }
+
+    /// A process this far over its limit, as a wait for room reads it each try.
+    const OVER: u64 = 1 << 30;
+
+    /// A statement waiting for room lets what is kept go on its first try only: the later tries
+    /// wait for stopped statements to let theirs go, and leave the other tables' caches be.
+    #[tokio::test]
+    async fn a_wait_for_room_lets_kept_memory_go_on_its_first_try_only() {
+        let tries = Mutex::new(Vec::new());
+        let over = still_over_after_waiting(|kept| {
+            tries.lock().expect("tries").push(kept);
+            ready(Some(OVER))
+        })
+        .await;
+        assert_eq!(over, Some(OVER), "still over once the wait is up");
+        let tries = tries.into_inner().expect("tries");
+        assert!(tries.len() > 1, "tried again while it waited: {tries:?}");
+        assert_eq!(tries[0], Kept::MayGoUnlessHeld, "the first try may let go");
+        assert!(
+            tries[1..].iter().all(|&kept| kept == Kept::Stays),
+            "the later ones may not: {tries:?}"
+        );
+    }
+
+    /// A cache keeping more than any process can be over by, counting what it is asked to let go.
+    #[cfg(target_os = "linux")]
+    struct CountedRelease {
+        kept: AtomicUsize,
+        releases: AtomicUsize,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl crate::memory::KeptMemory for CountedRelease {
+        fn kept_bytes(&self) -> usize {
+            self.kept.load(Ordering::Relaxed)
+        }
+
+        fn last_used(&self) -> Option<Instant> {
+            None
+        }
+
+        fn release_oldest(&self, _: usize) {
+            self.releases.fetch_add(1, Ordering::Relaxed);
+            self.kept.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// While a running statement holds what the process is over by, stopping it is what frees
+    /// that, so a waiting statement leaves what is kept alone. The running one lets it go for
+    /// itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kept_memory_stays_while_a_running_statement_holds_the_excess() {
+        let cache = Arc::new(CountedRelease {
+            kept: AtomicUsize::new(usize::MAX / 2),
+            releases: AtomicUsize::new(0),
+        });
+        crate::memory::register_kept(&cache);
+        let anon = status_anon_rss_bytes().expect("the process reads its memory");
+        let limit = anon / 2;
+        let statement = StatementMemory::start();
+        let task_ctx = shared_io_runtime().block_on(
+            Arc::clone(&statement).scope(async { metered(Arc::new(TaskContext::default())) }),
+        );
+        let held = MemoryConsumer::new("sort").register(task_ctx.memory_pool());
+        held.grow(anon as usize);
+        assert!(
+            make_room(limit, Kept::MayGoUnlessHeld).is_some(),
+            "the statement holds the excess"
+        );
+        assert_eq!(
+            cache.releases.load(Ordering::Relaxed),
+            0,
+            "what is kept stays"
+        );
+        // The statement itself over the limit lets it go, to keep running.
+        make_room(limit, Kept::MayGo);
+        assert_eq!(
+            cache.releases.load(Ordering::Relaxed),
+            1,
+            "a running statement makes room for itself"
+        );
     }
 }

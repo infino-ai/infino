@@ -14135,7 +14135,7 @@ pub(crate) mod tests {
             ("deferred", deferred),
         ] {
             assert!(
-                matches!(ended, Err(DataFusionError::ResourcesExhausted(_))),
+                matches!(ended, Err(DataFusionError::Execution(_))),
                 "a stopped statement's {open} open derives nothing: got {ended:?}"
             );
         }

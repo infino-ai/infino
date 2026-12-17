@@ -293,7 +293,7 @@ fn start_idle_purger() -> Option<Thread> {
                     .is_some_and(|sampler| sampler.readings.receiver_count() > 0);
                 let line = process_limit().map(|limit| limit / PERCENT * IDLE_PURGE_PERCENT);
                 if !watched && line.and_then(process_over_limit).is_some() {
-                    purge_allocator();
+                    hand_back_freed();
                 }
             }
         })

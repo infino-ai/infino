@@ -8,8 +8,23 @@
 
 use std::{
     sync::{Arc, Mutex, PoisonError, Weak},
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+use crate::memory::resident::let_go_since;
+
+/// After a release the process did not shrink by at least `1 / PAID_DIVISOR` of, how long no
+/// release is tried again, unless a stopped statement let memory go since: a running query still
+/// holds what was let go, and letting more go would empty the caches for nothing. Longer than a
+/// statement waits for room, so one wait never lets go twice for nothing.
+const UNPAID_BACKOFF: Duration = Duration::from_secs(10);
+
+/// A release paid off if the process shrank by at least this fraction of it.
+const PAID_DIVISOR: u64 = 2;
+
+/// When the last release that did not pay off was. Without mimalloc nothing hands freed memory
+/// back, so a release rarely pays off there, and at most one is tried per [`UNPAID_BACKOFF`].
+static UNPAID: Unpaid = Unpaid::new(UNPAID_BACKOFF);
 
 /// A cache that can give back part of what it keeps.
 pub(crate) trait KeptMemory: Send + Sync {
@@ -41,9 +56,45 @@ pub(crate) fn kept_covers(needed: u64) -> bool {
 }
 
 /// Let go of `needed + spare` bytes of what the process keeps, from the cache unused for longest
-/// first. Lets nothing go, and returns `false`, when all of it together is less than `needed`.
-pub(crate) fn release_kept(needed: u64, spare: u64) -> bool {
-    release_from(live(&KEPT), needed, spare)
+/// first, then ask `shrank` how far the process shrank. Lets nothing go, and returns `false`, when
+/// all of it together is less than `needed`, or a release lately did not pay off.
+pub(crate) fn release_kept(needed: u64, spare: u64, shrank: impl FnOnce() -> u64) -> bool {
+    if !UNPAID.allows(let_go_since) {
+        return false;
+    }
+    let Some(released) = release_from(live(&KEPT), needed, spare) else {
+        return false;
+    };
+    UNPAID.note(released, shrank());
+    true
+}
+
+/// The last release the process did not shrink by about as much as it let go.
+struct Unpaid {
+    at: Mutex<Option<Instant>>,
+    backoff: Duration,
+}
+
+impl Unpaid {
+    const fn new(backoff: Duration) -> Self {
+        Self {
+            at: Mutex::new(None),
+            backoff,
+        }
+    }
+
+    /// Whether a release may be tried: none unpaid in the last `backoff`, unless `let_go_since`
+    /// says a stopped statement let memory go after it.
+    fn allows(&self, let_go_since: impl Fn(Instant) -> bool) -> bool {
+        let at = self.at.lock().unwrap_or_else(PoisonError::into_inner);
+        at.is_none_or(|at| at.elapsed() >= self.backoff || let_go_since(at))
+    }
+
+    /// Note a release of `released` bytes after which the process shrank by `shrank`.
+    fn note(&self, released: u64, shrank: u64) {
+        let unpaid = shrank < released / PAID_DIVISOR;
+        *self.at.lock().unwrap_or_else(PoisonError::into_inner) = unpaid.then(Instant::now);
+    }
 }
 
 fn live(caches: &Caches) -> Vec<Arc<dyn KeptMemory>> {
@@ -56,11 +107,13 @@ fn covers(caches: &[Arc<dyn KeptMemory>], needed: u64) -> bool {
     kept as u64 >= needed
 }
 
-fn release_from(mut caches: Vec<Arc<dyn KeptMemory>>, needed: u64, spare: u64) -> bool {
+/// The bytes let go, or `None`, letting nothing go, when all of it is less than `needed`.
+fn release_from(mut caches: Vec<Arc<dyn KeptMemory>>, needed: u64, spare: u64) -> Option<u64> {
     if !covers(&caches, needed) {
-        return false;
+        return None;
     }
-    let mut left = usize::try_from(needed.saturating_add(spare)).unwrap_or(usize::MAX);
+    let asked = usize::try_from(needed.saturating_add(spare)).unwrap_or(usize::MAX);
+    let mut left = asked;
     caches.sort_by_cached_key(|cache| cache.last_used());
     for cache in caches {
         if left == 0 {
@@ -70,7 +123,7 @@ fn release_from(mut caches: Vec<Arc<dyn KeptMemory>>, needed: u64, spare: u64) -
         cache.release_oldest(left);
         left = left.saturating_sub(kept.saturating_sub(cache.kept_bytes()));
     }
-    true
+    Some((asked - left) as u64)
 }
 
 #[cfg(test)]
@@ -81,6 +134,8 @@ mod tests {
     /// What each entry of a test cache counts as.
     const ENTRY: usize = 100;
     const ENTRY_BYTES: u64 = ENTRY as u64;
+    /// What a release in the backoff tests let go.
+    const RELEASED: u64 = 1000;
 
     /// A cache of keys `0..n`, `0` the least recently used.
     fn cache(n: usize) -> Arc<ByteLru<usize, ()>> {
@@ -98,12 +153,18 @@ mod tests {
         let (read_again, idle) = (cache(2), cache(4));
         assert!(read_again.get(&0).is_some());
         let caches: Vec<Arc<dyn KeptMemory>> = vec![read_again.clone(), idle.clone()];
-        assert!(release_from(caches.clone(), ENTRY_BYTES, ENTRY_BYTES));
+        assert_eq!(
+            release_from(caches.clone(), ENTRY_BYTES, ENTRY_BYTES),
+            Some(2 * ENTRY_BYTES)
+        );
         assert_eq!(kept(&idle, 4), [false, false, true, true]);
         assert!(read_again.get(&0).is_some());
 
         // More than the idle one keeps: the other makes up the rest, its oldest entry first.
-        assert!(release_from(caches, 3 * ENTRY_BYTES, 0));
+        assert_eq!(
+            release_from(caches, 3 * ENTRY_BYTES, 0),
+            Some(3 * ENTRY_BYTES)
+        );
         assert_eq!(kept(&idle, 4), [false; 4]);
         assert_eq!(kept(&read_again, 2), [true, false]);
     }
@@ -112,10 +173,31 @@ mod tests {
     fn nothing_goes_when_all_of_it_would_not_be_enough() {
         let (one, two) = (cache(1), cache(2));
         let caches: Vec<Arc<dyn KeptMemory>> = vec![one.clone(), two.clone()];
-        assert!(!release_from(caches.clone(), 3 * ENTRY_BYTES + 1, 0));
+        assert_eq!(release_from(caches.clone(), 3 * ENTRY_BYTES + 1, 0), None);
         assert_eq!((one.kept_bytes(), two.kept_bytes()), (ENTRY, 2 * ENTRY));
         // What is needed is covered; the spare past it takes what is there.
-        assert!(release_from(caches, 3 * ENTRY_BYTES, u64::MAX));
+        assert_eq!(
+            release_from(caches, 3 * ENTRY_BYTES, u64::MAX),
+            Some(3 * ENTRY_BYTES)
+        );
         assert_eq!((one.kept_bytes(), two.kept_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn a_release_the_process_did_not_shrink_by_holds_off_the_next() {
+        let unpaid = Unpaid::new(UNPAID_BACKOFF);
+        let never = |_: Instant| false;
+        assert!(unpaid.allows(never), "no release yet");
+        unpaid.note(RELEASED, RELEASED / PAID_DIVISOR - 1);
+        assert!(!unpaid.allows(never), "a running query still holds it");
+        assert!(
+            unpaid.allows(|_| true),
+            "a stopped statement let memory go since"
+        );
+        unpaid.note(RELEASED, RELEASED / PAID_DIVISOR);
+        assert!(unpaid.allows(never), "the last one paid off");
+        let over = Unpaid::new(Duration::ZERO);
+        over.note(RELEASED, 0);
+        assert!(over.allows(never), "the backoff is over");
     }
 }

@@ -117,6 +117,16 @@ impl StatementMemory {
     }
 }
 
+/// Whether some running statement holds at least `excess` bytes, so stopping it would bring the
+/// process back under its limit. Statements already stopped are giving theirs back.
+pub(crate) fn a_running_statement_accounts_for(excess: u64) -> bool {
+    let statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
+    statements
+        .iter()
+        .filter_map(Weak::upgrade)
+        .any(|statement| !statement.stop.is_cancelled() && statement.held() as u64 >= excess)
+}
+
 impl Drop for StatementMemory {
     fn drop(&mut self) {
         if !*self.finished.get_mut() {
@@ -340,5 +350,18 @@ mod tests {
         let reservation = MemoryConsumer::new("sort").register(&pool);
         assert!(reservation.try_grow(HELD + 1).is_err());
         assert_eq!(statement.held(), 0);
+    }
+
+    #[test]
+    fn only_a_running_statement_that_holds_the_excess_accounts_for_it() {
+        let statement = StatementMemory::start();
+        let excess = u64::MAX / 2;
+        statement.reserved.store(excess as usize, Ordering::Relaxed);
+        assert!(a_running_statement_accounts_for(excess));
+        statement.stop().cancel();
+        assert!(
+            !a_running_statement_accounts_for(excess),
+            "stopped: giving it back"
+        );
     }
 }

@@ -140,7 +140,9 @@ pub(crate) use resident::{
     process_over_limit_after_hand_back, recent_anon_rss_bytes, recent_anon_rss_reading,
     stopped_lately, tolerance,
 };
-pub(crate) use statement::{StatementMemory, collect_unless_stopped, metered};
+pub(crate) use statement::{
+    StatementMemory, a_running_statement_accounts_for, collect_unless_stopped, metered,
+};
 
 test_visible! {
     /// Replace this process's SQL memory limit — resolved from config or the
