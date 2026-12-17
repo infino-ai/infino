@@ -98,8 +98,8 @@ const FREE_QUEUE_BATCHES: usize = 2;
 /// Batches freed in that time share the call.
 const GIVE_BACK_AFTER: Duration = Duration::from_millis(100);
 
-/// The least time between two calls of `give_back`, as long as mimalloc itself keeps freed pages: a
-/// purge takes pages that running queries would use again.
+/// The least time between two calls of `give_back`: each takes pages that running queries would use
+/// again, and on glibc holds up their allocations.
 const GIVE_BACK_EVERY: Duration = Duration::from_secs(1);
 
 /// The freeing thread's name, as a stack dump shows it.

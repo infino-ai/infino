@@ -83,7 +83,7 @@ use crate::{
         ConnectionMemoryBudget, StatementMemory, a_running_statement_accounts_for,
         collect_unless_stopped, hand_back_freed, kept_covers, metered, over_process_limit,
         process_limit, process_limit_exceeded, process_over_limit,
-        process_over_limit_after_hand_back, release_kept,
+        process_over_limit_after_hand_back, release_could_cover, release_kept,
         stop::{current as current_stop, stopping},
         stopped_lately, tolerance,
     },
@@ -547,7 +547,8 @@ async fn still_over_after_waiting<F: Future<Output = Option<u64>>>(
 /// `memory::resident`): one at a time, off the runtime's workers, as returning gigabytes to the OS
 /// takes a while. Returns the process's memory if it is still over `limit`.
 async fn still_over_after_making_room(limit: u64, kept: Kept) -> Option<u64> {
-    process_over_limit_after_hand_back(limit, move || make_room(limit, kept)).await
+    let kept_can_go = |anon| kept.may_go(anon - limit) && release_could_cover(anon - limit);
+    process_over_limit_after_hand_back(limit, kept_can_go, move || make_room(limit, kept)).await
 }
 
 /// Whether making room may let go of what is kept between queries.
@@ -562,6 +563,17 @@ enum Kept {
     Stays,
 }
 
+impl Kept {
+    /// Whether it may go for a process `excess` bytes over its limit.
+    fn may_go(self, excess: u64) -> bool {
+        match self {
+            Self::MayGo => true,
+            Self::MayGoUnlessHeld => !a_running_statement_accounts_for(excess),
+            Self::Stays => false,
+        }
+    }
+}
+
 /// Bring the process back under `limit` by giving back memory no statement uses: first what is
 /// freed but still held by the allocator, as a stopped statement leaves behind, then what is kept
 /// between queries, least recently used first, if `kept` allows and it can cover the rest. Returns
@@ -570,12 +582,7 @@ fn make_room(limit: u64, kept: Kept) -> Option<u64> {
     hand_back_freed();
     let anon = process_over_limit(limit)?;
     let excess = anon - limit;
-    let may_go = match kept {
-        Kept::MayGo => true,
-        Kept::MayGoUnlessHeld => !a_running_statement_accounts_for(excess),
-        Kept::Stays => false,
-    };
-    if !may_go {
+    if !kept.may_go(excess) {
         return Some(anon);
     }
     let shrank = || {

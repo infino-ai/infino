@@ -367,18 +367,22 @@ pub(crate) fn process_over_limit(limit: u64) -> Option<u64> {
 /// Memory a statement frees goes back to the allocator, which returns it to the OS only later, once
 /// some thread allocates or collects again. With no statement running none may, and the next start
 /// would be refused for memory no statement holds.
+///
+/// `kept_can_go` says whether `make_room` may let go of enough of what is kept between queries for
+/// a process at the given bytes: then it runs however lately one did not help.
 pub(crate) async fn process_over_limit_after_hand_back(
     limit: u64,
+    kept_can_go: impl Fn(u64) -> bool,
     make_room: impl FnOnce() -> Option<u64> + Send + 'static,
 ) -> Option<u64> {
     HAND_BACK
-        .over_after(|| process_over_limit(limit), make_room)
+        .over_after(|| process_over_limit(limit), kept_can_go, make_room)
         .await
 }
 
 /// One hand-back at a time. After one that left the process over its limit, the next waits
 /// `every`, or longer if that one was slow ([`futile_rest`]), unless a stopped statement let memory
-/// go since that one started.
+/// go since that one started, or what is kept between queries can go.
 struct HandBack {
     /// When the last hand-back started and ended, if it left the process over its limit. Held
     /// while one runs, by the hand-back itself: it runs on if the statement that started it is
@@ -405,16 +409,18 @@ impl HandBack {
     async fn over_after(
         &self,
         over: impl Fn() -> Option<u64>,
+        kept_can_go: impl Fn(u64) -> bool,
         purge: impl FnOnce() -> Option<u64> + Send + 'static,
     ) -> Option<u64> {
         over()?;
         let mut last = Arc::clone(&self.last).lock_owned().await;
         // A start that waited may find the hand-back it waited on brought the process under.
         let anon = over()?;
-        if last.is_some_and(|(started, ended)| {
+        let resting = last.is_some_and(|(started, ended)| {
             let rest = futile_rest(ended - started);
             ended.elapsed() < self.every.max(rest) && !(self.let_go_since)(started)
-        }) {
+        });
+        if resting && !kept_can_go(anon) {
             return Some(anon);
         }
         spawn_blocking(move || {
@@ -759,6 +765,11 @@ mod tests {
         false
     }
 
+    /// No cache has anything to let go.
+    fn nothing_kept(_: u64) -> bool {
+        false
+    }
+
     /// A test hand-back that counts itself in `purges` and reads `after` once it is done.
     fn counting(
         purges: &Arc<AtomicUsize>,
@@ -779,7 +790,7 @@ mod tests {
         for (freed, refused) in [(true, None), (false, Some(OVER))] {
             let purges = Arc::new(AtomicUsize::new(0));
             let read = HandBack::new(Duration::ZERO, never_let_go)
-                .over_after(|| Some(OVER), counting(&purges, refused))
+                .over_after(|| Some(OVER), nothing_kept, counting(&purges, refused))
                 .await;
             assert_eq!(read, refused, "freed: {freed}");
             assert_eq!(
@@ -799,7 +810,7 @@ mod tests {
         let _in_flight = hand_back.last.lock().await;
         let read = timeout(
             NEVER_WAITS,
-            hand_back.over_after(|| None, counting(&purges, None)),
+            hand_back.over_after(|| None, nothing_kept, counting(&purges, None)),
         )
         .await
         .expect("an under-limit start never waits on a hand-back in flight");
@@ -818,6 +829,7 @@ mod tests {
         let in_flight = hand_back.last.lock().await;
         let mut start = pin!(hand_back.over_after(
             || (!freed.get()).then_some(OVER),
+            nothing_kept,
             counting(&purges, Some(OVER)),
         ));
         assert!(
@@ -846,8 +858,10 @@ mod tests {
         let hand_back = HandBack::new(NEVER_AGAIN, never_let_go);
         let purges = Arc::new(AtomicUsize::new(0));
         let in_flight = hand_back.last.lock().await;
-        let mut first = pin!(hand_back.over_after(|| Some(OVER), counting(&purges, Some(OVER))));
-        let mut second = pin!(hand_back.over_after(|| Some(OVER), counting(&purges, Some(OVER))));
+        let mut first =
+            pin!(hand_back.over_after(|| Some(OVER), nothing_kept, counting(&purges, Some(OVER))));
+        let mut second =
+            pin!(hand_back.over_after(|| Some(OVER), nothing_kept, counting(&purges, Some(OVER))));
         assert!(
             poll!(first.as_mut()).is_pending(),
             "the first waits on the hand-back in flight"
@@ -892,6 +906,7 @@ mod tests {
                                     (stays_over || !handed_back.load(Ordering::Acquire))
                                         .then_some(OVER)
                                 },
+                                nothing_kept,
                                 move || {
                                     purges.fetch_add(1, Ordering::AcqRel);
                                     thread::sleep(HAND_BACK_TAKES);
@@ -928,7 +943,7 @@ mod tests {
             let purges = Arc::new(AtomicUsize::new(0));
             for _ in 0..2 {
                 let read = hand_back
-                    .over_after(|| Some(OVER), counting(&purges, Some(OVER)))
+                    .over_after(|| Some(OVER), nothing_kept, counting(&purges, Some(OVER)))
                     .await;
                 assert_eq!(read, Some(OVER), "window {every:?}: each start reads again");
                 // Past the rest a hand-back this quick calls for.
@@ -957,12 +972,16 @@ mod tests {
             }
         };
         for _ in 0..2 {
-            let read = hand_back.over_after(|| Some(OVER), slow()).await;
+            let read = hand_back
+                .over_after(|| Some(OVER), nothing_kept, slow())
+                .await;
             assert_eq!(read, Some(OVER));
         }
         assert_eq!(purges.load(Ordering::Acquire), 1, "the second start waits");
         sleep(LONGEST_REST).await;
-        hand_back.over_after(|| Some(OVER), slow()).await;
+        hand_back
+            .over_after(|| Some(OVER), nothing_kept, slow())
+            .await;
         assert_eq!(purges.load(Ordering::Acquire), 2, "and not for good");
     }
 
@@ -970,6 +989,21 @@ mod tests {
     #[test]
     fn a_waiting_statement_outlasts_the_longest_rest() {
         assert!(futile_rest(ROOM_WAIT) * 2 <= ROOM_WAIT);
+    }
+
+    /// The one before may not have been allowed to let go of what is kept.
+    #[tokio::test]
+    async fn a_futile_hand_back_does_not_hold_off_one_that_can_let_kept_memory_go() {
+        let hand_back = HandBack::new(NEVER_AGAIN, never_let_go);
+        let purges = Arc::new(AtomicUsize::new(0));
+        hand_back
+            .over_after(|| Some(OVER), nothing_kept, counting(&purges, Some(OVER)))
+            .await;
+        let read = hand_back
+            .over_after(|| Some(OVER), |anon| anon == OVER, counting(&purges, None))
+            .await;
+        assert_eq!(read, None, "the second brings the process under");
+        assert_eq!(purges.load(Ordering::Acquire), 2);
     }
 
     /// Only a hand-back that left the process over holds the next one off, and only until a
@@ -980,11 +1014,11 @@ mod tests {
         let hand_back = HandBack::new(NEVER_AGAIN, never_let_go);
         let purges = Arc::new(AtomicUsize::new(0));
         let freed = hand_back
-            .over_after(|| Some(OVER), counting(&purges, None))
+            .over_after(|| Some(OVER), nothing_kept, counting(&purges, None))
             .await;
         assert_eq!(freed, None, "the first brings the process under");
         hand_back
-            .over_after(|| Some(OVER), counting(&purges, Some(OVER)))
+            .over_after(|| Some(OVER), nothing_kept, counting(&purges, Some(OVER)))
             .await;
         assert_eq!(
             purges.load(Ordering::Acquire),
@@ -996,7 +1030,7 @@ mod tests {
         let purges = Arc::new(AtomicUsize::new(0));
         for _ in 0..2 {
             hand_back
-                .over_after(|| Some(OVER), counting(&purges, Some(OVER)))
+                .over_after(|| Some(OVER), nothing_kept, counting(&purges, Some(OVER)))
                 .await;
         }
         assert_eq!(

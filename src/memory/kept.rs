@@ -54,6 +54,11 @@ pub(crate) fn kept_covers(needed: u64) -> bool {
     covers(&live(&KEPT), needed)
 }
 
+/// Whether [`release_kept`] would let go of `needed` bytes now.
+pub(crate) fn release_could_cover(needed: u64) -> bool {
+    UNPAID.allows(let_go_since) && kept_covers(needed)
+}
+
 /// Let go of `needed + spare` bytes of what the process keeps, from the cache unused for longest
 /// first, then ask `shrank` how far the process shrank. Lets nothing go, and returns `false`, when
 /// all of it together is less than `needed`, or a release lately did not pay off.
