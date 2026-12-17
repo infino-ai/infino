@@ -3062,7 +3062,29 @@ fn extract_range(predicate: &Expr) -> Option<RangeFilter> {
 }
 
 fn collect_range_leaves(expr: &Expr, out: &mut Vec<(String, Operator, ScalarValue)>) -> Option<()> {
+    // A boolean column tested on its own is the equality it means in a
+    // filter (`flag` is `flag = true`, `NOT flag` is `flag = false`), which
+    // the planner has already simplified away: a filter's bare column is
+    // boolean, or it would not plan.
+    let flag = |column: &Expr, value: bool| match column {
+        Expr::Column(c) => Some((
+            c.name.clone(),
+            Operator::Eq,
+            ScalarValue::Boolean(Some(value)),
+        )),
+        _ => None,
+    };
     match expr {
+        Expr::Column(_) | Expr::IsTrue(_) | Expr::Not(_) | Expr::IsFalse(_) => {
+            let leaf = match expr {
+                Expr::Column(_) => flag(expr, true),
+                Expr::IsTrue(inner) => flag(inner.as_ref(), true),
+                Expr::Not(inner) | Expr::IsFalse(inner) => flag(inner.as_ref(), false),
+                _ => None,
+            }?;
+            out.push(leaf);
+            Some(())
+        }
         Expr::BinaryExpr(binary) if binary.op == Operator::And => {
             collect_range_leaves(&binary.left, out)?;
             collect_range_leaves(&binary.right, out)

@@ -7662,8 +7662,13 @@ fn push_null_leaf(inner: &Expr, want_null: bool, schema: &SchemaRef, out: &mut V
 }
 
 /// Recurse through `AND` nodes, pushing any recognized
-/// `column <op> literal` leaf into `out`.
+/// `column <op> literal` leaf into `out`, a boolean column tested on its own
+/// ([`flag_test`]) included.
 fn collect_conjuncts(expr: &Expr, schema: &SchemaRef, out: &mut Vec<ScalarPredicate>) {
+    if let Some(p) = flag_test(expr, schema) {
+        out.push(p);
+        return;
+    }
     if let Expr::BinaryExpr(be) = expr {
         if be.op == Operator::And {
             collect_conjuncts(&be.left, schema, out);
@@ -7671,6 +7676,35 @@ fn collect_conjuncts(expr: &Expr, schema: &SchemaRef, out: &mut Vec<ScalarPredic
         } else if let Some(p) = leaf_to_predicate(&be.left, be.op, &be.right, schema) {
             out.push(p);
         }
+    }
+}
+
+/// A boolean column tested on its own as the `column = literal` it means
+/// in a filter: `flag` and `flag IS TRUE` keep the rows where it is true,
+/// `NOT flag` and `flag IS FALSE` those where it is false, and none of them
+/// keeps a row where it is null, just as the equality does not. The
+/// planner simplifies `flag = true` to `flag` before a scan sees it, so
+/// without this a filter on a flag reads every file.
+pub(crate) fn flag_test(expr: &Expr, schema: &SchemaRef) -> Option<ScalarPredicate> {
+    let (column, value) = match expr {
+        Expr::Column(c) => (c, true),
+        Expr::IsTrue(inner) => (bare_column(inner)?, true),
+        Expr::Not(inner) | Expr::IsFalse(inner) => (bare_column(inner)?, false),
+        _ => return None,
+    };
+    let field = schema.field_with_name(&column.name).ok()?;
+    (field.data_type() == &DataType::Boolean).then(|| ScalarPredicate {
+        column: column.name.clone(),
+        op: ScalarOp::Eq,
+        value: ScalarValue::Boolean(Some(value)),
+    })
+}
+
+/// The column `expr` is, when it is a bare one.
+fn bare_column(expr: &Expr) -> Option<&datafusion::common::Column> {
+    match expr {
+        Expr::Column(c) => Some(c),
+        _ => None,
     }
 }
 
@@ -8364,6 +8398,40 @@ pub(crate) mod tests {
         assert_eq!(preds.len(), 2);
         assert_eq!(preds[0].column, "x");
         assert_eq!(preds[1].column, "y");
+    }
+
+    /// A boolean column tested on its own prunes as the equality it means;
+    /// a column of another type is never one, and `NOT` over anything but a
+    /// bare column is not read.
+    #[test]
+    fn a_flag_tested_alone_is_its_equality() {
+        let s: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("x", DataType::Int64, true),
+        ]));
+        let one = |expr: Expr| {
+            let preds = exprs_to_scalar_predicates(&[expr], &s);
+            preds
+                .into_iter()
+                .map(|p| (p.column, p.op, p.value))
+                .collect::<Vec<_>>()
+        };
+        let flag = |value: bool| {
+            vec![(
+                "flag".to_string(),
+                ScalarOp::Eq,
+                ScalarValue::Boolean(Some(value)),
+            )]
+        };
+        assert_eq!(one(col("flag")), flag(true));
+        assert_eq!(one(col("flag").is_true()), flag(true));
+        assert_eq!(one(!col("flag")), flag(false));
+        assert_eq!(one(col("flag").is_false()), flag(false));
+        assert!(one(!col("x").gt(lit(1_i64))).is_empty());
+        assert!(one(col("flag").is_not_true()).is_empty());
+        let both = exprs_to_scalar_predicates(&[col("flag").and(col("x").gt(lit(1_i64)))], &s);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].column, "flag");
     }
 
     #[test]
