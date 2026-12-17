@@ -2057,7 +2057,7 @@ impl BuilderOptions {
             .is_none_or(|at| at + 1 == self.fts_columns.len());
         let remote_flags_last = remote
             .iter()
-            .position(|c| is_flags_meta(c))
+            .position(is_flags_meta)
             .is_none_or(|at| at + 1 == remote.len());
         if !own_flags_last || !remote_flags_last {
             return Err(BuildError::FTSSchemaMismatch(format!(
@@ -2080,7 +2080,7 @@ impl BuilderOptions {
         }
         // A flag index both sides hold is carried, so it must agree too.
         let own_flags = self.fts_columns.iter().find(|c| c.column == FLAGS_COLUMN);
-        let other_flags = remote.iter().copied().find(|c| is_flags_meta(c));
+        let other_flags = remote.iter().copied().find(is_flags_meta);
         if let (Some(own), Some(other)) = (own_flags, other_flags) {
             check_fts_column_pair(own, other)?;
         }
