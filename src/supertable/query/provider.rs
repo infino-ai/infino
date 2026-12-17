@@ -134,6 +134,7 @@ use crate::{
     storage::StorageProvider,
     superfile::{
         ReadError, SuperfileReader,
+        builder::FLAGS_COLUMN,
         error::FtsError,
         format::footer::DATA_PAGE_ROW_LIMIT,
         fts::{
@@ -2257,7 +2258,7 @@ impl SupertableProvider {
     async fn exact_rows(
         &self,
         reader: &Arc<SuperfileReader>,
-        superfile: Uuid,
+        entry: &SuperfileEntry,
         check: &ExactCheck,
         memos: &TermMemos,
         bound: Option<&RoaringBitmap>,
@@ -2354,7 +2355,7 @@ impl SupertableProvider {
         {
             let (rows, positive_work) = Box::pin(self.exact_rows(
                 reader,
-                superfile,
+                entry,
                 &positives,
                 memos,
                 None,
@@ -2369,7 +2370,7 @@ impl SupertableProvider {
             work.merge(positive_work);
             let candidates = &rows - tombstones;
             #[cfg(test)]
-            walk_probe::text_checked(superfile, candidates.len());
+            walk_probe::text_checked(entry.superfile_id, candidates.len());
             let verified = check
                 .rows_holding(&self.manifest, reader, &candidates, batch_size)
                 .await?;
@@ -2594,6 +2595,33 @@ impl SupertableProvider {
             text_rows.push((text, rows));
         }
         drop(dict);
+        // A negated flag this file's statistics do not count free of NULLs
+        // may be NULL in any row it is not true in, where its `NOT` is NULL
+        // too: those rows are doubtful, so they are checked against their
+        // values rather than kept as the negation's.
+        let mut every_row: Option<RoaringBitmap> = None;
+        for leaf in check.negated_flags() {
+            let holds_no_null = leaf
+                .needle
+                .parse::<u32>()
+                .ok()
+                .and_then(|id| entry.scalar_stats.column(FieldId(id)))
+                .is_some_and(|stats| stats.null_count() == Some(0));
+            if holds_no_null {
+                continue;
+            }
+            let key = (leaf.column.as_str(), leaf.needle.as_str(), leaf.kind);
+            let Some(rows) = leaf_rows.get_mut(&key) else {
+                continue;
+            };
+            let every = every_row.get_or_insert_with(|| {
+                let mut every = RoaringBitmap::new();
+                every.insert_range(0..u32::try_from(reader.n_docs()).unwrap_or(u32::MAX));
+                every -= tombstones;
+                every
+            });
+            rows.doubtful |= &*every - &rows.proven;
+        }
         // Every leaf the tree reads has its rows; checked up front so the
         // lookups below cannot miss.
         if let Some(leaf) = check.filter.leaves().into_iter().find(|leaf| {
@@ -3074,7 +3102,7 @@ impl SupertableProvider {
         let (mut selected, _) = self
             .exact_rows(
                 &reader,
-                entry.superfile_id,
+                &entry,
                 &plan.check,
                 &memos,
                 None,
@@ -3813,7 +3841,7 @@ impl SupertableProvider {
                         let (found, _) = self
                             .exact_rows(
                                 &reader,
-                                entry.superfile_id,
+                                &entry,
                                 check,
                                 &memos,
                                 None,
@@ -3930,7 +3958,7 @@ impl SupertableProvider {
                     let (rows, _) = self
                         .exact_rows(
                             &reader,
-                            entry.superfile_id,
+                            &entry,
                             check,
                             &memos,
                             None,
@@ -4913,7 +4941,9 @@ fn spans_full_domain(min: &ScalarValue, max: &ScalarValue) -> bool {
 /// or `!~`, which the planner writes for a negated `LIKE` or regex match.
 fn negated_inner(filter: &Expr) -> Option<Expr> {
     match filter {
-        Expr::Not(inner) => Some(inner.as_ref().clone()),
+        // `x IS FALSE` keeps the rows `NOT x` keeps: a NULL `x` makes the
+        // first false and the second NULL, and a filter keeps neither.
+        Expr::Not(inner) | Expr::IsFalse(inner) => Some(inner.as_ref().clone()),
         Expr::Like(like) if like.negated => Some(Expr::Like(Like {
             negated: false,
             ..like.clone()
@@ -5290,6 +5320,23 @@ impl ExactCheck {
             columns,
             schema: bound_schema,
         }))
+    }
+
+    /// The leaves of the conjunction's `NOT` conjuncts over the flag index:
+    /// the flags it asks to be false (see [`negation_covered`]).
+    fn negated_flags(&self) -> Vec<&ExactContains> {
+        let ExactFilter::And(conjuncts) = &self.filter else {
+            return Vec::new();
+        };
+        conjuncts
+            .iter()
+            .filter_map(|conjunct| match conjunct {
+                ExactFilter::Not(negated) => Some(negated.leaves()),
+                _ => None,
+            })
+            .flatten()
+            .filter(|leaf| leaf.column == FLAGS_COLUMN)
+            .collect()
     }
 
     /// This check without its `NOT` conjuncts, still checking rows against the whole predicate;
@@ -6014,7 +6061,7 @@ impl TableProvider for SupertableProvider {
             let tombstones = self.deleted_rows(entry.superfile_id, now)?;
             self.exact_rows(
                 &reader,
-                entry.superfile_id,
+                &entry,
                 check,
                 &memos,
                 None,
@@ -6355,7 +6402,7 @@ impl TableProvider for SupertableProvider {
                                 let (rows, exact_work) = self
                                     .exact_rows(
                                         &prepared.reader,
-                                        entry.superfile_id,
+                                        &entry,
                                         check,
                                         &memos,
                                         candidates.as_ref(),
