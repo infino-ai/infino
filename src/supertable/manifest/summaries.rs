@@ -3049,11 +3049,22 @@ fn decode_group(bytes: &[u8]) -> Result<Group, SummariesError> {
 /// column of every entry, with the entry's position as the superfile
 /// row. An entry that reads its statistics from an earlier section hands
 /// the encoder that section's rows, which it carries over array for
-/// array; nothing is decoded to be encoded again.
+/// array; nothing is decoded to be encoded again. A boolean column the
+/// entry records as false in every row gets no row: the entry's physical
+/// schema answers for it.
 pub fn rows_from_entries(entries: &[Arc<SuperfileEntry>]) -> Vec<SummaryRow<'_>> {
     let mut rows = Vec::new();
     for (superfile, entry) in entries.iter().enumerate() {
+        let all_false = |column: FieldId| {
+            entry
+                .physical_schema
+                .as_ref()
+                .is_some_and(|schema| schema.is_constant_false(column))
+        };
         for (column, stats) in entry.scalar_stats.columns() {
+            if all_false(column) {
+                continue;
+            }
             rows.push(SummaryRow {
                 column,
                 superfile: superfile as u32,
@@ -3147,10 +3158,7 @@ pub(crate) mod test_support {
             .enumerate()
             .map(|(row, entry)| {
                 Arc::new(SuperfileEntry {
-                    scalar_stats: ScalarStats::Section {
-                        section: Arc::clone(section),
-                        row: row as u32,
-                    },
+                    scalar_stats: ScalarStats::section(Arc::clone(section), row as u32, entry),
                     ..(**entry).clone()
                 })
             })

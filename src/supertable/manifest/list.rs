@@ -1483,6 +1483,25 @@ impl ScalarStatsAgg {
         }
     }
 
+    /// The statistics of a boolean column false in each of `rows` rows, what
+    /// a superfile's statistics answer for a column its entry records as
+    /// all-false ([`crate::supertable::schema::PhysicalSchema::constant_false`])
+    /// rather than carrying a row for it in its summaries section.
+    pub(crate) fn all_false(rows: u64) -> Self {
+        let bound: ArrayRef = Arc::new(arrow_array::BooleanArray::from(vec![false]));
+        Self {
+            min: Arc::clone(&bound),
+            max: bound,
+            null_count: Some(0),
+            sum: None,
+            hll: None,
+            value_counts: ScalarValueCounts::from_entries(vec![(
+                ScalarValue::Boolean(Some(false)),
+                rows,
+            )]),
+        }
+    }
+
     /// Whether the column is a boolean false in every row: no nulls, and
     /// both bounds `false`. Such a column is recorded on its file's entry by
     /// id alone ([`crate::supertable::schema::PhysicalSchema::with_constant_false`]).

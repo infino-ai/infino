@@ -3791,10 +3791,7 @@ fn section_entries(
         .enumerate()
         .map(|(row, entry)| {
             Arc::new(SuperfileEntry {
-                scalar_stats: ScalarStats::Section {
-                    section: Arc::clone(&section),
-                    row: row as u32,
-                },
+                scalar_stats: ScalarStats::section(Arc::clone(&section), row as u32, &entry),
                 ..(*entry).clone()
             })
         })
@@ -4432,10 +4429,7 @@ fn attach_summaries(
         return Ok(part);
     }
     for (row, entry) in part.superfiles.iter_mut().enumerate() {
-        let stats = ScalarStats::Section {
-            section: Arc::clone(&section),
-            row: row as u32,
-        };
+        let stats = ScalarStats::section(Arc::clone(&section), row as u32, entry);
         match Arc::get_mut(entry) {
             Some(entry) => entry.scalar_stats = stats,
             None => {
@@ -4951,9 +4945,14 @@ pub enum ScalarStats {
     /// (see [`summaries`]): what every entry of a persisted user table
     /// holds, so a handle's cost per superfile does not grow with the
     /// column count.
+    ///
+    /// The section holds no row for a boolean column the entry records as
+    /// false in every row ([`PhysicalSchema::constant_false`]); `all_false`
+    /// answers for those.
     Section {
         section: Arc<SummariesSection>,
         row: u32,
+        all_false: Option<Arc<AllFalse>>,
     },
     /// A row of a section the loader could not read, or could not match
     /// to its part. Reads see no statistics, as they would of an empty
@@ -4979,15 +4978,72 @@ impl From<HashMap<FieldId, ScalarStatsAgg>> for ScalarStats {
     }
 }
 
+/// The statistics a superfile's all-false boolean columns share: each is
+/// false in every one of its rows, so one aggregate stands for all of them.
+#[derive(Debug)]
+pub struct AllFalse {
+    /// The entry's physical schema, which names the columns.
+    schema: Arc<PhysicalSchema>,
+    stats: ScalarStatsAgg,
+}
+
+impl AllFalse {
+    /// What `entry`'s all-false columns read as; `None` when it records
+    /// none.
+    fn of(entry: &SuperfileEntry) -> Option<Arc<Self>> {
+        let schema = entry.physical_schema.as_ref()?;
+        (!schema.constant_false().is_empty()).then(|| {
+            Arc::new(Self {
+                schema: Arc::clone(schema),
+                stats: ScalarStatsAgg::all_false(entry.n_docs),
+            })
+        })
+    }
+
+    /// The statistics of `column` when it is one of the entry's all-false
+    /// columns.
+    fn get(&self, column: FieldId) -> Option<&ScalarStatsAgg> {
+        self.schema.is_constant_false(column).then_some(&self.stats)
+    }
+
+    /// Every all-false column with the statistics it reads as.
+    fn columns(&self) -> impl Iterator<Item = (FieldId, &ScalarStatsAgg)> + '_ {
+        self.schema
+            .constant_false()
+            .iter()
+            .map(|column| (*column, &self.stats))
+    }
+}
+
 impl ScalarStats {
+    /// `entry`'s statistics read from row `row` of `section`, its all-false
+    /// boolean columns, which the section holds no row for, answered from
+    /// its physical schema.
+    pub(crate) fn section(
+        section: Arc<SummariesSection>,
+        row: u32,
+        entry: &SuperfileEntry,
+    ) -> Self {
+        Self::Section {
+            section,
+            row,
+            all_false: AllFalse::of(entry),
+        }
+    }
+
     /// The statistics of `column`, read in place, or `None` when the
     /// superfile carries none for it: the pruner then keeps the superfile.
     pub fn column(&self, column: FieldId) -> Option<ColumnStats<'_>> {
         match self {
             Self::Inline(map) => map.get(&column).map(ColumnStats::Inline),
-            Self::Section { section, row } => {
-                section.column(*row, column).map(ColumnStats::Section)
-            }
+            Self::Section {
+                section,
+                row,
+                all_false,
+            } => match all_false.as_ref().and_then(|all| all.get(column)) {
+                Some(stats) => Some(ColumnStats::Inline(stats)),
+                None => section.column(*row, column).map(ColumnStats::Section),
+            },
             Self::Unavailable => None,
         }
     }
@@ -5006,10 +5062,20 @@ impl ScalarStats {
                 .iter()
                 .map(|(column, agg)| (*column, ColumnStats::Inline(agg)))
                 .collect(),
-            Self::Section { section, row } => section
+            Self::Section {
+                section,
+                row,
+                all_false,
+            } => section
                 .row_columns(*row)
                 .into_iter()
                 .map(|(column, found)| (column, ColumnStats::Section(found)))
+                .chain(
+                    all_false
+                        .iter()
+                        .flat_map(|all| all.columns())
+                        .map(|(column, stats)| (column, ColumnStats::Inline(stats))),
+                )
                 .collect(),
             Self::Unavailable => Vec::new(),
         }
@@ -5020,7 +5086,17 @@ impl ScalarStats {
     pub fn map(&self) -> Cow<'_, HashMap<FieldId, ScalarStatsAgg>> {
         match self {
             Self::Inline(map) => Cow::Borrowed(map),
-            Self::Section { section, row } => Cow::Owned(section.row_map(*row)),
+            Self::Section {
+                section,
+                row,
+                all_false,
+            } => {
+                let mut map = section.row_map(*row);
+                for (column, stats) in all_false.iter().flat_map(|all| all.columns()) {
+                    map.insert(column, stats.clone());
+                }
+                Cow::Owned(map)
+            }
             Self::Unavailable => Cow::Owned(HashMap::new()),
         }
     }
@@ -5030,10 +5106,20 @@ impl ScalarStats {
     /// [`ScalarStatsAgg::detached`]).
     pub(crate) fn detached_map(&self) -> HashMap<FieldId, ScalarStatsAgg> {
         match self {
-            Self::Section { section, row } => section
+            Self::Section {
+                section,
+                row,
+                all_false,
+            } => section
                 .row_map(*row)
                 .into_iter()
                 .map(|(column, stats)| (column, stats.detached()))
+                .chain(
+                    all_false
+                        .iter()
+                        .flat_map(|all| all.columns())
+                        .map(|(column, stats)| (column, stats.clone())),
+                )
                 .collect(),
             Self::Inline(_) | Self::Unavailable => self.map().into_owned(),
         }
@@ -5043,7 +5129,11 @@ impl ScalarStats {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Inline(map) => map.is_empty(),
-            Self::Section { section, row } => !section.row_has_statistics(*row),
+            Self::Section {
+                section,
+                row,
+                all_false,
+            } => all_false.is_none() && !section.row_has_statistics(*row),
             Self::Unavailable => true,
         }
     }
