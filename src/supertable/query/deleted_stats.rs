@@ -108,6 +108,17 @@ impl CachedRows {
 }
 
 impl DeletedStatsCache {
+    /// Drop every kept statistic.
+    pub(crate) fn clear(&self) {
+        self.kept.clear();
+    }
+
+    /// Bytes of the kept statistics.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.kept.bytes()
+    }
+
     /// The statistics of exactly `rows` of `superfile`'s column `field`,
     /// read as `data_type`.
     pub(crate) fn get(

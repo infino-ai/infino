@@ -2152,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "infino"
-version = "0.13.12"
+version = "1.0.1"
 dependencies = [
  "apache-avro",
  "arc-swap",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "infino-python"
-version = "0.13.12"
+version = "1.0.1"
 dependencies = [
  "arrow",
  "arrow-array",

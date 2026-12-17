@@ -130,7 +130,7 @@ use uuid::Uuid;
 #[cfg(test)]
 use crate::supertable::{manifest::ColumnStats, query::provider::tests::FOLDED_FROM_COPIES};
 use crate::{
-    memory::stop::current as current_stop,
+    memory::stop::{Stopped, current as current_stop},
     storage::StorageProvider,
     superfile::{
         ReadError, SuperfileReader,
@@ -440,25 +440,38 @@ fn scan_footer_of(
             |indexed| {
                 #[cfg(test)]
                 derive_stops::derived(entry.superfile_id, stop.is_some());
+                // A stopped statement derives nothing, even where it would read no group.
+                if stop.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(Stopped.into());
+                }
                 let floats = float_columns(&indexed);
-                // Past the group line a cached section reads the file's float bounds from their
-                // blocks alone, so no group is decoded and nothing is copied for the fold.
-                if let ScalarStats::Section { section, row } = &entry.scalar_stats
-                    && section.slices_bounds_of(&floats)
-                    && let Some(bounds) = section.float_bounds_of(*row, &floats)
-                {
-                    return Ok(without_nan_blind_bounds(indexed, |column| {
-                        bounds.get(&column).cloned().flatten()
-                    })?);
+                // Past the group line a cached section reads float bounds from their blocks alone,
+                // so no group is decoded and nothing is copied for the fold. A column whose runs are
+                // kept reads for free, so it goes through the hold with the rest.
+                let sliced = match &entry.scalar_stats {
+                    ScalarStats::Section { section, row } => section.float_bounds_of(*row, &floats),
+                    _ => HashMap::new(),
+                };
+                let rest: Vec<FieldId> = floats
+                    .iter()
+                    .copied()
+                    .filter(|column| !sliced.contains_key(column))
+                    .collect();
+                let bounds = |column| match sliced.get(&column) {
+                    Some(sliced) => sliced.clone(),
+                    None => bounds(column),
+                };
+                if rest.is_empty() && !sliced.is_empty() {
+                    return Ok(without_nan_blind_bounds(indexed, bounds)?);
                 }
                 // Held for the derive, which reads every float column's bounds: past the group
                 // line no group is kept, and each read would decode the part's groups again.
                 // Asked before the hold: under the group line it keeps the groups it reads, which
                 // then read as kept.
-                let to_copy = derived.and_then(|derived| derived.to_copy(entry, &floats));
+                let to_copy = derived.and_then(|derived| derived.to_copy(entry, &rest));
                 let _held = match &entry.scalar_stats {
                     ScalarStats::Section { section, .. } => {
-                        Some(section.hold_groups_for(&floats, stop)?)
+                        Some(section.hold_groups_for(&rest, stop)?)
                     }
                     _ => None,
                 };
@@ -14399,7 +14412,7 @@ pub(crate) mod tests {
             ("deferred", deferred),
         ] {
             assert!(
-                matches!(ended, Err(DataFusionError::ResourcesExhausted(_))),
+                matches!(ended, Err(DataFusionError::Execution(_))),
                 "a stopped statement's {open} open derives nothing: got {ended:?}"
             );
         }
@@ -14708,9 +14721,32 @@ pub(crate) mod tests {
             );
         }
 
+        // A stopped statement reaches the derive and derives nothing, reading no bounds.
         let derived = provider
             .derived_stats(provider.statistics_budget(), None)
             .expect("a planning share");
+        let entry = Arc::clone(&loaded[0]);
+        derive_stops::watch([entry.superfile_id]);
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let ended = rt.block_on(stopping(Some(stop), async {
+            provider
+                .prepared_scan_file_with(Arc::clone(&entry), Some(Arc::clone(&derived)))
+                .await
+        }));
+        assert_eq!(derive_stops::of(&[entry.superfile_id]), (1, 0));
+        assert!(
+            matches!(ended, Err(DataFusionError::ResourcesExhausted(_))),
+            "a stopped statement derives nothing"
+        );
+        let sliced = || -> usize {
+            sections
+                .iter()
+                .map(|section| section.group_slice_bytes())
+                .sum()
+        };
+        assert_eq!(sliced(), 0, "nor reads any bounds");
+
         let entries = prepare_recording(&provider, &rt, &derived);
         assert!(derived.take().is_empty(), "nothing is copied");
         assert_eq!(section_decodes(&sections), 0, "no group is decoded");

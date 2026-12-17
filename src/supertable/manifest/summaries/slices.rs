@@ -218,10 +218,6 @@ impl ArrayLayout {
         self.buffers[index].clone()
     }
 
-    pub(crate) fn data_type(&self) -> &DataType {
-        &self.data_type
-    }
-
     /// The block bytes a read of rows `[start, end)` reads at least: the bitmap, and the values
     /// or offsets, not the data the offsets point at.
     pub(crate) fn least_block_bytes(&self, start: usize, end: usize) -> usize {

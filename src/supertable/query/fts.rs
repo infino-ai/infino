@@ -78,7 +78,7 @@ use std::{
     iter::repeat_n,
     slice,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
     },
     time::Instant,
@@ -152,6 +152,7 @@ use crate::{
             ManifestSnapshot, SuperfileEntry, SuperfileUri, encoding::FTS_SUMMARY_TOO_OLD_MSG,
             term_index,
         },
+        options::KeepBetweenQueries,
         query::{
             SuperfileHit,
             candidate::{CandidatePlan, CandidateScope, RankScope, TermMemos},
@@ -224,6 +225,25 @@ impl Default for GlobalIdfCache {
 }
 
 impl GlobalIdfCache {
+    /// Drop every cached idf.
+    pub(crate) fn clear(&self) {
+        self.state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .idf
+            .clear();
+    }
+
+    /// How many idfs are cached.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .idf
+            .len()
+    }
+
     /// Cached idf per term under `manifest_id`, `None` per miss. Every
     /// slot is a miss when the cache tracks a different generation.
     fn get(&self, manifest_id: u64, column: &str, terms: &[String]) -> Vec<Option<f32>> {
@@ -3294,7 +3314,14 @@ impl SupertableReader {
                     // way and change none; its reads would only compete with the
                     // opens, and the gate would spend samples on a plan that
                     // cannot act. Its first wave is read without waiting, for the
-                    // next query of these terms, and nothing is reported.
+                    // next query of these terms, and nothing is reported. A
+                    // table keeping only metadata keeps nothing for a next
+                    // query, so it reads nothing for one either: a read left
+                    // running could land after the query's data was dropped.
+                    Some(_)
+                        if units.len() <= window
+                            && manifest.options.keep_between_queries
+                                == KeepBetweenQueries::Metadata => {}
                     Some(prepared) if units.len() <= window => {
                         prepared.prefetch(Arc::clone(index));
                     }
