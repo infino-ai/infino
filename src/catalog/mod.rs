@@ -1822,6 +1822,25 @@ impl Connection {
         for table in tables {
             table.forget_query_data();
         }
+        // A graph attached from another catalog was read on this connection's
+        // behalf, so what the query read of it goes too, whatever its own
+        // connection keeps.
+        #[cfg(feature = "graph-index")]
+        {
+            let attached = self
+                .inner
+                .graph
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some((graph, table)) = attached
+                && let Some(graph) = graph.upgrade()
+                && let CatalogStore::Storage { handles, .. } = &graph.store
+                && let Some(edges) = handles.get(&table)
+            {
+                edges.value().drop_query_data();
+            }
+        }
     }
 
     /// [`Self::open_and_register`] for one query, returning `Cancelled` as soon

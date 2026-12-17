@@ -220,7 +220,9 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c(
         "SupertableOptions",
         "resident_index_cache",
-        Metadata("the vector index's persisted graphs: routing"),
+        Dropped(
+            "a resident graph bundle: an index's graph with its rows' vectors, or an edge table's adjacency; emptied",
+        ),
     ),
     c("SupertableOptions", "graph_hydration_lock", NotACache),
     c(

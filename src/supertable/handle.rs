@@ -179,9 +179,15 @@ impl Supertable {
     /// running beside the one that ended may lose what it shared with it and
     /// read it again; its answer does not change.
     pub(crate) fn forget_query_data(&self) {
-        if self.keep_between_queries() != KeepBetweenQueries::Metadata {
-            return;
+        if self.keep_between_queries() == KeepBetweenQueries::Metadata {
+            self.drop_query_data();
         }
+    }
+
+    /// [`Self::forget_query_data`] whatever this table keeps: for a table a
+    /// query on a connection keeping only metadata read through another
+    /// connection, as a graph attached from another catalog is.
+    pub(crate) fn drop_query_data(&self) {
         let inner = &self.inner;
         inner.options.store.forget_query_data();
         inner.global_idf_cache.clear();
@@ -199,6 +205,12 @@ impl Supertable {
         // dropped after the query that follows.
         if let Ok(mut placements) = inner.options.gapped_id_placement_cache.try_lock() {
             placements.entries.clear();
+        }
+        // The resident graph bundle: a vector index's graph and rows, or an
+        // edge table's adjacency. A query hydrating it holds the lock; what it
+        // hydrates is dropped after the query that follows.
+        if let Ok(mut resident) = inner.options.resident_index_cache.try_lock() {
+            *resident = None;
         }
         inner.tier_policy.reset();
         inner.open_cost_ns.store(0, Ordering::Relaxed);
@@ -220,7 +232,7 @@ impl Supertable {
             })
             .collect();
         for companion in companions {
-            companion.forget_query_data();
+            companion.drop_query_data();
         }
     }
 }
@@ -291,6 +303,14 @@ impl Supertable {
                     .gapped_id_placement_cache
                     .try_lock()
                     .map_or(1, |placements| placements.entries.len()),
+            ),
+            (
+                "SupertableOptions::resident_index_cache",
+                inner
+                    .options
+                    .resident_index_cache
+                    .try_lock()
+                    .map_or(1, |resident| usize::from(resident.is_some())),
             ),
             (
                 "InMemoryReaderCache::kept_lazy",
