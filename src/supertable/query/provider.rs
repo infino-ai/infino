@@ -2601,12 +2601,19 @@ impl SupertableProvider {
         // values rather than kept as the negation's.
         let mut every_row: Option<RoaringBitmap> = None;
         for leaf in check.negated_flags() {
-            let holds_no_null = leaf
-                .needle
-                .parse::<u32>()
-                .ok()
-                .and_then(|id| entry.scalar_stats.column(FieldId(id)))
-                .is_some_and(|stats| stats.null_count() == Some(0));
+            // A flag the file records as false in every row keeps no
+            // statistics there, and holds no NULL.
+            let holds_no_null = leaf.needle.parse::<u32>().is_ok_and(|id| {
+                let id = FieldId(id);
+                entry
+                    .physical_schema
+                    .as_ref()
+                    .is_some_and(|physical| physical.constant_false().contains(&id))
+                    || entry
+                        .scalar_stats
+                        .column(id)
+                        .is_some_and(|stats| stats.null_count() == Some(0))
+            });
             if holds_no_null {
                 continue;
             }
