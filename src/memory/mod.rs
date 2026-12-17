@@ -125,10 +125,11 @@ use tokio::{
 
 mod datafusion_pool;
 mod resident;
+pub(crate) mod stop;
 
 pub(crate) use datafusion_pool::{SqlSpill, budgeted_session_context};
 pub(crate) use resident::{
-    over_process_limit, process_limit, process_limit_exceeded, process_over_limit,
+    over_process_limit, process_limit, process_limit_exceeded, process_over_limit_after_hand_back,
     recent_anon_rss_bytes, recent_anon_rss_reading,
 };
 

@@ -100,7 +100,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use super::options::SupertableOptions;
 use crate::{
-    runtime_bridge::carry_span,
+    runtime_bridge::{carry_span, off_the_worker},
     runtime_metrics::op_stats::{self, attached},
     storage::{StorageError, StorageProvider},
     superfile::{
@@ -5363,7 +5363,9 @@ impl SectionWalkHold {
         // ones stay with their cells, so need no hold.
         self.held = HeldGroups::default();
         if !section.groups_kept_of(columns) {
-            self.held = hold_blocking(section, columns);
+            // A read blocks: on a runtime worker, the runtime is told so its
+            // other tasks move to the worker's siblings.
+            self.held = off_the_worker(|| section.hold_groups_of(columns));
         }
     }
 
@@ -5390,19 +5392,8 @@ impl SectionWalkHold {
         }
         let union: Vec<FieldId> = self.columns.iter().copied().collect();
         if !section.groups_kept_of(&union) {
-            self.held = hold_blocking(section, &union);
+            self.held = off_the_worker(|| section.hold_groups_of(&union));
         }
-    }
-}
-
-/// `section`'s groups of `columns`, read where not decoded. A read blocks: on a runtime worker,
-/// the runtime is told, so the worker's other tasks move to its siblings.
-fn hold_blocking(section: &SummariesSection, columns: &[FieldId]) -> HeldGroups {
-    match Handle::try_current() {
-        Ok(handle) if matches!(handle.runtime_flavor(), RuntimeFlavor::MultiThread) => {
-            block_in_place(|| section.hold_groups_of(columns))
-        }
-        _ => section.hold_groups_of(columns),
     }
 }
 

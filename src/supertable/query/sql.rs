@@ -73,7 +73,6 @@ use datafusion::{
     catalog::{CatalogProviderList, MemoryCatalogProviderList},
     common::{
         Column, DFSchema, ScalarValue,
-        runtime::SpawnedTask,
         tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     },
     dataframe::DataFrame,
@@ -112,7 +111,7 @@ use crate::{
                 term_counts_worth_reading, value_counts_from_statistics,
             },
             exec::{
-                common::{collect_plan_metered, run_within_process_limit},
+                common::{collect_plan_metered, run_within_process_limit, spawn_for_statement},
                 fields_exec::register_bm25_fields,
                 fts_exec::register_bm25,
                 hybrid_exec::register_hybrid_search,
@@ -1437,9 +1436,9 @@ impl SupertableReader {
 
         // Resolve on this runtime's 16 MiB workers, not the calling thread `block_on` polls on:
         // predicate planning depth must not hang on a caller's stack. A panic surfaces through the
-        // join as a query error. As a `SpawnedTask`, a refusal by the process memory limit aborts
-        // the resolve instead of detaching it, and the task carries this op's collector for the
-        // prune's counts.
+        // join as a query error. A refusal by the process memory limit aborts the resolve instead
+        // of detaching it, and the task carries this op's collector for the prune's counts and the
+        // statement's stop for the scan opens it starts.
         let resolving = op_stats.clone();
         let drive = async move {
             let resolve = async move {
@@ -1457,7 +1456,7 @@ impl SupertableReader {
                 let batches = Self::collect_metered_df(df, ctx.task_ctx(), &op_stats).await?;
                 extract_id_column(&batches)
             };
-            SpawnedTask::spawn(op_stats::attached_to_future(resolving, resolve))
+            spawn_for_statement(resolving, resolve)
                 .await
                 .map_err(|join| {
                     QueryError::Internal(format!("predicate resolve task failed: {join}"))
