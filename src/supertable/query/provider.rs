@@ -159,8 +159,8 @@ use crate::{
         query::{
             SuperfileHit,
             candidate::{
-                CandidatePlan, ExactContains, ExactFilter, ExactText, LeafKind, PoolFile,
-                RangeColumns, Resolved, SelectionGate, SetSpace, TermMemos, exact_filter,
+                BranchesByWord, CandidatePlan, ExactContains, ExactFilter, ExactText, LeafKind,
+                PoolFile, RangeColumns, Resolved, SelectionGate, SetSpace, TermMemos, exact_filter,
                 exact_range, like_prune_leaves, lowercased_column, negation_covered, range_covers,
                 scalar_str, single_range,
             },
@@ -181,7 +181,7 @@ use crate::{
                 metered_exec::MeteredExec,
             },
             fts::{
-                PlanLocations, index_locations_for, memos_from_plan_locations,
+                IndexedSuperfile, PlanLocations, index_locations_for, memos_from_plan_locations,
                 memos_from_plan_locations_except, plan_locations_for,
             },
             group_counts::GroupCounts,
@@ -776,8 +776,8 @@ impl Drop for PreparedFiles {
 const PUSHDOWN_MAX_FRACTION: f64 = 0.01;
 
 /// Floor for the gate so the pushdown stays active on small superfiles
-/// (where `n_docs * fraction` rounds to ~0 but there's no page-skip
-/// tradeoff to lose anyway).
+/// (where `n_docs * fraction` rounds to ~0). A scan that reads few bytes
+/// lowers it (see [`PUSHDOWN_MIN_BYTES_PER_ROW`]).
 const PUSHDOWN_MIN_ROWS: u64 = 4096;
 
 /// The stored bytes a scan must read per row an index selects for [`PUSHDOWN_MIN_ROWS`] to hold.
@@ -5955,6 +5955,8 @@ impl TableProvider for SupertableProvider {
         let plan_locations =
             Arc::new(plan_locations_for(&self.manifest, &candidate_plan, &survivor_entries).await?);
         let plan_locations = &plan_locations;
+        let branches = Arc::new(BranchesByWord::new(&candidate_plan, plan_locations));
+        let branches = &branches;
         // The same for the exact conjuncts' whole terms (`text_match`): each
         // superfile then reads a term's postings from where the index says
         // they are, rather than through its dictionary.
@@ -6302,6 +6304,7 @@ impl TableProvider for SupertableProvider {
                     .resolve_resident_on_pool(
                         files,
                         Arc::clone(plan_locations),
+                        Arc::clone(branches),
                         reader_pool,
                         match_slots,
                     )
@@ -6353,6 +6356,17 @@ impl TableProvider for SupertableProvider {
                         let dict = Arc::new(QueryDict::with_budget(
                             &self.manifest.options.connection_memory_budget,
                         ));
+                        let plan = match resolved.is_some() || branches.is_empty() {
+                            true => Arc::clone(candidate_plan),
+                            false => candidate_plan.for_superfile(
+                                branches,
+                                IndexedSuperfile {
+                                    locations: plan_locations,
+                                    superfile: entry.superfile_id,
+                                },
+                                selection_gate(candidate_plan, &prepared).turned_down_at(),
+                            ),
+                        };
                         let plan = if needs_expansion {
                             // A whole-dictionary walk pays only when the
                             // column's stored text is large next to its
@@ -6375,7 +6389,7 @@ impl TableProvider for SupertableProvider {
                                     .unwrap_or(0);
                                 full_walk_pays(terms, bytes)
                             };
-                            let (plan, expand_work) = candidate_plan
+                            let (plan, expand_work) = plan
                                 .expand(
                                     prepared.reader.as_ref(),
                                     &full_walk_pays,
@@ -6387,7 +6401,7 @@ impl TableProvider for SupertableProvider {
                             predicate_work.merge(expand_work);
                             Arc::new(plan)
                         } else {
-                            Arc::clone(candidate_plan)
+                            plan
                         };
                         let candidates = if let Some(rows) = top_k_rows.as_ref() {
                             // A top-k scan reads only the rows the range

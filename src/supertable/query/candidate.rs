@@ -159,7 +159,7 @@ use crate::{
     supertable::{
         manifest::{SuperfileEntry, SuperfileUri},
         query::{
-            fts::{IndexedSuperfile, PlanLocations, memos_from_plan_locations},
+            fts::{IndexedSuperfile, PlanLocations, memos_for_plan},
             prune::PruneLeaf,
             text_match::{TextMatchCall, TextMatchMode, TextQuery, text_match_call},
             word_distance::word_within_call,
@@ -476,35 +476,31 @@ impl CandidatePlan {
         and_combine(filters.iter().map(|f| lower(f, &cols, resolve)).collect())
     }
 
+    /// Call `visit` with the column and terms of each leaf resolved through exact term match.
+    pub(crate) fn each_terms<'a>(&'a self, visit: &mut dyn FnMut(&'a str, &'a [String])) {
+        match self {
+            CandidatePlan::TermsAll { column, tokens, .. } => visit(column, tokens),
+            CandidatePlan::TermsAny { column, terms, .. } => visit(column, terms),
+            CandidatePlan::And(children) | CandidatePlan::Or(children) => {
+                children.iter().for_each(|child| child.each_terms(visit));
+            }
+            CandidatePlan::TermsLike { .. }
+            | CandidatePlan::Range { .. }
+            | CandidatePlan::Unbounded => {}
+        }
+    }
+
     /// Every `(column, terms)` this plan resolves through exact term match,
     /// deduplicated per column — what a caller asks the table-level term
     /// index for, so each superfile can resolve them from its postings
     /// alone. `LIKE` tokens are left out: they expand per superfile.
     pub(crate) fn term_requests(&self) -> HashMap<String, Vec<String>> {
-        fn walk(plan: &CandidatePlan, out: &mut HashMap<String, Vec<String>>) {
-            match plan {
-                CandidatePlan::TermsAll { column, tokens, .. } => {
-                    out.entry(column.clone())
-                        .or_default()
-                        .extend(tokens.iter().cloned());
-                }
-                CandidatePlan::TermsAny { column, terms, .. } => {
-                    out.entry(column.clone())
-                        .or_default()
-                        .extend(terms.iter().cloned());
-                }
-                CandidatePlan::And(children) | CandidatePlan::Or(children) => {
-                    for c in children {
-                        walk(c, out);
-                    }
-                }
-                CandidatePlan::TermsLike { .. }
-                | CandidatePlan::Range { .. }
-                | CandidatePlan::Unbounded => {}
-            }
-        }
-        let mut out = HashMap::new();
-        walk(self, &mut out);
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        self.each_terms(&mut |column, terms| {
+            out.entry(column.to_owned())
+                .or_default()
+                .extend(terms.iter().cloned());
+        });
         for terms in out.values_mut() {
             terms.sort_unstable();
             terms.dedup();
@@ -700,7 +696,7 @@ pub(crate) struct SelectionGate {
 
 impl SelectionGate {
     /// The smallest estimate this gate turns down.
-    fn turned_down_at(self) -> u64 {
+    pub(crate) fn turned_down_at(self) -> u64 {
         self.density_cap.min(self.index.saturating_add(1))
     }
 
@@ -720,6 +716,64 @@ pub(crate) struct PoolFile {
     pub(crate) reader: Arc<SuperfileReader>,
     pub(crate) superfile: Uuid,
     pub(crate) gate: SelectionGate,
+}
+
+/// For each `OR` of words on one column (an `IN` list), its branches by the word the fewest
+/// superfiles hold. A superfile then looks at the few branches it may match, not at each one.
+/// Keyed by the address of the `OR`'s branches, which holds while the plan it was built from does.
+#[derive(Default)]
+pub(crate) struct BranchesByWord(HashMap<usize, (String, HashMap<String, Vec<usize>>)>);
+
+impl BranchesByWord {
+    pub(crate) fn new(plan: &CandidatePlan, locations: &PlanLocations) -> Self {
+        let mut out = Self::default();
+        out.add(plan, locations);
+        out
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn add(&mut self, plan: &CandidatePlan, locations: &PlanLocations) {
+        match plan {
+            CandidatePlan::And(children) => {
+                children.iter().for_each(|child| self.add(child, locations));
+            }
+            CandidatePlan::Or(children) => {
+                if let Some(keyed) = Self::of(children, locations) {
+                    self.0.insert(children.as_ptr().addr(), keyed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `None` for an `OR` of anything but words on one column the index was asked about.
+    fn of(
+        children: &[CandidatePlan],
+        locations: &PlanLocations,
+    ) -> Option<(String, HashMap<String, Vec<usize>>)> {
+        let CandidatePlan::TermsAll { column, .. } = children.first()? else {
+            return None;
+        };
+        let holders = locations.get(column)?.holders()?;
+        let mut by_word: HashMap<String, Vec<usize>> = HashMap::new();
+        for (at, child) in children.iter().enumerate() {
+            match child {
+                CandidatePlan::TermsAll {
+                    column: c, tokens, ..
+                } if c == column => {
+                    let rarest = tokens
+                        .iter()
+                        .min_by_key(|token| holders.get(token.as_str()).copied().unwrap_or(0))?;
+                    by_word.entry(rarest.clone()).or_default().push(at);
+                }
+                _ => return None,
+            }
+        }
+        Some((column.clone(), by_word))
+    }
 }
 
 impl CandidatePlan {
@@ -801,6 +855,7 @@ impl CandidatePlan {
         self: Arc<Self>,
         files: Vec<PoolFile>,
         locations: Arc<PlanLocations>,
+        branches: Arc<BranchesByWord>,
         pool: &ThreadPool,
         slots: &Semaphore,
     ) -> Result<Vec<Option<Resolved>>, ReadError> {
@@ -823,6 +878,7 @@ impl CandidatePlan {
             let job: Vec<(usize, PoolFile)> = resident.by_ref().take(per_job).collect();
             let plan = Arc::clone(&self);
             let locations = Arc::clone(&locations);
+            let branches = Arc::clone(&branches);
             jobs.push(async move {
                 let _slot = slots
                     .acquire()
@@ -830,7 +886,7 @@ impl CandidatePlan {
                     .map_err(|_| ReadError::TaskDropped("planning match slot"))?;
                 run_on_pool_while_awaited(pool, "planning match", move || {
                     job.iter()
-                        .map(|(i, file)| (*i, Arc::clone(&plan).resolve_resident(file, &locations)))
+                        .map(|(i, file)| (*i, plan.resolve_resident(file, &locations, &branches)))
                         .collect::<Vec<_>>()
                 })
                 .await
@@ -845,12 +901,18 @@ impl CandidatePlan {
 
     /// [`Self::resolve`] for one resident superfile in one poll. `None` if a step would wait.
     fn resolve_resident(
-        self: Arc<Self>,
+        self: &Arc<Self>,
         file: &PoolFile,
         locations: &PlanLocations,
+        branches: &BranchesByWord,
     ) -> Option<Result<Resolved, ReadError>> {
         let reader = Arc::clone(&file.reader);
+        let located = IndexedSuperfile {
+            locations,
+            superfile: file.superfile,
+        };
         let resolved = self
+            .for_superfile(branches, located, file.gate.turned_down_at())
             .resolve(
                 reader,
                 file.superfile,
@@ -868,6 +930,77 @@ impl CandidatePlan {
             );
         }
         resolved
+    }
+
+    /// This plan for one superfile: its `OR`s keep only the branches whose every word the index
+    /// lists there. One left with `most` branches or more bounds nothing, as the estimate counts
+    /// at least a row for each. Admits every matching row.
+    pub(crate) fn for_superfile(
+        self: &Arc<Self>,
+        branches: &BranchesByWord,
+        located: IndexedSuperfile<'_>,
+        most: u64,
+    ) -> Arc<CandidatePlan> {
+        match self.narrowed(branches, located, most) {
+            Some(plan) => Arc::new(plan),
+            None => Arc::clone(self),
+        }
+    }
+
+    /// [`Self::for_superfile`], or `None` when it leaves the plan as it is.
+    fn narrowed(
+        &self,
+        branches: &BranchesByWord,
+        located: IndexedSuperfile<'_>,
+        most: u64,
+    ) -> Option<CandidatePlan> {
+        match self {
+            CandidatePlan::And(children) => {
+                let narrowed: Vec<Option<CandidatePlan>> = children
+                    .iter()
+                    .map(|child| child.narrowed(branches, located, most))
+                    .collect();
+                if narrowed.iter().all(Option::is_none) {
+                    return None;
+                }
+                let children = children
+                    .iter()
+                    .zip(narrowed)
+                    .map(|(child, narrowed)| narrowed.unwrap_or_else(|| child.clone()));
+                Some(and_combine(children.collect()))
+            }
+            CandidatePlan::Or(children) => {
+                let (column, by_word) = branches.0.get(&children.as_ptr().addr())?;
+                let held = located.held(column)?;
+                let mut kept: Vec<usize> = Vec::new();
+                for word in held.terms() {
+                    for &at in by_word.get(word).into_iter().flatten() {
+                        let CandidatePlan::TermsAll { tokens, .. } = &children[at] else {
+                            continue;
+                        };
+                        if tokens.iter().all(|token| held.df(token) != Some(0)) {
+                            kept.push(at);
+                        }
+                    }
+                    if kept.len() as u64 >= most {
+                        return Some(CandidatePlan::Unbounded);
+                    }
+                }
+                kept.sort_unstable();
+                match kept.len() {
+                    0 => Some(CandidatePlan::TermsAny {
+                        column: column.clone(),
+                        field: None,
+                        terms: Vec::new(),
+                    }),
+                    n if n == children.len() => None,
+                    _ => Some(or_combine(
+                        kept.into_iter().map(|at| children[at].clone()).collect(),
+                    )),
+                }
+            }
+            _ => None,
+        }
     }
 
     /// One superfile's index step: estimate the matches, and if the index is worth it (`gate`),
@@ -897,7 +1030,7 @@ impl CandidatePlan {
         if !gate.pays(estimate) {
             return Ok(Resolved { rows: None, work });
         }
-        let memos = memos_from_plan_locations(&reader, locations, superfile).await;
+        let memos = memos_for_plan(&reader, &self, locations, superfile).await;
         let (rows, matched) = match pool {
             Some((pool, slots)) => {
                 self.evaluate_on_pool(reader, superfile, pool, slots, memos, dict)
@@ -4731,7 +4864,7 @@ mod tests {
         let mut files = pool_files(&resident_reader(), n, OPEN_GATE);
         files[closed].gate = SelectionGate {
             index: 1,
-            density_cap: u64::MAX,
+            ..OPEN_GATE
         };
         let source: Arc<dyn LazyByteSource> =
             Arc::new(BytesLazyByteSource::new(titled_superfile().0));
@@ -4744,6 +4877,7 @@ mod tests {
             Arc::new(terms_all(&["rust"])).resolve_resident_on_pool(
                 files,
                 Arc::new(PlanLocations::new()),
+                Arc::default(),
                 &pool,
                 &slots,
             ),
@@ -4770,6 +4904,7 @@ mod tests {
         let mut resolving = Box::pin(Arc::new(terms_all(&["rust"])).resolve_resident_on_pool(
             pool_files(&resident_reader(), 3, OPEN_GATE),
             Arc::new(PlanLocations::new()),
+            Arc::default(),
             &pool,
             &slots,
         ));
@@ -4803,6 +4938,7 @@ mod tests {
                 .resolve_resident_on_pool(
                     pool_files(&resident_reader(), 2, OPEN_GATE),
                     Arc::new(PlanLocations::new()),
+                    Arc::default(),
                     &pool,
                     &no_slots,
                 )
@@ -4821,12 +4957,12 @@ mod tests {
         let hits = titled_superfile().1;
         let closed = SelectionGate {
             index: 0,
-            density_cap: u64::MAX,
+            ..OPEN_GATE
         };
         // "rust" matches 2 rows, so a cap of 2 sends the superfile to a scan.
         let at_cap = SelectionGate {
-            index: u64::MAX,
             density_cap: 2,
+            ..OPEN_GATE
         };
         let cases = [
             ("a word", terms_all(&["rust"]), OPEN_GATE, Some(vec![0, 2])),
@@ -4867,6 +5003,7 @@ mod tests {
                 .resolve_resident_on_pool(
                     pool_files(&reader, MIN_FILES_PER_POOL_JOB, gate),
                     Arc::clone(&locations),
+                    Arc::default(),
                     &pool,
                     &slots,
                 )
@@ -4910,7 +5047,13 @@ mod tests {
         for (what, files) in [("lazy", lazy_files()), ("lazy and one resident", mixed)] {
             let n = files.len();
             let resolved = Arc::clone(&plan)
-                .resolve_resident_on_pool(files, Arc::new(PlanLocations::new()), &pool, &no_slots)
+                .resolve_resident_on_pool(
+                    files,
+                    Arc::new(PlanLocations::new()),
+                    Arc::default(),
+                    &pool,
+                    &no_slots,
+                )
                 .now_or_never()
                 .unwrap_or_else(|| panic!("{what}: waited on the pool"))
                 .expect(what);
@@ -4937,6 +5080,7 @@ mod tests {
             .resolve_resident_on_pool(
                 pool_files(&reader, THREADS, OPEN_GATE),
                 Arc::new(PlanLocations::new()),
+                Arc::default(),
                 &pool,
                 &no_slots,
             )
@@ -4951,6 +5095,7 @@ mod tests {
             plan.resolve_resident_on_pool(
                 pool_files(&reader, THREADS + 1, OPEN_GATE),
                 Arc::new(PlanLocations::new()),
+                Arc::default(),
                 &pool,
                 &slots,
             ),

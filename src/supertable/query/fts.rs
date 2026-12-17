@@ -155,7 +155,7 @@ use crate::{
         options::KeepBetweenQueries,
         query::{
             SuperfileHit,
-            candidate::{CandidatePlan, CandidateScope, RankScope, TermMemos},
+            candidate::{BranchesByWord, CandidatePlan, CandidateScope, RankScope, TermMemos},
             dispatch,
             exec::common::{
                 RowCheck, candidate_plan_for_filters, hit_output_schema, resolve_hits_named,
@@ -554,6 +554,7 @@ struct RowFilter {
     plan: Arc<CandidatePlan>,
     /// The index's locations for the plan's terms in the kept superfiles.
     locations: PlanLocations,
+    branches: BranchesByWord,
     pool: Arc<ThreadPool>,
     /// Bounds how many filter walks this query puts on `pool` at once.
     slots: Semaphore,
@@ -582,6 +583,7 @@ impl RowFilter {
         let locations = plan_locations_for(manifest, &plan, kept).await?;
         let pool = Arc::clone(&manifest.options.reader_pool);
         Ok(Some(Self {
+            branches: BranchesByWord::new(&plan, &locations),
             plan: Arc::new(plan),
             locations,
             slots: Semaphore::new(pool.current_num_threads()),
@@ -626,14 +628,18 @@ impl RowFilter {
             locations: &self.locations,
             superfile: suid,
         };
-        let estimated = self
-            .plan
+        let enough = hits / ROW_FILTER_MIN_HITS_RATIO + 1;
+        let plan = self.plan.for_superfile(&self.branches, located, enough);
+        if matches!(*plan, CandidatePlan::Unbounded) {
+            return Ok(None);
+        }
+        let estimated = plan
             .estimate(
                 r,
                 Some(&self.pool),
                 Some(located),
                 &QueryDict::default(),
-                hits / ROW_FILTER_MIN_HITS_RATIO + 1,
+                enough,
             )
             .await;
         let (estimate, work) = match estimated {
@@ -648,8 +654,8 @@ impl RowFilter {
             return Ok(None);
         }
         // The walk is CPU work: on the pool, not on a runtime worker.
-        let memos = memos_from_plan_locations(r, &self.locations, suid).await;
-        let (rows, work) = Arc::clone(&self.plan)
+        let memos = memos_for_plan(r, &plan, &self.locations, suid).await;
+        let (rows, work) = plan
             .evaluate_on_pool(
                 Arc::clone(r),
                 suid,
@@ -979,6 +985,18 @@ impl LocatedTerms {
             held: self.by_superfile.get(&superfile)?,
         })
     }
+
+    /// How many superfiles hold each asked term, by term. `None` when the index covers none.
+    pub(crate) fn holders(&self) -> Option<HashMap<&str, usize>> {
+        if self.by_superfile.is_empty() {
+            return None;
+        }
+        let mut holders: HashMap<&str, usize> = HashMap::new();
+        for (term, _, _) in self.by_superfile.values().flat_map(|held| held.iter()) {
+            *holders.entry(term).or_default() += 1;
+        }
+        Some(holders)
+    }
 }
 
 /// The asked terms, and those of them one listed superfile holds. An asked
@@ -989,6 +1007,11 @@ pub(crate) struct HeldTerms<'a> {
 }
 
 impl<'a> HeldTerms<'a> {
+    /// The asked terms the superfile holds.
+    pub(crate) fn terms(&self) -> impl Iterator<Item = &'a str> {
+        self.held.iter().map(|(term, _, _)| term.as_str())
+    }
+
     /// The index's entry for `term`, when the superfile holds it.
     fn entry(&self, term: &str) -> Option<&'a (String, u64, term_index::Location)> {
         let held = self.held;
@@ -1133,6 +1156,33 @@ pub(crate) async fn memos_from_plan_locations(
     memos_from_plan_locations_except(r, locations, superfile, &|_, _| false).await
 }
 
+/// [`memos_from_plan_locations`] for the terms of `plan` alone, which may name fewer than
+/// `locations` was asked about.
+pub(crate) async fn memos_for_plan(
+    r: &SuperfileReader,
+    plan: &CandidatePlan,
+    locations: &PlanLocations,
+    superfile: Uuid,
+) -> TermMemos {
+    let mut by_column: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    plan.each_terms(&mut |column, terms| {
+        by_column
+            .entry(column)
+            .or_default()
+            .extend(terms.iter().map(String::as_str));
+    });
+    let columns = join_all(by_column.into_iter().map(|(column, terms)| async move {
+        let located = locations.get(column)?.held(superfile)?;
+        let held = terms.iter().filter_map(|term| located.entry(term));
+        let absent = terms.iter().copied().filter(|t| located.df(t) == Some(0));
+        memo_of(r, held, absent)
+            .await
+            .map(|memo| (column.to_owned(), memo))
+    }))
+    .await;
+    columns.into_iter().flatten().collect()
+}
+
 /// [`memos_from_plan_locations`] without the terms `skip` names (by column and term): their
 /// postings are not fetched, and they stay out of the memo, unknown rather than absent, so a
 /// read that needs one after all looks it up.
@@ -1178,18 +1228,26 @@ async fn memo_from_locations_except(
     skip: &(dyn Fn(&str) -> bool + Sync),
 ) -> Option<Arc<FetchedTermMemo>> {
     let located = locations.held(superfile)?;
-    let pairs: Vec<(&str, u64, DictEntry)> = located
-        .held
+    let held = located.held.iter().filter(|(t, _, _)| !skip(t));
+    let absent = located
+        .asked
         .iter()
-        .filter(|(t, _, _)| !skip(t))
+        .map(String::as_str)
+        .filter(|t| !skip(t) && located.entry(t).is_none());
+    memo_of(r, held, absent).await
+}
+
+/// The memo of the postings of `held`, with the terms `absent` recorded as resolved misses.
+async fn memo_of<'a>(
+    r: &SuperfileReader,
+    held: impl Iterator<Item = &'a (String, u64, term_index::Location)>,
+    absent: impl Iterator<Item = &'a str>,
+) -> Option<Arc<FetchedTermMemo>> {
+    let pairs: Vec<(&str, u64, DictEntry)> = held
         .filter_map(|(t, df, loc)| loc.to_dict_value().map(|v| (t.as_str(), *df, v)))
         .collect();
     let mut memo = r.term_memo_from_dict_values(&pairs).await.ok()?;
-    for term in located.asked {
-        if !skip(term) && located.entry(term).is_none() {
-            memo.note_absent(term);
-        }
-    }
+    absent.for_each(|term| memo.note_absent(term));
     Some(Arc::new(memo))
 }
 

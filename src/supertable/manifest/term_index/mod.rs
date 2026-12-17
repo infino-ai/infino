@@ -5167,7 +5167,7 @@ mod tests {
             },
             optimize::compact::max_merge_input_bytes,
             query::{
-                candidate::CandidatePlan,
+                candidate::{BranchesByWord, CandidatePlan, TermMemos},
                 fts::{IndexedSuperfile, plan_locations_for},
                 prune::select_superfiles,
             },
@@ -9290,7 +9290,7 @@ mod tests {
         use crate::{
             superfile::SuperfileReader,
             supertable::query::{
-                candidate::{CandidatePlan, TermMemos},
+                candidate::CandidatePlan,
                 fts::{memos_from_plan_locations, plan_locations_for},
             },
         };
@@ -9442,14 +9442,17 @@ mod tests {
         assert!(forms.iter().any(|l| matches!(l, Location::Inline { .. })));
         // `s0d001` is not in `plan`, so the index was never asked about it.
         let unasked = title(&["alpha", "s0d001"]);
+        let plan = Arc::new(plan);
+        let branches = BranchesByWord::new(&plan, &locations);
         let (mut matched, mut unindexed) = (0u64, 0usize);
         for e in &entries {
             let bytes = fs::read(dir.path().join(e.uri.storage_path())).expect("superfile bytes");
             let sf = SuperfileReader::open(Bytes::from(bytes)).expect("open");
-            let located = Some(IndexedSuperfile {
+            let here = IndexedSuperfile {
                 locations: &locations,
                 superfile: e.superfile_id,
-            });
+            };
+            let located = Some(here);
             let estimate = |plan: &CandidatePlan, located| {
                 rt.block_on(plan.estimate(&sf, None, located, &QueryDict::default(), u64::MAX))
                     .expect("estimate")
@@ -9475,6 +9478,22 @@ mod tests {
                     );
                 }
             }
+            // Narrowed to the branches the superfile may match, the plan finds the same rows. An
+            // `OR` left with `most` branches bounds nothing, so it admits more.
+            let rows = |plan: &CandidatePlan| {
+                rt.block_on(plan.evaluate(&sf, None, &TermMemos::new(), &QueryDict::default()))
+                    .expect("evaluate")
+                    .0
+                    .expect("bounded")
+            };
+            let narrowed = |most| plan.for_superfile(&branches, here, most);
+            assert_eq!(rows(&narrowed(u64::MAX)), rows(&plan));
+            assert!(rows(&plan).is_subset(&rows(&narrowed(1))));
+            assert_eq!(
+                *narrowed(u64::MAX) != *plan,
+                index.is_indexed(&e.superfile_id),
+                "only an indexed superfile drops the branch of an absent word"
+            );
             let (fallback, fallback_work) = estimate(&unasked, located);
             assert_eq!(fallback, estimate(&unasked, None).0);
             assert!(
