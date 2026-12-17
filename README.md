@@ -574,8 +574,8 @@ workaround for each.
   [Infino Cloud](https://infino.ai/docs/cloud) runs the same engine as a managed service with
   the same API: change the `connect` target to move.
 
-The crate is 0.x: breaking changes ship only in a new minor release, checked against
-`public-api.txt` before every release ([versioning](docs/versioning.md)).
+Infino follows semantic versioning: a breaking change to the public API ships only in a new major
+release, checked against `public-api.txt` before every release ([versioning](docs/versioning.md)).
 
 ## Documentation
 
@@ -613,7 +613,7 @@ make readme-charts     # regenerate the charts
 
 Infino installs the [mimalloc](https://github.com/microsoft/mimalloc) global allocator by
 default. If your process already sets one, turn it off:
-`infino = { version = "0.13", default-features = false }`.
+`infino = { version = "1", default-features = false }`.
 
 MSRV 1.95. Python and Node.js version on their own SemVer lines ([docs/versioning.md](docs/versioning.md)).
 Licensed [Apache-2.0](LICENSE).
