@@ -123,7 +123,7 @@ use crate::{
             },
             fts::TermCounts,
             group_counts::GROUP_COUNTS_COUNT,
-            provider::{CountedRange, SupertableProvider},
+            provider::{CountedRange, SupertableProvider, flag_shape},
             range_counts::RangeBucket,
             skip::{ColumnTypeGuard, file_lacks_column},
             sql::term_counts_batch,
@@ -3011,7 +3011,8 @@ fn provider_of(scan: &TableScan) -> Option<&SupertableProvider> {
 /// Strictly extract a single-column range from the predicate: a
 /// conjunction whose every leaf is `col <op> literal` (or `literal
 /// <op> col`) over ONE shared column, ops in `> >= < <= =` /
-/// `BETWEEN`. Any other leaf → `None` (the rewrite must see the whole
+/// `BETWEEN`, or a column tested on its own ([`flag_shape`]: `= true` or
+/// `= false`). Any other leaf → `None` (the rewrite must see the whole
 /// predicate or nothing).
 fn extract_range(predicate: &Expr) -> Option<RangeFilter> {
     let mut leaves: Vec<(String, Operator, ScalarValue)> = Vec::new();
@@ -3062,29 +3063,22 @@ fn extract_range(predicate: &Expr) -> Option<RangeFilter> {
 }
 
 fn collect_range_leaves(expr: &Expr, out: &mut Vec<(String, Operator, ScalarValue)>) -> Option<()> {
-    // A boolean column tested on its own is the equality it means in a
-    // filter (`flag` is `flag = true`, `NOT flag` is `flag = false`), which
-    // the planner has already simplified away: a filter's bare column is
-    // boolean, or it would not plan.
-    let flag = |column: &Expr, value: bool| match column {
-        Expr::Column(c) => Some((
-            c.name.clone(),
+    // A column tested on its own is the equality it means in a filter
+    // (`flag` is `flag = true`, `NOT flag` is `flag = false`), which the
+    // planner has already simplified away. Nothing here checks the column is
+    // boolean (`COUNT(*) FILTER (WHERE n)` is not cast, and a filter also
+    // takes a null or dictionary-of-boolean column); the leaf only classifies
+    // files on the column's statistics, which for any other type never
+    // compare with a boolean, so such a file is scanned, not counted.
+    if let Some((column, value)) = flag_shape(expr) {
+        out.push((
+            column.name.clone(),
             Operator::Eq,
             ScalarValue::Boolean(Some(value)),
-        )),
-        _ => None,
-    };
+        ));
+        return Some(());
+    }
     match expr {
-        Expr::Column(_) | Expr::IsTrue(_) | Expr::Not(_) | Expr::IsFalse(_) => {
-            let leaf = match expr {
-                Expr::Column(_) => flag(expr, true),
-                Expr::IsTrue(inner) => flag(inner.as_ref(), true),
-                Expr::Not(inner) | Expr::IsFalse(inner) => flag(inner.as_ref(), false),
-                _ => None,
-            }?;
-            out.push(leaf);
-            Some(())
-        }
         Expr::BinaryExpr(binary) if binary.op == Operator::And => {
             collect_range_leaves(&binary.left, out)?;
             collect_range_leaves(&binary.right, out)

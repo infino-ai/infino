@@ -9732,6 +9732,77 @@ mod tests {
         );
     }
 
+    /// Flag filters answer like the row filter they stand for, whether the files are counted,
+    /// classified on the flag's statistics or scanned: counts, sums and extremes under `quiet`
+    /// and `NOT quiet`, the NULL-keeping `IS NOT TRUE` / `IS NOT FALSE`, and `OR` of two flags,
+    /// over an all-false file, a mixed one and an all-true one holding a NULL.
+    #[test]
+    fn flag_filters_answer_like_row_filters() {
+        let conn = connect("memory://").expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("quiet", DataType::Boolean, true),
+            Field::new("loud", DataType::Boolean, true),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let table = conn
+            .create_table("flags", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        for (quiet, loud, n) in [
+            (
+                [Some(false), Some(false), Some(false)],
+                [Some(true), Some(false), Some(false)],
+                [1_i64, 2, 3],
+            ),
+            (
+                [Some(true), None, Some(false)],
+                [Some(false), Some(false), Some(true)],
+                [10, 20, 30],
+            ),
+            (
+                [Some(true), Some(true), None],
+                [Some(false), Some(false), Some(false)],
+                [100, 200, 300],
+            ),
+        ] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(BooleanArray::from(quiet.to_vec())),
+                    Arc::new(BooleanArray::from(loud.to_vec())),
+                    Arc::new(Int64Array::from(n.to_vec())),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let value = |sql: &str| {
+            conn.query_sql(sql).expect(sql)[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 result")
+                .value(0)
+        };
+        for (sql, want) in [
+            ("SELECT count(*) FROM flags WHERE quiet", 3),
+            ("SELECT count(*) FROM flags WHERE NOT quiet", 4),
+            ("SELECT count(*) FROM flags WHERE quiet IS NOT TRUE", 6),
+            ("SELECT count(*) FROM flags WHERE quiet IS NOT FALSE", 5),
+            ("SELECT sum(n) FROM flags WHERE quiet", 310),
+            ("SELECT max(n) FROM flags WHERE quiet", 200),
+            ("SELECT min(n) FROM flags WHERE quiet", 10),
+            ("SELECT sum(n) FROM flags WHERE NOT quiet", 36),
+            ("SELECT max(n) FROM flags WHERE NOT quiet", 30),
+            ("SELECT min(n) FROM flags WHERE NOT quiet", 1),
+            ("SELECT count(*) FROM flags WHERE quiet OR loud", 5),
+            ("SELECT count(*) FROM flags WHERE NOT quiet OR loud", 4),
+            ("SELECT sum(n) FROM flags WHERE quiet OR loud", 341),
+            ("SELECT count(*) FROM flags WHERE quiet AND NOT loud", 3),
+        ] {
+            assert_eq!(value(sql), want, "{sql}");
+        }
+    }
+
     /// Distinct values one append of the past-the-limits fixture holds: a table past what a
     /// superfile keeps, since each entry takes at least its 8-byte count.
     const PAST_THE_FILE_BUDGET: usize = VALUE_TABLES_BUDGET_BYTES / size_of::<u64>() + 1;
