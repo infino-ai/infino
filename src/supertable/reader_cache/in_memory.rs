@@ -39,7 +39,7 @@ use super::{
     kept_lazy::{KEPT_LAZY_MAX_BYTES, KeptLazyReaders},
 };
 use crate::{
-    memory::ConnectionMemoryBudget,
+    memory::{ConnectionMemoryBudget, Reclaim, register_kept},
     superfile::{
         SuperfileReader,
         fts::reader::kept_ranges::{KEPT_RANGES_MAX_BYTES, KeptRanges, KeptRangesHandle},
@@ -92,10 +92,14 @@ pub struct InMemoryReaderCache {
 impl InMemoryReaderCache {
     /// Empty store.
     pub fn new() -> Self {
+        let kept_lazy = Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES));
+        let kept_ranges = Arc::new(KeptRanges::new(KEPT_RANGES_MAX_BYTES));
+        register_kept(&kept_lazy);
+        register_kept(&kept_ranges);
         Self {
             inner: RwLock::new(HashMap::new()),
-            kept_lazy: Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES)),
-            kept_ranges: Arc::new(KeptRanges::new(KEPT_RANGES_MAX_BYTES)),
+            kept_lazy,
+            kept_ranges,
         }
     }
 
@@ -203,6 +207,44 @@ impl SuperfileReaderCache for InMemoryReaderCache {
         self.kept_ranges.attach(budget);
     }
 
+    fn forget_query_data(&self) {
+        self.kept_lazy.keep_only_metadata();
+        self.kept_ranges.reclaim();
+    }
+
+    #[cfg(test)]
+    fn query_data_bytes(&self) -> usize {
+        self.kept_lazy
+            .readers()
+            .iter()
+            .map(|reader| reader.query_data_bytes())
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn kept_ranges_bytes(&self) -> usize {
+        self.kept_ranges.bytes()
+    }
+
+    #[cfg(test)]
+    fn kept_reader_addresses(&self) -> Vec<usize> {
+        let mut addresses: Vec<usize> = self
+            .kept_lazy
+            .readers()
+            .iter()
+            .map(|reader| Arc::as_ptr(reader) as usize)
+            .collect();
+        addresses.sort_unstable();
+        addresses
+    }
+
+    #[cfg(test)]
+    fn kept_readers(&self) -> (usize, usize) {
+        let readers = self.kept_lazy.readers();
+        let bytes = readers.iter().map(|reader| reader.held_bytes()).sum();
+        (readers.len(), bytes)
+    }
+
     #[cfg(any(test, feature = "test-helpers"))]
     fn kept_lazy_bytes(&self) -> usize {
         self.kept_lazy.bytes() + self.kept_ranges.bytes()
@@ -218,6 +260,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        memory::KeptMemory,
         superfile::builder::{BuilderOptions, SuperfileBuilder},
         test_helpers::{decimal128_id_field, decimal128_ids},
     };
@@ -559,6 +602,29 @@ mod tests {
         assert!(Arc::ptr_eq(&small.keep(ua, Arc::clone(&a)), &a));
         assert_eq!(small.len(), 0);
         assert_eq!(small.bytes(), 0);
+    }
+
+    /// Memory asked of the kept readers comes from the least recently used
+    /// first, and only as much as was asked.
+    #[test]
+    fn released_memory_comes_from_the_least_recently_used_readers() {
+        let (a, b, c) = (reader(), reader(), reader());
+        let (ua, ub, uc) = (fresh_uri(), fresh_uri(), fresh_uri());
+        let weight = a.held_bytes();
+        let kept = Arc::new(KeptLazyReaders::new(weight * 4));
+        for (uri, reader) in [(ua, &a), (ub, &b), (uc, &c)] {
+            kept.keep(uri, Arc::clone(reader));
+        }
+        // `a` is used again, so `b` is the least recently used.
+        assert!(kept.get(&ua).is_some());
+        kept.release_oldest(b.held_bytes());
+        assert!(kept.get(&ub).is_none(), "the least recently used goes");
+        assert!(kept.get(&ua).is_some() && kept.get(&uc).is_some());
+        assert_eq!(kept.kept_bytes(), a.held_bytes() + c.held_bytes());
+        kept.release_oldest(0);
+        assert_eq!(kept.len(), 2, "nothing asked: nothing goes");
+        kept.release_oldest(weight * 4);
+        assert_eq!((kept.len(), kept.kept_bytes()), (0, 0), "all of it");
     }
 
     /// The kept readers are charged to the connection's budget once the

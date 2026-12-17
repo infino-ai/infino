@@ -15,6 +15,7 @@ use std::{
 
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::storage::StorageProvider;
+pub use crate::supertable::KeepBetweenQueries;
 use crate::supertable::{Consistency, reader_cache::ColdFetchMode as InternalColdFetchMode};
 
 /// How a disk-cache miss is serviced when reading cold superfiles from
@@ -89,6 +90,9 @@ pub struct ConnectOptions {
     /// which amortizes the per-query manifest-pointer re-check. Set
     /// [`Consistency::Strong`] for a pointer re-check on every query.
     pub(crate) read_consistency: Consistency,
+    /// What each table keeps between queries (see [`KeepBetweenQueries`]).
+    /// Default: [`KeepBetweenQueries::All`].
+    pub(crate) keep_between_queries: KeepBetweenQueries,
     /// Probe the backend at `connect`. Default `false`; opt in for
     /// fail-fast on bad credentials.
     pub(crate) validate: bool,
@@ -222,6 +226,26 @@ impl ConnectOptions {
         self
     }
 
+    /// Choose what the connection's tables keep between queries (see
+    /// [`KeepBetweenQueries`]). Unset keeps everything a query read that may
+    /// serve a later one, within bounds ([`KeepBetweenQueries::All`]).
+    ///
+    /// [`KeepBetweenQueries::Metadata`] keeps only what describes the tables
+    /// and their files, so a query asked again reads the same data from
+    /// storage as it did the first time, without its footers and indexes.
+    /// That makes a query's reads and cost independent of the queries run
+    /// before it, at the price of reading its data again each time. It
+    /// applies once a query returns, after [`Connection::query_sql`] and after
+    /// each search, count and match on a table opened here. A disk cache keeps
+    /// data by design, so a connection with [`with_cache_dir`](Self::with_cache_dir)
+    /// set refuses it at connect. Ignored by hosted connections. Chainable.
+    ///
+    /// [`Connection::query_sql`]: crate::Connection::query_sql
+    pub fn with_keep_between_queries(mut self, keep: KeepBetweenQueries) -> Self {
+        self.keep_between_queries = keep;
+        self
+    }
+
     /// Probe the object store at `connect` (default `false`). `true`
     /// fails fast on bad credentials instead of on first use.
     pub fn with_validate(mut self, validate: bool) -> Self {
@@ -323,6 +347,16 @@ mod tests {
         let o = ConnectOptions::new().with_request_timeout(Duration::from_secs(30));
         assert_eq!(o.request_timeout(), Some(Duration::from_secs(30)));
         assert_eq!(ConnectOptions::new().request_timeout(), None);
+    }
+
+    #[test]
+    fn with_keep_between_queries_round_trips() {
+        assert_eq!(
+            ConnectOptions::new().keep_between_queries,
+            KeepBetweenQueries::All
+        );
+        let o = ConnectOptions::new().with_keep_between_queries(KeepBetweenQueries::Metadata);
+        assert_eq!(o.keep_between_queries, KeepBetweenQueries::Metadata);
     }
 
     #[test]

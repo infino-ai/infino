@@ -185,6 +185,42 @@ impl TierPolicy {
     /// is left to the timed comparison.
     const FRUITLESS_LIMIT: u32 = 2;
 
+    /// Forget what earlier queries measured, as a table that keeps only
+    /// metadata between queries does after each one: the next query decides
+    /// as the first did.
+    pub(crate) fn reset(&self) {
+        for walls in &self.walls {
+            walls
+                .iter()
+                .for_each(|wall| wall.store(0, Ordering::Relaxed));
+        }
+        for samples in &self.samples {
+            samples.iter().for_each(|n| n.store(0, Ordering::Relaxed));
+        }
+        for n in self.trials.iter().chain(&self.fruitless) {
+            n.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether any query has been measured since the last reset.
+    #[cfg(test)]
+    pub(crate) fn measured_any(&self) -> bool {
+        self.walls
+            .iter()
+            .flatten()
+            .any(|n| n.load(Ordering::Relaxed) > 0)
+            || self
+                .samples
+                .iter()
+                .flatten()
+                .any(|n| n.load(Ordering::Relaxed) > 0)
+            || self
+                .trials
+                .iter()
+                .chain(&self.fruitless)
+                .any(|n| n.load(Ordering::Relaxed) > 0)
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             walls: (0..Self::CLASSES)

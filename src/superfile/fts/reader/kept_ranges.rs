@@ -31,12 +31,13 @@ use std::{
     fmt, mem,
     ops::Range,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    time::Instant,
 };
 
 use bytes::Bytes;
 
 use crate::{
-    memory::{ConnectionMemoryBudget, Reclaim, Reservation},
+    memory::{ConnectionMemoryBudget, KeptMemory, Reclaim, Reservation},
     supertable::manifest::SuperfileUri,
 };
 
@@ -92,6 +93,8 @@ struct State {
     clock: u64,
     /// Sum of the kept ranges' weights ([`RangeKey::weight`]).
     bytes: usize,
+    /// When a range was last kept or read.
+    last_used: Option<Instant>,
     /// The budget the ranges are charged to, once the table attached one.
     budget: Option<Arc<ConnectionMemoryBudget>>,
 }
@@ -209,14 +212,7 @@ impl KeptRanges {
                 },
             );
             state.bytes += weight;
-            let mut evicted = Vec::new();
-            while state.bytes > self.max_bytes {
-                let Some(oldest) = state.recency.first_key_value().map(|(_, key)| *key) else {
-                    break;
-                };
-                evicted.extend(state.drop_range(&oldest));
-            }
-            evicted
+            state.drop_oldest_to(self.max_bytes)
         };
         drop(evicted);
     }
@@ -271,6 +267,7 @@ impl fmt::Debug for KeptRanges {
 impl State {
     fn tick(&mut self) -> u64 {
         self.clock += 1;
+        self.last_used = Some(Instant::now());
         self.clock
     }
 
@@ -291,6 +288,39 @@ impl State {
         self.recency.remove(&kept.used);
         self.bytes -= RangeKey::weight(kept.bytes.len());
         Some(kept)
+    }
+
+    /// Stop keeping the least recently used ranges until the rest hold at most `target` bytes,
+    /// handing them back as [`Self::drop_range`] does.
+    fn drop_oldest_to(&mut self, target: usize) -> Vec<Kept> {
+        let mut dropped = Vec::new();
+        while self.bytes > target {
+            let Some(oldest) = self.recency.first_key_value().map(|(_, key)| *key) else {
+                break;
+            };
+            dropped.extend(self.drop_range(&oldest));
+        }
+        dropped
+    }
+}
+
+impl KeptMemory for KeptRanges {
+    fn kept_bytes(&self) -> usize {
+        self.state().bytes
+    }
+
+    fn last_used(&self) -> Option<Instant> {
+        self.state().last_used
+    }
+
+    fn release_oldest(&self, bytes: usize) {
+        let dropped = {
+            let mut state = self.state();
+            let target = state.bytes.saturating_sub(bytes);
+            state.drop_oldest_to(target)
+        };
+        // Freed outside the lock.
+        drop(dropped);
     }
 }
 
@@ -407,6 +437,35 @@ mod tests {
         for at in [0, 2, 3] {
             assert!(handle.get(&range(at)).is_some(), "range {at} stays");
         }
+    }
+
+    #[test]
+    fn released_memory_comes_from_the_least_recently_used_ranges() {
+        let kept = Arc::new(KeptRanges::new(ROOM_FOR_THREE));
+        let handle = KeptRangesHandle::new(Arc::clone(&kept), file(1));
+        for at in 0..3 {
+            handle.insert(&range(at), &bytes_for(at as u8));
+        }
+        // Range 0 is used again, so range 1 is now the oldest.
+        assert!(handle.get(&range(0)).is_some());
+        kept.release_oldest(RANGE_WEIGHT);
+        assert_eq!(kept.kept_bytes(), 2 * RANGE_WEIGHT);
+        assert!(handle.get(&range(1)).is_none(), "the oldest went");
+        for at in [0, 2] {
+            assert!(handle.get(&range(at)).is_some(), "range {at} stays");
+        }
+        kept.release_oldest(0);
+        assert_eq!(
+            kept.kept_bytes(),
+            2 * RANGE_WEIGHT,
+            "nothing asked: nothing goes"
+        );
+        kept.release_oldest(ROOM_FOR_THREE);
+        assert_eq!(
+            kept.kept_bytes(),
+            0,
+            "asked for more than is kept: all of it"
+        );
     }
 
     #[test]
