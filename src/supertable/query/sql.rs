@@ -4052,6 +4052,10 @@ mod tests {
             w.commit().expect("commit");
         }
         let oracle = memtable_oracle(schema_title_body(), parts.to_vec());
+        for filter in LOWER_FILTERS {
+            let sql = format!("SELECT title, body FROM supertable WHERE {filter}");
+            assert_same_rows(&rt, &oracle, &st, &sql, "nullable lower(title)");
+        }
         for (i, tree) in TITLE_BODY_TREES.iter().enumerate() {
             for sql in [
                 format!("SELECT title, body FROM supertable WHERE {tree}"),

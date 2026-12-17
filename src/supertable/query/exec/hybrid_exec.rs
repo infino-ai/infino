@@ -102,7 +102,7 @@ use crate::{
             exec::{
                 common::{
                     Arity, PushedPredicate, arg_to_string, arg_to_usize,
-                    candidate_plan_for_filters, exact_scope, fill_ceiling, fill_top_k_within,
+                    candidate_plan_where_walks_pay, exact_scope, fill_ceiling, fill_top_k_within,
                     live_reader, output_schema_with_score, resolve_hits_named, scope_to_call,
                     top_k_statistics, traced_tvf, widening_ended_short,
                 },
@@ -743,7 +743,7 @@ impl ExecutionPlan for HybridSearchExec {
             let scope = match filters.is_empty() {
                 true => None,
                 false => {
-                    let plan = candidate_plan_for_filters(reader.manifest(), &filters);
+                    let plan = candidate_plan_where_walks_pay(reader.manifest(), &filters);
                     Some(reader.candidate_scope(&filters, &plan).await?)
                 }
             };

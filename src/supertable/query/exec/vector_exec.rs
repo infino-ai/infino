@@ -65,9 +65,10 @@ use crate::{
         query::{
             candidate::CandidatePlan,
             exec::common::{
-                Arity, PushedPredicate, arg_to_string, arg_to_usize, candidate_plan_for_filters,
-                exact_scope, fill_top_k, fill_top_k_within, live_reader, output_schema_with_score,
-                resolve_hits, scope_to_call, top_k_statistics, traced_tvf, widening_ended_short,
+                Arity, PushedPredicate, arg_to_string, arg_to_usize,
+                candidate_plan_where_walks_pay, exact_scope, fill_top_k, fill_top_k_within,
+                live_reader, output_schema_with_score, resolve_hits, scope_to_call,
+                top_k_statistics, traced_tvf, widening_ended_short,
             },
             vector::{
                 hits_id_score_batch, sql_id_score_projection, user_placement_for_scalar_resolve,
@@ -392,7 +393,7 @@ impl ExecutionPlan for VectorSearchExec {
             // nearer rows a superset bound or a scalar predicate rejects no
             // longer use up the search. What the filtered search then misses
             // is what its cluster probes don't reach.
-            let plan = candidate_plan_for_filters(reader.manifest(), &filters);
+            let plan = candidate_plan_where_walks_pay(reader.manifest(), &filters);
             // The superfiles a bounded plan may match in, chosen once for every widening round. A
             // search for no rows finds none, so it reads nothing to choose them.
             let superfiles = match &plan {
@@ -1500,18 +1501,21 @@ mod tests {
         .collect();
         let st = supertable_ranked_by_index(dim, &titles);
         let q = csv_one_hot(dim, 0);
-        let filtered = st
-            .reader()
-            .expect("reader")
-            .query_sql(&format!(
-                "SELECT title, score FROM vector_search('emb', '{q}', {k}) WHERE title LIKE '%fox%'"
-            ))
-            .expect("query_sql");
-        assert_eq!(
-            titles_of(&filtered),
-            vec!["firefox browser", "outfoxed", "fox"],
-            "the k nearest rows whose title contains `fox`, by distance"
-        );
+        for title in ["title", "lower(title)"] {
+            let filtered = st
+                .reader()
+                .expect("reader")
+                .query_sql(&format!(
+                    "SELECT title, score FROM vector_search('emb', '{q}', {k}) \
+                     WHERE {title} LIKE '%fox%'"
+                ))
+                .expect("query_sql");
+            assert_eq!(
+                titles_of(&filtered),
+                vec!["firefox browser", "outfoxed", "fox"],
+                "the k nearest rows whose {title} contains `fox`, by distance"
+            );
+        }
     }
 
     #[test]
