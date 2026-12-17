@@ -14,7 +14,7 @@
 //! the table's by name and type takes the identity path, which is how
 //! every file reads today.
 
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{ArrowError, DataType, SchemaRef};
@@ -86,26 +86,19 @@ impl FileSchemaMap {
                 by_id.entry(id).or_insert(column);
             }
         }
-        // An all-false boolean column a manifest entry records by id alone
-        // is held under the table's name for it.
-        let find = |id: FieldId, name: &str| -> Option<PhysicalColumn> {
-            match by_id.get(&id) {
-                Some(column) => Some((*column).clone()),
-                None => physical.column_named(id, name).map(Cow::into_owned),
-            }
-        };
+        let find = |id: FieldId| -> Option<PhysicalColumn> { by_id.get(&id).map(|c| (*c).clone()) };
         let id_field = TableSchema::id_field(id_column);
         let mut columns = vec![Resolution {
             id: FieldId::ID_COLUMN,
             name: id_column.to_owned(),
             data_type: id_field.data_type().clone(),
-            physical: find(FieldId::ID_COLUMN, id_column),
+            physical: find(FieldId::ID_COLUMN),
         }];
         columns.extend(table.fields().iter().map(|f| Resolution {
             id: f.id,
             name: f.name.clone(),
             data_type: f.data_type.clone(),
-            physical: find(f.id, &f.name),
+            physical: find(f.id),
         }));
         let identity = columns.iter().all(|r| {
             r.physical

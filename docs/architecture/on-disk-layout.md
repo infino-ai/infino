@@ -45,6 +45,10 @@ mydb/                                     database root (the connect() path)
 │   ├── manifest-parts/
 │   │   └── part-<blake3>.avro.zst        Avro+zstd · immutable, content-addressed
 │   │       ├ stores : superfiles[] entries, each with uri, n_docs, id_min/max,
+│   │       │          the file's physical schema (each distinct schema once per
+│   │       │          part, entries pointing at theirs), the ids of its boolean
+│   │       │          columns false in every row (a roaring bitmap; those
+│   │       │          columns get no row in the summaries section),
 │   │       │          term range + BM25 length statistics (a term bloom only
 │   │       │          on a table with no storage attached); per-column
 │   │       │          statistics inline only in parts written before the

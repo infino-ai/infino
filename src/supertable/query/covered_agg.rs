@@ -3226,6 +3226,7 @@ mod tests {
             superfile::vector::layout::VectorLayout, supertable::manifest::SuperfileEntry,
         };
         let entry = SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,

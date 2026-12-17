@@ -83,6 +83,7 @@ use futures::{
 /// `SuperfileEntry.scalar_stats` / `SuperfileEntry.fts_summary`).
 pub use list::{FtsSummaryAgg, GlobalVectorIndex, RoutingRef, ScalarStatsAgg};
 use rayon::{ThreadPool, prelude::*};
+use roaring::RoaringBitmap;
 use rustc_hash::FxHashSet;
 /// One column's statistics read in place, from a decoded map or a section
 /// row: the one access path the pruner, the planner and the commit share.
@@ -4947,12 +4948,13 @@ pub enum ScalarStats {
     /// column count.
     ///
     /// The section holds no row for a boolean column the entry records as
-    /// false in every row ([`PhysicalSchema::constant_false`]); `all_false`
-    /// answers for those.
+    /// false in every row ([`SuperfileEntry::constant_false`]); `all_false`
+    /// answers for those. Built only by [`Self::in_section`], from the
+    /// entry, so a sectioned entry never loses its all-false columns.
     Section {
         section: Arc<SummariesSection>,
         row: u32,
-        all_false: Option<Arc<AllFalse>>,
+        all_false: AllFalseOverlay,
     },
     /// A row of a section the loader could not read, or could not match
     /// to its part. Reads see no statistics, as they would of an empty
@@ -4978,47 +4980,113 @@ impl From<HashMap<FieldId, ScalarStatsAgg>> for ScalarStats {
     }
 }
 
-/// The statistics a superfile's all-false boolean columns share: each is
-/// false in every one of its rows, so one aggregate stands for all of them.
-#[derive(Debug)]
-pub struct AllFalse {
-    /// The entry's physical schema, which names the columns.
-    schema: Arc<PhysicalSchema>,
+/// A superfile's boolean columns that are false in every one of its rows,
+/// recorded on its entry by id ([`SuperfileEntry::constant_false`]) in place
+/// of a statistics row each. Every such column has the same statistics, so
+/// one aggregate stands for all of them and is handed out by reference.
+///
+/// The columns stay stored in the superfile: this records what the
+/// statistics would say, nothing about the file's layout.
+#[derive(Debug, PartialEq)]
+pub struct ConstantFalse {
+    ids: RoaringBitmap,
+    /// [`ScalarStatsAgg::all_false`] of the superfile's row count.
     stats: ScalarStatsAgg,
 }
 
-impl AllFalse {
-    /// What `entry`'s all-false columns read as; `None` when it records
-    /// none.
-    fn of(entry: &SuperfileEntry) -> Option<Arc<Self>> {
-        let schema = entry.physical_schema.as_ref()?;
-        (!schema.constant_false().is_empty()).then(|| {
+impl ConstantFalse {
+    /// The all-false columns among a new superfile's statistics `stats`,
+    /// over its `n_docs` rows; `None` when it has none. The one place a
+    /// writer decides them, so every writer records the same columns.
+    pub(crate) fn of_stats(
+        stats: &HashMap<FieldId, ScalarStatsAgg>,
+        n_docs: u64,
+    ) -> Option<Arc<Self>> {
+        let ids: RoaringBitmap = stats
+            .iter()
+            .filter(|(id, agg)| **id != FieldId::ID_COLUMN && agg.is_all_false())
+            .map(|(id, _)| id.0)
+            .collect();
+        Self::of_ids(ids, n_docs)
+    }
+
+    /// `ids` as the all-false columns of a superfile of `n_docs` rows;
+    /// `None` when there are none.
+    fn of_ids(ids: RoaringBitmap, n_docs: u64) -> Option<Arc<Self>> {
+        (!ids.is_empty()).then(|| {
             Arc::new(Self {
-                schema: Arc::clone(schema),
-                stats: ScalarStatsAgg::all_false(entry.n_docs),
+                ids,
+                stats: ScalarStatsAgg::all_false(n_docs),
             })
         })
     }
 
-    /// The statistics of `column` when it is one of the entry's all-false
-    /// columns.
-    fn get(&self, column: FieldId) -> Option<&ScalarStatsAgg> {
-        self.schema.is_constant_false(column).then_some(&self.stats)
+    /// The ids as a part entry carries them: a serialized roaring bitmap.
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.ids.serialized_size());
+        // Writing into a `Vec` cannot fail.
+        let _ = self.ids.serialize_into(&mut bytes);
+        bytes
+    }
+
+    /// [`Self::to_bytes`] read back for a superfile of `n_docs` rows.
+    pub(crate) fn from_bytes(bytes: &[u8], n_docs: u64) -> Result<Option<Arc<Self>>, String> {
+        let ids = RoaringBitmap::deserialize_from(bytes)
+            .map_err(|e| format!("all-false column ids: {e}"))?;
+        Ok(Self::of_ids(ids, n_docs))
+    }
+
+    /// Whether `column` is one of the superfile's all-false columns.
+    pub fn contains(&self, column: FieldId) -> bool {
+        self.ids.contains(column.0)
     }
 
     /// Every all-false column with the statistics it reads as.
     fn columns(&self) -> impl Iterator<Item = (FieldId, &ScalarStatsAgg)> + '_ {
-        self.schema
-            .constant_false()
-            .iter()
-            .map(|column| (*column, &self.stats))
+        self.ids.iter().map(|id| (FieldId(id), &self.stats))
+    }
+}
+
+/// The all-false columns a sectioned entry answers for beside its section
+/// row (see [`ScalarStats::Section`]). Made only from the entry it belongs
+/// to ([`ScalarStats::in_section`]).
+#[derive(Debug, Clone)]
+pub struct AllFalseOverlay(Option<Arc<ConstantFalse>>);
+
+impl AllFalseOverlay {
+    /// The statistics of `column` when it is all false.
+    fn get(&self, column: FieldId) -> Option<&ScalarStatsAgg> {
+        self.0
+            .as_deref()
+            .filter(|all| all.contains(column))
+            .map(|all| &all.stats)
+    }
+
+    /// `section_columns`, the columns the section row holds, followed by
+    /// the all-false ones, each wrapped by `wrap`: the one place the overlay
+    /// joins a row's columns.
+    fn chain<'a, T: 'a>(
+        &'a self,
+        section_columns: impl IntoIterator<Item = (FieldId, T)> + 'a,
+        wrap: impl Fn(&'a ScalarStatsAgg) -> T + 'a,
+    ) -> impl Iterator<Item = (FieldId, T)> + 'a {
+        section_columns.into_iter().chain(
+            self.0
+                .iter()
+                .flat_map(|all| all.columns())
+                .map(move |(column, stats)| (column, wrap(stats))),
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_none()
     }
 }
 
 impl ScalarStats {
     /// `entry`'s statistics read from row `row` of `section`, its all-false
     /// boolean columns, which the section holds no row for, answered from
-    /// its physical schema.
+    /// the entry ([`SuperfileEntry::constant_false`]).
     pub(crate) fn in_section(
         section: Arc<SummariesSection>,
         row: u32,
@@ -5027,7 +5095,7 @@ impl ScalarStats {
         Self::Section {
             section,
             row,
-            all_false: AllFalse::of(entry),
+            all_false: AllFalseOverlay(entry.constant_false.clone()),
         }
     }
 
@@ -5040,7 +5108,7 @@ impl ScalarStats {
                 section,
                 row,
                 all_false,
-            } => match all_false.as_ref().and_then(|all| all.get(column)) {
+            } => match all_false.get(column) {
                 Some(stats) => Some(ColumnStats::Inline(stats)),
                 None => section.column(*row, column).map(ColumnStats::Section),
             },
@@ -5066,15 +5134,13 @@ impl ScalarStats {
                 section,
                 row,
                 all_false,
-            } => section
-                .row_columns(*row)
-                .into_iter()
-                .map(|(column, found)| (column, ColumnStats::Section(found)))
+            } => all_false
                 .chain(
-                    all_false
-                        .iter()
-                        .flat_map(|all| all.columns())
-                        .map(|(column, stats)| (column, ColumnStats::Inline(stats))),
+                    section
+                        .row_columns(*row)
+                        .into_iter()
+                        .map(|(column, found)| (column, ColumnStats::Section(found))),
+                    ColumnStats::Inline,
                 )
                 .collect(),
             Self::Unavailable => Vec::new(),
@@ -5090,13 +5156,11 @@ impl ScalarStats {
                 section,
                 row,
                 all_false,
-            } => {
-                let mut map = section.row_map(*row);
-                for (column, stats) in all_false.iter().flat_map(|all| all.columns()) {
-                    map.insert(column, stats.clone());
-                }
-                Cow::Owned(map)
-            }
+            } => Cow::Owned(
+                all_false
+                    .chain(section.row_map(*row), ScalarStatsAgg::clone)
+                    .collect(),
+            ),
             Self::Unavailable => Cow::Owned(HashMap::new()),
         }
     }
@@ -5110,15 +5174,13 @@ impl ScalarStats {
                 section,
                 row,
                 all_false,
-            } => section
-                .row_map(*row)
-                .into_iter()
-                .map(|(column, stats)| (column, stats.detached()))
+            } => all_false
                 .chain(
-                    all_false
-                        .iter()
-                        .flat_map(|all| all.columns())
-                        .map(|(column, stats)| (column, stats.clone())),
+                    section
+                        .row_map(*row)
+                        .into_iter()
+                        .map(|(column, stats)| (column, stats.detached())),
+                    ScalarStatsAgg::clone,
                 )
                 .collect(),
             Self::Inline(_) | Self::Unavailable => self.map().into_owned(),
@@ -5133,7 +5195,7 @@ impl ScalarStats {
                 section,
                 row,
                 all_false,
-            } => all_false.is_none() && !section.row_has_statistics(*row),
+            } => all_false.is_empty() && !section.row_has_statistics(*row),
             Self::Unavailable => true,
         }
     }
@@ -5653,6 +5715,13 @@ pub struct SuperfileEntry {
     /// written before the field existed; such a file holds the creation
     /// schema's columns under their creation names.
     pub physical_schema: Option<Arc<PhysicalSchema>>,
+    /// The file's boolean columns that are false in every row, recorded by
+    /// id in place of a statistics row each ([`ConstantFalse`]). The columns
+    /// stay stored in the file and listed in `physical_schema`; only their
+    /// statistics are kept this way. `None` when there are none, and on
+    /// every entry written before the field existed, whose statistics hold
+    /// such columns like any other.
+    pub constant_false: Option<Arc<ConstantFalse>>,
     /// Row count.
     pub n_docs: u64,
     /// id-column min and max (the supertable-injected
@@ -7837,6 +7906,7 @@ mod tests {
     fn superfile_entry_storage_path_carries_the_stem() {
         let uri = SuperfileUri::new_v4();
         let unnamed = SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -8063,6 +8133,7 @@ mod tests {
 
     fn seg_entry(uuid: Uuid, n_docs: u64) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -9551,6 +9622,7 @@ mod tests {
     /// destined for `update()`, which derives and stamps the key itself.
     fn make_entry(docs: u64, pk: Vec<u8>, hint: Option<u32>) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -14977,6 +15049,7 @@ mod tests {
     async fn decode_part_off_thread_roundtrips_and_rejects_garbage() {
         let id = Uuid::new_v4();
         let seg = Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,

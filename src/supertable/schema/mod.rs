@@ -30,7 +30,6 @@ pub mod resolve;
 pub mod types;
 
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashMap},
     fmt,
     sync::{Arc, OnceLock},
@@ -1509,20 +1508,9 @@ mod tests {
 /// Derived from the file once, when it is built, and carried on its
 /// manifest entry so that deciding whether the file matches the table
 /// never needs the file's footer.
-///
-/// A boolean column that is false in every row of the file is recorded on
-/// the manifest entry by its id alone ([`Self::constant_false`]), not as a
-/// column: a table of thousands of flag columns, most of them false in any
-/// one file, otherwise carries every flag's name, type and id on every
-/// file's entry. The column is still stored in the file, so any Parquet
-/// reader reads its `false`s; the scan reads the file's own schema, never
-/// this one. Only an entry's schema carries such ids; one derived from a
-/// file ([`Self::of_reader`]) lists every column it stores.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhysicalSchema {
     columns: Vec<PhysicalColumn>,
-    /// Ids of stored boolean columns false in every row, ascending.
-    constant_false: Vec<FieldId>,
 }
 
 /// One stored column of a superfile.
@@ -1554,25 +1542,16 @@ pub enum PhysicalKind {
 /// column's kind under; a stored column carries none.
 const PHYSICAL_KIND_META_KEY: &str = "infino:physical";
 
-/// Schema-metadata key the physical schema's IPC form carries the ids of
-/// its all-false boolean columns under: a serialized roaring bitmap,
-/// base64. Absent when there are none.
-const CONSTANT_FALSE_META_KEY: &str = "infino:constant_false";
-
 impl PhysicalSchema {
     /// A physical schema of exactly `columns`, in file order.
     pub fn new(columns: Vec<PhysicalColumn>) -> Self {
-        Self {
-            columns,
-            constant_false: Vec::new(),
-        }
+        Self { columns }
     }
 
     /// The physical schema a stored Arrow schema (a superfile's
     /// `ARROW:schema`, or the builder's schema that wrote it) describes.
     pub fn of_stored_schema(schema: &Schema) -> Self {
         Self {
-            constant_false: Vec::new(),
             columns: schema
                 .fields()
                 .iter()
@@ -1586,71 +1565,9 @@ impl PhysicalSchema {
         }
     }
 
-    /// The column with field id `id`, if the file lists one. An all-false
-    /// boolean column is held but not listed: see [`Self::holds`] and
-    /// [`Self::column_named`].
+    /// The column with field id `id`, if the file holds one.
     pub fn column_by_id(&self, id: FieldId) -> Option<&PhysicalColumn> {
         self.columns.iter().find(|c| c.id == Some(id))
-    }
-
-    /// Whether the file holds the column with field id `id`, listed or
-    /// all-false.
-    pub fn holds(&self, id: FieldId) -> bool {
-        self.column_by_id(id).is_some() || self.is_constant_false(id)
-    }
-
-    /// Whether the file stores the column with field id `id` as a boolean
-    /// that is false in every row.
-    pub fn is_constant_false(&self, id: FieldId) -> bool {
-        self.constant_false.binary_search(&id).is_ok()
-    }
-
-    /// The ids of the file's all-false boolean columns, ascending.
-    pub fn constant_false(&self) -> &[FieldId] {
-        &self.constant_false
-    }
-
-    /// The column with field id `id` the file holds, an all-false boolean
-    /// one included, which is given `name`, the table's name for it: an
-    /// entry records no name for such a column. Only for questions of
-    /// presence and type; the scan takes a column's file name from the
-    /// file.
-    pub fn column_named(&self, id: FieldId, name: &str) -> Option<Cow<'_, PhysicalColumn>> {
-        if let Some(column) = self.column_by_id(id) {
-            return Some(Cow::Borrowed(column));
-        }
-        self.is_constant_false(id).then(|| {
-            Cow::Owned(PhysicalColumn {
-                name: name.to_owned(),
-                id: Some(id),
-                data_type: DataType::Boolean,
-                kind: PhysicalKind::Stored,
-            })
-        })
-    }
-
-    /// This schema with each stored boolean column whose id is in
-    /// `all_false` recorded by its id alone. The caller decides from the
-    /// file's statistics which columns are false in every row; a column
-    /// that is not a stored boolean with an id stays listed.
-    pub fn with_constant_false(mut self, all_false: impl Fn(FieldId) -> bool) -> Self {
-        let mut moved = Vec::new();
-        self.columns.retain(|c| match c.id {
-            Some(id)
-                if id != FieldId::ID_COLUMN
-                    && c.kind == PhysicalKind::Stored
-                    && c.data_type == DataType::Boolean
-                    && all_false(id) =>
-            {
-                moved.push(id);
-                false
-            }
-            _ => true,
-        });
-        self.constant_false.extend(moved);
-        self.constant_false.sort_unstable();
-        self.constant_false.dedup();
-        self
     }
 
     /// The column named `name`, if the file holds one.
@@ -1695,11 +1612,7 @@ impl PhysicalSchema {
                 });
             }
         }
-        Self {
-            columns,
-            constant_false: Vec::new(),
-        }
-        .resolved(legacy)
+        Self { columns }.resolved(legacy)
     }
 
     /// This schema with every column that carries no id given the id its
@@ -1739,18 +1652,7 @@ impl PhysicalSchema {
                 Arc::new(f)
             })
             .collect();
-        let mut schema = Schema::new(fields);
-        if !self.constant_false.is_empty() {
-            use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-            let ids: roaring::RoaringBitmap = self.constant_false.iter().map(|id| id.0).collect();
-            let mut bytes = Vec::with_capacity(ids.serialized_size());
-            ids.serialize_into(&mut bytes)
-                .expect("serializing a bitmap into memory");
-            schema = schema.with_metadata(HashMap::from([(
-                CONSTANT_FALSE_META_KEY.to_string(),
-                BASE64.encode(bytes),
-            )]));
-        }
+        let schema = Schema::new(fields);
         let mut buf = Vec::new();
         {
             let mut w = arrow::ipc::writer::StreamWriter::try_new(&mut buf, &schema)
@@ -1765,15 +1667,6 @@ impl PhysicalSchema {
         let reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
             .map_err(|e| format!("physical schema IPC: {e}"))?;
         let mut physical = Self::of_stored_schema(&reader.schema());
-        if let Some(encoded) = reader.schema().metadata().get(CONSTANT_FALSE_META_KEY) {
-            use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-            let bytes = BASE64
-                .decode(encoded)
-                .map_err(|e| format!("physical schema: all-false column ids: {e}"))?;
-            let ids = roaring::RoaringBitmap::deserialize_from(bytes.as_slice())
-                .map_err(|e| format!("physical schema: all-false column ids: {e}"))?;
-            physical.constant_false = ids.into_iter().map(FieldId).collect();
-        }
         for (column, field) in physical.columns.iter_mut().zip(reader.schema().fields()) {
             column.kind = match field
                 .metadata()
@@ -1949,66 +1842,6 @@ mod key_tests {
         let back = PhysicalSchema::from_ipc(&ps.to_ipc()).expect("decode");
         assert_eq!(back, ps);
         assert!(PhysicalSchema::from_ipc(b"garbage").is_err());
-    }
-
-    /// An all-false boolean column leaves the list for the id set, keeps
-    /// being held, reads back as a boolean under the name it is asked by,
-    /// and survives the entry's IPC form; every other column stays listed.
-    #[test]
-    fn an_all_false_boolean_is_recorded_by_its_id_alone() {
-        let ts = TableSchema::from_user_schema(&Schema::new(vec![
-            Field::new("flag_a", DataType::Boolean, true),
-            Field::new("flag_b", DataType::Boolean, true),
-            Field::new("score", DataType::Int64, true),
-        ]));
-        let stored = ts.stamp_field_ids(
-            &Schema::new(vec![
-                Field::new("_id", DataType::Decimal128(38, 0), false),
-                Field::new("flag_a", DataType::Boolean, true),
-                Field::new("flag_b", DataType::Boolean, true),
-                Field::new("score", DataType::Int64, true),
-            ]),
-            "_id",
-        );
-        let (a, b, score) = (FieldId(1), FieldId(2), FieldId(3));
-        // `score` is asked for too: only a boolean is ever moved.
-        let ps = PhysicalSchema::of_stored_schema(&stored)
-            .with_constant_false(|id| id == a || id == score);
-        assert_eq!(ps.constant_false(), &[a]);
-        assert!(ps.column_by_id(a).is_none());
-        assert!(ps.holds(a) && ps.holds(b) && ps.holds(score));
-        assert!(!ps.holds(FieldId(9)));
-        let named = ps.column_named(a, "flag_a").expect("held");
-        assert_eq!(
-            (named.name.as_str(), &named.data_type, named.kind),
-            ("flag_a", &DataType::Boolean, PhysicalKind::Stored)
-        );
-        assert_eq!(ps.columns().len(), 3, "_id, flag_b and score stay listed");
-        let back = PhysicalSchema::from_ipc(&ps.to_ipc()).expect("decode");
-        assert_eq!(back, ps);
-    }
-
-    /// A wide file's all-false booleans cost their ids in one bitmap rather
-    /// than a column entry each: on a file of many flags the entry is a
-    /// small share of the listed one. One flag alone costs more as a bitmap
-    /// and its key than as a column, so the saving is checked wide.
-    #[test]
-    fn many_all_false_booleans_cost_less_than_their_columns() {
-        const FLAGS: usize = 200;
-        let mut fields = vec![Field::new("_id", DataType::Decimal128(38, 0), false)];
-        fields.extend(
-            (0..FLAGS).map(|f| Field::new(format!("flag_{f:03}"), DataType::Boolean, true)),
-        );
-        let ts = TableSchema::from_user_schema(&Schema::new(fields[1..].to_vec()));
-        let stored = ts.stamp_field_ids(&Schema::new(fields), "_id");
-        let listed = PhysicalSchema::of_stored_schema(&stored);
-        let folded = listed.clone().with_constant_false(|_| true);
-        assert_eq!(folded.constant_false().len(), FLAGS);
-        let (listed, folded) = (listed.to_ipc().len(), folded.to_ipc().len());
-        assert!(
-            folded * 4 < listed,
-            "{FLAGS} all-false flags: {folded} bytes by id, {listed} bytes listed"
-        );
     }
 }
 
