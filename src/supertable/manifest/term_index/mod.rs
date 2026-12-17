@@ -235,6 +235,11 @@ const BLOCK_RUNS_READ_MAX_BYTES: u64 = 64 * 1024;
 
 /// Largest gap between two pieces of a slice that one read spans. Reading
 /// 256 KiB more costs less than the first byte of another request, so
+/// A prefix walk reads a slice by range when the prefix's blocks are at most one part in this
+/// many of the slice's bytes: past that, the two ranged rounds (blocks, then runs) cost more than
+/// reading the slice whole saves.
+const PREFIX_RANGED_MAX_SHARE: u64 = 2;
+
 /// neighbouring terms share a read.
 const SLICE_READ_MERGE_GAP_BYTES: usize = 256 * 1024;
 
@@ -3961,50 +3966,18 @@ impl TermIndex {
         fuzzy: &FuzzyTerm,
         budget: &FetchBudget,
     ) -> Result<Vec<(Vec<u8>, u32, Vec<Posting>)>, TermIndexError> {
+        let ranged = self
+            .try_ranged(slice, budget, |index| async move {
+                self.similar_ranged(&slice.content_hash, &index, key_prefix, fuzzy, budget)
+                    .await
+                    .map(Some)
+            })
+            .await;
+        if let Some(found) = ranged {
+            return Ok(found);
+        }
         let hash = &slice.content_hash;
         let span = SliceSpan::of(slice);
-        let (resident, read_whole) = {
-            let mut chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
-            (
-                chunks.slices.get(hash),
-                chunks.read_whole.get(hash).is_some(),
-            )
-        };
-        let whole_resident = matches!(resident, Some(ResidentSlice::Whole(_)));
-        if let Some(index_end) = span.index_end
-            && !whole_resident
-            && !read_whole
-            && !self.is_small(span.len)
-        {
-            let index = match resident {
-                Some(ResidentSlice::Index(index)) => Ok(index),
-                _ => self.shared_index(hash, span.len, index_end, budget).await,
-            };
-            let ranged = match index {
-                Ok(index) => {
-                    self.similar_ranged(hash, &index, key_prefix, fuzzy, budget)
-                        .await
-                }
-                Err(error) => Err(error),
-            };
-            match ranged {
-                Ok(found) => return Ok(found),
-                Err(error @ (TermIndexError::Malformed(_) | TermIndexError::HashMismatch)) => {
-                    warn!(
-                        %error, slice = %hash,
-                        "term index: a slice failed its checks; reading it whole from now on"
-                    );
-                    self.tier_chunks
-                        .lock()
-                        .expect("tier chunk cache lock")
-                        .read_whole
-                        .insert(*hash, ());
-                }
-                Err(error) => {
-                    warn!(%error, slice = %hash, "term index: a ranged slice read failed");
-                }
-            }
-        }
         let (bytes, _held) = self.whole_slice(hash, span.len, budget).await?;
         let head = key_prefix.len();
         let mut walker = FuzzyWalker::new(fuzzy);
@@ -4052,7 +4025,25 @@ impl TermIndex {
                 },
             )
             .collect();
-        let block_ranges = kept
+        self.prefix_ranged(hash, index, key_prefix, &kept, budget, |key| {
+            term_of(key, head).and_then(|term| walker.edits(term))
+        })
+        .await
+    }
+
+    /// The keys of checked slice `hash` starting with `key_prefix` in its blocks `blocks`, read
+    /// together through its block `index`, each that `keep` takes with what `keep` gave and its
+    /// postings, read together after.
+    async fn prefix_ranged<T>(
+        &self,
+        hash: &ContentHash,
+        index: &SliceIndex,
+        key_prefix: &[u8],
+        blocks: &[usize],
+        budget: &FetchBudget,
+        mut keep: impl FnMut(&[u8]) -> Option<T>,
+    ) -> Result<Vec<(Vec<u8>, T, Vec<Posting>)>, TermIndexError> {
+        let block_ranges = blocks
             .iter()
             .map(|&b| {
                 index
@@ -4063,16 +4054,16 @@ impl TermIndex {
         let entries = self
             .read_merged(hash, &block_ranges, budget, |k, bytes| {
                 index
-                    .block(kept[k], bytes)?
+                    .block(blocks[k], bytes)?
                     .runs_where(|key| key.starts_with(key_prefix))
             })
             .await?;
-        let (matched, run_ranges): (Vec<(Vec<u8>, u32)>, Vec<Range<u64>>) = entries
+        let (matched, run_ranges): (Vec<(Vec<u8>, T)>, Vec<Range<u64>>) = entries
             .into_iter()
             .flatten()
             .filter_map(|(key, run)| {
-                let edits = term_of(&key, head).and_then(|term| walker.edits(term))?;
-                Some(((key, edits), run))
+                let kept = keep(&key)?;
+                Some(((key, kept), run))
             })
             .unzip();
         let runs = self
@@ -4083,8 +4074,78 @@ impl TermIndex {
         Ok(matched
             .into_iter()
             .zip(runs)
-            .map(|((key, edits), run)| (key, edits, run.postings))
+            .map(|((key, kept), run)| (key, kept, run.postings))
             .collect())
+    }
+
+    /// `ranged`'s answer from checked slice `slice`'s block index, when the slice is read by
+    /// range: it records where its index ends, is neither resident whole, small nor marked to be
+    /// read whole, and its index is resident or reads. `None` when the slice is to be read whole:
+    /// then, and when `ranged` declines (`Ok(None)`) or fails. A slice failing its checks is
+    /// marked to be read whole from then on.
+    async fn try_ranged<'a, T, Fut>(
+        &'a self,
+        slice: &'a SliceRef,
+        budget: &'a FetchBudget,
+        ranged: impl FnOnce(Arc<SliceIndex>) -> Fut,
+    ) -> Option<T>
+    where
+        Fut: Future<Output = Result<Option<T>, TermIndexError>> + 'a,
+    {
+        let hash = &slice.content_hash;
+        let span = SliceSpan::of(slice);
+        let (resident, read_whole) = {
+            let mut chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
+            (
+                chunks.slices.get(hash),
+                chunks.read_whole.get(hash).is_some(),
+            )
+        };
+        let index_end = span.index_end?;
+        if matches!(resident, Some(ResidentSlice::Whole(_)))
+            || read_whole
+            || self.is_small(span.len)
+        {
+            return None;
+        }
+        let index = match resident {
+            Some(ResidentSlice::Index(index)) => Ok(index),
+            _ => self.shared_index(hash, span.len, index_end, budget).await,
+        };
+        match index {
+            Ok(index) => match ranged(index).await {
+                Ok(found) => found,
+                Err(error @ (TermIndexError::Malformed(_) | TermIndexError::HashMismatch)) => {
+                    self.read_whole_from_now_on(hash, &error);
+                    None
+                }
+                Err(error) => {
+                    warn!(%error, slice = %hash, "term index: a ranged slice read failed");
+                    None
+                }
+            },
+            Err(error @ (TermIndexError::Malformed(_) | TermIndexError::HashMismatch)) => {
+                self.read_whole_from_now_on(hash, &error);
+                None
+            }
+            Err(error) => {
+                warn!(%error, slice = %hash, "term index: a ranged slice read failed");
+                None
+            }
+        }
+    }
+
+    /// Mark slice `hash`, which failed its checks with `error`, to be read whole from now on.
+    fn read_whole_from_now_on(&self, hash: &ContentHash, error: &TermIndexError) {
+        warn!(
+            %error, slice = %hash,
+            "term index: a slice failed its checks; reading it whole from now on"
+        );
+        self.tier_chunks
+            .lock()
+            .expect("tier chunk cache lock")
+            .read_whole
+            .insert(*hash, ());
     }
 
     /// The superfiles holding any term with `prefix` in `column`.
@@ -5060,6 +5121,8 @@ impl TermIndex {
         mut visit: impl FnMut(&[u8], Vec<Posting>) -> bool,
     ) -> Result<(), TermIndexError> {
         let key_prefix = column.term_key(prefix);
+        // Every term of the column is the whole of its slices' share: read whole.
+        let by_range = !prefix.is_empty();
         let refs: Vec<(u32, SliceRef)> = self
             .root
             .based_slices_for_prefix(&key_prefix)
@@ -5076,7 +5139,7 @@ impl TermIndex {
         let bases: Vec<u32> = refs.iter().map(|(base, _)| *base).collect();
         let mut reads = Vec::with_capacity(refs.len());
         for (_, r) in &refs {
-            reads.push(self.whole_slice(&r.content_hash, SliceSpan::of(r).len, &budget));
+            reads.push(self.prefix_in_slice(r, &key_prefix, by_range, &budget));
         }
         let mut fetched = stream::iter(reads).buffered(refs.len().max(1));
         for base in bases {
@@ -5086,18 +5149,91 @@ impl TermIndex {
             let Some(read) = fetched.next().await else {
                 break;
             };
-            let (bytes, _decoding) = read?;
-            let slice = Slice::open(&bytes)?;
-            slice.for_each_prefix(&key_prefix, |k, mut run| {
-                for p in &mut run {
-                    p.superfile += base;
+            match read? {
+                PrefixRead::Whole(bytes, _decoding) => {
+                    let slice = Slice::open(&bytes)?;
+                    slice.for_each_prefix(&key_prefix, |k, mut run| {
+                        for p in &mut run {
+                            p.superfile += base;
+                        }
+                        keep_going = visit(k, run);
+                        keep_going
+                    })?;
                 }
-                keep_going = visit(k, run);
-                keep_going
-            })?;
+                PrefixRead::Ranged(found) => {
+                    for (k, (), mut run) in found {
+                        for p in &mut run {
+                            p.superfile += base;
+                        }
+                        keep_going = visit(&k, run);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
+
+    /// Slice `slice`'s terms starting with `key_prefix`: by range when `by_range` allows, the
+    /// slice can be read that way ([`Self::try_ranged`]) and the prefix's blocks are at most
+    /// [`PREFIX_RANGED_MAX_SHARE`] of the slice's bytes: its blocks, then their terms' runs, rather
+    /// than the whole slice in one read. Otherwise the slice whole.
+    async fn prefix_in_slice<'b>(
+        &self,
+        slice: &SliceRef,
+        key_prefix: &[u8],
+        by_range: bool,
+        budget: &'b FetchBudget,
+    ) -> Result<PrefixRead<'b>, TermIndexError> {
+        let span = SliceSpan::of(slice);
+        if by_range {
+            let ranged = self
+                .try_ranged(slice, budget, |index| async move {
+                    let Some(blocks) = index.prefix_blocks(key_prefix) else {
+                        return Ok(Some(Vec::new()));
+                    };
+                    let blocks: Vec<usize> = blocks.collect();
+                    let bytes: u64 = blocks
+                        .iter()
+                        .filter_map(|&b| index.block_byte_range(b))
+                        .map(|r| r.end - r.start)
+                        .sum();
+                    if span
+                        .len
+                        .is_some_and(|len| bytes.saturating_mul(PREFIX_RANGED_MAX_SHARE) > len)
+                    {
+                        return Ok(None);
+                    }
+                    self.prefix_ranged(
+                        &slice.content_hash,
+                        &index,
+                        key_prefix,
+                        &blocks,
+                        budget,
+                        |_| Some(()),
+                    )
+                    .await
+                    .map(Some)
+                })
+                .await;
+            if let Some(found) = ranged {
+                return Ok(PrefixRead::Ranged(found));
+            }
+        }
+        let (bytes, held) = self
+            .whole_slice(&slice.content_hash, span.len, budget)
+            .await?;
+        Ok(PrefixRead::Whole(bytes, held))
+    }
+}
+
+/// A slice's terms under a prefix: the slice read whole, holding its share of the fetch budget
+/// until it is walked, or the terms read by range with their postings.
+enum PrefixRead<'b> {
+    Whole(Bytes, SemaphorePermit<'b>),
+    Ranged(Vec<(Vec<u8>, (), Vec<Posting>)>),
 }
 
 #[cfg(test)]
@@ -11191,6 +11327,59 @@ mod tests {
                 got.sort();
                 got.dedup();
                 assert_eq!(got, expected, "read whole: {target}~{edits}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prefix_walk_reads_only_the_blocks_its_prefix_lies_in() {
+        // Prefixes present, absent, one character long and empty, expanded over a two-layer index
+        // of checked slices by range and read whole, with every superfile live and with superfile
+        // 2 alone:
+        //  - by range and read whole, each finds exactly the terms with the prefix that a live
+        //    superfile holds, by brute force over every term;
+        //  - by range, a long prefix reads a small share of the slices' bytes.
+        // This test pins that reading a prefix's blocks never drops a term.
+        let (local, root, terms, _store) = fuzzy_index().await;
+        let every: HashSet<Uuid> = root.superfiles.iter().copied().collect();
+        let second: HashSet<Uuid> = [Uuid::from_u128(2)].into();
+        let second_terms: HashSet<&str> = terms.iter().step_by(3).map(String::as_str).collect();
+        let slice_bytes: u64 = root
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.slices)
+            .map(|slice| slice.len)
+            .sum();
+        for prefix in ["conn", "connection", "pay", "xyzzy", "c", ""] {
+            for (live, held) in [(&every, None), (&second, Some(&second_terms))] {
+                let expected: BTreeSet<Vec<u8>> = terms
+                    .iter()
+                    .filter(|t| held.is_none_or(|h| h.contains(t.as_str())))
+                    .filter(|t| t.starts_with(prefix))
+                    .map(|t| t.as_bytes().to_vec())
+                    .collect();
+                let watched = WatchedReads::wrap(Arc::clone(&local), false);
+                let ranged = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>);
+                let got = ranged
+                    .prefix_terms(fid("body"), prefix, live)
+                    .await
+                    .expect("ranged");
+                assert_eq!(got, expected, "by range: {prefix}");
+                if prefix == "connection" {
+                    let read = watched.total_bytes.load(Ordering::SeqCst);
+                    assert!(
+                        (read as f64) < slice_bytes as f64 * FUZZY_RANGED_MAX_SHARE,
+                        "read {read} of {slice_bytes} bytes"
+                    );
+                }
+                let whole = TermIndex::new(root.clone(), String::new(), Arc::clone(&local), None)
+                    .with_small_slice_bytes(u64::MAX)
+                    .with_promote(Promote::Never);
+                let got = whole
+                    .prefix_terms(fid("body"), prefix, live)
+                    .await
+                    .expect("whole");
+                assert_eq!(got, expected, "read whole: {prefix}");
             }
         }
     }
