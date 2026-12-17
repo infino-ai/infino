@@ -143,6 +143,20 @@ pub(crate) fn vector_layout_from_kv(kv_map: &HashMap<String, String>) -> VectorL
         .unwrap_or(VectorLayout::Ivf)
 }
 
+/// Whether the key-values describe a cell-packed file none of whose rows
+/// has a vector: the vector columns are declared, the packed cell list is
+/// recorded and empty, and there is no vector blob. Said outright by the
+/// file, so a blob lost from any other file still reads as malformed.
+pub(crate) fn packed_without_vectors(kv_map: &HashMap<String, String>) -> bool {
+    vector_layout_from_kv(kv_map) == VectorLayout::MultiCellIvf
+        && kv_map.contains_key(kv::VEC_COLUMNS)
+        && kv_map
+            .get(kv::VEC_CELLS)
+            .is_some_and(|cells| cells.trim() == "[]")
+        && !kv_map.contains_key(kv::VEC_OFFSET)
+        && !kv_map.contains_key(kv::VEC_LENGTH)
+}
+
 /// Per-open knobs for [`SuperfileReader::open_with`]. Defaults to
 /// safe behavior (CRC verification on); flip `verify_crc` to `false`
 /// to skip the ~132 ms scan at 1M × 384 when storage is trusted.
@@ -968,7 +982,7 @@ impl SuperfileReader {
         // misconfigurations fail fast (and don't trigger a
         // wasted range GET).
         let vec_present = all_present(&kv_map, kv::VEC_KEYS);
-        if !vec_present && any_present(&kv_map, kv::VEC_KEYS) {
+        if !vec_present && any_present(&kv_map, kv::VEC_KEYS) && !packed_without_vectors(&kv_map) {
             return Err(ReadError::MalformedKv(
                 "partial inf.vec.* keys present".into(),
             ));
@@ -1167,7 +1181,7 @@ impl SuperfileReader {
                     },
                 )?)
             }
-        } else if any_present(&kv_map, kv::VEC_KEYS) {
+        } else if any_present(&kv_map, kv::VEC_KEYS) && !packed_without_vectors(&kv_map) {
             return Err(ReadError::MalformedKv(
                 "partial inf.vec.* keys present".into(),
             ));
@@ -1407,6 +1421,20 @@ impl SuperfileReader {
             ));
         }
         ranges
+    }
+
+    /// Whether this file is cell-packed with no row holding a vector
+    /// ([`packed_without_vectors`]): it has no vector blob by design.
+    pub(crate) fn is_packed_without_vectors(&self) -> bool {
+        let kv_map: HashMap<String, String> = self
+            .parquet_metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .into_iter()
+            .flatten()
+            .filter_map(|kv| Some((kv.key.clone(), kv.value.clone()?)))
+            .collect();
+        packed_without_vectors(&kv_map)
     }
 
     /// The file's footer metadata: the parse made at open, or the

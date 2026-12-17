@@ -187,9 +187,11 @@ fn live_cluster_counts(inp: &Sq8IvfMergeInput) -> Result<Vec<usize>, BuildError>
 }
 
 /// Merge Sq8+ε IVF subsections by splicing per-cluster blocks. Each input
-/// carries its column, doc-id offset and tombstones.
+/// carries its column, doc-id offset, row count and tombstones. A posting's
+/// doc id is its row, and a row may have no vector, so an input's rows, not
+/// its vectors, number the survivors.
 pub(crate) fn merge_sq8_ivf_subsections(
-    inputs: &[(&VectorReader, &str, u32, Option<Arc<RoaringBitmap>>)],
+    inputs: &[(&VectorReader, &str, u32, u32, Option<Arc<RoaringBitmap>>)],
 ) -> Result<MergedIvfSubsection, BuildError> {
     if inputs.is_empty() {
         return Err(BuildError::VectorSchemaMismatch(
@@ -206,11 +208,11 @@ pub(crate) fn merge_sq8_ivf_subsections(
     .entered();
     let parsed: Vec<Sq8IvfMergeInput> = inputs
         .iter()
-        .map(|(r, col, off, deleted)| {
+        .map(|(r, col, off, n_rows, deleted)| {
             let mut inp = r.sq8_ivf_merge_input(col, *off)?;
             inp.survivors = deleted
                 .as_deref()
-                .map(|d| survivor_rows(inp.n_docs, Some(d), 0).0);
+                .map(|d| survivor_rows(*n_rows, Some(d), 0).0);
             Ok(inp)
         })
         .collect::<Result<_, BuildError>>()?;
