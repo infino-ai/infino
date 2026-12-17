@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
 //! Decoded file metadata the reader cache frees while the process is short of memory goes back to
-//! the OS, with no allocation or statement after it. Otherwise it still counts against the process
-//! memory limit, which goes on refusing statements, and the cache goes on dropping files.
+//! the OS with no statement run after it. Otherwise it still counts against the process memory
+//! limit, which goes on refusing statements, and the cache goes on dropping files.
 //!
 //! Its own test binary, and one test, because any other thread's allocations can give the memory
 //! back, and the limit belongs to the whole process.

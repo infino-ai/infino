@@ -228,6 +228,13 @@ pub(crate) fn recent_anon_rss_reading() -> Option<(Instant, u64)> {
     bytes.map(|bytes| (taken, bytes))
 }
 
+/// Give the memory the allocator holds freed back to the OS, and forget the last reading, which
+/// still counts it: the next [`recent_anon_rss_bytes`] reads the process again.
+pub(crate) fn give_back_freed_memory() {
+    purge_allocator();
+    *RECENT.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
 /// The reading in `last` while it is younger than [`SAMPLE_EVERY`] at `now`, else a new one from
 /// `read`, kept in `last`; with when it was taken.
 fn reading_within(
@@ -495,6 +502,16 @@ mod tests {
             );
             assert_eq!(reads.get(), read_count, "reads by ask {i}");
         }
+    }
+
+    #[test]
+    fn giving_memory_back_takes_a_new_reading() {
+        // A reading, memory given back, and a reading again, all inside the time a reading is kept.
+        // This test pins that the cache stops seeing the memory it gave back as still held.
+        let taken = || reading_within(&RECENT, Instant::now(), status_anon_rss_bytes).0;
+        let before = taken();
+        give_back_freed_memory();
+        assert!(taken() > before, "the old reading was kept");
     }
 
     #[test]
