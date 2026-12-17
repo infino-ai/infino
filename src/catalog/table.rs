@@ -176,10 +176,6 @@ pub(crate) trait Table: Send + Sync {
     fn as_any(&self) -> &dyn Any;
 }
 
-// The local (embedded) implementation forwards each operation to the engine
-// handle's inherent method. `SupertableHandle::method(self, …)` resolves to the
-// inherent method (inherent wins over the trait method of the same name), so
-// there is no recursion into the trait.
 /// `result`, once `table` has ended the query that produced it: a table that
 /// keeps only metadata between queries drops what the query read
 /// ([`SupertableHandle::forget_query_data`]).
@@ -188,6 +184,10 @@ fn query_ended<T>(table: &SupertableHandle, result: T) -> T {
     result
 }
 
+// The local (embedded) implementation forwards each operation to the engine
+// handle's inherent method. `SupertableHandle::method(self, …)` resolves to the
+// inherent method (inherent wins over the trait method of the same name), so
+// there is no recursion into the trait.
 impl Table for SupertableHandle {
     fn schema(&self) -> SchemaRef {
         SupertableHandle::schema(self)

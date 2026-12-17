@@ -1326,10 +1326,15 @@ impl SuperfileReader {
     /// keeps what it loaded until it lets go; nothing it loads from now on
     /// reaches the new one.
     pub(crate) fn without_query_data(&self) -> Self {
+        // Flag before footer, as `loaded_parquet_metadata_with_page_index` reads them: a load
+        // stores the indexed footer before it sets the flag, so a flag copied set comes with
+        // an indexed footer.
+        let page_index_loaded = self.page_index_loaded.clone();
+        let footer = ArcSwap::new(self.footer.load_full());
         Self {
             bytes: self.bytes.clone(),
-            footer: ArcSwap::new(self.footer.load_full()),
-            page_index_loaded: self.page_index_loaded.clone(),
+            footer,
+            page_index_loaded,
             scan_footer: self.scan_footer.clone(),
             scan_shape: self.scan_shape.clone(),
             heap_counted: AtomicBool::new(false),
