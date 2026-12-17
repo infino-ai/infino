@@ -357,6 +357,8 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "runs",
         Metadata("directory runs of the manifest's statistics"),
     ),
+    c("SummariesSection", "passing_runs", NotACache),
+    c("SummariesSection", "line_asks", NotACache),
     c(
         "GroupCell",
         "decoded",
@@ -364,7 +366,15 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     ),
     c("GroupCell", "passing", NotACache),
     c("GroupCell", "defect", NotACache),
+    c(
+        "GroupCell",
+        "slices",
+        Metadata("block hashes and layout of a statistics group of the manifest"),
+    ),
     c("GroupCell", "decodes", NotACache),
+    c("GroupCell", "learns", NotACache),
+    c("GroupCell", "slice_reads", NotACache),
+    c("GroupCell", "slice_bytes", NotACache),
     c("GroupCell", "reading", NotACache),
     c("GroupCell", "read_failed", NotACache),
     c("GroupCell", "retry_after", NotACache),
@@ -414,6 +424,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "searchable",
         Metadata("whether each value table of the manifest can be searched"),
     ),
+    c("Group", "_sliced", NotACache),
     c("Group", "_live", NotACache),
     // The term index.
     c("TermIndex", "root", Metadata("the term index's root")),

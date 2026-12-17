@@ -8084,7 +8084,10 @@ pub(crate) mod tests {
     };
     use futures::StreamExt;
     use object_store::OBJECT_STORE_COALESCE_DEFAULT;
-    use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+    use parquet::{
+        arrow::arrow_reader::{RowSelection, RowSelector},
+        file::statistics::Statistics as ParquetStatistics,
+    };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use rayon::ThreadPoolBuilder;
     use tempfile::TempDir;
@@ -14699,6 +14702,8 @@ pub(crate) mod tests {
 
     /// A table whose float groups read by slices: most columns carry a sketch.
     const WIDE_DERIVED_FLOAT_COLUMNS: usize = 256;
+    /// The start of a derived-statistics table's float column names.
+    const FLOAT_COLUMN_PREFIX: &str = "f";
     const WIDE_DERIVED_ROWS: usize = 64;
 
     #[test]
@@ -14736,7 +14741,7 @@ pub(crate) mod tests {
         }));
         assert_eq!(derive_stops::of(&[entry.superfile_id]), (1, 0));
         assert!(
-            matches!(ended, Err(DataFusionError::ResourcesExhausted(_))),
+            matches!(ended, Err(DataFusionError::Execution(_))),
             "a stopped statement derives nothing"
         );
         let sliced = || -> usize {
@@ -14750,10 +14755,48 @@ pub(crate) mod tests {
         let entries = prepare_recording(&provider, &rt, &derived);
         assert!(derived.take().is_empty(), "nothing is copied");
         assert_eq!(section_decodes(&sections), 0, "no group is decoded");
+        // The footers carry the bounds the same table's derive under the line gives.
+        let under_table = derived_stats_table_of(WIDE_DERIVED_FLOAT_COLUMNS, WIDE_DERIVED_ROWS);
+        let under = provider_of(&under_table.table);
+        let under_entries = rt
+            .block_on(under.manifest().get_all_superfiles_loaded())
+            .expect("entries");
+        assert_eq!(
+            footer_statistics(&provider, &rt, &entries),
+            footer_statistics(&under, &rt, &under_entries),
+            "the same footer bounds"
+        );
+
         let walked = provider.statistics_for(&entries, &|_| true, None);
         derived_table.budget.set_past_run_line(false);
         let under_the_line = provider.statistics_for(&entries, &|_| true, None);
         assert_eq!(walked, under_the_line, "the same statistics");
+    }
+
+    /// Each of `entries`' scan footers' float column statistics, file by file, as `provider`
+    /// prepared them: the bounds the derive rewrites. Other columns, such as the ids, differ
+    /// between two tables.
+    fn footer_statistics(
+        provider: &SupertableProvider,
+        rt: &runtime::Runtime,
+        entries: &[Arc<SuperfileEntry>],
+    ) -> Vec<Vec<Option<ParquetStatistics>>> {
+        entries
+            .iter()
+            .map(|entry| {
+                let prepared = rt
+                    .block_on(provider.prepared_scan_file(Arc::clone(entry)))
+                    .expect("prepared");
+                prepared
+                    .footer
+                    .row_groups()
+                    .iter()
+                    .flat_map(|group| group.columns())
+                    .filter(|chunk| chunk.column_descr().name().starts_with(FLOAT_COLUMN_PREFIX))
+                    .map(|chunk| chunk.statistics().cloned())
+                    .collect()
+            })
+            .collect()
     }
 
     /// Copies past the cap are not made, and the fold walks those files as with none.
