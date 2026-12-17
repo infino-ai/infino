@@ -1986,9 +1986,28 @@ mod key_tests {
         assert_eq!(ps.columns().len(), 3, "_id, flag_b and score stay listed");
         let back = PhysicalSchema::from_ipc(&ps.to_ipc()).expect("decode");
         assert_eq!(back, ps);
+    }
+
+    /// A wide file's all-false booleans cost their ids in one bitmap rather
+    /// than a column entry each: on a file of many flags the entry is a
+    /// small share of the listed one. One flag alone costs more as a bitmap
+    /// and its key than as a column, so the saving is checked wide.
+    #[test]
+    fn many_all_false_booleans_cost_less_than_their_columns() {
+        const FLAGS: usize = 200;
+        let mut fields = vec![Field::new("_id", DataType::Decimal128(38, 0), false)];
+        fields.extend(
+            (0..FLAGS).map(|f| Field::new(format!("flag_{f:03}"), DataType::Boolean, true)),
+        );
+        let ts = TableSchema::from_user_schema(&Schema::new(fields[1..].to_vec()));
+        let stored = ts.stamp_field_ids(&Schema::new(fields), "_id");
+        let listed = PhysicalSchema::of_stored_schema(&stored);
+        let folded = listed.clone().with_constant_false(|_| true);
+        assert_eq!(folded.constant_false().len(), FLAGS);
+        let (listed, folded) = (listed.to_ipc().len(), folded.to_ipc().len());
         assert!(
-            ps.to_ipc().len() < PhysicalSchema::of_stored_schema(&stored).to_ipc().len(),
-            "the id costs less than the column"
+            folded * 4 < listed,
+            "{FLAGS} all-false flags: {folded} bytes by id, {listed} bytes listed"
         );
     }
 }
