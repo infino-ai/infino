@@ -565,7 +565,7 @@ impl RankedCall<'_> {
             }
             Bm25Query::Prefix { prefix } => {
                 self.reader
-                    .bm25_search_prefix_async(self.column, prefix, want)
+                    .bm25_search_prefix_async(self.column, prefix, want, self.reads_rows())
                     .await
             }
         }
@@ -3004,6 +3004,44 @@ mod tests {
         );
         let hits = search(Bm25SearchOptions::new().reading_rows(true));
         assert_eq!(hits.len(), MAPPED_FEW_HITS);
+        let read = tokio::time::timeout(Duration::from_secs(10), async {
+            while file.loaded_parquet_metadata_with_page_index().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(read.is_ok(), "the search read the page index");
+    }
+
+    /// The prefix of the word every row of the mapped table's bodies says.
+    const SHARED_PREFIX: &str = "shar";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prefix_search_reads_its_files_page_index_when_rows_follow() {
+        // The same cold reordered superfile, then prefix searches:
+        // - one for ids and scores alone reads no page index;
+        // - one whose caller reads rows reads it beside the search, as a term search does.
+        // This test pins the prefix search's page index read ahead of the take that needs it.
+        let (st, _storage_dir, _cache_dir) = mapped_body_tag_table(MAPPED_COMMITS);
+        let file = the_superfile_reader(&st).await;
+        let reader = st.reader().expect("reader");
+        let search = |rows_after: bool| {
+            reader
+                .block_on(reader.bm25_search_prefix_async(
+                    "body",
+                    SHARED_PREFIX,
+                    MAPPED_FEW_HITS,
+                    rows_after,
+                ))
+                .expect("search")
+        };
+        assert_eq!(search(false).len(), MAPPED_FEW_HITS);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            file.loaded_parquet_metadata_with_page_index().is_none(),
+            "a search for ids and scores reads no page index"
+        );
+        assert_eq!(search(true).len(), MAPPED_FEW_HITS);
         let read = tokio::time::timeout(Duration::from_secs(10), async {
             while file.loaded_parquet_metadata_with_page_index().is_none() {
                 tokio::time::sleep(Duration::from_millis(5)).await;

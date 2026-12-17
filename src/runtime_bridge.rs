@@ -131,6 +131,18 @@ where
     }
 }
 
+/// Runs `work`, which blocks. On a multi-thread runtime the runtime is told the worker blocks, so
+/// its other tasks move to the worker's siblings; anywhere else (no runtime, or a current-thread
+/// one, which cannot hand its tasks off) it runs in place.
+pub(crate) fn off_the_worker<T>(work: impl FnOnce() -> T) -> T {
+    match Handle::try_current() {
+        Ok(handle) if matches!(handle.runtime_flavor(), runtime::RuntimeFlavor::MultiThread) => {
+            block_in_place(work)
+        }
+        _ => work(),
+    }
+}
+
 /// Async→rayon bridge: dispatch CPU work onto `pool` (rayon's global pool if
 /// `None`) without waiting for it. `f` hands its result back through what it
 /// captured, such as a channel's sender; a panic in `f` is logged as the job
@@ -423,11 +435,39 @@ pub(crate) fn held_pool() -> (ThreadPool, mpsc::Sender<()>) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
 
     use futures::FutureExt;
 
     use super::*;
+
+    /// How long blocking work waits for the task beside it: far longer than a spawned task takes to
+    /// run on a free worker.
+    const BESIDE_WAITS: Duration = Duration::from_secs(5);
+
+    /// Blocking work on a runtime worker leaves the worker's other tasks running: with one worker,
+    /// a task spawned beside it still runs while the work waits on it.
+    #[test]
+    fn blocking_work_on_a_worker_lets_its_other_tasks_run() {
+        let runtime = runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("runtime");
+        let blocking = runtime.spawn(async {
+            off_the_worker(|| {
+                let (ran, beside_ran) = mpsc::channel();
+                drop(Handle::current().spawn(async move { ran.send(()) }));
+                beside_ran.recv_timeout(BESIDE_WAITS).is_ok()
+            })
+        });
+        assert!(
+            runtime.block_on(blocking).expect("blocking work"),
+            "the task beside the blocking work ran while it waited"
+        );
+    }
 
     /// A span is only resolvable from another thread when the subscriber is the
     /// process-wide default — a thread-local one is invisible to a pool worker,

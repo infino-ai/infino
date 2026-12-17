@@ -73,24 +73,22 @@ use parquet::{
 };
 use rayon::{ThreadPool, prelude::*};
 use roaring::RoaringBitmap;
-use tokio::{
-    sync::{Mutex, Semaphore},
-    task::{JoinError, spawn_blocking},
-    time::sleep,
-};
+use tokio::{sync::Semaphore, task::JoinError, time::sleep};
 use tracing::{Instrument, Span, warn};
 
 use crate::{
     error::{capped_column_list, closest_name},
     memory::{
-        ConnectionMemoryBudget, StatementMemory, collect_unless_stopped, kept_covers, let_go_since,
-        metered, over_process_limit, process_limit, process_limit_exceeded, process_over_limit,
-        release_kept, stopped_lately, tolerance,
+        ConnectionMemoryBudget, StatementMemory, collect_unless_stopped, hand_back_freed,
+        kept_covers, metered, over_process_limit, process_limit, process_limit_exceeded,
+        process_over_limit, process_over_limit_after_hand_back, release_kept,
+        stop::{current as current_stop, stopping},
+        stopped_lately, tolerance,
     },
     runtime_bridge::{run_on_pool, run_on_pool_unless_blocking},
     runtime_metrics::{
         op_stats::{OpStatsCollector, attached_to_future, timed_section},
-        rss::{purge_allocator, total_memory_bytes},
+        rss::total_memory_bytes,
     },
     superfile::{
         ReadError, SuperfileReader,
@@ -388,8 +386,9 @@ pub(crate) async fn collect_plan_metered(
 /// limit below it, so the statement has memory to run in.
 const ROOM_DIVISOR: u64 = 10;
 
-/// How long after [`make_room`] failed the next try waits or is skipped, unless a stopped
-/// statement let memory go since, so many refused statements don't purge once each.
+/// How long a statement waiting for room ([`ROOM_WAIT`]) waits between tries. The hand-back skips
+/// a try this soon after one that left the process over, unless a stopped statement let memory go
+/// since.
 const FUTILE_ROOM_BACKOFF: Duration = Duration::from_millis(100);
 
 /// How long a statement that finds the process over its limit waits for room before it is refused:
@@ -401,10 +400,6 @@ const ROOM_WAIT: Duration = Duration::from_secs(1);
 /// this before the statement is refused. Counted from where the process is, not from the limit: a
 /// statement just stopped can leave it well past the limit without anything growing.
 const GROWTH_DIVISOR: u64 = 4;
-
-/// When [`make_room`] last started and ended, if it left the process over its limit. Held while it
-/// runs.
-static LAST_FUTILE_ROOM: Mutex<Option<(Instant, Instant)>> = Mutex::const_new(None);
 
 /// Run one SQL statement, planning through its last batch, raced against the process memory limit
 /// (see `memory::resident`). Planning holds the metadata of every file a scan keeps, which on a
@@ -426,10 +421,15 @@ static LAST_FUTILE_ROOM: Mutex<Option<(Instant, Instant)>> = Mutex::const_new(No
 ///    partition tasks and the search fan-out while executing). Work already inside a poll finishes
 ///    that poll first.
 ///  - `biased`: a reading over the limit wins even if the result lands in the same wakeup.
-pub(crate) async fn run_within_process_limit<T: Send + 'static>(
+///
+/// The statement runs with a stop of its own (see `memory::stop`), cancelled unless it succeeds:
+/// when it is refused, fails, panics or is dropped before it finishes, with a limit or without.
+/// The statistics work it started inside a poll then ends at its next group instead of running on
+/// for a result no one reads.
+pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'static>(
     collector: Option<Arc<OpStatsCollector>>,
-    statement: impl Future<Output = T> + Send + 'static,
-) -> DfResult<T> {
+    statement: impl Future<Output = Result<T, E>> + Send + 'static,
+) -> DfResult<Result<T, E>> {
     let limit = process_limit();
     if let Some(limit) = limit
         && process_over_limit(limit).is_some()
@@ -438,42 +438,65 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static>(
         return Err(over_process_limit(anon, limit));
     }
     let running = NoteIfStopped(StatementMemory::start());
+    let unfinished = running.0.stop().clone().drop_guard();
+    let statement = stopping(Some(running.0.stop().clone()), statement);
     let statement = attached_to_future(collector, statement.in_current_span());
     let mut task = SpawnedTask::spawn(Arc::clone(&running.0).scope(statement));
-    loop {
-        tokio::select! {
-            biased;
-            (anon, limit) = passing(limit) => {
-                let excess = anon - limit;
-                let tolerance = tolerance(limit);
-                if running.0.is_outweighed(excess) {
-                    if excess < tolerance {
-                        continue;
+    let finished = async {
+        loop {
+            tokio::select! {
+                biased;
+                (anon, limit) = passing(limit) => {
+                    let excess = anon - limit;
+                    let tolerance = tolerance(limit);
+                    if running.0.is_outweighed(excess) {
+                        if excess < tolerance {
+                            continue;
+                        }
+                        return Err(over_process_limit(anon, limit));
                     }
-                    return Err(over_process_limit(anon, limit));
+                    // It may be what is growing, so it is stopped at once unless there is likely
+                    // memory to give back: a stopped statement's, or kept memory that covers the
+                    // excess. It grows on while that is given back, so it is still watched.
+                    if !stopped_lately() && !kept_covers(excess) {
+                        return Err(over_process_limit(anon, limit));
+                    }
+                    let over = tokio::select! {
+                        biased;
+                        anon = process_limit_exceeded(anon + tolerance / GROWTH_DIVISOR) => Some(anon),
+                        over = still_over_after_making_room(limit) => over,
+                        joined = &mut task => return finished(&running.0, joined),
+                    };
+                    // A larger statement may have grown meanwhile, and be the one to stop.
+                    if let Some(anon) = over
+                        && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit))
+                    {
+                        return Err(over_process_limit(anon, limit));
+                    }
                 }
-                // It may be what is growing, so it is stopped at once unless there is likely
-                // memory to give back: a stopped statement's, or kept memory that covers the
-                // excess. It grows on while that is given back, so it is still watched.
-                if !stopped_lately() && !kept_covers(excess) {
-                    return Err(over_process_limit(anon, limit));
-                }
-                let over = tokio::select! {
-                    biased;
-                    anon = process_limit_exceeded(anon + tolerance / GROWTH_DIVISOR) => Some(anon),
-                    over = still_over_after_making_room(limit) => over,
-                    joined = &mut task => return finished(&running.0, joined),
-                };
-                // A larger statement may have grown meanwhile, and be the one to stop.
-                if let Some(anon) = over
-                    && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit))
-                {
-                    return Err(over_process_limit(anon, limit));
-                }
+                joined = &mut task => return finished(&running.0, joined),
             }
-            joined = &mut task => return finished(&running.0, joined),
         }
     }
+    .await;
+    // A failure or a panic leaves the stop cancelled: what the statement started has no one left
+    // to answer.
+    if matches!(finished, Ok(Ok(_))) {
+        unfinished.disarm();
+    }
+    finished
+}
+
+/// Run part of a statement (its planning, or a mutation's predicate resolve) on a task of its own.
+/// A `SpawnedTask` aborts the task when dropped, so a refusal or a cancel stops the file opens it
+/// is making instead of leaving them to run on, detached. The task carries the query's collector,
+/// as the prune counts the superfiles it weighed into it, and the statement's stop, which the scan
+/// opens it starts take with them.
+pub(crate) fn spawn_for_statement<T: Send + 'static>(
+    op_stats: Option<Arc<OpStatsCollector>>,
+    work: impl Future<Output = T> + Send + 'static,
+) -> SpawnedTask<T> {
+    SpawnedTask::spawn(stopping(current_stop(), attached_to_future(op_stats, work)))
 }
 
 /// The result of a statement whose task ended.
@@ -513,27 +536,11 @@ async fn still_over_after_waiting(limit: u64) -> Option<u64> {
     }
 }
 
-/// [`make_room`] off the runtime's workers, as returning gigabytes to the OS takes a while, and
-/// for one statement at a time. Returns the process's memory if it is still over `limit`.
+/// [`make_room`] through the hand-back every statement over the limit shares (see
+/// `memory::resident`): one at a time, off the runtime's workers, as returning gigabytes to the OS
+/// takes a while. Returns the process's memory if it is still over `limit`.
 async fn still_over_after_making_room(limit: u64) -> Option<u64> {
-    let mut last_futile = LAST_FUTILE_ROOM.lock().await;
-    // Another statement may have made the room while this one waited for the lock.
-    let over = process_over_limit(limit)?;
-    if last_futile.is_some_and(|(started, ended)| {
-        ended.elapsed() < FUTILE_ROOM_BACKOFF && !let_go_since(started)
-    }) {
-        return Some(over);
-    }
-    // The lock goes with the work, which runs on if this statement is dropped: two at once would
-    // each let go of what is kept for the same excess.
-    spawn_blocking(move || {
-        let started = Instant::now();
-        let over = make_room(limit);
-        *last_futile = over.map(|_| (started, Instant::now()));
-        over
-    })
-    .await
-    .unwrap_or(Some(over))
+    process_over_limit_after_hand_back(limit, move || make_room(limit)).await
 }
 
 /// Bring the process back under `limit` by giving back memory no statement uses: first what is
@@ -541,12 +548,12 @@ async fn still_over_after_making_room(limit: u64) -> Option<u64> {
 /// between queries, least recently used first, if it can cover the rest. Returns the process's
 /// memory if it is still over.
 fn make_room(limit: u64) -> Option<u64> {
-    purge_allocator();
+    hand_back_freed();
     let anon = process_over_limit(limit)?;
     if !release_kept(anon - limit, limit / ROOM_DIVISOR) {
         return Some(anon);
     }
-    purge_allocator();
+    hand_back_freed();
     process_over_limit(limit)
 }
 
@@ -3108,7 +3115,11 @@ mod tests {
     use arrow_schema::Field;
     use async_trait::async_trait;
     use bytes::Bytes;
-    use datafusion::prelude::{col, lit};
+    use datafusion::{
+        execution::memory_pool::MemoryConsumer,
+        prelude::{col, lit},
+    };
+    use futures::future::pending;
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory, path::Path as ObjPath};
     use parquet::{
         arrow::{ArrowSchemaConverter, ArrowWriter},
@@ -3121,6 +3132,7 @@ mod tests {
     };
     use rayon::ThreadPoolBuilder;
     use tempfile::TempDir;
+    use tokio::sync::oneshot;
 
     use super::*;
     use crate::{
@@ -5519,5 +5531,74 @@ mod tests {
 
         let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(rows, 0);
+    }
+
+    /// A statement runs with a stop of its own. Dropped before it finishes (a cancel) or failed,
+    /// it cancels the stop, so the statistics work it started ends at its next group; one that
+    /// succeeds leaves it down.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_or_failed_statement_cancels_its_stop_and_a_finished_one_does_not() {
+        let (sent, seen) = oneshot::channel();
+        let running = tokio::spawn(run_within_process_limit(None, async move {
+            let _ = sent.send(current_stop());
+            pending::<Result<(), ()>>().await
+        }));
+        let parked = seen
+            .await
+            .expect("the statement started")
+            .expect("a statement runs with a stop");
+        assert!(!parked.is_cancelled(), "running, not stopped");
+        running.abort();
+        assert!(
+            running.await.expect_err("dropped").is_cancelled(),
+            "the statement was dropped before it finished"
+        );
+        assert!(
+            parked.is_cancelled(),
+            "a dropped statement cancels its stop"
+        );
+
+        for (succeeds, stopped, says) in [
+            (true, false, "a statement that succeeds stops nothing"),
+            (false, true, "a failed statement cancels its stop"),
+        ] {
+            let (sent, seen) = oneshot::channel();
+            let ran = run_within_process_limit(None, async move {
+                let _ = sent.send(current_stop());
+                if succeeds { Ok(()) } else { Err(()) }
+            })
+            .await
+            .expect("the statement runs");
+            assert_eq!(ran.is_ok(), succeeds, "the statement's own result");
+            let stop = seen
+                .await
+                .expect("the statement ran")
+                .expect("a statement runs with a stop");
+            assert_eq!(stop.is_cancelled(), stopped, "{says}");
+        }
+    }
+
+    /// The stop a statement's memory pool reads is the statement's own: once it fails, the work it
+    /// started is refused more memory, as once it is refused or dropped. One that succeeds leaves
+    /// its pool open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_statement_refuses_its_work_more_memory() {
+        for (succeeds, refused) in [(true, false), (false, true)] {
+            let (sent, seen) = oneshot::channel();
+            let ran = run_within_process_limit(None, async move {
+                let _ = sent.send(metered(Arc::new(TaskContext::default())));
+                if succeeds { Ok(()) } else { Err(()) }
+            })
+            .await
+            .expect("the statement runs");
+            assert_eq!(ran.is_ok(), succeeds, "the statement's own result");
+            let task_ctx = seen.await.expect("the statement ran");
+            let reservation = MemoryConsumer::new("sort").register(task_ctx.memory_pool());
+            assert_eq!(
+                reservation.try_grow(1).is_err(),
+                refused,
+                "succeeds: {succeeds}"
+            );
+        }
     }
 }

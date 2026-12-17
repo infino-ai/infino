@@ -20,7 +20,7 @@ use std::{
 
 use arrow_array::RecordBatch;
 use datafusion::{
-    error::{DataFusionError, Result as DfResult},
+    error::Result as DfResult,
     execution::{
         TaskContext,
         memory_pool::{MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation},
@@ -28,12 +28,13 @@ use datafusion::{
     physical_plan::SendableRecordBatchStream,
 };
 use futures::TryStreamExt;
+use tokio_util::sync::CancellationToken;
 
-use super::resident::{statement_stopped, stopped_memory_let_go};
+use super::{
+    resident::{statement_stopped, stopped_memory_let_go},
+    stop::Stopped,
+};
 use crate::runtime_metrics::ingest::visible_array_bytes;
-
-/// What a stopped statement's work ends with. Its caller already has the refusal or the cancel.
-const STOPPED: &str = "the statement was stopped";
 
 /// The statements that run, or were stopped and still hold memory.
 static STATEMENTS: Mutex<Vec<Weak<StatementMemory>>> = Mutex::new(Vec::new());
@@ -53,7 +54,9 @@ pub(crate) struct StatementMemory {
     /// on its way back.
     held_at_stop: AtomicUsize,
     finished: AtomicBool,
-    stopped: AtomicBool,
+    /// The statement's stop (see `memory::stop`): its work is refused more memory once it is
+    /// cancelled.
+    stop: CancellationToken,
 }
 
 impl StatementMemory {
@@ -71,6 +74,11 @@ impl StatementMemory {
         CURRENT.scope(self, work)
     }
 
+    /// The statement's stop, which its caller cancels unless the statement succeeds.
+    pub(crate) fn stop(&self) -> &CancellationToken {
+        &self.stop
+    }
+
     /// The statement ran to its end, so it leaves nothing behind to give back.
     pub(crate) fn finish(&self) {
         self.finished.store(true, Ordering::Relaxed);
@@ -83,15 +91,14 @@ impl StatementMemory {
         }
         self.held_at_stop
             .store(self.reserved.load(Ordering::Relaxed), Ordering::Relaxed);
-        self.stopped.store(true, Ordering::Relaxed);
         statement_stopped();
     }
 
     /// An error once the statement is stopped. Aborting its tasks ends each only where it next
     /// waits, and one sorting ready batches can take in a gigabyte before it does.
     fn still_runs(&self) -> DfResult<()> {
-        if self.stopped.load(Ordering::Relaxed) {
-            return Err(DataFusionError::ResourcesExhausted(STOPPED.to_owned()));
+        if self.stop.is_cancelled() {
+            return Err(Stopped.into());
         }
         Ok(())
     }
@@ -293,7 +300,7 @@ mod tests {
         });
         let reservation = MemoryConsumer::new("sort").register(&pool);
         reservation.try_grow(HELD).expect("running");
-        statement.stop_unless_finished();
+        statement.stop().cancel();
         assert!(reservation.try_grow(HELD).is_err());
         assert_eq!(pool.reserved(), HELD, "what it was refused is not reserved");
     }
@@ -310,7 +317,7 @@ mod tests {
             move |at| {
                 made.fetch_add(1, Ordering::Relaxed);
                 if at == STOPPED_AT {
-                    statement.stop_unless_finished();
+                    statement.stop().cancel();
                 }
                 Ok(batch.clone())
             }

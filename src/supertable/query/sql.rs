@@ -1435,7 +1435,8 @@ impl SupertableReader {
         let id_column = self.options().id_column.clone();
 
         // Runs on this runtime's 16 MiB workers, as every statement does: predicate planning depth
-        // must not hang on a caller's stack.
+        // must not hang on a caller's stack. The statement's task carries this op's collector for
+        // the prune's counts and the statement's stop for the scan opens it starts.
         let drive = async move {
             let df = ctx
                 .table(TABLE_NAME)
