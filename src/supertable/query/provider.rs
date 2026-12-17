@@ -785,8 +785,8 @@ fn pushdown_rows(n_docs: u64) -> u64 {
 /// count passes (nothing to judge by).
 const LIKE_WALK_MIN_BYTES_PER_TERM: u64 = 128;
 
-/// Gate for a word pattern or a fuzzy word the index would answer by walking every term of a
-/// column's dictionaries: it is answered from the index only while the column's files hold at
+/// Gate for a word pattern, a fuzzy word or a `lower(col) LIKE '%word%'` the index would answer
+/// by walking every term of a column's dictionaries: it is answered from the index only while the column's files hold at
 /// least this many tokens per distinct term, summed over the table, as the manifest counts
 /// them; past that it stays a row filter. [`LIKE_WALK_MIN_BYTES_PER_TERM`] in tokens, which the
 /// manifest counts where it does not count bytes: log text runs about 7 bytes a token (7.0 to
@@ -1505,7 +1505,7 @@ impl SupertableProvider {
     /// [`supports_filters_pushdown`](TableProvider::supports_filters_pushdown),
     /// [`scan`](TableProvider::scan) and the covered-aggregate rewrite
     /// share, so what DataFusion is told is exact is what the scan answers
-    /// exactly. A word pattern or fuzzy word whose walk visits every term
+    /// exactly. A word pattern, fuzzy word or `lower(col) LIKE '%word%'` whose walk visits every term
     /// of the dictionaries is not exact, and stays a row filter, over a
     /// column where that walk does not pay (see
     /// [`Self::dictionary_walk_pays`]). It reads the expression, the table options and, for a
@@ -1860,8 +1860,9 @@ impl SupertableProvider {
     /// selected row is on, which a pattern matching in every page leaves none of. In front of
     /// the scan that read is a round trip it waits for, and its selection, spread over every
     /// page, decodes slower than the column whole. Checked over the decoded rows, as without the
-    /// index, the conjunct costs the scan nothing it does not already read. An `ILIKE` keeps
-    /// the dictionary: its walk is the one a rare word's scan is spared most by.
+    /// index, the conjunct costs the scan nothing it does not already read. An `ILIKE` or
+    /// `lower(col) LIKE` keeps the dictionary: its walk is the one a rare word's scan is spared
+    /// most by.
     ///
     /// A conjunct is exact only beside others (a `NOT` beside the positive conjunct it
     /// subtracts from, a `keyword` equality beside a text one, a range beside any text
@@ -2365,8 +2366,8 @@ impl SupertableProvider {
             return Ok((Selected::rows(verified), work));
         }
         // Each column's distinct needles of each kind, in first-seen order: those that must be an
-        // indexed term (`text_match`, first), those an indexed term must contain (`ILIKE`), and the
-        // word patterns an indexed term must match (`regexp_like`).
+        // indexed term (`text_match`, first), those an indexed term must contain (`ILIKE`,
+        // `lower(col) LIKE`), and the word patterns an indexed term must match (`regexp_like`).
         let mut by_column: BTreeMap<(LeafKind, &str), Vec<&str>> = BTreeMap::new();
         for leaf in check.filter.leaves() {
             let needles = by_column
@@ -2400,11 +2401,20 @@ impl SupertableProvider {
                         )
                         .await
                 }
-                Some(file_column) if kind == LeafKind::Contains => {
-                    // The `ILIKE` walk reads its own copy; the shared one is not held through it.
+                Some(file_column)
+                    if matches!(kind, LeafKind::Contains | LeafKind::LowerContains) =>
+                {
+                    // This walk reads its own copy; the shared one is not held through it.
                     dict.give_back();
                     reader
-                        .contains_rows(file_column, &needles, Some(pool), Some(budget), space)
+                        .contains_rows(
+                            file_column,
+                            &needles,
+                            kind == LeafKind::Contains,
+                            Some(pool),
+                            Some(budget),
+                            space,
+                        )
                         .await
                 }
                 Some(file_column) if kind == LeafKind::Fuzzy => {
@@ -2456,15 +2466,24 @@ impl SupertableProvider {
             };
             let (rows, column_work) = match read {
                 Ok(read) => read,
-                // A whole-term column this superfile holds no postings of
+                // A column this superfile holds no postings of
                 // the column's analyzer for (it was written before the
                 // column's index, or under another analyzer): every live
                 // row is doubtful, so each is checked against its text
                 // below.
-                Err(e) if whole && holds_no_postings(&e) => (
+                Err(e) if holds_no_postings(&e) => (
                     vec![every_live_row_doubtful(reader, tombstones); needles.len()],
                     MatchWork::default(),
                 ),
+                // The text check streams, so a budget too small for the walk still answers.
+                Err(ReadError::Fts(e))
+                    if kind == LeafKind::LowerContains && e.over_budget().is_some() =>
+                {
+                    (
+                        vec![every_live_row_doubtful(reader, tombstones); needles.len()],
+                        MatchWork::default(),
+                    )
+                }
                 Err(e) => return Err(QueryError::from(e).into()),
             };
             // One result per needle, or the zip below would pair needles
@@ -2657,10 +2676,12 @@ impl SupertableProvider {
         }
         rows.doubtful -= tombstones;
         // The doubtful documents become rows to be checked: through the pages of the doc-id map
-        // they fall in, in blob ids. They are few, a share of the map no larger than theirs.
+        // they fall in, in blob ids.
         let doubtful = match space {
             SetSpace::Rows => rows.doubtful,
             SetSpace::BlobIds if rows.doubtful.is_empty() => RoaringBitmap::new(),
+            // Every row, whichever way they are numbered.
+            SetSpace::BlobIds if rows.doubtful.len() == reader.n_docs() => rows.doubtful,
             SetSpace::BlobIds => {
                 let ids = Admitted::BlobIds(Arc::new(rows.doubtful));
                 let rows = reader.admitted_rows(&ids).await.map_err(QueryError::from)?;
@@ -5058,12 +5079,12 @@ struct DecodedConjuncts {
     read: Vec<usize>,
 }
 
-/// Whether answering `leaf` walks every term of its column's dictionaries: a word pattern no word
-/// prefix narrows, and a fuzzy word.
+/// Whether `leaf` is exact only where walking every term of its column's dictionaries pays: a
+/// word pattern no word prefix narrows, a fuzzy word, and a `lower(column) LIKE '%needle%'`.
 fn walks_every_term_of(leaf: &ExactContains) -> bool {
     match leaf.kind {
         LeafKind::Words => walks_every_term(&leaf.needle),
-        LeafKind::Fuzzy => true,
+        LeafKind::Fuzzy | LeafKind::LowerContains => true,
         _ => false,
     }
 }
@@ -5499,8 +5520,8 @@ impl TableProvider for SupertableProvider {
     }
 
     /// Report a filter the term dictionary answers exactly
-    /// ([`Self::exact_filter`]: `col ILIKE '%word%'` on a `standard` FTS
-    /// column) as `Exact`, and every other as `Inexact`.
+    /// ([`Self::exact_filter`]: `col ILIKE '%word%'` or `lower(col) LIKE
+    /// '%word%'` on a `standard` FTS column) as `Exact`, and every other as `Inexact`.
     ///
     /// An `Inexact` filter is handed to [`scan`] (for the superfile skip
     /// and the index bound) **and** kept in a `FilterExec` above it, so
@@ -7550,29 +7571,7 @@ fn value_set_term_leaf<'a>(
     for text in texts {
         per_value.insert(unique_tokens(tok, [text])?);
     }
-    if per_value.is_empty() {
-        return None;
-    }
-    if per_value.iter().all(|terms| terms.len() == 1) {
-        let terms: BTreeSet<String> = per_value.into_iter().flatten().collect();
-        return Some(PruneLeaf::TermPresence {
-            column: column.to_owned(),
-            terms: terms.into_iter().collect(),
-            mode: BoolMode::Or,
-        });
-    }
-    PruneLeaf::any_of(
-        per_value
-            .into_iter()
-            .map(|terms| {
-                vec![PruneLeaf::TermPresence {
-                    column: column.to_owned(),
-                    terms,
-                    mode: BoolMode::And,
-                }]
-            })
-            .collect(),
-    )
+    PruneLeaf::any_term_set(column, per_value)
 }
 
 /// Flatten a same-column `OR` of equalities into `(column, values)` — e.g.
@@ -8056,7 +8055,7 @@ pub(crate) mod tests {
         },
         physical_expr_adapter::PhysicalExprAdapterFactory,
         physical_plan::{collect, execute_stream},
-        prelude::{Expr, SessionContext, cast, col, lit},
+        prelude::{Expr, SessionContext, cast, col, lit, lower},
         scalar::ScalarValue,
     };
     use futures::StreamExt;
@@ -9514,6 +9513,49 @@ pub(crate) mod tests {
             3,
             "an open-edged LIKE token left to the scan prunes nothing"
         );
+    }
+
+    #[test]
+    fn superfile_prune_reads_a_lowercased_column_like_the_column() {
+        let (provider, rt) = provider_over_mango_superfiles();
+        let lowered = || lower(col("title"));
+        for filter in [
+            lowered().eq(lit("mango")),
+            lit("mango").eq(lowered()),
+            lowered().like(lit("% mango %")),
+            lowered().in_list(vec![lit("mango"), lit("zzq")], false),
+            lowered().eq(lit("mango")).or(lowered().eq(lit("zzq"))),
+        ] {
+            assert_eq!(
+                rt.block_on(provider.surviving_superfile_count(from_ref(&filter))),
+                1,
+                "{filter}"
+            );
+        }
+        for filter in [
+            lowered().not_eq(lit("mango")),
+            lowered().in_list(vec![lit("mango")], true),
+            // No token the index could require.
+            lowered().eq(lit("")),
+            lowered().in_list(vec![lit("mango"), lit("")], false),
+            lower(col("category")).eq(lit("lang")),
+        ] {
+            assert_eq!(
+                rt.block_on(provider.surviving_superfile_count(from_ref(&filter))),
+                3,
+                "{filter}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lowercased_like_is_exact_only_where_the_walk_pays() {
+        let (provider, _rt) = provider_over_mango_superfiles();
+        let fts_cols = HashSet::from(["title"]);
+        let filter = lower(col("title")).like(lit("%mango%"));
+        assert!(provider.exact_filter(&filter, &fts_cols).is_some());
+        provider.dictionary_walks.insert("title".to_owned(), false);
+        assert!(provider.exact_filter(&filter, &fts_cols).is_none());
     }
 
     #[test]

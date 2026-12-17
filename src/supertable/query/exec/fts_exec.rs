@@ -650,7 +650,7 @@ mod tests {
 
     use arrow_array::{Array, Float32Array, Int64Array, LargeStringArray, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
-    use datafusion::prelude::{col, lit, lower};
+    use datafusion::prelude::{col, lit, upper};
     use rayon::ThreadPoolBuilder;
     use tempfile::TempDir;
     use tokio::task::spawn_blocking;
@@ -1663,7 +1663,7 @@ mod tests {
                 "OR with a side that bounds nothing, AND word",
                 col("tag")
                     .eq(lit("rare"))
-                    .or(lower(col("tag")).eq(lit("y")))
+                    .or(upper(col("tag")).eq(lit("Y")))
                     .and(col("u").eq(lit("x"))),
                 &[1, 2],
             ),
@@ -2130,7 +2130,7 @@ mod tests {
             "the search's term was looked up while its `WHERE` resolved"
         );
         assert!(!got.is_empty(), "the search finds rows");
-        assert_eq!(got, hits(&reader, "lower(tag) = 'tagx'"));
+        assert_eq!(got, hits(&reader, "upper(tag) = 'TAGX'"));
     }
 
     fn body_tag_schema() -> Arc<Schema> {

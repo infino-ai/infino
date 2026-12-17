@@ -27,7 +27,7 @@
 //! path.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     num::NonZeroUsize,
     ops::Range,
     ptr,
@@ -108,6 +108,33 @@ impl PruneLeaf {
         }
         branches.sort_by_key(|branch| branch.iter().any(PruneLeaf::reads_term_index));
         Some(PruneLeaf::AnyOf(branches))
+    }
+
+    /// The superfiles that hold every term of some set in `term_sets`, one set per value. Sets of
+    /// one term each make a single `OR` leaf: one index lookup, not one per value. `None` without
+    /// a set, or when one has no term.
+    pub(crate) fn any_term_set(
+        column: &str,
+        term_sets: BTreeSet<Vec<String>>,
+    ) -> Option<PruneLeaf> {
+        let presence = |terms, mode| PruneLeaf::TermPresence {
+            column: column.to_owned(),
+            terms,
+            mode,
+        };
+        if !term_sets.is_empty() && term_sets.iter().all(|terms| terms.len() == 1) {
+            let terms = term_sets.into_iter().flatten().collect();
+            return Some(presence(terms, BoolMode::Or));
+        }
+        if term_sets.iter().any(Vec::is_empty) {
+            return None;
+        }
+        PruneLeaf::any_of(
+            term_sets
+                .into_iter()
+                .map(|terms| vec![presence(terms, BoolMode::And)])
+                .collect(),
+        )
     }
 
     /// Whether evaluating this leaf may read the table's term index.

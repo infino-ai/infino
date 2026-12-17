@@ -3450,14 +3450,16 @@ impl SuperfileReader {
     }
 
     /// For each of `needles`, the rows of `column` an `ILIKE '%needle%'`
-    /// matches, decided from the dictionary and postings in one walk but
-    /// for the rows it marks doubtful; every needle meets the exact rule.
+    /// matches (a `lower(column) LIKE '%needle%'` without `fold`), decided
+    /// from the dictionary and postings in one walk but for the rows it
+    /// marks doubtful; every needle meets the exact rule.
     /// What it holds meanwhile is charged to `budget`. Delegates to
     /// [`FtsReader::contains_rows`].
     pub(crate) async fn contains_rows(
         &self,
         column: &str,
         needles: &[&str],
+        fold: bool,
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
         space: SetSpace,
@@ -3466,7 +3468,7 @@ impl SuperfileReader {
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts
-            .contains_rows(column, needles, pool, budget, space)
+            .contains_rows(column, needles, fold, pool, budget, space)
             .await?)
     }
 

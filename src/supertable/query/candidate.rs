@@ -57,6 +57,11 @@
 //! with non-ASCII characters are not bounded under `ILIKE`. `NOT LIKE`
 //! stays `Unbounded`.
 //!
+//! `lower(col)` with `=`, `IN`, `LIKE` or `ILIKE` is bounded like the bare
+//! column when `col` is plain `standard`, whose terms are already lowercase.
+//! Only ASCII tokens are required: a final `Σ` lowercases by its position, so
+//! the literal may not spell a non-ASCII word as the index does.
+//!
 //! ## The exact shape
 //!
 //! One `LIKE` shape skips pass 2 entirely: `col ILIKE '%word%'` on a
@@ -91,6 +96,10 @@
 //! gaps), a literal with a separator in it (a phrase), a non-ASCII literal,
 //! and a column with a stopword set or stemmer.
 //!
+//! `lower(col) LIKE '%word%'` is exact on a `standard` column for the same
+//! reason, with one difference: `ſ` lowercases to itself, so its walk does not
+//! fold it to `s`.
+//!
 //! An equality or an `IN` list on a `keyword` column is exact too (see
 //! [`exact_keyword_equality`]): that analyzer indexes each whole value as
 //! one term, so the term's postings are exactly the rows equal to it.
@@ -104,13 +113,14 @@
 //! NULL` is unknown, `NOT false` is true).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     mem,
     sync::Arc,
 };
 
 use arrow_schema::{DataType, TimeUnit};
 use datafusion::{
+    common::Column,
     logical_expr::{
         Expr, Operator,
         expr::{Between, InList, Like},
@@ -275,6 +285,9 @@ impl RankScope {
 /// gates. Bounds the verified path only: the exact shape
 /// ([`exact_contains`]) has no scan to fall back to and takes every term.
 pub(crate) const LIKE_MAX_TERMS: usize = 1024;
+
+/// SQL's `lower(text)`.
+const LOWER_UDF: &str = "lower";
 
 /// `LIKE` wildcard matching any run of characters, including none.
 const LIKE_ANY: char = '%';
@@ -1662,36 +1675,61 @@ fn integer_literal(value: &ScalarValue) -> Option<i128> {
     }
 }
 
-/// Lower `col = 'literal'` (either operand order) on an FTS column.
+/// Lower `col = 'literal'` (either operand order) on an FTS column or
+/// `lower()` of one.
 fn eq_leaf(
     left: &Expr,
     right: &Expr,
     cols: &IndexedColumns<'_, '_>,
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
 ) -> CandidatePlan {
-    let (column, value) = match (left, right) {
-        (Expr::Column(c), Expr::Literal(v, _)) => (&c.name, v),
-        (Expr::Literal(v, _), Expr::Column(c)) => (&c.name, v),
+    let (text, value) = match (left, right) {
+        (Expr::Literal(v, _), text) | (text, Expr::Literal(v, _)) => (text, v),
         _ => return CandidatePlan::Unbounded,
     };
-    terms_all(column, value, cols, resolve)
+    equals_leaf(text, value, cols, resolve)
 }
 
-/// Lower `col IN ('a', 'b', …)` on an FTS column to an OR of term-ANDs.
+/// Lower `text = value` for a `text` that is an FTS column or `lower()` of one.
+fn equals_leaf(
+    text: &Expr,
+    value: &ScalarValue,
+    cols: &IndexedColumns<'_, '_>,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> CandidatePlan {
+    match text {
+        Expr::Column(c) => terms_all(&c.name, value, cols, resolve),
+        _ => match lowercased_column(text) {
+            Some(c) => lowercased_terms_all(&c.name, value, cols, resolve),
+            None => CandidatePlan::Unbounded,
+        },
+    }
+}
+
+/// The column of a `lower(column)` call.
+fn lowercased_column(expr: &Expr) -> Option<&Column> {
+    match expr {
+        Expr::ScalarFunction(call) if call.func.name() == LOWER_UDF => match call.args.as_slice() {
+            [Expr::Column(column)] => Some(column),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Lower `col IN ('a', 'b', …)` on an FTS column, or `lower()` of one, to an
+/// OR of term-ANDs.
 fn in_list_leaf(
     il: &InList,
     cols: &IndexedColumns<'_, '_>,
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
 ) -> CandidatePlan {
-    let Expr::Column(c) = il.expr.as_ref() else {
-        return CandidatePlan::Unbounded;
-    };
     let mut branches = Vec::with_capacity(il.list.len());
     for item in &il.list {
         let Expr::Literal(v, _) = item else {
             return CandidatePlan::Unbounded;
         };
-        branches.push(terms_all(&c.name, v, cols, resolve));
+        branches.push(equals_leaf(&il.expr, v, cols, resolve));
     }
     or_combine(branches)
 }
@@ -1718,11 +1756,12 @@ fn like_leaf(
         tok,
         pattern,
         fold,
+        lowercased,
     } = parts;
     let tokens: Vec<LikeToken> = pattern
         .fragments
         .iter()
-        .flat_map(|fragment| fragment.tokens(tok.as_ref(), fold))
+        .flat_map(|fragment| fragment.tokens(tok.as_ref(), fold || lowercased))
         .collect();
     if tokens.is_empty() {
         return CandidatePlan::Unbounded;
@@ -1760,6 +1799,8 @@ struct LikeParts<'a> {
     /// every match — this carries that to the token rules and the
     /// expansion.
     fold: bool,
+    /// The text matched is `lower(column)`, not the column's own.
+    lowercased: bool,
 }
 
 /// Parse `like` for the index, or `None` for a leaf it cannot bound:
@@ -1777,15 +1818,19 @@ fn like_parts<'a>(
     if like.negated || like.escape_char.is_some_and(|c| c != LIKE_ESCAPE) {
         return None;
     }
-    let (Expr::Column(c), Expr::Literal(v, _)) = (like.expr.as_ref(), like.pattern.as_ref()) else {
+    let Expr::Literal(v, _) = like.pattern.as_ref() else {
         return None;
+    };
+    let (c, lowercased) = match like.expr.as_ref() {
+        Expr::Column(c) => (c, false),
+        text => (lowercased_column(text)?, true),
     };
     if !fts_cols.contains(c.name.as_str()) {
         return None;
     }
     let pattern = like_fragments(scalar_str(v)?)?;
     let tok = resolve(&c.name)?;
-    if !like_bounded_by(tok.as_ref()) {
+    if !like_bounded_by(tok.as_ref()) || (lowercased && !is_plain_standard(tok.as_ref())) {
         return None;
     }
     Some(LikeParts {
@@ -1793,6 +1838,7 @@ fn like_parts<'a>(
         tok,
         pattern,
         fold: like.case_insensitive,
+        lowercased,
     })
 }
 
@@ -1822,6 +1868,9 @@ pub(crate) enum LeafKind {
     Term,
     /// Every term containing `needle` (`ILIKE '%needle%'`).
     Contains,
+    /// Every term containing `needle`, as `lower()` spells it
+    /// (`lower(column) LIKE '%needle%'`).
+    LowerContains,
     /// Every term the word pattern `needle` matches, in its canonical spelling
     /// (`regexp_like(lower(column), pattern)`, see [`WordPattern`]).
     Words,
@@ -1854,8 +1903,9 @@ pub(crate) struct ExactText {
 /// verified filter.
 ///
 /// Exact only when all of these hold:
-///  - `ILIKE`, not `NOT ILIKE` or case-sensitive `LIKE`;
-///  - a bare FTS column indexed by `standard` or `split_by_non_alpha`;
+///  - `ILIKE` on a bare FTS column indexed by `standard` or
+///    `split_by_non_alpha`, or `LIKE` on `lower()` of a `standard` one with no
+///    capital in the pattern; never negated;
 ///  - the pattern is `%f%` with one literal `f` and no `_`;
 ///  - `f` is ASCII and tokenizes to exactly one token, `f` lowercased.
 ///
@@ -1871,12 +1921,17 @@ pub(crate) fn exact_contains(
         return None;
     };
     let parts = like_parts(like, fts_cols, resolve)?;
-    if !parts.fold || parts.pattern.any_one {
+    // Exact for `column ILIKE` and `lower(column) LIKE`, the two folds the walk knows.
+    if parts.fold == parts.lowercased || parts.pattern.any_one {
         return None;
     }
     let [fragment] = parts.pattern.fragments.as_slice() else {
         return None;
     };
+    // `lower()` leaves no ASCII capital for a case-sensitive pattern to match.
+    if parts.lowercased && fragment.text.contains(|c: char| c.is_ascii_uppercase()) {
+        return None;
+    }
     if fragment.at_start || fragment.at_end || !fragment.text.is_ascii() {
         return None;
     }
@@ -1886,7 +1941,10 @@ pub(crate) fn exact_contains(
     one_token.then(|| ExactContains {
         column: parts.column.to_owned(),
         needle,
-        kind: LeafKind::Contains,
+        kind: match parts.lowercased {
+            true => LeafKind::LowerContains,
+            false => LeafKind::Contains,
+        },
     })
 }
 
@@ -1931,7 +1989,8 @@ fn exact_word_pattern(
     let Expr::Literal(pattern, _) = pattern else {
         return None;
     };
-    if lower.func.name() != "lower" || resolve(&column.name)?.name() != SPLIT_BY_NON_ALPHA_TOKENIZER
+    if lower.func.name() != LOWER_UDF
+        || resolve(&column.name)?.name() != SPLIT_BY_NON_ALPHA_TOKENIZER
     {
         return None;
     }
@@ -2473,8 +2532,8 @@ impl Fragment {
     /// is a hard separator (the token began after it); the last token
     /// likewise on the right. Any other edge may continue into the text a
     /// wildcard stands for. Tokens the analyzer cannot bound soundly are
-    /// dropped — a dropped constraint keeps a superset. `fold` is the
-    /// `ILIKE` flag.
+    /// dropped: a dropped constraint keeps a superset. `fold` keeps only
+    /// ASCII tokens, for `ILIKE` and for `lower()` (see `admits`).
     ///
     /// A fragment word longer than [`MAX_TOKEN_CHARS`] comes back cut into
     /// pieces, and the edges between two pieces are not word boundaries: a
@@ -2609,7 +2668,7 @@ fn hard_separator(c: char) -> bool {
 }
 
 /// Whether the index can soundly require `token` of a matching row;
-/// `fold` is the `ILIKE` flag.
+/// `fold` is set for `ILIKE` and `lower()`.
 fn admits(token: LikeToken, fold: bool) -> Option<LikeToken> {
     // Under `ILIKE`, Arrow folds case with Unicode simple case folding
     // (through a regex whenever the column or the pattern is not pure
@@ -2656,6 +2715,32 @@ fn terms_all(
         field: (cols.field_id)(column),
         tokens,
     }
+}
+
+/// Build a `TermsAll` leaf for `lower(column) = value` on a plain `standard`
+/// column, whose terms are already lowercase. Only the ASCII tokens are
+/// required: a word-final `Σ` lowercases by what surrounds it, so the value's
+/// spelling of a non-ASCII word may not be the indexed one.
+fn lowercased_terms_all(
+    column: &str,
+    value: &ScalarValue,
+    cols: &IndexedColumns<'_, '_>,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> CandidatePlan {
+    if !cols.fts.contains(column) {
+        return CandidatePlan::Unbounded;
+    }
+    if !resolve(column).is_some_and(|tok| is_plain_standard(tok.as_ref())) {
+        return CandidatePlan::Unbounded;
+    }
+    let mut plan = terms_all(column, value, cols, resolve);
+    if let CandidatePlan::TermsAll { tokens, .. } = &mut plan {
+        tokens.retain(|token| token.is_ascii());
+        if tokens.is_empty() {
+            return CandidatePlan::Unbounded;
+        }
+    }
+    plan
 }
 
 /// Extract a UTF-8 string from a scalar literal, if it is one.
@@ -2733,7 +2818,8 @@ fn collapse(mut flat: Vec<CandidatePlan>, is_and: bool) -> CandidatePlan {
     }
 }
 
-/// Manifest prune leaves for the `LIKE` predicates in `filters`: the same
+/// Manifest prune leaves for the `LIKE` predicates in `filters`, and the
+/// equalities and `IN` lists on `lower(column)`: the same
 /// lowering as the candidate plan, reduced to what a superfile summary can
 /// answer — a term bloom for complete tokens and a lex-range check for a
 /// prefix token. Descends `AND` and aliases; anything else contributes
@@ -2750,7 +2836,7 @@ pub(crate) fn like_prune_leaves(
     out
 }
 
-/// Walk one filter expression for `LIKE` nodes, lowering each to its
+/// Walk one filter expression for those nodes, lowering each to its
 /// prune leaves.
 fn collect_like_leaves(
     expr: &Expr,
@@ -2758,6 +2844,12 @@ fn collect_like_leaves(
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
     out: &mut Vec<PruneLeaf>,
 ) {
+    // Prune leaves name columns only, so no field id is needed.
+    let cols = IndexedColumns {
+        fts: fts_cols,
+        range: &RangeColumns::new(),
+        field_id: &|_| None,
+    };
     match expr {
         Expr::Alias(a) => collect_like_leaves(&a.expr, fts_cols, resolve, out),
         Expr::BinaryExpr(be) if be.op == Operator::And => {
@@ -2765,14 +2857,41 @@ fn collect_like_leaves(
             collect_like_leaves(&be.right, fts_cols, resolve, out);
         }
         Expr::Like(like) => {
-            // A single leaf is always one conjunctive group. Prune leaves
-            // name columns only, so no field id is needed.
-            let cols = IndexedColumns {
-                fts: fts_cols,
-                range: &RangeColumns::new(),
-                field_id: &|_| None,
-            };
+            // A single leaf is always one conjunctive group.
             like_leaf(like, &cols, resolve).append_prune_leaves(out);
+        }
+        // An equality on the bare column prunes from its own scalar leaf.
+        Expr::BinaryExpr(be)
+            if be.op == Operator::Eq
+                && [&be.left, &be.right]
+                    .iter()
+                    .any(|side| lowercased_column(side).is_some()) =>
+        {
+            eq_leaf(&be.left, &be.right, &cols, resolve).append_prune_leaves(out);
+        }
+        Expr::InList(il) if !il.negated && lowercased_column(&il.expr).is_some() => {
+            let mut term_sets = BTreeSet::new();
+            let mut name = None;
+            for item in &il.list {
+                let Expr::Literal(value, _) = item else {
+                    return;
+                };
+                // A NULL in the list matches no row.
+                if value.is_null() {
+                    continue;
+                }
+                let CandidatePlan::TermsAll {
+                    column, mut tokens, ..
+                } = equals_leaf(&il.expr, value, &cols, resolve)
+                else {
+                    return;
+                };
+                tokens.sort_unstable();
+                tokens.dedup();
+                term_sets.insert(tokens);
+                name = Some(column);
+            }
+            out.extend(name.and_then(|column| PruneLeaf::any_term_set(&column, term_sets)));
         }
         _ => {}
     }
@@ -2788,7 +2907,7 @@ mod tests {
     use bytes::Bytes;
     use datafusion::{
         logical_expr::expr::InList,
-        prelude::{cast, col, lit},
+        prelude::{cast, col, lit, lower as lowercase},
     };
     use rayon::ThreadPoolBuilder;
     use tokio::{task::yield_now, time::timeout};
@@ -3660,6 +3779,35 @@ mod tests {
             &leaves[0],
             PruneLeaf::TermPresence { terms, mode: BoolMode::And, .. }
                 if *terms == ["fox".to_owned()]
+        ));
+    }
+
+    #[test]
+    fn a_lowercased_in_list_of_single_words_is_one_index_lookup() {
+        let leaves = |values: &[&str]| {
+            let list = values.iter().map(|value| lit(*value)).collect();
+            like_prune_leaves(
+                &[lowercase(col("title")).in_list(list, false)],
+                &fts_cols(),
+                &standard_resolver,
+            )
+        };
+        assert!(matches!(
+            leaves(&["rust", "fox", "rust"]).as_slice(),
+            [PruneLeaf::TermPresence { terms, mode: BoolMode::Or, .. }]
+                if *terms == ["fox".to_owned(), "rust".to_owned()]
+        ));
+        assert!(matches!(
+            leaves(&["rust", "quick fox"]).as_slice(),
+            [PruneLeaf::AnyOf(branches)] if branches.len() == 2
+        ));
+        // A value without an ASCII word could be in any file.
+        assert!(leaves(&["rust", "!!"]).is_empty());
+        let with_null = lowercase(col("title"))
+            .in_list(vec![lit("rust"), lit(ScalarValue::LargeUtf8(None))], false);
+        assert!(matches!(
+            like_prune_leaves(&[with_null], &fts_cols(), &standard_resolver).as_slice(),
+            [PruneLeaf::TermPresence { terms, .. }] if *terms == ["rust".to_owned()]
         ));
     }
 

@@ -112,7 +112,9 @@ left to the scan. `ILIKE` is bounded the same way for ASCII tokens,
 comparing dictionary terms with the two non-ASCII characters Unicode
 case folding places in an ASCII letter's class (the long s `ſ` with
 `s`, the Kelvin sign U+212A with `k`) folded to that letter; non-ASCII
-tokens under `ILIKE`, and `NOT LIKE`, scan. Search is
+tokens under `ILIKE`, and `NOT LIKE`, scan. On a plain `standard`
+column, `=`, `IN`, `LIKE` and `ILIKE` on `lower(column)` are bounded like
+the same filter on the column, by their ASCII tokens. Search is
 also reachable from SQL through table-valued functions, so a query can
 filter, project, join, and order search results alongside scalar
 columns:

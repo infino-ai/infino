@@ -1751,6 +1751,7 @@ mod tests {
 
     /// Titles whose case-folding is where `ILIKE` and lowercasing part
     /// ways: a long s (`ſun riſe`, which Arrow matches against `sun`), a
+    /// dotted capital I (`İ`, two characters once lowercased), a
     /// Kelvin sign U+212A (written as an escape — the glyph passes for an
     /// ASCII `K`, which would make every Kelvin case here vacuous: `Kelvin
     /// K`, matched against `k`; `K b`, whose only `k` is the sign), and
@@ -1768,6 +1769,7 @@ mod tests {
         "nothing here",
         "ΟΔΟΣ ΟΔΟΣΑ",
         "οδος",
+        "İ İstanbul",
     ];
 
     /// The row committed as a second superfile of the `ILIKE` oracle:
@@ -1816,6 +1818,47 @@ mod tests {
         ("ILIKE", "ΟΔΟΣ%"),
         ("ILIKE", "%"),
         ("ILIKE", "%zzq%"),
+    ];
+
+    /// Filters on `lower(title)`, judged against DataFusion itself: equalities
+    /// either way round, `IN`, an `OR`, `LIKE`s with open and closed edges, and
+    /// literals whose own case or non-ASCII letters the index cannot require.
+    const LOWER_FILTERS: &[&str] = &[
+        "lower(title) = 'peter parker'",
+        "'peter parker' = lower(title)",
+        "lower(title) = 'Peter Parker'",
+        "lower(title) = 'sun rise'",
+        "lower(title) = 'ſun riſe'",
+        "lower(title) = 'ſun ſet'",
+        "lower(title) = 'kelvin k'",
+        "lower(title) = lower('ΟΔΟΣ ΟΔΟΣΑ')",
+        "lower(title) = lower('İ İstanbul')",
+        "lower(title) = ''",
+        "lower(title) <> 'peter parker'",
+        "lower(title) IN ('peter parker', 'sun set', 'zzq', 'a sun', 'kelvin k')",
+        "lower(title) NOT IN ('peter parker', 'sun set', 'zzq', 'a sun', 'kelvin k')",
+        "lower(title) IN ('sun set', NULL)",
+        "lower(title) LIKE '%sun%' AND NOT lower(title) LIKE '%set%'",
+        "lower(title) LIKE '%sun%' AND NOT title ILIKE '%set%'",
+        "lower(title) LIKE '%sun%' OR title ILIKE '%parker%'",
+        "lower(title) = 'sun set' OR lower(title) = 'a sun'",
+        "lower(title) = 'sun set' OR title = 'οδος'",
+        "lower(title) LIKE 'sun%'",
+        "lower(title) LIKE '%parker'",
+        "lower(title) LIKE '%sun%'",
+        "lower(title) LIKE '% sun %'",
+        "lower(title) LIKE 'peter %'",
+        "lower(title) LIKE 'k %'",
+        "lower(title) LIKE 'i%'",
+        "lower(title) LIKE '%istanbul'",
+        "lower(title) LIKE '%i%'",
+        "lower(title) LIKE '%οδος%'",
+        "lower(title) LIKE '%Parker'",
+        "lower(title) NOT LIKE '%parker'",
+        "lower(title) ILIKE '%SET'",
+        "lower(title) ILIKE '%i%'",
+        "lower(title) ILIKE '%sun%'",
+        "upper(title) = 'PETER PARKER'",
     ];
 
     /// The `title` values across `batches`, as a set.
@@ -2449,6 +2492,18 @@ mod tests {
             matches!(&err, InfinoError::OverBudget(msg) if msg.contains("exact ILIKE")),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn query_sql_lower_like_over_budget_checks_the_text() {
+        let (_dir, st) =
+            zero_gate_reader_after_ingest(&build_cat_batch(0, &["x", "y"], &["BBC News", "other"]));
+        let rows = st
+            .reader()
+            .expect("reader")
+            .query_sql("SELECT title FROM supertable WHERE lower(title) LIKE '%bbc%'")
+            .expect("a 0-byte gate leaves the streamed check");
+        assert_eq!(title_set(&rows), HashSet::from(["BBC News".to_owned()]));
     }
 
     #[test]
@@ -3263,6 +3318,10 @@ mod tests {
                 let sql = format!("SELECT title FROM supertable WHERE title {op} '{quoted}'");
                 assert_same_rows(&rt, &oracle, &st, &sql, name);
             }
+            for filter in LOWER_FILTERS {
+                let sql = format!("SELECT title FROM supertable WHERE {filter}");
+                assert_same_rows(&rt, &oracle, &st, &sql, name);
+            }
         }
     }
 
@@ -3292,6 +3351,7 @@ mod tests {
             format!("{}bb cz", "x".repeat(CUT_HEAD_RUN - 1)),
             format!("y{long_word}"),
             "the bbc news".to_owned(),
+            format!("\u{130}{long_word}"),
         ];
         let planted_refs: Vec<&str> = planted.iter().map(String::as_str).collect();
         let titles = with_walk_filler(&planted_refs);
@@ -3315,6 +3375,14 @@ mod tests {
             w.commit().expect("commit");
             for (op, pattern) in &cases {
                 let sql = format!("SELECT title FROM supertable WHERE title {op} '{pattern}'");
+                assert_same_rows(&rt, &oracle, &st, &sql, name);
+            }
+            // A dotted capital I lowercases to two characters, ahead of the cut.
+            for title in [&planted[0], &planted[3], &planted[5]] {
+                let sql = format!(
+                    "SELECT title FROM supertable WHERE lower(title) = '{}'",
+                    title.to_lowercase()
+                );
                 assert_same_rows(&rt, &oracle, &st, &sql, name);
             }
         }
@@ -3419,8 +3487,12 @@ mod tests {
         for stemmer in [Stemmer::None, Stemmer::English] {
             let name = &format!("{stemmer:?}");
             let (st, oracle) = exact_ilike_table(stemmer);
-            for pattern in EXACT_ILIKE_PATTERNS {
-                let like = format!("title ILIKE '{pattern}'");
+            for like in EXACT_ILIKE_PATTERNS.iter().flat_map(|pattern| {
+                [
+                    format!("title ILIKE '{pattern}'"),
+                    format!("lower(title) LIKE '{pattern}'"),
+                ]
+            }) {
                 for sql in [
                     format!("SELECT title FROM supertable WHERE {like}"),
                     format!("SELECT COUNT(*) FROM supertable WHERE {like}"),
