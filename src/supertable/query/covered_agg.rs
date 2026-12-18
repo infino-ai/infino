@@ -581,9 +581,7 @@ fn whole_table_input<'a>(
     agg: &'a Aggregate,
     kinds: &[AggKind],
 ) -> Option<(&'a TableScan, Vec<AggKind>, Option<Expr>)> {
-    if let Some(scan) = peel_unfiltered_scan(agg.input.as_ref())
-        && scan.filters.is_empty()
-    {
+    if let Some(scan) = peel_unfiltered_scan(agg.input.as_ref()) {
         return Some((scan, kinds.to_vec(), None));
     }
     let (predicate, scan) = peel_input(agg.input.as_ref())?;
@@ -707,11 +705,13 @@ fn try_rewrite_wanting(
     // literal row directly. This handles SUM/AVG as well as COUNT/MIN/MAX
     // and avoids invoking the provider's Parquet scan at all. Otherwise only
     // the superfiles they don't answer for are scanned. So is an aggregate
-    // under a filter that changes none of its outputs.
-    if let Some((scan, whole, filter)) = whole_table_input(agg, &kinds) {
-        let Some(provider) = provider_of(scan) else {
-            return Ok(None);
-        };
+    // under a filter that changes none of its outputs, the scan's own
+    // filters included when each holds for every row. A scan whose filters
+    // the index answers keeps fewer rows than the statistics describe: it is
+    // left to the filtered shapes below, which count a flag the index answers.
+    if let Some((scan, whole, filter)) = whole_table_input(agg, &kinds)
+        && let Some(provider) = provider_of(scan)
+    {
         // One read of each superfile's deleted rows for the statement: the
         // statistics and the residual scan see the same ones.
         let provider = &provider.reading_tombstones_once();
