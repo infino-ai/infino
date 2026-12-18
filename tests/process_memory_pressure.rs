@@ -356,6 +356,7 @@ const SMALL_MERGE_BOUND: u64 = 128 * MIB;
 #[test]
 fn merging_small_superfiles_holds_little_memory() {
     let _turn = alone();
+    set_process_memory_limit(None);
     let dir = TempDir::new().expect("tempdir");
     let db = connection(&dir);
     let schema = Arc::new(Schema::new(vec![Field::new(
@@ -376,11 +377,18 @@ fn merging_small_superfiles_holds_little_memory() {
         table.append(&batch, None).expect("append");
     }
 
+    let superfiles = || {
+        let reader = table.local_handle().reader().expect("reader");
+        reader.n_superfiles()
+    };
+    assert_eq!(superfiles(), MERGED_FILES, "one superfile per append");
+
     let before = resting_bytes();
     fs::write("/proc/self/clear_refs", RESET_PEAK).expect("reset the peak");
     table
         .optimize(&OptimizeOptions::default())
         .expect("optimize");
     let grew = peak_anon_bytes().saturating_sub(before);
+    assert_eq!(superfiles(), 1, "the merge ran");
     assert!(grew <= SMALL_MERGE_BOUND, "{} MiB", grew / MIB);
 }
