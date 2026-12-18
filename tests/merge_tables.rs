@@ -5,12 +5,23 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, LargeStringArray, RecordBatch};
+use arrow::util::pretty::pretty_format_batches;
+use arrow_array::{ArrayRef, Int64Array, LargeStringArray, RecordBatch, RecordBatchIterator};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::prelude::{col, lit};
 use infino::{
-    BoolMode, CompactionSettings, IndexSpec, InfinoError, OptimizeOptions, Supertable, connect,
+    BoolMode, CompactionSettings, Connection, IndexSpec, InfinoError, OptimizeOptions, Supertable,
+    connect,
 };
+
+/// Rows each transient table hydrates.
+const ROWS_PER_LOAD: i64 = 1_000;
+/// Transient tables loaded apart and merged into one.
+const LOADS: i64 = 3;
+/// Rows per hydrated superfile: small, so each load commits several.
+const HYDRATE_TARGET_ROWS: usize = 256;
+/// Rows per batch handed to hydrate.
+const HYDRATE_BATCH_ROWS: i64 = 100;
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new(
@@ -24,6 +35,88 @@ fn batch(word: &str, rows: usize) -> RecordBatch {
     let titles: Vec<String> = (0..rows).map(|i| format!("{word} row {i}")).collect();
     let column: ArrayRef = Arc::new(LargeStringArray::from(titles));
     RecordBatch::try_new(schema(), vec![column]).expect("batch")
+}
+
+fn sql_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("n", DataType::Int64, false),
+        Field::new("s", DataType::LargeUtf8, false),
+    ]))
+}
+
+/// Hydrates `n` in `lo..hi`, with `s = "r<n>"`, into a new SQL-only table.
+fn hydrated(db: &Connection, name: &str, lo: i64, hi: i64) -> Supertable {
+    let table = db
+        .create_table(name, sql_schema(), IndexSpec::new())
+        .expect("create");
+    let batches: Vec<_> = (lo..hi)
+        .step_by(HYDRATE_BATCH_ROWS as usize)
+        .map(|start| {
+            let end = (start + HYDRATE_BATCH_ROWS).min(hi);
+            let n = Int64Array::from((start..end).collect::<Vec<_>>());
+            let s =
+                LargeStringArray::from((start..end).map(|i| format!("r{i}")).collect::<Vec<_>>());
+            Ok(RecordBatch::try_new(sql_schema(), vec![Arc::new(n), Arc::new(s)]).expect("batch"))
+        })
+        .collect();
+    let loaded = table
+        .hydrate(
+            RecordBatchIterator::new(batches, sql_schema()),
+            HYDRATE_TARGET_ROWS,
+        )
+        .expect("hydrate");
+    assert_eq!(loaded as i64, hi - lo);
+    table
+}
+
+/// One row of `query_sql` output, rendered with Arrow's display.
+fn sql_row(db: &Connection, sql: &str) -> String {
+    let batches = db.query_sql(sql).expect("query");
+    pretty_format_batches(&batches).expect("format").to_string()
+}
+
+#[test]
+fn hydrated_transient_tables_merge_into_one_complete_table() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8")).expect("connect");
+    let target = db
+        .create_table("t", sql_schema(), IndexSpec::new())
+        .expect("target");
+    let loads: Vec<_> = (0..LOADS)
+        .map(|i| {
+            let lo = i * ROWS_PER_LOAD;
+            hydrated(&db, &format!("load{i}"), lo, lo + ROWS_PER_LOAD)
+        })
+        .collect();
+    let refs: Vec<_> = loads.iter().collect();
+
+    let report = target.merge_tables(&refs).expect("merge");
+    assert_eq!(report.rows, (LOADS * ROWS_PER_LOAD) as u64);
+    let again = target.merge_tables(&refs).expect("merge again");
+    assert_eq!((again.merged, again.copied), (0, 0), "a rerun adds nothing");
+    drop(loads);
+    for i in 0..LOADS {
+        db.drop_table(&format!("load{i}"), true).expect("drop load");
+    }
+
+    hydrated(&db, "whole", 0, LOADS * ROWS_PER_LOAD);
+    let query = |table: &str| {
+        sql_row(
+            &db,
+            &format!(
+                "SELECT count(*) AS rows, count(DISTINCT _id) AS ids, sum(n) AS total, \
+                 min(n) AS lo, max(n) AS hi, count(DISTINCT s) AS names FROM {table}"
+            ),
+        )
+    };
+    assert_eq!(query("t"), query("whole"));
+    let filtered = |table: &str| {
+        sql_row(
+            &db,
+            &format!("SELECT n, s FROM {table} WHERE n BETWEEN 990 AND 1010 ORDER BY n"),
+        )
+    };
+    assert_eq!(filtered("t"), filtered("whole"));
 }
 
 #[test]
