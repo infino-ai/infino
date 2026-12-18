@@ -14730,7 +14730,10 @@ mod tests {
         let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
         t.append(&build_title_batch(&refs), None).expect("append");
 
-        let sql = "SELECT title, COUNT(*) AS n FROM t GROUP BY title ORDER BY title";
+        // An ordinary aggregate, so the plan shows the session's partition count:
+        // the covered-aggregate rewrite answers COUNT(*) from manifest
+        // statistics on a one-partition synthetic scan, which never splits.
+        let sql = "SELECT title, COUNT(DISTINCT title) AS n FROM t GROUP BY title ORDER BY title";
         let counts = |conn: &Connection| -> usize {
             conn.query_sql(sql)
                 .expect("aggregate")
