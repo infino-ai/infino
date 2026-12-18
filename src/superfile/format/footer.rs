@@ -1830,6 +1830,13 @@ where
 /// Read all `inf.*` (and any other) KV metadata entries from a
 /// superfile's Parquet footer.
 pub fn read_kv_metadata(bytes: &[u8]) -> Result<KvMap, FooterError> {
+    let metadata = ParquetMetaDataReader::decode_metadata(&bytes[footer_range(bytes)?])?;
+    extract_kv_map(&metadata)
+}
+
+/// Where the Thrift footer of the Parquet file in `bytes` lies, once the trailing `PAR1` magic
+/// and the footer length before it check out.
+pub(crate) fn footer_range(bytes: &[u8]) -> Result<Range<usize>, FooterError> {
     let n = bytes.len();
     if n < PARQUET_MIN_FILE_BYTES || &bytes[n - PARQUET_MAGIC_LEN..n] != b"PAR1" {
         return Err(FooterError::Malformed("not a Parquet file (missing PAR1)"));
@@ -1842,11 +1849,7 @@ pub fn read_kv_metadata(bytes: &[u8]) -> Result<KvMap, FooterError> {
     if n < PARQUET_FOOTER_SUFFIX_BYTES + footer_len {
         return Err(FooterError::Malformed("footer length out of range"));
     }
-    let footer_start = n - PARQUET_FOOTER_SUFFIX_BYTES - footer_len;
-    let metadata = ParquetMetaDataReader::decode_metadata(
-        &bytes[footer_start..n - PARQUET_FOOTER_SUFFIX_BYTES],
-    )?;
-    extract_kv_map(&metadata)
+    Ok(n - PARQUET_FOOTER_SUFFIX_BYTES - footer_len..n - PARQUET_FOOTER_SUFFIX_BYTES)
 }
 
 /// read the decoded Parquet metadata from a

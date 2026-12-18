@@ -81,6 +81,8 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableInner", "options", Holds("SupertableOptions")),
     c("SupertableInner", "manifest", Holds("ManifestSnapshot")),
     c("SupertableInner", "statistics_loading", NotACache),
+    c("SupertableInner", "recalibrations_refused", NotACache),
+    c("SupertableInner", "recalibration_owed", NotACache),
     c("SupertableInner", "writer_slot", NotACache),
     c("SupertableInner", "append_queue", NotACache),
     c("SupertableInner", "compaction_outstanding", NotACache),
@@ -242,6 +244,13 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Metadata("which files' id sidecars failed their checks"),
     ),
     c("SupertableOptions", "row_group_size", NotACache),
+    c("SupertableOptions", "streams_cell_splits", NotACache),
+    c(
+        "SupertableOptions",
+        "streamed_split_max_open_files",
+        NotACache,
+    ),
+    c("SupertableOptions", "writes_without_flag_index", NotACache),
     c(
         "SupertableOptions",
         "user_centroid_cache",
@@ -357,6 +366,8 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "runs",
         Metadata("directory runs of the manifest's statistics"),
     ),
+    c("SummariesSection", "passing_runs", NotACache),
+    c("SummariesSection", "line_asks", NotACache),
     c(
         "GroupCell",
         "decoded",
@@ -364,7 +375,15 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     ),
     c("GroupCell", "passing", NotACache),
     c("GroupCell", "defect", NotACache),
+    c(
+        "GroupCell",
+        "slices",
+        Metadata("block hashes and layout of a statistics group of the manifest"),
+    ),
     c("GroupCell", "decodes", NotACache),
+    c("GroupCell", "learns", NotACache),
+    c("GroupCell", "slice_reads", NotACache),
+    c("GroupCell", "slice_bytes", NotACache),
     c("GroupCell", "reading", NotACache),
     c("GroupCell", "read_failed", NotACache),
     c("GroupCell", "retry_after", NotACache),
@@ -414,6 +433,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "searchable",
         Metadata("whether each value table of the manifest can be searched"),
     ),
+    c("Group", "_sliced", NotACache),
     c("Group", "_live", NotACache),
     // The term index.
     c("TermIndex", "root", Metadata("the term index's root")),
@@ -503,7 +523,8 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "scan_shape",
         Metadata("what a scan reads off the footer, derived from it alone"),
     ),
-    c("SuperfileReader", "heap_counted", NotACache),
+    c("SuperfileReader", "footer_counted", NotACache),
+    c("SuperfileReader", "footer_counted_indexed", NotACache),
     c("SuperfileReader", "scan_footer_heap_counted", NotACache),
     c(
         "SuperfileReader",
@@ -513,6 +534,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SuperfileReader", "schema", NotACache),
     c("SuperfileReader", "id_column", NotACache),
     c("SuperfileReader", "n_docs", NotACache),
+    c("SuperfileReader", "packed_without_vectors", NotACache),
     c("SuperfileReader", "fts", Holds("FtsReader")),
     c(
         "SuperfileReader",

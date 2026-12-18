@@ -32,7 +32,7 @@ use crate::{
     superfile::vector::layout::VectorLayout,
     supertable::{
         manifest::{
-            ScalarStats, SubsectionOffsets, SuperfileEntry, SuperfileUri,
+            ConstantColumns, ScalarStats, SubsectionOffsets, SuperfileEntry, SuperfileUri,
             encoding::{
                 DecodeError, SummaryWireMode, decode_fts_summary_map, decode_scalar_stats,
                 decode_vector_summary_map, encode_fts_summary_map, encode_scalar_stats,
@@ -70,17 +70,30 @@ pub const FORMAT_VERSION: &str = "1.0";
 /// stays readable by every older binary.
 pub const FORMAT_VERSION_NAMED: &str = "2.0";
 
-/// Format version of every part this engine writes: summary keys are
-/// stable field ids rather than names, each entry carries the physical
-/// schema of its superfile, and `stem` is always on the wire. A part at
-/// this major is refused by every engine from before field ids existed,
-/// which is the intended effect of the bump: such an engine would read an
-/// id key as a column name.
+/// Format version of a part whose summary keys are stable field ids rather
+/// than names, whose entries each carry the physical schema of their
+/// superfile, and whose `stem` is always on the wire. A part at this major
+/// is refused by every engine from before field ids existed, which is the
+/// intended effect of the bump: such an engine would read an id key as a
+/// column name.
 pub const FORMAT_VERSION_IDS: &str = "3.0";
 
-/// The format majors this reader decodes: the unnamed shape and the
-/// source-named one. Anything else is a part from a newer engine.
-const SUPPORTED_MAJORS: [&str; 3] = ["1", "2", "3"];
+/// Format version of every part this engine writes: the id-keyed shape,
+/// with each distinct physical schema written once per part and pointed at
+/// by index from its entries, and each entry's constant columns recorded by
+/// value and id ([`SuperfileEntry::constant_columns`]), with no statistics
+/// row in the summaries section.
+///
+/// A MAJOR bump for the second: an engine from before it would find no
+/// statistics for those columns and no record of them either, and answer a
+/// count or an extreme of such a column from the other files' statistics
+/// alone; and its commit would write the part back without the ids. Making
+/// it refuse the part turns both into a clean error.
+pub const FORMAT_VERSION_SHARED_SCHEMAS: &str = "4.0";
+
+/// The format majors this reader decodes. Anything else is a part from a
+/// newer engine.
+const SUPPORTED_MAJORS: [&str; 4] = ["1", "2", "3", "4"];
 
 /// Blake3 digest width in bytes. Blake3 emits a 256-bit (32-byte)
 /// digest; this is the length of a [`ContentHash`]'s payload and the
@@ -355,6 +368,102 @@ fn schema_ids() -> &'static AvroSchema {
     })
 }
 
+/// The record a [`FORMAT_VERSION_SHARED_SCHEMAS`] part is written with: the
+/// part's distinct physical schemas once each, entries pointing at theirs
+/// by index, and each entry's constant columns.
+fn schema_shared() -> &'static AvroSchema {
+    static SCHEMA: OnceLock<AvroSchema> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let schema_str = r#"
+        {
+          "type": "record",
+          "name": "ManifestPart",
+          "fields": [
+            {"name": "format_version", "type": "string"},
+            {"name": "part_id", "type": "string"},
+            {"name": "physical_schemas", "type": {"type": "array", "items": "bytes"}},
+            {"name": "superfiles", "type": {"type": "array", "items": {
+              "type": "record",
+              "name": "SuperfileEntry",
+              "fields": [
+                {"name": "superfile_id", "type": "string"},
+                {"name": "uri", "type": "string"},
+                {"name": "n_docs", "type": "long"},
+                {"name": "id_min", "type": {"type": "fixed", "name": "IdMin", "size": 16}},
+                {"name": "id_max", "type": {"type": "fixed", "name": "IdMax", "size": 16}},
+                {"name": "partition_key", "type": "bytes"},
+                {"name": "partition_hint", "type": ["null", "int"], "default": null},
+                {"name": "scalar_stats", "type": "bytes"},
+                {"name": "fts_summary", "type": "bytes"},
+                {"name": "vector_summary", "type": "bytes"},
+                {"name": "subsection_offsets", "type": ["null", "bytes"], "default": null},
+                {"name": "vector_layout", "type": ["null", "string"], "default": null},
+                {"name": "birth_version", "type": "long", "default": 0},
+                {"name": "stem", "type": ["null", "string"], "default": null},
+                {"name": "physical_schema_index", "type": ["null", "int"], "default": null},
+                {"name": "constant_columns", "type": ["null", "bytes"], "default": null}
+              ]
+            }}}
+          ]
+        }
+        "#;
+        AvroSchema::parse_str(schema_str)
+            .expect("ManifestPart Avro schema with shared schemas parses")
+    })
+}
+
+/// The wire shape a part is encoded at: what every part is written at
+/// now, or, for tests of the reader, the id-keyed shape before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WireFormat {
+    /// [`FORMAT_VERSION_IDS`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    Ids,
+    /// [`FORMAT_VERSION_SHARED_SCHEMAS`].
+    SharedSchemas,
+}
+
+/// A part's distinct physical schemas in first-seen order, as the
+/// [`FORMAT_VERSION_SHARED_SCHEMAS`] wire carries them. Entries that share
+/// one `Arc` cost one lookup; equal schemas in separate `Arc`s are found by
+/// their encoded bytes, so each is encoded once and written once.
+#[derive(Default)]
+struct SchemaTable {
+    encoded: Vec<Vec<u8>>,
+    by_pointer: HashMap<*const PhysicalSchema, i32>,
+    by_bytes: HashMap<Vec<u8>, i32>,
+}
+
+impl SchemaTable {
+    /// The index of `schema` in the table, adding it when new.
+    fn index(&mut self, schema: &Arc<PhysicalSchema>) -> i32 {
+        let pointer = Arc::as_ptr(schema);
+        if let Some(index) = self.by_pointer.get(&pointer) {
+            return *index;
+        }
+        let bytes = schema.to_ipc();
+        let index = match self.by_bytes.get(&bytes) {
+            Some(index) => *index,
+            None => {
+                let index = self.encoded.len() as i32;
+                self.encoded.push(bytes.clone());
+                self.by_bytes.insert(bytes, index);
+                index
+            }
+        };
+        self.by_pointer.insert(pointer, index);
+        index
+    }
+}
+
+/// An Avro `["null", T]` union of `value`.
+fn optional(value: Option<AvroValue>) -> AvroValue {
+    match value {
+        Some(value) => AvroValue::Union(AVRO_UNION_VALUE_INDEX, Box::new(value)),
+        None => AvroValue::Union(AVRO_UNION_NULL_INDEX, Box::new(AvroValue::Null)),
+    }
+}
+
 /// The same schema as it stood before `stem` was added.
 ///
 /// Datum bytes carry no schema, so a part written without `stem` can only
@@ -419,6 +528,11 @@ pub fn encode(part: &ManifestPart) -> Vec<u8> {
 /// else (ids, stats, FTS blooms, offsets) is byte-identical to the full
 /// form.
 pub(crate) fn encode_with_mode(part: &ManifestPart, mode: SummaryWireMode) -> Vec<u8> {
+    encode_at(part, mode, WireFormat::SharedSchemas)
+}
+
+/// [`encode_with_mode`] at the wire shape `format`.
+fn encode_at(part: &ManifestPart, mode: SummaryWireMode, format: WireFormat) -> Vec<u8> {
     // Use schemaless Avro datum encoding (no OCF container).
     // The OCF wrapper carries a random 16-byte sync marker, which
     // would break content-addressing: encoding the same logical
@@ -426,14 +540,25 @@ pub(crate) fn encode_with_mode(part: &ManifestPart, mode: SummaryWireMode) -> Ve
     // blake3 → different URI. Iceberg manifest files take the
     // same approach for the same reason.
     //
-    // Every part this engine writes is a `FORMAT_VERSION_IDS` part: summary
-    // keys are field ids, and `stem` and `physical_schema` are always
-    // present, so the stamp names exactly the schema that wrote the bytes,
-    // which is all a schemaless datum decode has to go on.
+    // Every part this engine writes is a `FORMAT_VERSION_SHARED_SCHEMAS`
+    // part: summary keys are field ids, `stem` is always present, and so are
+    // the schema table and each entry's index into it, so the stamp names
+    // exactly the schema that wrote the bytes, which is all a schemaless
+    // datum decode has to go on.
+    let mut schemas = SchemaTable::default();
+    let schema_indexes: Vec<Option<i32>> = part
+        .superfiles
+        .iter()
+        .map(|seg| match format {
+            WireFormat::SharedSchemas => seg.physical_schema.as_ref().map(|ps| schemas.index(ps)),
+            WireFormat::Ids => None,
+        })
+        .collect();
     let superfile_records: Vec<AvroValue> = part
         .superfiles
         .iter()
-        .map(|seg| {
+        .zip(&schema_indexes)
+        .map(|(seg, schema_index)| {
             // Statistics that live in the part's summaries section are not
             // written into the part as well: a reader of the part alone
             // finds none and keeps every superfile, which is correct. (An
@@ -510,35 +635,62 @@ pub(crate) fn encode_with_mode(part: &ManifestPart, mode: SummaryWireMode) -> Ve
                     None => AvroValue::Union(AVRO_UNION_NULL_INDEX, Box::new(AvroValue::Null)),
                 },
             ));
-            fields.push((
-                "physical_schema".into(),
-                match &seg.physical_schema {
-                    Some(ps) => AvroValue::Union(
-                        AVRO_UNION_VALUE_INDEX,
-                        Box::new(AvroValue::Bytes(ps.to_ipc())),
+            match format {
+                WireFormat::SharedSchemas => {
+                    fields.push((
+                        "physical_schema_index".into(),
+                        optional(schema_index.map(AvroValue::Int)),
+                    ));
+                    fields.push((
+                        "constant_columns".into(),
+                        optional(
+                            seg.constant_columns
+                                .as_ref()
+                                .map(|all| AvroValue::Bytes(all.to_bytes().to_vec())),
+                        ),
+                    ));
+                }
+                WireFormat::Ids => fields.push((
+                    "physical_schema".into(),
+                    optional(
+                        seg.physical_schema
+                            .as_ref()
+                            .map(|ps| AvroValue::Bytes(ps.to_ipc())),
                     ),
-                    None => AvroValue::Union(AVRO_UNION_NULL_INDEX, Box::new(AvroValue::Null)),
-                },
-            ));
+                )),
+            }
             AvroValue::Record(fields)
         })
         .collect();
 
     // Stamped at the one wire exit, whatever the caller set, so no
-    // construction site can write an id-keyed part under an older major.
-    let record = AvroValue::Record(vec![
-        (
-            "format_version".into(),
-            AvroValue::String(FORMAT_VERSION_IDS.to_owned()),
+    // construction site can write a part under an older major.
+    let mut record = vec![(
+        "format_version".into(),
+        AvroValue::String(
+            match format {
+                WireFormat::SharedSchemas => FORMAT_VERSION_SHARED_SCHEMAS,
+                WireFormat::Ids => FORMAT_VERSION_IDS,
+            }
+            .to_owned(),
         ),
-        (
-            "part_id".into(),
-            AvroValue::String(part.part_id.0.to_string()),
-        ),
-        ("superfiles".into(), AvroValue::Array(superfile_records)),
-    ]);
-
-    to_avro_datum(schema_ids(), record).expect("avro datum encode")
+    )];
+    record.push((
+        "part_id".into(),
+        AvroValue::String(part.part_id.0.to_string()),
+    ));
+    if format == WireFormat::SharedSchemas {
+        record.push((
+            "physical_schemas".into(),
+            AvroValue::Array(schemas.encoded.into_iter().map(AvroValue::Bytes).collect()),
+        ));
+    }
+    record.push(("superfiles".into(), AvroValue::Array(superfile_records)));
+    let writer_schema = match format {
+        WireFormat::SharedSchemas => schema_shared(),
+        WireFormat::Ids => schema_ids(),
+    };
+    to_avro_datum(writer_schema, AvroValue::Record(record)).expect("avro datum encode")
 }
 
 /// Leading magic of a zstd frame (little-endian `0xFD2FB528`). Parts
@@ -608,8 +760,8 @@ pub fn decode(bytes: &[u8], legacy: &LegacyNames) -> Result<ManifestPart, PartPa
 
 /// Decode a part, keeping inline open blobs only while `budget` allows.
 ///
-/// A [`FORMAT_VERSION_IDS`] part stores summary keys as field ids and
-/// needs nothing else. An older part stores column names, which `legacy`
+/// A [`FORMAT_VERSION_IDS`] or [`FORMAT_VERSION_SHARED_SCHEMAS`] part
+/// stores summary keys as field ids and needs nothing else. An older part stores column names, which `legacy`
 /// resolves: they were the current names when the part was written and
 /// could not have changed since, because no engine before field ids could
 /// rename a column.
@@ -636,7 +788,8 @@ pub fn decode_with_blob_budget(
     let (writer_schema, legacy) = match major_of(&format_version) {
         m if m == major_of(FORMAT_VERSION) => (schema_pre_stem(), Some(legacy)),
         m if m == major_of(FORMAT_VERSION_NAMED) => (schema(), Some(legacy)),
-        _ => (schema_ids(), None),
+        m if m == major_of(FORMAT_VERSION_IDS) => (schema_ids(), None),
+        _ => (schema_shared(), None),
     };
     let mut cursor = Cursor::new(avro_bytes);
     let value = from_avro_datum(writer_schema, &mut cursor, None)
@@ -660,6 +813,24 @@ pub fn decode_with_blob_budget(
         Uuid::parse_str(&part_id_str).map_err(|e| PartParseError::BadSuperfileId(e.to_string()))?,
     );
 
+    // A part at the shared-schema format names each distinct schema once;
+    // its entries point at them, so they share one copy each by decoding.
+    let shared_schemas: Option<Vec<Arc<PhysicalSchema>>> = match map.remove("physical_schemas") {
+        Some(AvroValue::Array(encoded)) => Some(
+            encoded
+                .into_iter()
+                .map(|value| match value {
+                    AvroValue::Bytes(b) => PhysicalSchema::from_ipc(&b)
+                        .map(Arc::new)
+                        .map_err(PartParseError::SchemaMismatch),
+                    _ => Err(PartParseError::WrongFieldType("physical_schemas")),
+                })
+                .collect::<Result<_, _>>()?,
+        ),
+        Some(_) => return Err(PartParseError::WrongFieldType("physical_schemas")),
+        None => None,
+    };
+
     let superfiles_val = map
         .remove("superfiles")
         .ok_or(PartParseError::MissingField("superfiles"))?;
@@ -669,9 +840,16 @@ pub fn decode_with_blob_budget(
     };
     let mut superfiles = Vec::with_capacity(segs.len());
     for seg_val in segs {
-        superfiles.push(Arc::new(decode_superfile(seg_val, budget, legacy)?));
+        superfiles.push(Arc::new(decode_superfile(
+            seg_val,
+            budget,
+            legacy,
+            shared_schemas.as_deref(),
+        )?));
     }
-    share_physical_schemas(&mut superfiles);
+    if shared_schemas.is_none() {
+        share_physical_schemas(&mut superfiles);
+    }
 
     Ok(ManifestPart {
         format_version,
@@ -690,7 +868,13 @@ pub(crate) fn share_physical_schemas(entries: &mut [Arc<SuperfileEntry>]) {
         let Some(schema) = entry.physical_schema.as_ref() else {
             continue;
         };
-        match distinct.iter().find(|seen| *seen == schema) {
+        // The pointer first: entries decoded from one part, or shared once
+        // already, are the same `Arc`, and comparing thousands of columns
+        // for each of them is what this would otherwise cost.
+        match distinct
+            .iter()
+            .find(|seen| Arc::ptr_eq(seen, schema) || **seen == *schema)
+        {
             Some(seen) if Arc::ptr_eq(seen, schema) => {}
             Some(seen) => {
                 let shared = Some(Arc::clone(seen));
@@ -724,10 +908,14 @@ fn peek_format_version(bytes: &[u8]) -> Result<String, PartParseError> {
     }
 }
 
+/// Decode one entry. `shared_schemas` is the part's schema table when the
+/// part is at [`FORMAT_VERSION_SHARED_SCHEMAS`]; an older part carries each
+/// entry's schema on the entry.
 fn decode_superfile(
     v: AvroValue,
     budget: &OpenBlobBudget,
     legacy: Option<&LegacyNames>,
+    shared_schemas: Option<&[Arc<PhysicalSchema>]>,
 ) -> Result<SuperfileEntry, PartParseError> {
     let fields = match v {
         AvroValue::Record(r) => r,
@@ -787,15 +975,39 @@ fn decode_superfile(
     {
         return Err(PartParseError::UnnormalizedStem(value.to_string()));
     }
-    // Absent on every part written before the field existed.
-    let physical_schema = match map.remove("physical_schema") {
-        Some(AvroValue::Union(_, inner)) => match *inner {
-            AvroValue::Bytes(b) => Some(Arc::new(
-                PhysicalSchema::from_ipc(&b).map_err(PartParseError::SchemaMismatch)?,
-            )),
-            _ => None,
-        },
-        _ => None,
+    let (physical_schema, constant_columns) = match shared_schemas {
+        Some(schemas) => {
+            let physical_schema = match take_optional_int(&mut map, "physical_schema_index")? {
+                Some(index) => Some(Arc::clone(
+                    usize::try_from(index)
+                        .ok()
+                        .and_then(|index| schemas.get(index))
+                        .ok_or_else(|| {
+                            PartParseError::SchemaMismatch(format!(
+                                "physical schema index {index} past the part's {} schemas",
+                                schemas.len()
+                            ))
+                        })?,
+                )),
+                None => None,
+            };
+            let constant_columns = take_optional_bytes(&mut map, "constant_columns")?
+                .map(|bytes| Arc::new(ConstantColumns::from_bytes(bytes, n_docs)));
+            (physical_schema, constant_columns)
+        }
+        // Absent on every part written before the field existed.
+        None => {
+            let physical_schema = match map.remove("physical_schema") {
+                Some(AvroValue::Union(_, inner)) => match *inner {
+                    AvroValue::Bytes(b) => Some(Arc::new(
+                        PhysicalSchema::from_ipc(&b).map_err(PartParseError::SchemaMismatch)?,
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            };
+            (physical_schema, None)
+        }
     };
 
     Ok(SuperfileEntry {
@@ -803,6 +1015,7 @@ fn decode_superfile(
         uri: SuperfileUri(uri),
         stem,
         physical_schema,
+        constant_columns,
         n_docs,
         id_min,
         id_max,
@@ -827,7 +1040,7 @@ fn check_major(fv: &str) -> Result<(), PartParseError> {
     if !SUPPORTED_MAJORS.contains(&got_major) {
         return Err(PartParseError::IncompatibleMajorVersion {
             got: fv.to_string(),
-            supported: FORMAT_VERSION_IDS.to_string(),
+            supported: FORMAT_VERSION_SHARED_SCHEMAS.to_string(),
         });
     }
     Ok(())
@@ -1189,11 +1402,13 @@ mod tests {
     use crate::supertable::{
         SuperfileEntry, SuperfileUri,
         manifest::{FtsSummaryAgg, ScalarStatsAgg, VectorSummary, bloom::BloomBuilder},
+        schema::{PhysicalSchema, TableSchema},
     };
 
     fn fresh_superfile(n_docs: u64) -> Arc<SuperfileEntry> {
         let id = Uuid::new_v4();
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1295,6 +1510,7 @@ mod tests {
         vec_summary.insert(fid("img"), make_vector_summary(16, 1.25));
 
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1484,7 +1700,7 @@ mod tests {
         let part = fresh_part(vec![]);
         let bytes = encode(&part);
         let decoded = decode(&bytes, &LegacyNames::none()).expect("decode empty");
-        assert_eq!(decoded.format_version, FORMAT_VERSION_IDS);
+        assert_eq!(decoded.format_version, FORMAT_VERSION_SHARED_SCHEMAS);
         assert_eq!(decoded.part_id, part.part_id);
         assert_eq!(decoded.superfiles.len(), 0);
     }
@@ -1557,6 +1773,7 @@ mod tests {
     fn partition_hint_some_and_none_both_roundtrip() {
         let id = Uuid::new_v4();
         let seg_with = Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1575,6 +1792,7 @@ mod tests {
         });
         let id2 = Uuid::new_v4();
         let seg_without = Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1608,9 +1826,9 @@ mod tests {
         // simulated by patching the stamp on the wire: the datum opens with
         // the length-prefixed `format_version` string.
         let mut bytes = encode(&part);
-        assert_eq!(&bytes[1..4], FORMAT_VERSION_IDS.as_bytes());
-        bytes[1..4].copy_from_slice(b"4.0");
-        let err = decode(&bytes, &LegacyNames::none()).expect_err("major 4 must reject");
+        assert_eq!(&bytes[1..4], FORMAT_VERSION_SHARED_SCHEMAS.as_bytes());
+        bytes[1..4].copy_from_slice(b"5.0");
+        let err = decode(&bytes, &LegacyNames::none()).expect_err("major 5 must reject");
         assert!(
             matches!(err, PartParseError::IncompatibleMajorVersion { .. }),
             "got {err:?}"
@@ -1623,9 +1841,9 @@ mod tests {
         // wire, since the encoder always writes the current minor.
         let part = fresh_part(vec![fresh_superfile(1)]);
         let mut bytes = encode(&part);
-        bytes[1..4].copy_from_slice(b"3.9");
+        bytes[1..4].copy_from_slice(b"4.9");
         let decoded = decode(&bytes, &LegacyNames::none()).expect("minor bump decodes");
-        assert_eq!(decoded.format_version, "3.9");
+        assert_eq!(decoded.format_version, "4.9");
         assert_eq!(decoded.superfiles.len(), 1);
     }
 
@@ -1735,6 +1953,7 @@ mod tests {
             open_blob: vec![(50, vec![1, 2, 3, 4]), (9000, vec![9, 9])],
         };
         let seg = Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1767,6 +1986,7 @@ mod tests {
     fn vector_layout_cell_posting_roundtrip_through_part() {
         let id = Uuid::new_v4();
         let seg = Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1805,6 +2025,7 @@ mod tests {
             open_blob: vec![],
         };
         let seg = Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1927,8 +2148,9 @@ mod tests {
         assert!(check_major("1.42").is_ok());
         assert!(check_major("2.0").is_ok());
         assert!(check_major("3.0").is_ok());
+        assert!(check_major("4.0").is_ok());
         assert!(matches!(
-            check_major("4.0"),
+            check_major("5.0"),
             Err(PartParseError::IncompatibleMajorVersion { .. })
         ));
         assert!(matches!(
@@ -2044,7 +2266,7 @@ mod tests {
     fn decode_superfile_rejects_non_record_value() {
         // A non-record Avro value where a SuperfileEntry record is
         // expected → SchemaMismatch.
-        let err = decode_superfile(AvroValue::Long(7), &OpenBlobBudget::unlimited(), None)
+        let err = decode_superfile(AvroValue::Long(7), &OpenBlobBudget::unlimited(), None, None)
             .expect_err("non-record");
         assert!(
             matches!(err, PartParseError::SchemaMismatch(_)),
@@ -2060,7 +2282,8 @@ mod tests {
             "superfile_id".into(),
             AvroValue::String("not-a-uuid".into()),
         )]);
-        let err = decode_superfile(rec, &OpenBlobBudget::unlimited(), None).expect_err("bad uuid");
+        let err =
+            decode_superfile(rec, &OpenBlobBudget::unlimited(), None, None).expect_err("bad uuid");
         assert!(
             matches!(err, PartParseError::BadSuperfileId(_)),
             "got {err:?}"
@@ -2157,11 +2380,11 @@ mod tests {
     /// so a reader from before stems refuses it instead of mis-deriving the
     /// key; a part with no stems keeps the version the caller set, so a
     /// table that never names a source is readable by every older binary.
-    /// Every part this engine writes is stamped with the id-keyed format,
-    /// whatever the caller set and whether or not any superfile is named,
-    /// and a stem round-trips when present.
+    /// Every part this engine writes is stamped with the shared-schema
+    /// format, whatever the caller set and whether or not any superfile is
+    /// named, and a stem round-trips when present.
     #[test]
-    fn every_part_is_written_at_the_id_keyed_format_and_stems_round_trip() {
+    fn every_part_is_written_at_the_current_format_and_stems_round_trip() {
         let mut named = (*fresh_superfile(3)).clone();
         named.stem = Some("customers".into());
         let named_key = named.storage_path();
@@ -2172,23 +2395,21 @@ mod tests {
         );
 
         let decoded = decode(&encode(&part), &LegacyNames::none()).expect("decode");
-        assert_eq!(decoded.format_version, FORMAT_VERSION_IDS);
+        assert_eq!(decoded.format_version, FORMAT_VERSION_SHARED_SCHEMAS);
         assert_eq!(decoded.superfiles[0].stem.as_deref(), Some("customers"));
         assert_eq!(decoded.superfiles[0].storage_path(), named_key);
         assert_eq!(decoded.superfiles[1].stem, None);
 
         let unnamed = fresh_part(vec![fresh_superfile(3)]);
         let decoded = decode(&encode(&unnamed), &LegacyNames::none()).expect("decode");
-        assert_eq!(decoded.format_version, FORMAT_VERSION_IDS);
+        assert_eq!(decoded.format_version, FORMAT_VERSION_SHARED_SCHEMAS);
 
-        // The bytes parse with the id-keyed record; the stamp, not the
-        // shape, is what refuses them to an older reader.
         let bytes = encode(&unnamed);
         let mut cursor = Cursor::new(bytes.as_slice());
-        from_avro_datum(schema_ids(), &mut cursor, None).expect("id-keyed reader parses");
+        from_avro_datum(schema_shared(), &mut cursor, None).expect("current reader parses");
         assert_eq!(
             peek_format_version(&bytes).expect("stamp"),
-            FORMAT_VERSION_IDS
+            FORMAT_VERSION_SHARED_SCHEMAS
         );
     }
 
@@ -2239,6 +2460,122 @@ mod tests {
         assert_eq!(ps.columns()[2].id, Some(FieldId(2)));
     }
 
+    /// The current format writes each distinct physical schema once: entries
+    /// whose schemas agree, even in separate copies, decode sharing one; an
+    /// entry with another schema keeps its own; one with none stays without.
+    /// Each entry's constant columns come back as they went, every kind
+    /// (a flag false throughout, a column null throughout, a string with
+    /// one value) with its value and type. A part at the format before,
+    /// which carries a schema per entry and no constant columns, still
+    /// reads back with its schemas shared.
+    #[test]
+    fn schemas_are_written_once_and_constant_columns_round_trip() {
+        const ROWS: u64 = 7;
+        let stored_schema = |columns: Vec<Field>| {
+            let ts = TableSchema::from_user_schema(&Schema::new(columns.clone()));
+            let mut stored = vec![Field::new("_id", DataType::Decimal128(38, 0), false)];
+            stored.extend(columns);
+            PhysicalSchema::of_stored_schema(&ts.stamp_field_ids(&Schema::new(stored), "_id"))
+        };
+        let wide = || {
+            stored_schema(vec![
+                Field::new("title", DataType::LargeUtf8, false),
+                Field::new("flag", DataType::Boolean, true),
+            ])
+        };
+        let narrow = stored_schema(vec![Field::new("title", DataType::LargeUtf8, false)]);
+        let (flag, empty, region, n) = (FieldId(2), FieldId(3), FieldId(4), FieldId(5));
+        let stats = |column: ArrayRef| ScalarStatsAgg::from_column(&column).expect("stats");
+        let rows = ROWS as usize;
+        let constant = ConstantColumns::of_stats(
+            &HashMap::from([
+                (flag, stats(Arc::new(BooleanArray::from(vec![false; rows])))),
+                (
+                    empty,
+                    stats(Arc::new(Int64Array::from(vec![None::<i64>; rows]))),
+                ),
+                (region, stats(Arc::new(StringArray::from(vec!["eu"; rows])))),
+                (
+                    n,
+                    stats(Arc::new(Int64Array::from_iter_values(0..ROWS as i64))),
+                ),
+            ]),
+            ROWS,
+        );
+        assert!(constant.as_ref().is_some_and(|constant| {
+            constant.contains(flag)
+                && constant.contains(empty)
+                && constant.contains(region)
+                && !constant.contains(n)
+        }));
+        let entry = |schema: Option<PhysicalSchema>, constant_columns| {
+            Arc::new(SuperfileEntry {
+                physical_schema: schema.map(Arc::new),
+                constant_columns,
+                ..(*fresh_superfile(ROWS)).clone()
+            })
+        };
+        let part = fresh_part(vec![
+            entry(Some(wide()), constant.clone()),
+            entry(Some(wide()), None),
+            entry(Some(narrow), None),
+            entry(None, None),
+        ]);
+
+        let bytes = encode(&part);
+        let mut cursor = Cursor::new(bytes.as_slice());
+        let AvroValue::Record(fields) =
+            from_avro_datum(schema_shared(), &mut cursor, None).expect("parse")
+        else {
+            panic!("a part is a record");
+        };
+        let written = fields
+            .iter()
+            .find_map(|(name, value)| match value {
+                AvroValue::Array(schemas) if name == "physical_schemas" => Some(schemas.len()),
+                _ => None,
+            })
+            .expect("the schema table");
+        assert_eq!(written, 2, "the two wide entries share one written schema");
+
+        let decoded = decode(&bytes, &LegacyNames::none()).expect("decode");
+        let schema = |i: usize| decoded.superfiles[i].physical_schema.as_ref();
+        let (first, second) = (schema(0).expect("wide"), schema(1).expect("wide"));
+        assert!(Arc::ptr_eq(first, second), "equal schemas decode shared");
+        assert_eq!(**first, wide());
+        let third = schema(2).expect("narrow");
+        assert!(!Arc::ptr_eq(first, third));
+        assert_eq!(third.columns().len(), 2);
+        assert!(schema(3).is_none());
+        assert_eq!(decoded.superfiles[0].constant_columns, constant);
+        assert!(
+            decoded.superfiles[1..]
+                .iter()
+                .all(|e| e.constant_columns.is_none())
+        );
+
+        let older = encode_at(&part, SummaryWireMode::Full, WireFormat::Ids);
+        let decoded = decode(&older, &LegacyNames::none()).expect("decode the older format");
+        assert_eq!(decoded.format_version, FORMAT_VERSION_IDS);
+        let (first, second) = (
+            decoded.superfiles[0]
+                .physical_schema
+                .as_ref()
+                .expect("wide"),
+            decoded.superfiles[1]
+                .physical_schema
+                .as_ref()
+                .expect("wide"),
+        );
+        assert!(Arc::ptr_eq(first, second), "shared after decode");
+        assert!(
+            decoded
+                .superfiles
+                .iter()
+                .all(|e| e.constant_columns.is_none())
+        );
+    }
+
     /// A part written before field ids keys its summaries by column name.
     /// This one is a committed fixture, not re-encoded bytes: it was written
     /// by an older engine over a table with one `title` column, and its
@@ -2260,8 +2597,9 @@ mod tests {
         for path in paths {
             let bytes = std::fs::read(&path).expect("read part");
             let part = decode(&bytes, &legacy).expect("old part decodes");
-            assert_ne!(
-                part.format_version, FORMAT_VERSION_IDS,
+            assert!(
+                part.format_version != FORMAT_VERSION_IDS
+                    && part.format_version != FORMAT_VERSION_SHARED_SCHEMAS,
                 "the fixture predates ids"
             );
             for sf in &part.superfiles {
@@ -2321,20 +2659,21 @@ mod tests {
         }
     }
 
-    /// Both format majors decode; anything newer is refused as incompatible,
-    /// with the message naming the newest version this reader knows.
+    /// Every supported major decodes; anything newer is refused as
+    /// incompatible, with the message naming the newest version this reader
+    /// knows.
     #[test]
-    fn check_major_accepts_both_supported_majors_and_refuses_a_newer_one() {
-        for ok in ["1.0", "1.7", "2.0", "2.3", "3.0", "3.3"] {
+    fn check_major_accepts_the_supported_majors_and_refuses_a_newer_one() {
+        for ok in ["1.0", "1.7", "2.0", "2.3", "3.0", "3.3", "4.0", "4.2"] {
             check_major(ok).unwrap_or_else(|e| panic!("{ok} must be accepted: {e:?}"));
         }
-        for bad in ["4.0", "0.9", ""] {
+        for bad in ["5.0", "0.9", ""] {
             let err = check_major(bad).expect_err("newer or malformed major is refused");
             assert!(
                 matches!(
                     &err,
                     PartParseError::IncompatibleMajorVersion { got, supported }
-                        if got == bad && supported == FORMAT_VERSION_IDS
+                        if got == bad && supported == FORMAT_VERSION_SHARED_SCHEMAS
                 ),
                 "{bad}: {err:?}"
             );
@@ -2353,8 +2692,8 @@ mod tests {
             ),
             ("uri".into(), AvroValue::String("not-a-uuid".into())),
         ]);
-        let err =
-            decode_superfile(rec, &OpenBlobBudget::unlimited(), None).expect_err("bad uri uuid");
+        let err = decode_superfile(rec, &OpenBlobBudget::unlimited(), None, None)
+            .expect_err("bad uri uuid");
         assert!(
             matches!(err, PartParseError::BadSuperfileId(_)),
             "got {err:?}"
@@ -2464,6 +2803,7 @@ mod tests {
             },
         );
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,

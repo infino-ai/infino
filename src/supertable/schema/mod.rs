@@ -122,6 +122,10 @@ impl FieldId {
     /// Reserved key under which a manifest part's aggregate carries the
     /// birth-version range of its superfiles. Not a column.
     pub const BIRTH_VERSION: FieldId = FieldId(u32::MAX);
+    /// The flag index's column (`inf.flags`): derived from the boolean
+    /// columns and never minted, so outside `1..=last_field_id` too. The
+    /// table's term index files each flag's term under it.
+    pub(crate) const FLAGS: FieldId = FieldId(u32::MAX - 1);
 
     /// The key the table-level term index files `term` of this column under:
     /// the id in decimal, then the same separator and term bytes as a
