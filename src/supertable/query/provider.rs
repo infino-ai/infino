@@ -11567,6 +11567,25 @@ pub(crate) mod tests {
             reader.manifest().term_index_complete(),
             "the term index lists every file, so it may prune parts"
         );
+        // Part pruning on a flag of `a`: the index lists it only in the new file, and the
+        // older files' parts, which hold `a` true without the index, stay.
+        let a = reader.manifest().flag_id("a").expect("a flag");
+        let leaf = PruneLeaf::TermPresence {
+            column: FLAGS_COLUMN.to_owned(),
+            terms: vec![a.to_string()],
+            mode: BoolMode::And,
+        };
+        let kept = reader
+            .manifest()
+            .get_pruned_superfiles(&[leaf])
+            .await
+            .expect("prune");
+        // The new file and the two older ones holding `a` true (seq 0 and 2).
+        assert!(
+            kept.len() >= 3,
+            "older files holding a true flag stay: {}",
+            kept.len()
+        );
         let ctx = reader.sql_session_context().expect("session");
         for (sql, want) in [
             ("SELECT count(*) FROM supertable WHERE a", 3),

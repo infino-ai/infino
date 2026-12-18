@@ -346,6 +346,11 @@ async fn parts_holding_routed_superfiles(
 ) -> Result<Option<HashSet<PartId>>, TermIndexError> {
     let mut kept: Option<HashSet<PartId>> = None;
     for leaf in leaves {
+        // A part may hold files written without the flag index, which the term index lists
+        // with no flag terms: only each file's own summary can rule them out.
+        if leaf.names_flags() {
+            continue;
+        }
         let Some(routed) = index.route_leaf(leaf, snapshot).await? else {
             continue;
         };

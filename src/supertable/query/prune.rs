@@ -110,6 +110,18 @@ impl PruneLeaf {
         Some(PruneLeaf::AnyOf(branches))
     }
 
+    /// Whether this leaf, or one of its branches, tests the flag index ([`FLAGS_COLUMN`]).
+    pub(crate) fn names_flags(&self) -> bool {
+        match self {
+            PruneLeaf::TermPresence { column, .. } => column == FLAGS_COLUMN,
+            PruneLeaf::AnyOf(branches) => branches.iter().flatten().any(Self::names_flags),
+            PruneLeaf::Prefix { .. }
+            | PruneLeaf::Scalar(_)
+            | PruneLeaf::ScalarValueSet { .. }
+            | PruneLeaf::NullCheck { .. } => false,
+        }
+    }
+
     /// Whether evaluating this leaf may read the table's term index.
     fn reads_term_index(&self) -> bool {
         match self {
@@ -138,6 +150,9 @@ impl PruneLeaf {
                 .collect::<Vec<_>>()
         };
         match self {
+            // A part's flag summary folds only the files holding the flag index: a file
+            // written without it may still hold the flag true.
+            PruneLeaf::TermPresence { column, .. } if column == FLAGS_COLUMN => None,
             PruneLeaf::TermPresence {
                 column,
                 terms,
