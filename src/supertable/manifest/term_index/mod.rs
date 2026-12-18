@@ -249,7 +249,7 @@ const SLICE_READ_MERGE_OVERFETCH_BYTES: usize = 1024 * 1024;
 /// client keeps far more warm connections than this. Each task holds one
 /// object at a time, so this many of the largest tier object bounds the
 /// transfer's memory.
-const LAYER_FETCH_CONCURRENCY: usize = 64;
+pub(crate) const LAYER_FETCH_CONCURRENCY: usize = 64;
 
 /// Objects of one kind a build writes at once; the write-side twin of
 /// [`LAYER_FETCH_CONCURRENCY`]. A build writes its tier objects and its

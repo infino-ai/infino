@@ -34,6 +34,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+use futures::{StreamExt, stream};
 use tokio::sync::{RwLock, RwLockWriteGuard};
 use tracing::debug;
 
@@ -43,7 +44,9 @@ use crate::{
         ManifestSnapshot,
         error::{BuildError, CommitError, GcError},
         gc::{list_refs, term_index_slices},
-        manifest::term_index::STORAGE_PREFIX as TERM_INDEX_STORAGE_PREFIX,
+        manifest::term_index::{
+            LAYER_FETCH_CONCURRENCY, STORAGE_PREFIX as TERM_INDEX_STORAGE_PREFIX,
+        },
     },
 };
 
@@ -225,11 +228,24 @@ async fn first_absent(
     storage: &dyn StorageProvider,
     uris: Vec<String>,
 ) -> Result<Option<String>, CommitError> {
-    for uri in uris {
-        match storage.head(&uri).await {
-            Ok(_) => {}
-            Err(StorageError::NotFound { .. }) => return Ok(Some(uri)),
-            Err(error) => return Err(CommitError::Storage(error)),
+    // HEADs finish out of order, so hold their results until every earlier URI is known present;
+    // the first absent object is then the one a sequential scan would have found.
+    let mut heads = stream::iter(uris.into_iter().enumerate())
+        .map(|(index, uri)| async move {
+            let head = storage.head(&uri).await;
+            (index, uri, head)
+        })
+        .buffer_unordered(LAYER_FETCH_CONCURRENCY);
+    let mut next = 0;
+    let mut ready = BTreeMap::new();
+    while let Some((index, uri, head)) = heads.next().await {
+        ready.insert(index, (uri, head));
+        while let Some((uri, head)) = ready.remove(&next) {
+            match head {
+                Ok(_) => next += 1,
+                Err(StorageError::NotFound { .. }) => return Ok(Some(uri)),
+                Err(error) => return Err(CommitError::Storage(error)),
+            }
         }
     }
     Ok(None)
