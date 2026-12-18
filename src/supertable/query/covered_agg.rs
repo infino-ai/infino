@@ -82,8 +82,8 @@ use std::{
     time::Instant,
 };
 
-use arrow_array::ArrayRef;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, new_empty_array};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::{
     catalog::TableProvider,
     common::{
@@ -1844,12 +1844,26 @@ fn rewrite_grouped_count_from_value_counts(
         }
         // Named and qualified exactly as the aggregate's output, which may be
         // the plan's root: the schema a rule leaves must be the one it found.
-        let columns = (1..=aggregate.schema.fields().len())
-            .map(|index| col(format!("column{index}")))
-            .collect();
+        let schema = Arc::new(Schema::new(vec![
+            aggregate
+                .schema
+                .field(0)
+                .as_ref()
+                .clone()
+                .with_name(GROUP_VALUE),
+            aggregate
+                .schema
+                .field(1)
+                .as_ref()
+                .clone()
+                .with_name(GROUP_COUNT),
+        ]));
         return Ok(Some(
-            LogicalPlanBuilder::values_with_schema(rows, &aggregate.schema)?
-                .project(as_output(&aggregate.schema, columns))?
+            LogicalPlanBuilder::from(groups_plan(rows, schema)?)
+                .project(as_output(
+                    &aggregate.schema,
+                    vec![col(GROUP_VALUE), col(GROUP_COUNT)],
+                ))?
                 .build()?,
         ));
     }
@@ -2231,30 +2245,69 @@ pub(super) fn grouping_from_terms(
     Ok(Some(plan))
 }
 
-/// One row of `(value, count)` per value of `counts`, cast to the grouping
-/// column's `group_type`, and one for the null group when `nulls` rows are
-/// null; why not, when one does not fit.
+/// One `(value, count)` per value of `counts`, cast to the grouping column's
+/// `group_type`, and one for the null group when `nulls` rows are null; why
+/// not, when one does not fit.
 fn group_rows(
     counts: &Counts,
     nulls: u64,
     group_type: &DataType,
-) -> Result<Vec<Vec<Expr>>, &'static str> {
+) -> Result<Vec<(ScalarValue, i64)>, &'static str> {
     let mut rows = Vec::with_capacity(counts.len() + 1);
     for (value, count) in counts.iter() {
         let count = i64::try_from(count).map_err(|_| "a count overflows")?;
         let value = value
             .cast_to(group_type)
             .map_err(|_| "a value does not cast to the column's type")?;
-        rows.push(vec![lit(value), lit(count)]);
+        rows.push((value, count));
     }
     if nulls > 0 {
         let (Ok(nulls), Ok(null)) = (i64::try_from(nulls), ScalarValue::try_from(group_type))
         else {
             return Err("the null group does not fit");
         };
-        rows.push(vec![lit(null), lit(nulls)]);
+        rows.push((null, nulls));
     }
     Ok(rows)
+}
+
+/// A scan of `rows`, the groups answered from statistics, as one batch of
+/// `schema`: the group's value, then its count. A batch in a memory table,
+/// not a `VALUES` list of literals: the optimizer rewrites every expression
+/// of a plan on each of its passes, so a column of a thousand values as
+/// literals cost several milliseconds a statement, more than scanning a
+/// small table's rows.
+fn groups_plan(rows: Vec<(ScalarValue, i64)>, schema: SchemaRef) -> DfResult<LogicalPlan> {
+    let (values, counts): (Vec<ScalarValue>, Vec<i64>) = rows.into_iter().unzip();
+    let values = if values.is_empty() {
+        new_empty_array(schema.field(0).data_type())
+    } else {
+        ScalarValue::iter_to_array(values)?
+    };
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![values, Arc::new(Int64Array::from(counts)) as ArrayRef],
+    )?;
+    let table = MemTable::try_new(schema, vec![vec![batch]])?;
+    LogicalPlanBuilder::scan(
+        STATISTICS_GROUPS_TABLE,
+        provider_as_source(Arc::new(table) as Arc<dyn TableProvider>),
+        None,
+    )?
+    .build()
+}
+
+/// The relation [`groups_plan`] scans.
+pub(crate) const STATISTICS_GROUPS_TABLE: &str = "__statistics_groups";
+
+/// Whether an `EXPLAIN`'s text reads a table: a `TableScan` of any relation
+/// but the groups answered from statistics ([`groups_plan`]), which hold no
+/// row of the table.
+#[cfg(test)]
+pub(crate) fn reads_a_table(explained: &str) -> bool {
+    explained
+        .lines()
+        .any(|line| line.contains("TableScan") && !line.contains(STATISTICS_GROUPS_TABLE))
 }
 
 /// The grouped count over the `restricted` scan of `scan`'s superfiles,
@@ -2266,7 +2319,7 @@ fn union_with_scanned_groups(
     restricted: SupertableProvider,
     group_column: &Column,
     nulls_filtered: bool,
-    rows: Vec<Vec<Expr>>,
+    rows: Vec<(ScalarValue, i64)>,
 ) -> DfResult<LogicalPlan> {
     let mut scanned = LogicalPlanBuilder::scan(
         scan.table_name.clone(),
@@ -2287,18 +2340,16 @@ fn union_with_scanned_groups(
     let groups = if rows.is_empty() {
         LogicalPlanBuilder::from(scanned)
     } else {
-        let schema = Arc::new(DFSchema::from_unqualified_fields(
+        let schema = Arc::new(Schema::new(
             scanned
                 .schema()
                 .fields()
                 .iter()
                 .map(|field| field.as_ref().clone())
-                .collect::<Vec<_>>()
-                .into(),
-            HashMap::new(),
-        )?);
+                .collect::<Vec<_>>(),
+        ));
         // A union is named by its first input.
-        let answered = LogicalPlanBuilder::values_with_schema(rows, &schema)?.build()?;
+        let answered = groups_plan(rows, schema)?;
         LogicalPlanBuilder::from(scanned).union(answered)?
     };
     // A group's sum is never null: a group has at least one row. The
