@@ -7411,8 +7411,8 @@ mod tests {
     const EVERY_ROW_ROWS: i64 = 50;
 
     /// A range on a range-indexed column that every file's statistics show holds every row is
-    /// checked nowhere in the plan, and a count under it alone is answered from the statistics;
-    /// one they cannot show is checked.
+    /// checked nowhere in the plan, and a count or sum under it alone is answered from the
+    /// statistics; one they cannot show is checked.
     #[test]
     fn a_range_every_row_of_the_table_holds_is_not_checked() {
         // Two tables of EVERY_ROW_FILES files of EVERY_ROW_ROWS rows, `seq` (range indexed,
@@ -7498,13 +7498,19 @@ mod tests {
                 let sql = format!("SELECT count(*) FROM {table} WHERE {filter}");
                 let want = count(&format!("SELECT count(*) FROM {table} WHERE {oracle}"));
                 assert_eq!(count(&sql), want, "{sql}");
-                // A range every row holds leaves the count to the statistics, reading no file.
+                let sum = format!("SELECT sum(seq) FROM {table} WHERE {filter}");
+                let sum_want = count(&format!("SELECT sum(seq) FROM {table} WHERE {oracle}"));
+                assert_eq!(count(&sum), sum_want, "{sum}");
+                // A range every row holds leaves the count and the sum to the statistics, reading
+                // no file.
                 if dropped && !filter.contains("svc") {
-                    let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
-                    assert!(
-                        !scans(&plan),
-                        "answered from manifest stats, no scan: {sql}"
-                    );
+                    for sql in [&sql, &sum] {
+                        let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+                        assert!(
+                            !scans(&plan),
+                            "answered from manifest stats, no scan: {sql}"
+                        );
+                    }
                 }
                 let select = format!("SELECT seq, svc FROM {table} WHERE {filter}");
                 assert_eq!(checks_seq(&select), !dropped, "{select}");
@@ -9666,7 +9672,25 @@ mod tests {
     /// reads only the files that can hold a match.
     #[test]
     fn a_flag_filter_is_counted_from_stats() {
-        let conn = connect("memory://").expect("connect");
+        flag_filter_counts(false);
+    }
+
+    /// [`a_flag_filter_is_counted_from_stats`] on a stored table read after a reopen: the flag's
+    /// value counts come back from storage and the manifest is opened again.
+    #[test]
+    fn a_flag_filter_is_counted_from_stats_after_a_reopen() {
+        flag_filter_counts(true);
+    }
+
+    /// The flag counts and rows of [`a_flag_filter_is_counted_from_stats`], on a table in memory,
+    /// or, when `durable`, on one stored and reopened before it is read.
+    fn flag_filter_counts(durable: bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = match durable {
+            true => dir.path().to_str().expect("utf8 path"),
+            false => "memory://",
+        };
+        let conn = connect(uri).expect("connect");
         let schema = Arc::new(Schema::new(vec![
             Field::new("title", DataType::LargeUtf8, false),
             Field::new("quiet", DataType::Boolean, true),
@@ -9693,6 +9717,10 @@ mod tests {
                 None,
             )
             .expect("append mixed");
+        let conn = match durable {
+            true => reopen(&dir),
+            false => conn,
+        };
         let count = |sql: &str| {
             conn.query_sql(sql).expect(sql)[0]
                 .column(0)
