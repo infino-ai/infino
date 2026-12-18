@@ -1693,6 +1693,13 @@ mod tests {
     /// Virtual time a test read may take before it is taken for looping: far past any read here.
     const TEST_READ_BOUND: Duration = Duration::from_secs(3600);
 
+    /// What one read of a body that never sends a frame costs: the GETs it makes and the virtual
+    /// time it takes before the read fails. Each GET is answered with headers, then stalls for
+    /// `BODY_IDLE`; the read asks again, past `MAX_TRANSIENT_RETRIES`, until `STALL_WITHIN` passes
+    /// without a byte. A change to either number is a change in a stalled read's cost.
+    const DEAD_BODY_GETS: usize = 47;
+    const DEAD_BODY_TIME: Duration = Duration::from_millis(302_150);
+
     type Body = BoxStream<'static, Result<Bytes, StorageError>>;
 
     /// `OBJECT`'s bytes in `range`.
@@ -2138,7 +2145,8 @@ mod tests {
     }
 
     /// A body stalled on every request ends the read with a transient error that names the stall,
-    /// once `STALL_WITHIN` has passed without a byte: past the count, not at it.
+    /// once `STALL_WITHIN` has passed without a byte: past the count, not at it. One such read
+    /// costs [`DEAD_BODY_GETS`] GETs over [`DEAD_BODY_TIME`].
     #[tokio::test(start_paused = true)]
     async fn a_stall_on_every_request_ends_in_a_transient_error() {
         let hedges = UsageMeter::new();
@@ -2157,12 +2165,14 @@ mod tests {
             "{}",
             opens.count()
         );
+        assert_eq!(opens.count(), DEAD_BODY_GETS);
         assert!(started.elapsed() >= STALL_WITHIN, "{:?}", started.elapsed());
         assert!(
             started.elapsed() < STALL_WITHIN + BODY_IDLE + backoff(MAX_TRANSIENT_RETRIES),
             "it stops at the first stall past the window: {:?}",
             started.elapsed()
         );
+        assert_eq!(started.elapsed(), DEAD_BODY_TIME);
     }
 
     /// A read whose body stalls more times in a row than the count, while the store keeps
