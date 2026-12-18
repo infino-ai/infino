@@ -4162,20 +4162,21 @@ pub(crate) async fn assemble_hnsw_sections(
         collect_hnsw_plane(manifest, column, dim, None, metric).await?
     };
     // Size the scorer from the DECODED plane, not the metadata pre-count `n`
-    // (which only sizes the probe step). The decode can skip a superfile the
-    // footer-only count still includes — `materialized_index_rows_*` returns
-    // `None` on a transient range/parse fault, not just an absent column — so
-    // trusting `n` here could slice the scorer past its buffer. If the decoded
-    // plane and the doc-id pass disagree, a transient fault desynced the two
-    // reads and a graph built now would mismap nodes to ids: skip it and serve
-    // ivf; the next drain rebuilds.
+    // (which only sizes the probe step). A failed row read or a subsection that
+    // does not parse fails either pass outright (`materialized_index_rows_*`
+    // returns `None` only for a file without the column), and the doc-id pass
+    // already matched `n`, so both passes read the same rows of the same
+    // immutable files under one manifest, and the counts agree. A mismatch is
+    // near-unreachable: only a decode that answers differently on a second read
+    // of the same bytes, which is a bug. The guard stays because a graph built
+    // over such a plane would mismap nodes to ids; the build serves ivf instead.
     let decoded_rows = full_plane.rows(dim);
     if decoded_rows != doc_ids.len() {
         tracing::warn!(
             column,
             doc_ids = doc_ids.len(),
             decoded_rows,
-            "hnsw: decoded plane row count != doc-id count (transient read fault?)"
+            "hnsw: decoded plane row count != doc-id count"
         );
         return Ok(IndexOutcome::Unavailable(
             IndexUnavailable::PlaneRowMismatch {
