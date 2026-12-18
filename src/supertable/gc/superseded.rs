@@ -20,9 +20,10 @@
 //!                        skip keys the latest manifest names ──► DELETE the rest
 //! ```
 //!
-//! From the pointer re-read to the last DELETE the sweep holds the handle's fence, so no commit on
-//! the handle publishes a manifest naming a key between the keep-set and the delete, and a commit
-//! that found a key stored before it went writes it again (see [`fence`](super::fence)).
+//! From the pointer re-read to the last DELETE of each batch the sweep holds the handle's fence,
+//! so no commit on the handle publishes a manifest naming a key between the keep-set and the
+//! delete, and a commit waits for one batch rather than the whole sweep. A commit that found a key
+//! stored before it went writes it again (see [`fence`](super::fence)).
 //!
 //! An upload whose commit has not landed is in no committed manifest, so no commit can have
 //! recorded it, and this sweep cannot delete it. Objects no commit ever published (a failed or
@@ -46,8 +47,8 @@ use crate::{
         ManifestSnapshot,
         error::GcError,
         gc::{
-            delete_objects, forget_seen_term_index_objects, list_refs, refresh_to_committed,
-            term_index_slices,
+            RECLAIM_GATE_BATCH, delete_objects, forget_seen_term_index_objects, list_refs,
+            refresh_to_committed, term_index_slices,
         },
         handle::SupertableInner,
         manifest::{ManifestLoadError, SuperfileEntry, commit::manifest_uri, list::RoutingRef},
@@ -137,54 +138,107 @@ impl Superseded {
 }
 
 /// Delete `superseded` against the table's committed state now. The caller has already waited the
-/// grace. If the pointer cannot be re-read, nothing is deleted and the keys go back on the handle
-/// for its next sweep: a keep-set that cannot be verified is the input that deletes live data.
+/// grace. If the pointer cannot be re-read, nothing further is deleted and what is left goes back
+/// on the handle for its next sweep: a keep-set that cannot be verified is the input that deletes
+/// live data.
 pub(in crate::supertable) async fn reclaim(
     inner: &SupertableInner,
     superseded: Superseded,
 ) -> Result<ReclaimReport, GcError> {
     let storage = inner.options.storage.clone().ok_or(GcError::NoStorage)?;
-    let sweeping = inner.reclaim_fence.sweep().await;
-    if let Err(error) = refresh_to_committed(inner).await {
-        // A purge took the objects this sweep exists to delete, so there is
-        // nothing left to do and nothing worth reporting. The keys are let go
-        // rather than held: no later sweep can run against a dead handle.
-        if table_was_purged(storage.as_ref(), &error).await {
-            debug!("gc: table dropped before its superseded objects were reclaimed");
-            return Ok(ReclaimReport::default());
-        }
-        inner.hold_superseded(superseded);
-        return Err(error);
-    }
-    let latest = inner.manifest.load_full();
-    let latest_list = manifest_uri(latest.get_manifest_id());
-    let referenced: HashSet<&str> = list_refs(&latest).chain([latest_list.as_str()]).collect();
-
     let Superseded {
         keys,
         term_index_roots,
     } = superseded;
     let mut report = ReclaimReport::default();
-    let (kept, mut targets): (Vec<String>, Vec<String>) = keys
-        .into_iter()
-        .partition(|key| referenced.contains(key.as_str()));
-    report.still_referenced = kept.len();
-    targets.extend(
-        orphaned_slices(storage.as_ref(), &term_index_roots, latest.term_index_ref()).await,
-    );
+    let mut keys = keys;
+    // Enumerate the replaced roots' slices outside the fence: the batch re-check below decides
+    // which of them the latest root still names, so the hold is only the deletes.
+    let mut slices = orphaned_slices(storage.as_ref(), &term_index_roots).await;
+    let mut term_index_roots = term_index_roots;
+    let mut checked_manifest_id = None;
+    let mut first = true;
 
-    let swept: HashSet<String> = targets.iter().cloned().collect();
-    forget_seen_term_index_objects(inner, &swept);
-    delete_objects(inner, &storage, targets, |key, result| match result {
-        Ok(()) => report.deleted += 1,
-        Err(error) => {
-            report.failed += 1;
-            warn!(object = %key, %error, "gc: failed to delete a superseded object; the next listing sweep reclaims it");
+    // One fence hold per batch: a publish waits for at most `RECLAIM_GATE_BATCH` deletes, and
+    // every batch re-checks the pointer first, so one that landed between batches is not lost.
+    while first || !keys.is_empty() || !slices.is_empty() {
+        let sweeping = inner.reclaim_fence.sweep().await;
+        if let Err(error) = refresh_to_committed(inner).await {
+            // A purge took the objects this sweep exists to delete, so there is
+            // nothing left to do and nothing worth reporting. The keys are let go
+            // rather than held: no later sweep can run against a dead handle.
+            if table_was_purged(storage.as_ref(), &error).await {
+                debug!("gc: table dropped before its superseded objects were reclaimed");
+                return Ok(ReclaimReport::default());
+            }
+            // Slices are re-derived from their roots on the next sweep; roots whose slices were
+            // all dealt with are no longer needed.
+            let term_index_roots = if slices.is_empty() {
+                Vec::new()
+            } else {
+                mem::take(&mut term_index_roots)
+            };
+            inner.hold_superseded(Superseded {
+                keys: mem::take(&mut keys),
+                term_index_roots,
+            });
+            return Err(error);
         }
-    })
-    .await;
-    sweeping.deleted(swept);
+        let latest = inner.manifest.load_full();
+        let manifest_id = latest.get_manifest_id();
+        if checked_manifest_id != Some(manifest_id) {
+            let latest_list = manifest_uri(manifest_id);
+            let referenced: HashSet<&str> =
+                list_refs(&latest).chain([latest_list.as_str()]).collect();
+            let (kept, remaining): (Vec<String>, Vec<String>) = keys
+                .drain(..)
+                .partition(|key| referenced.contains(key.as_str()));
+            report.still_referenced += kept.len();
+            keys = remaining;
+            // A publish that landed between batches may name a replaced slice again. The latest
+            // root is the authority on which slices are live now. With no slices left there is
+            // nothing to filter, and the root read would be a request per sweep for nothing.
+            if !slices.is_empty()
+                && let Some(root) = latest.term_index_ref()
+            {
+                match term_index_slices(storage.as_ref(), root).await {
+                    Ok(live) => {
+                        let live: HashSet<String> = live.into_iter().collect();
+                        slices.retain(|slice| !live.contains(slice));
+                    }
+                    Err(error) => {
+                        warn!(%error, "gc: could not read the latest term-index root; leaving replaced slices to the listing sweep");
+                        slices.clear();
+                    }
+                }
+            }
+            checked_manifest_id = Some(manifest_id);
+        }
+        first = false;
 
+        let mut batch: Vec<String> = keys.drain(..keys.len().min(RECLAIM_GATE_BATCH)).collect();
+        if batch.len() < RECLAIM_GATE_BATCH {
+            let take = slices.len().min(RECLAIM_GATE_BATCH - batch.len());
+            batch.extend(slices.drain(..take));
+        }
+        if batch.is_empty() {
+            sweeping.release();
+            break;
+        }
+        let swept: HashSet<String> = batch.iter().cloned().collect();
+        forget_seen_term_index_objects(inner, &swept);
+        delete_objects(inner, &storage, batch, |key, result| match result {
+            Ok(()) => report.deleted += 1,
+            Err(error) => {
+                report.failed += 1;
+                warn!(object = %key, %error, "gc: failed to delete a superseded object; the next listing sweep reclaims it");
+            }
+        })
+        .await;
+        sweeping.deleted(swept);
+    }
+
+    let latest = inner.manifest.load_full();
     debug!(
         deleted = report.deleted,
         still_referenced = report.still_referenced,
@@ -250,32 +304,14 @@ async fn table_was_purged(storage: &dyn StorageProvider, error: &GcError) -> boo
         .is_ok_and(|objects| objects.is_empty())
 }
 
-/// The slices the replaced term-index `roots` name and the `latest` root does not. A rebuilt index
-/// can hold slices with the same content, and so the same name, as the one it replaced, so the
-/// latest root's slices are always subtracted. A root that cannot be read leaves its slices to the
-/// listing sweep.
-async fn orphaned_slices(
-    storage: &dyn StorageProvider,
-    roots: &[RoutingRef],
-    latest: Option<&RoutingRef>,
-) -> Vec<String> {
-    if roots.is_empty() {
-        return Vec::new();
-    }
-    let live: HashSet<String> = match latest {
-        Some(root) => match term_index_slices(storage, root).await {
-            Ok(slices) => slices.into_iter().collect(),
-            Err(error) => {
-                warn!(%error, "gc: could not read the latest term-index root; leaving replaced slices to the listing sweep");
-                return Vec::new();
-            }
-        },
-        None => HashSet::new(),
-    };
+/// The slices the replaced term-index `roots` name. The caller subtracts the slices the latest root
+/// names, since a rebuilt index can hold slices with the same content, and so the same name, as the
+/// one it replaced. A root that cannot be read leaves its slices to the listing sweep.
+async fn orphaned_slices(storage: &dyn StorageProvider, roots: &[RoutingRef]) -> Vec<String> {
     let mut orphaned = Vec::new();
     for root in roots {
         match term_index_slices(storage, root).await {
-            Ok(slices) => orphaned.extend(slices.into_iter().filter(|slice| !live.contains(slice))),
+            Ok(slices) => orphaned.extend(slices),
             Err(error) => {
                 warn!(%error, "gc: could not read a replaced term-index root; leaving its slices to the listing sweep")
             }

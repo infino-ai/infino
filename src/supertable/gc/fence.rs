@@ -129,6 +129,9 @@ impl Sweeping<'_> {
             log.deleted.push_back((sweep, Arc::new(keys)));
         }
     }
+
+    /// Let the fence go without recording a delete, for a sweep that found nothing it may delete.
+    pub(in crate::supertable) fn release(self) {}
 }
 
 /// A publish's place against the sweeps on its handle; see [`ReclaimFence::ticket`].

@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    future, iter,
+    future, iter, mem,
     sync::{Arc, PoisonError},
     time::{Duration, SystemTime},
 };
@@ -51,6 +51,13 @@ pub(crate) const DEFAULT_SUPERFILE_RECLAIM_GRACE: Duration = Duration::from_secs
 /// 66 rounds of 70 ms. A DELETE carries no body, so the width costs no memory, and the store
 /// answers them at this rate without refusing.
 pub(crate) const RECLAIM_CONCURRENCY: usize = 256;
+
+/// Most objects one sweep deletes under a single hold of the reclaim fence. The hold is what a
+/// publish on the same handle waits for, so it is bounded at one DELETE wave rather than the whole
+/// sweep: between holds the sweep re-reads the pointer and drops whatever a publish that landed
+/// meanwhile names. One wave is the shortest hold that keeps a compaction's reclaim at full
+/// concurrency; a publish waits behind at most this many deletes.
+const RECLAIM_GATE_BATCH: usize = RECLAIM_CONCURRENCY;
 
 /// Most referenced-but-unlisted superfiles one sweep confirms with a HEAD. A table that has lost
 /// more than this is already reported loudly, and a HEAD each for thousands would stall the sweep.
@@ -425,6 +432,40 @@ async fn live_set(
     })
 }
 
+/// Re-read the pointer and, if the manifest moved past `checked_manifest_id`, rebuild the
+/// keep-set and drop from `candidates` what the newer manifest references. Returns the manifest
+/// id the keep-set now matches. Call with the reclaim fence held: the pointer must not move again
+/// before the caller's deletes, and `live_set` is only rebuilt when the id actually changed, so a
+/// batch that sees no publish costs one pointer read.
+async fn recheck_keep_set(
+    inner: &SupertableInner,
+    storage: &Arc<dyn StorageProvider>,
+    candidates: &mut Vec<(String, u64, SystemTime)>,
+    absent: &mut AbsentSuperfiles,
+    checked_manifest_id: u64,
+    report: &mut GcReport,
+) -> Result<u64, GcError> {
+    refresh_to_committed(inner).await?;
+    if inner.manifest.load().manifest_id == checked_manifest_id {
+        return Ok(checked_manifest_id);
+    }
+    let recheck = live_set(inner, storage).await?;
+    absent.retain_referenced(&recheck.uris);
+    let before = candidates.len();
+    candidates.retain(|(key, _, _)| !recheck.uris.contains(key));
+    let rescued = before - candidates.len();
+    report.objects_skipped_live += rescued as u64;
+    if rescued > 0 {
+        debug!(
+            rescued,
+            from_manifest = checked_manifest_id,
+            to_manifest = recheck.manifest_id,
+            "gc: a commit landed mid-sweep; keeping objects it references"
+        );
+    }
+    Ok(recheck.manifest_id)
+}
+
 /// Delete storage objects not referenced by the current manifest once they are
 /// older than `safety_gap`. Supersedes inline post-commit deletes so readers
 /// pinned to an older snapshot cannot lose bytes mid-fetch.
@@ -555,78 +596,71 @@ pub(super) async fn gc_storage_sweep_for_inner(
     // release it rather than carry it alongside the second.
     drop(live_uris);
 
-    // A commit may have landed while the listing ran, so re-read the pointer and put back anything
-    // the newer manifest references. Only the pointer is re-read up front: rebuilding the keep-set
-    // costs a slow-state fetch on a vector table, so it happens solely when the manifest actually
-    // moved. Candidates can only be removed here, never added, so a re-check that comes back with a
-    // partial view keeps more than it should rather than deleting something it cannot see.
-    //
-    // The same re-read vets the absent superfiles, which is why they alone can trigger it: the HEADs
-    // above already ran, so only a key the newer manifest still references is loss.
-    // From the re-read of the pointer to the last delete, no publish on this handle swaps the
-    // pointer: one would name an object this sweep is about to delete (see `fence`).
-    let sweeping = inner.reclaim_fence.sweep().await;
+    // A commit may have landed while the listing ran, and one may land between two batches of
+    // deletes, so every batch re-reads the pointer under a fresh hold of the fence and keeps what
+    // the newer manifest references. A re-check can only remove candidates, never add, so a
+    // partial view keeps more than it should rather than deleting something it cannot see. The
+    // hold covers one batch, so a publish waits for at most one DELETE wave, not the whole sweep.
     let mut checked_manifest_id = live_manifest_id;
-    if !candidates.is_empty() || !absent.is_empty() {
-        refresh_to_committed(inner).await?;
-        if inner.manifest.load().manifest_id != live_manifest_id {
-            let recheck = live_set(inner, &storage).await?;
-            checked_manifest_id = recheck.manifest_id;
-            absent.retain_referenced(&recheck.uris);
-            let before = candidates.len();
-            candidates.retain(|(key, _, _)| !recheck.uris.contains(key));
-
-            let rescued = before - candidates.len();
-            report.objects_skipped_live += rescued as u64;
-            if rescued > 0 {
-                debug!(
-                    rescued,
-                    from_manifest = live_manifest_id,
-                    to_manifest = recheck.manifest_id,
-                    "gc: a commit landed mid-sweep; keeping objects it references"
-                );
-            }
-        }
-    }
-
-    absent.report(checked_manifest_id);
-
-    let now = SystemTime::now();
     let mut young_superfiles_deleted = 0u64;
-    let mut listed: HashMap<String, (u64, SystemTime)> = HashMap::with_capacity(candidates.len());
-    let keys: Vec<String> = candidates
-        .into_iter()
-        .map(|(key, size, last_modified)| {
-            listed.insert(key.clone(), (size, last_modified));
-            key
-        })
-        .collect();
-    let swept: HashSet<String> = keys.iter().cloned().collect();
-    forget_seen_term_index_objects(inner, &swept);
-    delete_objects(inner, &storage, keys, |key, result| match result {
-        Ok(()) => {
-            let (size, last_modified) = listed[&key];
-            report.objects_deleted += 1;
-            report.bytes_freed += size;
-            let age = now.duration_since(last_modified).unwrap_or_default();
-            if age < YOUNG_SUPERFILE_DELETE_AGE && key.ends_with(SUPERFILE_KEY_SUFFIX) {
-                young_superfiles_deleted += 1;
-                info!(
-                    object = %key,
-                    bytes = size,
-                    age_secs = age.as_secs(),
-                    manifest_id = checked_manifest_id,
-                    "gc: deleted a young superfile unreferenced by the committed manifest"
-                );
+    let now = SystemTime::now();
+    while !candidates.is_empty() || !absent.is_empty() {
+        let sweeping = inner.reclaim_fence.sweep().await;
+        checked_manifest_id = recheck_keep_set(
+            inner,
+            &storage,
+            &mut candidates,
+            &mut absent,
+            checked_manifest_id,
+            &mut report,
+        )
+        .await?;
+        // Once, against the first keep-set the sweep checks: the HEADs above ran before it, so
+        // only a key the newer manifest still references is loss.
+        mem::take(&mut absent).report(checked_manifest_id);
+
+        if candidates.is_empty() {
+            sweeping.release();
+            break;
+        }
+        let batch: Vec<(String, u64, SystemTime)> = candidates
+            .drain(..candidates.len().min(RECLAIM_GATE_BATCH))
+            .collect();
+        let mut listed: HashMap<String, (u64, SystemTime)> = HashMap::with_capacity(batch.len());
+        let keys: Vec<String> = batch
+            .into_iter()
+            .map(|(key, size, last_modified)| {
+                listed.insert(key.clone(), (size, last_modified));
+                key
+            })
+            .collect();
+        let swept: HashSet<String> = keys.iter().cloned().collect();
+        forget_seen_term_index_objects(inner, &swept);
+        delete_objects(inner, &storage, keys, |key, result| match result {
+            Ok(()) => {
+                let (size, last_modified) = listed[&key];
+                report.objects_deleted += 1;
+                report.bytes_freed += size;
+                let age = now.duration_since(last_modified).unwrap_or_default();
+                if age < YOUNG_SUPERFILE_DELETE_AGE && key.ends_with(SUPERFILE_KEY_SUFFIX) {
+                    young_superfiles_deleted += 1;
+                    info!(
+                        object = %key,
+                        bytes = size,
+                        age_secs = age.as_secs(),
+                        manifest_id = checked_manifest_id,
+                        "gc: deleted a young superfile unreferenced by the committed manifest"
+                    );
+                }
             }
-        }
-        Err(e) => {
-            warn!(object = %key, error = %e, "gc: failed to delete orphan object");
-            report.delete_errors += 1;
-        }
-    })
-    .await;
-    sweeping.deleted(swept);
+            Err(e) => {
+                warn!(object = %key, error = %e, "gc: failed to delete orphan object");
+                report.delete_errors += 1;
+            }
+        })
+        .await;
+        sweeping.deleted(swept);
+    }
 
     // A routine sweep stays at `debug`. One that deleted a young superfile (only possible with a
     // gap shorter than a commit can take) or failed a delete is the one worth reading.
