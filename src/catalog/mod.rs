@@ -9824,7 +9824,10 @@ mod tests {
                 let rebuilt = stats
                     .constant_value(entry.n_docs)
                     .and_then(|value| ScalarStatsAgg::constant(&value, entry.n_docs));
-                if column == FieldId::ID_COLUMN || rebuilt.as_ref() != Some(&stats) {
+                if column == FieldId::ID_COLUMN
+                    || stats.min.data_type().is_floating()
+                    || rebuilt.as_ref() != Some(&stats)
+                {
                     continue;
                 }
                 assert!(

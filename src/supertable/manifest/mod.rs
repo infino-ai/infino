@@ -5062,7 +5062,9 @@ impl ConstantColumns {
         ids.sort_unstable();
         // (value, the ids holding it, their statistics), in first-seen order.
         let mut groups: Vec<(ScalarValue, RoaringBitmap, ScalarStatsAgg)> = Vec::new();
-        let mut by_value: HashMap<ScalarValue, usize> = HashMap::new();
+        // Keyed by type too: a value's equality ignores a timestamp's zone, and two columns
+        // of one instant in two zones are not one group.
+        let mut by_value: HashMap<(DataType, ScalarValue), usize> = HashMap::new();
         for id in ids {
             let agg = &stats[&id];
             // A float column keeps its section row even when null throughout: the scan reads float
@@ -5074,19 +5076,23 @@ impl ConstantColumns {
             let Some(value) = agg.constant_value(n_docs) else {
                 continue;
             };
-            let at = match by_value.get(&value) {
+            let key = (value.data_type(), value);
+            let at = match by_value.get(&key) {
                 Some(at) => *at,
                 None => {
-                    let Some(rebuilt) = ScalarStatsAgg::constant(&value, n_docs) else {
+                    let Some(rebuilt) = ScalarStatsAgg::constant(&key.1, n_docs) else {
                         continue;
                     };
-                    groups.push((value.clone(), RoaringBitmap::new(), rebuilt));
-                    by_value.insert(value, groups.len() - 1);
+                    groups.push((key.1.clone(), RoaringBitmap::new(), rebuilt));
+                    by_value.insert(key, groups.len() - 1);
                     groups.len() - 1
                 }
             };
             let (_, ids, stats) = &mut groups[at];
-            if stats == agg {
+            // Ids come in order, so a group's first id is its lowest: one past the widest
+            // range a reader takes keeps its row rather than make the record unreadable.
+            let in_range = ids.min().is_none_or(|lo| id.0 - lo < MAX_ID_SET_RANGE);
+            if stats == agg && in_range {
                 ids.insert(id.0);
             }
         }
@@ -12011,6 +12017,8 @@ mod tests {
             ),
             Arc::new(TimestampMicrosecondArray::from(vec![7; 3]).with_timezone("+05:30")),
             Arc::new(Int64Array::from(vec![None::<i64>; 3])),
+            Arc::new(TimestampMicrosecondArray::from(vec![None; 3]).with_timezone("+05:30")),
+            Arc::new(TimestampMicrosecondArray::from(vec![None; 3]).with_timezone("UTC")),
         ];
         let stats: HashMap<FieldId, ScalarStatsAgg> = columns
             .iter()
@@ -12032,6 +12040,8 @@ mod tests {
             assert_eq!(got, Some(want), "{id:?}");
         }
         assert!(read.contains(FieldId(1)) && read.contains(FieldId(4)));
+        // One null in two zones is two groups: equal as values, not as statistics.
+        assert!(read.contains(FieldId(9)) && read.contains(FieldId(10)));
     }
 
     /// A record that does not read back leaves its columns without statistics, which readers

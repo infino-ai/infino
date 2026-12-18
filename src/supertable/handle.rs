@@ -4170,6 +4170,7 @@ mod tests {
                     .and_then(|value| ScalarStatsAgg::constant(&value, entry.n_docs));
                 if old.contains(&entry.superfile_id)
                     || column == FieldId::ID_COLUMN
+                    || stats.min.data_type().is_floating()
                     || constant.as_ref() != Some(&stats)
                 {
                     continue;
