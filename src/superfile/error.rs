@@ -111,6 +111,14 @@ pub enum BuildError {
 
     #[error("parquet/arrow error during build: {0}")]
     Footer(#[from] crate::superfile::format::footer::FooterError),
+
+    /// A range fetch for stored rows a rebuild reads back failed: `what`
+    /// names the bytes, and the storage error stays typed under it.
+    #[error("{what}: {source}")]
+    RangeFetch {
+        what: String,
+        source: LazyByteSourceError,
+    },
 }
 
 /// Errors that can occur while opening / reading a superfile.
