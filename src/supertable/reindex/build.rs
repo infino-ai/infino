@@ -346,7 +346,7 @@ mod tests {
     fn entry_for(source: &SuperfileReader) -> Arc<SuperfileEntry> {
         let id = Uuid::from_u128(1);
         Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             superfile_id: id,
             uri: SuperfileUri(id),

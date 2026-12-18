@@ -89,7 +89,7 @@ use crate::{
         error::{BuildError, CommitError as ManifestCommitError},
         handle::{Supertable, SupertableInner},
         idempotency::{IdempotencyToken, OwnedToken},
-        manifest::{ConstantFalse, ScalarStatsAgg, SuperfileEntry, SuperfileUri},
+        manifest::{ConstantColumns, ScalarStatsAgg, SuperfileEntry, SuperfileUri},
         query::superfile_reader::superfile_reader,
         reader_cache::ReadIntent,
         schema::{
@@ -812,7 +812,7 @@ async fn append_replacement_rows(
             &reader,
             &manifest.options.legacy_names(),
         ))),
-        constant_false: ConstantFalse::of_stats(&scalar_stats, flat_ids.len() as u64),
+        constant_columns: ConstantColumns::of_stats(&scalar_stats, flat_ids.len() as u64),
         // Stamped to the winning commit version later, in `ManifestSnapshot::update`.
         birth_version: 0,
         superfile_id: preallocated_superfile_id,

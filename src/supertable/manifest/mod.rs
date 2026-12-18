@@ -72,6 +72,7 @@ use arrow_array::*;
 use arrow_schema::{DataType, TimeUnit};
 use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
+use datafusion::scalar::ScalarValue;
 use futures::{
     future,
     future::join_all,
@@ -128,7 +129,7 @@ use crate::{
                 translate_contention, write_manifest, write_object_bytes, write_pointer,
             },
             disk_cache::{KeptWhole, MetadataDiskCache},
-            encoding::SummaryWireMode,
+            encoding::{SummaryWireMode, decode_constant_columns, encode_constant_columns},
             list::{
                 FORMAT_VERSION as LIST_FORMAT_VERSION, Manifest, ManifestPartEntry,
                 PartitionStrategy,
@@ -4947,14 +4948,14 @@ pub enum ScalarStats {
     /// holds, so a handle's cost per superfile does not grow with the
     /// column count.
     ///
-    /// The section holds no row for a boolean column the entry records as
-    /// false in every row ([`SuperfileEntry::constant_false`]); `all_false`
-    /// answers for those. Built only by [`Self::in_section`], from the
-    /// entry, so a sectioned entry never loses its all-false columns.
+    /// The section holds no row for a column the entry records as constant
+    /// ([`SuperfileEntry::constant_columns`]); `constant` answers for those.
+    /// Built only by [`Self::in_section`], from the entry, so a sectioned
+    /// entry never loses its constant columns.
     Section {
         section: Arc<SummariesSection>,
         row: u32,
-        all_false: AllFalseOverlay,
+        constant: ConstantOverlay,
     },
     /// A row of a section the loader could not read, or could not match
     /// to its part. Reads see no statistics, as they would of an empty
@@ -4980,90 +4981,255 @@ impl From<HashMap<FieldId, ScalarStatsAgg>> for ScalarStats {
     }
 }
 
-/// A superfile's boolean columns that are false in every one of its rows,
-/// recorded on its entry by id ([`SuperfileEntry::constant_false`]) in place
-/// of a statistics row each. Every such column has the same statistics, so
-/// one aggregate stands for all of them and is handed out by reference.
+/// A superfile's columns that hold one value in every one of its rows (null
+/// throughout, or one value and no nulls), recorded on its entry
+/// ([`SuperfileEntry::constant_columns`]) in place of a statistics row each.
+/// Such a column's statistics follow from the value and the row count, so a
+/// wide table of mostly-empty or mostly-false columns does not pay a row per
+/// column per superfile for them.
 ///
-/// The columns stay stored in the superfile: this records what the
-/// statistics would say, nothing about the file's layout.
+/// The columns are grouped by value, and each group's statistics are built
+/// once and handed out by reference: a table of thousands of flags holds a
+/// group or two per superfile, not an aggregate per column.
+///
+/// The columns stay stored in the superfile, with their values: this records
+/// what their statistics say, nothing about the file's layout, so any
+/// Parquet reader still reads every column as before.
 #[derive(Debug, PartialEq)]
-pub struct ConstantFalse {
-    ids: RoaringBitmap,
-    /// [`ScalarStatsAgg::all_false`] of the superfile's row count.
+pub struct ConstantColumns {
+    groups: Vec<ConstantGroup>,
+}
+
+/// The columns of one superfile that hold the same one value.
+#[derive(Debug, PartialEq)]
+struct ConstantGroup {
+    /// The value every row holds; a typed null for columns null throughout.
+    value: ScalarValue,
+    ids: IdSet,
+    /// [`ScalarStatsAgg::constant`] of `value` over the superfile's rows.
     stats: ScalarStatsAgg,
 }
 
-impl ConstantFalse {
-    /// The all-false columns among a new superfile's statistics `stats`,
-    /// over its `n_docs` rows; `None` when it has none. The one place a
-    /// writer decides them, so every writer records the same columns.
+impl ConstantColumns {
+    /// The constant columns among a new superfile's statistics `stats`, over
+    /// its `n_docs` rows; `None` when it has none. The one place a writer
+    /// decides them, so every writer records the same columns.
+    ///
+    /// A column is recorded only when [`ScalarStatsAgg::constant`] rebuilds
+    /// exactly the statistics computed from the column, so reading them
+    /// back from the record can never answer differently from the row it
+    /// replaces; a column it cannot rebuild keeps its row.
     pub(crate) fn of_stats(
         stats: &HashMap<FieldId, ScalarStatsAgg>,
         n_docs: u64,
     ) -> Option<Arc<Self>> {
-        let ids: RoaringBitmap = stats
-            .iter()
-            .filter(|(id, agg)| **id != FieldId::ID_COLUMN && agg.is_all_false())
-            .map(|(id, _)| id.0)
+        // In id order, so the groups and their order, and so the bytes the
+        // entry is written as, are the same however the map iterates.
+        let mut ids: Vec<FieldId> = stats
+            .keys()
+            .copied()
+            .filter(|id| *id != FieldId::ID_COLUMN)
             .collect();
-        Self::of_ids(ids, n_docs)
-    }
-
-    /// `ids` as the all-false columns of a superfile of `n_docs` rows;
-    /// `None` when there are none.
-    fn of_ids(ids: RoaringBitmap, n_docs: u64) -> Option<Arc<Self>> {
-        (!ids.is_empty()).then(|| {
-            Arc::new(Self {
-                ids,
-                stats: ScalarStatsAgg::all_false(n_docs),
+        ids.sort_unstable();
+        // (value, the ids holding it, their statistics), in first-seen order.
+        let mut groups: Vec<(ScalarValue, RoaringBitmap, ScalarStatsAgg)> = Vec::new();
+        let mut by_value: HashMap<ScalarValue, usize> = HashMap::new();
+        for id in ids {
+            let agg = &stats[&id];
+            // A float column keeps its section row even when null throughout: the scan reads float
+            // bounds from the section's bound blocks, which hold no row for a constant column. A
+            // float with values is never constant anyway: it has no exact value table.
+            if agg.min.data_type().is_floating() {
+                continue;
+            }
+            let Some(value) = agg.constant_value(n_docs) else {
+                continue;
+            };
+            let at = match by_value.get(&value) {
+                Some(at) => *at,
+                None => {
+                    let Some(rebuilt) = ScalarStatsAgg::constant(&value, n_docs) else {
+                        continue;
+                    };
+                    groups.push((value.clone(), RoaringBitmap::new(), rebuilt));
+                    by_value.insert(value, groups.len() - 1);
+                    groups.len() - 1
+                }
+            };
+            let (_, ids, stats) = &mut groups[at];
+            if stats == agg {
+                ids.insert(id.0);
+            }
+        }
+        let groups: Vec<ConstantGroup> = groups
+            .into_iter()
+            .filter(|(_, ids, _)| !ids.is_empty())
+            .map(|(value, ids, stats)| ConstantGroup {
+                value,
+                ids: IdSet::of(ids),
+                stats,
             })
-        })
+            .collect();
+        (!groups.is_empty()).then(|| Arc::new(Self { groups }))
     }
 
-    /// The ids as a part entry carries them: a serialized roaring bitmap.
+    /// The record as a part entry carries it: one Arrow IPC batch of one
+    /// row, each group's value and its serialized id bitmap.
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.ids.serialized_size());
-        // Writing into a `Vec` cannot fail.
-        let _ = self.ids.serialize_into(&mut bytes);
-        bytes
+        encode_constant_columns(
+            self.groups
+                .iter()
+                .map(|group| (&group.value, group.ids.to_bytes())),
+        )
     }
 
     /// [`Self::to_bytes`] read back for a superfile of `n_docs` rows.
     pub(crate) fn from_bytes(bytes: &[u8], n_docs: u64) -> Result<Option<Arc<Self>>, String> {
-        let ids = RoaringBitmap::deserialize_from(bytes)
-            .map_err(|e| format!("all-false column ids: {e}"))?;
-        Ok(Self::of_ids(ids, n_docs))
+        let mut groups = Vec::new();
+        for (value, ids) in decode_constant_columns(bytes).map_err(|e| e.to_string())? {
+            let ids = IdSet::from_bytes(&ids)?;
+            let stats = ScalarStatsAgg::constant(&value, n_docs)
+                .ok_or_else(|| format!("constant columns: no statistics for {value:?}"))?;
+            groups.push(ConstantGroup { value, ids, stats });
+        }
+        Ok((!groups.is_empty()).then(|| Arc::new(Self { groups })))
     }
 
-    /// Whether `column` is one of the superfile's all-false columns.
+    /// Whether `column` is one of the superfile's constant columns.
     pub fn contains(&self, column: FieldId) -> bool {
-        self.ids.contains(column.0)
+        self.get(column).is_some()
     }
 
-    /// Every all-false column with the statistics it reads as.
+    /// The statistics of `column` when it is constant.
+    fn get(&self, column: FieldId) -> Option<&ScalarStatsAgg> {
+        self.groups
+            .iter()
+            .find(|group| group.ids.contains(column.0))
+            .map(|group| &group.stats)
+    }
+
+    /// Every constant column with the statistics it reads as.
     fn columns(&self) -> impl Iterator<Item = (FieldId, &ScalarStatsAgg)> + '_ {
-        self.ids.iter().map(|id| (FieldId(id), &self.stats))
+        self.groups
+            .iter()
+            .flat_map(|group| group.ids.iter().map(move |id| (FieldId(id), &group.stats)))
     }
 }
 
-/// The all-false columns a sectioned entry answers for beside its section
+/// Bytes of an [`IdSet`]'s header: the complement flag and the range's two
+/// ends.
+const ID_SET_HEADER_BYTES: usize = 1 + 2 * size_of::<u32>();
+
+/// The widest id range an [`IdSet`] read back may span: far past any table's
+/// column count, so only corrupt bytes reach it, which would otherwise have a
+/// complement list billions of ids.
+const MAX_ID_SET_RANGE: u32 = 1 << 24;
+
+/// A set of column ids kept as whichever is smaller: the ids, or the ids of
+/// their range that are not in the set. A roaring bitmap costs two bytes an
+/// id up to a few thousand ids; on a wide table the columns false throughout
+/// a file are most of its flags, so their complement in the range is the
+/// handful that are not, a fraction of the size, held and written.
+#[derive(Debug, PartialEq)]
+struct IdSet {
+    /// The smallest and largest id of the set.
+    lo: u32,
+    hi: u32,
+    /// Whether `bits` holds the ids of `lo..=hi` outside the set, rather
+    /// than the set.
+    complement: bool,
+    bits: RoaringBitmap,
+}
+
+impl IdSet {
+    /// `ids` in the smaller of its two forms. `ids` is not empty.
+    fn of(ids: RoaringBitmap) -> Self {
+        let (lo, hi) = (ids.min().unwrap_or(0), ids.max().unwrap_or(0));
+        let mut outside = RoaringBitmap::new();
+        outside.insert_range(lo..=hi);
+        outside -= &ids;
+        let complement = outside.serialized_size() < ids.serialized_size();
+        Self {
+            lo,
+            hi,
+            complement,
+            bits: if complement { outside } else { ids },
+        }
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        match self.complement {
+            true => (self.lo..=self.hi).contains(&id) && !self.bits.contains(id),
+            false => self.bits.contains(id),
+        }
+    }
+
+    /// The ids of the set, ascending.
+    fn iter(&self) -> Box<dyn Iterator<Item = u32> + '_> {
+        match self.complement {
+            true => Box::new((self.lo..=self.hi).filter(|id| !self.bits.contains(*id))),
+            false => Box::new(self.bits.iter()),
+        }
+    }
+
+    /// The flag, the range's ends (little-endian), then the bitmap.
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(ID_SET_HEADER_BYTES + self.bits.serialized_size());
+        bytes.push(u8::from(self.complement));
+        bytes.extend_from_slice(&self.lo.to_le_bytes());
+        bytes.extend_from_slice(&self.hi.to_le_bytes());
+        self.bits
+            .serialize_into(&mut bytes)
+            .expect("serializing a bitmap into a Vec cannot fail");
+        bytes
+    }
+
+    /// [`Self::to_bytes`] read back.
+    fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let invalid = |what: &str| format!("constant column ids: {what}");
+        if bytes.len() < ID_SET_HEADER_BYTES {
+            return Err(invalid("truncated header"));
+        }
+        let complement = match bytes[0] {
+            0 => false,
+            1 => true,
+            other => return Err(invalid(&format!("form {other}"))),
+        };
+        let end = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let (lo, hi) = (end(1), end(1 + size_of::<u32>()));
+        if lo > hi {
+            return Err(invalid("inverted range"));
+        }
+        if hi - lo >= MAX_ID_SET_RANGE {
+            return Err(invalid("range past any table's columns"));
+        }
+        let bits = RoaringBitmap::deserialize_from(&bytes[ID_SET_HEADER_BYTES..])
+            .map_err(|e| invalid(&e.to_string()))?;
+        Ok(Self {
+            lo,
+            hi,
+            complement,
+            bits,
+        })
+    }
+}
+
+/// The constant columns a sectioned entry answers for beside its section
 /// row (see [`ScalarStats::Section`]). Made only from the entry it belongs
 /// to ([`ScalarStats::in_section`]).
 #[derive(Debug, Clone)]
-pub struct AllFalseOverlay(Option<Arc<ConstantFalse>>);
+pub struct ConstantOverlay(Option<Arc<ConstantColumns>>);
 
-impl AllFalseOverlay {
-    /// The statistics of `column` when it is all false.
+impl ConstantOverlay {
+    /// The statistics of `column` when it is constant.
     fn get(&self, column: FieldId) -> Option<&ScalarStatsAgg> {
-        self.0
-            .as_deref()
-            .filter(|all| all.contains(column))
-            .map(|all| &all.stats)
+        self.0.as_deref().and_then(|constant| constant.get(column))
     }
 
     /// `section_columns`, the columns the section row holds, followed by
-    /// the all-false ones, each wrapped by `wrap`: the one place the overlay
+    /// the constant ones, each wrapped by `wrap`: the one place the overlay
     /// joins a row's columns.
     fn chain<'a, T: 'a>(
         &'a self,
@@ -5073,7 +5239,7 @@ impl AllFalseOverlay {
         section_columns.into_iter().chain(
             self.0
                 .iter()
-                .flat_map(|all| all.columns())
+                .flat_map(|constant| constant.columns())
                 .map(move |(column, stats)| (column, wrap(stats))),
         )
     }
@@ -5084,9 +5250,9 @@ impl AllFalseOverlay {
 }
 
 impl ScalarStats {
-    /// `entry`'s statistics read from row `row` of `section`, its all-false
-    /// boolean columns, which the section holds no row for, answered from
-    /// the entry ([`SuperfileEntry::constant_false`]).
+    /// `entry`'s statistics read from row `row` of `section`, its constant
+    /// columns, which the section holds no row for, answered from the entry
+    /// ([`SuperfileEntry::constant_columns`]).
     pub(crate) fn in_section(
         section: Arc<SummariesSection>,
         row: u32,
@@ -5095,7 +5261,7 @@ impl ScalarStats {
         Self::Section {
             section,
             row,
-            all_false: AllFalseOverlay(entry.constant_false.clone()),
+            constant: ConstantOverlay(entry.constant_columns.clone()),
         }
     }
 
@@ -5107,8 +5273,8 @@ impl ScalarStats {
             Self::Section {
                 section,
                 row,
-                all_false,
-            } => match all_false.get(column) {
+                constant,
+            } => match constant.get(column) {
                 Some(stats) => Some(ColumnStats::Inline(stats)),
                 None => section.column(*row, column).map(ColumnStats::Section),
             },
@@ -5133,8 +5299,8 @@ impl ScalarStats {
             Self::Section {
                 section,
                 row,
-                all_false,
-            } => all_false
+                constant,
+            } => constant
                 .chain(
                     section
                         .row_columns(*row)
@@ -5147,6 +5313,22 @@ impl ScalarStats {
         }
     }
 
+    /// The columns whose statistics are kept as they are, each read in
+    /// place: every column of a decoded map, and of a section row only the
+    /// row's own columns, not the constant ones the entry answers for. What
+    /// a commit writes into a new section, which keeps no row for a
+    /// constant column either, so it need not list them to skip them.
+    pub(crate) fn kept_columns(&self) -> Vec<(FieldId, ColumnStats<'_>)> {
+        match self {
+            Self::Section { section, row, .. } => section
+                .row_columns(*row)
+                .into_iter()
+                .map(|(column, found)| (column, ColumnStats::Section(found)))
+                .collect(),
+            Self::Inline(_) | Self::Unavailable => self.columns(),
+        }
+    }
+
     /// Every column's statistics: borrowed when decoded, built when they
     /// live in a section.
     pub fn map(&self) -> Cow<'_, HashMap<FieldId, ScalarStatsAgg>> {
@@ -5155,9 +5337,9 @@ impl ScalarStats {
             Self::Section {
                 section,
                 row,
-                all_false,
+                constant,
             } => Cow::Owned(
-                all_false
+                constant
                     .chain(section.row_map(*row), ScalarStatsAgg::clone)
                     .collect(),
             ),
@@ -5173,8 +5355,8 @@ impl ScalarStats {
             Self::Section {
                 section,
                 row,
-                all_false,
-            } => all_false
+                constant,
+            } => constant
                 .chain(
                     section
                         .row_map(*row)
@@ -5194,8 +5376,8 @@ impl ScalarStats {
             Self::Section {
                 section,
                 row,
-                all_false,
-            } => all_false.is_empty() && !section.row_has_statistics(*row),
+                constant,
+            } => constant.is_empty() && !section.row_has_statistics(*row),
             Self::Unavailable => true,
         }
     }
@@ -5715,13 +5897,14 @@ pub struct SuperfileEntry {
     /// written before the field existed; such a file holds the creation
     /// schema's columns under their creation names.
     pub physical_schema: Option<Arc<PhysicalSchema>>,
-    /// The file's boolean columns that are false in every row, recorded by
-    /// id in place of a statistics row each ([`ConstantFalse`]). The columns
-    /// stay stored in the file and listed in `physical_schema`; only their
-    /// statistics are kept this way. `None` when there are none, and on
-    /// every entry written before the field existed, whose statistics hold
-    /// such columns like any other.
-    pub constant_false: Option<Arc<ConstantFalse>>,
+    /// The file's columns that hold one value in every row (null
+    /// throughout, or one value and no nulls), recorded in place of a
+    /// statistics row each ([`ConstantColumns`]). The columns stay stored
+    /// in the file and listed in `physical_schema`; only their statistics
+    /// are kept this way. `None` when there are none, and on every entry
+    /// written before the field existed, whose statistics hold such columns
+    /// like any other.
+    pub constant_columns: Option<Arc<ConstantColumns>>,
     /// Row count.
     pub n_docs: u64,
     /// id-column min and max (the supertable-injected
@@ -6382,6 +6565,32 @@ pub(crate) fn column_sum(cols: &[ArrayRef]) -> Option<ArrayRef> {
         DataType::UInt64 => unsigned!(UInt64Array),
         DataType::Float32 => float!(Float32Array),
         DataType::Float64 => float!(Float64Array),
+        _ => None,
+    }
+}
+
+/// A length-1 sum array (see [`column_sum`]) times `by`: the sum of a
+/// column that holds one value `by` times. `None` past the sum's type, as
+/// [`column_sum`] gives for a total it cannot hold. A float product need not
+/// equal the sum of the same values added one at a time, which is why a
+/// constant column's statistics are checked against the column's own before
+/// they are relied on ([`ConstantColumns::of_stats`]).
+pub(crate) fn scale_sum(sum: &ArrayRef, by: u64) -> Option<ArrayRef> {
+    match sum.data_type() {
+        DataType::Int64 => {
+            let v = sum.as_any().downcast_ref::<Int64Array>()?.value(0);
+            let total = i64::try_from(i128::from(v).checked_mul(i128::from(by))?).ok()?;
+            Some(Arc::new(Int64Array::from(vec![total])) as ArrayRef)
+        }
+        DataType::UInt64 => {
+            let v = sum.as_any().downcast_ref::<UInt64Array>()?.value(0);
+            let total = u64::try_from(u128::from(v).checked_mul(u128::from(by))?).ok()?;
+            Some(Arc::new(UInt64Array::from(vec![total])) as ArrayRef)
+        }
+        DataType::Float64 => {
+            let v = sum.as_any().downcast_ref::<Float64Array>()?.value(0);
+            Some(Arc::new(Float64Array::from(vec![v * by as f64])) as ArrayRef)
+        }
         _ => None,
     }
 }
@@ -7906,7 +8115,7 @@ mod tests {
     fn superfile_entry_storage_path_carries_the_stem() {
         let uri = SuperfileUri::new_v4();
         let unnamed = SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -8133,7 +8342,7 @@ mod tests {
 
     fn seg_entry(uuid: Uuid, n_docs: u64) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -9622,7 +9831,7 @@ mod tests {
     /// destined for `update()`, which derives and stamps the key itself.
     fn make_entry(docs: u64, pk: Vec<u8>, hint: Option<u32>) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -11730,6 +11939,19 @@ mod tests {
             })
             .collect();
         sectioned_through(cache, &plain).await
+    }
+
+    /// A float column one value or null throughout a superfile is never recorded constant: its
+    /// statistics keep their section row, which the scan's footer derive reads its bounds from.
+    #[test]
+    fn a_constant_float_is_not_recorded() {
+        let price = fid("price");
+        let prices: ArrayRef = Arc::new(Float64Array::from(vec![7.0, 7.0]));
+        let stats = ScalarStatsAgg::from_column(&prices).expect("float statistics");
+        assert_eq!(stats.constant_value(2), None);
+        assert!(ConstantColumns::of_stats(&HashMap::from([(price, stats)]), 2).is_none());
+        let null = ScalarStatsAgg::constant(&ScalarValue::Float64(None), 2).expect("null float");
+        assert!(ConstantColumns::of_stats(&HashMap::from([(price, null)]), 2).is_none());
     }
 
     /// Past the group line, a walk whose entries ask for one column, then another, then the first
@@ -15049,7 +15271,7 @@ mod tests {
     async fn decode_part_off_thread_roundtrips_and_rejects_garbage() {
         let id = Uuid::new_v4();
         let seg = Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -15775,5 +15997,53 @@ mod tests {
             !successor_ids.contains(&other.superfile_id),
             "the winner's removal stands"
         );
+    }
+
+    /// Ids a superfile's constant groups take: a lone id, a sparse handful, a dense run with
+    /// a few holes, a full run, and a run past the first roaring container.
+    const ID_SET_SHAPES: &[&[u32]] = &[&[7], &[3, 900, 70_000], &[1, 2, 4, 5, 6, 8, 9, 10]];
+
+    /// A set of ids reads back as the same ids in either form, keeps the smaller one, and
+    /// bytes that are not a set are refused rather than read as one.
+    #[test]
+    fn id_sets_round_trip_in_their_smaller_form() {
+        let dense: Vec<u32> = (100..7_000).filter(|id| id % 97 != 0).collect();
+        let full: Vec<u32> = (0..70_000).collect();
+        let shapes = ID_SET_SHAPES
+            .iter()
+            .map(|ids| ids.to_vec())
+            .chain([dense.clone(), full]);
+        for ids in shapes {
+            let bitmap: RoaringBitmap = ids.iter().copied().collect();
+            let plain_bytes = bitmap.serialized_size();
+            let set = IdSet::of(bitmap);
+            assert!(set.bits.serialized_size() <= plain_bytes, "{ids:?}");
+            let read = IdSet::from_bytes(&set.to_bytes()).expect("read back");
+            assert_eq!(read, set);
+            assert_eq!(read.iter().collect::<Vec<_>>(), ids);
+            let (lo, hi) = (ids[0], ids[ids.len() - 1]);
+            for id in lo.saturating_sub(2)..=hi + 2 {
+                assert_eq!(read.contains(id), ids.binary_search(&id).is_ok(), "{id}");
+            }
+        }
+        assert!(IdSet::of(dense.iter().copied().collect()).complement);
+        assert!(!IdSet::of([3, 900, 70_000].into_iter().collect()).complement);
+        let good = IdSet::of([1, 5].into_iter().collect()).to_bytes();
+        let mut bad_form = good.clone();
+        bad_form[0] = 2;
+        let mut inverted = good.clone();
+        inverted[1..1 + size_of::<u32>()].copy_from_slice(&9u32.to_le_bytes());
+        let mut too_wide = IdSet::of([0, 1].into_iter().collect()).to_bytes();
+        too_wide[1 + size_of::<u32>()..ID_SET_HEADER_BYTES]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        for bytes in [
+            &good[..3],
+            &bad_form[..],
+            &inverted[..],
+            &too_wide[..],
+            &good[..good.len() - 1],
+        ] {
+            assert!(IdSet::from_bytes(bytes).is_err(), "{bytes:?}");
+        }
     }
 }

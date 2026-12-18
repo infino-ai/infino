@@ -3718,7 +3718,7 @@ mod tests {
     fn entry(n_docs: u64) -> Arc<SuperfileEntry> {
         let id = Uuid::new_v4();
         Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,

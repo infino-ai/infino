@@ -248,7 +248,7 @@ mod tests {
         superfile::vector::layout::VectorLayout,
         supertable::{
             manifest::{
-                ConstantFalse, FtsSummaryAgg, ScalarStats, ScalarStatsAgg, SuperfileEntry,
+                ConstantColumns, FtsSummaryAgg, ScalarStats, ScalarStatsAgg, SuperfileEntry,
                 SuperfileUri,
                 part::{ContentHash, PartId},
                 summaries::{SummariesSection, rows_from_entries},
@@ -331,7 +331,7 @@ mod tests {
         let mut cols = HashMap::new();
         cols.insert(fid(col), ScalarStatsAgg::from_min_max(mn, mx));
         Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -398,7 +398,7 @@ mod tests {
             ScalarStatsAgg::from_column(&arr).expect("i64 is orderable"),
         );
         Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -477,11 +477,12 @@ mod tests {
         assert!(agg.sum.is_none() && agg.hll.is_none() && agg.value_counts.is_none());
     }
 
-    /// A boolean column the entry records as false in every row gets no row
-    /// in the summaries section, and the sectioned entry still answers for it
-    /// with the statistics of an all-false column, so the fold is the same.
+    /// A column the entry records as constant (here a flag false in every
+    /// row) gets no row in the summaries section, and the sectioned entry
+    /// still answers for it with the statistics of the column, so the fold
+    /// is the same.
     #[test]
-    fn an_all_false_column_has_no_section_row_and_still_folds() {
+    fn a_constant_column_has_no_section_row_and_still_folds() {
         let (n, flag) = (fid("n"), fid("flag"));
         let rows = 3u64;
         let bools: ArrayRef = Arc::new(BooleanArray::from(vec![false; rows as usize]));
@@ -492,15 +493,15 @@ mod tests {
             flag,
             ScalarStatsAgg::from_column(&bools).expect("bool stats"),
         );
-        assert!(cols[&flag].is_all_false() && !cols[&n].is_all_false());
-        let constant_false = ConstantFalse::of_stats(&cols, rows);
+        let flag_stats = cols[&flag].clone();
+        let constant_columns = ConstantColumns::of_stats(&cols, rows);
         assert!(
-            constant_false
+            constant_columns
                 .as_ref()
                 .is_some_and(|all| all.contains(flag) && !all.contains(n))
         );
         let decoded = vec![Arc::new(SuperfileEntry {
-            constant_false,
+            constant_columns,
             n_docs: rows,
             scalar_stats: cols.into(),
             ..(*seg_with_i64("n", vec![1, 3])).clone()
@@ -513,8 +514,7 @@ mod tests {
         assert!(section.column(0, n).is_some());
         let sectioned = ScalarStats::in_section(Arc::clone(&section), 0, &decoded[0]);
         let read = sectioned.column(flag).expect("answered").stats();
-        assert_eq!(read, ScalarStatsAgg::all_false(rows));
-        assert!(read.is_all_false());
+        assert_eq!(read, flag_stats);
         assert_eq!(
             read.value_counts
                 .as_ref()
@@ -591,7 +591,7 @@ mod tests {
             let mut cols = HashMap::new();
             cols.insert(fid("n"), ScalarStatsAgg::from_min_max(mn, mx));
             Arc::new(SuperfileEntry {
-                constant_false: None,
+                constant_columns: None,
                 physical_schema: None,
                 stem: None,
                 birth_version: 0,

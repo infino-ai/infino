@@ -7470,7 +7470,7 @@ mod tests {
         use crate::supertable::manifest::{SuperfileUri, VectorLayout};
 
         Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -8450,7 +8450,7 @@ mod tests {
             .block_on(TermIndex::load(Arc::clone(&storage), None, &reference))
             .expect("load");
         let entry = Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,

@@ -25,7 +25,7 @@ use std::{
 
 use arrow::compute::concat;
 use arrow_array::{
-    Array, ArrayRef, ArrowPrimitiveType, BooleanArray, RecordBatch, UInt64Array,
+    Array, ArrayRef, ArrowPrimitiveType, RecordBatch, UInt64Array,
     cast::AsArray,
     types::{
         Decimal128Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
@@ -60,6 +60,7 @@ use crate::{
             merge_min_max_arrays,
             part::{BLAKE3_DIGEST_BYTES, BLAKE3_HEX_LEN, ContentHash, PartId},
             rollups::{RollupsAt, RollupsRef},
+            scale_sum,
             summaries::{SummariesRef, table_sketch},
             term_range::prefix_overlaps_range,
         },
@@ -1483,38 +1484,62 @@ impl ScalarStatsAgg {
         }
     }
 
-    /// The statistics of a boolean column false in each of `rows` rows, what
-    /// a superfile's statistics answer for a column its entry records as
-    /// all-false ([`super::ConstantFalse`]) rather than carrying a row for it
-    /// in its summaries section. Must equal what [`Self::from_column`] gives
-    /// an all-false boolean column of `rows` rows, or a file's statistics
-    /// would change with how they are kept:
-    /// `all_false_stats_match_those_of_an_all_false_column` checks it.
-    pub(crate) fn all_false(rows: u64) -> Self {
-        let bound: ArrayRef = Arc::new(BooleanArray::from(vec![false]));
-        Self {
-            min: Arc::clone(&bound),
-            max: bound,
-            null_count: Some(0),
-            sum: None,
-            hll: None,
-            value_counts: ScalarValueCounts::from_entries(vec![(
-                ScalarValue::Boolean(Some(false)),
-                rows,
-            )]),
+    /// The statistics of a column that holds `value` (a value, or a typed
+    /// null) in each of `rows` rows: what a superfile's statistics answer
+    /// for a column its entry records as constant ([`super::ConstantColumns`])
+    /// rather than carrying a row for it in its summaries section. `None`
+    /// when `rows` is zero or the type keeps no statistics.
+    ///
+    /// Built from one row, with what grows with the row count (the null
+    /// count, the value's count, an integer sum) scaled to `rows`. A writer
+    /// records a column as constant only when this equals the statistics it
+    /// built from the column itself ([`super::ConstantColumns::of_stats`]),
+    /// so a column whose statistics this cannot reproduce, such as a float
+    /// sum, keeps its row.
+    pub(crate) fn constant(value: &ScalarValue, rows: u64) -> Option<Self> {
+        if rows == 0 {
+            return None;
         }
+        let one = Self::from_column(&value.to_array().ok()?)?;
+        if value.is_null() {
+            return Some(Self {
+                null_count: Some(rows),
+                ..one
+            });
+        }
+        let sum = match &one.sum {
+            Some(sum) => Some(scale_sum(sum, rows)?),
+            None => None,
+        };
+        Some(Self {
+            null_count: Some(0),
+            sum,
+            value_counts: Some(ScalarValueCounts::from_entries(vec![(
+                value.clone(),
+                rows,
+            )])?),
+            ..one
+        })
     }
 
-    /// Whether the column is a boolean false in every row: no nulls, and
-    /// both bounds `false`. Such a column's statistics are recorded on its
-    /// file's entry by id ([`super::ConstantFalse::of_stats`]).
-    pub(crate) fn is_all_false(&self) -> bool {
-        let is_false = |bound: &ArrayRef| {
-            bound
-                .as_boolean_opt()
-                .is_some_and(|b| b.len() == 1 && b.is_valid(0) && !b.value(0))
-        };
-        self.null_count == Some(0) && is_false(&self.min) && is_false(&self.max)
+    /// The one value of a column that holds it in every one of `rows` rows:
+    /// a typed null for a column null throughout, or the value of a column
+    /// with no nulls whose exact value table has one entry. `None` for any
+    /// other column, and for one whose table was replaced by a sketch.
+    pub(crate) fn constant_value(&self, rows: u64) -> Option<ScalarValue> {
+        if rows == 0 {
+            return None;
+        }
+        if self.null_count == Some(rows) {
+            return ScalarValue::try_from(self.min.data_type()).ok();
+        }
+        if self.null_count != Some(0) {
+            return None;
+        }
+        match self.value_counts.as_ref()?.entries.as_ref() {
+            [(value, count)] if *count == rows => Some(value.clone()),
+            _ => None,
+        }
     }
 
     /// Whether the column had no non-null value: the min bound is null
@@ -3233,31 +3258,97 @@ mod tests {
     const DECIMAL_PRECISION: u8 = 18;
     const DECIMAL_SCALE: i8 = 4;
 
-    /// `ScalarStatsAgg::all_false` is what `from_column` gives an all-false
-    /// boolean column, so a file's statistics read the same whether a
-    /// column's are kept as a row or recorded as all false; and only such a
-    /// column reads as all false: a NULL, a true or no value at all is not.
+    /// `ScalarStatsAgg::constant` is what `from_column` gives a column that
+    /// holds one value throughout, for every type with statistics, so a
+    /// file's statistics read the same whether a column's are kept as a row
+    /// or recorded as constant. `constant_value` finds exactly those
+    /// columns: one with a second value, or a value beside nulls, is not
+    /// constant. A sum the rebuild cannot reproduce (past `i64`) gives no
+    /// rebuilt statistics, which keeps such a column's row.
     #[test]
-    fn all_false_stats_match_those_of_an_all_false_column() {
+    fn constant_stats_match_those_of_a_constant_column() {
+        let columns = |rows: usize| -> Vec<(ArrayRef, ScalarValue)> {
+            vec![
+                (
+                    Arc::new(BooleanArray::from(vec![false; rows])),
+                    ScalarValue::Boolean(Some(false)),
+                ),
+                (
+                    Arc::new(BooleanArray::from(vec![true; rows])),
+                    ScalarValue::Boolean(Some(true)),
+                ),
+                (
+                    Arc::new(Int64Array::from(vec![-7_i64; rows])),
+                    ScalarValue::Int64(Some(-7)),
+                ),
+                (
+                    Arc::new(Int32Array::from(vec![3_i32; rows])),
+                    ScalarValue::Int32(Some(3)),
+                ),
+                (
+                    Arc::new(UInt64Array::from(vec![9_u64; rows])),
+                    ScalarValue::UInt64(Some(9)),
+                ),
+                (
+                    Arc::new(StringArray::from(vec!["eu"; rows])),
+                    ScalarValue::Utf8(Some("eu".into())),
+                ),
+                (
+                    Arc::new(LargeStringArray::from(vec!["eu"; rows])),
+                    ScalarValue::LargeUtf8(Some("eu".into())),
+                ),
+                (
+                    Arc::new(Int64Array::from(vec![None::<i64>; rows])),
+                    ScalarValue::Int64(None),
+                ),
+                (
+                    Arc::new(BooleanArray::from(vec![None::<bool>; rows])),
+                    ScalarValue::Boolean(None),
+                ),
+                (
+                    Arc::new(StringArray::from(vec![None::<&str>; rows])),
+                    ScalarValue::Utf8(None),
+                ),
+                (
+                    Arc::new(Float64Array::from(vec![None::<f64>; rows])),
+                    ScalarValue::Float64(None),
+                ),
+            ]
+        };
         for rows in [1usize, 3, COUNTED_ROWS] {
-            let column: ArrayRef = Arc::new(BooleanArray::from(vec![false; rows]));
-            let built = ScalarStatsAgg::from_column(&column).expect("stats");
-            assert!(built.is_all_false(), "{rows} rows");
-            assert_eq!(ScalarStatsAgg::all_false(rows as u64), built, "{rows} rows");
+            for (column, value) in columns(rows) {
+                let built = ScalarStatsAgg::from_column(&column).expect("stats");
+                assert_eq!(
+                    built.constant_value(rows as u64),
+                    Some(value.clone()),
+                    "{value:?} x {rows}"
+                );
+                assert_eq!(
+                    ScalarStatsAgg::constant(&value, rows as u64),
+                    Some(built),
+                    "{value:?} x {rows}"
+                );
+            }
         }
-        for values in [
-            vec![Some(false), None],
-            vec![Some(false), Some(true)],
-            vec![Some(true)],
-            vec![None],
-        ] {
-            let column: ArrayRef = Arc::new(BooleanArray::from(values.clone()));
+        let not_constant: Vec<ArrayRef> = vec![
+            Arc::new(BooleanArray::from(vec![Some(false), None])),
+            Arc::new(BooleanArray::from(vec![Some(false), Some(true)])),
+            Arc::new(Int64Array::from(vec![Some(1), Some(2)])),
+            Arc::new(StringArray::from(vec![Some("eu"), None])),
+        ];
+        for column in not_constant {
             let built = ScalarStatsAgg::from_column(&column).expect("stats");
-            assert!(!built.is_all_false(), "{values:?}");
+            assert_eq!(
+                built.constant_value(column.len() as u64),
+                None,
+                "{column:?}"
+            );
         }
-        let numbers: ArrayRef = Arc::new(Int64Array::from(vec![0_i64; 3]));
-        let built = ScalarStatsAgg::from_column(&numbers).expect("stats");
-        assert!(!built.is_all_false(), "a column of zeros is not a flag");
+        // One value whose sum the rebuild cannot hold: no rebuilt statistics.
+        assert_eq!(
+            ScalarStatsAgg::constant(&ScalarValue::Int64(Some(i64::MAX)), 2),
+            None
+        );
     }
 
     /// A low-cardinality value for row `i`: `0..COUNTED_DISTINCT`, shuffled.

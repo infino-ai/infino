@@ -3602,20 +3602,20 @@ fn group_from(array: impl Fn(&str) -> Option<ArrayRef>) -> Result<Group, Summari
 /// column of every entry, with the entry's position as the superfile
 /// row. An entry that reads its statistics from an earlier section hands
 /// the encoder that section's rows, which it carries over array for
-/// array; nothing is decoded to be encoded again. A boolean column the
-/// entry records as false in every row gets no row: the entry answers for
-/// it ([`SuperfileEntry::constant_false`]).
+/// array; nothing is decoded to be encoded again. A column the entry
+/// records as constant gets no row: the entry answers for it
+/// ([`SuperfileEntry::constant_columns`]).
 pub fn rows_from_entries(entries: &[Arc<SuperfileEntry>]) -> Vec<SummaryRow<'_>> {
     let mut rows = Vec::new();
     for (superfile, entry) in entries.iter().enumerate() {
-        let all_false = |column: FieldId| {
+        let constant = |column: FieldId| {
             entry
-                .constant_false
+                .constant_columns
                 .as_ref()
-                .is_some_and(|all| all.contains(column))
+                .is_some_and(|constant| constant.contains(column))
         };
-        for (column, stats) in entry.scalar_stats.columns() {
-            if all_false(column) {
+        for (column, stats) in entry.scalar_stats.kept_columns() {
+            if constant(column) {
                 continue;
             }
             rows.push(SummaryRow {

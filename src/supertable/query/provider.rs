@@ -447,7 +447,9 @@ fn scan_footer_of(
                 let floats = float_columns(&indexed);
                 // Past the group line a cached section reads float bounds from their blocks alone,
                 // so no group is decoded and nothing is copied for the fold. A column whose runs are
-                // kept reads for free, so it goes through the hold with the rest.
+                // kept reads for free, so it goes through the hold with the rest. No float column is
+                // ever recorded constant (`ConstantColumns::of_stats`), so each one this file
+                // holds has its row in the section.
                 let sliced = match &entry.scalar_stats {
                     ScalarStats::Section { section, row, .. } => {
                         section.float_bounds_of(*row, &floats)
@@ -10011,7 +10013,7 @@ pub(crate) mod tests {
     /// else.
     fn entry_with_stats(scalar_stats: HashMap<FieldId, ScalarStatsAgg>) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,

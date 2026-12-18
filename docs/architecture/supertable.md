@@ -208,16 +208,27 @@ persisted table these do not sit in the entry: each manifest part has a
 summaries section beside it (one content-addressed object holding every
 superfile's statistics, one Arrow batch per column type, with a
 directory from column to its rows), and an entry holds its row of that
-section. A boolean column false in every row of a superfile has no row
-there: the entry records the column's id in a small bitmap, and the
-column's statistics read as those of an all-false column of the
-superfile's row count, the same statistics the row would hold. The
-column itself stays in the superfile like any other. Parts that record
-these ids are written at part major 4, which an engine of an older major
-refuses rather than answer a count over the column from the other
-superfiles alone. A part also writes each distinct physical schema once,
-and its entries point at theirs, so a part of many superfiles of one wide
-schema holds and decodes that schema once. The loader writes each section into the table's metadata disk
+section. A column that holds one value in every row of a superfile
+(null throughout, or one value and no nulls) has no row there: the
+entry records the column's id under that value, and the column's
+statistics are rebuilt from the value and the superfile's row count. A
+writer records a column this way only when the rebuilt statistics equal
+the ones it computed from the column, so they always read the same as
+the row would have; a column they cannot match, such as a float whose
+sum the rebuild would round differently, keeps its row. On a wide,
+sparse table most columns of a superfile are null or false throughout,
+and their rows were most of the section. The column itself stays in
+the superfile with its values like any other, so any Parquet reader
+reads the file as before. A part also writes each distinct physical
+schema once, and its entries point at theirs, so a part of many
+superfiles of one wide schema holds and decodes that schema once.
+
+Every part is written at part major 4, whether or not it records a
+constant column: an engine of an older major would find no statistics
+for those columns and answer a count over one from the other
+superfiles alone, so it refuses the part instead. A deployment that has
+committed with this format cannot be rolled back to an engine of part
+major 3; such an engine reads nothing of a table it has committed to. The loader writes each section into the table's metadata disk
 cache, and a handle keeps only the section's header (the part id, the
 superfile ids, the directory and the group table): a query decodes the
 columns it asks about, reading the type group a column sits in back

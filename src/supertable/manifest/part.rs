@@ -32,7 +32,7 @@ use crate::{
     superfile::vector::layout::VectorLayout,
     supertable::{
         manifest::{
-            ConstantFalse, ScalarStats, SubsectionOffsets, SuperfileEntry, SuperfileUri,
+            ConstantColumns, ScalarStats, SubsectionOffsets, SuperfileEntry, SuperfileUri,
             encoding::{
                 DecodeError, SummaryWireMode, decode_fts_summary_map, decode_scalar_stats,
                 decode_vector_summary_map, encode_fts_summary_map, encode_scalar_stats,
@@ -81,7 +81,7 @@ pub const FORMAT_VERSION_IDS: &str = "3.0";
 /// Format version of every part this engine writes: the id-keyed shape,
 /// with each distinct physical schema written once per part and pointed at
 /// by index from its entries, and each entry's all-false boolean columns
-/// recorded by id ([`SuperfileEntry::constant_false`]), with no statistics
+/// recorded by id ([`SuperfileEntry::constant_columns`]), with no statistics
 /// row in the summaries section.
 ///
 /// A MAJOR bump for the second: an engine from before it would find no
@@ -401,7 +401,7 @@ fn schema_shared() -> &'static AvroSchema {
                 {"name": "birth_version", "type": "long", "default": 0},
                 {"name": "stem", "type": ["null", "string"], "default": null},
                 {"name": "physical_schema_index", "type": ["null", "int"], "default": null},
-                {"name": "constant_false", "type": ["null", "bytes"], "default": null}
+                {"name": "constant_columns", "type": ["null", "bytes"], "default": null}
               ]
             }}}
           ]
@@ -642,9 +642,9 @@ fn encode_at(part: &ManifestPart, mode: SummaryWireMode, format: WireFormat) -> 
                         optional(schema_index.map(AvroValue::Int)),
                     ));
                     fields.push((
-                        "constant_false".into(),
+                        "constant_columns".into(),
                         optional(
-                            seg.constant_false
+                            seg.constant_columns
                                 .as_ref()
                                 .map(|all| AvroValue::Bytes(all.to_bytes())),
                         ),
@@ -975,7 +975,7 @@ fn decode_superfile(
     {
         return Err(PartParseError::UnnormalizedStem(value.to_string()));
     }
-    let (physical_schema, constant_false) = match shared_schemas {
+    let (physical_schema, constant_columns) = match shared_schemas {
         Some(schemas) => {
             let physical_schema = match take_optional_int(&mut map, "physical_schema_index")? {
                 Some(index) => Some(Arc::clone(
@@ -991,12 +991,12 @@ fn decode_superfile(
                 )),
                 None => None,
             };
-            let constant_false = match take_optional_bytes(&mut map, "constant_false")? {
-                Some(bytes) => ConstantFalse::from_bytes(&bytes, n_docs)
+            let constant_columns = match take_optional_bytes(&mut map, "constant_columns")? {
+                Some(bytes) => ConstantColumns::from_bytes(&bytes, n_docs)
                     .map_err(PartParseError::SchemaMismatch)?,
                 None => None,
             };
-            (physical_schema, constant_false)
+            (physical_schema, constant_columns)
         }
         // Absent on every part written before the field existed.
         None => {
@@ -1018,7 +1018,7 @@ fn decode_superfile(
         uri: SuperfileUri(uri),
         stem,
         physical_schema,
-        constant_false,
+        constant_columns,
         n_docs,
         id_min,
         id_max,
@@ -1405,12 +1405,13 @@ mod tests {
     use crate::supertable::{
         SuperfileEntry, SuperfileUri,
         manifest::{FtsSummaryAgg, ScalarStatsAgg, VectorSummary, bloom::BloomBuilder},
+        schema::{PhysicalSchema, TableSchema},
     };
 
     fn fresh_superfile(n_docs: u64) -> Arc<SuperfileEntry> {
         let id = Uuid::new_v4();
         Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1512,7 +1513,7 @@ mod tests {
         vec_summary.insert(fid("img"), make_vector_summary(16, 1.25));
 
         Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1775,7 +1776,7 @@ mod tests {
     fn partition_hint_some_and_none_both_roundtrip() {
         let id = Uuid::new_v4();
         let seg_with = Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1794,7 +1795,7 @@ mod tests {
         });
         let id2 = Uuid::new_v4();
         let seg_without = Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1955,7 +1956,7 @@ mod tests {
             open_blob: vec![(50, vec![1, 2, 3, 4]), (9000, vec![9, 9])],
         };
         let seg = Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1988,7 +1989,7 @@ mod tests {
     fn vector_layout_cell_posting_roundtrip_through_part() {
         let id = Uuid::new_v4();
         let seg = Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -2027,7 +2028,7 @@ mod tests {
             open_blob: vec![],
         };
         let seg = Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -2465,12 +2466,13 @@ mod tests {
     /// The current format writes each distinct physical schema once: entries
     /// whose schemas agree, even in separate copies, decode sharing one; an
     /// entry with another schema keeps its own; one with none stays without.
-    /// Each entry's all-false column ids come back as they went. A part at
-    /// the format before, which carries a schema per entry and no ids, still
+    /// Each entry's constant columns come back as they went, every kind
+    /// (a flag false throughout, a column null throughout, a string with
+    /// one value) with its value and type. A part at the format before,
+    /// which carries a schema per entry and no constant columns, still
     /// reads back with its schemas shared.
     #[test]
-    fn schemas_are_written_once_and_all_false_ids_round_trip() {
-        use crate::supertable::schema::{PhysicalSchema, TableSchema};
+    fn schemas_are_written_once_and_constant_columns_round_trip() {
         const ROWS: u64 = 7;
         let stored_schema = |columns: Vec<Field>| {
             let ts = TableSchema::from_user_schema(&Schema::new(columns.clone()));
@@ -2485,21 +2487,39 @@ mod tests {
             ])
         };
         let narrow = stored_schema(vec![Field::new("title", DataType::LargeUtf8, false)]);
-        let flag = FieldId(2);
-        let all_false = ConstantFalse::of_stats(
-            &HashMap::from([(flag, ScalarStatsAgg::all_false(ROWS))]),
+        let (flag, empty, region, n) = (FieldId(2), FieldId(3), FieldId(4), FieldId(5));
+        let stats = |column: ArrayRef| ScalarStatsAgg::from_column(&column).expect("stats");
+        let rows = ROWS as usize;
+        let constant = ConstantColumns::of_stats(
+            &HashMap::from([
+                (flag, stats(Arc::new(BooleanArray::from(vec![false; rows])))),
+                (
+                    empty,
+                    stats(Arc::new(Int64Array::from(vec![None::<i64>; rows]))),
+                ),
+                (region, stats(Arc::new(StringArray::from(vec!["eu"; rows])))),
+                (
+                    n,
+                    stats(Arc::new(Int64Array::from_iter_values(0..ROWS as i64))),
+                ),
+            ]),
             ROWS,
         );
-        assert!(all_false.as_ref().is_some_and(|all| all.contains(flag)));
-        let entry = |schema: Option<PhysicalSchema>, constant_false| {
+        assert!(constant.as_ref().is_some_and(|constant| {
+            constant.contains(flag)
+                && constant.contains(empty)
+                && constant.contains(region)
+                && !constant.contains(n)
+        }));
+        let entry = |schema: Option<PhysicalSchema>, constant_columns| {
             Arc::new(SuperfileEntry {
                 physical_schema: schema.map(Arc::new),
-                constant_false,
+                constant_columns,
                 ..(*fresh_superfile(ROWS)).clone()
             })
         };
         let part = fresh_part(vec![
-            entry(Some(wide()), all_false.clone()),
+            entry(Some(wide()), constant.clone()),
             entry(Some(wide()), None),
             entry(Some(narrow), None),
             entry(None, None),
@@ -2530,11 +2550,11 @@ mod tests {
         assert!(!Arc::ptr_eq(first, third));
         assert_eq!(third.columns().len(), 2);
         assert!(schema(3).is_none());
-        assert_eq!(decoded.superfiles[0].constant_false, all_false);
+        assert_eq!(decoded.superfiles[0].constant_columns, constant);
         assert!(
             decoded.superfiles[1..]
                 .iter()
-                .all(|e| e.constant_false.is_none())
+                .all(|e| e.constant_columns.is_none())
         );
 
         let older = encode_at(&part, SummaryWireMode::Full, WireFormat::Ids);
@@ -2555,7 +2575,7 @@ mod tests {
             decoded
                 .superfiles
                 .iter()
-                .all(|e| e.constant_false.is_none())
+                .all(|e| e.constant_columns.is_none())
         );
     }
 
@@ -2786,7 +2806,7 @@ mod tests {
             },
         );
         Arc::new(SuperfileEntry {
-            constant_false: None,
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
