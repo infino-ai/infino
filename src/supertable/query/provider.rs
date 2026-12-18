@@ -7808,43 +7808,60 @@ fn value_set_term_leaf<'a>(
 /// column: a partial match like `a = 1 OR a > 5` isn't a closed value set,
 /// so pruning on the equalities alone would wrongly drop the `> 5` rows.
 pub(crate) fn flatten_or_eq(expr: &Expr, schema: &SchemaRef) -> Option<(String, Vec<ScalarValue>)> {
-    let mut column = None;
     let mut values = Vec::new();
-    collect_or_eq(expr, schema, &mut column, &mut values).then_some(())?;
-    Some((column?, values))
+    let column = or_of_equalities(expr, EqualityTarget::Bare(schema), &mut |value| {
+        values.push(value.clone());
+        Some(())
+    })?;
+    Some((column.to_owned(), values))
 }
 
-/// Accumulate the `column = literal` branches of an `OR` tree into `column`
-/// / `values`; false the moment a branch isn't an equality on that column.
-fn collect_or_eq(
-    expr: &Expr,
-    schema: &SchemaRef,
-    column: &mut Option<String>,
-    values: &mut Vec<ScalarValue>,
-) -> bool {
+/// What an equality of [`or_of_equalities`] compares to a literal.
+#[derive(Clone, Copy)]
+enum EqualityTarget<'s> {
+    /// A bare column of the schema.
+    Bare(&'s SchemaRef),
+    /// `lower()` of a bare column.
+    Lowered,
+}
+
+impl EqualityTarget<'_> {
+    fn column<'e>(self, expr: &'e Expr) -> Option<&'e str> {
+        match self {
+            Self::Bare(schema) => match expr {
+                Expr::Column(c) if schema.field_with_name(&c.name).is_ok() => Some(&c.name),
+                _ => None,
+            },
+            Self::Lowered => lowercased_column(expr).map(|column| column.name.as_str()),
+        }
+    }
+}
+
+/// The one column an `OR` tree of `target = literal` branches compares, each literal handed to
+/// `value`; `None` once a branch is anything else, compares another column, or `value` refuses
+/// its literal.
+fn or_of_equalities<'e>(
+    expr: &'e Expr,
+    target: EqualityTarget<'_>,
+    value: &mut dyn FnMut(&ScalarValue) -> Option<()>,
+) -> Option<&'e str> {
     match expr {
         Expr::BinaryExpr(be) if be.op == Operator::Or => {
-            collect_or_eq(&be.left, schema, column, values)
-                && collect_or_eq(&be.right, schema, column, values)
+            let left = or_of_equalities(&be.left, target, value)?;
+            let right = or_of_equalities(&be.right, target, value)?;
+            (left == right).then_some(left)
         }
-        // Reuse the scalar extractor: it accepts only a bare column vs a
-        // literal (so a cast-wrapped column declines) and validates the
-        // schema. The `Or`/`Eq` guards above keep the mapped op `Eq`.
         Expr::BinaryExpr(be) if be.op == Operator::Eq => {
-            match leaf_to_predicate(&be.left, be.op, &be.right, schema) {
-                Some(p) => {
-                    match column {
-                        Some(existing) if *existing != p.column => return false,
-                        None => *column = Some(p.column),
-                        Some(_) => {}
-                    }
-                    values.push(p.value);
-                    true
+            let (column, literal) = match (be.left.as_ref(), be.right.as_ref()) {
+                (side, Expr::Literal(literal, _)) | (Expr::Literal(literal, _), side) => {
+                    (target.column(side)?, literal)
                 }
-                None => false,
-            }
+                _ => return None,
+            };
+            value(literal)?;
+            Some(column)
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -7906,35 +7923,27 @@ fn collect_lowercased_value_sets(
 }
 
 /// Add to `values` the texts `expr` lists for one `lower(column)`, and return the column: an
-/// equality, an `IN` list, or an `OR` of them. `None` for any other shape.
+/// equality, an `IN` list, or an `OR` of equalities. `None` for any other shape.
 fn lowercased_values<'a>(expr: &'a Expr, values: &mut HashSet<String>) -> Option<&'a str> {
-    let (text, listed) = match expr {
-        Expr::BinaryExpr(be) if be.op == Operator::Or => {
-            let left = lowercased_values(&be.left, values)?;
-            let right = lowercased_values(&be.right, values)?;
-            return (left == right).then_some(left);
+    let mut add = |value: &ScalarValue| {
+        // A NULL matches no row.
+        if !value.is_null() {
+            values.insert(scalar_str(value)?.to_owned());
         }
-        Expr::BinaryExpr(be) if be.op == Operator::Eq => {
-            match (be.left.as_ref(), be.right.as_ref()) {
-                (text, value @ Expr::Literal(..)) | (value @ Expr::Literal(..), text) => {
-                    (text, slice::from_ref(value))
-                }
-                _ => return None,
-            }
-        }
-        Expr::InList(il) if !il.negated => (il.expr.as_ref(), il.list.as_slice()),
-        _ => return None,
+        Some(())
     };
-    let column = lowercased_column(text)?;
-    for value in listed {
-        match value {
-            // A NULL matches no row.
-            Expr::Literal(value, _) if value.is_null() => {}
-            Expr::Literal(value, _) => {
-                values.insert(scalar_str(value)?.to_owned());
-            }
-            _ => return None,
-        }
+    let Expr::InList(il) = expr else {
+        return or_of_equalities(expr, EqualityTarget::Lowered, &mut add);
+    };
+    if il.negated {
+        return None;
+    }
+    let column = lowercased_column(&il.expr)?;
+    for value in &il.list {
+        let Expr::Literal(value, _) = value else {
+            return None;
+        };
+        add(value)?;
     }
     Some(&column.name)
 }
