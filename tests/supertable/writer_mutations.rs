@@ -18,6 +18,7 @@ use arrow_schema::{DataType, Field, Schema};
 use datafusion::prelude::{Expr, cast, col, lit};
 use infino::{
     Bm25SearchOptions, CompactionSettings, InfinoError, OptimizeOptions, VectorSearchOptions,
+    config::DrainConsolidate,
     storage::{LocalFsStorageProvider, StorageProvider},
     superfile::{builder::FtsConfig, fts::reader::BoolMode},
     supertable::{
@@ -645,6 +646,17 @@ async fn writer_update_to_a_null_vector_keeps_the_row_out_of_vector_search() {
 /// drained and the files are compacted together, and no row is lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rows_without_a_vector_are_kept_through_drain_and_compaction() {
+    rows_without_a_vector_through_drain_and_compaction(DrainConsolidate::Kmeans);
+}
+
+/// [`rows_without_a_vector_are_kept_through_drain_and_compaction`] with the
+/// splice drain, whose batch may hold only files with no vector to route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_without_a_vector_are_kept_through_a_splice_drain_and_compaction() {
+    rows_without_a_vector_through_drain_and_compaction(DrainConsolidate::Splice);
+}
+
+fn rows_without_a_vector_through_drain_and_compaction(consolidate: DrainConsolidate) {
     let dir = TempDir::new().expect("tempdir");
     let cache_dir = TempDir::new().expect("cache");
     let storage: Arc<dyn StorageProvider> =
@@ -653,7 +665,8 @@ async fn rows_without_a_vector_are_kept_through_drain_and_compaction() {
     let st = Supertable::create(
         vector_options()
             .with_storage(Arc::clone(&storage))
-            .with_disk_cache(disk_cache),
+            .with_disk_cache(disk_cache)
+            .with_drain_consolidate(consolidate),
     )
     .expect("create");
 
@@ -690,6 +703,7 @@ async fn rows_without_a_vector_are_kept_through_drain_and_compaction() {
     st.optimize(&OptimizeOptions::compact(CompactionSettings {
         target_superfile_size_mb: 1,
         min_fill_percent: 1,
+        min_superfiles_for_merge: 2,
         ..CompactionSettings::default()
     }))
     .expect("optimize");

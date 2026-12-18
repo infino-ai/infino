@@ -2271,11 +2271,14 @@ impl SupertableWriter {
         // this snapshot's vector columns need.
         let resolved = resolve_batch(batch, &manifest.table_schema(), &options.id_column)?;
         let batch = &resolved.batch;
+        let split = split_vectors(batch, &manifest)?;
+        refuse_rows_without_a_vector_under_replicas(&split)?;
+        let metered_vector_elems = split.present_vector_elems();
         let SplitBatch {
             scalar: scalar_no_id,
             nulls,
             ..
-        } = split_vectors(batch, &manifest)?;
+        } = split;
 
         // Owned handles for the buffer: the &[f32] slices from split_vectors
         // are tied to `batch`, which the caller reclaims after this returns.
@@ -2306,15 +2309,14 @@ impl SupertableWriter {
         // without the engine-minted `_id`. `update` meters the same shape, so
         // an update and an equivalent append report identical payload bytes
         // instead of the update looking artificially cheaper.
-        let (scalar_bytes_u64, vector_bytes_u64, fts_bytes_u64) = ingested_byte_legs(
-            &scalar_no_id,
-            vectors.iter().map(|v| v.len()).sum(),
-            options,
-        );
+        // A row without a vector is metered for none.
+        let (scalar_bytes_u64, vector_bytes_u64, fts_bytes_u64) =
+            ingested_byte_legs(&scalar_no_id, metered_vector_elems, options);
         // Buffer accounting is a different question — held memory — and the
-        // buffer owns `scalar`, ids included, so it measures that instead.
+        // buffer owns `scalar`, ids included, so it measures that instead,
+        // and every row's vector slot, a null row's filler included.
         let scalar_bytes = scalar.get_array_memory_size();
-        let vector_bytes = vector_bytes_u64 as usize;
+        let vector_bytes = vectors.iter().map(|v| v.len()).sum::<usize>() * mem::size_of::<f32>();
         let fts_bytes = fts_bytes_u64 as usize;
 
         // The commit's source label. Two placements matter and both are
@@ -2581,8 +2583,9 @@ impl SupertableWriter {
             let options = &self.inner.options;
             let split = split_vectors(&new_rows, &self.inner.manifest.load())
                 .map_err(MutationError::InvalidNewRows)?;
-            let elems = split.vectors.iter().map(|v| v.len()).sum();
-            ingested_byte_legs(&split.scalar, elems, options)
+            refuse_rows_without_a_vector_under_replicas(&split)
+                .map_err(MutationError::InvalidNewRows)?;
+            ingested_byte_legs(&split.scalar, split.present_vector_elems(), options)
         };
 
         let ipc_bytes = encode_record_batch_ipc(&new_rows).map_err(|e| {
@@ -7989,6 +7992,26 @@ fn drain_replica_target_factor() -> f32 {
     }
 }
 
+/// Refuses a batch with a row without a vector while boundary replication
+/// is on. A replicated commit's first shard carries stub postings for rows
+/// that live in other files, and the read path tells a shard's postings
+/// from its rows by their counts alone, which rows without a vector would
+/// confuse.
+fn refuse_rows_without_a_vector_under_replicas(split: &SplitBatch<'_>) -> Result<(), BuildError> {
+    let any_null = split
+        .nulls
+        .iter()
+        .any(|nulls| nulls.as_ref().is_some_and(|n| n.null_count() > 0));
+    if any_null && drain_replica_target_factor() > DEFAULT_DRAIN_REPLICA_TARGET_FACTOR {
+        return Err(BuildError::Unsupported(
+            "a row without a vector is refused while vector.drain_replica_target_factor is \
+             above 1"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn drain_replica_extra_budget(n_rows: usize, target_factor: f32) -> usize {
     if n_rows == 0 || target_factor <= DEFAULT_DRAIN_REPLICA_TARGET_FACTOR {
         return 0;
@@ -8794,7 +8817,13 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                     .collect();
                 let stable_ids_per_input: Vec<Vec<i128>> =
                     with_vectors.iter().map(|(_, ids)| ids.clone()).collect();
-                let routed: HashMap<u32, (MergedIvfSubsection, Vec<i128>)> = drain_pool.install(
+                // A batch none of whose files has a vector routes nothing;
+                // its sources are still checkpointed as drained below.
+                let routed: HashMap<u32, (MergedIvfSubsection, Vec<i128>)> =
+                    if with_vectors.is_empty() {
+                        HashMap::new()
+                    } else {
+                        drain_pool.install(
                     || -> Result<HashMap<u32, (MergedIvfSubsection, Vec<i128>)>, BuildError> {
                         let inputs: Vec<(&VectorReader, &str)> = with_vectors
                             .iter()
@@ -8820,7 +8849,8 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                         )
                         .map_err(|e| e.into())
                     },
-                )?;
+                    )?
+                    };
                 let n_cells = routed.len();
                 let dim = running_clusters.dim as usize;
                 // Accumulate in cell-id order: `routed` is a HashMap, and its

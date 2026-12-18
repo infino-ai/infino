@@ -2363,11 +2363,12 @@ impl SuperfileBuilder {
         vectors: &[&[f32]],
         nulls: &[Option<&NullBuffer>],
     ) -> Result<(), BuildError> {
-        if nulls.len() != vectors.len() {
-            return Err(BuildError::VectorCountMismatch {
-                expected: vectors.len(),
-                actual: nulls.len(),
-            });
+        if nulls.len() != self.opts.vector_columns.len() {
+            return Err(BuildError::VectorSchemaMismatch(format!(
+                "{} null buffers for {} vector columns",
+                nulls.len(),
+                self.opts.vector_columns.len()
+            )));
         }
         self.add_batch_inner(batch, vectors, nulls, true)
     }
@@ -2411,11 +2412,11 @@ impl SuperfileBuilder {
             if let Some(Some(n)) = nulls.get(i)
                 && n.len() != n_rows as usize
             {
-                return Err(BuildError::VectorDimMismatch {
-                    column: vc.column.clone(),
-                    expected: n_rows as usize,
-                    actual: n.len(),
-                });
+                return Err(BuildError::VectorSchemaMismatch(format!(
+                    "null buffer of vector column {} has {} entries for {n_rows} rows",
+                    vc.column,
+                    n.len()
+                )));
             }
         }
         // Whether row `row` of column `i` holds a vector.
@@ -3175,7 +3176,16 @@ impl SuperfileBuilder {
         // cells' rows, as they followed them in their inputs.
         let gather: Vec<(u32, u32)> = match location {
             Some(location) if !id_only => {
-                gather_cells_then_rows_without_vectors(location, &all_stable_ids)?
+                let first_without_vector: Vec<u32> = inputs
+                    .iter()
+                    .zip(&packed)
+                    .map(|(input, packed)| first_row_without_vector(&input.reader, *packed))
+                    .collect();
+                gather_cells_then_rows_without_vectors(
+                    location,
+                    &all_stable_ids,
+                    &first_without_vector,
+                )?
             }
             Some(location) => gather_in_id_order(location, &all_stable_ids, false)?,
             None => Vec::new(),
@@ -5292,33 +5302,45 @@ fn packed_cells_of(reader: &SuperfileReader) -> Result<Option<&VectorReader>, Bu
     }
 }
 
+/// The first file row of a multi-cell merge input that has no vector. A
+/// packed file holds its cells' rows first and its rows without a vector
+/// after them, so this is the number of rows with a posting: none in a file
+/// packed with no vector, else its postings, capped at its rows (a file
+/// whose cells carry boundary stubs has more postings than rows, and no row
+/// without a vector).
+fn first_row_without_vector(reader: &SuperfileReader, packed: Option<&VectorReader>) -> u32 {
+    let postings = packed.map_or(0, VectorReader::n_docs);
+    u32::try_from(postings.min(reader.n_docs())).unwrap_or(u32::MAX)
+}
+
 /// A user multi-cell merge's output rows: `ordered`'s ids (the cells' rows)
 /// first, claimed as [`gather_in_id_order`] claims them, then every row no
-/// cell names, in id order: the rows without a vector. In a packed file
-/// those rows follow every row a cell names, so one that comes before a
-/// named row of its own input is no such row, and is refused.
+/// cell names, in id order: the rows without a vector. Those rows are an
+/// input's rows from `first_without_vector[input]` on, so a row no cell
+/// names before that, one whose posting the cells lost, is refused rather
+/// than written without its vector.
 fn gather_cells_then_rows_without_vectors(
     mut location: StableIdLocations,
     ordered: &[i128],
+    first_without_vector: &[u32],
 ) -> Result<Vec<(u32, u32)>, BuildError> {
     let mut gather = Vec::with_capacity(location.len());
-    // Per input, the last file row a cell names.
-    let mut last_named: HashMap<u32, u32> = HashMap::new();
     for &id in ordered {
         let (input, row) = location.claim(id).ok_or_else(|| {
             BuildError::VectorSchemaMismatch(format!(
                 "multi-cell merge: stable_id {id} missing from scalar rows"
             ))
         })?;
-        let last = last_named.entry(input).or_insert(row);
-        *last = (*last).max(row);
         gather.push((input, row));
     }
     for (input, row) in location.unclaimed() {
-        if last_named.get(&input).is_some_and(|&last| row < last) {
+        let first = first_without_vector
+            .get(input as usize)
+            .copied()
+            .unwrap_or(0);
+        if row < first {
             return Err(BuildError::VectorSchemaMismatch(format!(
-                "multi-cell merge: input {input} row {row} is in no cell but comes before \
-                 a row a cell names"
+                "multi-cell merge: input {input} row {row} has a vector but is in no cell"
             )));
         }
         gather.push((input, row));
@@ -13278,10 +13300,6 @@ mod tests {
         );
     }
 
-    /// A multi-cell merge's order names each row by its stable id: ordered
-    /// ids as many as the located rows find each its row, in their order,
-    /// negative and wide ids among them; an order of another length than
-    /// the rows, an id not located, and an id ordered twice are refused.
     /// A row without a vector keeps its row and gets no posting: the one
     /// posting names the row that has a vector, and a decoded merge carries
     /// the same pattern across.
@@ -13332,8 +13350,8 @@ mod tests {
     }
 
     /// A user multi-cell merge puts the rows no cell names after the cells'
-    /// rows, and refuses one that came before a row a cell names in its own
-    /// input: in a packed file such a row would have a posting.
+    /// rows, and refuses one among its input's rows with a vector: a row
+    /// whose posting the cells lost is not written without its vector.
     #[test]
     fn rows_no_cell_names_follow_the_cells_rows_or_are_refused() {
         let ids = [10i128, 11, 12, 13];
@@ -13348,23 +13366,40 @@ mod tests {
                 .collect();
             StableIdLocations::new(rows, true).expect("unique ids")
         };
-        // The cells name rows 1 and 0; rows 2 and 3 have no vector.
+        // Rows 0 and 1 have a vector, which the cells name; rows 2 and 3
+        // have none.
         let gather =
-            gather_cells_then_rows_without_vectors(locations(), &[11, 10]).expect("gather");
+            gather_cells_then_rows_without_vectors(locations(), &[11, 10], &[2]).expect("gather");
         assert_eq!(gather, vec![(0, 1), (0, 0), (0, 2), (0, 3)]);
-        // Row 0 is in no cell yet comes before row 3, which a cell names.
-        let err = gather_cells_then_rows_without_vectors(locations(), &[13])
-            .expect_err("a row without a vector before a named row");
+        // Row 0 has a vector, but no cell names it: its posting was lost.
+        let err = gather_cells_then_rows_without_vectors(locations(), &[11], &[2])
+            .expect_err("a row with a vector in no cell");
         assert!(
             matches!(err, BuildError::VectorSchemaMismatch(ref m) if m.contains("in no cell")),
             "got {err:?}"
         );
+        // An input whose every row has a vector leaves no row unnamed, the
+        // last one included.
         assert!(
-            gather_cells_then_rows_without_vectors(locations(), &[99]).is_err(),
+            gather_cells_then_rows_without_vectors(locations(), &[10, 11, 12], &[4]).is_err(),
+            "the last row's lost posting is refused"
+        );
+        // A file packed with no vector names no row, and all of its rows
+        // follow.
+        assert_eq!(
+            gather_cells_then_rows_without_vectors(locations(), &[], &[0]).expect("gather"),
+            vec![(0, 0), (0, 1), (0, 2), (0, 3)]
+        );
+        assert!(
+            gather_cells_then_rows_without_vectors(locations(), &[99], &[2]).is_err(),
             "an id no row holds is refused"
         );
     }
 
+    /// A multi-cell merge's order names each row by its stable id: ordered
+    /// ids as many as the located rows find each its row, in their order,
+    /// negative and wide ids among them; an order of another length than
+    /// the rows, an id not located, and an id ordered twice are refused.
     #[test]
     fn gather_in_id_order_refuses_an_order_the_rows_do_not_match() {
         let ids = [i128::MIN, -1, 0, 7, i128::from(u64::MAX) + 1, i128::MAX];

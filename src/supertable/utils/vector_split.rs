@@ -49,6 +49,26 @@ pub(crate) struct SplitBatch<'a> {
     pub nulls: Vec<Option<NullBuffer>>,
 }
 
+impl SplitBatch<'_> {
+    /// The vector values of the rows that hold a vector, over every vector
+    /// column: what a write is metered for. A null row's slot is filler and
+    /// is not counted.
+    pub fn present_vector_elems(&self) -> usize {
+        let rows = self.scalar.num_rows();
+        if rows == 0 {
+            return 0;
+        }
+        self.vectors
+            .iter()
+            .zip(&self.nulls)
+            .map(|(values, nulls)| {
+                let dim = values.len() / rows;
+                dim * (rows - nulls.as_ref().map_or(0, NullBuffer::null_count))
+            })
+            .sum()
+    }
+}
+
 /// Split vector columns out of `batch`.
 ///
 /// See module docs for what's validated here vs at options time.
@@ -332,6 +352,11 @@ mod tests {
         assert_eq!(
             (0..3).map(|r| row_nulls.is_valid(r)).collect::<Vec<_>>(),
             vec![true, false, true]
+        );
+        assert_eq!(
+            split.present_vector_elems(),
+            2 * dim,
+            "only the two rows with a vector are metered"
         );
     }
 

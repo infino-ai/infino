@@ -311,6 +311,9 @@ pub struct SuperfileReader {
     schema: Arc<Schema>,
     id_column: String,
     n_docs: u64,
+    /// Whether the file is cell-packed with no row holding a vector
+    /// ([`packed_without_vectors`]), read off its footer at open.
+    packed_without_vectors: bool,
     fts: Option<FtsReader>,
     /// The most recently derived scored FTS view, kept so a query that
     /// scores against anything other than what the file baked in does
@@ -1058,6 +1061,7 @@ impl SuperfileReader {
             schema,
             id_column,
             n_docs,
+            packed_without_vectors: packed_without_vectors(&kv_map),
             fts,
             scored_fts: RwLock::new(None),
             vec,
@@ -1218,6 +1222,7 @@ impl SuperfileReader {
             schema,
             id_column,
             n_docs,
+            packed_without_vectors: packed_without_vectors(&kv_map),
             fts,
             scored_fts: RwLock::new(None),
             vec,
@@ -1357,6 +1362,7 @@ impl SuperfileReader {
             schema: Arc::clone(&self.schema),
             id_column: self.id_column.clone(),
             n_docs: self.n_docs,
+            packed_without_vectors: self.packed_without_vectors,
             fts: self.fts.as_ref().map(FtsReader::without_query_data),
             scored_fts: RwLock::new(None),
             vec: self.vec.as_ref().map(VectorReader::without_query_data),
@@ -1426,15 +1432,7 @@ impl SuperfileReader {
     /// Whether this file is cell-packed with no row holding a vector
     /// ([`packed_without_vectors`]): it has no vector blob by design.
     pub(crate) fn is_packed_without_vectors(&self) -> bool {
-        let kv_map: HashMap<String, String> = self
-            .parquet_metadata()
-            .file_metadata()
-            .key_value_metadata()
-            .into_iter()
-            .flatten()
-            .filter_map(|kv| Some((kv.key.clone(), kv.value.clone()?)))
-            .collect();
-        packed_without_vectors(&kv_map)
+        self.packed_without_vectors
     }
 
     /// The file's footer metadata: the parse made at open, or the
