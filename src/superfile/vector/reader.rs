@@ -3146,32 +3146,46 @@ impl VectorReader {
     /// [`crate::supertable::query::vector::stable_ids_by_local_for_routing`]
     /// builds over the whole superfile. `Ok(None)` only when this file has no
     /// `index_name` column.
+    ///
+    /// Only the kept cells are fetched: a superseded cell's rows are never
+    /// read, so a read of one that would fail does not fail the caller.
     pub(crate) async fn materialized_index_rows_excluding_async(
         &self,
         index_name: &str,
         superseded: Option<&BTreeSet<u32>>,
     ) -> Result<Option<Vec<MaterializedIvfRow>>, VectorError> {
-        if !self.column_id_by_name.contains_key(index_name) {
+        let Some(&column_slot) = self.column_id_by_name.get(index_name) else {
             return Ok(None);
-        }
-        // v1 is one synthetic cell whose id 0 is not a real split-retired cell.
+        };
+        // v1 is one synthetic cell whose id 0 is not a real split-retired cell;
+        // its columns are slots of their own, so the read takes this column's.
         if !self.is_multi_cell() {
-            return self.materialized_cell_rows_async_at(0).await.map(Some);
+            return self
+                .materialized_cell_rows_async_at(column_slot as usize)
+                .await
+                .map(Some);
         }
-        let cells = self.materialized_cells_rows_async(None).await?;
         let mut out = Vec::new();
         let mut file_doc_base = 0u32;
-        for (cell_id, rows) in cells {
-            let n = rows.len() as u32;
-            if !superseded.is_some_and(|s| s.contains(&cell_id)) {
-                for mut row in rows {
-                    row.local_doc_id += file_doc_base;
-                    out.push(row);
-                }
+        for (ci, &cell_id) in self.cell_ids.iter().enumerate() {
+            let doc_base = file_doc_base;
+            // File-local doc bases count every cell in directory order, from
+            // the directory's own doc counts, superseded cells included: a kept
+            // row's file-local id keeps indexing the whole-superfile stable-id
+            // vector without the superseded cell's rows being read.
+            let n_docs = self.columns.get(ci).map_or(0, |col| col.n_docs);
+            file_doc_base = file_doc_base.saturating_add(n_docs);
+            if superseded.is_some_and(|s| s.contains(&cell_id)) {
+                continue;
             }
-            // Advance across superseded cells too, so a kept row's file-local
-            // id keeps indexing the whole-superfile stable-id vector.
-            file_doc_base = file_doc_base.saturating_add(n);
+            let rows = self
+                .materialized_cell_rows_async_at(ci)
+                .await
+                .map_err(|error| error.within(format_args!("cell {cell_id}")))?;
+            for mut row in rows {
+                row.local_doc_id += doc_base;
+                out.push(row);
+            }
         }
         Ok(Some(out))
     }
@@ -8028,6 +8042,93 @@ pub(crate) mod tests {
         }
     }
 
+    /// Excluding superseded cells reads only the kept ones: a read of a
+    /// superseded cell that would fail does not fail the rows, and the kept
+    /// rows keep file-local ids counted across every cell.
+    #[tokio::test]
+    async fn materialized_rows_excluding_superseded_cells_never_read_them() {
+        let (bytes, json) = build_multi_cell_blob();
+        // Cell 7 (3 docs) comes first in the directory, then cell 15 (2 docs).
+        let (superseded_offset, superseded_len) = first_multi_cell_subsection(&bytes);
+        let source = StdArc::new(FlakyLazyByteSource::new(Bytes::from(bytes)));
+        let lazy = VectorReader::open_lazy(
+            StdArc::clone(&source) as StdArc<dyn LazyByteSource>,
+            &json,
+            OpenOptions::for_object_store(),
+        )
+        .await
+        .expect("lazy open");
+        assert!(lazy.is_multi_cell());
+        source.fail_overlapping_from_now(
+            superseded_offset as u64..(superseded_offset + superseded_len) as u64,
+        );
+
+        let rows = lazy
+            .materialized_index_rows_excluding_async("embedding", Some(&BTreeSet::from([7])))
+            .await
+            .expect("the kept cell reads")
+            .expect("column present");
+        let stable_ids: Vec<i128> = rows.iter().map(|row| row.stable_id).collect();
+        assert_eq!(stable_ids, vec![15_000, 15_001], "only cell 15's rows");
+        let locals: Vec<u32> = rows.iter().map(|row| row.local_doc_id).collect();
+        assert_eq!(locals, vec![3, 4], "counted past cell 7's three docs");
+
+        let error = lazy
+            .materialized_index_rows_excluding_async("embedding", None)
+            .await
+            .expect_err("a kept cell whose read fails fails the rows");
+        assert!(
+            error.to_string().contains("cell 7"),
+            "the error names the cell: {error}"
+        );
+    }
+
+    /// A single-IVF file with two vector columns reads the asked column's
+    /// rows, not the first column's.
+    #[tokio::test]
+    async fn materialized_rows_of_a_single_ivf_file_read_the_named_column() {
+        const N_DOCS: u32 = 64;
+        const N_CENT: usize = 4;
+        const FIRST_DIM: usize = 16;
+        const SECOND_DIM: usize = 32;
+        let mut b = VectorBuilder::new();
+        for (column, dim) in [("first", FIRST_DIM), ("second", SECOND_DIM)] {
+            b.register_column(VectorConfig {
+                column: column.into(),
+                dim,
+                rot_seed: 7,
+                metric: Metric::L2Sq,
+                rerank_codec: RerankCodec::Sq8Residual,
+                provided_centroids: None,
+            })
+            .expect("register column");
+        }
+        for i in 0..N_DOCS {
+            for (column_id, dim) in [(0, FIRST_DIM), (1, SECOND_DIM)] {
+                let v: Vec<f32> = (0..dim).map(|j| (i + j as u32) as f32 * 0.1).collect();
+                b.add(column_id, &v).expect("add");
+            }
+        }
+        let blob = Bytes::from(b.finish().expect("finish"));
+        let json = format!(
+            r#"[{{"column":"first","dim":{FIRST_DIM},"n_cent":{N_CENT},"rot_seed":7,"metric":"l2sq"}},{{"column":"second","dim":{SECOND_DIM},"n_cent":{N_CENT},"rot_seed":7,"metric":"l2sq"}}]"#
+        );
+        let reader = VectorReader::open(blob, &json).expect("open");
+        assert!(!reader.is_multi_cell());
+        for (column, dim) in [("first", FIRST_DIM), ("second", SECOND_DIM)] {
+            let rows = reader
+                .materialized_index_rows_excluding_async(column, None)
+                .await
+                .expect("rows")
+                .expect("column present");
+            assert_eq!(rows.len(), N_DOCS as usize, "{column}");
+            assert!(
+                rows.iter().all(|row| row.encoded.codes.len() == dim),
+                "{column}: rows carry the column's own {dim}-wide codes"
+            );
+        }
+    }
+
     /// The fitted-`Sq8Residual` lazy read path fetches each candidate cluster's
     /// scale/offset (and per-doc norms) from storage on demand during rerank —
     /// the `Sq8ColumnMeta::Lazy` branch a warm/eager open never reaches. Its
@@ -12782,8 +12883,11 @@ pub(crate) mod tests {
         bytes: Bytes,
         /// Number of `range()` calls observed so far.
         calls: AtomicU64,
-        /// Once `calls >= fail_after`, every `range()` returns an error.
+        /// Once `calls >= fail_after`, every `range()` that overlaps
+        /// `fail_start..fail_end` returns an error.
         fail_after: AtomicU64,
+        fail_start: AtomicU64,
+        fail_end: AtomicU64,
     }
 
     impl FlakyLazyByteSource {
@@ -12792,7 +12896,17 @@ pub(crate) mod tests {
                 bytes,
                 calls: AtomicU64::new(0),
                 fail_after: AtomicU64::new(FAIL_NEVER),
+                fail_start: AtomicU64::new(0),
+                fail_end: AtomicU64::new(u64::MAX),
             }
+        }
+
+        /// Begin failing, on the next `range()` call, the reads that overlap
+        /// `bytes`; every other read is served.
+        fn fail_overlapping_from_now(&self, bytes: Range<u64>) {
+            self.fail_start.store(bytes.start, AtomicOrdering::Relaxed);
+            self.fail_end.store(bytes.end, AtomicOrdering::Relaxed);
+            self.fail_from_now();
         }
 
         /// Begin failing on the next `range()` call. Called after a
@@ -12817,7 +12931,9 @@ pub(crate) mod tests {
 
         async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
             let n = self.calls.fetch_add(1, AtomicOrdering::Relaxed);
-            if n >= self.fail_after.load(AtomicOrdering::Relaxed) {
+            let overlaps = start < self.fail_end.load(AtomicOrdering::Relaxed)
+                && start.saturating_add(len) > self.fail_start.load(AtomicOrdering::Relaxed);
+            if n >= self.fail_after.load(AtomicOrdering::Relaxed) && overlaps {
                 return Err(LazyByteSourceError::ShortRead {
                     start,
                     requested: len,
