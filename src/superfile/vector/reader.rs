@@ -3006,12 +3006,16 @@ impl VectorReader {
                 .ok_or(BuildError::VectorReadError)?;
             Ok(u32::from_le_bytes(bytes) as usize)
         };
-        // The stored blocks of the clusters the range falls in: contiguous,
-        // a cluster's block following the one before it in doc order.
+        // Each fine cluster's block holds its rows' codes, then their doc
+        // ids, then their stored rows: the piece fetches only its own rows of
+        // each of the three, never a whole cluster (a cell of near-identical
+        // vectors can keep millions of rows in one).
         let code_bytes = col.quant.code_bytes();
         let id_bytes = format::vec::DOC_ID_BYTES;
+        let per_vec = col.rerank_codec.per_vector_bytes(dim);
         let stride = col.per_cluster_doc_stride();
-        let mut span: Option<std::ops::Range<usize>> = None;
+        let mut wanted: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut doc_ids: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
         let mut first = 0usize;
         for c in 0..n_cent {
             if first >= rows.end {
@@ -3024,52 +3028,41 @@ impl VectorReader {
                 continue;
             }
             let block = col.per_cluster_blocks_off + entry(c, 0)? * stride;
-            let end = block + count * stride;
-            span = Some(match span {
-                None => block..end,
-                Some(span) => span.start.min(block)..span.end.max(end),
-            });
+            let mine = rows.start.saturating_sub(start)..(rows.end - start).min(count);
+            let ids_at = block + count * code_bytes;
+            let full_at = ids_at + count * id_bytes;
+            wanted.push(block + mine.start * code_bytes..block + mine.end * code_bytes);
+            wanted.push(ids_at + mine.start * id_bytes..ids_at + mine.end * id_bytes);
+            wanted.push(full_at + mine.start * per_vec..full_at + mine.end * per_vec);
+            doc_ids.push((ids_at, mine));
         }
         let mut windows = vec![(col.cluster_idx_off, index.clone())];
-        if let Some(span) = span {
-            let blocks = fetch(base + span.start..base + span.end).await?;
-            // The stable ids of the range's rows, by their local ids.
-            if let Some(stable_off) = col.stable_ids_off {
-                let mut ids: Option<(usize, usize)> = None;
-                let mut first = 0usize;
-                for c in 0..n_cent {
-                    if first >= rows.end {
-                        break;
-                    }
-                    let count = entry(c, CLUSTER_IDX_COUNT_OFFSET)?;
-                    let start = first;
-                    first += count;
-                    if count == 0 || first <= rows.start || start >= rows.end {
-                        continue;
-                    }
-                    let block = col.per_cluster_blocks_off + entry(c, 0)? * stride;
-                    let doc_ids_at = block + count * code_bytes - span.start;
-                    let wanted = rows.start.saturating_sub(start)..(rows.end - start).min(count);
-                    for i in wanted {
-                        let at = doc_ids_at + i * id_bytes;
-                        let bytes: [u8; 4] = blocks
-                            .get(at..at + 4)
-                            .and_then(|s| s.try_into().ok())
-                            .ok_or(BuildError::VectorReadError)?;
-                        let id = u32::from_le_bytes(bytes) as usize;
-                        ids = Some(match ids {
-                            None => (id, id),
-                            Some((lo, hi)) => (lo.min(id), hi.max(id)),
-                        });
-                    }
-                }
-                if let Some((lo, hi)) = ids {
-                    let from = stable_off + lo * format::vec::STABLE_ID_BYTES;
-                    let to = stable_off + (hi + 1) * format::vec::STABLE_ID_BYTES;
-                    windows.push((from, fetch(base + from..base + to).await?));
+        for range in coalesce_ranges(wanted) {
+            let bytes = fetch(base + range.start..base + range.end).await?;
+            windows.push((range.start, bytes));
+        }
+        // The stable ids of the piece's rows, by their local ids.
+        if let Some(stable_off) = col.stable_ids_off {
+            let held = SubsectionWindows(windows);
+            let mut wanted = Vec::new();
+            for (ids_at, mine) in &doc_ids {
+                for i in mine.clone() {
+                    let at = ids_at + i * id_bytes;
+                    let bytes: [u8; 4] = held
+                        .at(at..at + 4)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or(BuildError::VectorReadError)?;
+                    let id = u32::from_le_bytes(bytes) as usize;
+                    let from = stable_off + id * format::vec::STABLE_ID_BYTES;
+                    wanted.push(from..from + format::vec::STABLE_ID_BYTES);
                 }
             }
-            windows.push((span.start, blocks));
+            let SubsectionWindows(mut windows_back) = held;
+            for range in coalesce_ranges(wanted) {
+                let bytes = fetch(base + range.start..base + range.end).await?;
+                windows_back.push((range.start, bytes));
+            }
+            windows = windows_back;
         }
         Self::parse_materialized_index_rows_in(
             col,
@@ -7078,6 +7071,26 @@ fn fetch_sync(source: &Source, range: Range<usize>, what: &str) -> Result<Bytes,
     })
 }
 
+/// Gap below which two wanted byte ranges are fetched as one.
+const COALESCE_GAP_BYTES: usize = 64 * 1024;
+
+/// `ranges` sorted and merged where they overlap or lie within
+/// [`COALESCE_GAP_BYTES`] of each other.
+fn coalesce_ranges(mut ranges: Vec<std::ops::Range<usize>>) -> Vec<std::ops::Range<usize>> {
+    ranges.retain(|range| !range.is_empty());
+    ranges.sort_by_key(|range| range.start);
+    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match out.last_mut() {
+            Some(last) if range.start <= last.end.saturating_add(COALESCE_GAP_BYTES) => {
+                last.end = last.end.max(range.end);
+            }
+            _ => out.push(range),
+        }
+    }
+    out
+}
+
 /// A subsection's bytes at subsection-relative offsets, for the parse of its
 /// stored rows: the whole subsection, or the pieces a ranged read fetched.
 trait SubsectionBytes {
@@ -7105,6 +7118,19 @@ impl SubsectionBytes for SubsectionWindows {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn coalesce_ranges_merges_overlaps_and_near_gaps_only() {
+        let far = super::COALESCE_GAP_BYTES + 1;
+        assert_eq!(
+            super::coalesce_ranges(vec![40..50, 0..10, 5..20, 20..20, 30..35]),
+            vec![0..50],
+        );
+        assert_eq!(
+            super::coalesce_ranges(vec![0..10, 10 + far..20 + far]),
+            vec![0..10, 10 + far..20 + far],
+        );
+    }
+
     use std::{
         cmp::Ordering,
         collections::HashSet,
