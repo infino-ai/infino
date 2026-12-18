@@ -38,7 +38,7 @@ use futures::TryStreamExt;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    resident::{statement_stopped, stopped_memory_let_go},
+    resident::{statement_stopped, stopped_lately, stopped_memory_let_go},
     stop::Stopped,
 };
 use crate::runtime_metrics::ingest::visible_array_bytes;
@@ -226,16 +226,17 @@ impl StatementMemory {
     }
 
     /// Whether refusing this statement cannot bring the process back under its limit, over by
-    /// `excess`: it holds and grew lately less than that, and another statement, running or
-    /// stopped and giving its memory back, holds at least that much.
+    /// `excess`: it holds and grew lately less than that, and another statement holds at least
+    /// that much, or one was stopped lately and its memory is still on its way back.
     pub(crate) fn refusing_cannot_help(&self, excess: u64) -> bool {
+        let stopped_lately = stopped_lately();
         let statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
         let others: Vec<usize> = statements
             .live()
             .filter(|other| !ptr::eq(Arc::as_ptr(other), self))
             .map(|other| other.held())
             .collect();
-        cannot_help(self.growth(), &others, excess)
+        cannot_help(self.growth(), &others, stopped_lately, excess)
     }
 
     fn growth(&self) -> Growth {
@@ -280,9 +281,9 @@ impl Growth {
 
 /// Whether refusing `mine` cannot bring the process back under, over its limit by `excess`, with
 /// `others_held` the bytes each other statement holds ([`StatementMemory::refusing_cannot_help`]).
-fn cannot_help(mine: Growth, others_held: &[usize], excess: u64) -> bool {
+fn cannot_help(mine: Growth, others_held: &[usize], stopped_lately: bool, excess: u64) -> bool {
     (mine.held as u64).saturating_add(mine.grew()) < excess
-        && others_held.iter().any(|&held| held as u64 >= excess)
+        && (stopped_lately || others_held.iter().any(|&held| held as u64 >= excess))
 }
 
 /// Whether one of `others` is the statement to stop rather than `mine`, over the limit by `excess`
@@ -477,12 +478,16 @@ mod tests {
         };
         let big = 2 * EXCESS as usize;
         assert!(
-            cannot_help(light, &[big], EXCESS),
+            cannot_help(light, &[big], false, EXCESS),
             "a light statement beside one holding the excess"
         );
         assert!(
-            !cannot_help(light, &[1], EXCESS),
+            !cannot_help(light, &[1], false, EXCESS),
             "no other statement holds the excess"
+        );
+        assert!(
+            cannot_help(light, &[1], true, EXCESS),
+            "the one that held it was stopped and is giving its memory back"
         );
         let sorting = Growth {
             reserved: EXCESS / 2,
@@ -490,7 +495,7 @@ mod tests {
             held: big,
         };
         assert!(
-            !cannot_help(sorting, &[big, big], EXCESS),
+            !cannot_help(sorting, &[big, big], true, EXCESS),
             "sorts holding the excess each are refused, not spared by one another"
         );
     }
