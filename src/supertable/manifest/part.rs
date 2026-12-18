@@ -2150,8 +2150,9 @@ mod tests {
         assert!(check_major("1.42").is_ok());
         assert!(check_major("2.0").is_ok());
         assert!(check_major("3.0").is_ok());
+        assert!(check_major("4.0").is_ok());
         assert!(matches!(
-            check_major("4.0"),
+            check_major("5.0"),
             Err(PartParseError::IncompatibleMajorVersion { .. })
         ));
         assert!(matches!(
