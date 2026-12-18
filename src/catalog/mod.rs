@@ -3147,7 +3147,7 @@ mod tests {
     use datafusion::{
         error::DataFusionError,
         logical_expr::LogicalPlan,
-        prelude::{SessionConfig, SessionContext, col, lit},
+        prelude::{SessionContext, col, lit},
     };
     use figment::{
         Figment,
@@ -14707,6 +14707,17 @@ mod tests {
         text[text.find("physical_plan").expect("physical plan row")..].to_owned()
     }
 
+    /// The target partition count the connection's own session was built with.
+    /// An `EXPLAIN` must have built that session first.
+    fn connection_target_partitions(conn: &Connection) -> usize {
+        conn.inner
+            .sql_session_template
+            .built()
+            .expect("the EXPLAIN built the connection's session")
+            .config()
+            .target_partitions()
+    }
+
     #[test]
     fn a_statement_over_a_small_table_plans_on_one_partition_until_it_grows() {
         let conn = connect("memory://").expect("connect");
@@ -14742,16 +14753,19 @@ mod tests {
             );
         }
 
-        // Grown past a partition's rows, the same statement is split again. The
-        // session's own count bounds it: on a one-core host there is nothing to split.
-        let defaults = SessionConfig::new();
+        // Grown past a partition's rows, the same statement is split again.
+        // This assertion needs a connection whose session starts with more
+        // than one target partition, as on a multi-core host. On a one-core
+        // host it starts with one, so there is nothing to split and only the
+        // row-count assertion below applies.
+        let configured = connection_target_partitions(&conn);
         let grown_rows = usize::try_from(ROWS_PER_PARTITION).expect("fits") + 1;
         let grown: Vec<String> = (0..grown_rows)
             .map(|i| format!("title {}", i % PARTITION_TEST_TITLES))
             .collect();
         let refs: Vec<&str> = grown.iter().map(String::as_str).collect();
         t.append(&build_title_batch(&refs), None).expect("append");
-        if defaults.target_partitions() > 1 {
+        if configured > 1 {
             let plan = physical_plan(&conn, sql);
             assert!(
                 plan.contains("RepartitionExec"),
@@ -14796,13 +14810,7 @@ mod tests {
         // table beside it does not bound the statement's partitions. Without
         // the `!calls_functions` guard this join is planned on one partition
         // too, as the plain join above is.
-        let configured = conn
-            .inner
-            .sql_session_template
-            .built()
-            .expect("the EXPLAIN above built the connection's session")
-            .config()
-            .target_partitions();
+        let configured = connection_target_partitions(&conn);
         let searched = "SELECT hits.title \
                         FROM bm25_search('docs', 'title', 'title 1', 10) AS hits \
                         JOIN small ON small.title = hits.title";
