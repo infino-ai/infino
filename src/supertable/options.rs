@@ -667,6 +667,11 @@ pub struct SupertableOptions {
     /// reaches that path with a few rows.
     #[cfg(test)]
     pub(crate) streams_cell_splits: Arc<std::sync::atomic::AtomicBool>,
+    /// Most spill files a streamed split may hold open, in place of the
+    /// default, so a test reaches the refusal with a two-child split. `0`
+    /// keeps the default.
+    #[cfg(test)]
+    pub(crate) streamed_split_max_open_files: Arc<std::sync::atomic::AtomicUsize>,
     /// Single-slot cache for the user table's fp32 fine centroids, hydrated
     /// once per manifest generation from the FULL manifest parts on the
     /// first stripped-summary rescore (consumers open with routing parts,
@@ -1045,6 +1050,8 @@ impl SupertableOptions {
             row_group_size: None,
             #[cfg(test)]
             streams_cell_splits: Arc::default(),
+            #[cfg(test)]
+            streamed_split_max_open_files: Arc::default(),
             user_centroid_cache: Arc::new(TokioMutex::new(None)),
             prepopulate_cache_on_commit: true,
             partition_strategy: None,

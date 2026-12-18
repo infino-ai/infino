@@ -417,6 +417,10 @@ pub(super) struct SupertableInner {
     /// writes. Cross-process coordination happens at the sidecar-seal
     /// level.
     pub(super) compaction_outstanding: AtomicBool,
+    /// Probe-law recalibrations the memory budget refused (each warned): the
+    /// stamped laws stayed. Counted so a test or a caller can tell a refused
+    /// pass from one that found nothing to change.
+    pub(super) recalibrations_refused: AtomicU64,
     /// What opening one superfile for a ranked query costs on this table,
     /// in nanoseconds of query wall time: a running average over the
     /// ceiling-ordered fan-outs, each contributing its wall divided by
@@ -1760,6 +1764,12 @@ impl Supertable {
         self.block_on_query(super::graph_index::stamp_adjacency(self, spec))
     }
 
+    /// Probe-law recalibrations of this table the memory budget refused.
+    #[cfg(test)]
+    pub(crate) fn recalibrations_refused(&self) -> u64 {
+        self.inner.recalibrations_refused.load(Ordering::Relaxed)
+    }
+
     /// Route undrained user superfiles into the hidden per-cell index. Not part
     /// of the public API — [`Supertable::optimize`] calls this before compact;
     /// tests and benches may invoke it directly via
@@ -2819,6 +2829,7 @@ async fn build_handle(
         writer_slot: WriterSlot::default(),
         append_queue: AppendQueue::default(),
         compaction_outstanding: AtomicBool::new(false),
+        recalibrations_refused: AtomicU64::new(0),
         open_cost_ns: AtomicU64::new(0),
         tier_entry_cost_ns: AtomicU64::new(0),
         tier_policy: crate::supertable::query::tier::TierPolicy::new(),
@@ -8382,12 +8393,18 @@ mod tests {
             [STALE_WIDTH; 4],
             "the stamped law stays"
         );
+        assert_eq!(hidden.recalibrations_refused(), 1, "the refusal is counted");
 
         drop(held);
         let stamped = hidden
             .block_on_query(recalibrate_probe_laws(hidden.inner()))
             .expect("recalibrate with room");
         assert!(stamped, "with room, the pass stamps");
+        assert_eq!(
+            hidden.recalibrations_refused(),
+            1,
+            "a pass that runs is not"
+        );
         assert!(
             width_law(&hidden)[0] < STALE_WIDTH,
             "the measured width replaces the stale one, got {:?}",
@@ -8579,6 +8596,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A streamed split whose children would hold more spill files open than
+    /// it may is not run: the cell is left whole and deferred, not an error.
+    #[test]
+    fn a_streamed_split_with_too_many_children_for_its_files_is_deferred() {
+        use crate::supertable::writer::split_repack_bulk;
+
+        /// Rows of each of the two cells.
+        const PER_AXIS: usize = 12;
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let commit: Vec<usize> = (0..2 * PER_AXIS)
+            .map(|row| usize::from(row >= PER_AXIS))
+            .collect();
+        let (_st, hidden) = drained_axis_table(
+            storage,
+            ConnectionMemoryBudget::with_limit(HIDDEN_TEST_BUDGET),
+            &[commit],
+        );
+        let (cells, parents_by_cell) = hidden_cells(&hidden);
+        let manifest_before = Arc::clone(hidden.reader().expect("reader").manifest());
+        hidden
+            .inner()
+            .options
+            .streams_cell_splits
+            .store(true, Ordering::Relaxed);
+        // Room for one child's two files: any split has at least two.
+        hidden
+            .inner()
+            .options
+            .streamed_split_max_open_files
+            .store(2, Ordering::Relaxed);
+        let outcome = hidden
+            .block_on_query(split_repack_bulk(
+                hidden.inner(),
+                &manifest_before,
+                cells.clone(),
+                0.0,
+                &parents_by_cell,
+            ))
+            .expect("a split left whole is not an error");
+        let mut deferred = outcome.deferred.clone();
+        deferred.sort_unstable();
+        assert_eq!(
+            deferred,
+            cells.iter().map(|&(cell, _)| cell).collect::<Vec<_>>(),
+            "every cell is deferred"
+        );
+        assert_eq!(
+            hidden.reader().expect("reader").manifest().manifest_id,
+            manifest_before.manifest_id,
+            "nothing is committed"
+        );
     }
 
     /// A cell whose split the budget refuses even streamed is left whole and

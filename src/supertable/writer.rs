@@ -272,6 +272,16 @@ const MATERIALIZED_ROW_HEAP_ALLOCATIONS: usize = 3;
 /// bookkeeping and the rounding up to its size class.
 const HEAP_ALLOCATION_OVERHEAD_BYTES: usize = 16;
 
+/// Fewest rows a drain batch is held to, however little memory is free. A
+/// batch costs a fixed overhead beside its rows (opening its superfiles, a
+/// checkpoint fsync per touched cell), and a commit is never split across
+/// batches, so a limit of a few hundred rows would make every commit a batch
+/// of its own. 65,536 rows is one small superfile's worth; at the widest row
+/// a drain prices (about 2.5 KB at 1024 dimensions with a 16-bit rerank
+/// codec) it is about 160 MiB, far below the tens of GB an unbounded batch
+/// needed, so the floor cannot bring that back.
+const DRAIN_BATCH_MIN_ROWS: u64 = 65_536;
+
 /// Control bytes a hash set keeps per slot beside the slot's value.
 const HASH_SET_CONTROL_BYTES: usize = 1;
 
@@ -7948,7 +7958,20 @@ fn drain_batch_limit_within(
     };
     let row_bytes = drain_row_memory_bytes(options, column);
     let rows = match (budget, row_bytes) {
-        (Some(budget), Some(row_bytes)) => (budget / row_bytes.max(1)).max(1),
+        (Some(budget), Some(row_bytes)) => {
+            let fits = budget / row_bytes.max(1);
+            if fits < DRAIN_BATCH_MIN_ROWS {
+                warn!(
+                    budget_bytes = budget,
+                    row_bytes,
+                    fits_rows = fits,
+                    floor_rows = DRAIN_BATCH_MIN_ROWS,
+                    "[supertable drain] little memory is free; drain batches hold the floor of \
+                     rows, past what the measured budget allows"
+                );
+            }
+            fits.max(DRAIN_BATCH_MIN_ROWS)
+        }
         _ => u64::MAX,
     };
     // A batch opens its superfiles whole (see `open_whole_superfile`): mapped
@@ -12286,6 +12309,15 @@ fn streamed_split_room(live: u64, start_k: usize) -> u64 {
     live.div_ceil(u64::try_from(start_k.max(1)).unwrap_or(u64::MAX))
 }
 
+/// Most spill files a streamed split keeps open at once: each child's spill
+/// holds two (rows and quantizers) for the whole routing pass. Well under
+/// the common 1,024 open-file limit, so the split leaves room for the files
+/// and sockets the rest of the process holds.
+const STREAMED_SPLIT_MAX_OPEN_FILES: usize = 256;
+
+/// Spill files a streamed split's child holds open while it is routed.
+const STREAMED_SPLIT_FILES_PER_CHILD: usize = 2;
+
 /// The next value of a splitmix64 sequence in `state`.
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -12647,6 +12679,27 @@ async fn stream_split_cell(
         return Ok(StreamedSplitOutcome::LeftWhole);
     }
     let children = centroids.len() / dim;
+    #[cfg(test)]
+    let max_open_files = match inner
+        .options
+        .streamed_split_max_open_files
+        .load(Ordering::Relaxed)
+    {
+        0 => STREAMED_SPLIT_MAX_OPEN_FILES,
+        set => set,
+    };
+    #[cfg(not(test))]
+    let max_open_files = STREAMED_SPLIT_MAX_OPEN_FILES;
+    if children.saturating_mul(STREAMED_SPLIT_FILES_PER_CHILD) > max_open_files {
+        warn!(
+            cell,
+            children,
+            max_open_files,
+            "streamed cell split: the plan has more children than can have their spills open at \
+             once; the cell stays whole this optimize"
+        );
+        return Ok(StreamedSplitOutcome::Deferred);
+    }
     let (next_clusters, mut ids) =
         opann::insert_split_centroids_batch(clusters, &[(cell, centroids.as_slice(), children)]);
     let child_ids = ids
@@ -14173,8 +14226,14 @@ fn recalibration_chunk_cells(
 }
 
 /// Warn that the budget refused probe-law recalibration even one cell at a
-/// time: the stamped laws stay this optimize.
-fn refuse_recalibration(largest_cell_rows: u32, row_bytes: u64, whole_peak: u64) {
+/// time, and count it on `inner`: the stamped laws stay this optimize.
+fn refuse_recalibration(
+    inner: &SupertableInner,
+    largest_cell_rows: u32,
+    row_bytes: u64,
+    whole_peak: u64,
+) {
+    inner.recalibrations_refused.fetch_add(1, Ordering::Relaxed);
     warn!(
         largest_cell_rows,
         largest_cell_mb = u64::from(largest_cell_rows).saturating_mul(row_bytes) / MIB as u64,
@@ -14358,14 +14417,14 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             .share_room(RECALIBRATION_BUDGET_SHARE_PERCENT)
             .map(|room| u64::try_from(room).unwrap_or(u64::MAX)),
     ) else {
-        refuse_recalibration(largest_cell, row_bytes, whole_peak);
+        refuse_recalibration(inner, largest_cell, row_bytes, whole_peak);
         return Ok(false);
     };
     let Some(_reservation) = budget.try_reserve_within_share(
         usize::try_from(estimated_bytes).unwrap_or(usize::MAX),
         RECALIBRATION_BUDGET_SHARE_PERCENT,
     ) else {
-        refuse_recalibration(largest_cell, row_bytes, whole_peak);
+        refuse_recalibration(inner, largest_cell, row_bytes, whole_peak);
         return Ok(false);
     };
 
@@ -21138,8 +21197,10 @@ mod tests {
         assert_eq!(found(vec![vec![1], vec![2], vec![3]]), None);
     }
 
-    /// Rows of a drain batch the start-over and limit tests hold to.
+    /// Rows of a drain batch the start-over test holds to.
     const TEST_BATCH_ROWS: u64 = 500;
+    /// Rows a budget holds in the limit test: past the batch floor.
+    const TEST_BUDGET_ROWS: u64 = 3 * DRAIN_BATCH_MIN_ROWS;
 
     /// A recorded drain whose multi-version batch holds more rows than a
     /// batch may now starts over in smaller batches while it has spilled
@@ -21228,10 +21289,14 @@ mod tests {
         );
         let within = |budget| drain_batch_limit_within(&options, &column, budget);
         assert_eq!(
-            within(Some(row_bytes * TEST_BATCH_ROWS + row_bytes / 2)).rows,
-            TEST_BATCH_ROWS
+            within(Some(row_bytes * TEST_BUDGET_ROWS + row_bytes / 2)).rows,
+            TEST_BUDGET_ROWS
         );
-        assert_eq!(within(Some(1)).rows, 1, "at least one row");
+        assert_eq!(
+            within(Some(1)).rows,
+            DRAIN_BATCH_MIN_ROWS,
+            "a nearly full process still drains the floor of rows"
+        );
         assert_eq!(within(None).rows, u64::MAX, "no budget, no row limit");
         assert_eq!(
             within(Some(row_bytes)).heap_reader_row_bytes,

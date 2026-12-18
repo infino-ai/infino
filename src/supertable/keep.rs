@@ -81,6 +81,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableInner", "options", Holds("SupertableOptions")),
     c("SupertableInner", "manifest", Holds("ManifestSnapshot")),
     c("SupertableInner", "statistics_loading", NotACache),
+    c("SupertableInner", "recalibrations_refused", NotACache),
     c("SupertableInner", "writer_slot", NotACache),
     c("SupertableInner", "append_queue", NotACache),
     c("SupertableInner", "compaction_outstanding", NotACache),
@@ -243,6 +244,11 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     ),
     c("SupertableOptions", "row_group_size", NotACache),
     c("SupertableOptions", "streams_cell_splits", NotACache),
+    c(
+        "SupertableOptions",
+        "streamed_split_max_open_files",
+        NotACache,
+    ),
     c(
         "SupertableOptions",
         "user_centroid_cache",
