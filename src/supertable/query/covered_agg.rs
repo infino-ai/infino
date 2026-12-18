@@ -117,6 +117,7 @@ use crate::{
             list::ScalarValueCounts, warm_section_groups, warm_section_groups_blocking,
         },
         query::{
+            candidate::scalar_str,
             deleted_stats::{
                 CountsChange, DeletedRowStatsRequest, LiveBound, LiveColumn, RequestedColumn,
                 Unknown, better_bound, read_requested, strictly_better,
@@ -3232,6 +3233,16 @@ fn collect_range_leaves(expr: &Expr, out: &mut Vec<(String, Operator, ScalarValu
     }
 }
 
+/// How a segment's stored bound orders against a range's bound. The scan reads strings as
+/// `Utf8View` while the manifest stores them as `LargeUtf8`, so strings compare by their bytes
+/// whatever their string type; other types compare only within one type.
+fn bound_order(stored: &ScalarValue, bound: &ScalarValue) -> Option<Ordering> {
+    match (scalar_str(stored), scalar_str(bound)) {
+        (Some(stored), Some(bound)) => Some(stored.cmp(bound)),
+        _ => stored.partial_cmp(bound),
+    }
+}
+
 /// Classify one segment's `[seg_min, seg_max]` for `range.column`
 /// against the range. Missing bounds → `Boundary` (conservative).
 ///
@@ -3271,7 +3282,7 @@ fn classify(
 
     // Disjoint: the whole segment sits outside the range.
     if let Some(lo) = &range.lo {
-        let cmp = seg_max.partial_cmp(&lo.value);
+        let cmp = bound_order(&seg_max, &lo.value);
         match (cmp, lo.inclusive) {
             (Some(Ordering::Less), _) => return Class::Disjoint,
             (Some(Ordering::Equal), false) => return Class::Disjoint,
@@ -3280,7 +3291,7 @@ fn classify(
         }
     }
     if let Some(hi) = &range.hi {
-        let cmp = seg_min.partial_cmp(&hi.value);
+        let cmp = bound_order(&seg_min, &hi.value);
         match (cmp, hi.inclusive) {
             (Some(Ordering::Greater), _) => return Class::Disjoint,
             (Some(Ordering::Equal), false) => return Class::Disjoint,
@@ -3292,7 +3303,7 @@ fn classify(
     // Covered: the whole segment sits inside the range.
     let lo_ok = match &range.lo {
         None => true,
-        Some(lo) => match (seg_min.partial_cmp(&lo.value), lo.inclusive) {
+        Some(lo) => match (bound_order(&seg_min, &lo.value), lo.inclusive) {
             (Some(Ordering::Greater), _) => true,
             (Some(Ordering::Equal), true) => true,
             (None, _) => return Class::Boundary,
@@ -3301,7 +3312,7 @@ fn classify(
     };
     let hi_ok = match &range.hi {
         None => true,
-        Some(hi) => match (seg_max.partial_cmp(&hi.value), hi.inclusive) {
+        Some(hi) => match (bound_order(&seg_max, &hi.value), hi.inclusive) {
             (Some(Ordering::Less), _) => true,
             (Some(Ordering::Equal), true) => true,
             (None, _) => return Class::Boundary,
@@ -3339,8 +3350,20 @@ fn counts_describe_column(
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::{Int64Array, LargeStringArray, RecordBatch};
+    use arrow_schema::{DataType as ArrowType, Field, Schema};
+
     use super::*;
-    use crate::supertable::manifest::ScalarStats;
+    use crate::{
+        IndexSpec, connect, runtime_metrics::op_stats::with_op_stats,
+        supertable::manifest::ScalarStats,
+    };
+
+    /// Commits and rows a commit in the title-window test.
+    const WINDOW_COMMITS: usize = 16;
+    const WINDOW_ROWS: usize = 2_000;
+    /// The window's edges in 32nds of the rows: each lands inside a commit.
+    const WINDOW_EDGES: (usize, usize) = (9, 25);
 
     /// The rule opts into the `rewrite` entry point (rather than the
     /// legacy `try_optimize`), and carries its registered name. Neither
@@ -3488,5 +3511,72 @@ mod tests {
         let rule = CoveredAggregateRewrite::default();
         assert!(rule.supports_rewrite(), "rule must use the rewrite path");
         assert_eq!(rule.name(), "covered_aggregate_rewrite");
+    }
+
+    /// A string bound orders against a stored bound by its bytes whatever either's string type,
+    /// and values of two other types stay unordered.
+    #[test]
+    fn bound_order_compares_strings_across_string_types() {
+        let stored = ScalarValue::LargeUtf8(Some("doc5".to_owned()));
+        let viewed = |text: &str| ScalarValue::Utf8View(Some(text.to_owned()));
+        assert_eq!(
+            bound_order(&stored, &viewed("doc4")),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(bound_order(&stored, &viewed("doc5")), Some(Ordering::Equal));
+        assert_eq!(bound_order(&stored, &viewed("doc6")), Some(Ordering::Less));
+        assert_eq!(
+            bound_order(
+                &ScalarValue::Int64(Some(1)),
+                &ScalarValue::Float64(Some(1.5))
+            ),
+            None
+        );
+    }
+
+    /// A range on a full-text string column, which the scan reads as views, folds the files
+    /// it covers from their statistics and reads only the two its edges cut.
+    #[test]
+    fn a_window_on_an_indexed_string_column_reads_only_its_edge_files() {
+        let conn = connect("memory://").expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", ArrowType::LargeUtf8, false),
+            Field::new("rating", ArrowType::Int64, false),
+        ]));
+        let table = conn
+            .create_table("t", Arc::clone(&schema), IndexSpec::new().fts("title"))
+            .expect("create");
+        for commit in 0..WINDOW_COMMITS {
+            let ids = (commit * WINDOW_ROWS)..((commit + 1) * WINDOW_ROWS);
+            let titles = ids.clone().map(|i| format!("doc{i:07}"));
+            let ratings = ids.map(|i| i as i64);
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from_iter_values(titles)),
+                    Arc::new(Int64Array::from_iter_values(ratings)),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let rows = WINDOW_COMMITS * WINDOW_ROWS;
+        let (lo, hi) = (rows * WINDOW_EDGES.0 / 32, rows * WINDOW_EDGES.1 / 32);
+        let sql = format!(
+            "SELECT COUNT(*) AS n FROM t WHERE title >= 'doc{lo:07}' AND title < 'doc{hi:07}'"
+        );
+        let (batches, stats) = with_op_stats(|| conn.query_sql(&sql).expect("sql"));
+        let counted = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count")
+            .value(0);
+        assert_eq!(counted as usize, hi - lo);
+        assert_eq!(
+            stats.rows_materialized as usize,
+            2 * WINDOW_ROWS,
+            "only the two files the edges cut are read"
+        );
     }
 }
