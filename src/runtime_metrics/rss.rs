@@ -12,18 +12,29 @@
 //!
 //! Process-wide attribution only — not a Stripe billing dimension.
 
+#[cfg(feature = "test-helpers")]
+use std::sync::MutexGuard;
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tracing::debug;
+
+/// Held while [`purge_allocator`] runs.
+static PURGING: Mutex<()> = Mutex::new(());
+
+/// Keeps every [`purge_allocator`] waiting until the guard drops, as a purge of many gigabytes does.
+#[cfg(feature = "test-helpers")]
+pub fn hold_purges() -> MutexGuard<'static, ()> {
+    PURGING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Force the global allocator to return memory it has freed to the OS.
 ///
@@ -33,7 +44,13 @@ use tracing::debug;
 /// until that thread collects them. Without mimalloc on glibc (the
 /// language bindings), `malloc_trim` returns the free memory of every
 /// heap. A no-op on any other allocator.
-pub fn purge_allocator() {
+///
+/// One caller at a time: mimalloc skips a purge while another runs, so without the lock the
+/// second caller would return with nothing given back. Returns how long its own purge took, without
+/// the wait for another's.
+pub fn purge_allocator() -> Duration {
+    let _purging = PURGING.lock().unwrap_or_else(PoisonError::into_inner);
+    let started = Instant::now();
     #[cfg(all(not(miri), feature = "mimalloc"))]
     {
         // SAFETY: `mi_collect` is documented safe to call from any thread
@@ -55,6 +72,7 @@ pub fn purge_allocator() {
         // and only releases memory no allocation holds.
         unsafe { malloc_trim(0) };
     }
+    started.elapsed()
 }
 
 const DEFAULT_INTERVAL: Duration = Duration::from_millis(50);
@@ -522,6 +540,21 @@ mod tests {
     /// takes a fresh baseline, so a false failure requires that
     /// interference to recur on every attempt.
     const TEST_GROWTH_ATTEMPTS: usize = 5;
+
+    #[cfg(feature = "test-helpers")]
+    #[test]
+    fn a_purge_waits_for_the_one_running() {
+        // A purge started while another runs, as a statement's start does while the cache purges.
+        //  - it does not return while the other runs;
+        //  - it returns once the other is done.
+        // This test pins that no caller reads the process before its memory is given back.
+        let running = hold_purges();
+        let waiting = thread::spawn(purge_allocator);
+        thread::sleep(TEST_GROWTH_HOLD);
+        assert!(!waiting.is_finished(), "returned with nothing given back");
+        drop(running);
+        waiting.join().expect("purged");
+    }
 
     #[test]
     fn current_rss_is_nonzero_on_linux() {

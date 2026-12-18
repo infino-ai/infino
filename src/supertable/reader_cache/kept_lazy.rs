@@ -24,10 +24,11 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, PoisonError, Weak},
+    time::Instant,
 };
 
 use crate::{
-    memory::{ConnectionMemoryBudget, Reclaim, Reservation},
+    memory::{ConnectionMemoryBudget, KeptMemory, Reclaim, Reservation},
     superfile::SuperfileReader,
     supertable::manifest::SuperfileUri,
 };
@@ -52,6 +53,8 @@ struct State {
     clock: u64,
     /// Sum of the kept readers' weights.
     bytes: usize,
+    /// When a reader was last kept or handed out.
+    last_used: Option<Instant>,
     /// The budget the readers are charged to, once the table attached one.
     budget: Option<Arc<ConnectionMemoryBudget>>,
 }
@@ -248,6 +251,7 @@ impl KeptLazyReaders {
 impl State {
     fn tick(&mut self) -> u64 {
         self.clock += 1;
+        self.last_used = Some(Instant::now());
         self.clock
     }
 
@@ -286,20 +290,52 @@ impl State {
             self.drop_reader(uri);
             return;
         }
-        while self.bytes > max_bytes {
-            let Some((_, oldest)) = self.recency.first_key_value().map(|(t, u)| (*t, *u)) else {
+        drop(self.drop_oldest_to(max_bytes));
+    }
+
+    /// Stop keeping the least recently used readers until the rest weigh at most `target`, handing
+    /// them back to be freed, outside the lock where the caller can.
+    fn drop_oldest_to(&mut self, target: usize) -> Vec<Kept> {
+        let mut dropped = Vec::new();
+        while self.bytes > target {
+            let Some(oldest) = self.recency.first_key_value().map(|(_, uri)| *uri) else {
                 break;
             };
-            self.drop_reader(&oldest);
+            dropped.extend(self.take_reader(&oldest));
         }
+        dropped
     }
 
     /// Stop keeping `uri`'s reader, giving its charge back.
     fn drop_reader(&mut self, uri: &SuperfileUri) {
-        if let Some(kept) = self.readers.remove(uri) {
-            self.recency.remove(&kept.used);
-            self.bytes -= kept.bytes;
-        }
+        drop(self.take_reader(uri));
+    }
+
+    fn take_reader(&mut self, uri: &SuperfileUri) -> Option<Kept> {
+        let kept = self.readers.remove(uri)?;
+        self.recency.remove(&kept.used);
+        self.bytes -= kept.bytes;
+        Some(kept)
+    }
+}
+
+impl KeptMemory for KeptLazyReaders {
+    fn kept_bytes(&self) -> usize {
+        self.state().bytes
+    }
+
+    fn last_used(&self) -> Option<Instant> {
+        self.state().last_used
+    }
+
+    fn release_oldest(&self, bytes: usize) {
+        let dropped = {
+            let mut state = self.state();
+            let target = state.bytes.saturating_sub(bytes);
+            state.drop_oldest_to(target)
+        };
+        // Freed outside the lock.
+        drop(dropped);
     }
 }
 

@@ -19,13 +19,14 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fmt,
-    future::Future,
+    future::{Future, pending},
+    mem,
     ops::Range,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use arrow::compute::{
@@ -50,7 +51,7 @@ use datafusion::{
     execution::{TaskContext, context::ExecutionProps},
     logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableType},
     physical_expr::{PhysicalExpr, create_physical_expr},
-    physical_plan::{ExecutionPlan, collect},
+    physical_plan::{ExecutionPlan, execute_stream},
     scalar::ScalarValue,
 };
 use futures::{
@@ -77,21 +78,23 @@ use parquet::{
 };
 use rayon::{ThreadPool, prelude::*};
 use roaring::RoaringBitmap;
-use tokio::sync::Semaphore;
-use tokio_util::sync::CancellationToken;
+use tokio::{sync::Semaphore, task::JoinError, time::sleep};
 use tracing::{Instrument, Span, warn};
 
 use crate::{
     error::{capped_column_list, closest_name},
     memory::{
-        ConnectionMemoryBudget, over_process_limit, process_limit, process_limit_exceeded,
-        process_over_limit_after_hand_back,
+        ConnectionMemoryBudget, LONGEST_REST, ROOM_WAIT, StatementMemory,
+        a_running_statement_accounts_for, collect_unless_stopped, hand_back_freed, kept_covers,
+        metered, over_process_limit, process_limit, process_limit_exceeded, process_over_limit,
+        process_over_limit_after_hand_back, release_could_cover, release_kept,
         stop::{current as current_stop, stopping},
+        stopped_lately, tolerance,
     },
     runtime_bridge::{run_on_pool, run_on_pool_unless_blocking},
     runtime_metrics::{
         op_stats::{OpStatsCollector, attached_to_future, timed_section},
-        rss::total_memory_bytes,
+        rss::{status_anon_rss_bytes, total_memory_bytes},
     },
     superfile::{
         ReadError, SuperfileReader,
@@ -374,9 +377,10 @@ pub(crate) async fn collect_plan_metered(
     task_ctx: Arc<TaskContext>,
     op_stats: &Option<Arc<OpStatsCollector>>,
 ) -> DfResult<Vec<RecordBatch>> {
-    let metered: Arc<dyn ExecutionPlan> =
+    let metered_plan: Arc<dyn ExecutionPlan> =
         Arc::new(MeteredExec::new(Arc::clone(plan), op_stats.clone()));
-    let batches = collect(metered, task_ctx).await?;
+    let stream = execute_stream(metered_plan, metered(task_ctx))?;
+    let batches = collect_unless_stopped(stream).await?;
     // Harvesting the unwrapped plan and the wrapped one reach the same
     // leaves — the walk dedupes by node identity and sums childless nodes
     // only, and the meter delegates `execute` to this same tree.
@@ -384,16 +388,36 @@ pub(crate) async fn collect_plan_metered(
     Ok(batches)
 }
 
+/// When [`make_room`] lets what is kept go, it goes on until the process is this fraction of its
+/// limit below it, so the statement has memory to run in.
+const ROOM_DIVISOR: u64 = 10;
+
+/// How long a statement waiting for room ([`ROOM_WAIT`]) waits between tries. The hand-back skips
+/// a try too soon after one that left the process over, unless a stopped statement let memory go
+/// since.
+const FUTILE_ROOM_BACKOFF: Duration = Duration::from_millis(100);
+
+/// While memory is given back for a running statement, the process may grow by [`tolerance`] over
+/// this before the statement is refused. Counted from where the process is, not from the limit: a
+/// statement just stopped can leave it well past the limit without anything growing.
+const GROWTH_DIVISOR: u64 = 4;
+
 /// Run one SQL statement, planning through its last batch, raced against the process memory limit
 /// (see `memory::resident`). Planning holds the metadata of every file a scan keeps, which on a
 /// table of tens of thousands of files passes the limit before execution starts; execution streams
 /// batches the connection budget never sees. A refusal is `ResourcesExhausted`, a panic comes back
 /// as `ExecutionJoin`.
-///  - no limit: `statement` runs right here, nothing raced.
-///  - over the limit before it starts: refused, `statement` never runs.
-///  - otherwise it runs on a task of its own, as work over cached data can finish in one poll and a
-///    check in the same task would only run after it. The task keeps this call's span and
-///    `collector`.
+///  - over the limit before it starts: memory nothing uses is given back ([`make_room`]), and the
+///    statement waits a moment for more ([`ROOM_WAIT`]). Refused, and never run, if the process is
+///    still over.
+///  - over the limit while it runs: refused, unless giving back what a statement stopped lately
+///    freed, or what is kept between queries, brings the process back under. Left running while a
+///    larger statement accounts for the excess ([`StatementMemory::is_outweighed`]), as that one
+///    is being stopped, until the process is past the limit by [`tolerance`]. Refused as well if
+///    the process grows on while memory is given back ([`GROWTH_DIVISOR`]).
+///  - it runs on a task of its own, limit or not, as work over cached data can finish in one poll:
+///    a check in the same task would only run after it, and so would the caller's cancel. The task
+///    keeps this call's span and `collector`.
 ///  - limit wins: the task is dropped, which aborts it (file opens while planning, DataFusion's
 ///    partition tasks and the search fan-out while executing). Work already inside a poll finishes
 ///    that poll first.
@@ -407,26 +431,58 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
     collector: Option<Arc<OpStatsCollector>>,
     statement: impl Future<Output = Result<T, E>> + Send + 'static,
 ) -> DfResult<Result<T, E>> {
-    let stop = CancellationToken::new();
-    let unfinished = stop.clone().drop_guard();
-    let statement = stopping(Some(stop), statement);
-    let finished = match process_limit() {
-        None => Ok(statement.await),
-        Some(limit) => {
-            if let Some(anon) = process_over_limit_after_hand_back(limit).await {
-                return Err(over_process_limit(anon, limit));
-            }
-            let running =
-                SpawnedTask::spawn(attached_to_future(collector, statement.in_current_span()));
+    let limit = process_limit();
+    if let Some(limit) = limit
+        && process_over_limit(limit).is_some()
+        && let Some(anon) = still_over_after_waiting(|kept, longest_rest| {
+            still_over_after_making_room(limit, kept, longest_rest)
+        })
+        .await
+    {
+        return Err(over_process_limit(anon, limit));
+    }
+    let running = NoteIfStopped(StatementMemory::start());
+    let unfinished = running.0.stop().clone().drop_guard();
+    let statement = stopping(Some(running.0.stop().clone()), statement);
+    let statement = attached_to_future(collector, statement.in_current_span());
+    let mut task = SpawnedTask::spawn(Arc::clone(&running.0).scope(statement));
+    let finished = async {
+        loop {
             tokio::select! {
                 biased;
-                anon = process_limit_exceeded(limit) => return Err(over_process_limit(anon, limit)),
-                joined = running => {
-                    joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join)))
+                (anon, limit) = passing(limit) => {
+                    let excess = anon - limit;
+                    let tolerance = tolerance(limit);
+                    if running.0.is_outweighed(excess) {
+                        if excess < tolerance {
+                            continue;
+                        }
+                        return Err(over_process_limit(anon, limit));
+                    }
+                    // It may be what is growing, so it is stopped at once unless there is likely
+                    // memory to give back: a stopped statement's, or kept memory that covers the
+                    // excess. It grows on while that is given back, so it is still watched.
+                    if !stopped_lately() && !kept_covers(excess) {
+                        return Err(over_process_limit(anon, limit));
+                    }
+                    let over = tokio::select! {
+                        biased;
+                        anon = process_limit_exceeded(anon + tolerance / GROWTH_DIVISOR) => Some(anon),
+                        over = still_over_after_making_room(limit, Kept::MayGo, LONGEST_REST) => over,
+                        joined = &mut task => return finished(&running.0, joined),
+                    };
+                    // A larger statement may have grown meanwhile, and be the one to stop.
+                    if let Some(anon) = over
+                        && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit))
+                    {
+                        return Err(over_process_limit(anon, limit));
+                    }
                 }
+                joined = &mut task => return finished(&running.0, joined),
             }
         }
-    };
+    }
+    .await;
     // A failure or a panic leaves the stop cancelled: what the statement started has no one left
     // to answer.
     if matches!(finished, Ok(Ok(_))) {
@@ -445,6 +501,112 @@ pub(crate) fn spawn_for_statement<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
 ) -> SpawnedTask<T> {
     SpawnedTask::spawn(stopping(current_stop(), attached_to_future(op_stats, work)))
+}
+
+/// The result of a statement whose task ended.
+fn finished<T>(statement: &StatementMemory, joined: Result<T, JoinError>) -> DfResult<T> {
+    statement.finish();
+    joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join)))
+}
+
+/// Resolves with the process's memory and `limit` once it is over it; never without a limit.
+async fn passing(limit: Option<u64>) -> (u64, u64) {
+    match limit {
+        Some(limit) => (process_limit_exceeded(limit).await, limit),
+        None => pending().await,
+    }
+}
+
+/// Notes the statement as stopped if it drops before the statement finished: refused, or cancelled
+/// by its caller.
+struct NoteIfStopped(Arc<StatementMemory>);
+
+impl Drop for NoteIfStopped {
+    fn drop(&mut self) {
+        self.0.stop_unless_finished();
+    }
+}
+
+/// `make_room`'s reading of the process, tried again for up to [`ROOM_WAIT`]. Only for a statement
+/// not yet started, which holds no memory while it waits. Only the first try may let go of what is
+/// kept: the later ones wait for stopped statements to let theirs go. The last one takes no more
+/// rest after a slow hand-back, so the statement is not refused for memory freed since that one.
+async fn still_over_after_waiting<F: Future<Output = Option<u64>>>(
+    mut try_room: impl FnMut(Kept, Duration) -> F,
+) -> Option<u64> {
+    let give_up = Instant::now() + ROOM_WAIT;
+    let mut kept = Kept::MayGoUnlessHeld;
+    loop {
+        let last = Instant::now() >= give_up;
+        let longest_rest = if last { Duration::ZERO } else { LONGEST_REST };
+        let over = try_room(mem::replace(&mut kept, Kept::Stays), longest_rest).await?;
+        if last {
+            return Some(over);
+        }
+        sleep(FUTILE_ROOM_BACKOFF).await;
+    }
+}
+
+/// [`make_room`] through the hand-back every statement over the limit shares (see
+/// `memory::resident`): one at a time, off the runtime's workers, as returning gigabytes to the OS
+/// takes a while. Returns the process's memory if it is still over `limit`.
+async fn still_over_after_making_room(
+    limit: u64,
+    kept: Kept,
+    longest_rest: Duration,
+) -> Option<u64> {
+    let kept_can_go = |anon| kept.may_go(anon - limit) && release_could_cover(anon - limit);
+    process_over_limit_after_hand_back(limit, longest_rest, kept_can_go, move || {
+        make_room(limit, kept)
+    })
+    .await
+}
+
+/// Whether making room may let go of what is kept between queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    /// It may: a running statement over the limit makes room for itself.
+    MayGo,
+    /// Unless a running statement holds the excess: that one is stopped instead, which frees it. A
+    /// waiting statement's first try.
+    MayGoUnlessHeld,
+    /// It stays: a waiting statement's later tries wait for stopped statements to let theirs go.
+    Stays,
+}
+
+impl Kept {
+    /// Whether it may go for a process `excess` bytes over its limit.
+    fn may_go(self, excess: u64) -> bool {
+        match self {
+            Self::MayGo => true,
+            Self::MayGoUnlessHeld => !a_running_statement_accounts_for(excess),
+            Self::Stays => false,
+        }
+    }
+}
+
+/// Bring the process back under `limit` by giving back memory no statement uses: first what is
+/// freed but still held by the allocator, as a stopped statement leaves behind, then what is kept
+/// between queries, least recently used first, if `kept` allows and it can cover the rest. Returns
+/// the process's memory if it is still over, and how long its purges took. Letting kept memory go takes
+/// a second purge, to see how far the process shrank: on glibc each can take 200 ms on a heap of 5 GB.
+fn make_room(limit: u64, kept: Kept) -> (Option<u64>, Duration) {
+    let mut purging = hand_back_freed();
+    let Some(anon) = process_over_limit(limit) else {
+        return (None, purging);
+    };
+    let excess = anon - limit;
+    if !kept.may_go(excess) {
+        return (Some(anon), purging);
+    }
+    let shrank = || {
+        purging += hand_back_freed();
+        status_anon_rss_bytes().map_or(0, |after| anon.saturating_sub(after))
+    };
+    if !release_kept(excess, limit / ROOM_DIVISOR, shrank) {
+        return (Some(anon), purging);
+    }
+    (process_over_limit(limit), purging)
 }
 
 /// Fold DataFusion's row instrumentation into the per-query stats after a
@@ -3016,8 +3178,11 @@ mod tests {
     use arrow_schema::Field;
     use async_trait::async_trait;
     use bytes::Bytes;
-    use datafusion::prelude::{col, lit};
-    use futures::future::pending;
+    use datafusion::{
+        execution::memory_pool::MemoryConsumer,
+        prelude::{col, lit},
+    };
+    use futures::future::{pending, ready};
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory, path::Path as ObjPath};
     use parquet::{
         arrow::{ArrowSchemaConverter, ArrowWriter},
@@ -3034,6 +3199,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        memory::HandBack,
         runtime_bridge::shared_io_runtime,
         storage::{LocalFsStorageProvider, StorageProvider},
         superfile::{
@@ -5474,5 +5640,136 @@ mod tests {
                 .expect("a statement runs with a stop");
             assert_eq!(stop.is_cancelled(), stopped, "{says}");
         }
+    }
+
+    /// The stop a statement's memory pool reads is the statement's own: once it fails, the work it
+    /// started is refused more memory, as once it is refused or dropped. One that succeeds leaves
+    /// its pool open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_statement_refuses_its_work_more_memory() {
+        for (succeeds, refused) in [(true, false), (false, true)] {
+            let (sent, seen) = oneshot::channel();
+            let ran = run_within_process_limit(None, async move {
+                let _ = sent.send(metered(Arc::new(TaskContext::default())));
+                if succeeds { Ok(()) } else { Err(()) }
+            })
+            .await
+            .expect("the statement runs");
+            assert_eq!(ran.is_ok(), succeeds, "the statement's own result");
+            let task_ctx = seen.await.expect("the statement ran");
+            let reservation = MemoryConsumer::new("sort").register(task_ctx.memory_pool());
+            assert_eq!(
+                reservation.try_grow(1).is_err(),
+                refused,
+                "succeeds: {succeeds}"
+            );
+        }
+    }
+
+    /// A process this far over its limit, as a wait for room reads it each try.
+    const OVER: u64 = 1 << 30;
+    /// A purge after which the rest ends only once a wait for room that began with it is up.
+    const SLOW_PURGE: Duration = Duration::from_millis(700);
+
+    /// A statement waiting for room lets what is kept go on its first try only: the later tries
+    /// wait for stopped statements to let theirs go, and leave the other tables' caches be.
+    #[tokio::test]
+    async fn a_wait_for_room_lets_kept_memory_go_on_its_first_try_only() {
+        let tries = Mutex::new(Vec::new());
+        let over = still_over_after_waiting(|kept, _| {
+            tries.lock().expect("tries").push(kept);
+            ready(Some(OVER))
+        })
+        .await;
+        assert_eq!(over, Some(OVER), "still over once the wait is up");
+        let tries = tries.into_inner().expect("tries");
+        assert!(tries.len() > 1, "tried again while it waited: {tries:?}");
+        assert_eq!(tries[0], Kept::MayGoUnlessHeld, "the first try may let go");
+        assert!(
+            tries[1..].iter().all(|&kept| kept == Kept::Stays),
+            "the later ones may not: {tries:?}"
+        );
+    }
+
+    /// However slow the first hand-back was, a waiting statement gets another before it is refused:
+    /// memory may have been freed since.
+    #[tokio::test]
+    async fn a_wait_for_room_ends_with_a_hand_back_however_slow_the_last() {
+        let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false);
+        let purges = Arc::new(AtomicUsize::new(0));
+        let over = still_over_after_waiting(|_, longest_rest| {
+            let purges = Arc::clone(&purges);
+            let purge = move || {
+                purges.fetch_add(1, Ordering::Relaxed);
+                sleep(SLOW_PURGE);
+                (Some(OVER), SLOW_PURGE)
+            };
+            hand_back.over_after(|| Some(OVER), longest_rest, |_| false, purge)
+        })
+        .await;
+        assert_eq!(over, Some(OVER));
+        assert_eq!(purges.load(Ordering::Relaxed), 2);
+    }
+
+    /// A cache keeping more than any process can be over by, counting what it is asked to let go.
+    #[cfg(target_os = "linux")]
+    struct CountedRelease {
+        kept: AtomicUsize,
+        releases: AtomicUsize,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl crate::memory::KeptMemory for CountedRelease {
+        fn kept_bytes(&self) -> usize {
+            self.kept.load(Ordering::Relaxed)
+        }
+
+        fn last_used(&self) -> Option<Instant> {
+            None
+        }
+
+        fn release_oldest(&self, _: usize) {
+            self.releases.fetch_add(1, Ordering::Relaxed);
+            self.kept.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// While a running statement holds what the process is over by, stopping it is what frees
+    /// that, so a waiting statement leaves what is kept alone. The running one lets it go for
+    /// itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kept_memory_stays_while_a_running_statement_holds_the_excess() {
+        let cache = Arc::new(CountedRelease {
+            kept: AtomicUsize::new(usize::MAX / 2),
+            releases: AtomicUsize::new(0),
+        });
+        crate::memory::register_kept(&cache);
+        let anon = status_anon_rss_bytes().expect("the process reads its memory");
+        let limit = anon / 2;
+        let statement = StatementMemory::start();
+        let task_ctx = shared_io_runtime().block_on(
+            Arc::clone(&statement).scope(async { metered(Arc::new(TaskContext::default())) }),
+        );
+        let held = MemoryConsumer::new("sort").register(task_ctx.memory_pool());
+        // More than the process can be over by, however other tests grow it meanwhile. Under the
+        // `u64::MAX / 2` no running statement may hold in the statement tests.
+        held.grow(usize::MAX / 4);
+        assert!(
+            make_room(limit, Kept::MayGoUnlessHeld).0.is_some(),
+            "the statement holds the excess"
+        );
+        assert_eq!(
+            cache.releases.load(Ordering::Relaxed),
+            0,
+            "what is kept stays"
+        );
+        // The statement itself over the limit lets it go, to keep running.
+        make_room(limit, Kept::MayGo);
+        assert_eq!(
+            cache.releases.load(Ordering::Relaxed),
+            1,
+            "a running statement makes room for itself"
+        );
     }
 }

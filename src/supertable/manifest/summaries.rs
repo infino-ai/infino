@@ -62,16 +62,16 @@
 use std::cell::Cell;
 #[cfg(test)]
 use std::ptr;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
 use std::{
+    cell::OnceCell,
     collections::HashMap,
     fmt,
     io::Cursor,
     ops::Deref,
+    slice,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -108,11 +108,17 @@ use crate::{
             hll::{HLL_REGISTERS, HllSketch},
             list::{ScalarStatsAgg, ScalarValueCounts, held_rows, value_order},
             part::{ContentHash, ContentHasher, PartId},
+            summaries::slices::{
+                BLOCK_BYTES, BlockReader, GroupLayout, SLICE_DIVISOR, SLICE_FLOOR_BYTES,
+                SliceError, block_hashes,
+            },
         },
-        reader_cache::disk::{HeapBudget, RunCharge},
+        reader_cache::disk::{HeapBudget, HeapReservation, RunCharge},
         schema::FieldId,
     },
 };
+
+mod slices;
 
 /// Storage directory of the sections, beside the parts.
 pub const MANIFEST_SUMMARIES_DIR: &str = "manifest-summaries";
@@ -255,9 +261,39 @@ struct Group {
     /// Whether each row's value table can be searched (see [`table_searchable`]), checked the first
     /// time an `=` or `IN` reads it: a byte per row, none when the group keeps no tables.
     searchable: Box<[AtomicU8]>,
+    /// A run read by slices that no budget keeps: its bytes reserved, and its passing slot reset,
+    /// until the last reader drops it.
+    _sliced: Option<SlicedRun>,
     /// The group's bytes counted as decoded in its section's budget until it drops, kept or not.
     #[cfg(test)]
     _live: Option<LiveDecoded>,
+}
+
+/// The runs of a section read by slices that no budget keeps, in directory order, each while a
+/// reader holds it; the slots are counted against the budget.
+struct PassingRuns {
+    slots: Box<[Mutex<Weak<Group>>]>,
+    _charge: HeapReservation,
+}
+
+/// What a run read by slices carries while readers hold it: its bytes reserved, and its slot in
+/// [`PassingRuns`], reset when it drops so the slot pins no dropped run.
+struct SlicedRun {
+    _reserved: HeapReservation,
+    runs: Arc<PassingRuns>,
+    run: usize,
+}
+
+impl Drop for SlicedRun {
+    fn drop(&mut self) {
+        let mut slot = self.runs.slots[self.run]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // A newer copy of the run may hold the slot by now: only a dropped one is reset.
+        if slot.strong_count() == 0 {
+            *slot = Weak::new();
+        }
+    }
 }
 
 /// Bytes of a decoded group counted in a test budget's decoded total until it drops (see
@@ -315,6 +351,7 @@ impl Group {
             values_sketches: Mutex::default(),
             budget: Some(budget),
             searchable,
+            _sliced: None,
             #[cfg(test)]
             _live: None,
         }
@@ -1057,6 +1094,51 @@ enum GroupSource {
     },
 }
 
+/// A cached group's block hashes and layout, learned from a whole read of its bytes checked
+/// against its hash.
+struct GroupSlices {
+    hashes: Box<[u64]>,
+    layout: GroupLayout,
+    /// The block bytes a read of every row's superfile and bounds reads, when the group has them
+    /// ([`SummariesSection::float_bounds_of`]).
+    bounds_bytes: Option<usize>,
+    /// The least bytes of the smallest run read that passed 1/8 midway: its estimate leaves out
+    /// the data behind offsets (strings, sketches, value tables). A read estimated at this or more
+    /// reads the group whole, so a group that overran costs one wasted read, not one per statement.
+    overran: AtomicUsize,
+    /// The bytes these hold, reserved while the section lives.
+    _reserved: HeapReservation,
+}
+
+impl GroupSlices {
+    /// Group `index`'s, from its whole `bytes`, decoded and checked, reserved against `budget`:
+    /// `None` when slices do not read its layout.
+    fn learn(index: usize, bytes: &[u8], budget: &'static HeapBudget) -> Option<Self> {
+        let len = bytes.len();
+        let head = &bytes[..len.min(BLOCK_BYTES)];
+        let layout = match GroupLayout::parse(head, len) {
+            Ok(layout) => layout,
+            Err(error) => {
+                debug!(%error, group = index, "statistics group read whole: its layout is not read by slices");
+                return None;
+            }
+        };
+        let bounds_bytes = [SUPERFILE_FIELD, MIN_FIELD, MAX_FIELD]
+            .iter()
+            .map(|name| layout.array(name).map(|array| array.block_bytes()))
+            .sum::<Option<usize>>();
+        let hashes = block_hashes(bytes);
+        let size = size_of::<Self>() + size_of_val(&*hashes) + layout.size();
+        Some(Self {
+            hashes,
+            layout,
+            bounds_bytes,
+            overran: AtomicUsize::new(usize::MAX),
+            _reserved: budget.reserve(size as u64),
+        })
+    }
+}
+
 impl GroupSource {
     /// The bytes of group `index`, at `offset..offset + length`.
     fn read(
@@ -1183,6 +1265,14 @@ impl GroupSource {
                 Ok((hashes, Some((tail, verification.tables_end))))
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// The cache file a cached source reads.
+    fn cached_pin(&self) -> Option<&CachePin> {
+        match self {
+            Self::Cached { pin, .. } => Some(pin),
+            Self::Resident(_) | Self::Stored { .. } => None,
         }
     }
 
@@ -1460,9 +1550,21 @@ struct GroupCell {
     /// same bytes decode the same way. Every run of such a group reads as no
     /// statistics. A read that fails sets nothing (see `read_failed`).
     defect: OnceLock<SummariesError>,
+    /// What slice reads need, learned from the group's first whole read past the line; `None`
+    /// when slices never read it. Kept while the section lives.
+    slices: OnceLock<Option<GroupSlices>>,
     /// How many times the group's bytes were decoded.
     #[cfg(test)]
     decodes: AtomicUsize,
+    /// How many times the group's block hashes were learned.
+    #[cfg(test)]
+    learns: AtomicUsize,
+    /// How many times runs of the group were read by slices.
+    #[cfg(test)]
+    slice_reads: AtomicUsize,
+    /// The block bytes read by slices of the group, failed reads included.
+    #[cfg(test)]
+    slice_bytes: AtomicUsize,
     /// Held while the group is read, so concurrent first readers read it
     /// once.
     reading: Mutex<()>,
@@ -1514,6 +1616,12 @@ impl GroupCell {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *retry_after = failed_remotely.then(|| Instant::now() + STORED_READ_RETRY_AFTER);
+    }
+
+    /// A read of the group's bytes, whole or by slices, worked: the group reads again.
+    fn read_worked(&self) {
+        self.record_read(false);
+        self.read_failed.store(false, Ordering::Release);
     }
 }
 
@@ -1589,6 +1697,12 @@ pub struct SummariesSection {
     /// Each directory run's rows, when kept past the group line, in
     /// directory order ([`Self::keep_runs`]): none until the first is kept.
     runs: OnceLock<Box<RunSlots>>,
+    /// Runs read by slices that no budget keeps, while a reader holds them: none until the first
+    /// is held.
+    passing_runs: OnceLock<Arc<PassingRuns>>,
+    /// Asks of the group line for reads by slices.
+    #[cfg(test)]
+    line_asks: AtomicUsize,
 }
 
 impl fmt::Debug for SummariesSection {
@@ -1935,6 +2049,9 @@ impl SummariesSection {
             groups,
             cells,
             runs: OnceLock::new(),
+            passing_runs: OnceLock::new(),
+            #[cfg(test)]
+            line_asks: AtomicUsize::new(0),
         }
     }
 
@@ -1965,9 +2082,10 @@ impl SummariesSection {
     /// than dropping one.
     pub fn column(&self, row: u32, column: FieldId) -> Option<ColumnRow<'_>> {
         let first = self.directory.partition_point(|entry| entry.field < column);
+        let line = OnceCell::new();
         (first..self.directory.len())
             .take_while(|&run| self.directory[run].field == column)
-            .find_map(|run| self.row_in_run(run, row))
+            .find_map(|run| self.row_in_run(run, row, &line))
     }
 
     /// The row of superfile `row` inside directory run `run`, when the run
@@ -1976,28 +2094,10 @@ impl SummariesSection {
     /// The run was checked against the group's length when the group
     /// decoded, so the slice is in bounds; `get` keeps a defect from
     /// reaching a panic regardless.
-    fn row_in_run(&self, run: usize, row: u32) -> Option<ColumnRow<'_>> {
+    fn row_in_run(&self, run: usize, row: u32, line: &OnceCell<bool>) -> Option<ColumnRow<'_>> {
         let entry = self.directory.get(run)?;
-        let index = entry.group as usize;
-        let kept_group = self
-            .cells
-            .cells
-            .get(index)
-            .and_then(|cell| cell.decoded.get());
-        let (group, start, len) = match (kept_group, self.kept_run(run)) {
-            (Some(group), _) => (
-                GroupRef::Kept(group),
-                entry.row_start as usize,
-                entry.row_count as usize,
-            ),
-            (None, Some(kept)) => (GroupRef::Kept(&kept.rows), 0, entry.row_count as usize),
-            (None, None) => (
-                self.group(index, entry.field)?,
-                entry.row_start as usize,
-                entry.row_count as usize,
-            ),
-        };
-        let end = start.checked_add(len)?;
+        let (group, start) = self.run_rows(run, entry, line)?;
+        let end = start.checked_add(entry.row_count as usize)?;
         let i = group
             .superfile
             .values()
@@ -2010,17 +2110,51 @@ impl SummariesSection {
         })
     }
 
+    /// Run `run`'s rows and their start: from its kept group, its kept or held rows, its held
+    /// group, its rows by slices past the line ([`Self::slice_runs`]), else its group decoded.
+    fn run_rows(
+        &self,
+        run: usize,
+        entry: &DirectoryEntry,
+        line: &OnceCell<bool>,
+    ) -> Option<(GroupRef<'_>, usize)> {
+        let index = entry.group as usize;
+        let row_start = entry.row_start as usize;
+        let cell = self.cells.cells.get(index)?;
+        if let Some(group) = cell.decoded.get() {
+            return Some((GroupRef::Kept(group), row_start));
+        }
+        if let Some(kept) = self.kept_run(run) {
+            return Some((GroupRef::Kept(&kept.rows), 0));
+        }
+        if let Some(group) = cell.passing_group() {
+            return Some((GroupRef::Passing(group), row_start));
+        }
+        if let Some(group) = self.passing_run(run) {
+            return Some((GroupRef::Passing(group), 0));
+        }
+        let sliced = self.slice_runs(index, &[entry.field], line);
+        if let Some((_, group)) =
+            sliced.and_then(|held| held.into_iter().find(|(at, _)| *at == run))
+        {
+            return Some((GroupRef::Passing(group), 0));
+        }
+        Some((self.group(index, entry.field)?, row_start))
+    }
+
     /// [`Self::column`] in the decoded shape, every statistic built.
     pub fn stat(&self, row: u32, column: FieldId) -> Option<ScalarStatsAgg> {
         self.column(row, column).map(|found| found.stats())
     }
 
-    /// Every column the superfile at `row` carries, each read in place.
+    /// Every column the superfile at `row` carries, each read in place. Every group is read whole,
+    /// once ([`reads_whole`]).
     pub fn row_columns(&self, row: u32) -> Vec<(FieldId, ColumnRow<'_>)> {
+        let line = reads_whole();
         self.directory
             .iter()
             .enumerate()
-            .filter_map(|(run, entry)| Some((entry.field, self.row_in_run(run, row)?)))
+            .filter_map(|(run, entry)| Some((entry.field, self.row_in_run(run, row, &line)?)))
             .collect()
     }
 
@@ -2028,7 +2162,8 @@ impl SummariesSection {
     /// the directory is walked until a run holds the row, decoding only
     /// the groups walked.
     pub fn row_has_statistics(&self, row: u32) -> bool {
-        (0..self.directory.len()).any(|run| self.row_in_run(run, row).is_some())
+        let line = reads_whole();
+        (0..self.directory.len()).any(|run| self.row_in_run(run, row, &line).is_some())
     }
 
     /// Every column's statistics for the superfile at `row`, every
@@ -2059,6 +2194,8 @@ impl SummariesSection {
     /// the loader's caller runs it off the runtime
     /// ([`warm_section_groups`](super::warm_section_groups)). A group that
     /// cannot be read is not held, and reads as it would on first use.
+    ///
+    /// Past the line, a cached group's runs are read by slices instead ([`Self::slice_runs`]).
     pub(crate) fn hold_groups_of(&self, columns: &[FieldId]) -> HeldGroups {
         self.hold_groups_until(columns, DecodeStop::default())
     }
@@ -2087,12 +2224,31 @@ impl SummariesSection {
     }
 
     fn hold_groups_until(&self, columns: &[FieldId], stop: DecodeStop<'_>) -> HeldGroups {
-        HeldGroups(
-            self.hold_group_indices(self.unkept_groups_of(columns).collect(), columns, stop)
+        let mut held = Vec::new();
+        let mut unkept: Vec<usize> = self.unkept_groups_of(columns).collect();
+        unkept.sort_unstable();
+        unkept.dedup();
+        let line = OnceCell::new();
+        // Asked before each read: a stopped statement neither reads nor waits on a group another
+        // is reading. The groups left go to the decode, which stops the same way.
+        unkept.retain(|&index| {
+            if stop.raised() {
+                return true;
+            }
+            match self.slice_runs(index, columns, &line) {
+                Some(runs) => {
+                    held.extend(runs.into_iter().map(|(_, run)| run));
+                    false
+                }
+                None => true,
+            }
+        });
+        held.extend(
+            self.hold_group_indices(unkept, columns, stop)
                 .into_iter()
-                .map(|(_, group)| group)
-                .collect(),
-        )
+                .map(|(_, group)| group),
+        );
+        HeldGroups(held)
     }
 
     /// Read and decode the groups of `columns` not decoded, until `warm_done`
@@ -2492,10 +2648,15 @@ impl SummariesSection {
                 return None;
             }
         };
-        cell.record_read(false);
-        cell.read_failed.store(false, Ordering::Release);
+        cell.read_worked();
         match self.decode_checked(index, &bytes) {
-            Ok(group) => Some(self.keep(index, group, bytes.len(), wanted)),
+            Ok(group) => {
+                let group = self.keep(index, group, bytes.len(), wanted);
+                if cell.decoded.get().is_none() {
+                    self.learn_slices(index, &bytes);
+                }
+                Some(group)
+            }
             Err(error) => {
                 warn!(%error, group = index, "summaries section group does not decode");
                 let _ = cell.defect.set(error);
@@ -2552,15 +2713,14 @@ impl SummariesSection {
         wanted: &[FieldId],
         budget: &'static HeapBudget,
     ) {
-        let rows = group.superfile.len().max(1) as u64;
+        let rows = group.superfile.len();
         let mut kept = 0;
         for run in self.runs_of(wanted) {
             let entry = self.directory[run];
             if entry.group as usize != index || self.kept_run(run).is_some() {
                 continue;
             }
-            let share = (bytes as u64).saturating_mul(u64::from(entry.row_count)) / rows;
-            if !budget.may_keep_run(share) {
+            if !budget.may_keep_run(run_share(bytes, entry.row_count, rows)) {
                 continue;
             }
             let Some(slots) = self.run_slots(budget) else {
@@ -2618,6 +2778,373 @@ impl SummariesSection {
         })
     }
 
+    /// Learn group `index`'s slices from its verified whole `bytes` past the line; the caller
+    /// holds the cell's `reading` lock, so it learns once.
+    fn learn_slices(&self, index: usize, bytes: &[u8]) {
+        let cell = &self.cells.cells[index];
+        if bytes.len() < SLICE_FLOOR_BYTES
+            || cell.slices.get().is_some()
+            || self.source.load().cached_pin().is_none()
+        {
+            return;
+        }
+        #[cfg(test)]
+        cell.learns.fetch_add(1, Ordering::Relaxed);
+        let budget = self.heap_budget();
+        let _ = cell.slices.set(GroupSlices::learn(index, bytes, budget));
+    }
+
+    /// Whether this call reads `runs` of group `index`, of `rows` rows, by slices: past the group
+    /// line, asked once a call, and past the run line for the smallest of them, so a whole read
+    /// would keep neither the group nor any of them ([`Self::keep_runs`]). Under either line a
+    /// whole read keeps one.
+    fn past_line(&self, line: &OnceCell<bool>, index: usize, rows: usize, runs: &[usize]) -> bool {
+        let budget = self.heap_budget();
+        let past_group_line = *line.get_or_init(|| {
+            #[cfg(test)]
+            self.line_asks.fetch_add(1, Ordering::Relaxed);
+            budget.past_group_line()
+        });
+        let least = runs
+            .iter()
+            .map(|&run| self.directory[run].row_count)
+            .min()
+            .unwrap_or(0);
+        past_group_line && !budget.may_keep_run(run_share(self.groups[index].1, least, rows))
+    }
+
+    /// The source and group `index`'s slices, when `runs` of it read by slices: it has learned
+    /// them, and the call is past both lines for them ([`Self::past_line`]).
+    fn slicing(
+        &self,
+        index: usize,
+        line: &OnceCell<bool>,
+        runs: &[usize],
+    ) -> Option<(Arc<GroupSource>, &GroupSlices)> {
+        let slices = self.cells.cells.get(index)?.slices.get()?.as_ref()?;
+        if !self.past_line(line, index, slices.layout.rows, runs) {
+            return None;
+        }
+        let source = self.source.load_full();
+        source.cached_pin()?;
+        Some((source, slices))
+    }
+
+    /// Whether run `run`'s group's bounds read by slices: it slices for the run, is not decoded
+    /// now, and its superfile rows and bounds are at most 1/8 of its bytes.
+    fn slices(&self, run: usize, line: &OnceCell<bool>) -> bool {
+        let index = self.directory[run].group as usize;
+        let Some((_, slices)) = self.slicing(index, line, &[run]) else {
+            return false;
+        };
+        let decoded = self
+            .cells
+            .cells
+            .get(index)
+            .is_none_or(GroupCell::decoded_now);
+        !decoded
+            && slices
+                .bounds_bytes
+                .is_some_and(|bytes| bytes <= self.groups[index].1 / SLICE_DIVISOR)
+    }
+
+    /// Each column's `(min, max)` for superfile `row`, read from bound blocks alone, for the
+    /// columns of `columns` none of whose runs is kept and each of whose groups passes
+    /// [`Self::slices`]. The rest, and those whose read fails, are left out for the caller to read
+    /// through a hold. Holds nothing past the call.
+    pub(crate) fn float_bounds_of(
+        &self,
+        row: u32,
+        columns: &[FieldId],
+    ) -> HashMap<FieldId, Option<(ScalarValue, ScalarValue)>> {
+        let line = OnceCell::new();
+        let mut groups: HashMap<usize, Option<[ArrayRef; 3]>> = HashMap::new();
+        let mut bounds = HashMap::with_capacity(columns.len());
+        for &column in columns {
+            let runs: Vec<usize> = self.runs_of(slice::from_ref(&column)).collect();
+            let sliced = runs
+                .iter()
+                .all(|&run| self.kept_run(run).is_none() && self.slices(run, &line));
+            if !sliced {
+                continue;
+            }
+            let mut read = |run: usize| {
+                let entry = &self.directory[run];
+                let index = entry.group as usize;
+                let [superfiles, min, max] = groups
+                    .entry(index)
+                    .or_insert_with(|| self.read_bounds(index, run, &line))
+                    .as_ref()?;
+                let (start, end) = run_range(entry);
+                let superfiles = superfiles.as_any().downcast_ref::<UInt32Array>()?;
+                let at = superfiles.values().get(start..end)?.binary_search(&row);
+                Some(at.ok().map(|at| {
+                    let min = ScalarValue::try_from_array(min, start + at).ok();
+                    let max = ScalarValue::try_from_array(max, start + at).ok();
+                    min.zip(max)
+                }))
+            };
+            let mut found = Some(None);
+            for &run in &runs {
+                match read(run) {
+                    Some(None) => continue,
+                    at => {
+                        found = at;
+                        break;
+                    }
+                }
+            }
+            if let Some(found) = found {
+                bounds.insert(column, found.flatten());
+            }
+        }
+        bounds
+    }
+
+    /// Group `index`'s superfile rows, mins and maxes, every row, read by slices for `run`.
+    fn read_bounds(
+        &self,
+        index: usize,
+        run: usize,
+        line: &OnceCell<bool>,
+    ) -> Option<[ArrayRef; 3]> {
+        let (source, slices) = self.slicing(index, line, &[run])?;
+        let pin = source.cached_pin()?;
+        let (offset, len) = self.groups[index];
+        let read =
+            pin.cache()
+                .open_object(pin.hash())
+                .map_err(SliceError::Io)
+                .and_then(|file| {
+                    let mut reader =
+                        BlockReader::new(&file, offset, len, &slices.hashes, len / SLICE_DIVISOR);
+                    let mut read = |name: &str| {
+                        let array = slices.layout.array(name).ok_or_else(|| {
+                            SliceError::Malformed(format!("a group without {name}"))
+                        })?;
+                        Ok::<_, SliceError>(make_array(array.read_rows(
+                            &mut reader,
+                            0,
+                            slices.layout.rows,
+                        )?))
+                    };
+                    let bounds = [read(SUPERFILE_FIELD)?, read(MIN_FIELD)?, read(MAX_FIELD)?];
+                    #[cfg(test)]
+                    if let Some(cell) = self.cells.cells.get(index) {
+                        cell.slice_bytes.fetch_add(reader.read, Ordering::Relaxed);
+                    }
+                    Ok(bounds)
+                });
+        let bounds = read
+            .map_err(|error| Self::slice_failed(pin, index, error))
+            .ok()?;
+        if let Some(cell) = self.cells.cells.get(index) {
+            cell.read_worked();
+        }
+        Some(bounds)
+    }
+
+    /// `wanted`'s runs in group `index` read by slices, each returned held and reserved;
+    /// `None` (read the group whole) when it is decoded, its blocks pass 1/8, or a read fails.
+    fn slice_runs(
+        &self,
+        index: usize,
+        wanted: &[FieldId],
+        line: &OnceCell<bool>,
+    ) -> Option<Vec<(usize, Arc<Group>)>> {
+        let runs: Vec<usize> = self
+            .runs_of(wanted)
+            .filter(|&run| self.directory[run].group as usize == index)
+            .collect();
+        let (source, slices) = self.slicing(index, line, &runs)?;
+        let pin = source.cached_pin()?;
+        let cell = self.cells.cells.get(index)?;
+        let (offset, len) = self.groups[index];
+        let room = len / SLICE_DIVISOR;
+        let least: usize = runs
+            .iter()
+            .filter(|&&run| self.kept_run(run).is_none() && self.passing_run(run).is_none())
+            .map(|&run| {
+                let (start, end) = run_range(&self.directory[run]);
+                slices
+                    .layout
+                    .names()
+                    .filter(|&name| name != COLUMN_FIELD)
+                    .filter_map(|name| slices.layout.array(name))
+                    .map(|array| array.least_block_bytes(start / 8 * 8, end))
+                    .fold(0usize, usize::saturating_add)
+            })
+            .fold(0usize, usize::saturating_add);
+        if least > room || least >= slices.overran.load(Ordering::Relaxed) {
+            return None;
+        }
+        let _reading = cell.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        if cell.decoded_now() || cell.defect.get().is_some() {
+            return None;
+        }
+        let file = match pin.cache().open_object(pin.hash()) {
+            Ok(file) => file,
+            Err(error) => {
+                Self::slice_failed(pin, index, SliceError::Io(error));
+                return None;
+            }
+        };
+        let budget = self.bind_budget(source.heap_budget());
+        let mut reader = BlockReader::new(&file, offset, len, &slices.hashes, room);
+        let mut held = Vec::new();
+        let read = runs.into_iter().try_for_each(|run| {
+            if self.kept_run(run).is_some() {
+                return Ok(());
+            }
+            if let Some(group) = self.passing_run(run) {
+                held.push((run, group));
+                return Ok(());
+            }
+            let rows = self.read_run(&slices.layout, &mut reader, run)?;
+            held.push((run, self.hold_sliced(run, rows, budget)));
+            Ok(())
+        });
+        #[cfg(test)]
+        cell.slice_bytes.fetch_add(reader.read, Ordering::Relaxed);
+        if let Err(error) = read {
+            if matches!(error, SliceError::OverBudget) {
+                slices.overran.fetch_min(least, Ordering::Relaxed);
+            }
+            Self::slice_failed(pin, index, error);
+            return None;
+        }
+        cell.read_worked();
+        #[cfg(test)]
+        cell.slice_reads.fetch_add(1, Ordering::Relaxed);
+        Some(held)
+    }
+
+    /// Directory run `run`'s rows of every array its group carries, read by slices.
+    fn read_run(
+        &self,
+        layout: &GroupLayout,
+        reader: &mut BlockReader<'_>,
+        run: usize,
+    ) -> Result<Group, SliceError> {
+        let (start, end) = run_range(&self.directory[run]);
+        let first = start / 8 * 8;
+        let mut arrays: HashMap<&str, ArrayRef> = HashMap::new();
+        for name in [
+            SUPERFILE_FIELD,
+            MIN_FIELD,
+            MAX_FIELD,
+            NULL_COUNT_FIELD,
+            SUM_FIELD,
+            HLL_FIELD,
+            VALUE_COUNTS_FIELD,
+        ] {
+            if let Some(array) = layout.array(name) {
+                let read = make_array(array.read_rows(reader, first, end)?);
+                arrays.insert(name, make_array(copied(&read, start - first, end - start)));
+            }
+        }
+        group_from(|name| arrays.get(name).cloned())
+            .map_err(|error| SliceError::Malformed(error.to_string()))
+    }
+
+    /// `rows`, run `run`'s read by slices, reserved, for the caller to hold; readable by others
+    /// while held ([`Self::passing_run`]).
+    fn hold_sliced(&self, run: usize, rows: Group, budget: &'static HeapBudget) -> Arc<Group> {
+        let runs = Arc::clone(self.passing_runs.get_or_init(|| {
+            let slots = self.directory.len() * size_of::<Mutex<Weak<Group>>>();
+            Arc::new(PassingRuns {
+                slots: (0..self.directory.len())
+                    .map(|_| Mutex::default())
+                    .collect(),
+                _charge: budget.reserve(slots as u64),
+            })
+        }));
+        let bytes = rows.arrays_size() as u64;
+        let group = Arc::new(Group {
+            budget: Some(budget),
+            _sliced: Some(SlicedRun {
+                _reserved: budget.reserve(bytes),
+                runs: Arc::clone(&runs),
+                run,
+            }),
+            ..rows
+        });
+        *runs.slots[run]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&group);
+        group
+    }
+
+    /// Run `run`'s rows read by slices, while a reader holds them.
+    fn passing_run(&self, run: usize) -> Option<Arc<Group>> {
+        self.passing_runs
+            .get()?
+            .slots
+            .get(run)?
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+    }
+
+    /// A slice read of group `index` that failed: the caller reads the group whole. A block that
+    /// changed since the section was verified removes the file, as a whole read's check does.
+    fn slice_failed(pin: &CachePin, index: usize, error: SliceError) {
+        match error {
+            SliceError::Mismatch => {
+                warn!(
+                    group = index,
+                    "a cached statistics block changed since it was verified; the file is removed"
+                );
+                pin.cache().remove(pin.hash());
+            }
+            SliceError::Io(error) => debug!(%error, group = index, "statistics slice read failed"),
+            SliceError::OverBudget => {}
+            SliceError::Malformed(error) => {
+                debug!(%error, group = index, "statistics group read whole: its slices do not read")
+            }
+        }
+    }
+
+    /// Read every large group whole so each learns its slices, then zero the read counters;
+    /// returns how many learned.
+    #[cfg(test)]
+    pub(crate) fn learn_large_groups(&self) -> usize {
+        let large: Vec<usize> = (0..self.groups.len())
+            .filter(|&index| self.groups[index].1 >= SLICE_FLOOR_BYTES)
+            .collect();
+        drop(self.decode_group_indices(large, &[], DecodeStop::default()));
+        for cell in &self.cells.cells {
+            cell.decodes.store(0, Ordering::Relaxed);
+            cell.slice_reads.store(0, Ordering::Relaxed);
+            cell.slice_bytes.store(0, Ordering::Relaxed);
+        }
+        self.cells
+            .cells
+            .iter()
+            .filter(|cell| cell.slices.get().is_some_and(Option::is_some))
+            .count()
+    }
+
+    /// How many times the section's runs were read by slices, a group's runs at a time.
+    #[cfg(test)]
+    pub(crate) fn group_slice_reads(&self) -> usize {
+        self.cells
+            .cells
+            .iter()
+            .map(|cell| cell.slice_reads.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// The block bytes read by slices of the section's groups, failed reads included.
+    #[cfg(test)]
+    pub(crate) fn group_slice_bytes(&self) -> usize {
+        self.cells
+            .cells
+            .iter()
+            .map(|cell| cell.slice_bytes.load(Ordering::Relaxed))
+            .sum()
+    }
+
     /// Decode group `index` from `bytes` and check it against the
     /// directory (see [`Self::group`]).
     fn decode_checked(&self, index: usize, bytes: &[u8]) -> Result<Group, SummariesError> {
@@ -2643,6 +3170,24 @@ impl SummariesSection {
         }
         Ok(group)
     }
+}
+
+/// A call's line, read as under the group line, for a walk over every column of a row: each group
+/// is read whole once and serves all its runs, where slices would read the group once per run.
+fn reads_whole() -> OnceCell<bool> {
+    OnceCell::from(false)
+}
+
+/// The share of a group's `bytes` a run of `run_rows` of its `rows` rows is kept on
+/// ([`SummariesSection::keep_runs`]).
+fn run_share(bytes: usize, run_rows: u32, rows: usize) -> u64 {
+    (bytes as u64).saturating_mul(u64::from(run_rows)) / rows.max(1) as u64
+}
+
+/// The rows `[start, end)` of a directory run in its group.
+fn run_range(entry: &DirectoryEntry) -> (usize, usize) {
+    let start = entry.row_start as usize;
+    (start, start + entry.row_count as usize)
 }
 
 /// Read the head of the section cached under `hash`, `len` bytes long:
@@ -2989,15 +3534,22 @@ fn decode_group(bytes: &[u8]) -> Result<Group, SummariesError> {
             .ok()
             .map(|i| Arc::clone(batch.column(i)))
     };
-    let required = |name: &'static str| -> Result<ArrayRef, SummariesError> {
-        column_by_name(name)
-            .ok_or_else(|| SummariesError::Malformed(format!("a group without {name}")))
-    };
-    if required(COLUMN_FIELD)?.data_type() != &DataType::UInt32 {
-        return Err(SummariesError::Malformed(
+    match column_by_name(COLUMN_FIELD) {
+        Some(column) if column.data_type() == &DataType::UInt32 => group_from(column_by_name),
+        Some(_) => Err(SummariesError::Malformed(
             "column ids are not UInt32".into(),
-        ));
+        )),
+        None => Err(SummariesError::Malformed(format!(
+            "a group without {COLUMN_FIELD}"
+        ))),
     }
+}
+
+/// A group from its arrays, each found by name: a decoded batch's, or a run's read by slices.
+fn group_from(array: impl Fn(&str) -> Option<ArrayRef>) -> Result<Group, SummariesError> {
+    let required = |name: &'static str| -> Result<ArrayRef, SummariesError> {
+        array(name).ok_or_else(|| SummariesError::Malformed(format!("a group without {name}")))
+    };
     let superfile = required(SUPERFILE_FIELD)?
         .as_any()
         .downcast_ref::<UInt32Array>()
@@ -3008,7 +3560,7 @@ fn decode_group(bytes: &[u8]) -> Result<Group, SummariesError> {
         .downcast_ref::<UInt64Array>()
         .cloned()
         .ok_or_else(|| SummariesError::Malformed("null counts are not UInt64".into()))?;
-    let hll = match column_by_name(HLL_FIELD) {
+    let hll = match array(HLL_FIELD) {
         Some(array) => Some(
             array
                 .as_any()
@@ -3018,7 +3570,7 @@ fn decode_group(bytes: &[u8]) -> Result<Group, SummariesError> {
         ),
         None => None,
     };
-    let value_counts = match column_by_name(VALUE_COUNTS_FIELD) {
+    let value_counts = match array(VALUE_COUNTS_FIELD) {
         Some(array) => Some(
             array
                 .as_any()
@@ -3034,7 +3586,7 @@ fn decode_group(bytes: &[u8]) -> Result<Group, SummariesError> {
         min: required(MIN_FIELD)?,
         max: required(MAX_FIELD)?,
         null_count,
-        sum: column_by_name(SUM_FIELD),
+        sum: array(SUM_FIELD),
         hll,
         value_counts,
         #[cfg(test)]
@@ -3042,6 +3594,7 @@ fn decode_group(bytes: &[u8]) -> Result<Group, SummariesError> {
         values_sketches: Mutex::default(),
         budget: None,
         searchable,
+        _sliced: None,
     })
 }
 
@@ -3049,11 +3602,22 @@ fn decode_group(bytes: &[u8]) -> Result<Group, SummariesError> {
 /// column of every entry, with the entry's position as the superfile
 /// row. An entry that reads its statistics from an earlier section hands
 /// the encoder that section's rows, which it carries over array for
-/// array; nothing is decoded to be encoded again.
+/// array; nothing is decoded to be encoded again. A column the entry
+/// records as constant gets no row: the entry answers for it
+/// ([`SuperfileEntry::constant_columns`]).
 pub fn rows_from_entries(entries: &[Arc<SuperfileEntry>]) -> Vec<SummaryRow<'_>> {
     let mut rows = Vec::new();
     for (superfile, entry) in entries.iter().enumerate() {
-        for (column, stats) in entry.scalar_stats.columns() {
+        let constant = |column: FieldId| {
+            entry
+                .constant_columns
+                .as_ref()
+                .is_some_and(|constant| constant.contains(column))
+        };
+        for (column, stats) in entry.scalar_stats.kept_columns() {
+            if constant(column) {
+                continue;
+            }
             rows.push(SummaryRow {
                 column,
                 superfile: superfile as u32,
@@ -3094,13 +3658,25 @@ pub(crate) mod test_support {
         pub(crate) cache: Arc<MetadataDiskCache>,
     }
 
+    impl BudgetedCache {
+        /// The directory the cache's files are in.
+        pub(crate) fn files(&self) -> std::path::PathBuf {
+            self._dirs.1.path().join("cache")
+        }
+    }
+
     /// A metadata cache whose sections count their decoded groups against `budget`.
     pub(crate) fn budgeted_cache(budget: &'static HeapBudget) -> BudgetedCache {
+        budgeted_cache_of(budget, CACHE_BYTES)
+    }
+
+    /// [`budgeted_cache`] with room for `bytes` of sections.
+    pub(crate) fn budgeted_cache_of(budget: &'static HeapBudget, bytes: u64) -> BudgetedCache {
         let (table_dir, store) = test_store();
         store.use_heap_budget(budget);
         let dir = TempDir::new().expect("tempdir");
-        let cache = MetadataDiskCache::new(dir.path().join("cache"), CACHE_BYTES, Some(store))
-            .expect("cache");
+        let cache =
+            MetadataDiskCache::new(dir.path().join("cache"), bytes, Some(store)).expect("cache");
         assert!(cache.heap_budget().is_some_and(|it| ptr::eq(it, budget)));
         BudgetedCache {
             _dirs: (table_dir, dir),
@@ -3147,10 +3723,7 @@ pub(crate) mod test_support {
             .enumerate()
             .map(|(row, entry)| {
                 Arc::new(SuperfileEntry {
-                    scalar_stats: ScalarStats::Section {
-                        section: Arc::clone(section),
-                        row: row as u32,
-                    },
+                    scalar_stats: ScalarStats::in_section(Arc::clone(section), row as u32, entry),
                     ..(**entry).clone()
                 })
             })
@@ -3163,6 +3736,7 @@ mod tests {
     use std::{
         fs,
         iter::repeat_n,
+        path::PathBuf,
         slice,
         sync::{
             atomic::{AtomicUsize, Ordering},
@@ -3182,7 +3756,9 @@ mod tests {
     use crate::{
         storage::LocalFsStorageProvider,
         supertable::{
-            manifest::summaries::test_support::{BudgetedCache, budgeted_cache, open_through},
+            manifest::summaries::test_support::{
+                BudgetedCache, budgeted_cache, budgeted_cache_of, open_through,
+            },
             query::provider::DistinctFold,
             reader_cache::disk::HeapBudget,
         },
@@ -4146,6 +4722,7 @@ mod tests {
             value_counts: Some(value_counts),
             values_sketches: Mutex::default(),
             budget: None,
+            _sliced: None,
         }
     }
 
@@ -4922,5 +5499,583 @@ mod tests {
             "so a second read decodes again"
         );
         assert_eq!(stored.held_groups(), 0, "and holds nothing after");
+    }
+
+    // ---- Runs read by slices ----
+
+    /// The wide test section: columns of each type, and superfiles, so a run is a small share
+    /// of its group.
+    const WIDE_COLUMNS: u32 = 128;
+    const WIDE_SUPERFILES: u32 = 12;
+    const WIDE_INTS: u32 = 1000;
+    const WIDE_TEXTS: u32 = 2000;
+    const WIDE_FLOATS: u32 = 3000;
+    /// A column in a group too small to read by slices.
+    const WIDE_FLAG: FieldId = FieldId(4000);
+    /// Integers in even superfiles, floats in odd ones.
+    const RETYPED: FieldId = FieldId(5000);
+    const WIDE_CACHE_BYTES: u64 = 64 << 20;
+    /// The first, largest charge a test fills the runs' cap with, halved as each stops fitting:
+    /// the test budget's whole size, more than the cap.
+    const RUN_FILL_FIRST_STEP: u64 = 1 << 30;
+    /// Random column sets read, each column picked when the top bits of an LCG step are zero:
+    /// 1 in 32.
+    const RANDOM_SETS: usize = 24;
+    const LCG_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+    const LCG_MULTIPLIER: u64 = 6_364_136_223_846_793_005;
+    const PICK_SHIFT: u32 = 59;
+    /// Readers racing a group's first learn, and readers while the line moves over every
+    /// `MOVING_STEP`th column.
+    const RACERS: usize = 8;
+    const MOVING_READERS: usize = 4;
+    const MOVING_STEP: usize = 5;
+
+    /// The statistics of `array`, with a sketch, and a value table when `table`.
+    fn sketched(array: ArrayRef, table: bool) -> ScalarStatsAgg {
+        let mut stats = stats_of(Arc::clone(&array));
+        stats.hll = column_hll(&[array]).map(|sketch| sketch.as_bytes().to_vec());
+        if !table {
+            stats.value_counts = None;
+        }
+        stats
+    }
+
+    /// Integer, text and float columns with sketches, value tables, nulls and NaN ends, some
+    /// left out of some superfiles; a small flag group and a retyped column.
+    fn wide_superfiles() -> (Vec<Uuid>, Owned) {
+        let mut owned = Vec::new();
+        for superfile in 0..WIDE_SUPERFILES {
+            let s = i64::from(superfile);
+            for c in (0..WIDE_COLUMNS).filter(|&c| !(c + superfile).is_multiple_of(7)) {
+                let k = i64::from(c);
+                let ints: ArrayRef = Arc::new(Int64Array::from(vec![Some(k * 100 + s), None]));
+                owned.push((FieldId(WIDE_INTS + c), superfile, sketched(ints, false)));
+                let texts: ArrayRef = Arc::new(StringArray::from(vec![
+                    Some(format!("t{c}-{superfile}")),
+                    None,
+                    Some(format!("a{c}")),
+                ]));
+                let table = c.is_multiple_of(2);
+                owned.push((FieldId(WIDE_TEXTS + c), superfile, sketched(texts, table)));
+                let low = match c % 5 == 0 && superfile == 3 {
+                    true => -f64::NAN,
+                    false => k as f64 - 0.5,
+                };
+                let high = match c % 5 == 1 && superfile == 4 {
+                    true => f64::NAN,
+                    false => (k + s) as f64,
+                };
+                let floats: ArrayRef =
+                    Arc::new(Float64Array::from(vec![Some(low), None, Some(high)]));
+                owned.push((FieldId(WIDE_FLOATS + c), superfile, sketched(floats, false)));
+            }
+            let flag: ArrayRef = Arc::new(BooleanArray::from(vec![superfile.is_multiple_of(2)]));
+            owned.push((WIDE_FLAG, superfile, stats_of(flag)));
+            let retyped: ArrayRef = match superfile % 2 {
+                0 => Arc::new(Int64Array::from(vec![s])),
+                _ => Arc::new(Float64Array::from(vec![s as f64])),
+            };
+            owned.push((RETYPED, superfile, sketched(retyped, false)));
+        }
+        (ids(WIDE_SUPERFILES as usize), Owned(owned))
+    }
+
+    fn wide_columns() -> Vec<FieldId> {
+        let mut columns: Vec<FieldId> = [WIDE_INTS, WIDE_TEXTS, WIDE_FLOATS]
+            .into_iter()
+            .flat_map(|base| (0..WIDE_COLUMNS).map(move |c| FieldId(base + c)))
+            .collect();
+        columns.extend([WIDE_FLAG, RETYPED]);
+        columns
+    }
+
+    /// The wide section's bytes, and the section parsed whole to compare against.
+    fn wide_section() -> (Vec<u8>, SummariesSection) {
+        let (ids, owned) = wide_superfiles();
+        let bytes = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
+        let whole = SummariesSection::parse(Bytes::from(bytes.clone())).expect("parse");
+        (bytes, whole)
+    }
+
+    /// The wide section cached and opened on a budget past the lines `past` names.
+    async fn wide_cached(
+        bytes: &[u8],
+        past: (bool, bool),
+    ) -> (&'static HeapBudget, BudgetedCache, SummariesSection) {
+        let budget = test_budget(1 << 30);
+        // The run line's setter moves the group line too, so it goes first.
+        budget.set_past_run_line(past.1);
+        budget.set_past_group_line(past.0);
+        let kept = budgeted_cache_of(budget, WIDE_CACHE_BYTES);
+        let section = open_through(&kept.cache, bytes).await;
+        (budget, kept, section)
+    }
+
+    /// Asserts every superfile of `columns` reads in `section` as in `whole`.
+    fn assert_same(section: &SummariesSection, whole: &SummariesSection, columns: &[FieldId]) {
+        for &column in columns {
+            for superfile in 0..WIDE_SUPERFILES {
+                let (read, expected) = (
+                    section.stat(superfile, column),
+                    whole.stat(superfile, column),
+                );
+                assert_eq!(read, expected, "column {column:?} of superfile {superfile}");
+            }
+        }
+    }
+
+    fn large_group_decodes(section: &SummariesSection) -> usize {
+        let cells = section.cells.cells.iter().zip(&section.groups);
+        cells
+            .filter(|(_, (_, length))| *length >= SLICE_FLOOR_BYTES)
+            .map(|(cell, _)| cell.decodes.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    fn learns(section: &SummariesSection) -> usize {
+        let cells = section.cells.cells.iter();
+        cells.map(|cell| cell.learns.load(Ordering::Relaxed)).sum()
+    }
+
+    fn group_of(section: &SummariesSection, column: FieldId) -> usize {
+        let entry = section.directory.iter().find(|entry| entry.field == column);
+        entry.expect("run").group as usize
+    }
+
+    /// `value` in a form that tells a negative NaN from a positive one.
+    fn exact(value: &ScalarValue) -> String {
+        match value {
+            ScalarValue::Float64(Some(float)) => format!("f64 {:x}", float.to_bits()),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// The cached file of the section `bytes`.
+    fn section_file(cache: &BudgetedCache, bytes: &[u8]) -> PathBuf {
+        let files = fs::read_dir(cache.files()).expect("cache dir");
+        let mut paths = files.map(|entry| entry.expect("entry").path());
+        let size = bytes.len() as u64;
+        paths
+            .find(|path| fs::metadata(path).is_ok_and(|meta| meta.len() == size))
+            .expect("file")
+    }
+
+    #[tokio::test]
+    async fn past_the_line_slice_reads_return_what_the_whole_decode_returns() {
+        // Past the group line every read equals the section parsed whole, at the promised cost.
+        let (bytes, whole) = wide_section();
+        let (budget, _cache, section) = wide_cached(&bytes, (true, true)).await;
+
+        // A first read is whole and learns, its slices reserved; the next reads by slices.
+        let column = FieldId(WIDE_INTS + 1);
+        let charged = budget.charged();
+        assert_eq!(section.stat(1, column), whole.stat(1, column));
+        let first = (large_group_decodes(&section), learns(&section));
+        assert_eq!(first, (1, 1), "the group learns");
+        assert!(budget.charged() > charged, "learned slices are reserved");
+        assert_eq!(section.stat(2, column), whole.stat(2, column));
+        assert_eq!(
+            large_group_decodes(&section),
+            1,
+            "the next read decodes nothing"
+        );
+        assert_eq!(section.group_slice_reads(), 1);
+        section.learn_large_groups();
+
+        for superfile in 0..WIDE_SUPERFILES {
+            let has = section.row_has_statistics(superfile);
+            assert_eq!(has, whole.row_has_statistics(superfile));
+        }
+        let kept = section.kept_runs();
+
+        // A file's float bounds, NaN ends and the retyped column among them.
+        let mut floats: Vec<FieldId> = (0..WIDE_COLUMNS)
+            .map(|c| FieldId(WIDE_FLOATS + c))
+            .collect();
+        floats.push(RETYPED);
+        let exact_pair = |pair: Option<&(ScalarValue, ScalarValue)>| {
+            pair.map(|(min, max)| (exact(min), exact(max)))
+        };
+        for superfile in 0..WIDE_SUPERFILES {
+            let bounds = section.float_bounds_of(superfile, &floats);
+            assert!(!bounds.is_empty(), "some bounds read by slices");
+            for column in &floats {
+                let kept = section
+                    .runs_of(slice::from_ref(column))
+                    .any(|run| section.kept_run(run).is_some());
+                assert_eq!(!bounds.contains_key(column), kept, "kept runs are left out");
+                if kept {
+                    continue;
+                }
+                let expected = whole
+                    .column(superfile, *column)
+                    .and_then(|row| row.min_max_values());
+                let read = exact_pair(bounds[column].as_ref());
+                assert_eq!(
+                    read,
+                    exact_pair(expected.as_ref()),
+                    "column {column:?} of superfile {superfile}"
+                );
+            }
+        }
+        assert_eq!(section.kept_runs(), kept, "a bounds read keeps nothing");
+
+        // Every integer column crosses an eighth of its group: it reads whole, once.
+        let ints: Vec<FieldId> = (0..WIDE_COLUMNS).map(|c| FieldId(WIDE_INTS + c)).collect();
+        let index = group_of(&section, ints[0]);
+        let whole_group = section.groups[index].1;
+        assert_eq!(
+            section.group_bytes_of(&ints),
+            whole_group,
+            "a hold is admitted on the group's bytes"
+        );
+        let (bytes_before, decodes_before) = (section.group_slice_bytes(), section.group_decodes());
+        let held = section.hold_groups_of(&ints);
+        assert_eq!(
+            section.group_slice_bytes(),
+            bytes_before,
+            "no block is read"
+        );
+        assert_eq!(
+            section.group_decodes(),
+            decodes_before + 1,
+            "the integer group is decoded"
+        );
+        let group_learns = section.cells.cells[index].learns.load(Ordering::Relaxed);
+        assert_eq!(group_learns, 1, "a later whole read learns nothing again");
+        assert_same(&section, &whole, &ints[..2]);
+        drop(held);
+
+        // Text runs estimate their offsets only: some set passes the estimate, overruns 1/8 midway
+        // and reads whole; held again, it reads whole with no block read.
+        let texts: Vec<FieldId> = (0..WIDE_COLUMNS).map(|c| FieldId(WIDE_TEXTS + c)).collect();
+        let room = section.groups[group_of(&section, texts[0])].1 / SLICE_DIVISOR;
+        let overran = (1..=texts.len()).find_map(|count| {
+            let (read, decodes) = (section.group_slice_bytes(), section.group_decodes());
+            drop(section.hold_groups_of(&texts[..count]));
+            let read = section.group_slice_bytes() - read;
+            (read > 0 && section.group_decodes() > decodes).then_some((count, read))
+        });
+        let (count, read) = overran.expect("a set of text runs overruns its room");
+        assert!(
+            read <= room + BLOCK_BYTES * count,
+            "the read stops near its room"
+        );
+        let (read, decodes) = (section.group_slice_bytes(), section.group_decodes());
+        let held = section.hold_groups_of(&texts[..count]);
+        assert_same(&section, &whole, &texts[..count]);
+        drop(held);
+        assert_eq!(section.group_slice_bytes(), read, "no block is read again");
+        assert!(section.group_decodes() > decodes, "it reads whole");
+
+        // Random sets, whole or by slices as their blocks fall; then each column alone, by slices.
+        let columns = wide_columns();
+        let mut seed = LCG_SEED;
+        for _ in 0..RANDOM_SETS {
+            let mut pick = |_: &FieldId| {
+                seed = seed.wrapping_mul(LCG_MULTIPLIER).wrapping_add(1);
+                seed >> PICK_SHIFT == 0
+            };
+            let set: Vec<FieldId> = columns.iter().copied().filter(|c| pick(c)).collect();
+            let held = section.hold_groups_of(&set);
+            assert_same(&section, &whole, &set);
+            drop(held);
+        }
+        let decodes = large_group_decodes(&section);
+        assert_same(&section, &whole, &columns);
+        assert_eq!(
+            large_group_decodes(&section),
+            decodes,
+            "no large group is decoded"
+        );
+
+        // Under the run line a hold decodes whole and keeps its runs, which the next finds kept.
+        budget.set_past_run_line(false);
+        budget.set_past_group_line(true);
+        let (decodes, reads) = (section.group_decodes(), section.group_slice_reads());
+        let pair = [FieldId(WIDE_TEXTS + 2), FieldId(WIDE_FLOATS + 2)];
+        for _ in 0..2 {
+            let held = section.hold_groups_of(&pair);
+            assert_same(&section, &whole, &pair);
+            drop(held);
+        }
+        assert_eq!(
+            section.group_decodes(),
+            decodes + 2,
+            "each group decodes once"
+        );
+        assert!(section.kept_runs() > 0, "the runs are kept");
+        assert_eq!(
+            section.group_slice_reads(),
+            reads,
+            "no slices under the run line"
+        );
+        // With the runs' cap all but full no real run fits, though zero bytes would: reads go by
+        // slices.
+        let mut full = Vec::new();
+        let mut step = RUN_FILL_FIRST_STEP;
+        while step > 0 {
+            match budget.keep_run(step) {
+                Some(charge) => full.push(charge),
+                None => step /= 2,
+            }
+        }
+        assert!(budget.may_keep_run(0), "zero bytes still fit");
+        let reads = section.group_slice_reads();
+        let float = [FieldId(WIDE_FLOATS + 4)];
+        let held = section.hold_groups_of(&float);
+        assert_same(&section, &whole, &float);
+        drop(held);
+        assert!(section.group_slice_reads() > reads, "read by slices");
+        drop(full);
+
+        // Past it again, a kept run's bounds are left to the hold; others read by slices.
+        budget.set_past_run_line(true);
+        let read = section.group_slice_bytes();
+        assert!(
+            section.float_bounds_of(0, &[pair[1]]).is_empty(),
+            "left to the hold"
+        );
+        let other = FieldId(WIDE_FLOATS + 3);
+        assert!(section.float_bounds_of(0, &[other]).contains_key(&other));
+        assert!(section.group_slice_bytes() > read, "read by slices");
+
+        // Past both lines nothing is kept: a read reads its own run, a hold lets go fully.
+        let (budget, _cache, section) = wide_cached(&bytes, (true, true)).await;
+        section.learn_large_groups();
+        let learned = budget.charged();
+        for superfile in [0, 1] {
+            let asks = section.line_asks.load(Ordering::Relaxed);
+            assert_eq!(
+                section.stat(superfile, RETYPED),
+                whole.stat(superfile, RETYPED)
+            );
+            let asked = section.line_asks.load(Ordering::Relaxed) - asks;
+            assert_eq!(asked, 1, "one ask of the line per read");
+        }
+        // Superfile 0 is in the first run; superfile 1 reads the first, then the second.
+        assert_eq!(section.group_slice_reads(), 3, "a read per run looked at");
+        assert_eq!(
+            budget.charged() - learned,
+            (section.directory.len() * size_of::<Mutex<Weak<Group>>>()) as u64,
+            "the runs' slots stay charged, the runs given back"
+        );
+        assert_eq!(
+            large_group_decodes(&section),
+            0,
+            "no retyped group is decoded"
+        );
+        let charged = budget.charged();
+        let held = section.hold_groups_of(&[FieldId(WIDE_INTS + 3)]);
+        assert!(budget.charged() > charged, "the held runs are reserved");
+        assert_same(&section, &whole, &[FieldId(WIDE_INTS + 3)]);
+        assert_eq!(section.group_slice_reads(), 4, "read once under the hold");
+        drop(held);
+        assert_eq!(budget.charged(), charged, "given back");
+        assert!(
+            (0..section.directory.len()).all(|run| section.passing_run(run).is_none()),
+            "no held run outlives its hold"
+        );
+        let slots = &section.passing_runs.get().expect("runs were held").slots;
+        assert!(
+            slots.iter().all(|slot| {
+                let slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                Weak::ptr_eq(&slot, &Weak::new())
+            }),
+            "each slot is reset, pinning no dropped run"
+        );
+
+        // A walk over every column of a row reads each group whole, once, never by slices.
+        let (reads, decodes) = (section.group_slice_reads(), section.group_decodes());
+        assert_eq!(section.row_map(1), whole.row_map(1));
+        assert_eq!(
+            section.group_slice_reads(),
+            reads,
+            "a row walk reads no slices"
+        );
+        assert!(
+            section.group_decodes() - decodes <= section.groups.len(),
+            "each group once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_block_reads_as_no_statistics_and_its_file_leaves_the_cache() {
+        // Past the line a cached group changes on disk: before its first read, and after it
+        // learned, where offsets stay valid so a decode would read other statistics.
+        let (bytes, whole) = wide_section();
+        let column = FieldId(WIDE_INTS + 1);
+        let (_, cache, section) = wide_cached(&bytes, (true, true)).await;
+        let index = group_of(&section, column);
+        let (offset, length) = section.groups[index];
+        let mut changed = bytes.clone();
+        changed[offset + length / 2] ^= 1;
+        fs::write(section_file(&cache, &bytes), &changed).expect("overwrite");
+        assert_eq!(section.stat(1, column), None, "no statistics");
+        assert_eq!(
+            learns(&section),
+            0,
+            "a read that fails its check learns nothing"
+        );
+
+        let (_, cache, section) = wide_cached(&bytes, (true, true)).await;
+        assert_eq!(section.stat(1, column), whole.stat(1, column));
+        // A group whose last read failed reads again once a slice read of its runs or bounds works.
+        section.learn_large_groups();
+        let float = FieldId(WIDE_FLOATS + 1);
+        for failed in [column, float] {
+            section.cells.cells[group_of(&section, failed)]
+                .read_failed
+                .store(true, Ordering::Release);
+        }
+        assert_eq!(section.stat(3, column), whole.stat(3, column));
+        assert!(
+            !section.has_unreadable_group_of(&[column]),
+            "the read that worked clears it"
+        );
+        assert!(section.float_bounds_of(2, &[float]).contains_key(&float));
+        assert!(!section.has_unreadable_group(), "a bounds read clears it");
+        let slices = section.cells.cells[index]
+            .slices
+            .get()
+            .and_then(Option::as_ref);
+        let min = slices
+            .expect("learned")
+            .layout
+            .array(MIN_FIELD)
+            .expect("min");
+        let width = size_of::<i64>();
+        let entry = section
+            .directory
+            .iter()
+            .find(|entry| entry.field == column)
+            .expect("run");
+        let (start, end) = run_range(entry);
+        let mut changed = bytes.clone();
+        for row in start..end {
+            changed[offset + min.buffer(1).start + row * width] ^= 1;
+        }
+        let parsed = SummariesSection::parse(Bytes::from(changed.clone())).expect("parse");
+        assert_ne!(
+            parsed.stat(2, column),
+            whole.stat(2, column),
+            "a decode reads other statistics"
+        );
+        fs::write(section_file(&cache, &bytes), &changed).expect("overwrite");
+        assert_eq!(section.stat(2, column), None, "no statistics");
+        assert!(
+            !cache.cache.contains(&ContentHash::of(&bytes)),
+            "the file is removed"
+        );
+
+        // Cached again, it reads right.
+        let section = open_through(&cache.cache, &bytes).await;
+        assert_same(&section, &whole, &[column]);
+    }
+
+    #[tokio::test]
+    async fn under_the_line_and_without_a_cache_reads_are_as_before() {
+        // Under the group line: whole groups, kept; nothing learned, no held runs.
+        let (bytes, whole) = wide_section();
+        let (_, _cache, section) = wide_cached(&bytes, (false, false)).await;
+        assert_same(&section, &whole, &wide_columns());
+        assert!((0..WIDE_SUPERFILES).all(|superfile| section.row_has_statistics(superfile)));
+        assert_eq!(section.kept_groups(), section.groups.len());
+        assert_eq!(learns(&section), 0, "nothing is learned");
+        assert!(section.passing_runs.get().is_none(), "no held runs");
+        assert_eq!(section.group_slice_bytes(), 0);
+        assert!(
+            section
+                .float_bounds_of(0, &[FieldId(WIDE_FLOATS)])
+                .is_empty()
+        );
+
+        // Back under the group line after learning, a miss keeps the whole group again, even with
+        // the runs past their cap.
+        let (budget, _cache, section) = wide_cached(&bytes, (true, false)).await;
+        section.learn_large_groups();
+        budget.set_past_run_line(true);
+        budget.set_past_group_line(false);
+        drop(section.hold_groups_of(&[FieldId(WIDE_INTS + 1)]));
+        assert_eq!(section.kept_groups(), 1, "the group is kept");
+        assert_eq!(section.group_slice_reads(), 0);
+
+        // With no cache nothing is learned or held by slices, even past both lines.
+        let budget = test_budget(1 << 30);
+        budget.set_past_group_line(true);
+        budget.set_past_run_line(true);
+        let (_, plain) = wide_section();
+        plain.count_groups_against(budget);
+        for column in wide_columns() {
+            (0..WIDE_SUPERFILES).for_each(|superfile| drop(plain.stat(superfile, column)));
+        }
+        assert!((0..WIDE_SUPERFILES).all(|superfile| plain.row_has_statistics(superfile)));
+        assert_eq!(learns(&plain), 0, "nothing learned without a cache");
+        assert!(
+            plain.passing_runs.get().is_none(),
+            "no held runs without a cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn racing_first_readers_and_a_moving_line_read_the_whole_section() {
+        // First readers race one group's learn; then readers run while the line moves.
+        let (bytes, whole) = wide_section();
+        let (budget, _cache, section) = wide_cached(&bytes, (true, true)).await;
+        let column = FieldId(WIDE_TEXTS + 4);
+        thread::scope(|scope| {
+            for _ in 0..RACERS {
+                scope.spawn(|| {
+                    let held = section.hold_groups_of(&[column]);
+                    assert_same(&section, &whole, &[column]);
+                    drop(held);
+                });
+            }
+        });
+        assert_eq!(learns(&section), 1, "learned once");
+        let reads = section.group_slice_reads();
+        assert_eq!(section.stat(3, column), whole.stat(3, column));
+        assert_eq!(
+            section.group_slice_reads(),
+            reads + 1,
+            "a later read is by slices"
+        );
+        // A stopped statement reads no slice, so it never waits on a group another is reading.
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let reads = section.group_slice_reads();
+        assert!(section.hold_groups_for(&[column], Some(&stop)).is_err());
+        assert_eq!(
+            section.group_slice_reads(),
+            reads,
+            "a stopped hold reads nothing"
+        );
+
+        let columns: Vec<FieldId> = wide_columns().into_iter().step_by(MOVING_STEP).collect();
+        // A reader counts itself done on drop, so a failed read fails the test, not hangs it.
+        struct Done<'a>(&'a AtomicUsize);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+        let readers = AtomicUsize::new(MOVING_READERS);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut past = false;
+                while readers.load(Ordering::Acquire) > 0 {
+                    past = !past;
+                    budget.set_past_group_line(past);
+                    budget.set_past_run_line(past);
+                    thread::yield_now();
+                }
+            });
+            for _ in 0..MOVING_READERS {
+                scope.spawn(|| {
+                    let _done = Done(&readers);
+                    assert_same(&section, &whole, &columns);
+                });
+            }
+        });
     }
 }

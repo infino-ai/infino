@@ -435,6 +435,7 @@ mod tests {
             ScalarStatsAgg::from_column(&column).expect("i64 is orderable"),
         );
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,

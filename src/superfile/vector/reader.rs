@@ -2072,7 +2072,7 @@ impl VectorReader {
 
     /// Whether this blob carries the named vector index column. Mirrors the
     /// column gate in [`Self::materialized_index_rows_async`] /
-    /// [`Self::materialized_index_rows_excluding_async`] (both return `None`
+    /// [`Self::materialized_index_rows_excluding_async`] (both return `Ok(None)`
     /// when the column is absent), so a metadata-only row count can skip the
     /// same superfiles the decode passes skip.
     pub(crate) fn has_index_column(&self, name: &str) -> bool {
@@ -2814,6 +2814,11 @@ impl VectorReader {
         let so_block_bytes = (col.n_cent as usize) * dim * 4;
         let (scale, offset) = match &col.sq8_meta {
             Some(Sq8ColumnMeta::Eager { scale, offset, .. }) => (scale.clone(), offset.clone()),
+            // A fixed-grid codec (Sq16) decodes off its grid: it has no per-cluster quantizer
+            // block, and a read sized like one runs past what the file holds.
+            Some(Sq8ColumnMeta::Lazy { .. }) if !col.rerank_codec.carries_cluster_quant_meta() => {
+                (Vec::new(), Vec::new())
+            }
             Some(Sq8ColumnMeta::Lazy {
                 scale_abs_off,
                 offset_abs_off,
@@ -2897,6 +2902,11 @@ impl VectorReader {
         let so_block_bytes = (col.n_cent as usize) * dim * 4;
         let (scale, offset) = match &col.sq8_meta {
             Some(Sq8ColumnMeta::Eager { scale, offset, .. }) => (scale.clone(), offset.clone()),
+            // A fixed-grid codec (Sq16) decodes off its grid: it has no per-cluster quantizer
+            // block, and a read sized like one runs past what the file holds.
+            Some(Sq8ColumnMeta::Lazy { .. }) if !col.rerank_codec.carries_cluster_quant_meta() => {
+                (Vec::new(), Vec::new())
+            }
             Some(Sq8ColumnMeta::Lazy {
                 scale_abs_off,
                 offset_abs_off,
@@ -2926,47 +2936,82 @@ impl VectorReader {
 
     /// Async materialize of one cell column slot (v1 single column or one
     /// packed-cell subsection). Fetches via `range_async` so cold maintenance
-    /// works when the subsection is not resident.
+    /// works when the subsection is not resident. A failed fetch or a
+    /// subsection that does not parse is an error, never an empty answer:
+    /// callers build indexes that claim to cover every row.
     pub(crate) async fn materialized_cell_rows_async_at(
         &self,
         col_idx: usize,
-    ) -> Option<Vec<MaterializedIvfRow>> {
-        let col = self.columns.get(col_idx)?;
+    ) -> Result<Vec<MaterializedIvfRow>, VectorError> {
+        let col = self.columns.get(col_idx).ok_or_else(|| {
+            VectorError::Read(ReadError::Malformed(format!(
+                "vector cell column {col_idx} out of range ({} columns)",
+                self.columns.len()
+            )))
+        })?;
         if !col.rerank_codec.is_ivf_mergeable() {
-            return None;
+            return Err(VectorError::Read(ReadError::WrongCodecPath(format!(
+                "materialize rows of column {:?}: codec {} is not IVF-mergeable",
+                col.name,
+                col.rerank_codec.name()
+            ))));
         }
-        let dim = col.dim;
-        let so_block_bytes = (col.n_cent as usize) * dim * 4;
+        let fetch = |what: &str, range: Range<usize>| {
+            let what = format!("materialize rows of column {:?}: {what}", col.name);
+            async move {
+                self.source
+                    .range_async(range)
+                    .await
+                    .map_err(|source| VectorError::RangeFetch { what, source })
+            }
+        };
+        let so_block_bytes = (col.n_cent as usize) * col.dim * 4;
         let (scale_buf, offset_buf) = match &col.sq8_meta {
             Some(Sq8ColumnMeta::Eager { scale, offset, .. }) => (scale.clone(), offset.clone()),
+            // A fixed-grid codec (Sq16) decodes off its grid: it has no per-cluster quantizer
+            // block, and a read sized like one runs past what the file holds.
+            Some(Sq8ColumnMeta::Lazy { .. }) if !col.rerank_codec.carries_cluster_quant_meta() => {
+                (Vec::new(), Vec::new())
+            }
             Some(Sq8ColumnMeta::Lazy {
                 scale_abs_off,
                 offset_abs_off,
                 ..
             }) => {
-                let scale_bytes = self
-                    .source
-                    .range_async(*scale_abs_off..*scale_abs_off + so_block_bytes)
-                    .await
-                    .ok()?;
-                let offset_bytes = self
-                    .source
-                    .range_async(*offset_abs_off..*offset_abs_off + so_block_bytes)
-                    .await
-                    .ok()?;
+                let scale_bytes = fetch(
+                    "quantizer scale",
+                    *scale_abs_off..*scale_abs_off + so_block_bytes,
+                )
+                .await?;
+                let offset_bytes = fetch(
+                    "quantizer offset",
+                    *offset_abs_off..*offset_abs_off + so_block_bytes,
+                )
+                .await?;
                 (
                     parse_f32_le_vec(scale_bytes.as_ref()),
                     parse_f32_le_vec(offset_bytes.as_ref()),
                 )
             }
-            _ => return None,
+            // Every IVF-mergeable codec carries this metadata from open, so
+            // its absence is a file that does not match its own codec.
+            None => {
+                return Err(VectorError::Read(ReadError::Malformed(format!(
+                    "column {:?} ({}) carries no quantizer metadata",
+                    col.name,
+                    col.rerank_codec.name()
+                ))));
+            }
         };
-        let sub = self
-            .source
-            .range_async(col.subsection_range.clone())
-            .await
-            .ok()?;
-        Self::parse_materialized_index_rows(col, sub.as_ref(), &scale_buf, &offset_buf).ok()
+        let sub = fetch("subsection", col.subsection_range.clone()).await?;
+        Self::parse_materialized_index_rows(col, sub.as_ref(), &scale_buf, &offset_buf).map_err(
+            |e| {
+                VectorError::Read(ReadError::Malformed(format!(
+                    "materialize rows of column {:?}: {e}",
+                    col.name
+                )))
+            },
+        )
     }
 
     /// Materialize packed cells as `(global_cell_id, rows)`.
@@ -2982,17 +3027,20 @@ impl VectorReader {
     pub(crate) async fn materialized_cells_rows_async(
         &self,
         only_cells: Option<&[u32]>,
-    ) -> Option<Vec<(u32, Vec<MaterializedIvfRow>)>> {
+    ) -> Result<Vec<(u32, Vec<MaterializedIvfRow>)>, VectorError> {
         if self.is_multi_cell() {
             let mut out = Vec::new();
             for (ci, &cell_id) in self.cell_ids.iter().enumerate() {
                 if only_cells.is_some_and(|want| !want.contains(&cell_id)) {
                     continue;
                 }
-                let rows = self.materialized_cell_rows_async_at(ci).await?;
+                let rows = self
+                    .materialized_cell_rows_async_at(ci)
+                    .await
+                    .map_err(|error| error.within(format_args!("cell {cell_id}")))?;
                 out.push((cell_id, rows));
             }
-            Some(out)
+            Ok(out)
         } else {
             // v1: single IVF. `only_cells` of length 1 names that cell; otherwise 0.
             let cell_id = only_cells.and_then(|c| c.first().copied()).unwrap_or(0);
@@ -3000,10 +3048,10 @@ impl VectorReader {
                 && !want.is_empty()
                 && !want.contains(&cell_id)
             {
-                return Some(Vec::new());
+                return Ok(Vec::new());
             }
             let rows = self.materialized_cell_rows_async_at(0).await?;
-            Some(vec![(cell_id, rows)])
+            Ok(vec![(cell_id, rows)])
         }
     }
 
@@ -3076,28 +3124,15 @@ impl VectorReader {
     /// in cell-directory order and remaps `local_doc_id` to file-local offsets
     /// (matching parquet id-column order). Prefer
     /// [`Self::materialized_cells_rows_async`] when only some cells are needed.
+    ///
+    /// `Ok(None)` only when this file has no `index_name` column; a failed
+    /// read is an error.
     pub(crate) async fn materialized_index_rows_async(
         &self,
         index_name: &str,
-    ) -> Option<Vec<MaterializedIvfRow>> {
-        if !self.column_id_by_name.contains_key(index_name) {
-            return None;
-        }
-        if self.is_multi_cell() {
-            let cells = self.materialized_cells_rows_async(None).await?;
-            let mut out = Vec::new();
-            let mut file_doc_base = 0u32;
-            for (_cell_id, rows) in cells {
-                let n = rows.len() as u32;
-                for mut row in rows {
-                    row.local_doc_id += file_doc_base;
-                    out.push(row);
-                }
-                file_doc_base = file_doc_base.saturating_add(n);
-            }
-            return Some(out);
-        }
-        self.materialized_cell_rows_async_at(0).await
+    ) -> Result<Option<Vec<MaterializedIvfRow>>, VectorError> {
+        self.materialized_index_rows_excluding_async(index_name, None)
+            .await
     }
 
     /// Like [`Self::materialized_index_rows_async`], but drops the rows of any
@@ -3109,40 +3144,50 @@ impl VectorReader {
     /// `local_doc_id` still counts file-local across EVERY cell (superseded
     /// ones included), so a returned row indexes the stable-id vector that
     /// [`crate::supertable::query::vector::stable_ids_by_local_for_routing`]
-    /// builds over the whole superfile. `None` exactly when
-    /// [`Self::materialized_index_rows_async`] returns `None` (column absent).
+    /// builds over the whole superfile. `Ok(None)` only when this file has no
+    /// `index_name` column.
+    ///
+    /// Only the kept cells are fetched: a superseded cell's rows are never
+    /// read, so a read of one that would fail does not fail the caller.
     pub(crate) async fn materialized_index_rows_excluding_async(
         &self,
         index_name: &str,
         superseded: Option<&BTreeSet<u32>>,
-    ) -> Option<Vec<MaterializedIvfRow>> {
-        // No exclusions ⇒ the plain path (also covers v1, whose synthetic cell
-        // id 0 does not correspond to a real split-retired cell).
-        if superseded.is_none_or(|s| s.is_empty()) {
-            return self.materialized_index_rows_async(index_name).await;
-        }
-        if !self.column_id_by_name.contains_key(index_name) {
-            return None;
-        }
+    ) -> Result<Option<Vec<MaterializedIvfRow>>, VectorError> {
+        let Some(&column_slot) = self.column_id_by_name.get(index_name) else {
+            return Ok(None);
+        };
+        // v1 is one synthetic cell whose id 0 is not a real split-retired cell;
+        // its columns are slots of their own, so the read takes this column's.
         if !self.is_multi_cell() {
-            return self.materialized_cell_rows_async_at(0).await;
+            return self
+                .materialized_cell_rows_async_at(column_slot as usize)
+                .await
+                .map(Some);
         }
-        let cells = self.materialized_cells_rows_async(None).await?;
         let mut out = Vec::new();
         let mut file_doc_base = 0u32;
-        for (cell_id, rows) in cells {
-            let n = rows.len() as u32;
-            if !superseded.is_some_and(|s| s.contains(&cell_id)) {
-                for mut row in rows {
-                    row.local_doc_id += file_doc_base;
-                    out.push(row);
-                }
+        for (ci, &cell_id) in self.cell_ids.iter().enumerate() {
+            let doc_base = file_doc_base;
+            // File-local doc bases count every cell in directory order, from
+            // the directory's own doc counts, superseded cells included: a kept
+            // row's file-local id keeps indexing the whole-superfile stable-id
+            // vector without the superseded cell's rows being read.
+            let n_docs = self.columns.get(ci).map_or(0, |col| col.n_docs);
+            file_doc_base = file_doc_base.saturating_add(n_docs);
+            if superseded.is_some_and(|s| s.contains(&cell_id)) {
+                continue;
             }
-            // Advance across superseded cells too, so a kept row's file-local
-            // id keeps indexing the whole-superfile stable-id vector.
-            file_doc_base = file_doc_base.saturating_add(n);
+            let rows = self
+                .materialized_cell_rows_async_at(ci)
+                .await
+                .map_err(|error| error.within(format_args!("cell {cell_id}")))?;
+            for mut row in rows {
+                row.local_doc_id += doc_base;
+                out.push(row);
+            }
         }
-        Some(out)
+        Ok(Some(out))
     }
 
     /// Decode every IVF row from `sub` (the full subsection bytes) using the
@@ -4655,6 +4700,32 @@ impl VectorReader {
     /// Retrieve original vectors in their insertion order for fp32-encoded columns.
     /// Returns an error if the column uses a different encoding (Sq8Residual or RabitqOnly).
     pub fn get_vectors_fp32(&self, column: &str) -> Result<Vec<Vec<f32>>, VectorError> {
+        let n_docs = self
+            .column_id_by_name
+            .get(column)
+            .map_or(0, |&cid| self.columns[cid as usize].n_docs);
+        self.fp32_vectors_by_row(column, n_docs)?
+            .into_iter()
+            .enumerate()
+            .map(|(idx, vec_opt)| {
+                vec_opt.ok_or_else(|| {
+                    VectorError::Read(ReadError::Malformed(format!(
+                        "missing vector for doc_id {}",
+                        idx
+                    )))
+                })
+            })
+            .collect()
+    }
+
+    /// The fp32 vector of each of `n_rows` rows, by row (a posting's local
+    /// doc id): `None` for a row with no vector. A posting whose row is not
+    /// below `n_rows` is an error.
+    fn fp32_vectors_by_row(
+        &self,
+        column: &str,
+        n_rows: u32,
+    ) -> Result<Vec<Option<Vec<f32>>>, VectorError> {
         let cid = *self
             .column_id_by_name
             .get(column)
@@ -4670,7 +4741,7 @@ impl VectorReader {
         }
 
         if col.n_docs == 0 {
-            return Ok(Vec::new());
+            return Ok(vec![None; n_rows as usize]);
         }
 
         let sub_start = col.subsection_range.start;
@@ -4695,14 +4766,14 @@ impl VectorReader {
         }
 
         if cluster_ranges.is_empty() {
-            return Ok(Vec::new());
+            return Ok(vec![None; n_rows as usize]);
         }
 
         // Fetch all cluster blocks
         let cluster_blocks = self.source.get_ranges_parallel(&cluster_ranges)?;
 
         // Allocate output vector with doc_id -> vector mapping
-        let mut result: Vec<Option<Vec<f32>>> = vec![None; col.n_docs as usize];
+        let mut result: Vec<Option<Vec<f32>>> = vec![None; n_rows as usize];
 
         // Process each cluster block
         for (bi, block) in cluster_blocks.iter().enumerate() {
@@ -4746,40 +4817,55 @@ impl VectorReader {
                     ))));
                 }
 
-                if doc_id < col.n_docs as usize {
-                    result[doc_id] = Some(vec_f32);
-                }
+                let slot = result.get_mut(doc_id).ok_or_else(|| {
+                    VectorError::Read(ReadError::Malformed(format!(
+                        "vector posting for doc_id {doc_id} past the {n_rows} rows"
+                    )))
+                })?;
+                *slot = Some(vec_f32);
             }
         }
+        Ok(result)
+    }
 
-        // Convert to final result, checking all vectors were found
-        result
+    /// Decode vectors for superfile merge/rebuild. Fp32 columns use the stored
+    /// rerank payload; Sq8+ε columns decode at the merge boundary only.
+    #[cfg(test)]
+    pub(crate) fn get_vectors_for_merge(&self, column: &str) -> Result<Vec<Vec<f32>>, VectorError> {
+        let n_docs = self
+            .column_id_by_name
+            .get(column)
+            .map_or(0, |&cid| self.columns[cid as usize].n_docs);
+        self.get_vectors_for_merge_by_row(column, n_docs)?
             .into_iter()
             .enumerate()
             .map(|(idx, vec_opt)| {
                 vec_opt.ok_or_else(|| {
                     VectorError::Read(ReadError::Malformed(format!(
-                        "missing vector for doc_id {}",
-                        idx
+                        "missing vector for doc_id {idx}"
                     )))
                 })
             })
             .collect()
     }
 
-    /// Decode vectors for superfile merge/rebuild. Fp32 columns use the stored
-    /// rerank payload; Sq8+ε columns decode at the merge boundary only.
-    pub(crate) fn get_vectors_for_merge(&self, column: &str) -> Result<Vec<Vec<f32>>, VectorError> {
+    /// [`Self::get_vectors_for_merge`] by row over a superfile of `n_rows`
+    /// rows: `None` for a row that has no vector.
+    pub(crate) fn get_vectors_for_merge_by_row(
+        &self,
+        column: &str,
+        n_rows: u32,
+    ) -> Result<Vec<Option<Vec<f32>>>, VectorError> {
         let cid = *self
             .column_id_by_name
             .get(column)
             .ok_or_else(|| VectorError::UnknownColumn(column.to_string()))?;
         let col = &self.columns[cid as usize];
         if col.n_docs == 0 {
-            return Ok(Vec::new());
+            return Ok(vec![None; n_rows as usize]);
         }
         match col.rerank_codec {
-            RerankCodec::Fp32 => self.get_vectors_fp32(column),
+            RerankCodec::Fp32 => self.fp32_vectors_by_row(column, n_rows),
             RerankCodec::Sq8Residual | RerankCodec::Sq8FixedResidual => {
                 Err(VectorError::Read(ReadError::WrongCodecPath(format!(
                     "column '{}' uses {}; merge it with build_from_sq8_ivf_readers",
@@ -6859,7 +6945,7 @@ fn fetch_sync(source: &Source, range: Range<usize>, what: &str) -> Result<Bytes,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         cmp::Ordering,
         collections::HashSet,
@@ -7916,6 +8002,172 @@ mod tests {
             .await
             .expect("lazy search");
         assert_eq!(eager_hits, lazy_hits);
+    }
+
+    /// The maintenance row read tells a file without the column from a read
+    /// that failed: `Ok(None)` for the first, the storage error for the
+    /// second, never an empty answer an index build would carry on past.
+    #[tokio::test]
+    async fn materialized_rows_fail_on_a_failed_read_and_are_none_only_without_the_column() {
+        const DIM: usize = 32;
+        const N_CENT: usize = 4;
+        const N_DOCS: u32 = 64;
+        for codec in [
+            RerankCodec::Sq8Residual,
+            RerankCodec::Sq8FixedResidual,
+            RerankCodec::Sq16,
+            RerankCodec::Sq16Adaptive,
+        ] {
+            let (blob, json, _) = build_small_superfile(DIM, N_CENT, N_DOCS, codec, Metric::Cosine);
+            let source = StdArc::new(FlakyLazyByteSource::new(blob));
+            let lazy = VectorReader::open_lazy(
+                StdArc::clone(&source) as StdArc<dyn LazyByteSource>,
+                &json,
+                OpenOptions::for_object_store(),
+            )
+            .await
+            .expect("lazy open");
+            let before = source.calls.load(AtomicOrdering::Relaxed);
+            let rows = lazy
+                .materialized_index_rows_async("v")
+                .await
+                .unwrap_or_else(|e| panic!("{codec:?}: rows read: {e}"))
+                .expect("column present");
+            assert_eq!(rows.len(), N_DOCS as usize, "{codec:?}");
+            if !codec.carries_cluster_quant_meta() {
+                // A fixed-grid codec has no per-cluster quantizer block to fetch: the read
+                // is the subsection alone.
+                assert_eq!(
+                    source.calls.load(AtomicOrdering::Relaxed) - before,
+                    1,
+                    "{codec:?}: reads only the subsection"
+                );
+            }
+
+            source.fail_from_now();
+            let error = lazy
+                .materialized_index_rows_async("v")
+                .await
+                .expect_err("a failed read answers with rows");
+            assert!(
+                matches!(
+                    &error,
+                    VectorError::RangeFetch {
+                        source: LazyByteSourceError::ShortRead { .. },
+                        ..
+                    }
+                ),
+                "{codec:?}: the storage error stays typed under the read: {error:?}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("materialize rows of column \"v\""),
+                "{codec:?}: the error names the read: {error}"
+            );
+            for superseded in [None, Some(&BTreeSet::from([0]))] {
+                assert!(
+                    lazy.materialized_index_rows_excluding_async("absent", superseded)
+                        .await
+                        .expect("no read for an absent column")
+                        .is_none(),
+                    "{codec:?}: a file without the column is absent"
+                );
+                assert!(
+                    lazy.materialized_index_rows_excluding_async("v", superseded)
+                        .await
+                        .is_err(),
+                    "{codec:?}: a failed read is an error with or without exclusions"
+                );
+            }
+        }
+    }
+
+    /// Excluding superseded cells reads only the kept ones: a read of a
+    /// superseded cell that would fail does not fail the rows, and the kept
+    /// rows keep file-local ids counted across every cell.
+    #[tokio::test]
+    async fn materialized_rows_excluding_superseded_cells_never_read_them() {
+        let (bytes, json) = build_multi_cell_blob();
+        // Cell 7 (3 docs) comes first in the directory, then cell 15 (2 docs).
+        let (superseded_offset, superseded_len) = first_multi_cell_subsection(&bytes);
+        let source = StdArc::new(FlakyLazyByteSource::new(Bytes::from(bytes)));
+        let lazy = VectorReader::open_lazy(
+            StdArc::clone(&source) as StdArc<dyn LazyByteSource>,
+            &json,
+            OpenOptions::for_object_store(),
+        )
+        .await
+        .expect("lazy open");
+        assert!(lazy.is_multi_cell());
+        source.fail_overlapping_from_now(
+            superseded_offset as u64..(superseded_offset + superseded_len) as u64,
+        );
+
+        let rows = lazy
+            .materialized_index_rows_excluding_async("embedding", Some(&BTreeSet::from([7])))
+            .await
+            .expect("the kept cell reads")
+            .expect("column present");
+        let stable_ids: Vec<i128> = rows.iter().map(|row| row.stable_id).collect();
+        assert_eq!(stable_ids, vec![15_000, 15_001], "only cell 15's rows");
+        let locals: Vec<u32> = rows.iter().map(|row| row.local_doc_id).collect();
+        assert_eq!(locals, vec![3, 4], "counted past cell 7's three docs");
+
+        let error = lazy
+            .materialized_index_rows_excluding_async("embedding", None)
+            .await
+            .expect_err("a kept cell whose read fails fails the rows");
+        assert!(
+            error.to_string().contains("cell 7"),
+            "the error names the cell: {error}"
+        );
+    }
+
+    /// A single-IVF file with two vector columns reads the asked column's
+    /// rows, not the first column's.
+    #[tokio::test]
+    async fn materialized_rows_of_a_single_ivf_file_read_the_named_column() {
+        const N_DOCS: u32 = 64;
+        const N_CENT: usize = 4;
+        const FIRST_DIM: usize = 16;
+        const SECOND_DIM: usize = 32;
+        let mut b = VectorBuilder::new();
+        for (column, dim) in [("first", FIRST_DIM), ("second", SECOND_DIM)] {
+            b.register_column(VectorConfig {
+                column: column.into(),
+                dim,
+                rot_seed: 7,
+                metric: Metric::L2Sq,
+                rerank_codec: RerankCodec::Sq8Residual,
+                provided_centroids: None,
+            })
+            .expect("register column");
+        }
+        for i in 0..N_DOCS {
+            for (column_id, dim) in [(0, FIRST_DIM), (1, SECOND_DIM)] {
+                let v: Vec<f32> = (0..dim).map(|j| (i + j as u32) as f32 * 0.1).collect();
+                b.add(column_id, &v).expect("add");
+            }
+        }
+        let blob = Bytes::from(b.finish().expect("finish"));
+        let json = format!(
+            r#"[{{"column":"first","dim":{FIRST_DIM},"n_cent":{N_CENT},"rot_seed":7,"metric":"l2sq"}},{{"column":"second","dim":{SECOND_DIM},"n_cent":{N_CENT},"rot_seed":7,"metric":"l2sq"}}]"#
+        );
+        let reader = VectorReader::open(blob, &json).expect("open");
+        assert!(!reader.is_multi_cell());
+        for (column, dim) in [("first", FIRST_DIM), ("second", SECOND_DIM)] {
+            let rows = reader
+                .materialized_index_rows_excluding_async(column, None)
+                .await
+                .expect("rows")
+                .expect("column present");
+            assert_eq!(rows.len(), N_DOCS as usize, "{column}");
+            assert!(
+                rows.iter().all(|row| row.encoded.codes.len() == dim),
+                "{column}: rows carry the column's own {dim}-wide codes"
+            );
+        }
     }
 
     /// The fitted-`Sq8Residual` lazy read path fetches each candidate cluster's
@@ -10436,7 +10688,7 @@ mod tests {
     // per-cluster blocks; those are search-time data.
     // -----------------------------------------------------------------
 
-    fn build_small_superfile(
+    pub(crate) fn build_small_superfile(
         dim: usize,
         n_cent: usize,
         n_docs: u32,
@@ -12668,26 +12920,39 @@ mod tests {
     /// (`VectorError::RangeFetch` while opening, `LazySource` after) instead
     /// of a panic or silent miss.
     #[derive(Debug)]
-    struct FlakyLazyByteSource {
+    pub(crate) struct FlakyLazyByteSource {
         bytes: Bytes,
         /// Number of `range()` calls observed so far.
         calls: AtomicU64,
-        /// Once `calls >= fail_after`, every `range()` returns an error.
+        /// Once `calls >= fail_after`, every `range()` that overlaps
+        /// `fail_start..fail_end` returns an error.
         fail_after: AtomicU64,
+        fail_start: AtomicU64,
+        fail_end: AtomicU64,
     }
 
     impl FlakyLazyByteSource {
-        fn new(bytes: Bytes) -> Self {
+        pub(crate) fn new(bytes: Bytes) -> Self {
             Self {
                 bytes,
                 calls: AtomicU64::new(0),
                 fail_after: AtomicU64::new(FAIL_NEVER),
+                fail_start: AtomicU64::new(0),
+                fail_end: AtomicU64::new(u64::MAX),
             }
+        }
+
+        /// Begin failing, on the next `range()` call, the reads that overlap
+        /// `bytes`; every other read is served.
+        fn fail_overlapping_from_now(&self, bytes: Range<u64>) {
+            self.fail_start.store(bytes.start, AtomicOrdering::Relaxed);
+            self.fail_end.store(bytes.end, AtomicOrdering::Relaxed);
+            self.fail_from_now();
         }
 
         /// Begin failing on the next `range()` call. Called after a
         /// successful open so search-time fetches hit the failing arm.
-        fn fail_from_now(&self) {
+        pub(crate) fn fail_from_now(&self) {
             let seen = self.calls.load(AtomicOrdering::Relaxed);
             self.fail_after.store(seen, AtomicOrdering::Relaxed);
         }
@@ -12707,7 +12972,9 @@ mod tests {
 
         async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
             let n = self.calls.fetch_add(1, AtomicOrdering::Relaxed);
-            if n >= self.fail_after.load(AtomicOrdering::Relaxed) {
+            let overlaps = start < self.fail_end.load(AtomicOrdering::Relaxed)
+                && start.saturating_add(len) > self.fail_start.load(AtomicOrdering::Relaxed);
+            if n >= self.fail_after.load(AtomicOrdering::Relaxed) && overlaps {
                 return Err(LazyByteSourceError::ShortRead {
                     start,
                     requested: len,

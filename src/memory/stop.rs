@@ -34,9 +34,11 @@ const STOPPED: &str = "the statement was refused or cancelled; its remaining wor
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stopped;
 
+/// Not `ResourcesExhausted`: DataFusion takes that for "spill", so a stopped aggregate would first
+/// spill or emit all its groups, just as the process is over its limit.
 impl From<Stopped> for DataFusionError {
     fn from(_: Stopped) -> Self {
-        DataFusionError::ResourcesExhausted(STOPPED.to_owned())
+        DataFusionError::Execution(STOPPED.to_owned())
     }
 }
 
@@ -79,5 +81,117 @@ impl<'a> Installed<'a> {
 impl Drop for Installed<'_> {
     fn drop(&mut self) {
         CURRENT.with(|slot| mem::swap(&mut *slot.borrow_mut(), self.swapped));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fmt,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::{
+        datasource::memory::MemorySourceConfig,
+        error::Result as DfResult,
+        execution::{
+            TaskContext,
+            memory_pool::{MemoryPool, MemoryReservation},
+            runtime_env::RuntimeEnvBuilder,
+        },
+        physical_plan::{
+            ExecutionPlan,
+            aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy},
+            collect,
+            expressions::col,
+        },
+    };
+    use tokio::runtime::Runtime;
+
+    use super::*;
+
+    /// Distinct keys in the one batch the aggregate groups, so it holds groups when refused.
+    const GROUPS: i64 = 1000;
+    const KEY: &str = "key";
+    const POOL: &str = "stopped";
+
+    /// A pool that refuses every reservation the way a stopped statement's does, counting the asks.
+    #[derive(Debug, Default)]
+    struct StoppedPool {
+        reserved: AtomicUsize,
+        asked: AtomicUsize,
+    }
+
+    impl fmt::Display for StoppedPool {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(POOL)
+        }
+    }
+
+    impl MemoryPool for StoppedPool {
+        fn name(&self) -> &str {
+            POOL
+        }
+
+        fn grow(&self, _: &MemoryReservation, additional: usize) {
+            self.reserved.fetch_add(additional, Ordering::Relaxed);
+        }
+
+        fn shrink(&self, _: &MemoryReservation, shrink: usize) {
+            self.reserved.fetch_sub(shrink, Ordering::Relaxed);
+        }
+
+        fn try_grow(&self, _: &MemoryReservation, _: usize) -> DfResult<()> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            Err(Stopped.into())
+        }
+
+        fn reserved(&self) -> usize {
+            self.reserved.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn a_stopped_aggregate_ends_without_spilling_its_groups() {
+        let schema = Arc::new(Schema::new(vec![Field::new(KEY, DataType::Int64, false)]));
+        let keys = Int64Array::from_iter_values(0..GROUPS);
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(keys)]).expect("batch");
+        let input = MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)
+            .expect("input");
+        let key = col(KEY, &schema).expect("key");
+        let group_by = PhysicalGroupBy::new_single(vec![(key, KEY.to_owned())]);
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Single,
+                group_by,
+                vec![],
+                vec![],
+                input,
+                schema,
+            )
+            .expect("aggregate"),
+        );
+        // The default runtime can spill to disk. A refusal taken for "spill" first copies every group
+        // into one batch, then asks again for the memory to sort it.
+        let pool = Arc::new(StoppedPool::default());
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()
+            .expect("runtime env");
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let result = Runtime::new()
+            .expect("runtime")
+            .block_on(collect(plan, task_ctx));
+        assert!(result.is_err(), "a stopped aggregate returns no result");
+        assert_eq!(
+            pool.asked.load(Ordering::Relaxed),
+            1,
+            "a stopped aggregate went on to spill its groups"
+        );
     }
 }

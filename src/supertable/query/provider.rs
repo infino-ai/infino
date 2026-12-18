@@ -57,7 +57,7 @@ use std::{
     mem,
     ops::Range,
     slice,
-    sync::{Arc, Mutex, PoisonError, atomic},
+    sync::{Arc, Mutex, OnceLock, PoisonError, atomic},
     time::Instant,
 };
 
@@ -70,7 +70,7 @@ use dashmap::DashMap;
 use datafusion::{
     catalog::{Session, TableProvider},
     common::{
-        ColumnStatistics, DFSchema, Statistics,
+        Column, ColumnStatistics, DFSchema, Statistics,
         runtime::SpawnedTask,
         stats::Precision,
         tree_node::{TreeNode, TreeNodeRecursion},
@@ -130,10 +130,11 @@ use uuid::Uuid;
 #[cfg(test)]
 use crate::supertable::{manifest::ColumnStats, query::provider::tests::FOLDED_FROM_COPIES};
 use crate::{
-    memory::stop::current as current_stop,
+    memory::stop::{Stopped, current as current_stop},
     storage::StorageProvider,
     superfile::{
         ReadError, SuperfileReader,
+        builder::FLAGS_COLUMN,
         error::FtsError,
         format::footer::DATA_PAGE_ROW_LIMIT,
         fts::{
@@ -440,15 +441,42 @@ fn scan_footer_of(
             |indexed| {
                 #[cfg(test)]
                 derive_stops::derived(entry.superfile_id, stop.is_some());
+                // A stopped statement derives nothing, even where it would read no group.
+                if stop.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(Stopped.into());
+                }
+                let floats = float_columns(&indexed);
+                // Past the group line a cached section reads float bounds from their blocks alone,
+                // so no group is decoded and nothing is copied for the fold. A column whose runs are
+                // kept reads for free, so it goes through the hold with the rest. No float column is
+                // ever recorded constant (`ConstantColumns::of_stats`), so each one this file
+                // holds has its row in the section.
+                let sliced = match &entry.scalar_stats {
+                    ScalarStats::Section { section, row, .. } => {
+                        section.float_bounds_of(*row, &floats)
+                    }
+                    _ => HashMap::new(),
+                };
+                let rest: Vec<FieldId> = floats
+                    .iter()
+                    .copied()
+                    .filter(|column| !sliced.contains_key(column))
+                    .collect();
+                let bounds = |column| match sliced.get(&column) {
+                    Some(sliced) => sliced.clone(),
+                    None => bounds(column),
+                };
+                if rest.is_empty() && !sliced.is_empty() {
+                    return Ok(without_nan_blind_bounds(indexed, bounds)?);
+                }
                 // Held for the derive, which reads every float column's bounds: past the group
                 // line no group is kept, and each read would decode the part's groups again.
-                let floats = float_columns(&indexed);
                 // Asked before the hold: under the group line it keeps the groups it reads, which
                 // then read as kept.
-                let to_copy = derived.and_then(|derived| derived.to_copy(entry, &floats));
+                let to_copy = derived.and_then(|derived| derived.to_copy(entry, &rest));
                 let _held = match &entry.scalar_stats {
                     ScalarStats::Section { section, .. } => {
-                        Some(section.hold_groups_for(&floats, stop)?)
+                        Some(section.hold_groups_for(&rest, stop)?)
                     }
                     _ => None,
                 };
@@ -632,10 +660,11 @@ async fn open_indexed(
     Ok((reader, tier, indexed))
 }
 
-/// Count what `entry`'s cached reader keeps decoded against its cache's budget, each part once: the
-/// parsed footer, and the scan footer when the reader keeps its own copy, whichever statement first
-/// derives it. A scan footer made for one statement alone goes with it, so it is not counted.
-/// `parsed_bytes` sizes the parsed footer, and is asked only when this call counts it.
+/// Count what `entry`'s cached reader keeps decoded against its cache's budget: the parsed footer,
+/// topped up to its indexed size when a landing counted it without the page index, and the scan
+/// footer once when the reader keeps its own copy, whichever statement first derives it. A scan
+/// footer made for one statement alone goes with it, so it is not counted. `parsed_bytes` sizes
+/// the parsed footer, and is asked only until a count measured it with its page index.
 fn charge_footer(
     disk_cache: Option<&Arc<DiskCacheStore>>,
     entry: &SuperfileEntry,
@@ -646,9 +675,13 @@ fn charge_footer(
     let Some(cache) = disk_cache else { return };
     // The scan shape the reader keeps beside them (a few fields and a name per column) is left out,
     // so this undercounts it.
-    // Once per reader: a warm statement pays a load per file, not a cache lookup.
-    if reader.first_heap_count() {
-        cache.charge_heap(&entry.uri, reader, parsed_bytes());
+    // Until a count measured the footer with its page index (a landing counts it without): a
+    // warm statement then pays a load per file, not a cache lookup.
+    if !reader.footer_counted_indexed() {
+        let grown = reader.footer_charge(parsed_bytes(), true);
+        if grown > 0 {
+            cache.charge_heap(&entry.uri, reader, grown);
+        }
     }
     if !entry.scalar_stats.is_unavailable()
         && reader.keeps_scan_footer(footer)
@@ -893,6 +926,9 @@ pub(crate) struct SupertableProvider {
     /// whether the equality is read from the postings (see
     /// [`Self::exact_filter`]). An entry, once in, never changes.
     value_frequencies: Arc<DashMap<(String, String), ValueFrequency>>,
+    /// Whether every file of the snapshot holds the flag index: asked once, the
+    /// first time a filter names a flag, as it walks every file.
+    flags_indexed: Arc<OnceLock<bool>>,
     /// Whether a walk of every term of each column's dictionaries pays, by column, as
     /// [`Self::dictionary_walk_pays`] first judged it: what decides whether a pattern that walks
     /// them is answered from the index (see [`Self::exact_filter`]). An entry, once in, never
@@ -1037,6 +1073,7 @@ impl SupertableProvider {
             scan_footers: Arc::new(DashMap::new()),
             scalar_value_counts: Arc::new(DashMap::new()),
             value_frequencies: Arc::default(),
+            flags_indexed: Arc::default(),
             dictionary_walks: Arc::default(),
             fuzzy_expansions: Arc::default(),
             value_count_carry: Arc::default(),
@@ -1377,6 +1414,7 @@ impl SupertableProvider {
             scan_footers: Arc::clone(&self.scan_footers),
             scalar_value_counts: Arc::clone(&self.scalar_value_counts),
             value_frequencies: Arc::clone(&self.value_frequencies),
+            flags_indexed: Arc::clone(&self.flags_indexed),
             dictionary_walks: Arc::clone(&self.dictionary_walks),
             fuzzy_expansions: Arc::clone(&self.fuzzy_expansions),
             value_count_carry: Arc::clone(&self.value_count_carry),
@@ -1527,7 +1565,7 @@ impl SupertableProvider {
     /// sight), so the pushdown and the scan always decide the same way.
     fn exact_filter(&self, filter: &Expr, fts_cols: &HashSet<&str>) -> Option<ExactFilter> {
         let manifest = &self.manifest;
-        let exact = exact_filter(filter, fts_cols, &|col| manifest.try_fts_tokenizer_for(col))?;
+        let exact = exact_filter_on(manifest, &self.flags_indexed, filter, fts_cols)?;
         // A fuzzy word becomes the terms it expands to, once a scan has read
         // them; before that (the pushdown's judgement) it stays a fuzzy leaf,
         // exact all the same.
@@ -1735,16 +1773,15 @@ impl SupertableProvider {
                 if out[at].is_some() {
                     continue;
                 }
-                let keyword =
-                    exact_filter(filter, fts_cols, &|col| manifest.try_fts_tokenizer_for(col))
-                        .filter(|tree| {
-                            let leaves = tree.leaves();
-                            !leaves.is_empty()
-                                && tree.texts().is_empty()
-                                && leaves.iter().all(|leaf| {
-                                    leaf.whole() && is_keyword_column(manifest, &leaf.column)
-                                })
-                        });
+                let keyword = exact_filter_on(manifest, &self.flags_indexed, filter, fts_cols)
+                    .filter(|tree| {
+                        let leaves = tree.leaves();
+                        !leaves.is_empty()
+                            && tree.texts().is_empty()
+                            && leaves.iter().all(|leaf| {
+                                leaf.whole() && is_keyword_column(manifest, &leaf.column)
+                            })
+                    });
                 if let Some(tree) = keyword {
                     out[at] = Some((tree, true));
                 }
@@ -2091,11 +2128,7 @@ impl SupertableProvider {
         let mut wanted: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let exact: Vec<ExactFilter> = filters
             .iter()
-            .filter_map(|filter| {
-                exact_filter(filter, &fts_cols, &|col| {
-                    manifest.try_fts_tokenizer_for(col)
-                })
-            })
+            .filter_map(|filter| exact_filter_on(manifest, &self.flags_indexed, filter, &fts_cols))
             .collect();
         for leaf in exact.iter().flat_map(ExactFilter::leaves) {
             let key = (leaf.column.clone(), leaf.needle.clone());
@@ -2298,7 +2331,7 @@ impl SupertableProvider {
     async fn exact_rows(
         &self,
         reader: &Arc<SuperfileReader>,
-        superfile: Uuid,
+        entry: &SuperfileEntry,
         check: &ExactCheck,
         memos: &TermMemos,
         bound: Option<&RoaringBitmap>,
@@ -2340,10 +2373,16 @@ impl SupertableProvider {
             let mut rows = RoaringBitmap::new();
             let mut every_leaf_read = true;
             for leaf in leaves {
-                // A file that holds none of the column has no row.
-                let Some(file_column) =
-                    reader.fts_label(self.manifest.field_id(&leaf.column), &leaf.column)
-                else {
+                let file_column =
+                    reader.fts_label(self.manifest.field_id(&leaf.column), &leaf.column);
+                let Some(file_column) = file_column else {
+                    // A file without the flag index: the general path below
+                    // checks its rows against the flags' columns.
+                    if leaf.column == FLAGS_COLUMN {
+                        every_leaf_read = false;
+                        break;
+                    }
+                    // A file that holds none of the column has no row.
                     continue;
                 };
                 let read = reader
@@ -2395,7 +2434,7 @@ impl SupertableProvider {
         {
             let (rows, positive_work) = Box::pin(self.exact_rows(
                 reader,
-                superfile,
+                entry,
                 &positives,
                 memos,
                 None,
@@ -2410,7 +2449,7 @@ impl SupertableProvider {
             work.merge(positive_work);
             let candidates = &rows - tombstones;
             #[cfg(test)]
-            walk_probe::text_checked(superfile, candidates.len());
+            walk_probe::text_checked(entry.superfile_id, candidates.len());
             let verified = check
                 .rows_holding(&self.manifest, reader, &candidates, batch_size)
                 .await?;
@@ -2436,6 +2475,14 @@ impl SupertableProvider {
             // The file's label for the column, its old name after a rename.
             let file_column = reader.fts_label(self.manifest.field_id(column), column);
             let read = match file_column {
+                // A file written without the flag index (before it existed,
+                // or by an engine that drops it) holds its flags only in
+                // their columns: every live row is doubtful, and is checked
+                // against them.
+                None if column == FLAGS_COLUMN => Ok((
+                    vec![every_live_row_doubtful(reader, tombstones); needles.len()],
+                    MatchWork::default(),
+                )),
                 // A file that holds none of the column has no row.
                 None => Ok((
                     vec![ContainsRows::default(); needles.len()],
@@ -2635,6 +2682,26 @@ impl SupertableProvider {
             text_rows.push((text, rows));
         }
         drop(dict);
+        // If this file may hold a NULL in a negated flag, a row where the
+        // flag is not true may be NULL, and NOT NULL drops the row: check
+        // those rows against their values.
+        let mut every_row: Option<ContainsRows> = None;
+        for (leaf, flag) in check.negated_flags() {
+            let holds_no_null = entry
+                .scalar_stats
+                .column(flag)
+                .is_some_and(|stats| stats.null_count() == Some(0));
+            if holds_no_null {
+                continue;
+            }
+            let key = (leaf.column.as_str(), leaf.needle.as_str(), leaf.kind);
+            let Some(rows) = leaf_rows.get_mut(&key) else {
+                continue;
+            };
+            let every =
+                every_row.get_or_insert_with(|| every_live_row_doubtful(reader, tombstones));
+            rows.doubtful |= &every.doubtful - &rows.proven;
+        }
         // Every leaf the tree reads has its rows; checked up front so the
         // lookups below cannot miss.
         if let Some(leaf) = check.filter.leaves().into_iter().find(|leaf| {
@@ -3142,7 +3209,7 @@ impl SupertableProvider {
         let (mut selected, _) = self
             .exact_rows(
                 &reader,
-                entry.superfile_id,
+                entry,
                 &plan.check,
                 &memos,
                 None,
@@ -3957,7 +4024,7 @@ impl SupertableProvider {
                         let (found, _) = self
                             .exact_rows(
                                 &reader,
-                                entry.superfile_id,
+                                &entry,
                                 check,
                                 &memos,
                                 None,
@@ -4076,7 +4143,7 @@ impl SupertableProvider {
                     let (rows, _) = self
                         .exact_rows(
                             &reader,
-                            entry.superfile_id,
+                            &entry,
                             check,
                             &memos,
                             None,
@@ -5059,7 +5126,9 @@ fn spans_full_domain(min: &ScalarValue, max: &ScalarValue) -> bool {
 /// or `!~`, which the planner writes for a negated `LIKE` or regex match.
 fn negated_inner(filter: &Expr) -> Option<Expr> {
     match filter {
-        Expr::Not(inner) => Some(inner.as_ref().clone()),
+        // `x IS FALSE` keeps the rows `NOT x` keeps: a NULL `x` makes the
+        // first false and the second NULL, and a filter keeps neither.
+        Expr::Not(inner) | Expr::IsFalse(inner) => Some(inner.as_ref().clone()),
         Expr::Like(like) if like.negated => Some(Expr::Like(Like {
             negated: false,
             ..like.clone()
@@ -5166,6 +5235,33 @@ fn exact_limit_rows(
         Some(limit) => (rows - tombstones).iter().take(limit as usize).collect(),
         None => rows,
     }
+}
+
+/// [`exact_filter`] under `manifest`: its columns' analysis, and which are
+/// flags the flag index answers. The one place the query path decides it,
+/// so the pushdown, the scan and the prune always decide alike.
+///
+/// The flag index answers a flag only when every superfile holds it. A file
+/// without it would have each of its live rows fetched and checked against
+/// the flags' columns, which on a wide table is slower than the scan reading
+/// the columns it filters on: on such a table the flag stays a row filter,
+/// as on a table without the index.
+fn exact_filter_on(
+    manifest: &ManifestSnapshot,
+    flags_indexed: &OnceLock<bool>,
+    filter: &Expr,
+    fts_cols: &HashSet<&str>,
+) -> Option<ExactFilter> {
+    exact_filter(
+        filter,
+        fts_cols,
+        &|col| manifest.try_fts_tokenizer_for(col),
+        &|col| {
+            manifest
+                .flag_id(col)
+                .filter(|_| *flags_indexed.get_or_init(|| manifest.flag_index_in_every_superfile()))
+        },
+    )
 }
 
 fn every_live_row_doubtful(reader: &SuperfileReader, tombstones: &RoaringBitmap) -> ContainsRows {
@@ -5467,6 +5563,24 @@ impl ExactCheck {
             columns,
             schema: bound_schema,
         }))
+    }
+
+    /// Flag leaves under this conjunction's NOT conjuncts, each with its
+    /// column: the flags whose NULLs could make the NOT NULL (see
+    /// [`negation_covered`]).
+    fn negated_flags(&self) -> Vec<(&ExactContains, FieldId)> {
+        let ExactFilter::And(conjuncts) = &self.filter else {
+            return Vec::new();
+        };
+        conjuncts
+            .iter()
+            .filter_map(|conjunct| match conjunct {
+                ExactFilter::Not(negated) => Some(negated.leaves()),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|leaf| Some((leaf, leaf.flag?)))
+            .collect()
     }
 
     /// This check without its `NOT` conjuncts, still checking rows against the whole predicate;
@@ -6197,7 +6311,7 @@ impl TableProvider for SupertableProvider {
             let tombstones = self.deleted_rows(entry.superfile_id, now)?;
             self.exact_rows(
                 &reader,
-                entry.superfile_id,
+                &entry,
                 check,
                 &memos,
                 None,
@@ -6538,7 +6652,7 @@ impl TableProvider for SupertableProvider {
                                 let (rows, exact_work) = self
                                     .exact_rows(
                                         &prepared.reader,
-                                        entry.superfile_id,
+                                        &entry,
                                         check,
                                         &memos,
                                         candidates.as_ref(),
@@ -7597,10 +7711,11 @@ impl PruneLowering<'_> {
 /// [`ScalarPredicate`]s for superfile skip.
 ///
 /// Each top-level filter is treated as a conjunct; nested `AND`s
-/// are flattened. Only `column <op> literal` (and the mirrored
-/// `literal <op> column`) shapes over a column present in `schema`
-/// are recognized — everything else is silently dropped (it just
-/// doesn't contribute pruning; `FilterExec` still applies it).
+/// are flattened. `column <op> literal` (and the mirrored
+/// `literal <op> column`) shapes over a column present in `schema` are
+/// recognized, and so is a boolean column tested on its own ([`flag_test`]);
+/// everything else is dropped (it just doesn't contribute pruning;
+/// `FilterExec` still applies it).
 pub(crate) fn exprs_to_scalar_predicates(
     filters: &[Expr],
     schema: &SchemaRef,
@@ -7857,8 +7972,13 @@ fn push_null_leaf(inner: &Expr, want_null: bool, schema: &SchemaRef, out: &mut V
 }
 
 /// Recurse through `AND` nodes, pushing any recognized
-/// `column <op> literal` leaf into `out`.
+/// `column <op> literal` leaf into `out`, a boolean column tested on its own
+/// ([`flag_test`]) included.
 fn collect_conjuncts(expr: &Expr, schema: &SchemaRef, out: &mut Vec<ScalarPredicate>) {
+    if let Some(p) = flag_test(expr, schema) {
+        out.push(p);
+        return;
+    }
     if let Expr::BinaryExpr(be) = expr {
         if be.op == Operator::And {
             collect_conjuncts(&be.left, schema, out);
@@ -7866,6 +7986,37 @@ fn collect_conjuncts(expr: &Expr, schema: &SchemaRef, out: &mut Vec<ScalarPredic
         } else if let Some(p) = leaf_to_predicate(&be.left, be.op, &be.right, schema) {
             out.push(p);
         }
+    }
+}
+
+/// A boolean column tested on its own as the `column = literal` it means
+/// in a filter: `flag` and `flag IS TRUE` keep the rows where it is true,
+/// `NOT flag` and `flag IS FALSE` those where it is false, and none of them
+/// keeps a row where it is null, just as the equality does not. The
+/// planner simplifies `flag = true` to `flag` before a scan sees it, so
+/// without this a filter on a flag reads every file.
+pub(crate) fn flag_test(expr: &Expr, schema: &SchemaRef) -> Option<ScalarPredicate> {
+    let (column, value) = flag_shape(expr)?;
+    let (_, field) = schema.column_with_name(&column.name)?;
+    (field.data_type() == &DataType::Boolean).then(|| ScalarPredicate {
+        column: column.name.clone(),
+        op: ScalarOp::Eq,
+        value: ScalarValue::Boolean(Some(value)),
+    })
+}
+
+/// The column a filter tests on its own and the value it keeps rows for:
+/// `c` and `c IS TRUE` keep `true`, `NOT c` and `c IS FALSE` keep `false`.
+/// Reads the shape only, not the column's type: [`flag_test`] checks that
+/// against the schema, and the covered-aggregate rewrite, which has no
+/// schema, classifies files on the column's statistics, which a column of
+/// another type never matches against a boolean.
+pub(crate) fn flag_shape(expr: &Expr) -> Option<(&Column, bool)> {
+    match expr {
+        Expr::Column(c) => Some((c, true)),
+        Expr::IsTrue(inner) => Some((inner.try_as_col()?, true)),
+        Expr::Not(inner) | Expr::IsFalse(inner) => Some((inner.try_as_col()?, false)),
+        _ => None,
     }
 }
 
@@ -8224,7 +8375,7 @@ pub(crate) mod tests {
         hash::{DefaultHasher, Hash, Hasher},
         ops::Range,
         slice::from_ref,
-        sync::{LazyLock, mpsc::channel},
+        sync::{LazyLock, atomic::Ordering, mpsc::channel},
         thread,
         time::Duration,
     };
@@ -8237,9 +8388,9 @@ pub(crate) mod tests {
         },
     };
     use arrow_array::{
-        Array, Date32Array, Float32Array, Float64Array, Int64Array, LargeStringArray, RecordBatch,
-        RecordBatchIterator, StringArray, TimestampNanosecondArray, TimestampSecondArray,
-        cast::AsArray,
+        Array, BooleanArray, Date32Array, Float32Array, Float64Array, Int64Array, LargeStringArray,
+        RecordBatch, RecordBatchIterator, StringArray, TimestampNanosecondArray,
+        TimestampSecondArray, cast::AsArray,
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use datafusion::{
@@ -8256,7 +8407,10 @@ pub(crate) mod tests {
     };
     use futures::StreamExt;
     use object_store::OBJECT_STORE_COALESCE_DEFAULT;
-    use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+    use parquet::{
+        arrow::arrow_reader::{RowSelection, RowSelector},
+        file::statistics::Statistics as ParquetStatistics,
+    };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use rayon::ThreadPoolBuilder;
     use tempfile::TempDir;
@@ -8292,8 +8446,8 @@ pub(crate) mod tests {
             reader_cache::disk::{
                 HeapBudget,
                 test_support::{
-                    PROMOTE_TIMEOUT, RecordingStorage, cache_buffered, lazy_entries,
-                    reclaimable_lazy_entries,
+                    PROMOTE_TIMEOUT, RecordingStorage, cache_buffered, hold_every_fill_slot,
+                    lazy_entries, reclaimable_lazy_entries,
                 },
             },
             schema::change::{FieldPatch, SchemaPatch},
@@ -8559,6 +8713,46 @@ pub(crate) mod tests {
         assert_eq!(preds.len(), 2);
         assert_eq!(preds[0].column, "x");
         assert_eq!(preds[1].column, "y");
+    }
+
+    /// A boolean column tested on its own prunes as the equality it means;
+    /// a column of another type is never one, and `NOT` over anything but a
+    /// bare column is not read.
+    #[test]
+    fn a_flag_tested_alone_is_its_equality() {
+        let s: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("x", DataType::Int64, true),
+        ]));
+        let one = |expr: Expr| {
+            let preds = exprs_to_scalar_predicates(&[expr], &s);
+            preds
+                .into_iter()
+                .map(|p| (p.column, p.op, p.value))
+                .collect::<Vec<_>>()
+        };
+        let flag = |value: bool| {
+            vec![(
+                "flag".to_string(),
+                ScalarOp::Eq,
+                ScalarValue::Boolean(Some(value)),
+            )]
+        };
+        assert_eq!(one(col("flag")), flag(true));
+        assert_eq!(one(col("flag").is_true()), flag(true));
+        assert_eq!(one(!col("flag")), flag(false));
+        assert_eq!(one(col("flag").is_false()), flag(false));
+        assert!(one(!col("x").gt(lit(1_i64))).is_empty());
+        assert!(one(col("x")).is_empty(), "a bare column of another type");
+        assert!(
+            one(!col("x")).is_empty(),
+            "NOT over a column of another type"
+        );
+        assert!(one(col("flag").is_not_true()).is_empty());
+        assert!(one(col("flag").is_not_false()).is_empty());
+        let both = exprs_to_scalar_predicates(&[col("flag").and(col("x").gt(lit(1_i64)))], &s);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].column, "flag");
     }
 
     #[test]
@@ -9111,6 +9305,74 @@ pub(crate) mod tests {
             0,
             "a range before the table's first row keeps nothing"
         );
+    }
+
+    /// Two flag columns over three superfiles: `quiet` all false with `loud`
+    /// all true; `quiet` true and NULL; `quiet` mixed. With `loud` false in
+    /// the last two.
+    fn provider_over_flag_superfiles() -> (SupertableProvider, runtime::Runtime) {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("quiet", DataType::Boolean, true),
+            Field::new("loud", DataType::Boolean, true),
+        ]));
+        let pool = Arc::new(
+            ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("pool"),
+        );
+        let opts = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("opts")
+            .with_writer_pool(pool);
+        let st = Supertable::create(opts).expect("create");
+        let mut w = st.writer().expect("writer");
+        for (quiet, loud) in [
+            ([Some(false), Some(false)], [Some(true), Some(true)]),
+            ([Some(true), None], [Some(false), Some(false)]),
+            ([Some(true), Some(false)], [Some(false), Some(false)]),
+        ] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(BooleanArray::from(quiet.to_vec())),
+                    Arc::new(BooleanArray::from(loud.to_vec())),
+                ],
+            )
+            .expect("batch");
+            w.append(&batch).expect("append");
+            w.commit().expect("commit");
+        }
+        (provider_of(&st), query_runtime())
+    }
+
+    /// A flag tested on its own keeps only the superfiles whose statistics
+    /// allow a match, in every shape the planner leaves it in, and inside an
+    /// `OR`, which keeps the union of its branches' superfiles.
+    #[test]
+    fn superfile_prune_by_flag() {
+        let (provider, rt) = provider_over_flag_superfiles();
+        let survivors = |filters: &[Expr]| rt.block_on(provider.surviving_superfile_count(filters));
+        assert_eq!(survivors(&[]), 3);
+        for (filter, want, case) in [
+            (col("quiet"), 2, "quiet: the two files holding a true"),
+            (col("quiet").is_true(), 2, "quiet IS TRUE"),
+            (
+                !col("quiet"),
+                2,
+                "NOT quiet: the all-false and the mixed file",
+            ),
+            (col("quiet").is_false(), 2, "quiet IS FALSE"),
+            (col("loud"), 1, "loud: true only in the first file"),
+            (col("quiet").or(col("loud")), 3, "quiet OR loud"),
+            (
+                (!col("quiet")).or(col("loud")),
+                2,
+                "NOT quiet OR loud: the true-and-NULL file holds neither",
+            ),
+            (col("quiet").and(col("loud")), 0, "no file holds both"),
+        ] {
+            assert_eq!(survivors(from_ref(&filter)), want, "{case}");
+        }
     }
 
     /// An `OR` prunes like the union of its branches: a superfile is
@@ -10178,6 +10440,7 @@ pub(crate) mod tests {
     /// else.
     fn entry_with_stats(scalar_stats: HashMap<FieldId, ScalarStatsAgg>) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -11444,15 +11707,96 @@ pub(crate) mod tests {
         assert!(st.statistics_loaded());
     }
 
-    /// The single count `sql` answers over `st`, run the way the catalog
-    /// runs a statement: a provider over the table's current manifest, in a
-    /// session of its own.
-    async fn count_of(st: &Supertable, sql: &str) -> i64 {
+    /// A table opened lazily lists only the files it has loaded: here the one appended after
+    /// the open, which holds the flag index. The older files, written before it, still hold true
+    /// rows, and a flag filter counts every one of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lazily_opened_table_counts_the_flags_of_files_it_has_not_loaded() {
+        let dir = TempDir::new().expect("tempdir");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("a", DataType::Boolean, true),
+        ]));
+        let options = || {
+            let storage: Arc<dyn StorageProvider> =
+                Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+            SupertableOptions::new(Arc::clone(&schema), vec![FtsConfig::new("title")], vec![])
+                .expect("options")
+                .with_storage(storage)
+                // Every commit spills its files into a part of their own.
+                .with_part_size_threshold_bytes(1)
+        };
+        let append = |st: &Supertable, seq: i64, a: Option<bool>| {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![seq])),
+                    Arc::new(LargeStringArray::from(vec![format!("row {seq}")])),
+                    Arc::new(BooleanArray::from(vec![a])),
+                ],
+            )
+            .expect("batch");
+            let mut writer = st.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        };
+        let created = Supertable::create(options()).expect("create");
+        created
+            .options()
+            .writes_without_flag_index
+            .store(true, Ordering::Relaxed);
+        append(&created, 0, Some(true));
+        append(&created, 1, Some(false));
+        append(&created, 2, Some(true));
+        drop(created);
+        let st = Supertable::open(options().with_eager_load_threshold(0)).expect("open lazily");
+        append(&st, 3, Some(true));
+        assert_eq!(
+            st.reader().expect("reader").manifest().superfiles.len(),
+            1,
+            "the lazily opened snapshot lists only the appended file"
+        );
         let reader = st.reader().expect("reader");
-        let provider = SupertableProvider::new(reader.sql_schemas().scan().clone(), &reader);
-        let ctx = sql_session_context(&st.options().connection_memory_budget, None).expect("ctx");
-        ctx.register_table(TABLE_NAME, Arc::new(provider) as Arc<dyn TableProvider>)
-            .expect("register");
+        assert!(
+            reader.manifest().term_index_complete(),
+            "the term index lists every file, so it may prune parts"
+        );
+        // Part pruning on a flag of `a`: the index lists it only in the new file, and the
+        // older files' parts, which hold `a` true without the index, stay.
+        let a = reader.manifest().flag_id("a").expect("a flag");
+        let leaf = PruneLeaf::TermPresence {
+            column: FLAGS_COLUMN.to_owned(),
+            terms: vec![a.to_string()],
+            mode: BoolMode::And,
+        };
+        let kept = reader
+            .manifest()
+            .get_pruned_superfiles(&[leaf])
+            .await
+            .expect("prune");
+        // The new file and the two older ones holding `a` true (seq 0 and 2).
+        assert!(
+            kept.len() >= 3,
+            "older files holding a true flag stay: {}",
+            kept.len()
+        );
+        let ctx = reader.sql_session_context().expect("session");
+        for (sql, want) in [
+            ("SELECT count(*) FROM supertable WHERE a", 3),
+            ("SELECT count(*) FROM supertable WHERE a AND seq >= 0", 3),
+            ("SELECT count(*) FROM supertable WHERE NOT a", 1),
+            (
+                "SELECT count(*) FROM supertable WHERE a AND text_match(title, 'row')",
+                3,
+            ),
+        ] {
+            assert_eq!(count_in(&ctx, sql).await, want, "{sql}");
+        }
+    }
+
+    /// The single count `sql` answers in `ctx`.
+    async fn count_in(ctx: &SessionContext, sql: &str) -> i64 {
         let batches = ctx
             .sql(sql)
             .await
@@ -11466,6 +11810,18 @@ pub(crate) mod tests {
             .downcast_ref::<Int64Array>()
             .expect("a count")
             .value(0)
+    }
+
+    /// The single count `sql` answers over `st`, run the way the catalog
+    /// runs a statement: a provider over the table's current manifest, in a
+    /// session of its own.
+    async fn count_of(st: &Supertable, sql: &str) -> i64 {
+        let reader = st.reader().expect("reader");
+        let provider = SupertableProvider::new(reader.sql_schemas().scan().clone(), &reader);
+        let ctx = sql_session_context(&st.options().connection_memory_budget, None).expect("ctx");
+        ctx.register_table(TABLE_NAME, Arc::new(provider) as Arc<dyn TableProvider>)
+            .expect("register");
+        count_in(&ctx, sql).await
     }
 
     /// The NaN table's rows counted by SQL, every one the NaN rows pass, as
@@ -14000,6 +14356,41 @@ pub(crate) mod tests {
         assert_eq!(budget.charged(), footers, "counted at the scan");
     }
 
+    /// A file a landing counted before any scan, without its page index, is topped up to its
+    /// indexed footer by its first scan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_counted_at_landing_is_topped_up_by_its_first_scan() {
+        // Three files mapped whole and counted as a landing counts them, footer only, then one
+        // scan, which loads their page index.
+        // This test pins that the page index a scan adds after a landing's count is counted, as
+        // the first scan of a file no landing counted counts it.
+        let budget = HeapBudget::with_budget(None);
+        let (_storage, _cache_dir, cache, table, storage) = table_charged_to(budget);
+        let reader = table.reader().expect("reader");
+        let mut files = Vec::new();
+        for entry in &reader.manifest().superfiles {
+            let file = cache
+                .reader_synchronous_with_storage(
+                    &entry.uri,
+                    &entry.storage_path(),
+                    Arc::clone(&storage),
+                )
+                .await
+                .expect("load whole");
+            cache.count_footer(&entry.uri, &file);
+            files.push(file);
+        }
+        let landed: u64 = files.iter().map(|file| file.footer_heap_bytes()).sum();
+        assert_eq!(budget.charged(), landed, "counted at landing, footer only");
+        let _done = scan_all(statement_over(&table, &reader)).await;
+        let indexed: u64 = files
+            .iter()
+            .map(|file| file.parquet_metadata().memory_size() as u64)
+            .sum();
+        assert!(indexed > landed, "the scan loaded the page index");
+        assert_eq!(budget.charged(), indexed, "topped up at the scan");
+    }
+
     /// A file held whole in memory, found resident by its first scan, is counted then: it can leave.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_file_held_whole_in_memory_is_counted_at_its_first_scan() {
@@ -14248,9 +14639,12 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_filtered_statement_without_statistics_lets_its_files_go_when_it_ends() {
         // The NaN table opened without statistics behind a budget of one byte, short of memory,
-        // and one statement whose filter makes its scan read them first.
+        // and one statement whose filter makes its scan read them first. Its downloads wait until
+        // it ends, so no landing runs a pass of its own before.
         //  - after it runs, its files are still cached and counted;
-        //  - when it ends, every file goes and the count is back at zero, not past it.
+        //  - when it ends, every file goes but those still downloading;
+        //  - those land counted and their own pass lets them go: the count is back at zero, not
+        //    past it.
         // This test pins that the statement's own provider starts the pass at its end.
         let dir = TempDir::new().expect("tempdir");
         drop(nan_table(&dir));
@@ -14259,6 +14653,7 @@ pub(crate) mod tests {
         let budget = HeapBudget::with_budget(Some(1));
         let (_cache_dir, cache, table) =
             opened_charged_to(nan_options(storage).without_statistics(), budget);
+        let downloads = hold_every_fill_slot(&cache).await;
         let reader = table.reader().expect("reader");
         assert!(!reader.manifest().statistics_loaded());
         let ctx = statement_over(&table, &reader);
@@ -14282,6 +14677,7 @@ pub(crate) mod tests {
             0,
             "its end lets go of every file it can"
         );
+        drop(downloads);
         cache
             .wait_until_fills_settled(PROMOTE_TIMEOUT)
             .await
@@ -14773,7 +15169,7 @@ pub(crate) mod tests {
             ("deferred", deferred),
         ] {
             assert!(
-                matches!(ended, Err(DataFusionError::ResourcesExhausted(_))),
+                matches!(ended, Err(DataFusionError::Execution(_))),
                 "a stopped statement's {open} open derives nothing: got {ended:?}"
             );
         }
@@ -14899,6 +15295,11 @@ pub(crate) mod tests {
     /// and [`DERIVED_FLOAT_COLUMNS`] float columns, one of them null throughout the first part, its
     /// statistics counted against a roomy budget.
     fn derived_stats_table() -> DerivedStatsTable {
+        derived_stats_table_of(DERIVED_FLOAT_COLUMNS, DERIVED_ROWS_PER_COMMIT)
+    }
+
+    /// [`derived_stats_table`] with `floats` float columns and `rows` rows per commit.
+    fn derived_stats_table_of(floats: usize, rows: usize) -> DerivedStatsTable {
         let budget = HeapBudget::with_budget(Some(DERIVED_ROOMY_BUDGET_BYTES));
         budget.set_short_of_memory(false);
         let dir = TempDir::new().expect("tempdir");
@@ -14915,10 +15316,7 @@ pub(crate) mod tests {
         )
         .expect("metadata cache");
         let mut fields = vec![Field::new("k", DataType::Int64, false)];
-        fields.extend(
-            (0..DERIVED_FLOAT_COLUMNS)
-                .map(|c| Field::new(format!("f{c}"), DataType::Float64, true)),
-        );
+        fields.extend((0..floats).map(|c| Field::new(format!("f{c}"), DataType::Float64, true)));
         let schema = Arc::new(Schema::new(fields));
         let options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
             .expect("options")
@@ -14928,10 +15326,10 @@ pub(crate) mod tests {
             .with_target_superfiles_per_part(DERIVED_PART_FILES as u64);
         let table = Supertable::create(options).expect("create");
         for commit in 0..DERIVED_PART_FILES * DERIVED_PARTS {
-            let first = (commit * DERIVED_ROWS_PER_COMMIT) as i64;
-            let keys: Vec<i64> = (first..first + DERIVED_ROWS_PER_COMMIT as i64).collect();
+            let first = (commit * rows) as i64;
+            let keys: Vec<i64> = (first..first + rows as i64).collect();
             let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(keys.clone()))];
-            columns.extend((0..DERIVED_FLOAT_COLUMNS).map(|c| {
+            columns.extend((0..floats).map(|c| {
                 let null = c == DERIVED_NULL_COLUMN && commit < DERIVED_PART_FILES;
                 Arc::new(Float64Array::from(
                     keys.iter()
@@ -15054,6 +15452,105 @@ pub(crate) mod tests {
             walked_decodes > copied_decodes,
             "the walk decodes the float groups too"
         );
+    }
+
+    /// A table whose float groups read by slices: most columns carry a sketch.
+    const WIDE_DERIVED_FLOAT_COLUMNS: usize = 256;
+    /// The start of a derived-statistics table's float column names.
+    const FLOAT_COLUMN_PREFIX: &str = "f";
+    const WIDE_DERIVED_ROWS: usize = 64;
+
+    #[test]
+    fn past_the_line_a_cached_wide_part_derives_its_footers_from_bounds_alone() {
+        // Past both lines, learned groups' footer derives read bounds by slices: nothing
+        // decoded or copied, and the fold's statistics match a walk under the line.
+        let derived_table = derived_stats_table_of(WIDE_DERIVED_FLOAT_COLUMNS, WIDE_DERIVED_ROWS);
+        derived_table.budget.set_past_run_line(true);
+        let provider = provider_of(&derived_table.table);
+        let rt = query_runtime();
+        let loaded = rt
+            .block_on(provider.manifest().get_all_superfiles_loaded())
+            .expect("entries");
+        let sections = cached_sections(&loaded);
+        assert!(!sections.is_empty(), "parts read through the caches");
+        for section in &sections {
+            assert!(
+                section.learn_large_groups() > 0,
+                "a group learns its blocks"
+            );
+        }
+
+        // A stopped statement reaches the derive and derives nothing, reading no bounds.
+        let derived = provider
+            .derived_stats(provider.statistics_budget(), None)
+            .expect("a planning share");
+        let entry = Arc::clone(&loaded[0]);
+        derive_stops::watch([entry.superfile_id]);
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let ended = rt.block_on(stopping(Some(stop), async {
+            provider
+                .prepared_scan_file_with(Arc::clone(&entry), Some(Arc::clone(&derived)))
+                .await
+        }));
+        assert_eq!(derive_stops::of(&[entry.superfile_id]), (1, 0));
+        assert!(
+            matches!(ended, Err(DataFusionError::Execution(_))),
+            "a stopped statement derives nothing"
+        );
+        let sliced = || -> usize {
+            sections
+                .iter()
+                .map(|section| section.group_slice_bytes())
+                .sum()
+        };
+        assert_eq!(sliced(), 0, "nor reads any bounds");
+
+        let entries = prepare_recording(&provider, &rt, &derived);
+        assert!(derived.take().is_empty(), "nothing is copied");
+        assert_eq!(section_decodes(&sections), 0, "no group is decoded");
+        // The footers carry the bounds the same table's derive under the line gives.
+        let under_table = derived_stats_table_of(WIDE_DERIVED_FLOAT_COLUMNS, WIDE_DERIVED_ROWS);
+        let under = provider_of(&under_table.table);
+        let under_entries = rt
+            .block_on(under.manifest().get_all_superfiles_loaded())
+            .expect("entries");
+        assert_eq!(
+            footer_statistics(&provider, &rt, &entries),
+            footer_statistics(&under, &rt, &under_entries),
+            "the same footer bounds"
+        );
+
+        let walked = provider.statistics_for(&entries, &|_| true, None);
+        derived_table.budget.set_past_run_line(false);
+        let under_the_line = provider.statistics_for(&entries, &|_| true, None);
+        assert_eq!(walked, under_the_line, "the same statistics");
+    }
+
+    /// Each of `entries`' scan footers' float column statistics, file by file, as `provider`
+    /// prepared them: the bounds the derive rewrites. Other columns, such as the ids, differ
+    /// between two tables.
+    fn footer_statistics(
+        provider: &SupertableProvider,
+        rt: &runtime::Runtime,
+        entries: &[Arc<SuperfileEntry>],
+    ) -> Vec<Vec<Option<ParquetStatistics>>> {
+        entries
+            .iter()
+            .map(|entry| {
+                let prepared = rt
+                    .block_on(provider.prepared_scan_file(Arc::clone(entry)))
+                    .expect("prepared");
+                prepared
+                    .footer
+                    .row_groups()
+                    .iter()
+                    .flat_map(|group| group.columns())
+                    .filter(|chunk| chunk.column_descr().name().starts_with(FLOAT_COLUMN_PREFIX))
+                    .map(|chunk| chunk.statistics().cloned())
+                    .collect()
+            })
+            .collect()
     }
 
     /// Copies past the cap are not made, and the fold walks those files as with none.

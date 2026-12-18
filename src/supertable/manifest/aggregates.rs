@@ -236,8 +236,11 @@ fn fts_summary_agg(superfiles: &[Arc<SuperfileEntry>]) -> BTreeMap<FieldId, FtsS
 mod tests {
     use std::collections::HashMap;
 
-    use arrow_array::{ArrayRef, Int32Array, Int64Array, LargeStringArray, StringArray};
+    use arrow_array::{
+        ArrayRef, BooleanArray, Int32Array, Int64Array, LargeStringArray, StringArray,
+    };
     use bytes::Bytes;
+    use datafusion::scalar::ScalarValue;
     use uuid::Uuid;
 
     use super::*;
@@ -245,7 +248,8 @@ mod tests {
         superfile::vector::layout::VectorLayout,
         supertable::{
             manifest::{
-                FtsSummaryAgg, ScalarStats, ScalarStatsAgg, SuperfileEntry, SuperfileUri,
+                ConstantColumns, FtsSummaryAgg, ScalarStats, ScalarStatsAgg, SuperfileEntry,
+                SuperfileUri,
                 part::{ContentHash, PartId},
                 summaries::{SummariesSection, rows_from_entries},
             },
@@ -327,6 +331,7 @@ mod tests {
         let mut cols = HashMap::new();
         cols.insert(fid(col), ScalarStatsAgg::from_min_max(mn, mx));
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -393,6 +398,7 @@ mod tests {
             ScalarStatsAgg::from_column(&arr).expect("i64 is orderable"),
         );
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -457,10 +463,7 @@ mod tests {
             .enumerate()
             .map(|(row, seg)| {
                 Arc::new(SuperfileEntry {
-                    scalar_stats: ScalarStats::Section {
-                        section: Arc::clone(&section),
-                        row: row as u32,
-                    },
+                    scalar_stats: ScalarStats::in_section(Arc::clone(&section), row as u32, seg),
                     ..(**seg).clone()
                 })
             })
@@ -472,6 +475,66 @@ mod tests {
         assert_eq!((i64_val(&agg.min), i64_val(&agg.max)), (5, 50));
         assert_eq!(agg.null_count, Some(0));
         assert!(agg.sum.is_none() && agg.hll.is_none() && agg.value_counts.is_none());
+    }
+
+    /// A column the entry records as constant (here a flag false in every
+    /// row) gets no row in the summaries section, and the sectioned entry
+    /// still answers for it with the statistics of the column, so the fold
+    /// is the same.
+    #[test]
+    fn a_constant_column_has_no_section_row_and_still_folds() {
+        let (n, flag) = (fid("n"), fid("flag"));
+        let rows = 3u64;
+        let bools: ArrayRef = Arc::new(BooleanArray::from(vec![false; rows as usize]));
+        let ints: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        let mut cols = HashMap::new();
+        cols.insert(n, ScalarStatsAgg::from_column(&ints).expect("i64 stats"));
+        cols.insert(
+            flag,
+            ScalarStatsAgg::from_column(&bools).expect("bool stats"),
+        );
+        let flag_stats = cols[&flag].clone();
+        let constant_columns = ConstantColumns::of_stats(&cols, rows);
+        assert!(
+            constant_columns
+                .as_ref()
+                .is_some_and(|all| all.contains(flag) && !all.contains(n))
+        );
+        let decoded = vec![Arc::new(SuperfileEntry {
+            constant_columns,
+            n_docs: rows,
+            scalar_stats: cols.into(),
+            ..(*seg_with_i64("n", vec![1, 3])).clone()
+        })];
+        let ids: Vec<Uuid> = decoded.iter().map(|seg| seg.superfile_id).collect();
+        let bytes = SummariesSection::encode(PartId::new_v4(), &ids, rows_from_entries(&decoded))
+            .expect("encode");
+        let section = Arc::new(SummariesSection::parse(Bytes::from(bytes)).expect("parse"));
+        assert!(section.column(0, flag).is_none(), "no row for the flag");
+        assert!(section.column(0, n).is_some());
+        let sectioned = ScalarStats::in_section(Arc::clone(&section), 0, &decoded[0]);
+        let read = sectioned.column(flag).expect("answered").stats();
+        assert_eq!(read, flag_stats);
+        assert_eq!(
+            read.value_counts
+                .as_ref()
+                .and_then(|t| t.rows_holding(&[ScalarValue::Boolean(Some(false))])),
+            Some(rows)
+        );
+        let mut keys: Vec<FieldId> = sectioned.columns().into_iter().map(|(c, _)| c).collect();
+        keys.sort();
+        let mut want = vec![n, flag];
+        want.sort();
+        assert_eq!(keys, want);
+        assert!(!sectioned.is_empty());
+        let as_sectioned = vec![Arc::new(SuperfileEntry {
+            scalar_stats: sectioned,
+            ..(*decoded[0]).clone()
+        })];
+        assert_eq!(
+            scalar_stats_agg(&decoded).scalar_stats_agg,
+            scalar_stats_agg(&as_sectioned).scalar_stats_agg
+        );
     }
 
     /// A column whose bounds change type between superfiles stays out of
@@ -528,6 +591,7 @@ mod tests {
             let mut cols = HashMap::new();
             cols.insert(fid("n"), ScalarStatsAgg::from_min_max(mn, mx));
             Arc::new(SuperfileEntry {
+                constant_columns: None,
                 physical_schema: None,
                 stem: None,
                 birth_version: 0,

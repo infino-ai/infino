@@ -554,6 +554,8 @@ pub(crate) use budget::{Reservation, ScratchCharge, ScratchRoom};
 pub(crate) use fetch::{
     open_batch_inline, open_batch_overlay, skip_background_fill, vector_blob_range,
 };
+#[cfg(feature = "test-helpers")]
+pub use heap::free_elsewhere;
 pub(crate) use heap::{CachedSessions, HeapBudget, HeapReservation, RunCharge};
 pub(crate) use live::{CachedAheadOfCommit, LiveSuperfiles};
 use live::{LiveSets, LiveTables};
@@ -1151,6 +1153,15 @@ pub(crate) mod test_support {
             .iter()
             .filter(|entry| store.reclaimable_lazy_entry(entry.key(), entry.value()))
             .count()
+    }
+
+    /// Take every download slot `store` has, so its downloads wait until the permit drops.
+    pub(crate) async fn hold_every_fill_slot(store: &Arc<DiskCacheStore>) -> OwnedSemaphorePermit {
+        let slots = store.prefetch_semaphore.available_permits() as u32;
+        Arc::clone(&store.prefetch_semaphore)
+            .acquire_many_owned(slots)
+            .await
+            .expect("fill permits")
     }
 
     /// Take `store`'s only download slot, so a download waits for it until the permit drops.
