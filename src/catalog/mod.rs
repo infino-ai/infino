@@ -2477,11 +2477,8 @@ const INFORMATION_SCHEMA: &str = "information_schema";
 
 /// The rows a statement's plan gives each partition: below this many per
 /// partition, splitting a scan further costs more in repartitioning and
-/// per-partition operators than the rows it spreads. Measured on a 16-core
-/// host over tables of 100,000, 1,000,000 and 4,000,000 rows of five
-/// columns, with aggregates over all rows and over a time range: one
-/// partition was fastest at 100,000 rows, eight at 1,000,000, and the
-/// host's sixteen at 4,000,000.
+/// per-partition operators than the rows it spreads. The value was measured;
+/// see `benches/README.md`.
 const ROWS_PER_PARTITION: u64 = 131_072;
 
 /// The partitions a statement whose tables hold `rows` rows is planned on:
