@@ -36,6 +36,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+use bytes::Bytes;
 use futures::{StreamExt, stream};
 use tokio::sync::{RwLock, RwLockWriteGuard};
 use tracing::debug;
@@ -159,19 +160,22 @@ impl Drop for PublishTicket<'_> {
 
 impl PublishTicket<'_> {
     /// Run `publish`, the writes that end in the pointer swap, unless `manifest` names an object
-    /// a sweep deleted since this ticket was taken and storage does not hold now. Then the attempt
-    /// is given up as a lost race ([`CommitError::WriteContentionExhausted`]), nothing published,
-    /// and the retry writes the object again.
+    /// a sweep deleted since this ticket was taken and storage does not hold now. `written` is
+    /// every URI the write itself uploads: those are absent by design until it runs, so only the
+    /// objects it does not write are checked. A missing one gives the attempt up as a lost race
+    /// ([`CommitError::WriteContentionExhausted`]), nothing published, and the retry writes it
+    /// again.
     pub(in crate::supertable) async fn publish<T>(
         &self,
         storage: &dyn StorageProvider,
         manifest: &ManifestSnapshot,
+        written: &[(String, Bytes)],
         publish: impl Future<Output = Result<T, CommitError>>,
     ) -> Result<T, CommitError> {
         let _gate = self.fence.gate.read().await;
         let deleted = self.deleted_since();
         if !deleted.is_empty()
-            && let Some(uri) = swept_object(storage, manifest, &deleted).await?
+            && let Some(uri) = swept_object(storage, manifest, &deleted, written).await?
         {
             debug!(
                 object = %uri,
@@ -201,9 +205,12 @@ async fn swept_object(
     storage: &dyn StorageProvider,
     manifest: &ManifestSnapshot,
     deleted: &[Arc<HashSet<String>>],
+    written: &[(String, Bytes)],
 ) -> Result<Option<String>, CommitError> {
     let was_deleted = |uri: &str| deleted.iter().any(|keys| keys.contains(uri));
+    let written: HashSet<&str> = written.iter().map(|(uri, _)| uri.as_str()).collect();
     let named: Vec<String> = list_refs(manifest)
+        .filter(|uri| !written.contains(*uri))
         .filter(|uri| was_deleted(uri))
         .map(str::to_owned)
         .collect();
@@ -260,7 +267,15 @@ async fn first_absent(
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+    use tempfile::tempdir;
+
     use super::*;
+    use crate::{
+        storage::LocalFsStorageProvider,
+        supertable::Supertable,
+        test_helpers::{build_title_batch, default_supertable_options},
+    };
 
     /// Tickets a test takes, at most.
     const TICKETS: usize = 3;
@@ -305,5 +320,58 @@ mod tests {
         assert!(fence.log().deleted.is_empty());
         let tickets: Vec<_> = (0..TICKETS).map(|_| fence.ticket()).collect();
         assert!(tickets.iter().all(|ticket| swept(ticket).is_empty()));
+    }
+
+    /// A part this publish's own write uploads may be absent when the check runs: the write puts
+    /// it back. A part the write does not upload is still a lost race.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_skips_the_objects_its_own_write_uploads() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
+        let mut writer = st.writer().expect("writer");
+        writer
+            .append(&build_title_batch(&["alpha"]))
+            .expect("append");
+        writer.commit().expect("commit");
+
+        let manifest = st.inner().manifest.load_full();
+        let part_uri = manifest
+            .get_all_list_entries()
+            .first()
+            .expect("a manifest part")
+            .uri
+            .clone();
+        storage.head(&part_uri).await.expect("part is stored");
+        storage.delete(&part_uri).await.expect("delete part");
+
+        // A sweep deleted the part after this ticket was taken.
+        let fence = ReclaimFence::default();
+        let ticket = fence.ticket();
+        fence.sweep().await.deleted(keys(&[part_uri.as_str()]));
+
+        let written = [(part_uri.clone(), Bytes::from_static(b"rewritten part"))];
+        let published = ticket
+            .publish(storage.as_ref(), &manifest, &written, async {
+                Ok::<_, CommitError>("published")
+            })
+            .await;
+        assert_eq!(
+            published.expect("the write puts the part back"),
+            "published"
+        );
+
+        let refused = ticket
+            .publish(storage.as_ref(), &manifest, &[], async {
+                Ok::<_, CommitError>("published")
+            })
+            .await;
+        assert!(
+            matches!(refused, Err(CommitError::WriteContentionExhausted)),
+            "a missing object the write does not upload is still a lost race"
+        );
     }
 }

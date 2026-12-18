@@ -15935,6 +15935,7 @@ where
                 .publish(
                     storage.as_ref(),
                     &new_manifest,
+                    &[],
                     new_manifest.write(storage.as_ref(), prev_etag.as_deref(), &[]),
                 )
                 .await
@@ -18034,7 +18035,7 @@ pub(crate) async fn try_commit_attempt(
     match ticket {
         Some(ticket) => {
             ticket
-                .publish(storage.as_ref(), &new_manifest, write)
+                .publish(storage.as_ref(), &new_manifest, &encoded_parts, write)
                 .await?
         }
         None => write.await?,
@@ -18244,6 +18245,7 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
             .publish(
                 storage.as_ref(),
                 &new_manifest,
+                &[],
                 new_manifest.write(storage.as_ref(), prev_etag.as_deref(), &[]),
             )
             .await
