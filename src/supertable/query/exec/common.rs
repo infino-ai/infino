@@ -408,11 +408,10 @@ const GROWTH_DIVISOR: u64 = 4;
 ///    still over.
 ///  - over the limit while it runs: refused, unless giving back what a statement stopped lately
 ///    freed, or what is kept between queries, brings the process back under. Left running while a
-///    larger statement accounts for the excess ([`StatementMemory::is_outweighed`]), as that one
-///    is being stopped, until the process is past the limit by [`tolerance`]; past it, only while
-///    refusing it could not bring the process back under ([`StatementMemory::refusing_cannot_help`]). Refused
-///    as well if
-///    the process grows on while memory is given back ([`GROWTH_DIVISOR`]).
+///    larger statement accounts for the excess, as that one is being stopped, or while refusing
+///    it could not bring the process back under ([`is_spared`]); past [`tolerance`], only while
+///    both hold. Refused as well if the process grows on while memory is given back
+///    ([`GROWTH_DIVISOR`]).
 ///  - it runs on a task of its own, limit or not, as work over cached data can finish in one poll:
 ///    a check in the same task would only run after it, and so would the caller's cancel. The task
 ///    keeps this call's span and `collector`.
@@ -451,10 +450,11 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                 (anon, limit) = passing(limit) => {
                     let excess = anon - limit;
                     let tolerance = tolerance(limit);
-                    if running.0.is_outweighed(excess) {
-                        if excess < tolerance || running.0.refusing_cannot_help(excess) {
-                            continue;
-                        }
+                    let outweighed = running.0.is_outweighed(excess);
+                    if is_spared(&running.0, outweighed, excess, tolerance) {
+                        continue;
+                    }
+                    if outweighed {
                         return Err(over_process_limit(anon, limit));
                     }
                     // It may be what is growing, so it is stopped at once unless there is likely
@@ -471,9 +471,12 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                     };
                     // A larger statement may have grown meanwhile, and be the one to stop.
                     if let Some(anon) = over
-                        && !(running.0.is_outweighed(anon - limit)
-                            && (anon - limit < tolerance
-                                || running.0.refusing_cannot_help(anon - limit)))
+                        && !is_spared(
+                            &running.0,
+                            running.0.is_outweighed(anon - limit),
+                            anon - limit,
+                            tolerance,
+                        )
                     {
                         return Err(over_process_limit(anon, limit));
                     }
@@ -507,6 +510,18 @@ pub(crate) fn spawn_for_statement<T: Send + 'static>(
 fn finished<T>(statement: &StatementMemory, joined: Result<T, JoinError>) -> DfResult<T> {
     statement.finish();
     joined.map_err(|join| DataFusionError::ExecutionJoin(Box::new(join)))
+}
+
+/// Whether `statement` is left running while the process is over its limit by `excess`, being
+/// `outweighed` by another ([`StatementMemory::is_outweighed`]). Under `tolerance` either is enough:
+/// outweighed, or refusing it cannot bring the process back under
+/// ([`StatementMemory::refusing_cannot_help`]). Past it, both.
+fn is_spared(statement: &StatementMemory, outweighed: bool, excess: u64, tolerance: u64) -> bool {
+    if excess < tolerance {
+        outweighed || statement.refusing_cannot_help(excess)
+    } else {
+        outweighed && statement.refusing_cannot_help(excess)
+    }
 }
 
 /// Resolves with the process's memory and `limit` once it is over it; never without a limit.
