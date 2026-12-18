@@ -79,10 +79,10 @@ use std::{
     time::Instant,
 };
 
-use arrow::{compute::take, ipc::writer::StreamWriter};
+use arrow::{buffer::NullBuffer, compute::take, ipc::writer::StreamWriter};
 use arrow_array::{
-    Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, LargeStringArray,
-    RecordBatch, UInt32Array,
+    Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
+    LargeStringArray, RecordBatch, UInt32Array,
 };
 use arrow_schema::{Field, Schema};
 use blake3::Hasher as Blake3Hasher;
@@ -134,7 +134,10 @@ use crate::{
     storage::{StorageError, StorageProvider, hedged},
     superfile::{
         BuildError as SuperfileBuildError, FtsError, ReadError, SuperfileReader,
-        builder::{BuilderOptions, SuperfileBuilder, VectorConfig, index_fts_rows, project_to},
+        builder::{
+            BuilderOptions, FLAGS_COLUMN, FlagColumns, SuperfileBuilder, VectorConfig,
+            index_fts_rows, project_to,
+        },
         format::{
             CRC_BYTES,
             footer::read_kv_metadata,
@@ -190,7 +193,7 @@ use crate::{
         hidden_deleted::{self, encode_deleted_ids},
         idempotency::{self, IdempotencyToken, OwnedToken, TokenRefused, TokenStatus},
         manifest::{
-            CellVectorSummary, ClusterCentroids, FtsSummaryAgg, ManifestSnapshot,
+            CellVectorSummary, ClusterCentroids, ConstantColumns, FtsSummaryAgg, ManifestSnapshot,
             RabitqAdmitContext, RebuiltParts, RoutingRef, ScalarStatsAgg, SubsectionOffsets,
             SuperfileEntry, SuperfileUri, VectorSummary,
             bloom::BloomBuilder,
@@ -233,7 +236,10 @@ use crate::{
             resolve::{resolve_batch, try_conform, union_schema},
         },
         slow_vector_state::{self, CentroidSection, fetch_centroid_section},
-        utils::{idgen::flatten_spans, vector_split::split_vectors},
+        utils::{
+            idgen::flatten_spans,
+            vector_split::{SplitBatch, split_vectors},
+        },
         wal::{
             Lease, WalStore,
             lease::{self, DEFAULT_LEASE_DURATION},
@@ -668,6 +674,26 @@ enum SourceLabel<'a> {
 struct BufferedBatch {
     scalar: RecordBatch,
     vectors: Vec<Arc<Float32Array>>,
+    /// Per vector column, which rows hold a vector; `None` (or no entry)
+    /// when every row does. A row without one has a filler slot in
+    /// `vectors` that is never read.
+    nulls: Vec<Option<NullBuffer>>,
+}
+
+impl BufferedBatch {
+    /// Whether `row` of vector column `col` holds a vector.
+    fn has_vector(&self, col: usize, row: usize) -> bool {
+        row_has_vector(&self.nulls, col, row)
+    }
+}
+
+/// Whether `row` of vector column `col` holds a vector, given each column's
+/// null buffer (`None`, or no entry: every row does).
+fn row_has_vector(nulls: &[Option<NullBuffer>], col: usize, row: usize) -> bool {
+    nulls
+        .get(col)
+        .and_then(Option::as_ref)
+        .is_none_or(|n| n.is_valid(row))
 }
 
 /// Owned `Arc<Float32Array>` handles for each declared vector column of
@@ -812,6 +838,8 @@ struct VectorColumnView<'a> {
     dim: usize,
     /// Per-batch contiguous values, in buffer order.
     batches: Vec<&'a [f32]>,
+    /// Per batch, which of its rows hold a vector (`None`: all of them).
+    nulls: Vec<Option<&'a NullBuffer>>,
     /// `offsets[i]` = first commit-wide row of batch `i`, plus a trailing
     /// total-row sentinel.
     offsets: Vec<usize>,
@@ -820,6 +848,7 @@ struct VectorColumnView<'a> {
 impl<'a> VectorColumnView<'a> {
     fn over(buffer: &'a [BufferedBatch], col_idx: usize, dim: usize) -> Self {
         let mut batches = Vec::with_capacity(buffer.len());
+        let mut nulls = Vec::with_capacity(buffer.len());
         let mut offsets = Vec::with_capacity(buffer.len() + 1);
         let mut total = 0usize;
         for buffered in buffer {
@@ -827,13 +856,29 @@ impl<'a> VectorColumnView<'a> {
             let values: &[f32] = buffered.vectors[col_idx].values();
             total += values.len() / dim.max(1);
             batches.push(values);
+            nulls.push(buffered.nulls.get(col_idx).and_then(Option::as_ref));
         }
         offsets.push(total);
         Self {
             dim,
             batches,
+            nulls,
             offsets,
         }
+    }
+
+    /// Whether the commit-wide row `local` holds a vector.
+    fn has_vector(&self, local: usize) -> bool {
+        let batch = self
+            .offsets
+            .partition_point(|&first_row| first_row <= local)
+            .saturating_sub(1);
+        let in_batch = local.saturating_sub(self.offsets[batch]);
+        self.nulls
+            .get(batch)
+            .copied()
+            .flatten()
+            .is_none_or(|n| n.is_valid(in_batch))
     }
 
     fn n_rows(&self) -> usize {
@@ -1052,6 +1097,11 @@ fn split_buffer_into_superfile_inputs(
                         .zip(vector_dims)
                         .map(|(v, &dim)| Arc::new(v.slice(offset * dim, len * dim)))
                         .collect(),
+                    nulls: b
+                        .nulls
+                        .iter()
+                        .map(|n| n.as_ref().map(|n| n.slice(offset, len)))
+                        .collect(),
                 },
             )
         })
@@ -1155,6 +1205,11 @@ fn split_buffer_by_vector_cell(
         if n_rows == 0 {
             continue;
         }
+        if batch.nulls.iter().flatten().any(|n| n.null_count() > 0) {
+            return Err(BuildError::Store(
+                "vector-cell split: every row of a cell-partitioned table holds a vector".into(),
+            ));
+        }
         let vecs = batch.vectors[vec_col_idx].values();
         let mut assignments = vec![0u32; n_rows];
         cells.assign_rows(metric, vecs, &mut assignments);
@@ -1216,6 +1271,7 @@ fn split_buffer_by_vector_cell(
             cell_batches[cell_id].push(BufferedBatch {
                 scalar: scalar_batch,
                 vectors,
+                nulls: Vec::new(),
             });
         }
     }
@@ -2087,6 +2143,15 @@ impl Drop for AppendTicket<'_> {
     }
 }
 
+/// Whether any buffered row holds a vector in the first (indexed) vector
+/// column.
+fn buffer_has_vectors(buffer: &[BufferedBatch]) -> bool {
+    buffer.iter().any(|batch| {
+        !batch.vectors.is_empty()
+            && (0..batch.scalar.num_rows()).any(|row| batch.has_vector(0, row))
+    })
+}
+
 fn bootstrap_centroids_from_batch(
     batches: &[BufferedBatch],
     vec_dim: usize,
@@ -2105,7 +2170,12 @@ fn bootstrap_centroids_from_batch(
         if vecs.len() < expected {
             return None;
         }
-        vectors.extend_from_slice(&vecs[..expected]);
+        // Only rows that hold a vector shape the grid.
+        for row in 0..n_rows {
+            if batch.has_vector(0, row) {
+                vectors.extend_from_slice(&vecs[row * vec_dim..(row + 1) * vec_dim]);
+            }
+        }
     }
     let n_docs = vectors.len() / vec_dim;
     if n_docs == 0 {
@@ -2236,7 +2306,14 @@ impl SupertableWriter {
         // this snapshot's vector columns need.
         let resolved = resolve_batch(batch, &manifest.table_schema(), &options.id_column)?;
         let batch = &resolved.batch;
-        let (scalar_no_id, _vector_slices) = split_vectors(batch, &manifest)?;
+        let split = split_vectors(batch, &manifest)?;
+        refuse_rows_without_a_vector_under_replicas(&split)?;
+        let metered_vector_elems = split.present_vector_elems();
+        let SplitBatch {
+            scalar: scalar_no_id,
+            nulls,
+            ..
+        } = split;
 
         // Owned handles for the buffer: the &[f32] slices from split_vectors
         // are tied to `batch`, which the caller reclaims after this returns.
@@ -2267,16 +2344,18 @@ impl SupertableWriter {
         // without the engine-minted `_id`. `update` meters the same shape, so
         // an update and an equivalent append report identical payload bytes
         // instead of the update looking artificially cheaper.
-        let (scalar_bytes_u64, vector_bytes_u64, fts_bytes_u64) = ingested_byte_legs(
-            &scalar_no_id,
-            vectors.iter().map(|v| v.len()).sum(),
-            options,
-        );
+        // A row without a vector is metered for none.
+        let (scalar_bytes_u64, vector_bytes_u64, fts_bytes_u64) =
+            ingested_byte_legs(&scalar_no_id, metered_vector_elems, options);
         // Buffer accounting is a different question — held memory — and the
-        // buffer owns `scalar`, ids included, so it measures that instead.
+        // buffer owns `scalar`, ids included, so it measures that instead,
+        // and every row's vector slot, a null row's filler included.
         let scalar_bytes = scalar.get_array_memory_size();
-        let vector_bytes = vector_bytes_u64 as usize;
-        let fts_bytes = fts_bytes_u64 as usize;
+        let vector_bytes = vectors.iter().map(|v| v.len()).sum::<usize>() * mem::size_of::<f32>();
+        // The flag index's postings, one per true cell, are built beside the
+        // text, so the build reserves memory and scratch for them as it does
+        // for text. They are not text the caller sent, so not counted as it.
+        let fts_bytes = (fts_bytes_u64 as usize).saturating_add(flag_posting_bytes(&scalar_no_id));
 
         // The commit's source label. Two placements matter and both are
         // load-bearing.
@@ -2322,7 +2401,11 @@ impl SupertableWriter {
             }
         };
 
-        self.buffer.push(BufferedBatch { scalar, vectors });
+        self.buffer.push(BufferedBatch {
+            scalar,
+            vectors,
+            nulls,
+        });
         self.buffer_scalar_bytes += scalar_bytes;
         self.buffer_visible_scalar_bytes += scalar_bytes_u64 as usize;
         self.buffer_vector_bytes += vector_bytes;
@@ -2536,11 +2619,11 @@ impl SupertableWriter {
         // an updated row is measured exactly like an appended one.
         let (upd_scalar_bytes, upd_vector_bytes, upd_fts_bytes) = {
             let options = &self.inner.options;
-            let (scalar_no_id, vector_slices) =
-                split_vectors(&new_rows, &self.inner.manifest.load())
-                    .map_err(MutationError::InvalidNewRows)?;
-            let elems = vector_slices.iter().map(|v| v.len()).sum();
-            ingested_byte_legs(&scalar_no_id, elems, options)
+            let split = split_vectors(&new_rows, &self.inner.manifest.load())
+                .map_err(MutationError::InvalidNewRows)?;
+            refuse_rows_without_a_vector_under_replicas(&split)
+                .map_err(MutationError::InvalidNewRows)?;
+            ingested_byte_legs(&split.scalar, split.present_vector_elems(), options)
         };
 
         let ipc_bytes = encode_record_batch_ipc(&new_rows).map_err(|e| {
@@ -3831,16 +3914,19 @@ impl SupertableWriter {
         // this path. No slow CAS.
         if !manifest.vector_configs().is_empty() {
             let commit_t0 = time::Instant::now();
+            // No grid yet only while no committed row has held a vector:
+            // Phase A trains one from the first that does. A commit none of
+            // whose rows has a vector packs without one.
             let pack_grid = pending_gvi
                 .as_ref()
                 .cloned()
                 .or_else(|| manifest.get_global_vector_index())
-                .ok_or_else(|| {
-                    BuildError::Store(
-                        "vector columns present but global cell grid missing after Phase A".into(),
-                    )
-                })?
-                .into_user_grid();
+                .map(GlobalVectorIndex::into_user_grid);
+            if pack_grid.is_none() && buffer_has_vectors(buffer) {
+                return Err(BuildError::Store(
+                    "vector columns present but global cell grid missing after Phase A".into(),
+                ));
+            }
             let metric = self
                 .inner
                 .options
@@ -3888,7 +3974,7 @@ impl SupertableWriter {
                     buffer,
                     &self.inner,
                     &manifest,
-                    &pack_grid,
+                    pack_grid.as_ref(),
                     fine_assign.as_ref(),
                     metric,
                     n_shards,
@@ -3950,7 +4036,7 @@ impl SupertableWriter {
                     buffer,
                     &self.inner,
                     &manifest,
-                    &pack_grid,
+                    pack_grid.as_ref(),
                     fine_assign.as_ref(),
                     metric,
                     n_shards,
@@ -4758,6 +4844,8 @@ struct LiveLanes {
     manifest: Arc<ManifestSnapshot>,
     /// Where each text column sits in a batch, for the lanes.
     col_idxs: Vec<Option<usize>>,
+    /// What feeds the flag index, which the lanes derive from each batch.
+    flags: Option<Arc<FlagColumns>>,
     /// `Some` between feeds; `None` while a feed holds the lanes.
     lanes: Option<Vec<LiveLane>>,
     /// The feed in flight, returning the lanes (or the first error).
@@ -4885,6 +4973,7 @@ impl LiveLanes {
         Ok(Self {
             manifest,
             col_idxs: template.fts_column_indexes(),
+            flags: template.flag_columns(),
             lanes: Some(lanes),
             pending: None,
             rows_fed: 0,
@@ -4964,10 +5053,11 @@ impl LiveLanes {
         let batches = Arc::new(batches);
         let parent = Span::current();
         for (i, mut lane) in lanes.into_iter().enumerate() {
-            let (tx, stats, col_idxs, batches, parent) = (
+            let (tx, stats, col_idxs, flags, batches, parent) = (
                 tx.clone(),
                 stats.clone(),
                 Arc::clone(&col_idxs),
+                self.flags.clone(),
                 Arc::clone(&batches),
                 parent.clone(),
             );
@@ -4995,6 +5085,7 @@ impl LiveLanes {
                                 index_fts_rows(
                                     &mut lane.builder,
                                     &col_idxs,
+                                    flags.as_deref(),
                                     &batch.slice(start, end - start),
                                     first_doc,
                                 )?;
@@ -5273,7 +5364,10 @@ fn build_piece(
                     .iter()
                     .map(|fa| fa.values().as_ref())
                     .collect();
-                builder.add_batch(scalar, &vector_slices)?;
+                let nulls: Vec<Option<&NullBuffer>> = (0..vector_slices.len())
+                    .map(|i| buffered.nulls.get(i).and_then(Option::as_ref))
+                    .collect();
+                builder.add_batch_with_nulls(scalar, &vector_slices, &nulls)?;
             }
         }
         PieceRows::Lanes { lanes, piece, .. } => {
@@ -5310,11 +5404,16 @@ pub(in crate::supertable) fn term_head_sink_for(
     if !manifest.options.keeps_term_index() || manifest.fts_configs().is_empty() {
         return Ok(None);
     }
-    let columns: HashMap<String, FieldId> = manifest
+    let mut columns: HashMap<String, FieldId> = manifest
         .fts_configs()
         .iter()
         .filter_map(|c| Some((c.column.clone(), manifest.field_id(&c.column)?)))
         .collect();
+    // The flag index's terms are indexed like a declared column's, so a flag
+    // filter is routed to the files where the flag is ever true.
+    if manifest.keeps_flag_index() {
+        columns.insert(FLAGS_COLUMN.to_owned(), FieldId::FLAGS);
+    }
     let policy = manifest.options.term_index_build_policy();
     let sink = term_index::HeadSink::new(columns, policy.scratch_root.as_deref())
         .map_err(|e| BuildError::Store(e.to_string()))?;
@@ -5788,8 +5887,19 @@ pub(crate) fn build_fts_summary(
     let Some(fts_reader) = reader.fts() else {
         return Ok(out);
     };
-    for fc in &manifest.fts_configs() {
-        let terms = fts_reader.iter_column_terms(&fc.column)?;
+    // The flag index is summarised like any declared column, so a filter on
+    // a flag no row of the file holds true skips the file.
+    let flags = fts_reader
+        .fts_columns_config()
+        .any(|c| c.name == FLAGS_COLUMN)
+        .then(|| FLAGS_COLUMN.to_string());
+    let columns = manifest
+        .fts_configs()
+        .into_iter()
+        .map(|config| config.column)
+        .chain(flags);
+    for column in columns {
+        let terms = fts_reader.iter_column_terms(&column)?;
         let n_terms_distinct = terms.len() as u32;
         let (min_term, max_term) = match (terms.first(), terms.last()) {
             (Some(min), Some(max)) => (min.clone(), max.clone()),
@@ -5815,12 +5925,12 @@ pub(crate) fn build_fts_summary(
         // unreadable length array fails the summary rather than recording
         // zeros there.
         let length_stats = fts_reader
-            .column_length_stats(&fc.column)?
+            .column_length_stats(&column)?
             .expect("column just registered in this superfile's FTS index");
         let baked_avgdl = fts_reader
-            .column_baked_avgdl(&fc.column)
+            .column_baked_avgdl(&column)
             .expect("column just registered in this superfile's FTS index");
-        let Some(id) = manifest.field_id(&fc.column) else {
+        let Some(id) = manifest.field_id(&column) else {
             continue;
         };
         out.insert(
@@ -6117,6 +6227,7 @@ pub(super) fn prepare_superfile_named(
             &reader,
             &manifest.options.legacy_names(),
         ))),
+        constant_columns: ConstantColumns::of_stats(&shard.scalar_stats, shard.n_docs),
         n_docs: shard.n_docs,
         id_min: shard.id_min,
         id_max: shard.id_max,
@@ -6169,6 +6280,7 @@ fn finish_superfile_entry(
         uri: old.uri,
         stem: old.stem.clone(),
         physical_schema: old.physical_schema.clone(),
+        constant_columns: old.constant_columns.clone(),
         n_docs: old.n_docs,
         id_min: old.id_min,
         id_max: old.id_max,
@@ -6203,6 +6315,7 @@ fn conform_buffer<'a>(
             Ok(BufferedBatch {
                 scalar: try_conform(&b.scalar, scalar_schema)?,
                 vectors: b.vectors.clone(),
+                nulls: b.nulls.clone(),
             })
         })
         .collect::<Result<Vec<BufferedBatch>, SchemaError>>()
@@ -6749,6 +6862,21 @@ fn ingested_byte_legs(
         .sum::<u64>();
     (scalar_bytes, vector_bytes, fts_bytes)
 }
+
+/// The bytes the flag index's postings take while a build holds them: one
+/// posting for each true cell of `batch`'s boolean columns.
+fn flag_posting_bytes(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .filter_map(|c| c.as_any().downcast_ref::<BooleanArray>())
+        .map(|c| c.true_count())
+        .sum::<usize>()
+        .saturating_mul(FLAG_POSTING_BYTES)
+}
+
+/// What one posting takes in a build's accumulator: a doc id and a count.
+const FLAG_POSTING_BYTES: usize = 2 * mem::size_of::<u32>();
 
 /// The object size a table's data converges to — compaction's target, in
 /// bytes. The divisor that turns a commit's ingested payload into the
@@ -8158,6 +8286,26 @@ fn drain_replica_target_factor() -> f32 {
     }
 }
 
+/// Refuses a batch with a row without a vector while boundary replication
+/// is on. A replicated commit's first shard carries stub postings for rows
+/// that live in other files, and the read path tells a shard's postings
+/// from its rows by their counts alone, which rows without a vector would
+/// confuse.
+fn refuse_rows_without_a_vector_under_replicas(split: &SplitBatch<'_>) -> Result<(), BuildError> {
+    let any_null = split
+        .nulls
+        .iter()
+        .any(|nulls| nulls.as_ref().is_some_and(|n| n.null_count() > 0));
+    if any_null && drain_replica_target_factor() > DEFAULT_DRAIN_REPLICA_TARGET_FACTOR {
+        return Err(BuildError::Unsupported(
+            "a row without a vector is refused while vector.drain_replica_target_factor is \
+             above 1"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn drain_replica_extra_budget(n_rows: usize, target_factor: f32) -> usize {
     if n_rows == 0 || target_factor <= DEFAULT_DRAIN_REPLICA_TARGET_FACTOR {
         return 0;
@@ -8177,9 +8325,15 @@ async fn materialized_user_rows_for_drain(
     stable_ids: &[i128],
     tombstones: Option<&roaring::RoaringBitmap>,
 ) -> Result<Vec<MaterializedIvfRow>, BuildError> {
-    let vec_reader = reader
-        .vec()
-        .ok_or_else(|| BuildError::Store("user superfile missing vector index".into()))?;
+    let Some(vec_reader) = reader.vec() else {
+        // A file packed with no vector has no row for the hidden index.
+        if reader.is_packed_without_vectors() {
+            return Ok(Vec::new());
+        }
+        return Err(BuildError::Store(
+            "user superfile missing vector index".into(),
+        ));
+    };
     if vec_reader.is_multi_cell() {
         let cells = vec_reader
             .materialized_cells_rows_async(None)
@@ -8953,11 +9107,22 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         let batch_log = match consolidate {
             DrainConsolidate::Splice => {
                 let column_name_ref = column_name.as_str();
+                // A file packed with no vector has nothing to route.
+                let with_vectors: Vec<&(Arc<SuperfileReader>, Vec<i128>)> = readers
+                    .iter()
+                    .filter(|(r, _)| r.vec().is_some() || !r.is_packed_without_vectors())
+                    .collect();
                 let stable_ids_per_input: Vec<Vec<i128>> =
-                    readers.iter().map(|(_, ids)| ids.clone()).collect();
-                let routed: HashMap<u32, (MergedIvfSubsection, Vec<i128>)> = drain_pool.install(
+                    with_vectors.iter().map(|(_, ids)| ids.clone()).collect();
+                // A batch none of whose files has a vector routes nothing;
+                // its sources are still checkpointed as drained below.
+                let routed: HashMap<u32, (MergedIvfSubsection, Vec<i128>)> =
+                    if with_vectors.is_empty() {
+                        HashMap::new()
+                    } else {
+                        drain_pool.install(
                     || -> Result<HashMap<u32, (MergedIvfSubsection, Vec<i128>)>, BuildError> {
-                        let inputs: Vec<(&VectorReader, &str)> = readers
+                        let inputs: Vec<(&VectorReader, &str)> = with_vectors
                             .iter()
                             .map(|(r, _)| {
                                 r.vec()
@@ -8981,7 +9146,8 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                         )
                         .map_err(|e| e.into())
                     },
-                )?;
+                    )?
+                    };
                 let n_cells = routed.len();
                 let dim = running_clusters.dim as usize;
                 // Accumulate in cell-id order: `routed` is a HashMap, and its
@@ -11250,7 +11416,7 @@ fn commit_shards_via_drain(
     buffer: &[BufferedBatch],
     inner: &SupertableInner,
     manifest: &ManifestSnapshot,
-    clusters: &ClusterCentroids,
+    clusters: Option<&ClusterCentroids>,
     fine: Option<&crate::supertable::query::vector::FineAssignRouter>,
     metric: Metric,
     n_packed_shards: usize,
@@ -11266,7 +11432,9 @@ fn commit_shards_via_drain(
         .cloned()
         .ok_or_else(|| BuildError::Store("drain-commit requires a vector column".into()))?;
     let dim = vc.dim;
-    if dim != clusters.dim as usize {
+    if let Some(clusters) = clusters
+        && dim != clusters.dim as usize
+    {
         return Err(BuildError::Store(format!(
             "commit vector dim {dim} does not match global grid dim {}",
             clusters.dim
@@ -11320,28 +11488,46 @@ fn commit_shards_via_drain(
         .collect();
     let flatten_elapsed = stage_t0.elapsed();
 
-    // One global assign over the batch (drain's core; runs on the writer pool).
-    let rows: Vec<PackRow<'_>> = stable_ids
-        .iter()
-        .enumerate()
-        .map(|(local, &stable_id)| {
-            Ok(PackRow::Fp32 {
+    // One global assign over the rows that hold a vector (drain's core;
+    // runs on the writer pool). A row without one is in no cell: it follows
+    // the cells' rows in a shard's body, with no posting.
+    let mut rows: Vec<PackRow<'_>> = Vec::with_capacity(stable_ids.len());
+    let mut without_vectors: Vec<u32> = Vec::new();
+    for (local, &stable_id) in stable_ids.iter().enumerate() {
+        if primary_view.has_vector(local) {
+            rows.push(PackRow::Fp32 {
                 stable_id,
                 vector: primary_view.row(local)?,
-            })
-        })
-        .collect::<Result<_, BuildError>>()?;
+            });
+        } else {
+            without_vectors.push(local as u32);
+        }
+    }
     let replica_target = drain_replica_target_factor();
-    let assigned = inner
-        .options
-        .writer_pool
-        .install(|| assign_cells(&rows, clusters, fine, metric, vc.rot_seed, replica_target))?;
+    let assigned = match clusters {
+        Some(clusters) => inner
+            .options
+            .writer_pool
+            .install(|| assign_cells(&rows, clusters, fine, metric, vc.rot_seed, replica_target))?,
+        None if rows.is_empty() => Vec::new(),
+        None => {
+            return Err(BuildError::Store(
+                "vector rows to pack but no global cell grid".into(),
+            ));
+        }
+    };
     let assign_elapsed = stage_t0.elapsed().saturating_sub(flatten_elapsed);
     let assigned_cells: Vec<(u32, AssignedCellGroup<'_>)> = assigned
         .into_iter()
         .map(|group| (group.cell_id, group))
         .collect();
-    let packed_shards = group_cells_by_packed_shard(assigned_cells, n_packed_shards);
+    let mut packed_shards = group_cells_by_packed_shard(assigned_cells, n_packed_shards);
+    // The rows without a vector ride with the first shard, after its cells'
+    // rows; a commit none of whose rows has a vector is one shard of no cell.
+    if !without_vectors.is_empty() && packed_shards.is_empty() {
+        packed_shards.push((0, Vec::new()));
+    }
+    let trailing_shard = packed_shards.first().map(|(shard_id, _)| *shard_id);
 
     let shard_outputs = fanout_shards_metered(
         &inner.options.writer_pool,
@@ -11349,8 +11535,14 @@ fn commit_shards_via_drain(
         &packed_shards,
         |task| -> Result<Option<(u32, ShardOutput)>, BuildError> {
             let (shard_id, cells) = task;
+            let trailing: &[u32] = if Some(*shard_id) == trailing_shard {
+                &without_vectors
+            } else {
+                &[]
+            };
             let output = build_one_packed_shard_via_drain(
                 cells,
+                trailing,
                 &source_scalar,
                 &vector_views,
                 &local_by_id,
@@ -11434,33 +11626,36 @@ pub(in crate::supertable) fn build_packed_update_superfile(
     manifest: &ManifestSnapshot,
     scalar_with_id: RecordBatch,
     vectors: Vec<Arc<Float32Array>>,
+    nulls: Vec<Option<NullBuffer>>,
     op_stats: &Option<Arc<OpStatsCollector>>,
 ) -> Result<Bytes, BuildError> {
+    let buffer = [BufferedBatch {
+        scalar: scalar_with_id,
+        vectors,
+        nulls,
+    }];
+    // Replacement rows none of which holds a vector pack without a grid.
     let pack_grid = manifest
         .get_global_vector_index()
-        .ok_or_else(|| {
-            BuildError::Store(
-                "vector columns present but global cell grid missing for the update append phase"
-                    .into(),
-            )
-        })?
-        .into_user_grid();
+        .map(GlobalVectorIndex::into_user_grid);
+    if pack_grid.is_none() && buffer_has_vectors(&buffer) {
+        return Err(BuildError::Store(
+            "vector columns present but global cell grid missing for the update append phase"
+                .into(),
+        ));
+    }
     let metric = inner
         .options
         .vector_columns
         .first()
         .map(|vc| vc.metric)
         .unwrap_or(Metric::L2Sq);
-    let expected_rows = scalar_with_id.num_rows() as u64;
-    let buffer = [BufferedBatch {
-        scalar: scalar_with_id,
-        vectors,
-    }];
+    let expected_rows = buffer[0].scalar.num_rows() as u64;
     let (mut outputs, _cell_hints) = commit_shards_via_drain(
         &buffer,
         inner,
         manifest,
-        &pack_grid,
+        pack_grid.as_ref(),
         // Update replacement rows deliberately place on the coarse cell grid.
         // They are a small, latency-sensitive WAL-append batch, and a later
         // drain/merge re-clusters them into the hidden index anyway; building a
@@ -11502,6 +11697,7 @@ pub(in crate::supertable) fn build_packed_update_superfile(
 /// in their home cells' files; dropping the replica copies loses nothing).
 fn build_one_packed_shard_via_drain(
     cells: &[(u32, AssignedCellGroup<'_>)],
+    without_vectors: &[u32],
     source_scalar: &RecordBatch,
     vector_views: &[VectorColumnView<'_>],
     local_by_id: &HashMap<i128, u32>,
@@ -11523,6 +11719,9 @@ fn build_one_packed_shard_via_drain(
             ordered_locals.push(local);
         }
     }
+    // Rows without a vector follow every row a cell names, so each posting's
+    // file-local id stays its row.
+    ordered_locals.extend_from_slice(without_vectors);
     if ordered_locals.is_empty() {
         return Ok(None);
     }
@@ -11559,7 +11758,11 @@ fn build_one_packed_shard_via_drain(
         .into_iter()
         .map(|g| (g.cell_id, g.subsection))
         .collect();
-    builder.set_prebuilt_multi_cell_ivfs(subsections)?;
+    // A shard of no cell holds only rows without a vector and is packed with
+    // none (the finish records an empty cell list).
+    if !subsections.is_empty() {
+        builder.set_prebuilt_multi_cell_ivfs(subsections)?;
+    }
 
     // Stream the compacted superfile to a temp file, then mmap it back as
     // zero-copy `Bytes` (same idiom as the append-commit build path) instead of
@@ -11622,11 +11825,17 @@ fn build_shard_parquet_and_fts(
     // This shard's rows in IVF order — the one remaining vector copy on
     // the commit path, shard-sized and transient (the commit-wide flatten
     // it replaced held every column for the whole commit).
+    // A row without a vector takes a zeroed slot: the multi-cell build only
+    // checks the slices' lengths, its cells coming prebuilt.
     let mut ordered_vectors: Vec<Vec<f32>> = Vec::with_capacity(vector_views.len());
     for view in vector_views {
         let mut ordered = Vec::with_capacity(ordered_locals.len() * view.dim);
         for &local in ordered_locals {
-            ordered.extend_from_slice(view.row(local as usize)?);
+            if view.has_vector(local as usize) {
+                ordered.extend_from_slice(view.row(local as usize)?);
+            } else {
+                ordered.resize(ordered.len() + view.dim, 0.0);
+            }
         }
         ordered_vectors.push(ordered);
     }
@@ -18912,6 +19121,7 @@ mod tests {
         let uuid = Uuid::from_u128(UPLOAD_TEST_UUID_BASE + u128::from(shard_id));
         let uri = SuperfileUri(uuid);
         let entry = Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             birth_version: 0,
             superfile_id: uuid,
@@ -18943,6 +19153,7 @@ mod tests {
 
     fn fp_entry(id: u128) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             birth_version: 0,
             superfile_id: Uuid::from_u128(id),
@@ -19549,6 +19760,7 @@ mod tests {
         let batch = BufferedBatch {
             scalar,
             vectors: vec![Arc::new(vectors)],
+            nulls: Vec::new(),
         };
 
         let out = split_buffer_by_vector_cell(vec![batch], &cells, Metric::Cosine, 0)
@@ -24895,6 +25107,7 @@ mod tests {
         let buffered = [BufferedBatch {
             scalar,
             vectors: vec![vectors],
+            nulls: Vec::new(),
         }];
 
         // What the batch holds: its own bytes, before any IPC round trip.
@@ -26209,6 +26422,7 @@ mod tests {
                 )
                 .expect("batch"),
                 vectors: vec![],
+                nulls: Vec::new(),
             })
             .collect();
         let options = options_id_title();
@@ -26257,6 +26471,7 @@ mod tests {
                 .map(|scalar| BufferedBatch {
                     scalar,
                     vectors: vec![],
+                    nulls: Vec::new(),
                 })
                 .collect();
             assert_eq!(

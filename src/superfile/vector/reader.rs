@@ -4889,6 +4889,32 @@ impl VectorReader {
     /// Retrieve original vectors in their insertion order for fp32-encoded columns.
     /// Returns an error if the column uses a different encoding (Sq8Residual or RabitqOnly).
     pub fn get_vectors_fp32(&self, column: &str) -> Result<Vec<Vec<f32>>, VectorError> {
+        let n_docs = self
+            .column_id_by_name
+            .get(column)
+            .map_or(0, |&cid| self.columns[cid as usize].n_docs);
+        self.fp32_vectors_by_row(column, n_docs)?
+            .into_iter()
+            .enumerate()
+            .map(|(idx, vec_opt)| {
+                vec_opt.ok_or_else(|| {
+                    VectorError::Read(ReadError::Malformed(format!(
+                        "missing vector for doc_id {}",
+                        idx
+                    )))
+                })
+            })
+            .collect()
+    }
+
+    /// The fp32 vector of each of `n_rows` rows, by row (a posting's local
+    /// doc id): `None` for a row with no vector. A posting whose row is not
+    /// below `n_rows` is an error.
+    fn fp32_vectors_by_row(
+        &self,
+        column: &str,
+        n_rows: u32,
+    ) -> Result<Vec<Option<Vec<f32>>>, VectorError> {
         let cid = *self
             .column_id_by_name
             .get(column)
@@ -4904,7 +4930,7 @@ impl VectorReader {
         }
 
         if col.n_docs == 0 {
-            return Ok(Vec::new());
+            return Ok(vec![None; n_rows as usize]);
         }
 
         let sub_start = col.subsection_range.start;
@@ -4929,14 +4955,14 @@ impl VectorReader {
         }
 
         if cluster_ranges.is_empty() {
-            return Ok(Vec::new());
+            return Ok(vec![None; n_rows as usize]);
         }
 
         // Fetch all cluster blocks
         let cluster_blocks = self.source.get_ranges_parallel(&cluster_ranges)?;
 
         // Allocate output vector with doc_id -> vector mapping
-        let mut result: Vec<Option<Vec<f32>>> = vec![None; col.n_docs as usize];
+        let mut result: Vec<Option<Vec<f32>>> = vec![None; n_rows as usize];
 
         // Process each cluster block
         for (bi, block) in cluster_blocks.iter().enumerate() {
@@ -4980,40 +5006,55 @@ impl VectorReader {
                     ))));
                 }
 
-                if doc_id < col.n_docs as usize {
-                    result[doc_id] = Some(vec_f32);
-                }
+                let slot = result.get_mut(doc_id).ok_or_else(|| {
+                    VectorError::Read(ReadError::Malformed(format!(
+                        "vector posting for doc_id {doc_id} past the {n_rows} rows"
+                    )))
+                })?;
+                *slot = Some(vec_f32);
             }
         }
+        Ok(result)
+    }
 
-        // Convert to final result, checking all vectors were found
-        result
+    /// Decode vectors for superfile merge/rebuild. Fp32 columns use the stored
+    /// rerank payload; Sq8+ε columns decode at the merge boundary only.
+    #[cfg(test)]
+    pub(crate) fn get_vectors_for_merge(&self, column: &str) -> Result<Vec<Vec<f32>>, VectorError> {
+        let n_docs = self
+            .column_id_by_name
+            .get(column)
+            .map_or(0, |&cid| self.columns[cid as usize].n_docs);
+        self.get_vectors_for_merge_by_row(column, n_docs)?
             .into_iter()
             .enumerate()
             .map(|(idx, vec_opt)| {
                 vec_opt.ok_or_else(|| {
                     VectorError::Read(ReadError::Malformed(format!(
-                        "missing vector for doc_id {}",
-                        idx
+                        "missing vector for doc_id {idx}"
                     )))
                 })
             })
             .collect()
     }
 
-    /// Decode vectors for superfile merge/rebuild. Fp32 columns use the stored
-    /// rerank payload; Sq8+ε columns decode at the merge boundary only.
-    pub(crate) fn get_vectors_for_merge(&self, column: &str) -> Result<Vec<Vec<f32>>, VectorError> {
+    /// [`Self::get_vectors_for_merge`] by row over a superfile of `n_rows`
+    /// rows: `None` for a row that has no vector.
+    pub(crate) fn get_vectors_for_merge_by_row(
+        &self,
+        column: &str,
+        n_rows: u32,
+    ) -> Result<Vec<Option<Vec<f32>>>, VectorError> {
         let cid = *self
             .column_id_by_name
             .get(column)
             .ok_or_else(|| VectorError::UnknownColumn(column.to_string()))?;
         let col = &self.columns[cid as usize];
         if col.n_docs == 0 {
-            return Ok(Vec::new());
+            return Ok(vec![None; n_rows as usize]);
         }
         match col.rerank_codec {
-            RerankCodec::Fp32 => self.get_vectors_fp32(column),
+            RerankCodec::Fp32 => self.fp32_vectors_by_row(column, n_rows),
             RerankCodec::Sq8Residual | RerankCodec::Sq8FixedResidual => {
                 Err(VectorError::Read(ReadError::WrongCodecPath(format!(
                     "column '{}' uses {}; merge it with build_from_sq8_ivf_readers",

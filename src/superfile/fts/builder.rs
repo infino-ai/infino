@@ -96,6 +96,7 @@ use std::{
     fs,
     fs::File,
     io::{self, BufReader, BufWriter, Error, ErrorKind, Read, Seek, SeekFrom, Write},
+    iter,
     mem::{self, transmute},
     ops::Range,
     path::{Path, PathBuf},
@@ -117,6 +118,7 @@ use crate::{
     superfile::{
         BuildError,
         bits::PackScratch,
+        builder::FLAGS_COLUMN,
         format::{
             self, KEY_SEPARATOR,
             checksum::{crc32c, crc32c_append},
@@ -476,6 +478,13 @@ struct ColumnState {
     /// scores at is the table-wide one as of this commit, not its own.
     /// Zero for a standalone build, which then averages over itself.
     corpus: ColumnLengthStats,
+    /// Whether the column's postings are scored. A column read only as
+    /// sets of rows (the flag index) is not: its block bounds are zero.
+    scored: bool,
+    /// Whether the column's postings come from this builder's own
+    /// accumulator even in a build whose other columns the finish merges
+    /// term by term from sorted inputs (see [`FtsBuilder::feed_from_rows`]).
+    from_rows: bool,
 }
 
 impl ColumnState {
@@ -1951,6 +1960,21 @@ struct HeadOut {
     bucket_scratch: Vec<u32>,
 }
 
+impl HeadOut {
+    /// A head of `df` documents with none kept and nothing to rank them by.
+    fn count_only(&mut self, df: u64, enc: &TermEncoding<'_>) {
+        self.df = df;
+        self.facts.clear();
+        // Encoded as an empty head (its count alone), which the table's index reads back.
+        push_head(&mut self.facts, iter::empty());
+        self.buckets.clear();
+        self.bound = 0.0;
+        self.tail = 0.0;
+        self.avgdl = enc.avgdl;
+        self.params = enc.params;
+    }
+}
+
 /// A term with at most this many documents in a blob keeps every one in
 /// its head: a rare term is then listed whole by the table's index, and a
 /// query bounds it by its own list.
@@ -2234,7 +2258,9 @@ impl FtsBuilder {
         if !validate_column_name(&name) {
             return Err(BuildError::ReservedSeparatorInColumnName(name));
         }
-        if name.starts_with(format::RESERVED_PREFIX) {
+        // The flag index is the engine's own column, named in the reserved
+        // namespace so that no user column can take its name.
+        if name.starts_with(format::RESERVED_PREFIX) && name != FLAGS_COLUMN {
             return Err(BuildError::ReservedPrefixInColumnName(name));
         }
         if self.columns.iter().any(|c| c.name == name) {
@@ -2249,6 +2275,8 @@ impl FtsBuilder {
             positions,
             params,
             corpus: ColumnLengthStats::default(),
+            scored: true,
+            from_rows: false,
         });
         self.postings.push(ColumnPostings::new());
         self.column_tokenizers.push(tokenizer);
@@ -2374,6 +2402,21 @@ impl FtsBuilder {
     /// average document length rather than this superfile's own. Without
     /// it the column averages over itself, which is right for the first
     /// superfile of a table and for a standalone file.
+    /// Write `column_id`'s postings without scores: it is read only as sets
+    /// of rows, so a block bound would never be used.
+    pub(crate) fn set_unscored(&mut self, column_id: u32) {
+        self.columns[column_id as usize].scored = false;
+    }
+
+    /// Have `column_id`'s postings come from this builder's accumulator in a
+    /// build whose other columns the finish merges term by term from sorted
+    /// inputs ([`Self::set_sorted_inputs`]): the inputs do not hold the
+    /// column, or not as the output does, and the caller derives it from
+    /// the rows as they are written.
+    pub(crate) fn feed_from_rows(&mut self, column_id: u32) {
+        self.columns[column_id as usize].from_rows = true;
+    }
+
     pub fn set_corpus_length_stats(&mut self, column_id: u32, corpus: ColumnLengthStats) {
         self.columns[column_id as usize].corpus = corpus;
     }
@@ -2873,11 +2916,19 @@ impl FtsBuilder {
                     new_bytes = new_bytes.saturating_add(run.len() - before);
                 }
                 ram.bytes = ram.bytes.saturating_add(new_bytes);
-                if ram.bytes > self.spill_threshold_bytes {
-                    if self.lane_mode {
+                if self.lane_mode {
+                    // A lane past its threshold asks the budget for more, as
+                    // `add_row` does, and gives up only when that is refused.
+                    self.lane_bytes = self.lane_bytes.saturating_add(new_bytes);
+                    if self.lane_bytes > self.spill_threshold_bytes
+                        && !self.lane_growth.as_mut().is_some_and(|growth| {
+                            growth.grow(&mut self.spill_threshold_bytes, self.lane_bytes)
+                        })
+                    {
                         self.failed = true;
                         return Err(lane_outgrown());
                     }
+                } else if ram.bytes > self.spill_threshold_bytes {
                     // The store is taken before the spill can fail, so a
                     // failed spill leaves the builder unusable, not empty.
                     let spilled = match Self::spill_ram_store(
@@ -2944,6 +2995,11 @@ impl FtsBuilder {
         col.total_tokens += total_tokens;
         col.doc_lengths
             .extend(doc_lengths.iter().map(|&dl| stored_doc_length(dl)));
+        // A lane keeps each document's exact token count beside its stored
+        // length (see `add_row`).
+        if self.lane_mode {
+            col.tokens.extend_from_slice(doc_lengths);
+        }
         self.n_docs = self.n_docs.max(col.doc_lengths.len() as u32);
     }
 
@@ -3194,7 +3250,13 @@ impl FtsBuilder {
         // ram_byte_for_byte`).
         // The sorted merge supplies every posting; any the accumulator also
         // holds would be dropped from the output.
-        if !self.sorted_inputs.is_empty() && self.postings.iter().any(|c| !c.is_empty()) {
+        if !self.sorted_inputs.is_empty()
+            && self
+                .postings
+                .iter()
+                .zip(&self.columns)
+                .any(|(c, state)| !c.is_empty() && !state.from_rows)
+        {
             return Err(BuildError::Io(Error::other(
                 "fts: sorted merge inputs set on a builder that also accumulated postings",
             )));
@@ -3306,6 +3368,8 @@ impl FtsBuilder {
                 positions: col_positions,
                 params,
                 corpus: _,
+                scored,
+                from_rows: _,
             } = col_state;
             let col_name_bytes = col_name.as_bytes();
             let avgdl = avgdl_per_col[orig_col_idx];
@@ -3318,6 +3382,7 @@ impl FtsBuilder {
                 avgdl,
                 params,
                 n_scored_docs: n_scored,
+                scored,
                 heads: head_sink.is_some(),
                 head_depth,
             };
@@ -3512,6 +3577,8 @@ impl FtsBuilder {
                 positions: col_positions,
                 params,
                 corpus: _,
+                scored,
+                from_rows,
             } = col_state;
             let col_name_bytes = col_name.as_bytes();
             let avgdl = avgdl_per_col[orig_col_idx];
@@ -3524,6 +3591,7 @@ impl FtsBuilder {
                 avgdl,
                 params,
                 n_scored_docs: n_scored,
+                scored,
                 heads: head_sink.is_some(),
                 head_depth,
             };
@@ -3552,7 +3620,7 @@ impl FtsBuilder {
                     &mut term_scratch,
                     &mut sink,
                 )?;
-            } else if !sorted_inputs.is_empty() {
+            } else if !sorted_inputs.is_empty() && !from_rows {
                 // The compaction merge: the accumulator is empty (checked in
                 // `finish_to`) and the inputs are merged term by term.
                 let merge_span = detail_span!(
@@ -4989,6 +5057,9 @@ struct TermEncoding<'a> {
     avgdl: f32,
     params: bm25::Bm25Params,
     n_scored_docs: u32,
+    /// Whether postings are scored ([`ColumnState::scored`]); unscored ones
+    /// all score zero.
+    scored: bool,
     /// Whether a head is gathered for each term, and how deep.
     heads: bool,
     head_depth: usize,
@@ -5047,6 +5118,10 @@ fn encode_term(
     let idf_t = bm25::idf(n_scored_docs as u64, df);
     let score_all = |scratch: &mut TermScratch| {
         scratch.scores.clear();
+        if !enc.scored {
+            scratch.scores.resize(pairs.len(), 0.0);
+            return;
+        }
         scratch.scores.extend(pairs.iter().map(|&(doc, tf)| {
             bm25::score(
                 idf_t,
@@ -5057,16 +5132,22 @@ fn encode_term(
             )
         }));
     };
-    if enc.heads {
-        score_all(scratch);
-        term_head(
-            pairs,
-            &scratch.scores,
-            enc,
-            &mut scratch.head_heap,
-            &mut scratch.head_kept,
-            &mut scratch.head,
-        );
+    match (enc.heads, enc.scored) {
+        (true, true) => {
+            score_all(scratch);
+            term_head(
+                pairs,
+                &scratch.scores,
+                enc,
+                &mut scratch.head_heap,
+                &mut scratch.head_kept,
+                &mut scratch.head,
+            );
+        }
+        // Nothing ranks an unscored column: its terms reach the table's index with their
+        // document count only, which routes a filter to the files that hold them.
+        (true, false) => scratch.head.count_only(pairs.len() as u64, enc),
+        (false, _) => {}
     }
 
     // A df=1 posting inlines into the dictionary entry when the WHOLE
@@ -5122,7 +5203,7 @@ fn encode_term(
         EncodedTerm::Short
     } else {
         profile.encode_pfor += 1;
-        if !enc.heads {
+        if !(enc.heads && enc.scored) {
             score_all(scratch);
         }
         // Reuse `scratch.encoded_blocks` / `scratch.min_dl_per_block`
@@ -7114,6 +7195,7 @@ mod tests {
             avgdl,
             params,
             n_scored_docs: DOCS,
+            scored: true,
             heads: true,
             head_depth: MIN_DEPTH,
         };

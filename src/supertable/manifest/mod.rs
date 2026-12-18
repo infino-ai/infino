@@ -41,11 +41,11 @@ use term_index::{PermanentLoadFailure, TermIndex, TermIndexError};
 
 use crate::{
     superfile::{
-        builder::{BuilderOptions, FtsConfig},
-        fts::tokenize::Tokenizer,
+        builder::{BuilderOptions, FLAGS_COLUMN, FtsConfig},
+        fts::{analysis::chain_tokenizer, tokenize::Tokenizer},
         vector::builder::VectorConfig,
     },
-    supertable::options::builder_options_for,
+    supertable::options::{builder_options_for, keeps_flag_index},
 };
 
 pub mod term_range;
@@ -72,6 +72,7 @@ use arrow_array::*;
 use arrow_schema::{DataType, TimeUnit};
 use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
+use datafusion::scalar::ScalarValue;
 use futures::{
     future,
     future::join_all,
@@ -83,6 +84,7 @@ use futures::{
 /// `SuperfileEntry.scalar_stats` / `SuperfileEntry.fts_summary`).
 pub use list::{FtsSummaryAgg, GlobalVectorIndex, RoutingRef, ScalarStatsAgg};
 use rayon::{ThreadPool, prelude::*};
+use roaring::RoaringBitmap;
 use rustc_hash::FxHashSet;
 /// One column's statistics read in place, from a decoded map or a section
 /// row: the one access path the pruner, the planner and the commit share.
@@ -127,7 +129,7 @@ use crate::{
                 translate_contention, write_manifest, write_object_bytes, write_pointer,
             },
             disk_cache::{KeptWhole, MetadataDiskCache},
-            encoding::SummaryWireMode,
+            encoding::{SummaryWireMode, decode_constant_columns, encode_constant_columns},
             list::{
                 FORMAT_VERSION as LIST_FORMAT_VERSION, Manifest, ManifestPartEntry,
                 PartitionStrategy,
@@ -344,6 +346,11 @@ async fn parts_holding_routed_superfiles(
 ) -> Result<Option<HashSet<PartId>>, TermIndexError> {
     let mut kept: Option<HashSet<PartId>> = None;
     for leaf in leaves {
+        // A part may hold files written without the flag index, which the term index lists
+        // with no flag terms: only each file's own summary can rule them out.
+        if leaf.names_flags() {
+            continue;
+        }
         let Some(routed) = index.route_leaf(leaf, snapshot).await? else {
             continue;
         };
@@ -724,9 +731,47 @@ impl ManifestSnapshot {
     pub(crate) fn field_id(&self, column: &str) -> Option<FieldId> {
         if column == self.superfile_list.options.id_column {
             Some(FieldId::ID_COLUMN)
+        } else if column == FLAGS_COLUMN {
+            Some(FieldId::FLAGS)
         } else {
             self.table_schema().id_of(column)
         }
+    }
+
+    /// The term under which the flag index ([`FLAGS_COLUMN`]) holds the rows
+    /// where `column` is true: its id, for a boolean column. `None` for any
+    /// other column, and for one being converted to boolean: a superfile
+    /// written before the conversion holds its old values, which have no
+    /// flag terms.
+    pub(crate) fn flag_id(&self, column: &str) -> Option<FieldId> {
+        let schema = self.table_schema();
+        let field = schema.field_named(column)?;
+        (field.data_type == DataType::Boolean && field.converting_from.is_none())
+            .then_some(field.id)
+    }
+
+    /// Whether every superfile holds the flag index ([`FLAGS_COLUMN`]), as
+    /// its text summaries record. A file written before the index existed,
+    /// or before the table had a boolean column, holds its flags only in
+    /// their columns: until a rewrite derives the index for it, a flag
+    /// filter is read from the columns by the scan, as it is on a table
+    /// without the index. A lazily loaded view that lacks some files cannot
+    /// vouch for them, so it answers no.
+    pub(crate) fn flag_index_in_every_superfile(&self) -> bool {
+        self.complete_flat_superfiles().is_some_and(|all| {
+            all.iter()
+                .all(|entry| entry.fts_summary.contains_key(&FieldId::FLAGS))
+        })
+    }
+
+    /// Whether this table's superfiles keep the flag index
+    /// ([`FLAGS_COLUMN`]; see [`keeps_flag_index`]).
+    pub(crate) fn keeps_flag_index(&self) -> bool {
+        keeps_flag_index(
+            &self
+                .table_schema()
+                .scalar_schema(&self.superfile_list.options.id_column),
+        )
     }
 
     /// Every live column in declared order, unstamped.
@@ -766,6 +811,14 @@ impl ManifestSnapshot {
     /// The analyzer chain of the full-text column `column`, or `None` when
     /// the column carries no full-text index.
     pub(crate) fn try_fts_tokenizer_for(&self, column: &str) -> Option<Arc<dyn Tokenizer>> {
+        if column == FLAGS_COLUMN {
+            let flags = FtsConfig::flags();
+            return Some(chain_tokenizer(
+                flags.analyzer,
+                flags.stopwords,
+                flags.stemmer,
+            ));
+        }
         self.table_schema().fts_tokenizer_for(column)
     }
 
@@ -3791,10 +3844,7 @@ fn section_entries(
         .enumerate()
         .map(|(row, entry)| {
             Arc::new(SuperfileEntry {
-                scalar_stats: ScalarStats::Section {
-                    section: Arc::clone(&section),
-                    row: row as u32,
-                },
+                scalar_stats: ScalarStats::in_section(Arc::clone(&section), row as u32, &entry),
                 ..(*entry).clone()
             })
         })
@@ -4432,10 +4482,7 @@ fn attach_summaries(
         return Ok(part);
     }
     for (row, entry) in part.superfiles.iter_mut().enumerate() {
-        let stats = ScalarStats::Section {
-            section: Arc::clone(&section),
-            row: row as u32,
-        };
+        let stats = ScalarStats::in_section(Arc::clone(&section), row as u32, entry);
         match Arc::get_mut(entry) {
             Some(entry) => entry.scalar_stats = stats,
             None => {
@@ -4951,9 +4998,15 @@ pub enum ScalarStats {
     /// (see [`summaries`]): what every entry of a persisted user table
     /// holds, so a handle's cost per superfile does not grow with the
     /// column count.
+    ///
+    /// The section holds no row for a column the entry records as constant
+    /// ([`SuperfileEntry::constant_columns`]); `constant` answers for those.
+    /// Built only by [`Self::in_section`], from the entry, so a sectioned
+    /// entry never loses its constant columns.
     Section {
         section: Arc<SummariesSection>,
         row: u32,
+        constant: ConstantOverlay,
     },
     /// A row of a section the loader could not read, or could not match
     /// to its part. Reads see no statistics, as they would of an empty
@@ -4979,15 +5032,365 @@ impl From<HashMap<FieldId, ScalarStatsAgg>> for ScalarStats {
     }
 }
 
+/// A superfile's columns that hold one value in every one of its rows (null
+/// throughout, or one value and no nulls), recorded on its entry
+/// ([`SuperfileEntry::constant_columns`]) in place of a statistics row each.
+/// Such a column's statistics follow from the value and the row count, so a
+/// wide table of mostly-empty or mostly-false columns does not pay a row per
+/// column per superfile for them.
+///
+/// The columns are grouped by value, and each group's statistics are built
+/// once and handed out by reference: a table of thousands of flags holds a
+/// group or two per superfile, not an aggregate per column.
+///
+/// Held as the bytes a part carries, and decoded only when a reader first
+/// asks for a column: a part load reads every entry of the part, and most of
+/// them no statement ever asks.
+///
+/// The columns stay stored in the superfile, with their values: this records
+/// what their statistics say, nothing about the file's layout, so any
+/// Parquet reader still reads every column as before.
+#[derive(Debug)]
+pub struct ConstantColumns {
+    /// The record as a part entry carries it ([`Self::to_bytes`]).
+    bytes: Vec<u8>,
+    /// The superfile's rows, which each group's statistics are built over.
+    n_docs: u64,
+    /// The groups, decoded on first use. None when the bytes do not read
+    /// back: the columns then have no statistics, which every reader takes
+    /// as "cannot tell", so a corrupt record costs its superfile's pruning,
+    /// not the part.
+    groups: OnceLock<Vec<ConstantGroup>>,
+}
+
+impl PartialEq for ConstantColumns {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes && self.n_docs == other.n_docs
+    }
+}
+
+/// The columns of one superfile that hold the same one value.
+#[derive(Debug)]
+struct ConstantGroup {
+    /// The value every row holds; a typed null for columns null throughout.
+    value: ScalarValue,
+    ids: IdSet,
+    /// [`ScalarStatsAgg::constant`] of `value` over the superfile's rows,
+    /// built when one of the group's columns is first asked for: a query
+    /// asks a few columns, and builds only their groups'. None when it
+    /// cannot be built, which leaves the group's columns without statistics.
+    stats: OnceLock<Option<ScalarStatsAgg>>,
+}
+
+impl ConstantGroup {
+    fn stats(&self, n_docs: u64) -> Option<&ScalarStatsAgg> {
+        self.stats
+            .get_or_init(|| ScalarStatsAgg::constant(&self.value, n_docs))
+            .as_ref()
+    }
+}
+
+impl ConstantColumns {
+    /// The constant columns among a new superfile's statistics `stats`, over
+    /// its `n_docs` rows; `None` when it has none. The one place a writer
+    /// decides them, so every writer records the same columns.
+    ///
+    /// A column is recorded only when [`ScalarStatsAgg::constant`] rebuilds
+    /// exactly the statistics computed from the column, so reading them
+    /// back from the record can never answer differently from the row it
+    /// replaces; a column it cannot rebuild keeps its row.
+    pub(crate) fn of_stats(
+        stats: &HashMap<FieldId, ScalarStatsAgg>,
+        n_docs: u64,
+    ) -> Option<Arc<Self>> {
+        // In id order, so the groups and their order, and so the bytes the
+        // entry is written as, are the same however the map iterates.
+        let mut ids: Vec<FieldId> = stats
+            .keys()
+            .copied()
+            .filter(|id| *id != FieldId::ID_COLUMN)
+            .collect();
+        ids.sort_unstable();
+        // (value, the ids holding it, their statistics), in first-seen order.
+        let mut groups: Vec<(ScalarValue, RoaringBitmap, ScalarStatsAgg)> = Vec::new();
+        // Keyed by type too: a value's equality ignores a timestamp's zone, and two columns
+        // of one instant in two zones are not one group.
+        let mut by_value: HashMap<(DataType, ScalarValue), usize> = HashMap::new();
+        for id in ids {
+            let agg = &stats[&id];
+            // A float column keeps its section row even when null throughout: the scan reads float
+            // bounds from the section's bound blocks, which hold no row for a constant column. A
+            // float with values is never constant anyway: it has no exact value table.
+            if agg.min.data_type().is_floating() {
+                continue;
+            }
+            let Some(value) = agg.constant_value(n_docs) else {
+                continue;
+            };
+            let key = (value.data_type(), value);
+            let at = match by_value.get(&key) {
+                Some(at) => *at,
+                None => {
+                    let Some(rebuilt) = ScalarStatsAgg::constant(&key.1, n_docs) else {
+                        continue;
+                    };
+                    groups.push((key.1.clone(), RoaringBitmap::new(), rebuilt));
+                    by_value.insert(key, groups.len() - 1);
+                    groups.len() - 1
+                }
+            };
+            let (_, ids, stats) = &mut groups[at];
+            // Ids come in order, so a group's first id is its lowest: one past the widest
+            // range a reader takes keeps its row rather than make the record unreadable.
+            let in_range = ids.min().is_none_or(|lo| id.0 - lo < MAX_ID_SET_RANGE);
+            if stats == agg && in_range {
+                ids.insert(id.0);
+            }
+        }
+        let groups: Vec<(ScalarValue, RoaringBitmap)> = groups
+            .into_iter()
+            .filter(|(_, ids, _)| !ids.is_empty())
+            .map(|(value, ids, _)| (value, ids))
+            .collect();
+        if groups.is_empty() {
+            return None;
+        }
+        let bytes = encode_constant_columns(
+            groups
+                .iter()
+                .map(|(value, ids)| (value, IdSet::of(ids.clone()).to_bytes())),
+        );
+        Some(Arc::new(Self::from_bytes(bytes, n_docs)))
+    }
+
+    /// The record as a part entry carries it: one Arrow IPC batch of one
+    /// row, each group's value and its encoded ids ([`IdSet::to_bytes`]).
+    pub(crate) fn to_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// [`Self::to_bytes`] of a superfile of `n_docs` rows, read back when
+    /// first used.
+    pub(crate) fn from_bytes(bytes: Vec<u8>, n_docs: u64) -> Self {
+        Self {
+            bytes,
+            n_docs,
+            groups: OnceLock::new(),
+        }
+    }
+
+    /// The groups, decoded once. A record that does not read back has none,
+    /// and says so once.
+    fn groups(&self) -> &[ConstantGroup] {
+        self.groups.get_or_init(|| {
+            decode_groups(&self.bytes).unwrap_or_else(|error| {
+                warn!(%error, "constant columns unreadable: their statistics are left unknown");
+                Vec::new()
+            })
+        })
+    }
+
+    /// Whether `column` is one of the superfile's constant columns.
+    pub fn contains(&self, column: FieldId) -> bool {
+        self.get(column).is_some()
+    }
+
+    /// The statistics of `column` when it is constant. A walk of the groups:
+    /// a superfile has as many as distinct constant values, few for flags.
+    fn get(&self, column: FieldId) -> Option<&ScalarStatsAgg> {
+        self.groups()
+            .iter()
+            .find(|group| group.ids.contains(column.0))
+            .and_then(|group| group.stats(self.n_docs))
+    }
+
+    /// Every constant column with the statistics it reads as.
+    fn columns(&self) -> impl Iterator<Item = (FieldId, &ScalarStatsAgg)> + '_ {
+        self.groups()
+            .iter()
+            .filter_map(|group| Some((group, group.stats(self.n_docs)?)))
+            .flat_map(|(group, stats)| group.ids.iter().map(move |id| (FieldId(id), stats)))
+    }
+}
+
+/// [`ConstantColumns::to_bytes`] decoded: each group's value and ids, with
+/// its statistics left to build when first asked.
+fn decode_groups(bytes: &[u8]) -> Result<Vec<ConstantGroup>, String> {
+    decode_constant_columns(bytes)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(value, ids)| {
+            Ok(ConstantGroup {
+                value,
+                ids: IdSet::from_bytes(&ids)?,
+                stats: OnceLock::new(),
+            })
+        })
+        .collect()
+}
+
+/// Bytes of an [`IdSet`]'s header: the complement flag and the range's two
+/// ends.
+const ID_SET_HEADER_BYTES: usize = 1 + 2 * size_of::<u32>();
+
+/// The widest id range an [`IdSet`] read back may span: far past any table's
+/// column count, so only corrupt bytes reach it, which would otherwise have a
+/// complement list billions of ids.
+const MAX_ID_SET_RANGE: u32 = 1 << 24;
+
+/// A set of column ids kept as whichever is smaller: the ids, or the ids of
+/// their range that are not in the set. A roaring bitmap costs two bytes an
+/// id up to a few thousand ids; on a wide table the columns false throughout
+/// a file are most of its flags, so their complement in the range is the
+/// handful that are not, a fraction of the size, held and written.
+#[derive(Debug, PartialEq)]
+struct IdSet {
+    /// The smallest and largest id of the set.
+    lo: u32,
+    hi: u32,
+    /// Whether `bits` holds the ids of `lo..=hi` outside the set, rather
+    /// than the set.
+    complement: bool,
+    bits: RoaringBitmap,
+}
+
+impl IdSet {
+    /// `ids` in the smaller of its two forms. `ids` is not empty.
+    fn of(ids: RoaringBitmap) -> Self {
+        let (lo, hi) = (ids.min().unwrap_or(0), ids.max().unwrap_or(0));
+        let mut outside = RoaringBitmap::new();
+        outside.insert_range(lo..=hi);
+        outside -= &ids;
+        let complement = outside.serialized_size() < ids.serialized_size();
+        Self {
+            lo,
+            hi,
+            complement,
+            bits: if complement { outside } else { ids },
+        }
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        match self.complement {
+            true => (self.lo..=self.hi).contains(&id) && !self.bits.contains(id),
+            false => self.bits.contains(id),
+        }
+    }
+
+    /// The ids of the set, ascending.
+    fn iter(&self) -> Box<dyn Iterator<Item = u32> + '_> {
+        match self.complement {
+            true => Box::new((self.lo..=self.hi).filter(|id| !self.bits.contains(*id))),
+            false => Box::new(self.bits.iter()),
+        }
+    }
+
+    /// The flag, the range's ends (little-endian), then the bitmap.
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(ID_SET_HEADER_BYTES + self.bits.serialized_size());
+        bytes.push(u8::from(self.complement));
+        bytes.extend_from_slice(&self.lo.to_le_bytes());
+        bytes.extend_from_slice(&self.hi.to_le_bytes());
+        self.bits
+            .serialize_into(&mut bytes)
+            .expect("serializing a bitmap into a Vec cannot fail");
+        bytes
+    }
+
+    /// [`Self::to_bytes`] read back.
+    fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let invalid = |what: &str| format!("constant column ids: {what}");
+        if bytes.len() < ID_SET_HEADER_BYTES {
+            return Err(invalid("truncated header"));
+        }
+        let complement = match bytes[0] {
+            0 => false,
+            1 => true,
+            other => return Err(invalid(&format!("form {other}"))),
+        };
+        let end = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let (lo, hi) = (end(1), end(1 + size_of::<u32>()));
+        if lo > hi {
+            return Err(invalid("inverted range"));
+        }
+        if hi - lo >= MAX_ID_SET_RANGE {
+            return Err(invalid("range past any table's columns"));
+        }
+        let bits = RoaringBitmap::deserialize_from(&bytes[ID_SET_HEADER_BYTES..])
+            .map_err(|e| invalid(&e.to_string()))?;
+        Ok(Self {
+            lo,
+            hi,
+            complement,
+            bits,
+        })
+    }
+}
+
+/// The constant columns a sectioned entry answers for beside its section
+/// row (see [`ScalarStats::Section`]). Made only from the entry it belongs
+/// to ([`ScalarStats::in_section`]).
+#[derive(Debug, Clone)]
+pub struct ConstantOverlay(Option<Arc<ConstantColumns>>);
+
+impl ConstantOverlay {
+    /// The statistics of `column` when it is constant.
+    fn get(&self, column: FieldId) -> Option<&ScalarStatsAgg> {
+        self.0.as_deref().and_then(|constant| constant.get(column))
+    }
+
+    /// `section_columns`, the columns the section row holds, followed by
+    /// the constant ones, each wrapped by `wrap`: the one place the overlay
+    /// joins a row's columns.
+    fn chain<'a, T: 'a>(
+        &'a self,
+        section_columns: impl IntoIterator<Item = (FieldId, T)> + 'a,
+        wrap: impl Fn(&'a ScalarStatsAgg) -> T + 'a,
+    ) -> impl Iterator<Item = (FieldId, T)> + 'a {
+        section_columns.into_iter().chain(
+            self.0
+                .iter()
+                .flat_map(|constant| constant.columns())
+                .map(move |(column, stats)| (column, wrap(stats))),
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
 impl ScalarStats {
+    /// `entry`'s statistics read from row `row` of `section`, its constant
+    /// columns, which the section holds no row for, answered from the entry
+    /// ([`SuperfileEntry::constant_columns`]).
+    pub(crate) fn in_section(
+        section: Arc<SummariesSection>,
+        row: u32,
+        entry: &SuperfileEntry,
+    ) -> Self {
+        Self::Section {
+            section,
+            row,
+            constant: ConstantOverlay(entry.constant_columns.clone()),
+        }
+    }
+
     /// The statistics of `column`, read in place, or `None` when the
     /// superfile carries none for it: the pruner then keeps the superfile.
     pub fn column(&self, column: FieldId) -> Option<ColumnStats<'_>> {
         match self {
             Self::Inline(map) => map.get(&column).map(ColumnStats::Inline),
-            Self::Section { section, row } => {
-                section.column(*row, column).map(ColumnStats::Section)
-            }
+            Self::Section {
+                section,
+                row,
+                constant,
+            } => match constant.get(column) {
+                Some(stats) => Some(ColumnStats::Inline(stats)),
+                None => section.column(*row, column).map(ColumnStats::Section),
+            },
             Self::Unavailable => None,
         }
     }
@@ -5006,12 +5409,36 @@ impl ScalarStats {
                 .iter()
                 .map(|(column, agg)| (*column, ColumnStats::Inline(agg)))
                 .collect(),
-            Self::Section { section, row } => section
+            Self::Section {
+                section,
+                row,
+                constant,
+            } => constant
+                .chain(
+                    section
+                        .row_columns(*row)
+                        .into_iter()
+                        .map(|(column, found)| (column, ColumnStats::Section(found))),
+                    ColumnStats::Inline,
+                )
+                .collect(),
+            Self::Unavailable => Vec::new(),
+        }
+    }
+
+    /// The columns whose statistics are kept as they are, each read in
+    /// place: every column of a decoded map, and of a section row only the
+    /// row's own columns, not the constant ones the entry answers for. What
+    /// a commit writes into a new section, which keeps no row for a
+    /// constant column either, so it need not list them to skip them.
+    pub(crate) fn kept_columns(&self) -> Vec<(FieldId, ColumnStats<'_>)> {
+        match self {
+            Self::Section { section, row, .. } => section
                 .row_columns(*row)
                 .into_iter()
                 .map(|(column, found)| (column, ColumnStats::Section(found)))
                 .collect(),
-            Self::Unavailable => Vec::new(),
+            Self::Inline(_) | Self::Unavailable => self.columns(),
         }
     }
 
@@ -5020,7 +5447,15 @@ impl ScalarStats {
     pub fn map(&self) -> Cow<'_, HashMap<FieldId, ScalarStatsAgg>> {
         match self {
             Self::Inline(map) => Cow::Borrowed(map),
-            Self::Section { section, row } => Cow::Owned(section.row_map(*row)),
+            Self::Section {
+                section,
+                row,
+                constant,
+            } => Cow::Owned(
+                constant
+                    .chain(section.row_map(*row), ScalarStatsAgg::clone)
+                    .collect(),
+            ),
             Self::Unavailable => Cow::Owned(HashMap::new()),
         }
     }
@@ -5030,10 +5465,18 @@ impl ScalarStats {
     /// [`ScalarStatsAgg::detached`]).
     pub(crate) fn detached_map(&self) -> HashMap<FieldId, ScalarStatsAgg> {
         match self {
-            Self::Section { section, row } => section
-                .row_map(*row)
-                .into_iter()
-                .map(|(column, stats)| (column, stats.detached()))
+            Self::Section {
+                section,
+                row,
+                constant,
+            } => constant
+                .chain(
+                    section
+                        .row_map(*row)
+                        .into_iter()
+                        .map(|(column, stats)| (column, stats.detached())),
+                    ScalarStatsAgg::clone,
+                )
                 .collect(),
             Self::Inline(_) | Self::Unavailable => self.map().into_owned(),
         }
@@ -5043,7 +5486,11 @@ impl ScalarStats {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Inline(map) => map.is_empty(),
-            Self::Section { section, row } => !section.row_has_statistics(*row),
+            Self::Section {
+                section,
+                row,
+                constant,
+            } => constant.is_empty() && !section.row_has_statistics(*row),
             Self::Unavailable => true,
         }
     }
@@ -5563,6 +6010,14 @@ pub struct SuperfileEntry {
     /// written before the field existed; such a file holds the creation
     /// schema's columns under their creation names.
     pub physical_schema: Option<Arc<PhysicalSchema>>,
+    /// The file's columns that hold one value in every row (null
+    /// throughout, or one value and no nulls), recorded in place of a
+    /// statistics row each ([`ConstantColumns`]). The columns stay stored
+    /// in the file and listed in `physical_schema`; only their statistics
+    /// are kept this way. `None` when there are none, and on every entry
+    /// written before the field existed, whose statistics hold such columns
+    /// like any other.
+    pub constant_columns: Option<Arc<ConstantColumns>>,
     /// Row count.
     pub n_docs: u64,
     /// id-column min and max (the supertable-injected
@@ -6223,6 +6678,28 @@ pub(crate) fn column_sum(cols: &[ArrayRef]) -> Option<ArrayRef> {
         DataType::UInt64 => unsigned!(UInt64Array),
         DataType::Float32 => float!(Float32Array),
         DataType::Float64 => float!(Float64Array),
+        _ => None,
+    }
+}
+
+/// A length-1 sum array (see [`column_sum`]) times `by`: the sum of a
+/// column that holds one value `by` times. `None` past the sum's type, as
+/// [`column_sum`] gives for a total it cannot hold. A float product need not
+/// equal the sum of the same values added one at a time, which is why a
+/// constant column's statistics are checked against the column's own before
+/// they are relied on ([`ConstantColumns::of_stats`]).
+pub(crate) fn scale_sum(sum: &ArrayRef, by: u64) -> Option<ArrayRef> {
+    match sum.data_type() {
+        DataType::Int64 => {
+            let v = sum.as_any().downcast_ref::<Int64Array>()?.value(0);
+            let total = i64::try_from(i128::from(v).checked_mul(i128::from(by))?).ok()?;
+            Some(Arc::new(Int64Array::from(vec![total])) as ArrayRef)
+        }
+        DataType::UInt64 => {
+            let v = sum.as_any().downcast_ref::<UInt64Array>()?.value(0);
+            let total = u64::try_from(u128::from(v).checked_mul(u128::from(by))?).ok()?;
+            Some(Arc::new(UInt64Array::from(vec![total])) as ArrayRef)
+        }
         _ => None,
     }
 }
@@ -7747,6 +8224,7 @@ mod tests {
     fn superfile_entry_storage_path_carries_the_stem() {
         let uri = SuperfileUri::new_v4();
         let unnamed = SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -7973,6 +8451,7 @@ mod tests {
 
     fn seg_entry(uuid: Uuid, n_docs: u64) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -9461,6 +9940,7 @@ mod tests {
     /// destined for `update()`, which derives and stamps the key itself.
     fn make_entry(docs: u64, pk: Vec<u8>, hint: Option<u32>) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -11568,6 +12048,91 @@ mod tests {
             })
             .collect();
         sectioned_through(cache, &plain).await
+    }
+
+    /// A record of constants of each type a column takes reads back, after its bytes, as the
+    /// statistics the columns were built with, in a timezone, a decimal scale, a wide string
+    /// and an unsigned integer as much as a flag.
+    #[test]
+    fn constant_columns_of_every_type_read_back_as_written() {
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(BooleanArray::from(vec![false; 3])),
+            Arc::new(Int64Array::from(vec![-4; 3])),
+            Arc::new(UInt64Array::from(vec![9; 3])),
+            Arc::new(StringArray::from(vec!["eu"; 3])),
+            Arc::new(LargeStringArray::from(vec!["us"; 3])),
+            Arc::new(
+                Decimal128Array::from(vec![1234; 3])
+                    .with_precision_and_scale(10, 2)
+                    .expect("decimal"),
+            ),
+            Arc::new(TimestampMicrosecondArray::from(vec![7; 3]).with_timezone("+05:30")),
+            Arc::new(Int64Array::from(vec![None::<i64>; 3])),
+            Arc::new(TimestampMicrosecondArray::from(vec![None; 3]).with_timezone("+05:30")),
+            Arc::new(TimestampMicrosecondArray::from(vec![None; 3]).with_timezone("UTC")),
+        ];
+        let stats: HashMap<FieldId, ScalarStatsAgg> = columns
+            .iter()
+            .enumerate()
+            .map(|(at, column)| {
+                let stats = ScalarStatsAgg::from_column(column).expect("statistics");
+                (FieldId(at as u32 + 1), stats)
+            })
+            .collect();
+        let written = ConstantColumns::of_stats(&stats, 3).expect("constants");
+        let read = ConstantColumns::from_bytes(written.to_bytes().to_vec(), 3);
+        for (id, want) in &stats {
+            let got = read.get(*id);
+            if got.is_none() {
+                // Only what the record could rebuild exactly is in it.
+                assert!(!written.contains(*id), "{id:?}");
+                continue;
+            }
+            assert_eq!(got, Some(want), "{id:?}");
+        }
+        assert!(read.contains(FieldId(1)) && read.contains(FieldId(4)));
+        // One null in two zones is two groups: equal as values, not as statistics.
+        assert!(read.contains(FieldId(9)) && read.contains(FieldId(10)));
+    }
+
+    /// A record that does not read back leaves its columns without statistics, which readers
+    /// take as "cannot tell", rather than fail the part that carries it.
+    #[test]
+    fn an_unreadable_constant_record_reads_as_no_constants() {
+        let flag = FieldId(1);
+        let stats = HashMap::from([(
+            flag,
+            ScalarStatsAgg::from_column(
+                &(Arc::new(BooleanArray::from(vec![false; 2])) as ArrayRef),
+            )
+            .expect("statistics"),
+        )]);
+        let good = ConstantColumns::of_stats(&stats, 2).expect("constants");
+        assert!(good.contains(flag));
+        let mut bytes = good.to_bytes().to_vec();
+        let last = bytes.len() - 1;
+        bytes.truncate(last);
+        let bad = ConstantColumns::from_bytes(bytes, 2);
+        assert!(!bad.contains(flag));
+        assert_eq!(bad.columns().count(), 0);
+        assert!(
+            ConstantColumns::from_bytes(b"not a record".to_vec(), 2)
+                .groups()
+                .is_empty()
+        );
+    }
+
+    /// A float column one value or null throughout a superfile is never recorded constant: its
+    /// statistics keep their section row, which the scan's footer derive reads its bounds from.
+    #[test]
+    fn a_constant_float_is_not_recorded() {
+        let price = fid("price");
+        let prices: ArrayRef = Arc::new(Float64Array::from(vec![7.0, 7.0]));
+        let stats = ScalarStatsAgg::from_column(&prices).expect("float statistics");
+        assert_eq!(stats.constant_value(2), None);
+        assert!(ConstantColumns::of_stats(&HashMap::from([(price, stats)]), 2).is_none());
+        let null = ScalarStatsAgg::constant(&ScalarValue::Float64(None), 2).expect("null float");
+        assert!(ConstantColumns::of_stats(&HashMap::from([(price, null)]), 2).is_none());
     }
 
     /// Past the group line, a walk whose entries ask for one column, then another, then the first
@@ -14887,6 +15452,7 @@ mod tests {
     async fn decode_part_off_thread_roundtrips_and_rejects_garbage() {
         let id = Uuid::new_v4();
         let seg = Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -15612,5 +16178,53 @@ mod tests {
             !successor_ids.contains(&other.superfile_id),
             "the winner's removal stands"
         );
+    }
+
+    /// Ids a superfile's constant groups take: a lone id, a sparse handful spanning roaring
+    /// containers, and a short run with holes.
+    const ID_SET_SHAPES: &[&[u32]] = &[&[7], &[3, 900, 70_000], &[1, 2, 4, 5, 6, 8, 9, 10]];
+
+    /// A set of ids reads back as the same ids in either form, keeps the smaller one, and
+    /// bytes that are not a set are refused rather than read as one.
+    #[test]
+    fn id_sets_round_trip_in_their_smaller_form() {
+        let dense: Vec<u32> = (100..7_000).filter(|id| id % 97 != 0).collect();
+        let full: Vec<u32> = (0..70_000).collect();
+        let shapes = ID_SET_SHAPES
+            .iter()
+            .map(|ids| ids.to_vec())
+            .chain([dense.clone(), full]);
+        for ids in shapes {
+            let bitmap: RoaringBitmap = ids.iter().copied().collect();
+            let plain_bytes = bitmap.serialized_size();
+            let set = IdSet::of(bitmap);
+            assert!(set.bits.serialized_size() <= plain_bytes, "{ids:?}");
+            let read = IdSet::from_bytes(&set.to_bytes()).expect("read back");
+            assert_eq!(read, set);
+            assert_eq!(read.iter().collect::<Vec<_>>(), ids);
+            let (lo, hi) = (ids[0], ids[ids.len() - 1]);
+            for id in lo.saturating_sub(2)..=hi + 2 {
+                assert_eq!(read.contains(id), ids.binary_search(&id).is_ok(), "{id}");
+            }
+        }
+        assert!(IdSet::of(dense.iter().copied().collect()).complement);
+        assert!(!IdSet::of([3, 900, 70_000].into_iter().collect()).complement);
+        let good = IdSet::of([1, 5].into_iter().collect()).to_bytes();
+        let mut bad_form = good.clone();
+        bad_form[0] = 2;
+        let mut inverted = good.clone();
+        inverted[1..1 + size_of::<u32>()].copy_from_slice(&9u32.to_le_bytes());
+        let mut too_wide = IdSet::of([0, 1].into_iter().collect()).to_bytes();
+        too_wide[1 + size_of::<u32>()..ID_SET_HEADER_BYTES]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        for bytes in [
+            &good[..3],
+            &bad_form[..],
+            &inverted[..],
+            &too_wide[..],
+            &good[..good.len() - 1],
+        ] {
+            assert!(IdSet::from_bytes(bytes).is_err(), "{bytes:?}");
+        }
     }
 }
