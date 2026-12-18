@@ -182,7 +182,7 @@ use crate::{
     supertable::{
         CommitError as SupertableCommitError, ManifestLoadError,
         build::{fanout_shards, fanout_shards_metered, fanout_within_memory},
-        error::{BuildError, ManifestError},
+        error::{BuildError, ManifestError, QueryError},
         handle::{
             GLOBAL_VECTOR_KMEANS_ITERS, GLOBAL_VECTOR_KMEANS_SEED, Supertable, SupertableInner,
             hidden_vector_cell_count, user_vector_cell_count,
@@ -14178,11 +14178,45 @@ pub(in crate::supertable) async fn publish_resident_index(
     }
 }
 
+/// Run a resident index build, and once more if a read under it failed.
+///
+/// A drain publishes no index when its build fails, and queries serve ivf until a later drain
+/// builds one, so a read that fails once (a storage error past the provider's own retries, a
+/// short range) would otherwise cost the table its index for a whole drain interval. A second
+/// attempt reads every file again. Only a failed read is retried: an error the engine raises
+/// against its own invariants (a short row count, a codec misuse), a budget refusal, refused
+/// credentials or a format this engine does not read fail the same way on every attempt.
+async fn assemble_retrying_a_failed_read<F, Fut>(
+    what: &str,
+    assemble: F,
+) -> Result<IndexOutcome<Vec<u8>>, QueryError>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<IndexOutcome<Vec<u8>>, QueryError>>,
+{
+    match assemble().await {
+        Err(error) if is_failed_read(&error) => {
+            warn!("{what}: a read failed ({error}); building once more");
+            assemble().await
+        }
+        outcome => outcome,
+    }
+}
+
+/// Whether `error` is a superfile read that failed: the classes a storage error or bytes that
+/// came back wrong reach a query as (see `From<ReadError> for QueryError`). Bytes that do not
+/// parse land in the same class, since the read error is a message by then; retrying one costs
+/// a build and fails again.
+fn is_failed_read(error: &QueryError) -> bool {
+    matches!(error, QueryError::Store(_) | QueryError::Parquet(_))
+}
+
 /// Build and publish the persisted `hnsw` graph blob for a settled
 /// generation, returning its manifest ref (`None` when nothing is
-/// persisted). Best-effort: any read/build/publish problem logs and
-/// returns `None` so the drain stamp is never blocked and the query falls
-/// back to the lazy build or scan path.
+/// persisted). Best-effort: a full build whose read fails is run once more
+/// ([`assemble_retrying_a_failed_read`]); any read/build/publish problem left
+/// logs and returns `None` so the drain stamp is never blocked and the query
+/// falls back to the lazy build or scan path.
 ///
 /// When the prior generation already persisted a graph and this settle only
 /// **appended** rows, the delta is inserted into a copy of that graph
@@ -14234,21 +14268,22 @@ async fn build_flat_index_ref(
         .max()
         .unwrap_or(0);
     let t0 = std::time::Instant::now();
-    let data_bundle =
-        match crate::supertable::query::vector::assemble_flat_sections(manifest, &column, &None)
-            .await
-        {
-            // A decline carries its reason; `or_warn` is the single place that
-            // reports one, so no path can fall back quietly by forgetting to.
-            Ok(outcome) => match outcome.or_warn("flat build") {
-                Some(bundle) => bundle,
-                None => return None,
-            },
-            Err(error) => {
-                tracing::warn!("flat build: assemble failed: {error}");
-                return None;
-            }
-        };
+    let data_bundle = match assemble_retrying_a_failed_read("flat build", || {
+        crate::supertable::query::vector::assemble_flat_sections(manifest, &column, &None)
+    })
+    .await
+    {
+        // A decline carries its reason; `or_warn` is the single place that
+        // reports one, so no path can fall back quietly by forgetting to.
+        Ok(outcome) => match outcome.or_warn("flat build") {
+            Some(bundle) => bundle,
+            None => return None,
+        },
+        Err(error) => {
+            tracing::warn!("flat build: assemble failed: {error}");
+            return None;
+        }
+    };
     tracing::debug!(
         data_bundle_mib = data_bundle.len() / (1024 * 1024),
         wall_s = t0.elapsed().as_secs_f64(),
@@ -14356,21 +14391,22 @@ async fn build_hnsw_graph_ref(
     }
 
     // Full rebuild.
-    let data_bundle =
-        match crate::supertable::query::vector::assemble_hnsw_sections(manifest, &column, &None)
-            .await
-        {
-            // A decline carries its reason; `or_warn` is the single place that
-            // reports one, so no path can fall back quietly by forgetting to.
-            Ok(outcome) => match outcome.or_warn("hnsw build") {
-                Some(bundle) => bundle,
-                None => return None,
-            },
-            Err(error) => {
-                tracing::warn!("hnsw build: assemble failed: {error}");
-                return None;
-            }
-        };
+    let data_bundle = match assemble_retrying_a_failed_read("hnsw build", || {
+        crate::supertable::query::vector::assemble_hnsw_sections(manifest, &column, &None)
+    })
+    .await
+    {
+        // A decline carries its reason; `or_warn` is the single place that
+        // reports one, so no path can fall back quietly by forgetting to.
+        Ok(outcome) => match outcome.or_warn("hnsw build") {
+            Some(bundle) => bundle,
+            None => return None,
+        },
+        Err(error) => {
+            tracing::warn!("hnsw build: assemble failed: {error}");
+            return None;
+        }
+    };
     tracing::debug!(
         total_docs,
         data_bundle_mib = data_bundle.len() / (1024 * 1024),
@@ -17541,7 +17577,9 @@ mod tests {
     /// the storage error, so the drain publishes no index and queries serve
     /// ivf, instead of an index that leaves the unread file's rows out while
     /// claiming the whole table. Covers the graph's full build, the flat
-    /// build, and the graph's incremental extend over a second drain.
+    /// build, and the graph's incremental extend over a second drain. The
+    /// drain's build runs once more after a failed read, so a read that fails
+    /// once still publishes the index, and one that keeps failing does not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_read_during_a_resident_index_build_fails_the_build() {
         let directory = TempDir::new().expect("tempdir");
@@ -17579,9 +17617,9 @@ mod tests {
                 (table, reader)
             }
         };
-        // Opens every drained file, then fails each range read of `victim`: the
-        // open is done, so only the index's row read meets the fault.
-        let fail_rows_of = |reader: &SupertableReader, victim: Uuid| {
+        // Opens every drained file, then fails the next `times` range reads of
+        // `victim`: the open is done, so only the index's row read meets the fault.
+        let fail_rows_of = |reader: &SupertableReader, victim: Uuid, times: usize| {
             let faults = Arc::clone(&faults);
             let manifest = reader.manifest().clone();
             async move {
@@ -17602,11 +17640,16 @@ mod tests {
                 }
                 faults.clear();
                 let victim_path = victim_path.expect("the victim is a drained file");
-                faults.fail(FaultOp::GetRange, &victim_path, usize::MAX);
+                faults.fail(FaultOp::GetRange, &victim_path, times);
             }
         };
-        let names_the_fault = |error: QueryError, build: &str| {
-            assert!(faults.fired() > 0, "{build}: the injected read never ran");
+        // `fired_before` is the fault count taken just before the build: the count only grows,
+        // so a fault that fired for an earlier build cannot stand in for this one's.
+        let names_the_fault = |error: QueryError, fired_before: usize, build: &str| {
+            assert!(
+                faults.fired() > fired_before,
+                "{build}: the injected read never ran"
+            );
             let error = error.to_string();
             assert!(
                 error.contains("materialize rows"),
@@ -17620,26 +17663,34 @@ mod tests {
 
         let (table, first) = drain_and_reopen(table).await;
         let victim = first.manifest().get_all_superfiles()[0].superfile_id;
-        fail_rows_of(&first, victim).await;
+        fail_rows_of(&first, victim, usize::MAX).await;
+        let fired_before = faults.fired();
         let error = assemble_hnsw_sections(first.manifest(), "emb", &None)
             .await
             .err()
             .expect("a graph is built past a failed read");
-        names_the_fault(error, "graph");
+        names_the_fault(error, fired_before, "graph");
+        let fired_before = faults.fired();
         assert!(
             build_hnsw_graph_ref(storage.as_ref(), first.manifest())
                 .await
                 .is_none(),
             "a graph whose build failed is published"
         );
-        fail_rows_of(&first, victim).await;
+        assert!(
+            faults.fired() >= fired_before + 2,
+            "the drain's graph build runs once more after a failed read"
+        );
+        fail_rows_of(&first, victim, usize::MAX).await;
+        let fired_before = faults.fired();
         let error = assemble_flat_sections(first.manifest(), "emb", &None)
             .await
             .err()
             .expect("a flat index is built past a failed read");
-        names_the_fault(error, "flat");
+        names_the_fault(error, fired_before, "flat");
         // A table past the probe cap gathers its full plane separately; the same read fails it.
-        fail_rows_of(&first, victim).await;
+        fail_rows_of(&first, victim, usize::MAX).await;
+        let fired_before = faults.fired();
         let error = collect_hnsw_plane(
             first.manifest(),
             "emb",
@@ -17650,12 +17701,33 @@ mod tests {
         .await
         .err()
         .expect("a full plane is gathered past a failed read");
-        names_the_fault(error, "plane");
+        names_the_fault(error, fired_before, "plane");
 
-        faults.clear();
+        // A read that fails once: the second attempt reads it, and the index publishes.
+        fail_rows_of(&first, victim, 1).await;
+        let fired_before = faults.fired();
+        assert!(
+            build_flat_index_ref(storage.as_ref(), first.manifest())
+                .await
+                .is_some(),
+            "a flat build whose read failed once publishes no index"
+        );
+        assert_eq!(
+            faults.fired(),
+            fired_before + 1,
+            "flat: the one-time fault fired"
+        );
+        fail_rows_of(&first, victim, 1).await;
+        let fired_before = faults.fired();
         let graph_ref = build_hnsw_graph_ref(storage.as_ref(), first.manifest())
             .await
-            .expect("the graph builds once reads succeed");
+            .expect("a graph build whose read failed once publishes no index");
+        assert_eq!(
+            faults.fired(),
+            fired_before + 1,
+            "graph: the one-time fault fired"
+        );
+        faults.clear();
         let sections = slow_vector_state::hydrate_resident_index(
             storage.as_ref(),
             &graph_ref,
@@ -17678,7 +17750,8 @@ mod tests {
             .map(|e| e.superfile_id)
             .find(|&id| id != victim)
             .expect("the second drain adds a file");
-        fail_rows_of(&second, added).await;
+        fail_rows_of(&second, added, usize::MAX).await;
+        let fired_before = faults.fired();
         let error = assemble_hnsw_incremental(
             second.manifest(),
             "emb",
@@ -17689,7 +17762,7 @@ mod tests {
         .await
         .err()
         .expect("a graph is extended past a failed read");
-        names_the_fault(error, "extend");
+        names_the_fault(error, fired_before, "extend");
     }
 
     /// Vectors in each append of the failed-row-read test, and appends: each drain writes a
