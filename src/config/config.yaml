@@ -470,8 +470,9 @@ vector:
 
   # User superfiles the hidden-index drain materializes per batch
   # before publishing that batch's cell superfiles (bounds drain RAM
-  # to O(batch)). -1 = unbounded (one merge, O(corpus) RAM);
-  # 0 = skip the drain entirely.
+  # to O(batch)). A batch also closes at the rows a share of the
+  # process's free memory holds. -1 = no superfile count (batches
+  # bound by memory alone); 0 = skip the drain entirely.
   drain_batch_superfiles: 64
 
   # Target storage amplification for boundary-only replication (shared
