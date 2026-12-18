@@ -2620,7 +2620,9 @@ impl SupertableProvider {
                     vec![every_live_row_doubtful(reader, tombstones); needles.len()],
                     MatchWork::default(),
                 ),
-                // The text check streams, so a budget too small for the walk still answers.
+                // A `lower(col) LIKE` was a streamed text check before the index answered it,
+                // and never refused for memory, so over budget it is that check again. An
+                // `ILIKE` keeps the refusal its exact path has always had.
                 Err(ReadError::Fts(e))
                     if kind == LeafKind::LowerContains && e.over_budget().is_some() =>
                 {
