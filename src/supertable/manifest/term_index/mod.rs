@@ -3418,8 +3418,9 @@ fn term_leaf<'a>(
 }
 
 /// `sets` joined under `mode`: their union for `Or`, their intersection
-/// for `And`. Empty when there are no sets. The sets hold ordinals of one
-/// column: a superfile listed twice posts all its terms there at each listing.
+/// for `And`. Empty when there are no sets. A superfile listed twice may post
+/// a term at one listing only, so an `And` of ordinals can miss it: only an
+/// estimate takes one; pruning intersects ids ([`TermIndex::holders`]).
 fn combine<'a>(
     sets: impl IntoIterator<Item = &'a FxHashSet<u32>>,
     mode: BoolMode,
@@ -3661,7 +3662,7 @@ impl TermIndex {
                                     sets.get(&column.term_key(term))
                                         .expect("every branch term was looked up")
                                 });
-                                Some(self.superfile_ids(combine(found, mode)))
+                                Some(self.holders(found, mode))
                             }
                             None => Box::pin(self.route_leaf(leaf, snapshot)).await?,
                         };
@@ -3700,7 +3701,38 @@ impl TermIndex {
         mode: BoolMode,
     ) -> Result<HashSet<Uuid>, TermIndexError> {
         let sets = self.term_sets(column, terms).await?;
-        Ok(self.superfile_ids(combine(&sets, mode)))
+        Ok(self.holders(&sets, mode))
+    }
+
+    /// The superfiles `sets` of ordinals allow under `mode`. An `And` intersects
+    /// superfile ids, not ordinals, as a superfile listed twice may post a term
+    /// at only one of its listings.
+    fn holders<'a>(
+        &self,
+        sets: impl IntoIterator<Item = &'a FxHashSet<u32>>,
+        mode: BoolMode,
+    ) -> HashSet<Uuid> {
+        match mode {
+            BoolMode::Or => self.superfile_ids(combine(sets, mode)),
+            BoolMode::And => {
+                let mut sets: Vec<_> = sets.into_iter().collect();
+                // An intersection is no larger than its smallest set.
+                sets.sort_unstable_by_key(|set| set.len());
+                let mut sets = sets.into_iter();
+                let mut out = sets
+                    .next()
+                    .map(|set| self.superfile_ids(set.clone()))
+                    .unwrap_or_default();
+                for set in sets {
+                    if out.is_empty() {
+                        break;
+                    }
+                    let ids = self.superfile_ids(set.clone());
+                    out.retain(|id| ids.contains(id));
+                }
+                out
+            }
+        }
     }
 
     /// The superfiles `ordinals` name. Those that no longer resolve are
@@ -6721,6 +6753,50 @@ mod tests {
             (got - expected).abs() <= expected * 1e-5,
             "ceiling {got}, expected {expected}"
         );
+    }
+
+    #[test]
+    fn a_superfile_listed_twice_holds_terms_posted_at_different_listings() {
+        let (_dir, storage, st) = fresh_table();
+        commit_layer(&st, 0);
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let reader = st.reader().expect("reader");
+        let e = Arc::clone(&reader.manifest().get_all_superfiles()[0]);
+        let (fox, quick) = (title_id().term_key("fox"), title_id().term_key("quick"));
+        let slice = format::encode_legacy_slice(&[
+            (fox.clone(), vec![(0, 1, 1.0, Location::None)]),
+            (quick.clone(), vec![(1, 1, 1.0, Location::None)]),
+        ]);
+        let hash = ContentHash::of(&slice);
+        rt.block_on(put_content_addressed(
+            storage.as_ref(),
+            "slice",
+            slice.clone(),
+        ))
+        .expect("slice stored");
+        let root = Root {
+            superfiles: vec![e.superfile_id, e.superfile_id],
+            id_mins: vec![e.id_min, e.id_min],
+            layers: vec![Layer {
+                base: 0,
+                ordinals: None,
+                slices: vec![format::SliceRef {
+                    first_key: fox,
+                    last_key: quick,
+                    content_hash: hash,
+                    tier: None,
+                    len: 0,
+                    index_end: 0,
+                }],
+            }],
+        };
+        let root = Root::decode(&format::encode_legacy_root(&root, &[slice.len() as u64]))
+            .expect("a legacy root decodes");
+        let index = TermIndex::new(root, String::new(), Arc::clone(&storage), None);
+        let held = rt
+            .block_on(index.route(title_id(), &["quick", "fox"], BoolMode::And))
+            .expect("routed");
+        assert!(held.contains(&e.superfile_id), "both terms are in the file");
     }
 
     #[test]
