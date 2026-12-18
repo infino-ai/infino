@@ -10816,12 +10816,39 @@ mod tests {
     /// their rows, and leaves the text index as it was: the filters read the same rows before
     /// and after, and a second run finds nothing to do. Before it, the file without the index
     /// leaves a flag a row filter, read from its column; after it, the index answers the flag.
+    /// On a table with a text index the repair carries the text; on one without, the old file
+    /// has no full-text blob at all, and the repair writes one that holds just the flag index.
     #[test]
     fn reindex_derives_the_flag_index_a_file_lacks() {
+        let with_text = [
+            FlagExpr::Bare(0),
+            FlagExpr::And(Box::new(FlagExpr::Red), Box::new(FlagExpr::Bare(1))),
+            FlagExpr::And(
+                Box::new(FlagExpr::Red),
+                Box::new(FlagExpr::Not(Box::new(FlagExpr::Bare(2)))),
+            ),
+            FlagExpr::Or(Box::new(FlagExpr::Bare(1)), Box::new(FlagExpr::IsFalse(2))),
+        ];
+        let flags_only = [
+            FlagExpr::Bare(0),
+            FlagExpr::And(Box::new(FlagExpr::Bare(0)), Box::new(FlagExpr::Bare(1))),
+            FlagExpr::And(
+                Box::new(FlagExpr::Bare(1)),
+                Box::new(FlagExpr::Not(Box::new(FlagExpr::Bare(2)))),
+            ),
+            FlagExpr::Or(Box::new(FlagExpr::Bare(1)), Box::new(FlagExpr::IsFalse(2))),
+        ];
+        reindex_derives_flags(IndexSpec::new().fts("tag"), &with_text, "text index");
+        reindex_derives_flags(IndexSpec::new(), &flags_only, "no text index");
+    }
+
+    /// One table of [`reindex_derives_the_flag_index_a_file_lacks`]: an old file without the
+    /// flag index and a new one with it, reindexed twice.
+    fn reindex_derives_flags(spec: IndexSpec, exprs: &[FlagExpr], shape: &str) {
         let dir = tempfile::tempdir().expect("tempdir");
         let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
         let table = conn
-            .create_table("flagprop", flag_table_schema(), IndexSpec::new().fts("tag"))
+            .create_table("flagprop", flag_table_schema(), spec)
             .expect("create");
         let row = |n: usize, red: bool, flags: [Option<bool>; 3]| FlagRow {
             title: format!("r{n:03}"),
@@ -10843,42 +10870,35 @@ mod tests {
         table.append(&flag_batch(&new), None).expect("append new");
         assert!(
             !every_file_flagged(&table),
-            "the first file holds no flag index"
+            "{shape}: the first file holds no flag index"
         );
         let rows: Vec<FlagRow> = old.into_iter().chain(new).collect();
-        let exprs = [
-            FlagExpr::Bare(0),
-            FlagExpr::And(Box::new(FlagExpr::Red), Box::new(FlagExpr::Bare(1))),
-            FlagExpr::And(
-                Box::new(FlagExpr::Red),
-                Box::new(FlagExpr::Not(Box::new(FlagExpr::Bare(2)))),
-            ),
-            FlagExpr::Or(Box::new(FlagExpr::Bare(1)), Box::new(FlagExpr::IsFalse(2))),
-        ];
-        check_flag_exprs(&conn, &rows, &exprs, "before the reindex");
+        check_flag_exprs(&conn, &rows, exprs, &format!("{shape}, before the reindex"));
         let bare = format!("SELECT title FROM flagprop WHERE {}", FLAG_NAMES[0]);
         let plan = plan_of(&conn, &bare);
         assert!(
             plan.contains("Filter: "),
-            "a file without the flag index leaves the flag a row filter:\n{plan}"
+            "{shape}: a file without the flag index leaves the flag a row filter:\n{plan}"
         );
-        let report = table.reindex(&ReindexOptions::default()).expect("reindex");
+        let report = table
+            .reindex(&ReindexOptions::default())
+            .unwrap_or_else(|e| panic!("{shape}: reindex: {e}"));
         assert_eq!(
             report.rewritten, 1,
-            "the file without the flag index is rewritten"
+            "{shape}: the file without the flag index is rewritten"
         );
         assert!(
             every_file_flagged(&table),
-            "the reindex derives the flag index"
+            "{shape}: the reindex derives the flag index"
         );
-        check_flag_exprs(&conn, &rows, &exprs, "after the reindex");
+        check_flag_exprs(&conn, &rows, exprs, &format!("{shape}, after the reindex"));
         let plan = plan_of(&conn, &bare);
         assert!(
             !plan.contains("Filter: "),
-            "with the flag index in every file, it answers the flag whole:\n{plan}"
+            "{shape}: with the flag index in every file, it answers the flag whole:\n{plan}"
         );
         let again = table.reindex(&ReindexOptions::default()).expect("reindex");
-        assert_eq!(again.rewritten, 0, "nothing is left to repair");
+        assert_eq!(again.rewritten, 0, "{shape}: nothing is left to repair");
     }
 
     /// Hydrate loads a table with boolean columns, and the files it writes hold the flag index,

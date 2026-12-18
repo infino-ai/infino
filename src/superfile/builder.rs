@@ -108,7 +108,7 @@ use crate::{
             footer::{
                 BodyPlan, EncodedBody, HELD_GROUP_BYTES, ParquetLayout, PassBodyEncoder,
                 PassWriter, PlannedBodyEncoder, RangeStream, decoded_bytes,
-                encode_parquet_body_planned, extract_kv_map, splice_carried_body_to,
+                encode_parquet_body_planned, extract_kv_map, footer_range, splice_carried_body_to,
                 splice_index_streams_to,
             },
             kv,
@@ -5274,14 +5274,26 @@ impl SuperfileBuilder {
                 .ok_or_else(malformed)?;
             Ok((len > 0).then_some(at..end))
         };
-        // Splice order is body, FTS, vector, ids — so the FTS blob starts
-        // where the body ends.
-        let fts_region = region(kv::FTS_OFFSET, kv::FTS_LENGTH)?
-            .ok_or_else(|| BuildError::Io(Error::other("carried body needs an FTS region")))?;
-        let body = bytes.slice(..fts_region.start);
-        let vec_bytes = region(kv::VEC_OFFSET, kv::VEC_LENGTH)?
-            .map(|r| bytes.slice(r))
-            .unwrap_or_default();
+        // Blobs follow the body (FTS, vector, ids, range), so it ends at the first one the file
+        // holds; a file with none, such as an old boolean-only one, ends at the footer.
+        let vec_region = region(kv::VEC_OFFSET, kv::VEC_LENGTH)?;
+        let ids_region = region(kv::IDS_OFFSET, kv::IDS_LENGTH)?;
+        let first_blob = [
+            region(kv::FTS_OFFSET, kv::FTS_LENGTH)?,
+            vec_region.clone(),
+            ids_region.clone(),
+            region(kv::RANGE_OFFSET, kv::RANGE_LENGTH)?,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|r| r.start)
+        .min();
+        let body_end = match first_blob {
+            Some(start) => start,
+            None => footer_range(bytes).map_err(BuildError::Footer)?.start,
+        };
+        let body = bytes.slice(..body_end);
+        let vec_bytes = vec_region.map(|r| bytes.slice(r)).unwrap_or_default();
 
         // The ids sidecar is derived from rows this build never decoded, so
         // it is carried too — re-packed when the source predates the packed
@@ -5289,7 +5301,7 @@ impl SuperfileBuilder {
         // Opening the source checked only a packed sidecar's header, so its
         // blocks are checked here. One with a bad block is rebuilt from the
         // `_id` column instead, so a rewrite repairs it rather than failing.
-        let raw_ids = region(kv::IDS_OFFSET, kv::IDS_LENGTH)?.map(|r| bytes.slice(r));
+        let raw_ids = ids_region.map(|r| bytes.slice(r));
         let ids_bytes: Vec<u8> = match (&raw_ids, source.id_sidecar_is_packed()) {
             (Some(ids), true) => match ids::PackedIds::open(ids, source.n_docs() as usize)
                 .and_then(|packed| packed.check_blocks())
