@@ -70,7 +70,7 @@ use dashmap::DashMap;
 use datafusion::{
     catalog::{Session, TableProvider},
     common::{
-        ColumnStatistics, DFSchema, Statistics,
+        Column, ColumnStatistics, DFSchema, Statistics,
         runtime::SpawnedTask,
         stats::Precision,
         tree_node::{TreeNode, TreeNodeRecursion},
@@ -134,6 +134,7 @@ use crate::{
     storage::StorageProvider,
     superfile::{
         ReadError, SuperfileReader,
+        builder::FLAGS_COLUMN,
         error::FtsError,
         format::footer::DATA_PAGE_ROW_LIMIT,
         fts::{
@@ -449,7 +450,9 @@ fn scan_footer_of(
                 // so no group is decoded and nothing is copied for the fold. A column whose runs are
                 // kept reads for free, so it goes through the hold with the rest.
                 let sliced = match &entry.scalar_stats {
-                    ScalarStats::Section { section, row } => section.float_bounds_of(*row, &floats),
+                    ScalarStats::Section { section, row, .. } => {
+                        section.float_bounds_of(*row, &floats)
+                    }
                     _ => HashMap::new(),
                 };
                 let rest: Vec<FieldId> = floats
@@ -1550,7 +1553,7 @@ impl SupertableProvider {
     /// sight), so the pushdown and the scan always decide the same way.
     fn exact_filter(&self, filter: &Expr, fts_cols: &HashSet<&str>) -> Option<ExactFilter> {
         let manifest = &self.manifest;
-        let exact = exact_filter(filter, fts_cols, &|col| manifest.try_fts_tokenizer_for(col))?;
+        let exact = exact_filter_on(manifest, filter, fts_cols)?;
         // A fuzzy word becomes the terms it expands to, once a scan has read
         // them; before that (the pushdown's judgement) it stays a fuzzy leaf,
         // exact all the same.
@@ -1758,16 +1761,14 @@ impl SupertableProvider {
                 if out[at].is_some() {
                     continue;
                 }
-                let keyword =
-                    exact_filter(filter, fts_cols, &|col| manifest.try_fts_tokenizer_for(col))
-                        .filter(|tree| {
-                            let leaves = tree.leaves();
-                            !leaves.is_empty()
-                                && tree.texts().is_empty()
-                                && leaves.iter().all(|leaf| {
-                                    leaf.whole() && is_keyword_column(manifest, &leaf.column)
-                                })
-                        });
+                let keyword = exact_filter_on(manifest, filter, fts_cols).filter(|tree| {
+                    let leaves = tree.leaves();
+                    !leaves.is_empty()
+                        && tree.texts().is_empty()
+                        && leaves
+                            .iter()
+                            .all(|leaf| leaf.whole() && is_keyword_column(manifest, &leaf.column))
+                });
                 if let Some(tree) = keyword {
                     out[at] = Some((tree, true));
                 }
@@ -2098,11 +2099,7 @@ impl SupertableProvider {
         let mut wanted: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let exact: Vec<ExactFilter> = filters
             .iter()
-            .filter_map(|filter| {
-                exact_filter(filter, &fts_cols, &|col| {
-                    manifest.try_fts_tokenizer_for(col)
-                })
-            })
+            .filter_map(|filter| exact_filter_on(manifest, filter, &fts_cols))
             .collect();
         for leaf in exact.iter().flat_map(ExactFilter::leaves) {
             let key = (leaf.column.clone(), leaf.needle.clone());
@@ -2268,7 +2265,7 @@ impl SupertableProvider {
     async fn exact_rows(
         &self,
         reader: &Arc<SuperfileReader>,
-        superfile: Uuid,
+        entry: &SuperfileEntry,
         check: &ExactCheck,
         memos: &TermMemos,
         bound: Option<&RoaringBitmap>,
@@ -2310,10 +2307,16 @@ impl SupertableProvider {
             let mut rows = RoaringBitmap::new();
             let mut every_leaf_read = true;
             for leaf in leaves {
-                // A file that holds none of the column has no row.
-                let Some(file_column) =
-                    reader.fts_label(self.manifest.field_id(&leaf.column), &leaf.column)
-                else {
+                let file_column =
+                    reader.fts_label(self.manifest.field_id(&leaf.column), &leaf.column);
+                let Some(file_column) = file_column else {
+                    // A file without the flag index: the general path below
+                    // checks its rows against the flags' columns.
+                    if leaf.column == FLAGS_COLUMN {
+                        every_leaf_read = false;
+                        break;
+                    }
+                    // A file that holds none of the column has no row.
                     continue;
                 };
                 let read = reader
@@ -2365,7 +2368,7 @@ impl SupertableProvider {
         {
             let (rows, positive_work) = Box::pin(self.exact_rows(
                 reader,
-                superfile,
+                entry,
                 &positives,
                 memos,
                 None,
@@ -2380,7 +2383,7 @@ impl SupertableProvider {
             work.merge(positive_work);
             let candidates = &rows - tombstones;
             #[cfg(test)]
-            walk_probe::text_checked(superfile, candidates.len());
+            walk_probe::text_checked(entry.superfile_id, candidates.len());
             let verified = check
                 .rows_holding(&self.manifest, reader, &candidates, batch_size)
                 .await?;
@@ -2406,6 +2409,14 @@ impl SupertableProvider {
             // The file's label for the column, its old name after a rename.
             let file_column = reader.fts_label(self.manifest.field_id(column), column);
             let read = match file_column {
+                // A file written without the flag index (before it existed,
+                // or by an engine that drops it) holds its flags only in
+                // their columns: every live row is doubtful, and is checked
+                // against them.
+                None if column == FLAGS_COLUMN => Ok((
+                    vec![every_live_row_doubtful(reader, tombstones); needles.len()],
+                    MatchWork::default(),
+                )),
                 // A file that holds none of the column has no row.
                 None => Ok((
                     vec![ContainsRows::default(); needles.len()],
@@ -2605,6 +2616,26 @@ impl SupertableProvider {
             text_rows.push((text, rows));
         }
         drop(dict);
+        // If this file may hold a NULL in a negated flag, a row where the
+        // flag is not true may be NULL, and NOT NULL drops the row: check
+        // those rows against their values.
+        let mut every_row: Option<ContainsRows> = None;
+        for (leaf, flag) in check.negated_flags() {
+            let holds_no_null = entry
+                .scalar_stats
+                .column(flag)
+                .is_some_and(|stats| stats.null_count() == Some(0));
+            if holds_no_null {
+                continue;
+            }
+            let key = (leaf.column.as_str(), leaf.needle.as_str(), leaf.kind);
+            let Some(rows) = leaf_rows.get_mut(&key) else {
+                continue;
+            };
+            let every =
+                every_row.get_or_insert_with(|| every_live_row_doubtful(reader, tombstones));
+            rows.doubtful |= &every.doubtful - &rows.proven;
+        }
         // Every leaf the tree reads has its rows; checked up front so the
         // lookups below cannot miss.
         if let Some(leaf) = check.filter.leaves().into_iter().find(|leaf| {
@@ -3085,7 +3116,7 @@ impl SupertableProvider {
         let (mut selected, _) = self
             .exact_rows(
                 &reader,
-                entry.superfile_id,
+                entry,
                 &plan.check,
                 &memos,
                 None,
@@ -3824,7 +3855,7 @@ impl SupertableProvider {
                         let (found, _) = self
                             .exact_rows(
                                 &reader,
-                                entry.superfile_id,
+                                &entry,
                                 check,
                                 &memos,
                                 None,
@@ -3941,7 +3972,7 @@ impl SupertableProvider {
                     let (rows, _) = self
                         .exact_rows(
                             &reader,
-                            entry.superfile_id,
+                            &entry,
                             check,
                             &memos,
                             None,
@@ -4924,7 +4955,9 @@ fn spans_full_domain(min: &ScalarValue, max: &ScalarValue) -> bool {
 /// or `!~`, which the planner writes for a negated `LIKE` or regex match.
 fn negated_inner(filter: &Expr) -> Option<Expr> {
     match filter {
-        Expr::Not(inner) => Some(inner.as_ref().clone()),
+        // `x IS FALSE` keeps the rows `NOT x` keeps: a NULL `x` makes the
+        // first false and the second NULL, and a filter keeps neither.
+        Expr::Not(inner) | Expr::IsFalse(inner) => Some(inner.as_ref().clone()),
         Expr::Like(like) if like.negated => Some(Expr::Like(Like {
             negated: false,
             ..like.clone()
@@ -5031,6 +5064,33 @@ fn exact_limit_rows(
         Some(limit) => (rows - tombstones).iter().take(limit as usize).collect(),
         None => rows,
     }
+}
+
+/// [`exact_filter`] under `manifest`: its columns' analysis, and which are
+/// flags the flag index answers. The one place the query path decides it,
+/// so the pushdown, the scan and the prune always decide alike.
+///
+/// The flag index answers a flag only when every superfile holds it. A file
+/// without it would have each of its live rows fetched and checked against
+/// the flags' columns, which on a wide table is slower than the scan reading
+/// the columns it filters on: on such a table the flag stays a row filter,
+/// as on a table without the index.
+fn exact_filter_on(
+    manifest: &ManifestSnapshot,
+    filter: &Expr,
+    fts_cols: &HashSet<&str>,
+) -> Option<ExactFilter> {
+    let indexed = std::cell::OnceCell::new();
+    exact_filter(
+        filter,
+        fts_cols,
+        &|col| manifest.try_fts_tokenizer_for(col),
+        &|col| {
+            manifest
+                .flag_id(col)
+                .filter(|_| *indexed.get_or_init(|| manifest.flag_index_in_every_superfile()))
+        },
+    )
 }
 
 fn every_live_row_doubtful(reader: &SuperfileReader, tombstones: &RoaringBitmap) -> ContainsRows {
@@ -5301,6 +5361,24 @@ impl ExactCheck {
             columns,
             schema: bound_schema,
         }))
+    }
+
+    /// Flag leaves under this conjunction's NOT conjuncts, each with its
+    /// column: the flags whose NULLs could make the NOT NULL (see
+    /// [`negation_covered`]).
+    fn negated_flags(&self) -> Vec<(&ExactContains, FieldId)> {
+        let ExactFilter::And(conjuncts) = &self.filter else {
+            return Vec::new();
+        };
+        conjuncts
+            .iter()
+            .filter_map(|conjunct| match conjunct {
+                ExactFilter::Not(negated) => Some(negated.leaves()),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|leaf| Some((leaf, leaf.flag?)))
+            .collect()
     }
 
     /// This check without its `NOT` conjuncts, still checking rows against the whole predicate;
@@ -6025,7 +6103,7 @@ impl TableProvider for SupertableProvider {
             let tombstones = self.deleted_rows(entry.superfile_id, now)?;
             self.exact_rows(
                 &reader,
-                entry.superfile_id,
+                &entry,
                 check,
                 &memos,
                 None,
@@ -6366,7 +6444,7 @@ impl TableProvider for SupertableProvider {
                                 let (rows, exact_work) = self
                                     .exact_rows(
                                         &prepared.reader,
-                                        entry.superfile_id,
+                                        &entry,
                                         check,
                                         &memos,
                                         candidates.as_ref(),
@@ -7425,10 +7503,11 @@ impl PruneLowering<'_> {
 /// [`ScalarPredicate`]s for superfile skip.
 ///
 /// Each top-level filter is treated as a conjunct; nested `AND`s
-/// are flattened. Only `column <op> literal` (and the mirrored
-/// `literal <op> column`) shapes over a column present in `schema`
-/// are recognized — everything else is silently dropped (it just
-/// doesn't contribute pruning; `FilterExec` still applies it).
+/// are flattened. `column <op> literal` (and the mirrored
+/// `literal <op> column`) shapes over a column present in `schema` are
+/// recognized, and so is a boolean column tested on its own ([`flag_test`]);
+/// everything else is dropped (it just doesn't contribute pruning;
+/// `FilterExec` still applies it).
 pub(crate) fn exprs_to_scalar_predicates(
     filters: &[Expr],
     schema: &SchemaRef,
@@ -7685,8 +7764,13 @@ fn push_null_leaf(inner: &Expr, want_null: bool, schema: &SchemaRef, out: &mut V
 }
 
 /// Recurse through `AND` nodes, pushing any recognized
-/// `column <op> literal` leaf into `out`.
+/// `column <op> literal` leaf into `out`, a boolean column tested on its own
+/// ([`flag_test`]) included.
 fn collect_conjuncts(expr: &Expr, schema: &SchemaRef, out: &mut Vec<ScalarPredicate>) {
+    if let Some(p) = flag_test(expr, schema) {
+        out.push(p);
+        return;
+    }
     if let Expr::BinaryExpr(be) = expr {
         if be.op == Operator::And {
             collect_conjuncts(&be.left, schema, out);
@@ -7694,6 +7778,37 @@ fn collect_conjuncts(expr: &Expr, schema: &SchemaRef, out: &mut Vec<ScalarPredic
         } else if let Some(p) = leaf_to_predicate(&be.left, be.op, &be.right, schema) {
             out.push(p);
         }
+    }
+}
+
+/// A boolean column tested on its own as the `column = literal` it means
+/// in a filter: `flag` and `flag IS TRUE` keep the rows where it is true,
+/// `NOT flag` and `flag IS FALSE` those where it is false, and none of them
+/// keeps a row where it is null, just as the equality does not. The
+/// planner simplifies `flag = true` to `flag` before a scan sees it, so
+/// without this a filter on a flag reads every file.
+pub(crate) fn flag_test(expr: &Expr, schema: &SchemaRef) -> Option<ScalarPredicate> {
+    let (column, value) = flag_shape(expr)?;
+    let (_, field) = schema.column_with_name(&column.name)?;
+    (field.data_type() == &DataType::Boolean).then(|| ScalarPredicate {
+        column: column.name.clone(),
+        op: ScalarOp::Eq,
+        value: ScalarValue::Boolean(Some(value)),
+    })
+}
+
+/// The column a filter tests on its own and the value it keeps rows for:
+/// `c` and `c IS TRUE` keep `true`, `NOT c` and `c IS FALSE` keep `false`.
+/// Reads the shape only, not the column's type: [`flag_test`] checks that
+/// against the schema, and the covered-aggregate rewrite, which has no
+/// schema, classifies files on the column's statistics, which a column of
+/// another type never matches against a boolean.
+pub(crate) fn flag_shape(expr: &Expr) -> Option<(&Column, bool)> {
+    match expr {
+        Expr::Column(c) => Some((c, true)),
+        Expr::IsTrue(inner) => Some((inner.try_as_col()?, true)),
+        Expr::Not(inner) | Expr::IsFalse(inner) => Some((inner.try_as_col()?, false)),
+        _ => None,
     }
 }
 
@@ -8065,9 +8180,9 @@ pub(crate) mod tests {
         },
     };
     use arrow_array::{
-        Array, Date32Array, Float32Array, Float64Array, Int64Array, LargeStringArray, RecordBatch,
-        RecordBatchIterator, StringArray, TimestampNanosecondArray, TimestampSecondArray,
-        cast::AsArray,
+        Array, BooleanArray, Date32Array, Float32Array, Float64Array, Int64Array, LargeStringArray,
+        RecordBatch, RecordBatchIterator, StringArray, TimestampNanosecondArray,
+        TimestampSecondArray, cast::AsArray,
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use datafusion::{
@@ -8390,6 +8505,46 @@ pub(crate) mod tests {
         assert_eq!(preds.len(), 2);
         assert_eq!(preds[0].column, "x");
         assert_eq!(preds[1].column, "y");
+    }
+
+    /// A boolean column tested on its own prunes as the equality it means;
+    /// a column of another type is never one, and `NOT` over anything but a
+    /// bare column is not read.
+    #[test]
+    fn a_flag_tested_alone_is_its_equality() {
+        let s: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("x", DataType::Int64, true),
+        ]));
+        let one = |expr: Expr| {
+            let preds = exprs_to_scalar_predicates(&[expr], &s);
+            preds
+                .into_iter()
+                .map(|p| (p.column, p.op, p.value))
+                .collect::<Vec<_>>()
+        };
+        let flag = |value: bool| {
+            vec![(
+                "flag".to_string(),
+                ScalarOp::Eq,
+                ScalarValue::Boolean(Some(value)),
+            )]
+        };
+        assert_eq!(one(col("flag")), flag(true));
+        assert_eq!(one(col("flag").is_true()), flag(true));
+        assert_eq!(one(!col("flag")), flag(false));
+        assert_eq!(one(col("flag").is_false()), flag(false));
+        assert!(one(!col("x").gt(lit(1_i64))).is_empty());
+        assert!(one(col("x")).is_empty(), "a bare column of another type");
+        assert!(
+            one(!col("x")).is_empty(),
+            "NOT over a column of another type"
+        );
+        assert!(one(col("flag").is_not_true()).is_empty());
+        assert!(one(col("flag").is_not_false()).is_empty());
+        let both = exprs_to_scalar_predicates(&[col("flag").and(col("x").gt(lit(1_i64)))], &s);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].column, "flag");
     }
 
     #[test]
@@ -8942,6 +9097,74 @@ pub(crate) mod tests {
             0,
             "a range before the table's first row keeps nothing"
         );
+    }
+
+    /// Two flag columns over three superfiles: `quiet` all false with `loud`
+    /// all true; `quiet` true and NULL; `quiet` mixed. With `loud` false in
+    /// the last two.
+    fn provider_over_flag_superfiles() -> (SupertableProvider, runtime::Runtime) {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("quiet", DataType::Boolean, true),
+            Field::new("loud", DataType::Boolean, true),
+        ]));
+        let pool = Arc::new(
+            ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("pool"),
+        );
+        let opts = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("opts")
+            .with_writer_pool(pool);
+        let st = Supertable::create(opts).expect("create");
+        let mut w = st.writer().expect("writer");
+        for (quiet, loud) in [
+            ([Some(false), Some(false)], [Some(true), Some(true)]),
+            ([Some(true), None], [Some(false), Some(false)]),
+            ([Some(true), Some(false)], [Some(false), Some(false)]),
+        ] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(BooleanArray::from(quiet.to_vec())),
+                    Arc::new(BooleanArray::from(loud.to_vec())),
+                ],
+            )
+            .expect("batch");
+            w.append(&batch).expect("append");
+            w.commit().expect("commit");
+        }
+        (provider_of(&st), query_runtime())
+    }
+
+    /// A flag tested on its own keeps only the superfiles whose statistics
+    /// allow a match, in every shape the planner leaves it in, and inside an
+    /// `OR`, which keeps the union of its branches' superfiles.
+    #[test]
+    fn superfile_prune_by_flag() {
+        let (provider, rt) = provider_over_flag_superfiles();
+        let survivors = |filters: &[Expr]| rt.block_on(provider.surviving_superfile_count(filters));
+        assert_eq!(survivors(&[]), 3);
+        for (filter, want, case) in [
+            (col("quiet"), 2, "quiet: the two files holding a true"),
+            (col("quiet").is_true(), 2, "quiet IS TRUE"),
+            (
+                !col("quiet"),
+                2,
+                "NOT quiet: the all-false and the mixed file",
+            ),
+            (col("quiet").is_false(), 2, "quiet IS FALSE"),
+            (col("loud"), 1, "loud: true only in the first file"),
+            (col("quiet").or(col("loud")), 3, "quiet OR loud"),
+            (
+                (!col("quiet")).or(col("loud")),
+                2,
+                "NOT quiet OR loud: the true-and-NULL file holds neither",
+            ),
+            (col("quiet").and(col("loud")), 0, "no file holds both"),
+        ] {
+            assert_eq!(survivors(from_ref(&filter)), want, "{case}");
+        }
     }
 
     /// An `OR` prunes like the union of its branches: a superfile is
@@ -10009,6 +10232,7 @@ pub(crate) mod tests {
     /// else.
     fn entry_with_stats(scalar_stats: HashMap<FieldId, ScalarStatsAgg>) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,

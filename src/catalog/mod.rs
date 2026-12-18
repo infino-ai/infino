@@ -3102,7 +3102,8 @@ mod tests {
     };
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
-        Float64Array, Int64Array, LargeStringArray, StringViewArray, TimestampNanosecondArray,
+        Float64Array, Int64Array, LargeStringArray, RecordBatchIterator, StringViewArray,
+        TimestampNanosecondArray,
         cast::AsArray,
         types::{Decimal128Type, Float32Type, Int64Type},
     };
@@ -3125,11 +3126,15 @@ mod tests {
     use super::*;
     use crate::{
         Analyzer, Bm25FieldsOptions, Bm25SearchOptions, BoolMode, CompactionSettings, Consistency,
-        FieldClause, FieldPatch, Metric, OptimizeOptions, SchemaPatch, Stemmer, Stopwords,
+        FieldClause, FieldPatch, Metric, OptimizeOptions, ReindexOptions, SchemaPatch, Stemmer,
+        Stopwords,
         catalog::manifest::CATALOG_PATH,
         memory::stop::{current as current_stop, stopping},
         runtime_metrics::{io::UriClass, op_stats::with_op_stats},
-        superfile::fts::{fuzzy_term::MAX_EXPANSIONS, tokenize::MAX_TOKEN_CHARS},
+        superfile::{
+            builder::{FLAGS_COLUMN, PASS_FIELDS},
+            fts::{fuzzy_term::MAX_EXPANSIONS, tokenize::MAX_TOKEN_CHARS},
+        },
         supertable::{
             manifest::{
                 commit::{MANIFEST_PARTS_DIR, POINTER_PATH},
@@ -3146,6 +3151,7 @@ mod tests {
                 },
                 value_count_carry::MAX_TABLE_VALUE_COUNTS,
             },
+            schema::FieldId,
             wal::{
                 WalStore,
                 lease::DEFAULT_LEASE_DURATION,
@@ -7411,7 +7417,8 @@ mod tests {
     const EVERY_ROW_ROWS: i64 = 50;
 
     /// A range on a range-indexed column that every file's statistics show holds every row is
-    /// checked nowhere in the plan; one they cannot show is.
+    /// checked nowhere in the plan, and a count under it alone is answered from the statistics;
+    /// one they cannot show is checked.
     #[test]
     fn a_range_every_row_of_the_table_holds_is_not_checked() {
         // Two tables of EVERY_ROW_FILES files of EVERY_ROW_ROWS rows, `seq` (range indexed,
@@ -7497,6 +7504,14 @@ mod tests {
                 let sql = format!("SELECT count(*) FROM {table} WHERE {filter}");
                 let want = count(&format!("SELECT count(*) FROM {table} WHERE {oracle}"));
                 assert_eq!(count(&sql), want, "{sql}");
+                // A range every row holds leaves the count to the statistics, reading no file.
+                if dropped && !filter.contains("svc") {
+                    let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+                    assert!(
+                        !scans(&plan),
+                        "answered from manifest stats, no scan: {sql}"
+                    );
+                }
                 let select = format!("SELECT seq, svc FROM {table} WHERE {filter}");
                 assert_eq!(checks_seq(&select), !dropped, "{select}");
                 let limited = format!("{select} LIMIT 7");
@@ -9650,6 +9665,1095 @@ mod tests {
         assert_eq!((column(0), column(1)), (2, 5));
         let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
         assert!(!scans(&plan), "answered from manifest stats, no scan");
+    }
+
+    /// A file whose rows all hold `false` in a flag column keeps the column, listed in its
+    /// physical schema like any other, and records the flag's statistics on its manifest entry by
+    /// id. Filters and counts over the flag are right on a fresh connection that reads the
+    /// entries back, and the counts the statistics answer are answered without a scan.
+    #[test]
+    fn an_all_false_flag_is_recorded_by_id_and_still_answers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("quiet", DataType::Boolean, true),
+        ]));
+        let rows = |titles: &[&str], quiet: Vec<Option<bool>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(titles.to_vec())),
+                    Arc::new(BooleanArray::from(quiet)),
+                ],
+            )
+            .expect("batch")
+        };
+        {
+            let conn = connect(&uri).expect("connect");
+            let table = conn
+                .create_table("flags", Arc::clone(&schema), IndexSpec::new())
+                .expect("create");
+            table
+                .append(&rows(&["a", "b", "c"], vec![Some(false); 3]), None)
+                .expect("append all false");
+            table
+                .append(&rows(&["d", "e"], vec![Some(true), None]), None)
+                .expect("append mixed");
+            let reader = table.local_handle().reader().expect("reader");
+            let quiet = reader.manifest().field_id("quiet").expect("quiet");
+            let entries = reader.manifest().get_all_superfiles().to_vec();
+            let entry = |n_docs: u64| {
+                entries
+                    .iter()
+                    .find(|e| e.n_docs == n_docs)
+                    .expect("one entry per append")
+            };
+            for e in [entry(3), entry(2)] {
+                let physical = e.physical_schema.as_ref().expect("stamped");
+                assert!(
+                    physical.column_by_id(quiet).is_some(),
+                    "the file keeps the column"
+                );
+            }
+            assert!(
+                entry(3)
+                    .constant_false
+                    .as_ref()
+                    .is_some_and(|all| all.contains(quiet))
+            );
+            assert!(entry(2).constant_false.is_none());
+        }
+        let conn = connect(&uri).expect("reconnect");
+        for (sql, want) in [
+            ("SELECT count(*) FROM flags WHERE quiet = true", 1),
+            ("SELECT count(*) FROM flags WHERE quiet = false", 3),
+            ("SELECT count(*) FROM flags WHERE NOT quiet", 3),
+            ("SELECT count(*) FROM flags WHERE quiet IS NULL", 1),
+            ("SELECT count(*) FROM flags WHERE quiet IS NOT NULL", 4),
+            ("SELECT count(quiet) FROM flags", 4),
+            (
+                "SELECT count(*) FROM flags WHERE quiet = false AND title = 'b'",
+                1,
+            ),
+        ] {
+            let n = conn.query_sql(sql).expect(sql)[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 count")
+                .value(0);
+            assert_eq!(n, want, "{sql}");
+        }
+        for sql in [
+            "SELECT count(quiet) FROM flags",
+            "SELECT min(quiet), max(quiet) FROM flags",
+        ] {
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            assert!(!scans(&plan), "{sql} answered from statistics");
+        }
+    }
+
+    /// What a flag column holds across the table, counted from its scanned rows: the truth the
+    /// answers read from statistics are held to.
+    #[derive(Debug, PartialEq)]
+    struct FlagTruth {
+        true_rows: i64,
+        false_rows: i64,
+        null_rows: i64,
+        min: String,
+        max: String,
+    }
+
+    /// [`FlagTruth`] of `flag` in `table`, from its rows, and the same five figures asked the
+    /// ways the statistics answer them, which must agree.
+    fn assert_flag_answers_match_rows(conn: &Connection, table: &str, flag: &str, step: &str) {
+        let scanned = conn
+            .query_sql(&format!("SELECT title, {flag} FROM {table}"))
+            .expect("scan");
+        let (mut true_rows, mut false_rows, mut null_rows) = (0, 0, 0);
+        for batch in &scanned {
+            let values = batch.column(1).as_boolean();
+            for i in 0..values.len() {
+                match values.is_valid(i).then(|| values.value(i)) {
+                    Some(true) => true_rows += 1,
+                    Some(false) => false_rows += 1,
+                    None => null_rows += 1,
+                }
+            }
+        }
+        let bound = |want: bool| match (true_rows > 0, false_rows > 0) {
+            (false, false) => "".to_owned(),
+            (t, f) => (if want { t } else { !f }).to_string(),
+        };
+        let truth = FlagTruth {
+            true_rows,
+            false_rows,
+            null_rows,
+            min: bound(false),
+            max: bound(true),
+        };
+        let one = |sql: String| {
+            let batches = conn.query_sql(&sql).expect(&sql);
+            array_value_to_string(batches[0].column(0), 0).expect("value as text")
+        };
+        let count = |sql: String| one(sql).parse::<i64>().expect("a count");
+        let answered = FlagTruth {
+            true_rows: count(format!("SELECT count(*) FROM {table} WHERE {flag}")),
+            false_rows: count(format!("SELECT count(*) FROM {table} WHERE NOT {flag}")),
+            null_rows: count(format!("SELECT count(*) FROM {table} WHERE {flag} IS NULL")),
+            min: one(format!("SELECT min({flag}) FROM {table}")),
+            max: one(format!("SELECT max({flag}) FROM {table}")),
+        };
+        assert_eq!(answered, truth, "{flag} {step}");
+        for (sql, want) in [
+            (
+                format!("SELECT count(*) FROM {table} WHERE {flag} = false"),
+                false_rows,
+            ),
+            (
+                format!("SELECT count(*) FROM {table} WHERE {flag} IS NOT TRUE"),
+                false_rows + null_rows,
+            ),
+            (
+                format!("SELECT count({flag}) FROM {table}"),
+                true_rows + false_rows,
+            ),
+        ] {
+            assert_eq!(count(sql.clone()), want, "{sql} {step}");
+        }
+    }
+
+    /// Answers about flag columns read from statistics equal what the rows hold, through every
+    /// change a table goes through: files that are all false, false with nulls, false with a
+    /// true, and all null; an update that turns an all-false file's row true; a delete; a rename;
+    /// a compaction that merges the files; and a fresh connection that reads it all back.
+    #[test]
+    fn flag_answers_from_statistics_match_the_rows_through_every_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("quiet", DataType::Boolean, true),
+            Field::new("loud", DataType::Boolean, true),
+        ]));
+        let rows = |titles: &[&str], quiet: Vec<Option<bool>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(titles.to_vec())),
+                    Arc::new(BooleanArray::from(quiet)),
+                    Arc::new(BooleanArray::from(vec![Some(false); titles.len()])),
+                ],
+            )
+            .expect("batch")
+        };
+        let check = |conn: &Connection, flags: [&str; 2], step: &str| {
+            for flag in flags {
+                assert_flag_answers_match_rows(conn, "flags", flag, step);
+            }
+        };
+        {
+            let conn = connect(&uri).expect("connect");
+            let table = conn
+                .create_table("flags", Arc::clone(&schema), IndexSpec::new())
+                .expect("create");
+            for (titles, quiet) in [
+                (&["a", "b", "c"][..], vec![Some(false); 3]),
+                (&["d", "e"][..], vec![Some(false), None]),
+                (&["f", "g"][..], vec![Some(false), Some(true)]),
+                (&["h", "i"][..], vec![None, None]),
+            ] {
+                table.append(&rows(titles, quiet), None).expect("append");
+            }
+            check(&conn, ["quiet", "loud"], "after the appends");
+
+            table
+                .update(col("title").eq(lit("b")), &rows(&["b"], vec![Some(true)]))
+                .expect("update");
+            check(&conn, ["quiet", "loud"], "after an update");
+
+            table.delete(col("title").eq(lit("g"))).expect("delete");
+            check(&conn, ["quiet", "loud"], "after a delete");
+
+            let quiet = conn
+                .schema("flags")
+                .expect("schema")
+                .fields()
+                .iter()
+                .find(|f| f.name == "quiet")
+                .expect("quiet")
+                .id;
+            conn.apply_schema(
+                "flags",
+                &SchemaPatch::new(vec![FieldPatch::named("hushed").with_id(quiet)]),
+                None,
+            )
+            .expect("rename");
+            check(&conn, ["hushed", "loud"], "after a rename");
+
+            conn.open_table("flags")
+                .expect("open")
+                .optimize(&OptimizeOptions::compact(CompactionSettings {
+                    min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                    ..CompactionSettings::default()
+                }))
+                .expect("optimize");
+            check(&conn, ["hushed", "loud"], "after a compaction");
+        }
+        let conn = connect(&uri).expect("reconnect");
+        check(&conn, ["hushed", "loud"], "on a fresh connection");
+    }
+
+    /// A filter on a flag column alone (`flag`, `NOT flag`, `flag IS TRUE`), which the planner
+    /// simplifies `flag = true` to, is counted from the manifest's value counts with no scan, and
+    /// reads only the files that can hold a match.
+    #[test]
+    fn a_flag_filter_is_counted_from_stats() {
+        let conn = connect("memory://").expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("quiet", DataType::Boolean, true),
+        ]));
+        let table = conn
+            .create_table("flags", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let rows = |titles: &[&str], quiet: Vec<Option<bool>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(titles.to_vec())),
+                    Arc::new(BooleanArray::from(quiet)),
+                ],
+            )
+            .expect("batch")
+        };
+        table
+            .append(&rows(&["a", "b", "c"], vec![Some(false); 3]), None)
+            .expect("append all false");
+        table
+            .append(
+                &rows(&["d", "e", "f"], vec![Some(true), None, Some(false)]),
+                None,
+            )
+            .expect("append mixed");
+        let count = |sql: &str| {
+            conn.query_sql(sql).expect(sql)[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 count")
+                .value(0)
+        };
+        for (sql, want) in [
+            ("SELECT count(*) FROM flags WHERE quiet", 1),
+            ("SELECT count(*) FROM flags WHERE quiet = true", 1),
+            ("SELECT count(*) FROM flags WHERE quiet IS TRUE", 1),
+            ("SELECT count(*) FROM flags WHERE NOT quiet", 4),
+            ("SELECT count(*) FROM flags WHERE quiet IS FALSE", 4),
+        ] {
+            assert_eq!(count(sql), want, "{sql}");
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            assert!(
+                !scans(&plan),
+                "answered from manifest stats, no scan: {sql}"
+            );
+        }
+        let titles = |sql: &str| {
+            let mut out: Vec<String> = conn
+                .query_sql(sql)
+                .expect(sql)
+                .iter()
+                .flat_map(|b| {
+                    let t = b.column(0).as_string::<i64>();
+                    (0..b.num_rows())
+                        .map(|i| t.value(i).to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(titles("SELECT title FROM flags WHERE quiet"), vec!["d"]);
+        assert_eq!(
+            titles("SELECT title FROM flags WHERE NOT quiet"),
+            vec!["a", "b", "c", "f"]
+        );
+        assert_eq!(
+            titles("SELECT title FROM flags WHERE quiet IS NOT TRUE"),
+            vec!["a", "b", "c", "e", "f"]
+        );
+    }
+
+    /// Flag filters answer like the row filter they stand for, whether the files are counted,
+    /// classified on the flag's statistics or scanned: counts, sums and extremes under `quiet`
+    /// and `NOT quiet`, the NULL-keeping `IS NOT TRUE` / `IS NOT FALSE`, and `OR` of two flags,
+    /// over an all-false file, a mixed one and an all-true one holding a NULL.
+    #[test]
+    fn flag_filters_answer_like_row_filters() {
+        let conn = connect("memory://").expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("quiet", DataType::Boolean, true),
+            Field::new("loud", DataType::Boolean, true),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let table = conn
+            .create_table("flags", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        for (quiet, loud, n) in [
+            (
+                [Some(false), Some(false), Some(false)],
+                [Some(true), Some(false), Some(false)],
+                [1_i64, 2, 3],
+            ),
+            (
+                [Some(true), None, Some(false)],
+                [Some(false), Some(false), Some(true)],
+                [10, 20, 30],
+            ),
+            (
+                [Some(true), Some(true), None],
+                [Some(false), Some(false), Some(false)],
+                [100, 200, 300],
+            ),
+        ] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(BooleanArray::from(quiet.to_vec())),
+                    Arc::new(BooleanArray::from(loud.to_vec())),
+                    Arc::new(Int64Array::from(n.to_vec())),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let value = |sql: &str| {
+            conn.query_sql(sql).expect(sql)[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 result")
+                .value(0)
+        };
+        for (sql, want) in [
+            ("SELECT count(*) FROM flags WHERE quiet", 3),
+            ("SELECT count(*) FROM flags WHERE NOT quiet", 4),
+            ("SELECT count(*) FROM flags WHERE quiet IS NOT TRUE", 6),
+            ("SELECT count(*) FROM flags WHERE quiet IS NOT FALSE", 5),
+            ("SELECT sum(n) FROM flags WHERE quiet", 310),
+            ("SELECT max(n) FROM flags WHERE quiet", 200),
+            ("SELECT min(n) FROM flags WHERE quiet", 10),
+            ("SELECT sum(n) FROM flags WHERE NOT quiet", 36),
+            ("SELECT max(n) FROM flags WHERE NOT quiet", 30),
+            ("SELECT min(n) FROM flags WHERE NOT quiet", 1),
+            ("SELECT count(*) FROM flags WHERE quiet OR loud", 5),
+            ("SELECT count(*) FROM flags WHERE NOT quiet OR loud", 4),
+            ("SELECT sum(n) FROM flags WHERE quiet OR loud", 341),
+            ("SELECT count(*) FROM flags WHERE quiet AND NOT loud", 3),
+        ] {
+            assert_eq!(value(sql), want, "{sql}");
+        }
+    }
+
+    /// The titles `sql` selects from `conn`, sorted.
+    fn titles_of(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut out: Vec<String> = conn
+            .query_sql(sql)
+            .expect(sql)
+            .iter()
+            .flat_map(|b| {
+                let titles = b.column(0).as_string::<i64>();
+                (0..b.num_rows())
+                    .map(|i| titles.value(i).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The plan `EXPLAIN` gives for `sql` on `conn`, as text.
+    fn plan_of(conn: &Connection, sql: &str) -> String {
+        let explain = format!("EXPLAIN {sql}");
+        pretty_format_batches(&conn.query_sql(&explain).expect(&explain))
+            .expect("format plan")
+            .to_string()
+    }
+
+    /// A filter of boolean columns tested true (`a`, `a = true`, `a IS TRUE`, and `AND` / `OR`
+    /// of them) is answered from the flag index, the rows where each column is true kept as
+    /// the postings of its id: the scan applies it whole, so no row filter is left above it, and
+    /// it gives the rows the row filter would, NULLs included. A `NOT` (or `IS FALSE`) of a flag
+    /// beside a positive conjunct is answered there too: exactly in a file whose statistics count
+    /// no NULL in the flag (the first), and in one that holds a NULL in it (the second, and the
+    /// compacted file) by checking the positive rows the flag is not true in, so a row where it
+    /// is NULL is not kept. A `NOT` alone stays a row filter. A compaction carries the index.
+    #[test]
+    fn flag_filters_are_answered_from_the_flag_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("a", DataType::Boolean, true),
+            Field::new("b", DataType::Boolean, true),
+        ]));
+        let table = conn
+            .create_table("flags", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let rows = |titles: &[&str], a: Vec<Option<bool>>, b: Vec<Option<bool>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(titles.to_vec())),
+                    Arc::new(BooleanArray::from(a)),
+                    Arc::new(BooleanArray::from(b)),
+                ],
+            )
+            .expect("batch")
+        };
+        table
+            .append(
+                &rows(
+                    &["p", "q", "r"],
+                    vec![Some(true), Some(true), Some(false)],
+                    vec![Some(true), Some(false), Some(true)],
+                ),
+                None,
+            )
+            .expect("append");
+        table
+            .append(
+                &rows(
+                    &["s", "t", "u"],
+                    vec![Some(false), Some(true), None],
+                    vec![Some(false), None, Some(false)],
+                ),
+                None,
+            )
+            .expect("append");
+        let indexed: &[(&str, &[&str])] = &[
+            ("a", &["p", "q", "t"]),
+            ("a = true", &["p", "q", "t"]),
+            ("a IS TRUE", &["p", "q", "t"]),
+            ("a AND b", &["p"]),
+            ("a OR b", &["p", "q", "r", "t"]),
+            ("(a OR b) AND b", &["p", "r"]),
+            ("a AND NOT b", &["q"]),
+            ("a AND b IS FALSE", &["q"]),
+            ("(a OR b) AND NOT a", &["r"]),
+            ("b AND NOT a", &["r"]),
+        ];
+        // Answered right however the planner rewrites it: `b = false` may become `NOT b`.
+        let either: &[(&str, &[&str])] = &[("a AND b = false", &["q"])];
+        let filtered: &[(&str, &[&str])] = &[
+            ("a IS NOT TRUE", &["r", "s", "u"]),
+            ("NOT a", &["r", "s"]),
+            ("a IS FALSE", &["r", "s"]),
+            ("a AND title = 'q'", &["q"]),
+        ];
+        let check = |stage: &str| {
+            for &(filter, want) in indexed.iter().chain(filtered).chain(either) {
+                let sql = format!("SELECT title FROM flags WHERE {filter}");
+                assert_eq!(titles_of(&conn, &sql), want, "{stage}: {sql}");
+                let count = format!("SELECT count(*) FROM flags WHERE {filter}");
+                let n = conn.query_sql(&count).expect(&count)[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64 count")
+                    .value(0);
+                assert_eq!(n as usize, want.len(), "{stage}: {count}");
+            }
+            for &(filter, _) in indexed {
+                let sql = format!("EXPLAIN SELECT title FROM flags WHERE {filter}");
+                let plan = pretty_format_batches(&conn.query_sql(&sql).expect(&sql))
+                    .expect("format plan")
+                    .to_string();
+                assert!(
+                    !plan.contains("Filter: "),
+                    "{stage}: the flag index answers {filter} whole:\n{plan}"
+                );
+            }
+            for &(filter, _) in filtered {
+                let plan = plan_of(&conn, &format!("SELECT title FROM flags WHERE {filter}"));
+                assert!(
+                    plan.contains("Filter: "),
+                    "{stage}: {filter} stays a row filter:\n{plan}"
+                );
+            }
+        };
+        check("appended");
+        let flagged = || {
+            let reader = table.local_handle().reader().expect("reader");
+            let entries = reader.manifest().get_all_superfiles().to_vec();
+            entries
+                .iter()
+                .all(|e| e.fts_summary.contains_key(&FieldId::FLAGS))
+        };
+        assert!(flagged(), "every superfile holds the flag index");
+        table
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: 2,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        assert_eq!(
+            table
+                .local_handle()
+                .reader()
+                .expect("reader")
+                .n_superfiles(),
+            1,
+            "the compaction merged both files"
+        );
+        assert!(flagged(), "the merged superfile holds the flag index");
+        check("compacted");
+    }
+
+    /// A table's first boolean columns, added after files without one were written, give the
+    /// files written since a flag index the earlier ones lack: their merge derives it for every
+    /// row from the rows themselves, and filters on the flags read it. The table is wider than a
+    /// merge writes at once, so the merge writes each row group a range of columns at a time and
+    /// collects each row's flags across the ranges: flags in the first, a middle and the last
+    /// range all answer, alone and together.
+    #[test]
+    fn a_wide_merge_derives_the_flag_index_a_file_lacks() {
+        // Two whole ranges of columns and part of a third.
+        const FLAGS: usize = PASS_FIELDS * 2 + 22;
+        const ROWS: usize = 40;
+        // Row `r` holds flag `f` true when `(r + f) % TRUE_EVERY == 0`, NULL when
+        // `(r + f) % NULL_EVERY == 0`, and false otherwise. Flags `TRUE_EVERY` apart are
+        // therefore true in the same rows.
+        const TRUE_EVERY: usize = 7;
+        const NULL_EVERY: usize = 11;
+        // A flag in the second range, a little past its first column.
+        const MIDDLE: usize = PASS_FIELDS + 3;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let plain = Arc::new(Schema::new(vec![Field::new(
+            "title",
+            DataType::LargeUtf8,
+            false,
+        )]));
+        let table = conn
+            .create_table("late", Arc::clone(&plain), IndexSpec::new())
+            .expect("create");
+        let early = RecordBatch::try_new(
+            Arc::clone(&plain),
+            vec![Arc::new(LargeStringArray::from(vec!["early0", "early1"]))],
+        )
+        .expect("batch");
+        table.append(&early, None).expect("append without a flag");
+        let name = |f: usize| format!("f{f:03}");
+        table
+            .apply_schema(
+                &SchemaPatch::new(
+                    (0..FLAGS)
+                        .map(|f| FieldPatch::named(name(f)).with_type(DataType::Boolean))
+                        .collect(),
+                ),
+                None,
+            )
+            .expect("add the flags");
+        let value = |r: usize, f: usize| match ((r + f) % TRUE_EVERY, (r + f) % NULL_EVERY) {
+            (0, _) => Some(true),
+            (_, 0) => None,
+            _ => Some(false),
+        };
+        let mut fields = vec![Field::new("title", DataType::LargeUtf8, false)];
+        fields.extend((0..FLAGS).map(|f| Field::new(name(f), DataType::Boolean, true)));
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(LargeStringArray::from(
+            (0..ROWS).map(|r| format!("row{r:02}")).collect::<Vec<_>>(),
+        ))];
+        columns.extend((0..FLAGS).map(|f| {
+            Arc::new(BooleanArray::from(
+                (0..ROWS).map(|r| value(r, f)).collect::<Vec<_>>(),
+            )) as ArrayRef
+        }));
+        let wide = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("batch");
+        table.append(&wide, None).expect("append with the flags");
+        let rows_where = |keep: &dyn Fn(usize) -> bool| -> Vec<String> {
+            (0..ROWS)
+                .filter(|&r| keep(r))
+                .map(|r| format!("row{r:02}"))
+                .collect()
+        };
+        let (first, middle, last) = (0, MIDDLE, FLAGS - 1);
+        let check = |stage: &str| {
+            for f in [first, middle, last] {
+                let sql = format!("SELECT title FROM late WHERE {}", name(f));
+                let want = rows_where(&|r| value(r, f) == Some(true));
+                assert_eq!(titles_of(&conn, &sql), want, "{stage}: {sql}");
+            }
+            let sql = format!(
+                "SELECT title FROM late WHERE {} OR {}",
+                name(first),
+                name(last)
+            );
+            let want =
+                rows_where(&|r| value(r, first) == Some(true) || value(r, last) == Some(true));
+            assert_eq!(titles_of(&conn, &sql), want, "{stage}: {sql}");
+            // True in the same rows, so their AND is either's rows.
+            let sql = format!(
+                "SELECT title FROM late WHERE {} AND {}",
+                name(middle),
+                name(middle + TRUE_EVERY)
+            );
+            let want = rows_where(&|r| value(r, middle) == Some(true));
+            assert_eq!(titles_of(&conn, &sql), want, "{stage}: {sql}");
+            let sql = format!("SELECT title FROM late WHERE {} IS NOT TRUE", name(last));
+            let mut want = vec!["early0".to_string(), "early1".to_string()];
+            want.extend(rows_where(&|r| value(r, last) != Some(true)));
+            want.sort();
+            assert_eq!(titles_of(&conn, &sql), want, "{stage}: {sql}");
+            // A NULL in the negated flag keeps the row out, as the row filter would.
+            let sql = format!(
+                "SELECT title FROM late WHERE {} AND NOT {}",
+                name(first),
+                name(last)
+            );
+            let want =
+                rows_where(&|r| value(r, first) == Some(true) && value(r, last) == Some(false));
+            assert_eq!(titles_of(&conn, &sql), want, "{stage}: {sql}");
+        };
+        check("appended");
+        table
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: 2,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        let reader = table.local_handle().reader().expect("reader");
+        assert_eq!(reader.n_superfiles(), 1, "the compaction merged both files");
+        assert!(
+            reader
+                .manifest()
+                .get_all_superfiles()
+                .iter()
+                .all(|e| e.fts_summary.contains_key(&FieldId::FLAGS)),
+            "the merged superfile holds the flag index"
+        );
+        check("compacted");
+    }
+
+    /// The flag columns of the flag property tables.
+    const FLAG_NAMES: [&str; 3] = ["a", "b", "c"];
+
+    /// A flag property table: a unique `title`, a `tag` with a text index, and the nullable
+    /// flags [`FLAG_NAMES`].
+    fn flag_table_schema() -> SchemaRef {
+        let mut fields = vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("tag", DataType::LargeUtf8, false),
+        ];
+        fields.extend(
+            FLAG_NAMES
+                .iter()
+                .map(|name| Field::new(*name, DataType::Boolean, true)),
+        );
+        Arc::new(Schema::new(fields))
+    }
+
+    /// One row of a flag property table: its title, whether its tag is `red` (else `blue`), and
+    /// each flag's value.
+    #[derive(Clone, Debug)]
+    struct FlagRow {
+        title: String,
+        red: bool,
+        flags: [Option<bool>; 3],
+    }
+
+    /// `rows` as a batch of [`flag_table_schema`].
+    fn flag_batch(rows: &[FlagRow]) -> RecordBatch {
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(LargeStringArray::from(
+                rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>(),
+            )),
+            Arc::new(LargeStringArray::from(
+                rows.iter()
+                    .map(|r| if r.red { "red" } else { "blue" })
+                    .collect::<Vec<_>>(),
+            )),
+        ];
+        columns.extend((0..FLAG_NAMES.len()).map(|f| {
+            Arc::new(BooleanArray::from(
+                rows.iter().map(|r| r.flags[f]).collect::<Vec<_>>(),
+            )) as ArrayRef
+        }));
+        RecordBatch::try_new(flag_table_schema(), columns).expect("flag batch")
+    }
+
+    /// A boolean expression over the flags of a [`FlagRow`], in SQL's three-valued logic.
+    #[derive(Clone, Debug)]
+    enum FlagExpr {
+        /// `c`
+        Bare(usize),
+        /// `c = true`
+        EqTrue(usize),
+        /// `c IS TRUE`
+        IsTrue(usize),
+        /// `c IS FALSE`
+        IsFalse(usize),
+        /// `c IS NOT TRUE`
+        IsNotTrue(usize),
+        /// `text_match(tag, 'red')`
+        Red,
+        Not(Box<FlagExpr>),
+        And(Box<FlagExpr>, Box<FlagExpr>),
+        Or(Box<FlagExpr>, Box<FlagExpr>),
+    }
+
+    impl FlagExpr {
+        fn sql(&self) -> String {
+            match self {
+                Self::Bare(f) => FLAG_NAMES[*f].to_string(),
+                Self::EqTrue(f) => format!("{} = true", FLAG_NAMES[*f]),
+                Self::IsTrue(f) => format!("{} IS TRUE", FLAG_NAMES[*f]),
+                Self::IsFalse(f) => format!("{} IS FALSE", FLAG_NAMES[*f]),
+                Self::IsNotTrue(f) => format!("{} IS NOT TRUE", FLAG_NAMES[*f]),
+                Self::Red => "text_match(tag, 'red')".to_string(),
+                Self::Not(e) => format!("NOT ({})", e.sql()),
+                Self::And(a, b) => format!("({}) AND ({})", a.sql(), b.sql()),
+                Self::Or(a, b) => format!("({}) OR ({})", a.sql(), b.sql()),
+            }
+        }
+
+        /// The expression's value on `row`: `None` is SQL's NULL.
+        fn eval(&self, row: &FlagRow) -> Option<bool> {
+            match self {
+                Self::Bare(f) | Self::EqTrue(f) => row.flags[*f],
+                Self::IsTrue(f) => Some(row.flags[*f] == Some(true)),
+                Self::IsFalse(f) => Some(row.flags[*f] == Some(false)),
+                Self::IsNotTrue(f) => Some(row.flags[*f] != Some(true)),
+                Self::Red => Some(row.red),
+                Self::Not(e) => e.eval(row).map(|v| !v),
+                Self::And(a, b) => match (a.eval(row), b.eval(row)) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                },
+                Self::Or(a, b) => match (a.eval(row), b.eval(row)) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                },
+            }
+        }
+    }
+
+    fn flag_expr() -> impl Strategy<Value = FlagExpr> {
+        let flag = 0..FLAG_NAMES.len();
+        let leaf = prop_oneof![
+            flag.clone().prop_map(FlagExpr::Bare),
+            flag.clone().prop_map(FlagExpr::EqTrue),
+            flag.clone().prop_map(FlagExpr::IsTrue),
+            flag.clone().prop_map(FlagExpr::IsFalse),
+            flag.prop_map(FlagExpr::IsNotTrue),
+            Just(FlagExpr::Red),
+        ];
+        leaf.prop_recursive(3, 12, 2, |inner| {
+            prop_oneof![
+                inner.clone().prop_map(|e| FlagExpr::Not(Box::new(e))),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| FlagExpr::And(Box::new(a), Box::new(b))),
+                (inner.clone(), inner).prop_map(|(a, b)| FlagExpr::Or(Box::new(a), Box::new(b))),
+            ]
+        })
+    }
+
+    /// Appends of [`FlagRow`]s, each with whether it is written without the flag index, and
+    /// which rows are deleted afterwards. Titles are unique across all of them.
+    fn flag_appends() -> impl Strategy<Value = (Vec<(Vec<FlagRow>, bool)>, Vec<bool>)> {
+        let cell = prop_oneof![Just(Some(true)), Just(Some(false)), Just(None)];
+        let row = (any::<bool>(), [cell.clone(), cell.clone(), cell]);
+        let append = (prop::collection::vec(row, 1..10), any::<bool>());
+        prop::collection::vec(append, 2..5).prop_flat_map(|appends| {
+            let n: usize = appends.iter().map(|(rows, _)| rows.len()).sum();
+            let mut next = 0;
+            let appends: Vec<(Vec<FlagRow>, bool)> = appends
+                .into_iter()
+                .map(|(rows, without)| {
+                    let rows = rows
+                        .into_iter()
+                        .map(|(red, flags)| {
+                            next += 1;
+                            FlagRow {
+                                title: format!("r{next:03}"),
+                                red,
+                                flags,
+                            }
+                        })
+                        .collect();
+                    (rows, without)
+                })
+                .collect();
+            (Just(appends), prop::collection::vec(any::<bool>(), n))
+        })
+    }
+
+    /// The titles of the rows of `rows` that `expr` keeps, sorted.
+    fn titles_kept(rows: &[FlagRow], expr: &FlagExpr) -> Vec<String> {
+        let mut out: Vec<String> = rows
+            .iter()
+            .filter(|r| expr.eval(r) == Some(true))
+            .map(|r| r.title.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Have `table` write its next superfiles without the flag index, as an engine without one
+    /// does, or with it.
+    fn write_without_flag_index(table: &Supertable, without: bool) {
+        table
+            .local_handle()
+            .options()
+            .writes_without_flag_index
+            .store(without, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether every superfile of `table` holds the flag index.
+    fn every_file_flagged(table: &Supertable) -> bool {
+        let reader = table.local_handle().reader().expect("reader");
+        reader
+            .manifest()
+            .get_all_superfiles()
+            .iter()
+            .all(|e| e.fts_summary.contains_key(&FieldId::FLAGS))
+    }
+
+    /// Check each of `exprs` on `table`, and its count, against the rows the same expression
+    /// keeps of `rows` in SQL's own logic.
+    fn check_flag_exprs(conn: &Connection, rows: &[FlagRow], exprs: &[FlagExpr], stage: &str) {
+        for expr in exprs {
+            let filter = expr.sql();
+            let want = titles_kept(rows, expr);
+            let sql = format!("SELECT title FROM flagprop WHERE {filter}");
+            assert_eq!(titles_of(conn, &sql), want, "{stage}: {sql}");
+            let count = format!("SELECT count(*) FROM flagprop WHERE {filter}");
+            let n = conn.query_sql(&count).expect(&count)[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 count")
+                .value(0);
+            assert_eq!(n as usize, want.len(), "{stage}: {count}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+        /// Flag filters give the rows SQL's own logic gives, on a table with a text index,
+        /// whichever files hold the flag index: after appends some of which are written without
+        /// it (as an engine without one writes them), after deletes, after a compaction that
+        /// merges the files with and without it, and after a reindex.
+        #[test]
+        fn flag_filters_match_sql_logic_through_every_change(
+            (appends, deleted) in flag_appends(),
+            exprs in prop::collection::vec(flag_expr(), 1..12),
+        ) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+            let table = conn
+                .create_table("flagprop", flag_table_schema(), IndexSpec::new().fts("tag"))
+                .expect("create");
+            let mut rows: Vec<FlagRow> = Vec::new();
+            for (batch, without) in &appends {
+                write_without_flag_index(&table, *without);
+                table.append(&flag_batch(batch), None).expect("append");
+                rows.extend(batch.iter().cloned());
+            }
+            write_without_flag_index(&table, false);
+            check_flag_exprs(&conn, &rows, &exprs, "appended");
+
+            let gone: Vec<Expr> = rows
+                .iter()
+                .zip(&deleted)
+                .filter(|(_, d)| **d)
+                .map(|(r, _)| lit(r.title.clone()))
+                .collect();
+            if !gone.is_empty() {
+                table.delete(col("title").in_list(gone, false)).expect("delete");
+                rows = rows
+                    .into_iter()
+                    .zip(&deleted)
+                    .filter(|(_, d)| !**d)
+                    .map(|(r, _)| r)
+                    .collect();
+            }
+            check_flag_exprs(&conn, &rows, &exprs, "deleted");
+
+            table
+                .optimize(&OptimizeOptions::compact(CompactionSettings {
+                    min_superfiles_for_merge: 2,
+                    ..CompactionSettings::default()
+                }))
+                .expect("optimize");
+            prop_assert!(every_file_flagged(&table), "the compaction derives the flag index");
+            check_flag_exprs(&conn, &rows, &exprs, "compacted");
+        }
+    }
+
+    /// A reindex finds the files written without the flag index, derives it for them from
+    /// their rows, and leaves the text index as it was: the filters read the same rows before
+    /// and after, and a second run finds nothing to do. Before it, the file without the index
+    /// leaves a flag a row filter, read from its column; after it, the index answers the flag.
+    #[test]
+    fn reindex_derives_the_flag_index_a_file_lacks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let table = conn
+            .create_table("flagprop", flag_table_schema(), IndexSpec::new().fts("tag"))
+            .expect("create");
+        let row = |n: usize, red: bool, flags: [Option<bool>; 3]| FlagRow {
+            title: format!("r{n:03}"),
+            red,
+            flags,
+        };
+        let old = vec![
+            row(1, true, [Some(true), Some(true), None]),
+            row(2, false, [Some(true), None, Some(false)]),
+            row(3, true, [Some(false), Some(true), Some(true)]),
+        ];
+        let new = vec![
+            row(4, true, [Some(true), Some(false), Some(true)]),
+            row(5, false, [None, Some(true), Some(true)]),
+        ];
+        write_without_flag_index(&table, true);
+        table.append(&flag_batch(&old), None).expect("append old");
+        write_without_flag_index(&table, false);
+        table.append(&flag_batch(&new), None).expect("append new");
+        assert!(
+            !every_file_flagged(&table),
+            "the first file holds no flag index"
+        );
+        let rows: Vec<FlagRow> = old.into_iter().chain(new).collect();
+        let exprs = [
+            FlagExpr::Bare(0),
+            FlagExpr::And(Box::new(FlagExpr::Red), Box::new(FlagExpr::Bare(1))),
+            FlagExpr::And(
+                Box::new(FlagExpr::Red),
+                Box::new(FlagExpr::Not(Box::new(FlagExpr::Bare(2)))),
+            ),
+            FlagExpr::Or(Box::new(FlagExpr::Bare(1)), Box::new(FlagExpr::IsFalse(2))),
+        ];
+        check_flag_exprs(&conn, &rows, &exprs, "before the reindex");
+        let bare = format!("SELECT title FROM flagprop WHERE {}", FLAG_NAMES[0]);
+        let plan = plan_of(&conn, &bare);
+        assert!(
+            plan.contains("Filter: "),
+            "a file without the flag index leaves the flag a row filter:\n{plan}"
+        );
+        let report = table.reindex(&ReindexOptions::default()).expect("reindex");
+        assert_eq!(
+            report.rewritten, 1,
+            "the file without the flag index is rewritten"
+        );
+        assert!(
+            every_file_flagged(&table),
+            "the reindex derives the flag index"
+        );
+        check_flag_exprs(&conn, &rows, &exprs, "after the reindex");
+        let plan = plan_of(&conn, &bare);
+        assert!(
+            !plan.contains("Filter: "),
+            "with the flag index in every file, it answers the flag whole:\n{plan}"
+        );
+        let again = table.reindex(&ReindexOptions::default()).expect("reindex");
+        assert_eq!(again.rewritten, 0, "nothing is left to repair");
+    }
+
+    /// Hydrate loads a table with boolean columns, and the files it writes hold the flag index,
+    /// derived from their rows, so flag filters read it.
+    #[test]
+    fn hydrate_writes_the_flag_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("a", DataType::Boolean, true),
+            Field::new("b", DataType::Boolean, true),
+        ]));
+        let table = conn
+            .create_table("flagprop", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(LargeStringArray::from(vec!["p", "q", "r", "s"])),
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(true),
+                    None,
+                    Some(false),
+                ])),
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                    None,
+                ])),
+            ],
+        )
+        .expect("batch");
+        let loaded = table
+            .hydrate(
+                RecordBatchIterator::new(vec![Ok(batch)], Arc::clone(&schema)),
+                1_000,
+            )
+            .expect("hydrate a table with flags");
+        assert_eq!(loaded, 4);
+        assert!(every_file_flagged(&table), "hydrate writes the flag index");
+        for (filter, want) in [
+            ("a", vec!["p", "q"]),
+            ("a AND b", vec!["p"]),
+            ("a AND NOT b", vec!["q"]),
+            ("a OR b", vec!["p", "q", "r"]),
+        ] {
+            let sql = format!("SELECT title FROM flagprop WHERE {filter}");
+            assert_eq!(titles_of(&conn, &sql), want, "{sql}");
+        }
+    }
+
+    /// No column, scalar or dynamic, can take the flag index's name.
+    #[test]
+    fn the_flag_index_name_is_reserved() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let reserved = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new(FLAGS_COLUMN, DataType::Boolean, true),
+        ]));
+        assert!(
+            conn.create_table("reserved", reserved, IndexSpec::new())
+                .is_err(),
+            "a declared column named {FLAGS_COLUMN} is refused"
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("a", DataType::Boolean, true),
+        ]));
+        let table = conn
+            .create_table("open", schema, IndexSpec::new())
+            .expect("create");
+        let extra = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("title", DataType::LargeUtf8, false),
+                Field::new("a", DataType::Boolean, true),
+                Field::new(FLAGS_COLUMN, DataType::Boolean, true),
+            ])),
+            vec![
+                Arc::new(LargeStringArray::from(vec!["p"])),
+                Arc::new(BooleanArray::from(vec![Some(true)])),
+                Arc::new(BooleanArray::from(vec![Some(true)])),
+            ],
+        )
+        .expect("batch");
+        assert!(
+            table.append(&extra, None).is_err(),
+            "a batch column named {FLAGS_COLUMN} is refused"
+        );
     }
 
     /// Distinct values one append of the past-the-limits fixture holds: a table past what a

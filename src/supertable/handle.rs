@@ -3718,6 +3718,7 @@ mod tests {
     fn entry(n_docs: u64) -> Arc<SuperfileEntry> {
         let id = Uuid::new_v4();
         Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -6771,6 +6772,226 @@ mod tests {
         );
     }
 
+    /// A cell split streamed (`stream_split_cell`: its rows read a piece at a
+    /// time, its children planned from a sample and filled from spills), as
+    /// one whose whole split the memory budget refuses is, lands like the
+    /// whole-cell repack: both populated cells split, every row in exactly
+    /// one child, no child past its share of the cell, one packed shard, one
+    /// commit, parents superseded and the upload pin cleared.
+    #[test]
+    fn a_streamed_split_lands_children_as_the_whole_cell_split_does() {
+        use std::sync::Arc;
+
+        use arrow_array::{Array, FixedSizeListArray, Float32Array, LargeStringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        use crate::{
+            superfile::{
+                builder::{FtsConfig, VectorConfig},
+                vector::{distance::Metric, rerank_codec::RerankCodec},
+            },
+            supertable::{
+                manifest::list::PartitionStrategy,
+                slow_vector_state,
+                writer::{scan_cell_parents, split_repack_bulk},
+            },
+        };
+
+        let dim = 16usize;
+        let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new(
+                "emb",
+                DataType::FixedSizeList(item_field.clone(), dim as i32),
+                false,
+            ),
+        ]));
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("pool"),
+        );
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let options = SupertableOptions::new(
+            schema.clone(),
+            vec![FtsConfig::new("title")],
+            vec![VectorConfig {
+                column: "emb".into(),
+                dim,
+                rot_seed: 7,
+                metric: Metric::Cosine,
+                rerank_codec: RerankCodec::Sq8Residual,
+                provided_centroids: None,
+            }],
+        )
+        .expect("valid options")
+        .with_storage(Arc::clone(&storage))
+        .with_writer_pool(pool);
+        let st = Supertable::create(options).expect("create");
+
+        const N: usize = 16;
+        let titles = LargeStringArray::from((0..N).map(|i| format!("doc-{i}")).collect::<Vec<_>>());
+        let mut flat = vec![0.0f32; N * dim];
+        for r in 0..N {
+            flat[r * dim + usize::from(r >= N / 2)] = 1.0;
+        }
+        let fsl = FixedSizeListArray::new(
+            item_field.clone(),
+            dim as i32,
+            Arc::new(Float32Array::from(flat)),
+            None,
+        );
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(titles) as Arc<dyn Array>,
+                Arc::new(fsl) as Arc<dyn Array>,
+            ],
+        )
+        .expect("batch");
+        let mut w = st.writer().expect("writer");
+        w.append(&batch).expect("append");
+        w.commit().expect("commit");
+        st.drain_vectors_to_cells_sync().expect("drain to cells");
+
+        let hidden = st
+            .reader()
+            .expect("reader")
+            .vector_index_table()
+            .expect("hidden index")
+            .clone();
+        let manifest_before = Arc::clone(hidden.reader().expect("reader").manifest());
+        let n_cent_before = match manifest_before.get_partition_strategy() {
+            PartitionStrategy::VectorCell { clusters, .. } => clusters.n_cent,
+            other => panic!("hidden must be VectorCell after drain, got {other:?}"),
+        };
+        let manifest_id_before = manifest_before.manifest_id;
+        let superfiles_before = manifest_before.superfiles.len();
+
+        let inner = hidden.inner().clone();
+        let (scan_counts, parents_by_cell) = hidden
+            .block_on_query(scan_cell_parents(&inner, &manifest_before, None))
+            .expect("cell index scan");
+        let mut candidates: Vec<(u32, u64)> = scan_counts
+            .iter()
+            .filter(|&(_, &n)| n > 0)
+            .map(|(&cell, &n)| (cell, n))
+            .collect();
+        candidates.sort_unstable();
+        assert!(
+            candidates.len() >= 2,
+            "two directions must drain into two cells, got {scan_counts:?}"
+        );
+
+        inner
+            .options
+            .streams_cell_splits
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let outcome = hidden
+            .block_on_query(split_repack_bulk(
+                &inner,
+                &manifest_before,
+                candidates.clone(),
+                0.0,
+                &parents_by_cell,
+            ))
+            .expect("bulk repack");
+
+        let mut appended_total = 0u32;
+        for (cell, result) in &outcome.per_cell {
+            let children = result
+                .as_ref()
+                .unwrap_or_else(|| panic!("cell {cell} must split, not no-op"));
+            assert!(children.len() >= 2, "a split has at least two children");
+            assert_eq!(children[0].0, *cell, "child 0 reuses the parent id");
+            appended_total += children.len() as u32 - 1;
+            let child_sum: u64 = children.iter().map(|(_, n)| *n).sum();
+            let expected = candidates
+                .iter()
+                .find(|(c, _)| c == cell)
+                .map(|(_, n)| *n)
+                .unwrap_or(0);
+            assert_eq!(
+                child_sum, expected,
+                "children of cell {cell} conserve its physical postings"
+            );
+            let share = expected.div_ceil(children.len() as u64);
+            assert!(
+                children.iter().all(|(_, n)| *n <= share),
+                "no child of cell {cell} holds past its share {share}: {children:?}"
+            );
+        }
+
+        let reader = hidden.reader().expect("reader");
+        let manifest = reader.manifest();
+        // Membership publishes ONCE; the single shard's slow-CAS upload pin
+        // is its own etag-CAS list+pointer stamp (the drain's per-shard
+        // checkpoint behavior), so the id advances by shards + 1.
+        assert_eq!(
+            manifest.manifest_id,
+            manifest_id_before + 2,
+            "one pin stamp (single shard) + ONE membership commit"
+        );
+        assert_eq!(
+            manifest.superfiles.len(),
+            superfiles_before + 1,
+            "every child lands in ONE packed shard superfile (shard_count 1) — write-once output"
+        );
+        match manifest.get_partition_strategy() {
+            PartitionStrategy::VectorCell { clusters, .. } => {
+                assert_eq!(
+                    clusters.n_cent,
+                    n_cent_before + appended_total,
+                    "grid grows by every split's appended children"
+                );
+            }
+            other => panic!("still VectorCell, got {other:?}"),
+        }
+        let superseded = manifest
+            .get_superseded_cells()
+            .expect("persisted list carries a superseded map");
+        for (cell, _) in &candidates {
+            let parent_superseded = manifest.superfiles.iter().any(|e| {
+                superseded
+                    .get(&e.superfile_id)
+                    .is_some_and(|cells| cells.contains(cell))
+            });
+            assert!(
+                parent_superseded,
+                "cell {cell}'s parent survives with the cell marked superseded"
+            );
+        }
+        // The publish's own slow-state restamp carries no pending state:
+        // the upload pin is cleared atomically with the commit. The blob
+        // URI is relative to the HIDDEN table's prefixed provider, so load
+        // through it — not the user-root provider.
+        let (uri, hash) = manifest
+            .slow_vector_state_blob()
+            .expect("hidden manifest carries a slow-state ref");
+        let hidden_storage = inner
+            .options
+            .storage
+            .clone()
+            .expect("hidden table has storage");
+        let state = hidden
+            .block_on_query(slow_vector_state::load_full_state(
+                hidden_storage.as_ref(),
+                None,
+                uri,
+                &hash,
+                &LegacyNames::none(),
+            ))
+            .expect("slow state loads");
+        assert!(
+            state.pending_drain.is_none(),
+            "the repack's upload pin is cleared by the publish"
+        );
+    }
+
     /// Storage wrapper for split failure-path tests: delegates to LocalFS
     /// but fails superfile-data PUTs once armed, so a split's upload phase
     /// errors after its pin stamp has landed.
@@ -8058,6 +8279,182 @@ mod tests {
         assert!(
             !stamped,
             "an all-zero width law must not trigger calibration"
+        );
+    }
+
+    /// A recalibration whose decoded rows the connection budget cannot hold
+    /// does not run: it stamps nothing and the stamped law stays as it was.
+    /// Once the budget has room, the same pass stamps.
+    #[test]
+    fn recalibration_the_budget_refuses_keeps_the_stamped_law() {
+        use std::sync::Arc;
+
+        use arrow_array::{Array, FixedSizeListArray, Float32Array, LargeStringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        use crate::{
+            memory::ConnectionMemoryBudget,
+            superfile::{
+                builder::{FtsConfig, VectorConfig},
+                vector::{distance::Metric, rerank_codec::RerankCodec},
+            },
+            supertable::{
+                manifest::list::PartitionStrategy,
+                writer::{CommitListMetadata, persist_commit_async, recalibrate_probe_laws},
+            },
+        };
+
+        const LIMIT: u64 = 1 << 30;
+        /// What the held reservation leaves free: less than one decoded row.
+        const LEFT_FREE: usize = 64;
+        const STALE_WIDTH: u32 = 33;
+        const N: usize = 48;
+
+        let dim = 16usize;
+        let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new(
+                "emb",
+                DataType::FixedSizeList(item_field.clone(), dim as i32),
+                false,
+            ),
+        ]));
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("pool"),
+        );
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let mut options = SupertableOptions::new(
+            schema.clone(),
+            vec![FtsConfig::new("title")],
+            vec![VectorConfig {
+                column: "emb".into(),
+                dim,
+                rot_seed: 7,
+                metric: Metric::Cosine,
+                rerank_codec: RerankCodec::Sq8Residual,
+                provided_centroids: None,
+            }],
+        )
+        .expect("valid options")
+        .with_storage(Arc::clone(&storage))
+        .with_writer_pool(pool);
+        options.connection_memory_budget = ConnectionMemoryBudget::with_limit(LIMIT);
+        let budget = Arc::clone(&options.connection_memory_budget);
+        let st = Supertable::create(options).expect("create");
+
+        let titles = LargeStringArray::from((0..N).map(|i| format!("doc-{i}")).collect::<Vec<_>>());
+        let flat = Float32Array::from(vec![1.0f32; N * dim]);
+        let fsl = FixedSizeListArray::new(item_field.clone(), dim as i32, Arc::new(flat), None);
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(titles) as Arc<dyn Array>,
+                Arc::new(fsl) as Arc<dyn Array>,
+            ],
+        )
+        .expect("batch");
+        let mut w = st.writer().expect("writer");
+        w.append(&batch).expect("append");
+        w.commit().expect("commit");
+        drop(w);
+        st.drain_vectors_to_cells_sync().expect("drain to cells");
+
+        let hidden = st
+            .reader()
+            .expect("reader")
+            .vector_index_table()
+            .expect("hidden index")
+            .clone();
+        let width_law = || match hidden
+            .reader()
+            .expect("hidden reader")
+            .manifest()
+            .get_partition_strategy()
+        {
+            PartitionStrategy::VectorCell { routing, .. } => routing.width_for_k,
+            other => panic!("hidden index must be VectorCell, got {other:?}"),
+        };
+        // Plant a stale width so a pass that runs has a change to stamp.
+        let PartitionStrategy::VectorCell {
+            clusters,
+            column,
+            routing: mut planted,
+        } = hidden
+            .reader()
+            .expect("hidden reader")
+            .manifest()
+            .get_partition_strategy()
+        else {
+            panic!("hidden index must be VectorCell");
+        };
+        planted.width_for_k = [STALE_WIDTH; 4];
+        let list_metadata = CommitListMetadata {
+            partition_strategy: Some(PartitionStrategy::VectorCell {
+                column,
+                clusters,
+                routing: planted,
+            }),
+            drained_ranges: None,
+            global_vector_index: None,
+            superseded_cells_additions: None,
+            tombstone_stamps: None,
+            split_checks_additions: None,
+            graph_ref: None,
+            schema: None,
+            expected_schema_id: None,
+            built_schema: None,
+            bootstrap_grid: false,
+            idempotency_token: None,
+            mark_mutation_tokens: false,
+        };
+        let no_removals = Vec::new();
+        let planted_manifest = hidden
+            .block_on_query(persist_commit_async(
+                hidden.inner(),
+                hidden
+                    .inner()
+                    .options
+                    .storage
+                    .clone()
+                    .expect("hidden table has storage"),
+                Vec::new(),
+                &no_removals,
+                Vec::new(),
+                Vec::new(),
+                list_metadata,
+                Vec::new(),
+            ))
+            .expect("plant stale law");
+        hidden.inner().manifest.store(planted_manifest);
+        assert!(
+            Arc::ptr_eq(&budget, &hidden.inner().options.connection_memory_budget),
+            "the hidden index draws on its table's budget"
+        );
+
+        let held = budget
+            .try_reserve(budget.remaining().expect("a bounded budget") - LEFT_FREE)
+            .expect("hold all but a few bytes");
+        let stamped = hidden
+            .block_on_query(recalibrate_probe_laws(hidden.inner()))
+            .expect("a refused recalibration is not an error");
+        assert!(!stamped, "a refused pass stamps nothing");
+        assert_eq!(width_law(), [STALE_WIDTH; 4], "the stamped law stays");
+
+        drop(held);
+        let stamped = hidden
+            .block_on_query(recalibrate_probe_laws(hidden.inner()))
+            .expect("recalibrate with room");
+        assert!(stamped, "with room, the pass stamps");
+        assert!(
+            width_law()[0] < STALE_WIDTH,
+            "the measured width replaces the stale one, got {:?}",
+            width_law()
         );
     }
 

@@ -123,7 +123,7 @@ use crate::{
             },
             fts::TermCounts,
             group_counts::GROUP_COUNTS_COUNT,
-            provider::{CountedRange, SupertableProvider},
+            provider::{CountedRange, SupertableProvider, flag_shape},
             range_counts::RangeBucket,
             skip::{ColumnTypeGuard, file_lacks_column},
             sql::term_counts_batch,
@@ -705,11 +705,13 @@ fn try_rewrite_wanting(
     // literal row directly. This handles SUM/AVG as well as COUNT/MIN/MAX
     // and avoids invoking the provider's Parquet scan at all. Otherwise only
     // the superfiles they don't answer for are scanned. So is an aggregate
-    // under a filter that changes none of its outputs.
-    if let Some((scan, whole, filter)) = whole_table_input(agg, &kinds) {
-        let Some(provider) = provider_of(scan) else {
-            return Ok(None);
-        };
+    // under a filter that changes none of its outputs, the scan's own
+    // filters included when each holds for every row. A scan whose filters
+    // the index answers keeps fewer rows than the statistics describe: it is
+    // left to the filtered shapes below, which count a flag the index answers.
+    if let Some((scan, whole, filter)) = whole_table_input(agg, &kinds)
+        && let Some(provider) = provider_of(scan)
+    {
         // One read of each superfile's deleted rows for the statement: the
         // statistics and the residual scan see the same ones.
         let provider = &provider.reading_tombstones_once();
@@ -726,12 +728,16 @@ fn try_rewrite_wanting(
     }
 
     // Input shape: Filter over TableScan (a pure-column Projection in
-    // between is looked through).
-    let (predicate, scan) = match peel_input(agg.input.as_ref()) {
-        Some(found) => found,
-        None => return Ok(None),
+    // between is looked through), or a scan that answers its flag filters
+    // itself ([`peel_flag_scan`]).
+    let (predicate, scan, provider) = match peel_input(agg.input.as_ref()) {
+        Some((predicate, scan)) => (predicate, scan, provider_of(scan)),
+        None => match peel_flag_scan(agg.input.as_ref()) {
+            Some((predicate, scan)) => (predicate, scan, provider_beside_filters(scan)),
+            None => return Ok(None),
+        },
     };
-    let Some(provider) = provider_of(scan) else {
+    let Some(provider) = provider else {
         return Ok(None);
     };
     let predicate = without_implied_not_null(&predicate);
@@ -2957,6 +2963,24 @@ fn peel_input(input: &LogicalPlan) -> Option<(Expr, &TableScan)> {
     Some((predicate.clone(), scan))
 }
 
+/// A table scan that applies its own filters, each a flag tested on its own
+/// ([`flag_shape`]), with nothing left above it: the scan answers them
+/// exactly from a flag index, so the planner leaves no `Filter`. They are
+/// still the filter the flag's statistics count, so their conjunction is
+/// returned beside the scan; a residual scan applies it again as a filter.
+/// `None` for a scan with no filters or with any other kind.
+fn peel_flag_scan(input: &LogicalPlan) -> Option<(Expr, &TableScan)> {
+    let scan = peel_unfiltered_scan(input)?;
+    if !scan
+        .filters
+        .iter()
+        .all(|filter| flag_shape(filter).is_some())
+    {
+        return None;
+    }
+    Some((conjunction(scan.filters.iter().cloned())?, scan))
+}
+
 /// Peel an unfiltered aggregate input down to its table scan, looking through
 /// the same pure-column projection admitted by [`peel_input`].
 fn peel_unfiltered_scan(input: &LogicalPlan) -> Option<&TableScan> {
@@ -2998,20 +3022,24 @@ fn peel_not_null_filter<'a>(input: &'a LogicalPlan, column: &str) -> Option<&'a 
 /// counting provider (this rule's own range count) is refused for the same
 /// reason.
 fn provider_of(scan: &TableScan) -> Option<&SupertableProvider> {
+    provider_beside_filters(scan).filter(|provider| !provider.has_exact_filter(&scan.filters))
+}
+
+/// [`provider_of`] without its refusal of a scan's exact filters, for a
+/// rewrite that answers those filters itself ([`peel_flag_scan`]).
+fn provider_beside_filters(scan: &TableScan) -> Option<&SupertableProvider> {
     // DataFusion 54 dropped `as_any` for an `Any` supertrait; downcast through
     // its provided `downcast_ref` (auto-derefs the `Arc`).
     let source = scan.source.downcast_ref::<DefaultTableSource>()?;
     let provider = source.table_provider.downcast_ref::<SupertableProvider>()?;
-    (!provider.is_segment_restricted()
-        && !provider.has_exact_filter(&scan.filters)
-        && !provider.is_counting())
-    .then_some(provider)
+    (!provider.is_segment_restricted() && !provider.is_counting()).then_some(provider)
 }
 
 /// Strictly extract a single-column range from the predicate: a
 /// conjunction whose every leaf is `col <op> literal` (or `literal
 /// <op> col`) over ONE shared column, ops in `> >= < <= =` /
-/// `BETWEEN`. Any other leaf → `None` (the rewrite must see the whole
+/// `BETWEEN`, or a column tested on its own ([`flag_shape`]: `= true` or
+/// `= false`). Any other leaf → `None` (the rewrite must see the whole
 /// predicate or nothing).
 fn extract_range(predicate: &Expr) -> Option<RangeFilter> {
     let mut leaves: Vec<(String, Operator, ScalarValue)> = Vec::new();
@@ -3062,6 +3090,21 @@ fn extract_range(predicate: &Expr) -> Option<RangeFilter> {
 }
 
 fn collect_range_leaves(expr: &Expr, out: &mut Vec<(String, Operator, ScalarValue)>) -> Option<()> {
+    // A column tested on its own is the equality it means in a filter
+    // (`flag` is `flag = true`, `NOT flag` is `flag = false`), which the
+    // planner has already simplified away. Nothing here checks the column is
+    // boolean (`COUNT(*) FILTER (WHERE n)` is not cast, and a filter also
+    // takes a null or dictionary-of-boolean column); the leaf only classifies
+    // files on the column's statistics, which for any other type never
+    // compare with a boolean, so such a file is scanned, not counted.
+    if let Some((column, value)) = flag_shape(expr) {
+        out.push((
+            column.name.clone(),
+            Operator::Eq,
+            ScalarValue::Boolean(Some(value)),
+        ));
+        return Some(());
+    }
     match expr {
         Expr::BinaryExpr(binary) if binary.op == Operator::And => {
             collect_range_leaves(&binary.left, out)?;
@@ -3226,6 +3269,7 @@ mod tests {
             superfile::vector::layout::VectorLayout, supertable::manifest::SuperfileEntry,
         };
         let entry = SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,

@@ -41,11 +41,11 @@ use term_index::{PermanentLoadFailure, TermIndex, TermIndexError};
 
 use crate::{
     superfile::{
-        builder::{BuilderOptions, FtsConfig},
-        fts::tokenize::Tokenizer,
+        builder::{BuilderOptions, FLAGS_COLUMN, FtsConfig},
+        fts::{analysis::chain_tokenizer, tokenize::Tokenizer},
         vector::builder::VectorConfig,
     },
-    supertable::options::builder_options_for,
+    supertable::options::{builder_options_for, keeps_flag_index},
 };
 
 pub mod term_range;
@@ -83,6 +83,7 @@ use futures::{
 /// `SuperfileEntry.scalar_stats` / `SuperfileEntry.fts_summary`).
 pub use list::{FtsSummaryAgg, GlobalVectorIndex, RoutingRef, ScalarStatsAgg};
 use rayon::{ThreadPool, prelude::*};
+use roaring::RoaringBitmap;
 use rustc_hash::FxHashSet;
 /// One column's statistics read in place, from a decoded map or a section
 /// row: the one access path the pruner, the planner and the commit share.
@@ -724,9 +725,45 @@ impl ManifestSnapshot {
     pub(crate) fn field_id(&self, column: &str) -> Option<FieldId> {
         if column == self.superfile_list.options.id_column {
             Some(FieldId::ID_COLUMN)
+        } else if column == FLAGS_COLUMN {
+            Some(FieldId::FLAGS)
         } else {
             self.table_schema().id_of(column)
         }
+    }
+
+    /// The term under which the flag index ([`FLAGS_COLUMN`]) holds the rows
+    /// where `column` is true: its id, for a boolean column. `None` for any
+    /// other column, and for one being converted to boolean: a superfile
+    /// written before the conversion holds its old values, which have no
+    /// flag terms.
+    pub(crate) fn flag_id(&self, column: &str) -> Option<FieldId> {
+        let schema = self.table_schema();
+        let field = schema.field_named(column)?;
+        (field.data_type == DataType::Boolean && field.converting_from.is_none())
+            .then_some(field.id)
+    }
+
+    /// Whether every superfile holds the flag index ([`FLAGS_COLUMN`]), as
+    /// its text summaries record. A file written before the index existed,
+    /// or before the table had a boolean column, holds its flags only in
+    /// their columns: until a rewrite derives the index for it, a flag
+    /// filter is read from the columns by the scan, as it is on a table
+    /// without the index.
+    pub(crate) fn flag_index_in_every_superfile(&self) -> bool {
+        self.get_all_superfiles()
+            .iter()
+            .all(|entry| entry.fts_summary.contains_key(&FieldId::FLAGS))
+    }
+
+    /// Whether this table's superfiles keep the flag index
+    /// ([`FLAGS_COLUMN`]; see [`keeps_flag_index`]).
+    pub(crate) fn keeps_flag_index(&self) -> bool {
+        keeps_flag_index(
+            &self
+                .table_schema()
+                .scalar_schema(&self.superfile_list.options.id_column),
+        )
     }
 
     /// Every live column in declared order, unstamped.
@@ -766,6 +803,14 @@ impl ManifestSnapshot {
     /// The analyzer chain of the full-text column `column`, or `None` when
     /// the column carries no full-text index.
     pub(crate) fn try_fts_tokenizer_for(&self, column: &str) -> Option<Arc<dyn Tokenizer>> {
+        if column == FLAGS_COLUMN {
+            let flags = FtsConfig::flags();
+            return Some(chain_tokenizer(
+                flags.analyzer,
+                flags.stopwords,
+                flags.stemmer,
+            ));
+        }
         self.table_schema().fts_tokenizer_for(column)
     }
 
@@ -3791,10 +3836,7 @@ fn section_entries(
         .enumerate()
         .map(|(row, entry)| {
             Arc::new(SuperfileEntry {
-                scalar_stats: ScalarStats::Section {
-                    section: Arc::clone(&section),
-                    row: row as u32,
-                },
+                scalar_stats: ScalarStats::in_section(Arc::clone(&section), row as u32, &entry),
                 ..(*entry).clone()
             })
         })
@@ -4432,10 +4474,7 @@ fn attach_summaries(
         return Ok(part);
     }
     for (row, entry) in part.superfiles.iter_mut().enumerate() {
-        let stats = ScalarStats::Section {
-            section: Arc::clone(&section),
-            row: row as u32,
-        };
+        let stats = ScalarStats::in_section(Arc::clone(&section), row as u32, entry);
         match Arc::get_mut(entry) {
             Some(entry) => entry.scalar_stats = stats,
             None => {
@@ -4951,9 +4990,15 @@ pub enum ScalarStats {
     /// (see [`summaries`]): what every entry of a persisted user table
     /// holds, so a handle's cost per superfile does not grow with the
     /// column count.
+    ///
+    /// The section holds no row for a boolean column the entry records as
+    /// false in every row ([`SuperfileEntry::constant_false`]); `all_false`
+    /// answers for those. Built only by [`Self::in_section`], from the
+    /// entry, so a sectioned entry never loses its all-false columns.
     Section {
         section: Arc<SummariesSection>,
         row: u32,
+        all_false: AllFalseOverlay,
     },
     /// A row of a section the loader could not read, or could not match
     /// to its part. Reads see no statistics, as they would of an empty
@@ -4979,15 +5024,138 @@ impl From<HashMap<FieldId, ScalarStatsAgg>> for ScalarStats {
     }
 }
 
+/// A superfile's boolean columns that are false in every one of its rows,
+/// recorded on its entry by id ([`SuperfileEntry::constant_false`]) in place
+/// of a statistics row each. Every such column has the same statistics, so
+/// one aggregate stands for all of them and is handed out by reference.
+///
+/// The columns stay stored in the superfile: this records what the
+/// statistics would say, nothing about the file's layout.
+#[derive(Debug, PartialEq)]
+pub struct ConstantFalse {
+    ids: RoaringBitmap,
+    /// [`ScalarStatsAgg::all_false`] of the superfile's row count.
+    stats: ScalarStatsAgg,
+}
+
+impl ConstantFalse {
+    /// The all-false columns among a new superfile's statistics `stats`,
+    /// over its `n_docs` rows; `None` when it has none. The one place a
+    /// writer decides them, so every writer records the same columns.
+    pub(crate) fn of_stats(
+        stats: &HashMap<FieldId, ScalarStatsAgg>,
+        n_docs: u64,
+    ) -> Option<Arc<Self>> {
+        let ids: RoaringBitmap = stats
+            .iter()
+            .filter(|(id, agg)| **id != FieldId::ID_COLUMN && agg.is_all_false())
+            .map(|(id, _)| id.0)
+            .collect();
+        Self::of_ids(ids, n_docs)
+    }
+
+    /// `ids` as the all-false columns of a superfile of `n_docs` rows;
+    /// `None` when there are none.
+    fn of_ids(ids: RoaringBitmap, n_docs: u64) -> Option<Arc<Self>> {
+        (!ids.is_empty()).then(|| {
+            Arc::new(Self {
+                ids,
+                stats: ScalarStatsAgg::all_false(n_docs),
+            })
+        })
+    }
+
+    /// The ids as a part entry carries them: a serialized roaring bitmap.
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.ids.serialized_size());
+        // Writing into a `Vec` cannot fail.
+        let _ = self.ids.serialize_into(&mut bytes);
+        bytes
+    }
+
+    /// [`Self::to_bytes`] read back for a superfile of `n_docs` rows.
+    pub(crate) fn from_bytes(bytes: &[u8], n_docs: u64) -> Result<Option<Arc<Self>>, String> {
+        let ids = RoaringBitmap::deserialize_from(bytes)
+            .map_err(|e| format!("all-false column ids: {e}"))?;
+        Ok(Self::of_ids(ids, n_docs))
+    }
+
+    /// Whether `column` is one of the superfile's all-false columns.
+    pub fn contains(&self, column: FieldId) -> bool {
+        self.ids.contains(column.0)
+    }
+
+    /// Every all-false column with the statistics it reads as.
+    fn columns(&self) -> impl Iterator<Item = (FieldId, &ScalarStatsAgg)> + '_ {
+        self.ids.iter().map(|id| (FieldId(id), &self.stats))
+    }
+}
+
+/// The all-false columns a sectioned entry answers for beside its section
+/// row (see [`ScalarStats::Section`]). Made only from the entry it belongs
+/// to ([`ScalarStats::in_section`]).
+#[derive(Debug, Clone)]
+pub struct AllFalseOverlay(Option<Arc<ConstantFalse>>);
+
+impl AllFalseOverlay {
+    /// The statistics of `column` when it is all false.
+    fn get(&self, column: FieldId) -> Option<&ScalarStatsAgg> {
+        self.0
+            .as_deref()
+            .filter(|all| all.contains(column))
+            .map(|all| &all.stats)
+    }
+
+    /// `section_columns`, the columns the section row holds, followed by
+    /// the all-false ones, each wrapped by `wrap`: the one place the overlay
+    /// joins a row's columns.
+    fn chain<'a, T: 'a>(
+        &'a self,
+        section_columns: impl IntoIterator<Item = (FieldId, T)> + 'a,
+        wrap: impl Fn(&'a ScalarStatsAgg) -> T + 'a,
+    ) -> impl Iterator<Item = (FieldId, T)> + 'a {
+        section_columns.into_iter().chain(
+            self.0
+                .iter()
+                .flat_map(|all| all.columns())
+                .map(move |(column, stats)| (column, wrap(stats))),
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
 impl ScalarStats {
+    /// `entry`'s statistics read from row `row` of `section`, its all-false
+    /// boolean columns, which the section holds no row for, answered from
+    /// the entry ([`SuperfileEntry::constant_false`]).
+    pub(crate) fn in_section(
+        section: Arc<SummariesSection>,
+        row: u32,
+        entry: &SuperfileEntry,
+    ) -> Self {
+        Self::Section {
+            section,
+            row,
+            all_false: AllFalseOverlay(entry.constant_false.clone()),
+        }
+    }
+
     /// The statistics of `column`, read in place, or `None` when the
     /// superfile carries none for it: the pruner then keeps the superfile.
     pub fn column(&self, column: FieldId) -> Option<ColumnStats<'_>> {
         match self {
             Self::Inline(map) => map.get(&column).map(ColumnStats::Inline),
-            Self::Section { section, row } => {
-                section.column(*row, column).map(ColumnStats::Section)
-            }
+            Self::Section {
+                section,
+                row,
+                all_false,
+            } => match all_false.get(column) {
+                Some(stats) => Some(ColumnStats::Inline(stats)),
+                None => section.column(*row, column).map(ColumnStats::Section),
+            },
             Self::Unavailable => None,
         }
     }
@@ -5006,10 +5174,18 @@ impl ScalarStats {
                 .iter()
                 .map(|(column, agg)| (*column, ColumnStats::Inline(agg)))
                 .collect(),
-            Self::Section { section, row } => section
-                .row_columns(*row)
-                .into_iter()
-                .map(|(column, found)| (column, ColumnStats::Section(found)))
+            Self::Section {
+                section,
+                row,
+                all_false,
+            } => all_false
+                .chain(
+                    section
+                        .row_columns(*row)
+                        .into_iter()
+                        .map(|(column, found)| (column, ColumnStats::Section(found))),
+                    ColumnStats::Inline,
+                )
                 .collect(),
             Self::Unavailable => Vec::new(),
         }
@@ -5020,7 +5196,15 @@ impl ScalarStats {
     pub fn map(&self) -> Cow<'_, HashMap<FieldId, ScalarStatsAgg>> {
         match self {
             Self::Inline(map) => Cow::Borrowed(map),
-            Self::Section { section, row } => Cow::Owned(section.row_map(*row)),
+            Self::Section {
+                section,
+                row,
+                all_false,
+            } => Cow::Owned(
+                all_false
+                    .chain(section.row_map(*row), ScalarStatsAgg::clone)
+                    .collect(),
+            ),
             Self::Unavailable => Cow::Owned(HashMap::new()),
         }
     }
@@ -5030,10 +5214,18 @@ impl ScalarStats {
     /// [`ScalarStatsAgg::detached`]).
     pub(crate) fn detached_map(&self) -> HashMap<FieldId, ScalarStatsAgg> {
         match self {
-            Self::Section { section, row } => section
-                .row_map(*row)
-                .into_iter()
-                .map(|(column, stats)| (column, stats.detached()))
+            Self::Section {
+                section,
+                row,
+                all_false,
+            } => all_false
+                .chain(
+                    section
+                        .row_map(*row)
+                        .into_iter()
+                        .map(|(column, stats)| (column, stats.detached())),
+                    ScalarStatsAgg::clone,
+                )
                 .collect(),
             Self::Inline(_) | Self::Unavailable => self.map().into_owned(),
         }
@@ -5043,7 +5235,11 @@ impl ScalarStats {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Inline(map) => map.is_empty(),
-            Self::Section { section, row } => !section.row_has_statistics(*row),
+            Self::Section {
+                section,
+                row,
+                all_false,
+            } => all_false.is_empty() && !section.row_has_statistics(*row),
             Self::Unavailable => true,
         }
     }
@@ -5563,6 +5759,13 @@ pub struct SuperfileEntry {
     /// written before the field existed; such a file holds the creation
     /// schema's columns under their creation names.
     pub physical_schema: Option<Arc<PhysicalSchema>>,
+    /// The file's boolean columns that are false in every row, recorded by
+    /// id in place of a statistics row each ([`ConstantFalse`]). The columns
+    /// stay stored in the file and listed in `physical_schema`; only their
+    /// statistics are kept this way. `None` when there are none, and on
+    /// every entry written before the field existed, whose statistics hold
+    /// such columns like any other.
+    pub constant_false: Option<Arc<ConstantFalse>>,
     /// Row count.
     pub n_docs: u64,
     /// id-column min and max (the supertable-injected
@@ -7747,6 +7950,7 @@ mod tests {
     fn superfile_entry_storage_path_carries_the_stem() {
         let uri = SuperfileUri::new_v4();
         let unnamed = SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -7973,6 +8177,7 @@ mod tests {
 
     fn seg_entry(uuid: Uuid, n_docs: u64) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -9461,6 +9666,7 @@ mod tests {
     /// destined for `update()`, which derives and stamps the key itself.
     fn make_entry(docs: u64, pk: Vec<u8>, hint: Option<u32>) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -14887,6 +15093,7 @@ mod tests {
     async fn decode_part_off_thread_roundtrips_and_rejects_garbage() {
         let id = Uuid::new_v4();
         let seg = Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,

@@ -17,7 +17,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::prelude::{Expr, cast, col, lit};
 use infino::{
-    Bm25SearchOptions, InfinoError,
+    Bm25SearchOptions, CompactionSettings, InfinoError, OptimizeOptions, VectorSearchOptions,
     storage::{LocalFsStorageProvider, StorageProvider},
     superfile::{builder::FtsConfig, fts::reader::BoolMode},
     supertable::{
@@ -556,10 +556,62 @@ async fn update_emitted_superfile_carries_subsection_offsets() {
     assert!(offsets.total_size > 0, "total_size is stamped");
 }
 
-/// A replacement row whose vector column is null is refused at call time, so
-/// nothing is buffered and the row it targeted stands.
+/// Every title SQL reads, sorted.
+fn sorted_titles(st: &Supertable) -> Vec<String> {
+    let batches = st
+        .reader()
+        .expect("reader")
+        .query_sql("SELECT title FROM supertable")
+        .expect("sql");
+    let mut titles: Vec<String> = batches
+        .iter()
+        .flat_map(|b| {
+            let col = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .expect("title col");
+            (0..col.len()).map(move |i| col.value(i).to_string())
+        })
+        .collect();
+    titles.sort();
+    titles
+}
+
+/// The titles a vector search near [`vector_row`]'s vector finds, sorted.
+fn vector_hit_titles(st: &Supertable) -> Vec<String> {
+    let query = vec![1.0f32; VECTOR_DIM];
+    let batches = st
+        .vector_search(
+            "emb",
+            &query,
+            FTS_TOP_K,
+            VectorSearchOptions::new(),
+            None,
+            Some(&["title"][..]),
+        )
+        .expect("vector search");
+    let mut titles: Vec<String> = batches
+        .iter()
+        .flat_map(|b| {
+            let col = b
+                .column_by_name("title")
+                .expect("title projected")
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .expect("title col");
+            (0..col.len()).map(move |i| col.value(i).to_string())
+        })
+        .collect();
+    titles.sort();
+    titles
+}
+
+/// A replacement row whose vector column is null replaces the row it
+/// targets and holds no vector: SQL reads it, vector search does not find
+/// it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn writer_update_with_a_null_vector_is_rejected_before_buffering() {
+async fn writer_update_to_a_null_vector_keeps_the_row_out_of_vector_search() {
     let dir = TempDir::new().expect("tempdir");
     let cache_dir = TempDir::new().expect("cache");
     let storage: Arc<dyn StorageProvider> =
@@ -575,42 +627,24 @@ async fn writer_update_with_a_null_vector_is_rejected_before_buffering() {
     let mut w = st.writer().expect("writer");
     w.append(&vector_row("alpha", true)).expect("append");
     w.commit().expect("commit");
-
-    let err = w
-        .update(col("title").eq(lit("alpha")), vector_row("prime", false))
-        .expect_err("a null vector must be refused");
-    assert!(
-        matches!(err, MutationError::InvalidNewRows(_)),
-        "got: {err}"
-    );
-
-    let result = w.commit().expect("commit");
-    assert!(result.outcomes.is_empty(), "nothing was buffered");
+    w.update(col("title").eq(lit("alpha")), vector_row("prime", false))
+        .expect("a null vector is a row without one");
+    w.commit().expect("commit update");
     drop(w);
 
-    let batches = st
-        .reader()
-        .expect("reader")
-        .query_sql("SELECT title FROM supertable")
-        .expect("sql");
-    let titles: Vec<String> = batches
-        .iter()
-        .flat_map(|b| {
-            let col = b
-                .column(0)
-                .as_any()
-                .downcast_ref::<LargeStringArray>()
-                .expect("title col");
-            (0..col.len()).map(move |i| col.value(i).to_string())
-        })
-        .collect();
-    assert_eq!(titles, vec!["alpha".to_string()]);
+    assert_eq!(sorted_titles(&st), vec!["prime".to_string()]);
+    assert!(
+        vector_hit_titles(&st).is_empty(),
+        "a row without a vector is in no vector result"
+    );
 }
 
-/// The rejection is a schema fault, like the same rows through `append` — not a
-/// backend one, and never a partial commit.
+/// Rows without a vector append and read back, including a commit none of
+/// whose rows has one, made before the table has a cell grid. Vector search
+/// finds only the row that has one, before and after the hidden index is
+/// drained and the files are compacted together, and no row is lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn update_with_a_null_vector_is_a_schema_error() {
+async fn rows_without_a_vector_are_kept_through_drain_and_compaction() {
     let dir = TempDir::new().expect("tempdir");
     let cache_dir = TempDir::new().expect("cache");
     let storage: Arc<dyn StorageProvider> =
@@ -622,22 +656,53 @@ async fn update_with_a_null_vector_is_a_schema_error() {
             .with_disk_cache(disk_cache),
     )
     .expect("create");
+
+    st.append(&vector_row("bravo", false))
+        .expect("a commit with no vector, before any grid");
+    assert_eq!(sorted_titles(&st), vec!["bravo".to_string()]);
+    assert!(
+        vector_hit_titles(&st).is_empty(),
+        "a table with no vector yet finds nothing"
+    );
     st.append(&vector_row("alpha", true)).expect("append");
+    st.append(&vector_row("charlie", false))
+        .expect("a row without a vector beside the grid");
 
-    let appended = st
-        .append(&vector_row("bravo", false))
-        .expect_err("append refuses a null vector");
-    let updated = st
-        .update(col("title").eq(lit("alpha")), &vector_row("prime", false))
-        .expect_err("update refuses the same rows");
+    let all = vec![
+        "alpha".to_string(),
+        "bravo".to_string(),
+        "charlie".to_string(),
+    ];
+    let with_vector = vec!["alpha".to_string()];
+    assert_eq!(sorted_titles(&st), all);
+    assert_eq!(vector_hit_titles(&st), with_vector);
 
+    st.drain_vectors_to_cells_sync().expect("drain");
+    assert_eq!(sorted_titles(&st), all);
+    assert_eq!(vector_hit_titles(&st), with_vector);
+
+    let files_before = st
+        .reader()
+        .expect("reader")
+        .manifest()
+        .get_all_superfiles()
+        .len();
+    st.optimize(&OptimizeOptions::compact(CompactionSettings {
+        target_superfile_size_mb: 1,
+        min_fill_percent: 1,
+        ..CompactionSettings::default()
+    }))
+    .expect("optimize");
+    let files_after = st
+        .reader()
+        .expect("reader")
+        .manifest()
+        .get_all_superfiles()
+        .len();
     assert!(
-        matches!(appended, InfinoError::Schema(_)),
-        "got: {appended}"
+        files_after < files_before,
+        "compaction merged the files: {files_before} -> {files_after}"
     );
-    assert!(matches!(updated, InfinoError::Schema(_)), "got: {updated}");
-    assert!(
-        !updated.to_string().contains("partial commit"),
-        "got: {updated}"
-    );
+    assert_eq!(sorted_titles(&st), all);
+    assert_eq!(vector_hit_titles(&st), with_vector);
 }

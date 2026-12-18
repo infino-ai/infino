@@ -83,7 +83,7 @@ use crate::{
     },
     superfile::{
         OpenOptions,
-        builder::{BuilderOptions, FtsConfig, VectorConfig},
+        builder::{BuilderOptions, FLAGS_COLUMN, FtsConfig, VectorConfig},
         vector::layout::VectorLayout,
     },
     supertable::{
@@ -662,6 +662,17 @@ pub struct SupertableOptions {
     /// with a few thousand rows.
     #[cfg(test)]
     pub(crate) row_group_size: Option<usize>,
+    /// While set, the superfiles this table writes hold no flag index, as an
+    /// engine without one writes them, so a test can check what reads,
+    /// merges, repairs and loads make of such files. Shared by every copy
+    /// of the options, so a test can switch it mid-way.
+    #[cfg(test)]
+    pub(crate) writes_without_flag_index: Arc<std::sync::atomic::AtomicBool>,
+    /// Split every cell of a bulk repack streamed (`stream_split_cell`),
+    /// as one whose whole split the memory budget refuses is, so a test
+    /// reaches that path with a few rows.
+    #[cfg(test)]
+    pub(crate) streams_cell_splits: Arc<std::sync::atomic::AtomicBool>,
     /// Single-slot cache for the user table's fp32 fine centroids, hydrated
     /// once per manifest generation from the FULL manifest parts on the
     /// first stripped-summary rescore (consumers open with routing parts,
@@ -903,6 +914,10 @@ impl SupertableOptions {
         if schema.fields().iter().any(|f| f.name() == &id_column) {
             return Err(BuildError::IdColumnReserved(id_column.clone()));
         }
+        // The flag index's column is the engine's own.
+        if let Some(f) = schema.fields().iter().find(|f| f.name() == FLAGS_COLUMN) {
+            return Err(BuildError::ReservedPrefixInColumnName(f.name().clone()));
+        }
 
         // 2. Each FTS column must exist in schema and be LargeUtf8.
         for fc in &fts_columns {
@@ -1036,6 +1051,10 @@ impl SupertableOptions {
             damaged_id_sidecars: Arc::new(Mutex::new(HashSet::new())),
             #[cfg(test)]
             row_group_size: None,
+            #[cfg(test)]
+            writes_without_flag_index: Arc::default(),
+            #[cfg(test)]
+            streams_cell_splits: Arc::default(),
             user_centroid_cache: Arc::new(TokioMutex::new(None)),
             prepopulate_cache_on_commit: true,
             partition_strategy: None,
@@ -1719,10 +1738,10 @@ pub(crate) fn builder_options_for(
     options: &SupertableOptions,
 ) -> BuilderOptions {
     let vector_configs = schema.vector_configs();
-    let fts_configs = schema.fts_configs();
+    let mut fts_configs = schema.fts_configs();
     // Vector columns live in the vector blob and index-only FTS columns in
     // no body at all, so the builder's schema does not carry their ids.
-    let outside_schema: Vec<(String, FieldId)> = vector_configs
+    let mut outside_schema: Vec<(String, FieldId)> = vector_configs
         .iter()
         .map(|vc| vc.column.as_str())
         .chain(
@@ -1733,8 +1752,21 @@ pub(crate) fn builder_options_for(
         )
         .filter_map(|column| Some((column.to_owned(), schema.id_of(column)?)))
         .collect();
+    // A table with a boolean column keeps the flag index beside its
+    // full-text columns: the rows where each flag is true, under its id.
+    let scalar_schema = schema.scalar_schema(&options.id_column);
+    #[cfg(test)]
+    let written_without = options
+        .writes_without_flag_index
+        .load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    let written_without = false;
+    if keeps_flag_index(&scalar_schema) && !written_without {
+        fts_configs.push(FtsConfig::flags());
+        outside_schema.push((FLAGS_COLUMN.to_owned(), FieldId::FLAGS));
+    }
     let builder = BuilderOptions::new(
-        schema.scalar_schema(&options.id_column),
+        scalar_schema,
         options.id_column.clone(),
         fts_configs,
         vector_configs,
@@ -1775,6 +1807,16 @@ impl fmt::Debug for SupertableOptions {
             .field("n_vector_columns", &self.vector_columns.len())
             .finish()
     }
+}
+
+/// Whether a table whose superfiles hold `scalar_schema` keeps the flag
+/// index ([`FLAGS_COLUMN`]): it has a boolean column. The one test the
+/// build and the term index's sink share.
+pub(crate) fn keeps_flag_index(scalar_schema: &Schema) -> bool {
+    scalar_schema
+        .fields()
+        .iter()
+        .any(|f| f.data_type() == &DataType::Boolean)
 }
 
 /// Reject user-supplied column names that would collide with

@@ -14,8 +14,9 @@
 //! schema resolver; the checks here are the ones that depend on the
 //! vector data of a specific `RecordBatch`: every declared vector
 //! column is present as a `FixedSizeList<Float32>` of the declared
-//! dimension, and has no null entries — null vectors aren't permitted,
-//! since the IVF index has no notion of "skip this row's vector".
+//! dimension, and every vector present has every lane. A null vector is a
+//! row with no vector: it keeps its row and gets no posting, so the split
+//! hands back each column's null buffer beside its values.
 //!
 //! ## Zero-copy
 //!
@@ -26,6 +27,7 @@
 //! `Arc<Float32Array>` directly to extend the lifetime past a
 //! single `append` call.
 
+use arrow::buffer::NullBuffer;
 use arrow_array::{Array, FixedSizeListArray, Float32Array, RecordBatch};
 
 use crate::supertable::{error::BuildError, manifest::ManifestSnapshot};
@@ -35,20 +37,30 @@ use crate::supertable::{error::BuildError, manifest::ManifestSnapshot};
 /// that is null-heavy doesn't produce an unbounded diagnostic list.
 const MAX_NULL_OFFSETS_IN_ERROR: usize = 5;
 
-/// Split vector columns out of `batch`. Returns a `RecordBatch` of the
-/// non-vector columns in the batch's order plus a `Vec<&[f32]>` parallel
-/// to the table's vector columns — one slice per declared vector column,
-/// in declaration order.
+/// A batch split into its scalar columns and its vector columns.
+#[derive(Debug)]
+pub(crate) struct SplitBatch<'a> {
+    /// The non-vector columns, in the batch's order.
+    pub scalar: RecordBatch,
+    /// One flat slice per declared vector column, in declaration order,
+    /// with a slot for every row (a null row's slot is never read).
+    pub vectors: Vec<&'a [f32]>,
+    /// Per vector column, which rows hold a vector; `None` when all do.
+    pub nulls: Vec<Option<NullBuffer>>,
+}
+
+/// Split vector columns out of `batch`.
 ///
 /// See module docs for what's validated here vs at options time.
 pub(crate) fn split_vectors<'a>(
     batch: &'a RecordBatch,
     manifest: &ManifestSnapshot,
-) -> Result<(RecordBatch, Vec<&'a [f32]>), BuildError> {
-    // 1. Pull each vector column out, validate FixedSizeList shape +
-    //    no-nulls, view the inner Float32Array as &[f32].
+) -> Result<SplitBatch<'a>, BuildError> {
+    // 1. Pull each vector column out, validate FixedSizeList shape and
+    //    whole vectors, view the inner Float32Array as &[f32].
     let configs = manifest.vector_configs();
     let mut vectors: Vec<&'a [f32]> = Vec::with_capacity(configs.len());
+    let mut nulls: Vec<Option<NullBuffer>> = Vec::with_capacity(configs.len());
     for vc in &configs {
         let idx =
             batch
@@ -82,15 +94,8 @@ pub(crate) fn split_vectors<'a>(
             });
         }
 
-        // No-nulls check on the FSL itself. If any row's vector is
-        // NULL, refuse the batch.
-        if fsl.null_count() > 0 {
-            let first_nulls = collect_first_nulls(fsl, MAX_NULL_OFFSETS_IN_ERROR);
-            return Err(BuildError::VectorColumnHasNulls {
-                column: vc.column.clone(),
-                first_nulls,
-            });
-        }
+        // A null vector is a row without one; keep which rows they are.
+        let row_nulls = fsl.logical_nulls().filter(|n| n.null_count() > 0);
 
         // Inner Float32Array. The FixedSizeList's flat values array
         // is exactly `n_rows * list_size` long; we view it as &[f32].
@@ -104,19 +109,26 @@ pub(crate) fn split_vectors<'a>(
                 actual: format!("{:?}", col.data_type()),
             })?;
 
-        // Reject if the inner Float32Array itself has nulls (each
-        // f32 slot null). Distinct from FSL-level nulls above —
-        // inner nulls would mean an individual lane is null inside
-        // a non-null vector, which we also can't represent in IVF.
+        // Refuse a null lane inside a vector that is present: a vector
+        // with a missing lane has no place in the index. The lanes of a
+        // null row are its slot's filler and are never read.
         if inner.null_count() > 0 {
-            let first_nulls = collect_first_nulls_primitive(inner, MAX_NULL_OFFSETS_IN_ERROR);
-            return Err(BuildError::VectorColumnHasNulls {
-                column: vc.column.clone(),
-                first_nulls,
-            });
+            let first_nulls = collect_first_null_lanes(
+                inner,
+                list_size,
+                row_nulls.as_ref(),
+                MAX_NULL_OFFSETS_IN_ERROR,
+            );
+            if !first_nulls.is_empty() {
+                return Err(BuildError::VectorColumnHasNulls {
+                    column: vc.column.clone(),
+                    first_nulls,
+                });
+            }
         }
 
         vectors.push(inner.values());
+        nulls.push(row_nulls);
     }
 
     // 2. The scalar batch: every column that is not a vector column, in
@@ -133,26 +145,25 @@ pub(crate) fn split_vectors<'a>(
         .project(&scalar_indices)
         .expect("indices were enumerated from this batch's schema");
 
-    Ok((scalar_batch, vectors))
+    Ok(SplitBatch {
+        scalar: scalar_batch,
+        vectors,
+        nulls,
+    })
 }
 
-fn collect_first_nulls(arr: &FixedSizeListArray, max: usize) -> Vec<usize> {
+/// The first `max` lane offsets that are null inside a vector that is
+/// present (its row is not null in `row_nulls`).
+fn collect_first_null_lanes(
+    arr: &Float32Array,
+    dim: usize,
+    row_nulls: Option<&NullBuffer>,
+    max: usize,
+) -> Vec<usize> {
     let mut out = Vec::with_capacity(max);
     for i in 0..arr.len() {
-        if arr.is_null(i) {
-            out.push(i);
-            if out.len() >= max {
-                break;
-            }
-        }
-    }
-    out
-}
-
-fn collect_first_nulls_primitive(arr: &Float32Array, max: usize) -> Vec<usize> {
-    let mut out = Vec::with_capacity(max);
-    for i in 0..arr.len() {
-        if arr.is_null(i) {
+        let row_present = row_nulls.is_none_or(|n| n.is_valid(i / dim.max(1)));
+        if row_present && arr.is_null(i) {
             out.push(i);
             if out.len() >= max {
                 break;
@@ -241,8 +252,9 @@ mod tests {
             .expect("valid options");
 
         let batch = build_batch(schema, 4, dim);
-        let (scalar, vectors) =
-            split_vectors(&batch, &snapshot(opts)).expect("split should succeed");
+        let SplitBatch {
+            scalar, vectors, ..
+        } = split_vectors(&batch, &snapshot(opts)).expect("split should succeed");
 
         // Scalar batch keeps only title in schema order
         // (vector columns dropped; the supertable's writer
@@ -288,12 +300,9 @@ mod tests {
     }
 
     #[test]
-    fn split_rejects_null_vector_row() {
+    fn split_keeps_null_vector_rows() {
         let dim = 16;
-        // Schema must declare emb as nullable (true) so we can
-        // construct a batch with a null entry at row 1; if the
-        // schema said non-nullable, RecordBatch::try_new would
-        // reject the batch before split_vectors ever sees it.
+        // A nullable vector column: a null row has no vector.
         let schema = Arc::new(Schema::new(vec![
             Field::new("title", DataType::LargeUtf8, false),
             Field::new("emb", fixed_list_f32(dim), true),
@@ -301,11 +310,13 @@ mod tests {
         let opts = SupertableOptions::new(schema.clone(), vec![fc("title")], vec![vc("emb", dim)])
             .expect("valid options");
 
-        // Build a FSL with a NULL entry at row 1.
-        use arrow::buffer::NullBuffer;
+        // Row 1 is null, and its slot's lanes are null too, as an Arrow
+        // list builder leaves them: only a present vector's lanes count.
         let item_field = Arc::new(Field::new("item", DataType::Float32, true));
-        let values = Float32Array::from(vec![0.0f32; 3 * dim]);
-        let nulls = NullBuffer::from(vec![true, false, true]); // row 1 is null
+        let values: Float32Array = (0..3 * dim)
+            .map(|i| (!(dim..2 * dim).contains(&i)).then_some(i as f32))
+            .collect();
+        let nulls = NullBuffer::from(vec![true, false, true]);
         let fsl =
             FixedSizeListArray::try_new(item_field, dim as i32, Arc::new(values), Some(nulls))
                 .expect("build FSL with nulls");
@@ -314,17 +325,25 @@ mod tests {
         let batch = RecordBatch::try_new(schema, vec![Arc::new(titles), Arc::new(fsl)])
             .expect("build batch");
 
-        let err = split_vectors(&batch, &snapshot(opts)).expect_err("expected error");
-        match err {
-            BuildError::VectorColumnHasNulls {
-                column,
-                first_nulls,
-            } => {
-                assert_eq!(column, "emb");
-                assert_eq!(first_nulls, vec![1]);
-            }
-            other => panic!("expected VectorColumnHasNulls, got {:?}", other),
-        }
+        let split = split_vectors(&batch, &snapshot(opts)).expect("a null vector is a row");
+        assert_eq!(split.scalar.num_rows(), 3);
+        assert_eq!(split.vectors[0].len(), 3 * dim, "a slot for every row");
+        let row_nulls = split.nulls[0].as_ref().expect("row 1 is null");
+        assert_eq!(
+            (0..3).map(|r| row_nulls.is_valid(r)).collect::<Vec<_>>(),
+            vec![true, false, true]
+        );
+    }
+
+    #[test]
+    fn split_reports_no_nulls_when_every_row_has_a_vector() {
+        let dim = 16;
+        let schema = schema_id_title_emb(dim);
+        let opts = SupertableOptions::new(schema.clone(), vec![fc("title")], vec![vc("emb", dim)])
+            .expect("valid options");
+        let batch = build_batch(schema, 4, dim);
+        let split = split_vectors(&batch, &snapshot(opts)).expect("split should succeed");
+        assert!(split.nulls[0].is_none());
     }
 
     #[test]
@@ -340,8 +359,9 @@ mod tests {
         let titles = LargeStringArray::from(vec!["x", "y"]);
         let batch = RecordBatch::try_new(schema, vec![Arc::new(titles)]).expect("build batch");
 
-        let (scalar, vectors) =
-            split_vectors(&batch, &snapshot(opts)).expect("split should succeed");
+        let SplitBatch {
+            scalar, vectors, ..
+        } = split_vectors(&batch, &snapshot(opts)).expect("split should succeed");
         assert_eq!(scalar.num_rows(), 2);
         assert_eq!(scalar.num_columns(), 1);
         assert_eq!(vectors.len(), 0);
@@ -381,8 +401,9 @@ mod tests {
         )
         .expect("build batch");
 
-        let (scalar, vectors) =
-            split_vectors(&batch, &snapshot(opts)).expect("split should succeed");
+        let SplitBatch {
+            scalar, vectors, ..
+        } = split_vectors(&batch, &snapshot(opts)).expect("split should succeed");
         let names: Vec<_> = scalar
             .schema()
             .fields()
@@ -401,9 +422,8 @@ mod tests {
     #[test]
     fn split_rejects_inner_lane_null() {
         // An FSL whose list-level null buffer is all-valid, but whose
-        // inner Float32Array carries a null lane. This bypasses the
-        // FSL-level no-nulls check and exercises the inner-null branch
-        // (and `collect_first_nulls_primitive`).
+        // inner Float32Array carries a null lane inside a present vector
+        // (`collect_first_null_lanes`).
         let dim = 16;
         let schema = schema_id_title_emb(dim);
         let opts = SupertableOptions::new(schema.clone(), vec![fc("title")], vec![vc("emb", dim)])
@@ -452,7 +472,7 @@ mod tests {
             .expect("valid options");
         let batch = build_batch(schema, 4, dim);
 
-        let (_scalar, vectors) =
+        let SplitBatch { vectors, .. } =
             split_vectors(&batch, &snapshot(opts)).expect("split should succeed");
         // Compare the slice's pointer to the underlying Float32Array's
         // values pointer in the original batch — they must be the

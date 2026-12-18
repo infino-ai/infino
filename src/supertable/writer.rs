@@ -79,10 +79,10 @@ use std::{
     time::Instant,
 };
 
-use arrow::{compute::take, ipc::writer::StreamWriter};
+use arrow::{buffer::NullBuffer, compute::take, ipc::writer::StreamWriter};
 use arrow_array::{
-    Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, LargeStringArray,
-    RecordBatch, UInt32Array,
+    Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
+    LargeStringArray, RecordBatch, UInt32Array,
 };
 use arrow_schema::{Field, Schema};
 use blake3::Hasher as Blake3Hasher;
@@ -134,7 +134,10 @@ use crate::{
     storage::{StorageError, StorageProvider, hedged},
     superfile::{
         BuildError as SuperfileBuildError, FtsError, ReadError, SuperfileReader,
-        builder::{BuilderOptions, SuperfileBuilder, VectorConfig, index_fts_rows, project_to},
+        builder::{
+            BuilderOptions, FLAGS_COLUMN, FlagColumns, SuperfileBuilder, VectorConfig,
+            index_fts_rows, project_to,
+        },
         format::{
             CRC_BYTES,
             footer::read_kv_metadata,
@@ -161,7 +164,7 @@ use crate::{
                 build_merged_subsection_from_spilled_materialized, cell_build_peak_bytes,
             },
             cell_posting::{EncodedCellRow, MaterializedIvfRow, transcode_clamped_components},
-            distance::Metric,
+            distance::{Metric, distance},
             hnsw::PayloadKind,
             ivf_merge::{
                 MergedIvfSubsection, fine_run_target_n_cent, merge_fragment_subsections,
@@ -190,7 +193,7 @@ use crate::{
         hidden_deleted::{self, encode_deleted_ids},
         idempotency::{self, IdempotencyToken, OwnedToken, TokenRefused, TokenStatus},
         manifest::{
-            CellVectorSummary, ClusterCentroids, FtsSummaryAgg, ManifestSnapshot,
+            CellVectorSummary, ClusterCentroids, ConstantFalse, FtsSummaryAgg, ManifestSnapshot,
             RabitqAdmitContext, RebuiltParts, RoutingRef, ScalarStatsAgg, SubsectionOffsets,
             SuperfileEntry, SuperfileUri, VectorSummary,
             bloom::BloomBuilder,
@@ -233,7 +236,10 @@ use crate::{
             resolve::{resolve_batch, try_conform, union_schema},
         },
         slow_vector_state::{self, CentroidSection, fetch_centroid_section},
-        utils::{idgen::flatten_spans, vector_split::split_vectors},
+        utils::{
+            idgen::flatten_spans,
+            vector_split::{SplitBatch, split_vectors},
+        },
         wal::{
             Lease, WalStore,
             lease::{self, DEFAULT_LEASE_DURATION},
@@ -636,6 +642,26 @@ enum SourceLabel<'a> {
 struct BufferedBatch {
     scalar: RecordBatch,
     vectors: Vec<Arc<Float32Array>>,
+    /// Per vector column, which rows hold a vector; `None` (or no entry)
+    /// when every row does. A row without one has a filler slot in
+    /// `vectors` that is never read.
+    nulls: Vec<Option<NullBuffer>>,
+}
+
+impl BufferedBatch {
+    /// Whether `row` of vector column `col` holds a vector.
+    fn has_vector(&self, col: usize, row: usize) -> bool {
+        row_has_vector(&self.nulls, col, row)
+    }
+}
+
+/// Whether `row` of vector column `col` holds a vector, given each column's
+/// null buffer (`None`, or no entry: every row does).
+fn row_has_vector(nulls: &[Option<NullBuffer>], col: usize, row: usize) -> bool {
+    nulls
+        .get(col)
+        .and_then(Option::as_ref)
+        .is_none_or(|n| n.is_valid(row))
 }
 
 /// Owned `Arc<Float32Array>` handles for each declared vector column of
@@ -780,6 +806,8 @@ struct VectorColumnView<'a> {
     dim: usize,
     /// Per-batch contiguous values, in buffer order.
     batches: Vec<&'a [f32]>,
+    /// Per batch, which of its rows hold a vector (`None`: all of them).
+    nulls: Vec<Option<&'a NullBuffer>>,
     /// `offsets[i]` = first commit-wide row of batch `i`, plus a trailing
     /// total-row sentinel.
     offsets: Vec<usize>,
@@ -788,6 +816,7 @@ struct VectorColumnView<'a> {
 impl<'a> VectorColumnView<'a> {
     fn over(buffer: &'a [BufferedBatch], col_idx: usize, dim: usize) -> Self {
         let mut batches = Vec::with_capacity(buffer.len());
+        let mut nulls = Vec::with_capacity(buffer.len());
         let mut offsets = Vec::with_capacity(buffer.len() + 1);
         let mut total = 0usize;
         for buffered in buffer {
@@ -795,13 +824,29 @@ impl<'a> VectorColumnView<'a> {
             let values: &[f32] = buffered.vectors[col_idx].values();
             total += values.len() / dim.max(1);
             batches.push(values);
+            nulls.push(buffered.nulls.get(col_idx).and_then(Option::as_ref));
         }
         offsets.push(total);
         Self {
             dim,
             batches,
+            nulls,
             offsets,
         }
+    }
+
+    /// Whether the commit-wide row `local` holds a vector.
+    fn has_vector(&self, local: usize) -> bool {
+        let batch = self
+            .offsets
+            .partition_point(|&first_row| first_row <= local)
+            .saturating_sub(1);
+        let in_batch = local.saturating_sub(self.offsets[batch]);
+        self.nulls
+            .get(batch)
+            .copied()
+            .flatten()
+            .is_none_or(|n| n.is_valid(in_batch))
     }
 
     fn n_rows(&self) -> usize {
@@ -1020,6 +1065,11 @@ fn split_buffer_into_superfile_inputs(
                         .zip(vector_dims)
                         .map(|(v, &dim)| Arc::new(v.slice(offset * dim, len * dim)))
                         .collect(),
+                    nulls: b
+                        .nulls
+                        .iter()
+                        .map(|n| n.as_ref().map(|n| n.slice(offset, len)))
+                        .collect(),
                 },
             )
         })
@@ -1123,6 +1173,11 @@ fn split_buffer_by_vector_cell(
         if n_rows == 0 {
             continue;
         }
+        if batch.nulls.iter().flatten().any(|n| n.null_count() > 0) {
+            return Err(BuildError::Store(
+                "vector-cell split: every row of a cell-partitioned table holds a vector".into(),
+            ));
+        }
         let vecs = batch.vectors[vec_col_idx].values();
         let mut assignments = vec![0u32; n_rows];
         cells.assign_rows(metric, vecs, &mut assignments);
@@ -1184,6 +1239,7 @@ fn split_buffer_by_vector_cell(
             cell_batches[cell_id].push(BufferedBatch {
                 scalar: scalar_batch,
                 vectors,
+                nulls: Vec::new(),
             });
         }
     }
@@ -2055,6 +2111,15 @@ impl Drop for AppendTicket<'_> {
     }
 }
 
+/// Whether any buffered row holds a vector in the first (indexed) vector
+/// column.
+fn buffer_has_vectors(buffer: &[BufferedBatch]) -> bool {
+    buffer.iter().any(|batch| {
+        !batch.vectors.is_empty()
+            && (0..batch.scalar.num_rows()).any(|row| batch.has_vector(0, row))
+    })
+}
+
 fn bootstrap_centroids_from_batch(
     batches: &[BufferedBatch],
     vec_dim: usize,
@@ -2073,7 +2138,12 @@ fn bootstrap_centroids_from_batch(
         if vecs.len() < expected {
             return None;
         }
-        vectors.extend_from_slice(&vecs[..expected]);
+        // Only rows that hold a vector shape the grid.
+        for row in 0..n_rows {
+            if batch.has_vector(0, row) {
+                vectors.extend_from_slice(&vecs[row * vec_dim..(row + 1) * vec_dim]);
+            }
+        }
     }
     let n_docs = vectors.len() / vec_dim;
     if n_docs == 0 {
@@ -2204,7 +2274,11 @@ impl SupertableWriter {
         // this snapshot's vector columns need.
         let resolved = resolve_batch(batch, &manifest.table_schema(), &options.id_column)?;
         let batch = &resolved.batch;
-        let (scalar_no_id, _vector_slices) = split_vectors(batch, &manifest)?;
+        let SplitBatch {
+            scalar: scalar_no_id,
+            nulls,
+            ..
+        } = split_vectors(batch, &manifest)?;
 
         // Owned handles for the buffer: the &[f32] slices from split_vectors
         // are tied to `batch`, which the caller reclaims after this returns.
@@ -2244,7 +2318,10 @@ impl SupertableWriter {
         // buffer owns `scalar`, ids included, so it measures that instead.
         let scalar_bytes = scalar.get_array_memory_size();
         let vector_bytes = vector_bytes_u64 as usize;
-        let fts_bytes = fts_bytes_u64 as usize;
+        // The flag index's postings, one per true cell, are built beside the
+        // text, so the build reserves memory and scratch for them as it does
+        // for text. They are not text the caller sent, so not counted as it.
+        let fts_bytes = (fts_bytes_u64 as usize).saturating_add(flag_posting_bytes(&scalar_no_id));
 
         // The commit's source label. Two placements matter and both are
         // load-bearing.
@@ -2290,7 +2367,11 @@ impl SupertableWriter {
             }
         };
 
-        self.buffer.push(BufferedBatch { scalar, vectors });
+        self.buffer.push(BufferedBatch {
+            scalar,
+            vectors,
+            nulls,
+        });
         self.buffer_scalar_bytes += scalar_bytes;
         self.buffer_visible_scalar_bytes += scalar_bytes_u64 as usize;
         self.buffer_vector_bytes += vector_bytes;
@@ -2504,11 +2585,10 @@ impl SupertableWriter {
         // an updated row is measured exactly like an appended one.
         let (upd_scalar_bytes, upd_vector_bytes, upd_fts_bytes) = {
             let options = &self.inner.options;
-            let (scalar_no_id, vector_slices) =
-                split_vectors(&new_rows, &self.inner.manifest.load())
-                    .map_err(MutationError::InvalidNewRows)?;
-            let elems = vector_slices.iter().map(|v| v.len()).sum();
-            ingested_byte_legs(&scalar_no_id, elems, options)
+            let split = split_vectors(&new_rows, &self.inner.manifest.load())
+                .map_err(MutationError::InvalidNewRows)?;
+            let elems = split.vectors.iter().map(|v| v.len()).sum();
+            ingested_byte_legs(&split.scalar, elems, options)
         };
 
         let ipc_bytes = encode_record_batch_ipc(&new_rows).map_err(|e| {
@@ -3799,16 +3879,19 @@ impl SupertableWriter {
         // this path. No slow CAS.
         if !manifest.vector_configs().is_empty() {
             let commit_t0 = time::Instant::now();
+            // No grid yet only while no committed row has held a vector:
+            // Phase A trains one from the first that does. A commit none of
+            // whose rows has a vector packs without one.
             let pack_grid = pending_gvi
                 .as_ref()
                 .cloned()
                 .or_else(|| manifest.get_global_vector_index())
-                .ok_or_else(|| {
-                    BuildError::Store(
-                        "vector columns present but global cell grid missing after Phase A".into(),
-                    )
-                })?
-                .into_user_grid();
+                .map(GlobalVectorIndex::into_user_grid);
+            if pack_grid.is_none() && buffer_has_vectors(buffer) {
+                return Err(BuildError::Store(
+                    "vector columns present but global cell grid missing after Phase A".into(),
+                ));
+            }
             let metric = self
                 .inner
                 .options
@@ -3856,7 +3939,7 @@ impl SupertableWriter {
                     buffer,
                     &self.inner,
                     &manifest,
-                    &pack_grid,
+                    pack_grid.as_ref(),
                     fine_assign.as_ref(),
                     metric,
                     n_shards,
@@ -3918,7 +4001,7 @@ impl SupertableWriter {
                     buffer,
                     &self.inner,
                     &manifest,
-                    &pack_grid,
+                    pack_grid.as_ref(),
                     fine_assign.as_ref(),
                     metric,
                     n_shards,
@@ -4726,6 +4809,8 @@ struct LiveLanes {
     manifest: Arc<ManifestSnapshot>,
     /// Where each text column sits in a batch, for the lanes.
     col_idxs: Vec<Option<usize>>,
+    /// What feeds the flag index, which the lanes derive from each batch.
+    flags: Option<Arc<FlagColumns>>,
     /// `Some` between feeds; `None` while a feed holds the lanes.
     lanes: Option<Vec<LiveLane>>,
     /// The feed in flight, returning the lanes (or the first error).
@@ -4853,6 +4938,7 @@ impl LiveLanes {
         Ok(Self {
             manifest,
             col_idxs: template.fts_column_indexes(),
+            flags: template.flag_columns(),
             lanes: Some(lanes),
             pending: None,
             rows_fed: 0,
@@ -4932,10 +5018,11 @@ impl LiveLanes {
         let batches = Arc::new(batches);
         let parent = Span::current();
         for (i, mut lane) in lanes.into_iter().enumerate() {
-            let (tx, stats, col_idxs, batches, parent) = (
+            let (tx, stats, col_idxs, flags, batches, parent) = (
                 tx.clone(),
                 stats.clone(),
                 Arc::clone(&col_idxs),
+                self.flags.clone(),
                 Arc::clone(&batches),
                 parent.clone(),
             );
@@ -4963,6 +5050,7 @@ impl LiveLanes {
                                 index_fts_rows(
                                     &mut lane.builder,
                                     &col_idxs,
+                                    flags.as_deref(),
                                     &batch.slice(start, end - start),
                                     first_doc,
                                 )?;
@@ -5241,7 +5329,10 @@ fn build_piece(
                     .iter()
                     .map(|fa| fa.values().as_ref())
                     .collect();
-                builder.add_batch(scalar, &vector_slices)?;
+                let nulls: Vec<Option<&NullBuffer>> = (0..vector_slices.len())
+                    .map(|i| buffered.nulls.get(i).and_then(Option::as_ref))
+                    .collect();
+                builder.add_batch_with_nulls(scalar, &vector_slices, &nulls)?;
             }
         }
         PieceRows::Lanes { lanes, piece, .. } => {
@@ -5278,11 +5369,16 @@ pub(in crate::supertable) fn term_head_sink_for(
     if !manifest.options.keeps_term_index() || manifest.fts_configs().is_empty() {
         return Ok(None);
     }
-    let columns: HashMap<String, FieldId> = manifest
+    let mut columns: HashMap<String, FieldId> = manifest
         .fts_configs()
         .iter()
         .filter_map(|c| Some((c.column.clone(), manifest.field_id(&c.column)?)))
         .collect();
+    // The flag index's terms are indexed like a declared column's, so a flag
+    // filter is routed to the files where the flag is ever true.
+    if manifest.keeps_flag_index() {
+        columns.insert(FLAGS_COLUMN.to_owned(), FieldId::FLAGS);
+    }
     let policy = manifest.options.term_index_build_policy();
     let sink = term_index::HeadSink::new(columns, policy.scratch_root.as_deref())
         .map_err(|e| BuildError::Store(e.to_string()))?;
@@ -5756,8 +5852,19 @@ pub(crate) fn build_fts_summary(
     let Some(fts_reader) = reader.fts() else {
         return Ok(out);
     };
-    for fc in &manifest.fts_configs() {
-        let terms = fts_reader.iter_column_terms(&fc.column)?;
+    // The flag index is summarised like any declared column, so a filter on
+    // a flag no row of the file holds true skips the file.
+    let flags = fts_reader
+        .fts_columns_config()
+        .any(|c| c.name == FLAGS_COLUMN)
+        .then(|| FLAGS_COLUMN.to_string());
+    let columns = manifest
+        .fts_configs()
+        .into_iter()
+        .map(|config| config.column)
+        .chain(flags);
+    for column in columns {
+        let terms = fts_reader.iter_column_terms(&column)?;
         let n_terms_distinct = terms.len() as u32;
         let (min_term, max_term) = match (terms.first(), terms.last()) {
             (Some(min), Some(max)) => (min.clone(), max.clone()),
@@ -5783,12 +5890,12 @@ pub(crate) fn build_fts_summary(
         // unreadable length array fails the summary rather than recording
         // zeros there.
         let length_stats = fts_reader
-            .column_length_stats(&fc.column)?
+            .column_length_stats(&column)?
             .expect("column just registered in this superfile's FTS index");
         let baked_avgdl = fts_reader
-            .column_baked_avgdl(&fc.column)
+            .column_baked_avgdl(&column)
             .expect("column just registered in this superfile's FTS index");
-        let Some(id) = manifest.field_id(&fc.column) else {
+        let Some(id) = manifest.field_id(&column) else {
             continue;
         };
         out.insert(
@@ -6085,6 +6192,7 @@ pub(super) fn prepare_superfile_named(
             &reader,
             &manifest.options.legacy_names(),
         ))),
+        constant_false: ConstantFalse::of_stats(&shard.scalar_stats, shard.n_docs),
         n_docs: shard.n_docs,
         id_min: shard.id_min,
         id_max: shard.id_max,
@@ -6137,6 +6245,7 @@ fn finish_superfile_entry(
         uri: old.uri,
         stem: old.stem.clone(),
         physical_schema: old.physical_schema.clone(),
+        constant_false: old.constant_false.clone(),
         n_docs: old.n_docs,
         id_min: old.id_min,
         id_max: old.id_max,
@@ -6171,6 +6280,7 @@ fn conform_buffer<'a>(
             Ok(BufferedBatch {
                 scalar: try_conform(&b.scalar, scalar_schema)?,
                 vectors: b.vectors.clone(),
+                nulls: b.nulls.clone(),
             })
         })
         .collect::<Result<Vec<BufferedBatch>, SchemaError>>()
@@ -6717,6 +6827,21 @@ fn ingested_byte_legs(
         .sum::<u64>();
     (scalar_bytes, vector_bytes, fts_bytes)
 }
+
+/// The bytes the flag index's postings take while a build holds them: one
+/// posting for each true cell of `batch`'s boolean columns.
+fn flag_posting_bytes(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .filter_map(|c| c.as_any().downcast_ref::<BooleanArray>())
+        .map(|c| c.true_count())
+        .sum::<usize>()
+        .saturating_mul(FLAG_POSTING_BYTES)
+}
+
+/// What one posting takes in a build's accumulator: a doc id and a count.
+const FLAG_POSTING_BYTES: usize = 2 * mem::size_of::<u32>();
 
 /// The object size a table's data converges to — compaction's target, in
 /// bytes. The divisor that turns a commit's ingested payload into the
@@ -7742,12 +7867,35 @@ fn drain_spill_folders(options: &SupertableOptions, epoch_id: &str) -> Vec<PathB
     }
 }
 
+/// The rows of the first batch in a recorded drain's `layout` over `recorded`
+/// that holds more rows than `limit` (a batch starting now, see
+/// [`drain_batch_limit`]) and could be cut smaller, i.e. spans more than one
+/// commit version. An epoch recorded before
+/// batches were held to memory, or when more was free, would otherwise load
+/// that batch on every attempt and be killed for it each time, never
+/// reaching the batches after it.
+fn oversized_recorded_batch(
+    limit: DrainBatchLimit,
+    layout: &[Vec<u64>],
+    recorded: &[Arc<SuperfileEntry>],
+) -> Result<Option<u64>, BuildError> {
+    let batches = drain_batches_from_layout(recorded.to_vec(), layout)?;
+    Ok(batches
+        .iter()
+        .filter(|(versions, _)| versions.len() > 1)
+        .map(|(_, sources)| sources.iter().map(|source| source.n_docs).sum::<u64>())
+        .find(|&rows| rows > limit.rows))
+}
+
 /// Whether a recorded drain epoch over `recorded` (sorted by
 /// `birth_version`) is started over as a smaller one: it has uploaded no
 /// shard, and a drain starting now would take fewer commits. An epoch
 /// recorded when there was more room, or before drains were held to a row
 /// limit, could otherwise never finish, with every later commit waiting
 /// behind it.
+///
+/// An epoch that has spilled nothing also starts over when one of its batches
+/// holds more rows than memory allows (see [`oversized_recorded_batch`]).
 ///
 /// An epoch that has spilled a batch starts over only when the scratch disk
 /// could not hold it even with its own spill counted as room (see
@@ -7767,6 +7915,19 @@ async fn recorded_drain_starts_over(
     for folder in &folders {
         spilled |= load_drain_local_checkpoint(folder, &checkpoint.epoch_id)?
             .is_some_and(|local| local.batches_done > 0);
+    }
+    if !spilled
+        && let Some(batch_rows) = oversized_recorded_batch(
+            drain_batch_limit(options, column),
+            &checkpoint.batch_layout,
+            recorded,
+        )?
+    {
+        info!(
+            batch_rows,
+            "[supertable drain] the recorded drain has spilled nothing and a batch of it holds more rows than memory allows; starting over in smaller batches"
+        );
+        return Ok(true);
     }
     let limit = if spilled {
         let on_disk = spawn_blocking(move || {
@@ -7804,9 +7965,78 @@ async fn recorded_drain_starts_over(
     Ok(true)
 }
 
+/// How much one drain batch may hold. A batch materializes every vector row
+/// of its superfiles before it spills them, so it holds all of them in memory
+/// at once, and a count of superfiles alone does not bound that: on a table
+/// whose superfiles hold many rows each, the configured count holds more rows
+/// than the process has memory for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrainBatchLimit {
+    /// Superfiles per batch: `vector.drain_batch_superfiles`, unbounded for `-1`.
+    superfiles: usize,
+    /// Rows per batch the drain's memory budget holds (see
+    /// [`drain_batch_limit`]). Unbounded where no memory limit can be read.
+    rows: u64,
+}
+
+impl DrainBatchLimit {
+    /// A limit on superfiles alone, for tests that cut batches by count.
+    #[cfg(test)]
+    fn superfiles(superfiles: usize) -> Self {
+        Self {
+            superfiles,
+            rows: u64::MAX,
+        }
+    }
+}
+
+/// The batch limit for a drain of `column` starting now: the configured
+/// superfile count, and the rows that fit [`drain_memory_budget`] at
+/// [`drain_row_memory_bytes`] each.
+fn drain_batch_limit(options: &SupertableOptions, column: &str) -> DrainBatchLimit {
+    let configured = drain_batch_superfiles(options);
+    let superfiles = if configured < 0 {
+        usize::MAX
+    } else {
+        (configured as usize).max(1)
+    };
+    let rows = match (
+        drain_memory_budget(),
+        drain_row_memory_bytes(options, column),
+    ) {
+        (Some(budget), Some(row_bytes)) => (budget / row_bytes.max(1)).max(1),
+        _ => u64::MAX,
+    };
+    DrainBatchLimit { superfiles, rows }
+}
+
+/// Memory one materialized row of `column` holds while its batch is in
+/// flight: the row itself with its 1-bit code and rerank payload, its stable
+/// id in its superfile's id list and in the batch's dedupe set, and its entry
+/// in the batch's list of distinct rows. `None` for a column the table does
+/// not index.
+fn drain_row_memory_bytes(options: &SupertableOptions, column: &str) -> Option<u64> {
+    let vc = options
+        .vector_columns
+        .iter()
+        .find(|vc| vc.column == column)?;
+    let payload = vc.dim.div_ceil(u8::BITS as usize) + vc.rerank_codec.per_vector_bytes(vc.dim);
+    let id_list = mem::size_of::<i128>();
+    let dedupe_set = mem::size_of::<i128>();
+    let distinct_list = mem::size_of::<&MaterializedIvfRow>();
+    Some(
+        (mem::size_of::<MaterializedIvfRow>() + payload + id_list + dedupe_set + distinct_list)
+            as u64,
+    )
+}
+
+/// Cuts `sources` into drain batches, oldest commit first, each within
+/// `limit`. Whole commit versions only (a version split across batches would
+/// be marked drained by the first), so a version that alone exceeds the limit
+/// is a batch of its own.
 fn make_drain_batches(
     sources: Vec<Arc<SuperfileEntry>>,
-    budget: usize,
+    limit: DrainBatchLimit,
 ) -> Vec<(Vec<u64>, Vec<Arc<SuperfileEntry>>)> {
     let mut by_version = std::collections::BTreeMap::<u64, Vec<Arc<SuperfileEntry>>>::new();
     for source in sources {
@@ -7818,16 +8048,22 @@ fn make_drain_batches(
     let mut batches = Vec::new();
     let mut versions = Vec::new();
     let mut superfiles = Vec::new();
+    let mut rows = 0u64;
     for (version, mut version_superfiles) in by_version {
+        let version_rows: u64 = version_superfiles.iter().map(|s| s.n_docs).sum();
         if !superfiles.is_empty()
-            && superfiles.len().saturating_add(version_superfiles.len()) > budget
+            && (superfiles.len().saturating_add(version_superfiles.len()) > limit.superfiles
+                || rows.saturating_add(version_rows) > limit.rows)
         {
             batches.push((mem::take(&mut versions), mem::take(&mut superfiles)));
+            rows = 0;
         }
         versions.push(version);
         superfiles.append(&mut version_superfiles);
-        if superfiles.len() >= budget {
+        rows = rows.saturating_add(version_rows);
+        if superfiles.len() >= limit.superfiles || rows >= limit.rows {
             batches.push((mem::take(&mut versions), mem::take(&mut superfiles)));
+            rows = 0;
         }
     }
     if !superfiles.is_empty() {
@@ -7927,9 +8163,15 @@ async fn materialized_user_rows_for_drain(
     stable_ids: &[i128],
     tombstones: Option<&roaring::RoaringBitmap>,
 ) -> Result<Vec<MaterializedIvfRow>, BuildError> {
-    let vec_reader = reader
-        .vec()
-        .ok_or_else(|| BuildError::Store("user superfile missing vector index".into()))?;
+    let Some(vec_reader) = reader.vec() else {
+        // A file packed with no vector has no row for the hidden index.
+        if reader.is_packed_without_vectors() {
+            return Ok(Vec::new());
+        }
+        return Err(BuildError::Store(
+            "user superfile missing vector index".into(),
+        ));
+    };
     if vec_reader.is_multi_cell() {
         let cells = vec_reader
             .materialized_cells_rows_async(None)
@@ -8090,8 +8332,9 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
     // drain working-set RAM stays O(batch) instead of O(corpus) (the >3M memory
     // wall). Each batch opens its readers, builds its cell superfiles, publishes
     // them (append — one file per touched cell), then frees its working set.
-    // Batch size is `vector.drain_batch_superfiles`: `0` = skip, `-1` =
-    // unbounded single merge.
+    // A batch holds at most `vector.drain_batch_superfiles` superfiles (`0` =
+    // skip, `-1` = no count) and at most the rows the memory budget holds
+    // (see [`drain_batch_limit`]).
     let user_manifest = user_inner.manifest.load_full();
     // A cold-open user manifest is parts-backed and may have an empty flat
     // view. Drain must hydrate the authoritative user parts; reading only
@@ -8254,12 +8497,14 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             .iter()
             .map(|entry| drain_checkpoint_source(entry))
             .collect();
-        let budget = if batch_cfg < 0 {
-            usize::MAX
-        } else {
-            (batch_cfg as usize).max(1)
-        };
-        let batches = make_drain_batches(selected, budget);
+        let limit = drain_batch_limit(&user_inner.options, &column);
+        let batches = make_drain_batches(selected, limit);
+        info!(
+            batches = batches.len(),
+            limit_superfiles = limit.superfiles,
+            limit_rows = limit.rows,
+            "[supertable drain] new drain cut into batches"
+        );
         let batch_layout = drain_batch_layout(&batches);
         let shard_count = packed_cell_shard_count(&hidden_inner.options);
         let epoch_id = drain_epoch_id(
@@ -8700,11 +8945,16 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         let batch_log = match consolidate {
             DrainConsolidate::Splice => {
                 let column_name_ref = column_name.as_str();
+                // A file packed with no vector has nothing to route.
+                let with_vectors: Vec<&(Arc<SuperfileReader>, Vec<i128>)> = readers
+                    .iter()
+                    .filter(|(r, _)| r.vec().is_some() || !r.is_packed_without_vectors())
+                    .collect();
                 let stable_ids_per_input: Vec<Vec<i128>> =
-                    readers.iter().map(|(_, ids)| ids.clone()).collect();
+                    with_vectors.iter().map(|(_, ids)| ids.clone()).collect();
                 let routed: HashMap<u32, (MergedIvfSubsection, Vec<i128>)> = drain_pool.install(
                     || -> Result<HashMap<u32, (MergedIvfSubsection, Vec<i128>)>, BuildError> {
-                        let inputs: Vec<(&VectorReader, &str)> = readers
+                        let inputs: Vec<(&VectorReader, &str)> = with_vectors
                             .iter()
                             .map(|(r, _)| {
                                 r.vec()
@@ -9337,7 +9587,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         // the page cache keeps charged to this process, so a pool's worth of
         // large cells can pass the process's memory limit and stall every
         // thread reclaiming pages.
-        let built_cells: Vec<(usize, u32, SpilledPackedCell)> = match drain_cell_memory_budget() {
+        let built_cells: Vec<(usize, u32, SpilledPackedCell)> = match drain_memory_budget() {
             Some(budget) => {
                 info!(
                     budget_bytes = budget,
@@ -10553,20 +10803,22 @@ fn assign_cells<'a>(
 /// the cell's row count (independent of any caller knob), via the shared
 /// [`fine_run_target_n_cent`] — the same sizing merge re-applies, so a cell's
 /// fine runs stay near target through drains and compactions alike.
-/// Share of the memory free when a drain starts building cells that those
-/// builds may hold at once, in divisor form. The rest is for the page cache
-/// of the spills they read, which the process's memory limit counts too,
-/// and for everything else the process is running.
-const DRAIN_CELL_MEMORY_SHARE_DIVISOR: u64 = 2;
+/// Share of the free memory a drain phase may hold at once, in divisor form:
+/// the rows of one batch while it is materialized, or the cell builds at the
+/// end. The rest is for the page cache of the superfiles and spills they
+/// read, which the process's memory limit counts too, and for everything else
+/// the process is running.
+const DRAIN_MEMORY_SHARE_DIVISOR: u64 = 2;
 
-/// The memory a drain's cell builds may hold at once: a share of what is
-/// left under the process's memory limit (its cgroup's, else the host's)
-/// after the memory the process already holds. `None` when no limit can be
-/// read, which leaves the builds bound only by the pool's threads.
-fn drain_cell_memory_budget() -> Option<u64> {
+/// The memory a drain phase may hold at once: a share of what is left under
+/// the process's memory limit (its cgroup's, else the host's) after the
+/// memory the process already holds. `None` when no limit can be read, which
+/// leaves batches bound only by their superfile count and cell builds only
+/// by the pool's threads.
+fn drain_memory_budget() -> Option<u64> {
     let limit = total_memory_bytes()?;
     let in_use = status_anon_rss_bytes().unwrap_or(0);
-    Some(limit.saturating_sub(in_use) / DRAIN_CELL_MEMORY_SHARE_DIVISOR)
+    Some(limit.saturating_sub(in_use) / DRAIN_MEMORY_SHARE_DIVISOR)
 }
 
 /// The most memory building `source` holds at once (see
@@ -10978,7 +11230,7 @@ fn commit_shards_via_drain(
     buffer: &[BufferedBatch],
     inner: &SupertableInner,
     manifest: &ManifestSnapshot,
-    clusters: &ClusterCentroids,
+    clusters: Option<&ClusterCentroids>,
     fine: Option<&crate::supertable::query::vector::FineAssignRouter>,
     metric: Metric,
     n_packed_shards: usize,
@@ -10994,7 +11246,9 @@ fn commit_shards_via_drain(
         .cloned()
         .ok_or_else(|| BuildError::Store("drain-commit requires a vector column".into()))?;
     let dim = vc.dim;
-    if dim != clusters.dim as usize {
+    if let Some(clusters) = clusters
+        && dim != clusters.dim as usize
+    {
         return Err(BuildError::Store(format!(
             "commit vector dim {dim} does not match global grid dim {}",
             clusters.dim
@@ -11048,28 +11302,46 @@ fn commit_shards_via_drain(
         .collect();
     let flatten_elapsed = stage_t0.elapsed();
 
-    // One global assign over the batch (drain's core; runs on the writer pool).
-    let rows: Vec<PackRow<'_>> = stable_ids
-        .iter()
-        .enumerate()
-        .map(|(local, &stable_id)| {
-            Ok(PackRow::Fp32 {
+    // One global assign over the rows that hold a vector (drain's core;
+    // runs on the writer pool). A row without one is in no cell: it follows
+    // the cells' rows in a shard's body, with no posting.
+    let mut rows: Vec<PackRow<'_>> = Vec::with_capacity(stable_ids.len());
+    let mut without_vectors: Vec<u32> = Vec::new();
+    for (local, &stable_id) in stable_ids.iter().enumerate() {
+        if primary_view.has_vector(local) {
+            rows.push(PackRow::Fp32 {
                 stable_id,
                 vector: primary_view.row(local)?,
-            })
-        })
-        .collect::<Result<_, BuildError>>()?;
+            });
+        } else {
+            without_vectors.push(local as u32);
+        }
+    }
     let replica_target = drain_replica_target_factor();
-    let assigned = inner
-        .options
-        .writer_pool
-        .install(|| assign_cells(&rows, clusters, fine, metric, vc.rot_seed, replica_target))?;
+    let assigned = match clusters {
+        Some(clusters) => inner
+            .options
+            .writer_pool
+            .install(|| assign_cells(&rows, clusters, fine, metric, vc.rot_seed, replica_target))?,
+        None if rows.is_empty() => Vec::new(),
+        None => {
+            return Err(BuildError::Store(
+                "vector rows to pack but no global cell grid".into(),
+            ));
+        }
+    };
     let assign_elapsed = stage_t0.elapsed().saturating_sub(flatten_elapsed);
     let assigned_cells: Vec<(u32, AssignedCellGroup<'_>)> = assigned
         .into_iter()
         .map(|group| (group.cell_id, group))
         .collect();
-    let packed_shards = group_cells_by_packed_shard(assigned_cells, n_packed_shards);
+    let mut packed_shards = group_cells_by_packed_shard(assigned_cells, n_packed_shards);
+    // The rows without a vector ride with the first shard, after its cells'
+    // rows; a commit none of whose rows has a vector is one shard of no cell.
+    if !without_vectors.is_empty() && packed_shards.is_empty() {
+        packed_shards.push((0, Vec::new()));
+    }
+    let trailing_shard = packed_shards.first().map(|(shard_id, _)| *shard_id);
 
     let shard_outputs = fanout_shards_metered(
         &inner.options.writer_pool,
@@ -11077,8 +11349,14 @@ fn commit_shards_via_drain(
         &packed_shards,
         |task| -> Result<Option<(u32, ShardOutput)>, BuildError> {
             let (shard_id, cells) = task;
+            let trailing: &[u32] = if Some(*shard_id) == trailing_shard {
+                &without_vectors
+            } else {
+                &[]
+            };
             let output = build_one_packed_shard_via_drain(
                 cells,
+                trailing,
                 &source_scalar,
                 &vector_views,
                 &local_by_id,
@@ -11162,33 +11440,36 @@ pub(in crate::supertable) fn build_packed_update_superfile(
     manifest: &ManifestSnapshot,
     scalar_with_id: RecordBatch,
     vectors: Vec<Arc<Float32Array>>,
+    nulls: Vec<Option<NullBuffer>>,
     op_stats: &Option<Arc<OpStatsCollector>>,
 ) -> Result<Bytes, BuildError> {
+    let buffer = [BufferedBatch {
+        scalar: scalar_with_id,
+        vectors,
+        nulls,
+    }];
+    // Replacement rows none of which holds a vector pack without a grid.
     let pack_grid = manifest
         .get_global_vector_index()
-        .ok_or_else(|| {
-            BuildError::Store(
-                "vector columns present but global cell grid missing for the update append phase"
-                    .into(),
-            )
-        })?
-        .into_user_grid();
+        .map(GlobalVectorIndex::into_user_grid);
+    if pack_grid.is_none() && buffer_has_vectors(&buffer) {
+        return Err(BuildError::Store(
+            "vector columns present but global cell grid missing for the update append phase"
+                .into(),
+        ));
+    }
     let metric = inner
         .options
         .vector_columns
         .first()
         .map(|vc| vc.metric)
         .unwrap_or(Metric::L2Sq);
-    let expected_rows = scalar_with_id.num_rows() as u64;
-    let buffer = [BufferedBatch {
-        scalar: scalar_with_id,
-        vectors,
-    }];
+    let expected_rows = buffer[0].scalar.num_rows() as u64;
     let (mut outputs, _cell_hints) = commit_shards_via_drain(
         &buffer,
         inner,
         manifest,
-        &pack_grid,
+        pack_grid.as_ref(),
         // Update replacement rows deliberately place on the coarse cell grid.
         // They are a small, latency-sensitive WAL-append batch, and a later
         // drain/merge re-clusters them into the hidden index anyway; building a
@@ -11230,6 +11511,7 @@ pub(in crate::supertable) fn build_packed_update_superfile(
 /// in their home cells' files; dropping the replica copies loses nothing).
 fn build_one_packed_shard_via_drain(
     cells: &[(u32, AssignedCellGroup<'_>)],
+    without_vectors: &[u32],
     source_scalar: &RecordBatch,
     vector_views: &[VectorColumnView<'_>],
     local_by_id: &HashMap<i128, u32>,
@@ -11251,6 +11533,9 @@ fn build_one_packed_shard_via_drain(
             ordered_locals.push(local);
         }
     }
+    // Rows without a vector follow every row a cell names, so each posting's
+    // file-local id stays its row.
+    ordered_locals.extend_from_slice(without_vectors);
     if ordered_locals.is_empty() {
         return Ok(None);
     }
@@ -11287,7 +11572,11 @@ fn build_one_packed_shard_via_drain(
         .into_iter()
         .map(|g| (g.cell_id, g.subsection))
         .collect();
-    builder.set_prebuilt_multi_cell_ivfs(subsections)?;
+    // A shard of no cell holds only rows without a vector and is packed with
+    // none (the finish records an empty cell list).
+    if !subsections.is_empty() {
+        builder.set_prebuilt_multi_cell_ivfs(subsections)?;
+    }
 
     // Stream the compacted superfile to a temp file, then mmap it back as
     // zero-copy `Bytes` (same idiom as the append-commit build path) instead of
@@ -11350,11 +11639,17 @@ fn build_shard_parquet_and_fts(
     // This shard's rows in IVF order — the one remaining vector copy on
     // the commit path, shard-sized and transient (the commit-wide flatten
     // it replaced held every column for the whole commit).
+    // A row without a vector takes a zeroed slot: the multi-cell build only
+    // checks the slices' lengths, its cells coming prebuilt.
     let mut ordered_vectors: Vec<Vec<f32>> = Vec::with_capacity(vector_views.len());
     for view in vector_views {
         let mut ordered = Vec::with_capacity(ordered_locals.len() * view.dim);
         for &local in ordered_locals {
-            ordered.extend_from_slice(view.row(local as usize)?);
+            if view.has_vector(local as usize) {
+                ordered.extend_from_slice(view.row(local as usize)?);
+            } else {
+                ordered.resize(ordered.len() + view.dim, 0.0);
+            }
         }
         ordered_vectors.push(ordered);
     }
@@ -11450,6 +11745,21 @@ fn estimate_split_resident_bytes(physical_rows: u64, dim: u32) -> u64 {
     physical_rows
         .saturating_mul(u64::from(dim))
         .saturating_mul(SPLIT_RESIDENT_BYTES_PER_ROW_DIM)
+}
+
+/// Report a cell the split pass leaves over cap because the connection
+/// budget refused even its lone split. The split is not run unreserved: its
+/// resident estimate can be many times the process memory (a cell of
+/// millions of rows), and running it anyway is how the process gets killed.
+/// The cell stays whole and queries still read it; the next optimize tries
+/// again, against whatever budget is free then.
+fn refuse_unreserved_split(cell: u32, physical_rows: u64, dim: u32) {
+    warn!(
+        cell,
+        rows = physical_rows,
+        estimated_mb = estimate_split_resident_bytes(physical_rows, dim) / (1024 * 1024),
+        "cell split: memory budget refused this cell's split; it stays over cap this optimize"
+    );
 }
 
 /// Pick the next split batch from the live physical counts: largest
@@ -11901,6 +12211,419 @@ struct RepackedSplit {
     child_ids: Vec<u32>,
     child_counts: Vec<u32>,
     packed: Vec<(u32, SpilledPackedCell)>,
+}
+
+/// Add one packed split to a repack's commit: its parents give up the cell,
+/// its children take their counts, and their packed cells wait for the
+/// shard assembly.
+fn fold_repacked_split(
+    split: RepackedSplit,
+    superseded_additions: &mut BTreeMap<Uuid, BTreeSet<u32>>,
+    count_updates: &mut HashMap<u32, u32>,
+    committed_cells: &mut Vec<(u32, Vec<(u32, u64)>)>,
+    packed_children: &mut Vec<(u32, SpilledPackedCell)>,
+) {
+    for parent in &split.parent_ids {
+        superseded_additions
+            .entry(*parent)
+            .or_default()
+            .insert(split.cell);
+    }
+    count_updates.extend(
+        split
+            .child_ids
+            .iter()
+            .copied()
+            .zip(split.child_counts.iter().copied()),
+    );
+    committed_cells.push((
+        split.cell,
+        split
+            .child_ids
+            .iter()
+            .copied()
+            .zip(split.child_counts.iter().map(|&c| u64::from(c)))
+            .collect(),
+    ));
+    packed_children.extend(split.packed);
+}
+
+/// Rows of a cell the streamed split ([`stream_split_cell`]) decodes at a
+/// time.
+const STREAMED_SPLIT_CHUNK_ROWS: usize = 65_536;
+
+/// Most rows the streamed split plans a cell's children from: a uniform
+/// sample of the cell's live rows, as many as the k-way planner trains on
+/// at the largest child count the self-tune reaches for a cell of tens of
+/// millions of rows.
+const STREAMED_SPLIT_SAMPLE_ROWS: usize = 262_144;
+
+/// Mixed with the cell id to seed the streamed split's row sample, so a
+/// cell samples the same rows each time its parents are the same.
+const STREAMED_SPLIT_SAMPLE_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Most children a split of `rows` rows makes: the cap-derived count the
+/// self-tune starts from, times the most it raises it by.
+fn streamed_split_max_children(rows: u64) -> u64 {
+    rows.div_ceil(opann::cell_split_doc_cap().max(1))
+        .max(2)
+        .saturating_mul(opann::SPLIT_SELF_TUNE_K_MAX_FACTOR as u64)
+}
+
+/// Resident bytes the streamed split of a cell of `rows` rows holds at
+/// most: its sample and one decoded piece at the split's per-row estimate,
+/// and each child's open spill (two files, each behind a 1 MiB buffer).
+fn streamed_split_resident_bytes(rows: u64, dim: u32) -> u64 {
+    let held = (STREAMED_SPLIT_SAMPLE_ROWS + STREAMED_SPLIT_CHUNK_ROWS) as u64;
+    estimate_split_resident_bytes(held, dim)
+        .saturating_add(streamed_split_max_children(rows).saturating_mul(2 * MIB as u64))
+}
+
+/// The next value of a splitmix64 sequence in `state`.
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Where `cell`'s rows sit in a packed multi-cell superfile's vector blob:
+/// its column slot, the file-local doc id of its first row (file-local doc
+/// bases follow cell-directory order, as in `group_multicell_rows`), and its
+/// row count. `None` when the file holds none of the cell.
+fn packed_cell_slot(vec_reader: &VectorReader, cell: u32) -> Option<(usize, u32, usize)> {
+    let mut base = 0u32;
+    for (slot, (&id, config)) in vec_reader
+        .packed_cell_ids()
+        .iter()
+        .zip(vec_reader.vector_columns_config())
+        .enumerate()
+    {
+        if id == cell {
+            return Some((slot, base, config.n_docs as usize));
+        }
+        base = base.saturating_add(config.n_docs);
+    }
+    None
+}
+
+/// The live rows `cell` holds in each of `parents`, at most
+/// [`STREAMED_SPLIT_CHUNK_ROWS`] decoded at a time, in a fixed order: the
+/// parents in the order given, each one's rows in stored order. Each piece
+/// fetches only its own bytes. A parent that is not a packed multi-cell
+/// superfile is an error: every superfile a cell split reads is one.
+struct CellChunks<'a> {
+    parents: &'a [(Arc<SuperfileReader>, Option<Arc<roaring::RoaringBitmap>>)],
+    cell: u32,
+    /// The parent being read, and where its rows of the cell are.
+    at: usize,
+    slot: Option<(usize, u32, usize)>,
+    /// The next row of the slot to read.
+    next_row: usize,
+}
+
+impl<'a> CellChunks<'a> {
+    fn new(
+        parents: &'a [(Arc<SuperfileReader>, Option<Arc<roaring::RoaringBitmap>>)],
+        cell: u32,
+    ) -> Self {
+        Self {
+            parents,
+            cell,
+            at: 0,
+            slot: None,
+            next_row: 0,
+        }
+    }
+
+    async fn next(&mut self) -> Result<Option<Vec<MaterializedIvfRow>>, BuildError> {
+        loop {
+            let Some((reader, tombstones)) = self.parents.get(self.at) else {
+                return Ok(None);
+            };
+            let vec_reader = reader.vec().ok_or_else(|| {
+                BuildError::Store("streamed cell split: parent has no vector index".into())
+            })?;
+            if !vec_reader.is_multi_cell() {
+                return Err(BuildError::Store(
+                    "streamed cell split: parent is not a packed multi-cell superfile".into(),
+                ));
+            }
+            let slot = match self.slot {
+                Some(slot) => slot,
+                None => match packed_cell_slot(vec_reader, self.cell) {
+                    Some(slot) => {
+                        self.slot = Some(slot);
+                        slot
+                    }
+                    None => {
+                        self.at += 1;
+                        continue;
+                    }
+                },
+            };
+            let (column, base, n_docs) = slot;
+            if self.next_row >= n_docs {
+                self.at += 1;
+                self.slot = None;
+                self.next_row = 0;
+                continue;
+            }
+            let end = (self.next_row + STREAMED_SPLIT_CHUNK_ROWS).min(n_docs);
+            let mut rows = vec_reader
+                .materialized_cell_rows_range_async_at(column, self.next_row..end)
+                .await?;
+            self.next_row = end;
+            if let Some(bitmap) = tombstones {
+                rows.retain(|row| !bitmap.contains(base + row.local_doc_id));
+            }
+            return Ok(Some(rows));
+        }
+    }
+}
+
+/// The streamed split's second pass: each live row sent to its nearest
+/// child with room and spilled to that child's file.
+struct StreamedRoute {
+    cell: u32,
+    dim: usize,
+    metric: Metric,
+    centroids: Vec<f32>,
+    child_ids: Vec<u32>,
+    /// Most rows one child takes: its share of the cell's live rows.
+    room: u64,
+    counts: Vec<u64>,
+    spills: HashMap<u32, MaterializedRowSpillWriter>,
+    added: HashMap<u32, u32>,
+    scratch: PathBuf,
+}
+
+impl StreamedRoute {
+    fn route(&mut self, rows: Vec<MaterializedIvfRow>) -> Result<(), BuildError> {
+        let children = self.child_ids.len();
+        let mut distances = vec![0f32; children];
+        for row in rows {
+            let vector = opann::dequantize_row(&row.encoded, self.dim);
+            for (child, distance_to) in distances.iter_mut().enumerate() {
+                *distance_to = distance(
+                    self.metric,
+                    &vector,
+                    &self.centroids[child * self.dim..(child + 1) * self.dim],
+                );
+            }
+            // Every child full only when this pass reads more rows than the
+            // sample pass counted: the shares cover those.
+            let child = (0..children)
+                .filter(|&child| self.counts[child] < self.room)
+                .min_by(|&a, &b| distances[a].total_cmp(&distances[b]))
+                .ok_or_else(|| {
+                    BuildError::Store(format!(
+                        "streamed cell split: cell {} read more live rows than its sample pass counted",
+                        self.cell
+                    ))
+                })?;
+            spill_row_to_cell(
+                &mut self.spills,
+                &mut self.added,
+                &self.scratch,
+                self.child_ids[child],
+                &row,
+            )?;
+            self.counts[child] += 1;
+        }
+        Ok(())
+    }
+}
+
+/// A cell split by [`stream_split_cell`], and the grid with its children's
+/// ids folded in.
+struct StreamedSplit {
+    split: RepackedSplit,
+    clusters: ClusterCentroids,
+}
+
+/// Split one over-cap `cell` without holding its rows, for a cell whose
+/// whole-cell split the memory budget refuses. Two passes over its parents
+/// ([`CellChunks`]), each decoding [`STREAMED_SPLIT_CHUNK_ROWS`] rows at a
+/// time and fetching only their bytes:
+///
+/// 1. **Plan** — a seeded uniform sample of at most
+///    [`STREAMED_SPLIT_SAMPLE_ROWS`] live rows; the k-way planner picks the
+///    children's centroids from it, starting at the cap-derived count for
+///    the cell's live rows. The ids fold onto `clusters`.
+/// 2. **Route** — each row goes to its nearest child with room, each child
+///    holding at most its share of the live rows (the planner's
+///    capacitated assignment, filled in read order), and is spilled to that
+///    child's file on `scratch`.
+///
+/// Each child is then packed from its spill, as the repack packs one.
+/// `Ok(None)` (warned, with why) leaves the cell whole: too few live rows to
+/// split (under the cap with the modality trigger on, the whole-cell
+/// decision reads every row), or a plan without two children.
+#[allow(clippy::too_many_arguments)]
+async fn stream_split_cell(
+    inner: &Arc<SupertableInner>,
+    cell: u32,
+    parents: Vec<Arc<SuperfileEntry>>,
+    clusters: &ClusterCentroids,
+    metric: Metric,
+    modality_d: f64,
+    vector_config: &VectorConfig,
+    scratch: &Path,
+    now: time::Instant,
+) -> Result<Option<StreamedSplit>, BuildError> {
+    let mut readers = Vec::with_capacity(parents.len());
+    for parent in &parents {
+        readers.push(open_ivf_reader_with_tombstones(inner, parent, now).await?);
+    }
+    let parent_ids: Vec<Uuid> = parents.iter().map(|entry| entry.superfile_id).collect();
+    let pool = maint_pool()?;
+    let dim = clusters.dim as usize;
+
+    // Pass 1: a reservoir sample of the live rows, and their count.
+    let mut sample: Vec<MaterializedIvfRow> = Vec::new();
+    let mut live = 0u64;
+    let mut state = STREAMED_SPLIT_SAMPLE_SEED ^ u64::from(cell);
+    let mut chunks = CellChunks::new(&readers, cell);
+    while let Some(rows) = chunks.next().await? {
+        for row in rows {
+            if sample.len() < STREAMED_SPLIT_SAMPLE_ROWS {
+                sample.push(row);
+            } else {
+                let at = splitmix64(&mut state) % (live + 1);
+                if let Some(slot) = usize::try_from(at).ok().and_then(|at| sample.get_mut(at)) {
+                    *slot = row;
+                }
+            }
+            live += 1;
+        }
+    }
+    // The whole-cell split's decision (`cell_split_plan`) on the live rows:
+    // over the cap, or with the modality trigger off, the cell splits into
+    // the cap-derived count. Below the cap with the trigger on, the decision
+    // needs the mode count of every row, which a sample does not give: the
+    // cell stays whole.
+    if live < MIN_ROWS_TO_SPLIT_CELL as u64
+        || (modality_d > 0.0 && !opann::split_overflow_needed(live))
+    {
+        warn!(
+            cell,
+            live_rows = live,
+            "streamed cell split: too few live rows past the cap to split; the cell stays whole"
+        );
+        return Ok(None);
+    }
+    let k = usize::try_from(live.div_ceil(opann::cell_split_doc_cap().max(1)))
+        .unwrap_or(usize::MAX)
+        .max(2);
+    let plan_clusters = clusters.clone();
+    let centroids = run_on_pool(Some(pool), "streamed cell split plan", move || {
+        let refs: Vec<&EncodedCellRow> = sample.iter().map(|row| &row.encoded).collect();
+        opann::plan_sq8_split_kway(&refs, &plan_clusters, cell, metric, k, true).0
+    })
+    .await
+    .map_err(|e| BuildError::Store(e.to_string()))?;
+    if centroids.is_empty() || centroids.len() % dim != 0 || centroids.len() / dim < 2 {
+        warn!(
+            cell,
+            centroid_floats = centroids.len(),
+            dim,
+            "streamed cell split: the plan has fewer than two children; the cell stays whole"
+        );
+        return Ok(None);
+    }
+    let children = centroids.len() / dim;
+    let (next_clusters, mut ids) =
+        opann::insert_split_centroids_batch(clusters, &[(cell, centroids.as_slice(), children)]);
+    let child_ids = ids
+        .pop()
+        .filter(|ids| ids.len() == children)
+        .ok_or_else(|| {
+            BuildError::Store(format!(
+                "streamed cell split: cell {cell} folded to the wrong number of child ids"
+            ))
+        })?;
+
+    // Pass 2: route each live row to its nearest child with room, a piece at
+    // a time on the maintenance pool.
+    let mut route = StreamedRoute {
+        cell,
+        dim,
+        metric,
+        centroids,
+        child_ids,
+        room: live.div_ceil(children as u64),
+        counts: vec![0; children],
+        spills: HashMap::new(),
+        added: HashMap::new(),
+        scratch: scratch.to_path_buf(),
+    };
+    let mut chunks = CellChunks::new(&readers, cell);
+    while let Some(rows) = chunks.next().await? {
+        route = run_on_pool(Some(pool), "streamed cell split route", move || {
+            route.route(rows).map(|()| route)
+        })
+        .await
+        .map_err(|e| BuildError::Store(e.to_string()))??;
+    }
+    let routed: u64 = route.counts.iter().sum();
+    if routed != live {
+        return Err(BuildError::Store(format!(
+            "streamed cell split: cell {cell} routed {routed} rows of the {live} its sample pass counted"
+        )));
+    }
+
+    // Pack each child from its spill.
+    let vector_config = vector_config.clone();
+    let StreamedRoute {
+        child_ids,
+        counts,
+        mut spills,
+        scratch,
+        ..
+    } = route;
+    let (packed, child_counts, child_ids, counts) =
+        run_on_pool(Some(pool), "streamed cell split pack", move || {
+            let mut packed = Vec::with_capacity(child_ids.len());
+            let mut child_counts = Vec::with_capacity(child_ids.len());
+            for (&child_id, &count) in child_ids.iter().zip(&counts) {
+                child_counts.push(u32::try_from(count).map_err(|_| {
+                    BuildError::Store(format!(
+                        "streamed cell split: child {child_id} holds {count} rows, past a cell's count"
+                    ))
+                })?);
+                let Some(writer) = spills.remove(&child_id) else {
+                    continue;
+                };
+                let spill = writer.finish()?;
+                let packed_cell =
+                    build_spilled_packed_cell_from_rows(&scratch, child_id, &spill, &vector_config)?;
+                spill.remove_files();
+                packed.push((child_id, packed_cell));
+            }
+            Ok::<_, BuildError>((packed, child_counts, child_ids, counts))
+        })
+        .await
+        .map_err(|e| BuildError::Store(e.to_string()))??;
+    info!(
+        cell,
+        live_rows = live,
+        children,
+        largest_child = counts.iter().copied().max().unwrap_or(0),
+        smallest_child = counts.iter().copied().min().unwrap_or(0),
+        "streamed cell split: split without holding the cell"
+    );
+    Ok(Some(StreamedSplit {
+        split: RepackedSplit {
+            cell,
+            parent_ids,
+            child_ids,
+            child_counts,
+            packed,
+        },
+        clusters: next_clusters,
+    }))
 }
 
 /// Build one split child as a packed single-cell superfile (extracted from
@@ -12474,13 +13197,30 @@ pub(in crate::supertable) async fn split_repack_bulk(
         }
         // Same refuse-and-shrink gate as the batched loop: reserve the wave
         // against the connection budget; on denial shrink to the largest
-        // cell alone (which proceeds unreserved — parity with the batched
-        // path's single-split fallback), re-queueing the rest.
+        // cell alone, re-queueing the rest. A lone cell the budget still
+        // denies is not split this pass (parity with the batched loop).
+        #[cfg(test)]
+        let streams_every_cell = inner
+            .options
+            .streams_cell_splits
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let streams_every_cell = false;
+        if streams_every_cell && wave_cells.len() > 1 {
+            let mut restored: Vec<(u32, u64)> = wave_cells
+                .split_off(1)
+                .into_iter()
+                .map(|cell| (cell, cell_bytes.get(&cell).copied().unwrap_or(0)))
+                .collect();
+            restored.append(&mut queue);
+            queue = restored;
+        }
         let wave_reservation: Option<Reservation> = match inner
             .options
             .connection_memory_budget
             .try_reserve(usize::try_from(wave_bytes).unwrap_or(usize::MAX))
         {
+            _ if streams_every_cell => None,
             Ok(reservation) => Some(reservation),
             Err(_) if wave_cells.len() > 1 => {
                 let requeue: Vec<(u32, u64)> = wave_cells
@@ -12503,12 +13243,52 @@ pub(in crate::supertable) async fn split_repack_bulk(
             }
             Err(_) => None,
         };
-        if wave_reservation.is_none() {
-            debug!(
-                cell = wave_cells[0],
-                "repack: budget denied; single-cell wave proceeds unreserved"
-            );
-        }
+        // A lone cell the budget refuses whole is split streamed: its rows
+        // are read a piece at a time and spilled to its children, so it
+        // holds a bounded window whatever the cell's size. Only a budget
+        // that refuses even that window leaves the cell whole.
+        let Some(_wave_reservation) = wave_reservation else {
+            let cell = wave_cells[0];
+            let rows = cell_bytes.get(&cell).copied().unwrap_or(0);
+            let window =
+                usize::try_from(streamed_split_resident_bytes(rows, dim)).unwrap_or(usize::MAX);
+            let Ok(reservation) = inner.options.connection_memory_budget.try_reserve(window) else {
+                refuse_unreserved_split(cell, rows, dim);
+                noop_cells.push(cell);
+                continue;
+            };
+            let parents = live_split_extraction_jobs(&[cell], parents_by_cell, superseded_map)
+                .into_iter()
+                .flat_map(|(_, parents)| parents)
+                .collect();
+            let streamed = stream_split_cell(
+                inner,
+                cell,
+                parents,
+                &running_clusters,
+                metric,
+                modality_d,
+                &base_cfg,
+                &scratch,
+                now,
+            )
+            .await?;
+            drop(reservation);
+            match streamed {
+                Some(StreamedSplit { split, clusters }) => {
+                    running_clusters = clusters;
+                    fold_repacked_split(
+                        split,
+                        &mut superseded_additions,
+                        &mut count_updates,
+                        &mut committed_cells,
+                        &mut packed_children,
+                    );
+                }
+                None => noop_cells.push(cell),
+            }
+            continue;
+        };
 
         wave += 1;
         let jobs = live_split_extraction_jobs(&wave_cells, parents_by_cell, superseded_map);
@@ -12679,29 +13459,13 @@ pub(in crate::supertable) async fn split_repack_bulk(
             .map_err(|e| BuildError::Store(e.to_string()))??;
 
         for split in repacked {
-            for parent in &split.parent_ids {
-                superseded_additions
-                    .entry(*parent)
-                    .or_default()
-                    .insert(split.cell);
-            }
-            count_updates.extend(
-                split
-                    .child_ids
-                    .iter()
-                    .copied()
-                    .zip(split.child_counts.iter().copied()),
+            fold_repacked_split(
+                split,
+                &mut superseded_additions,
+                &mut count_updates,
+                &mut committed_cells,
+                &mut packed_children,
             );
-            committed_cells.push((
-                split.cell,
-                split
-                    .child_ids
-                    .iter()
-                    .copied()
-                    .zip(split.child_counts.iter().map(|&c| u64::from(c)))
-                    .collect(),
-            ));
-            packed_children.extend(split.packed);
         }
     }
     record("waves", wave);
@@ -13077,11 +13841,11 @@ pub(in crate::supertable) async fn split_overflow_cells(
             .sum();
         // Reserve the window against the connection budget — the same
         // refuse-only gate compaction's merge uses. On denial, shrink to a
-        // single cell; a single split proceeds unreserved (the pre-batch
-        // path never reserved, and failing the pass here would regress it).
+        // single cell; a single cell the budget still denies is not split
+        // this pass (left over cap, warned, retried by the next optimize):
+        // splitting it unreserved can need many times the process memory.
         // Fail closed on narrow targets: an estimate that doesn't fit usize
-        // reserves usize::MAX, which is always denied and takes the shrink
-        // path below instead of silently under-reserving.
+        // reserves usize::MAX, which is always denied.
         let reservation: Option<Reservation> = match inner
             .options
             .connection_memory_budget
@@ -13104,12 +13868,34 @@ pub(in crate::supertable) async fn split_overflow_cells(
                 }
             }
         };
-        if reservation.is_none() {
-            debug!(
-                cell = batch[0],
-                "cell split: budget denied; single split proceeds unreserved"
+        // A lone cell the budget refuses whole goes through the repack, which
+        // splits it streamed (see `stream_split_cell`) and commits its
+        // children packed; a cell it leaves whole comes back as a no-op, and
+        // is not tried again this pass.
+        let Some(reservation) = reservation else {
+            let cell = batch[0];
+            let rows = cell_counts.get(&cell).copied().unwrap_or(0);
+            let batch_manifest = inner.manifest.load_full();
+            let outcome = split_repack_bulk(
+                &inner,
+                &batch_manifest,
+                vec![(cell, rows)],
+                modality_d,
+                &parents_by_cell,
+            )
+            .await?;
+            apply_split_outcome_to_pass(
+                outcome,
+                &mut cell_counts,
+                &mut unsplittable,
+                &mut parents_by_cell,
+                &mut splits_committed,
             );
-        }
+            if splits_committed >= MAX_SPLITS_PER_OPTIMIZE {
+                break;
+            }
+            continue;
+        };
         // Freshest snapshot per batch — batch N+1 must see batch N's
         // commit; the incrementally-maintained parents index shares this
         // lineage.
@@ -13200,6 +13986,14 @@ pub(in crate::supertable) async fn split_overflow_cells(
     Ok(())
 }
 
+/// Heap bytes one decoded hidden-index row ([`MaterializedIvfRow`]) holds:
+/// its 1-bit code and rerank codes, plus the row's own struct, its vector
+/// headers and allocator rounding.
+fn decoded_row_bytes(dim: usize, rerank_codec: RerankCodec) -> u64 {
+    const ROW_OVERHEAD_BYTES: usize = 224;
+    (dim.div_ceil(8) + rerank_codec.per_vector_bytes(dim) + ROW_OVERHEAD_BYTES) as u64
+}
+
 /// Re-measure both probe laws (width + fine depth) over the CURRENT cell
 /// geometry, from stored bytes, and stamp them into the manifest routing.
 ///
@@ -13244,33 +14038,41 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
     inner: &Arc<SupertableInner>,
 ) -> Result<bool, BuildError> {
     let manifest = inner.manifest.load_full();
-    let (clusters, column, routing, metric, rot_seed) = match manifest.get_partition_strategy() {
-        PartitionStrategy::VectorCell {
-            clusters,
-            column,
-            routing,
-        } => {
-            // Resolve the config by the strategy's OWN column name — a
-            // positional `first()` would silently calibrate with the wrong
-            // metric/rotation if a table ever carries several vector columns.
-            // A VectorCell manifest whose column is missing from the options
-            // is an invariant violation, not a nothing-to-do: silently
-            // skipping would leave stale routing in place, so fail the
-            // optimize loudly instead.
-            let Some(vec_col) = inner
-                .options
-                .vector_columns
-                .iter()
-                .find(|cfg| cfg.column == column)
-            else {
-                return Err(BuildError::Store(format!(
-                    "vector routing column {column:?} missing from table options"
-                )));
-            };
-            (clusters, column, routing, vec_col.metric, vec_col.rot_seed)
-        }
-        _ => return Ok(false),
-    };
+    let (clusters, column, routing, metric, rot_seed, rerank_codec) =
+        match manifest.get_partition_strategy() {
+            PartitionStrategy::VectorCell {
+                clusters,
+                column,
+                routing,
+            } => {
+                // Resolve the config by the strategy's OWN column name — a
+                // positional `first()` would silently calibrate with the wrong
+                // metric/rotation if a table ever carries several vector columns.
+                // A VectorCell manifest whose column is missing from the options
+                // is an invariant violation, not a nothing-to-do: silently
+                // skipping would leave stale routing in place, so fail the
+                // optimize loudly instead.
+                let Some(vec_col) = inner
+                    .options
+                    .vector_columns
+                    .iter()
+                    .find(|cfg| cfg.column == column)
+                else {
+                    return Err(BuildError::Store(format!(
+                        "vector routing column {column:?} missing from table options"
+                    )));
+                };
+                (
+                    clusters,
+                    column,
+                    routing,
+                    vec_col.metric,
+                    vec_col.rot_seed,
+                    vec_col.rerank_codec,
+                )
+            }
+            _ => return Ok(false),
+        };
     if clusters.n_cent == 0 || clusters.dim == 0 {
         return Ok(false);
     }
@@ -13314,6 +14116,64 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
         work.iter().map(|(_, cells)| cells.len()).sum::<usize>(),
     );
     record("docs", total_docs);
+
+    // Reserve what the passes below hold at once before any of them runs.
+    // The scoring passes decode a chunk of up to a pool's width of cells
+    // together (the sample pass one cell), every row of each; the router
+    // build and the depth observation open each superfile whole, which for
+    // a file not on this host's disk can be the whole file in memory. A cell
+    // of millions of rows needs many times the process memory either way, so
+    // when the budget refuses, the pass does not run: the stamped laws stay,
+    // with a warning, and the next optimize tries again.
+    let pool = maint_pool()?;
+    let chunk_cells = pool.current_num_threads().max(1);
+    let row_bytes = decoded_row_bytes(clusters.dim as usize, rerank_codec);
+    let decoded_peak = work
+        .iter()
+        .flat_map(|(_, cells)| {
+            cells
+                .chunks(chunk_cells)
+                .map(|chunk| chunk.iter().map(|&(_, n)| u64::from(n)).sum::<u64>())
+        })
+        .max()
+        .unwrap_or(0)
+        .saturating_mul(row_bytes);
+    let whole_peak = work
+        .iter()
+        .filter(|(entry, _)| storage.local_path(&entry.storage_path()).is_none())
+        .map(|(entry, cells)| {
+            entry.subsection_offsets.as_ref().map_or_else(
+                || {
+                    cells
+                        .iter()
+                        .map(|&(_, n)| u64::from(n))
+                        .sum::<u64>()
+                        .saturating_mul(row_bytes)
+                },
+                |offsets| offsets.total_size,
+            )
+        })
+        .max()
+        .unwrap_or(0);
+    let estimated_bytes = decoded_peak.max(whole_peak);
+    let Ok(_reservation) = inner
+        .options
+        .connection_memory_budget
+        .try_reserve(usize::try_from(estimated_bytes).unwrap_or(usize::MAX))
+    else {
+        let largest_cell = work
+            .iter()
+            .flat_map(|(_, cells)| cells.iter().map(|&(_, n)| n))
+            .max()
+            .unwrap_or(0);
+        warn!(
+            largest_cell_rows = largest_cell,
+            estimated_mb = estimated_bytes / (1024 * 1024),
+            "probe-law recalibration: memory budget refused this pass; the stamped laws stay \
+             this optimize"
+        );
+        return Ok(false);
+    };
 
     // Evidence basis for the width stamp below: the exact superfile set
     // this scan measures. A drain that commits between the scan and the
@@ -13400,7 +14260,6 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
     // unlike the drain's freeze, which rides the global pool). The grid
     // moves into the task and comes back with the frozen state: no
     // centroid clone.
-    let pool = maint_pool()?;
     // Pool from the entry stamp: recalibration always has the width law
     // in hand, so the distractor pool covers the geometry queries
     // actually sweep — the fix for the cleared-law default (a fixed
@@ -13549,7 +14408,6 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
     // loads stay sequential (async), the CPU fans out across the chunk on
     // the maintenance pool (`vector.maintenance_threads`), and transient
     // memory stays bounded at one chunk of materialized cells.
-    let chunk_cells = pool.current_num_threads().max(1);
     // Each pass alternates loading a chunk of cells here with scoring it on
     // the pool; `load_ms` and `pool_ms` split the pass's wall between them.
     let shortlist_span = detail_span!(
@@ -17723,6 +18581,7 @@ mod tests {
         let uuid = Uuid::from_u128(UPLOAD_TEST_UUID_BASE + u128::from(shard_id));
         let uri = SuperfileUri(uuid);
         let entry = Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             birth_version: 0,
             superfile_id: uuid,
@@ -17754,6 +18613,7 @@ mod tests {
 
     fn fp_entry(id: u128) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             birth_version: 0,
             superfile_id: Uuid::from_u128(id),
@@ -18360,6 +19220,7 @@ mod tests {
         let batch = BufferedBatch {
             scalar,
             vectors: vec![Arc::new(vectors)],
+            nulls: Vec::new(),
         };
 
         let out = split_buffer_by_vector_cell(vec![batch], &cells, Metric::Cosine, 0)
@@ -18921,7 +19782,10 @@ mod tests {
             .iter()
             .map(|entry| drain_checkpoint_source(entry))
             .collect();
-        let batch_layout = drain_batch_layout(&make_drain_batches(sources.clone(), usize::MAX));
+        let batch_layout = drain_batch_layout(&make_drain_batches(
+            sources.clone(),
+            DrainBatchLimit::superfiles(usize::MAX),
+        ));
         let shard_count = packed_cell_shard_count(&hidden.inner().options);
         let checkpoint = DrainRemoteCheckpoint {
             schema: DRAIN_CHECKPOINT_SCHEMA,
@@ -19788,7 +20652,10 @@ mod tests {
         // where the current budget would group every version together.
         let recorded = vec![vec![3], vec![5], vec![7]];
         assert_ne!(
-            drain_batch_layout(&make_drain_batches(sources.clone(), 64)),
+            drain_batch_layout(&make_drain_batches(
+                sources.clone(),
+                DrainBatchLimit::superfiles(64)
+            )),
             recorded,
             "the current budget alone would re-batch this epoch"
         );
@@ -19803,7 +20670,7 @@ mod tests {
             "a version's sources stay together, in source order"
         );
         // Rebuilding the layout a fresh drain records yields that drain's batches.
-        let fresh = make_drain_batches(sources.clone(), 2);
+        let fresh = make_drain_batches(sources.clone(), DrainBatchLimit::superfiles(2));
         let rebuilt = drain_batches_from_layout(sources.clone(), &drain_batch_layout(&fresh))
             .expect("rebuild");
         assert_eq!(drain_batch_layout(&rebuilt), drain_batch_layout(&fresh));
@@ -19835,6 +20702,82 @@ mod tests {
                 "a layout that {why}: {error}"
             );
         }
+    }
+
+    /// A batch closes at the row limit as well as at the superfile count, so
+    /// a few superfiles holding many rows each are not loaded together; a
+    /// version is never split, and one over the limit is a batch of its own.
+    #[test]
+    fn drain_batches_are_cut_by_rows_as_well_as_superfiles() {
+        let at = |id: u128, birth_version: u64, n_docs: u64| {
+            let mut entry = (*fp_entry(id)).clone();
+            entry.birth_version = birth_version;
+            entry.n_docs = n_docs;
+            Arc::new(entry)
+        };
+        let sources = vec![
+            at(1, 1, 400),
+            at(2, 2, 400),
+            at(3, 3, 300),
+            at(4, 3, 300),
+            at(5, 4, 1_500),
+            at(6, 5, 100),
+        ];
+        let limit = DrainBatchLimit {
+            superfiles: 64,
+            rows: 1_000,
+        };
+        let batches = make_drain_batches(sources.clone(), limit);
+        assert_eq!(
+            drain_batch_layout(&batches),
+            vec![vec![1, 2], vec![3], vec![4], vec![5]],
+            "rows close a batch before the superfile count does"
+        );
+        for (versions, batch) in &batches {
+            let rows: u64 = batch.iter().map(|entry| entry.n_docs).sum();
+            assert!(
+                rows <= limit.rows || versions.len() == 1,
+                "batch {versions:?} holds {rows} rows over the limit with a version to spare"
+            );
+        }
+        assert_eq!(
+            drain_batch_layout(&make_drain_batches(
+                sources,
+                DrainBatchLimit::superfiles(64)
+            )),
+            vec![vec![1, 2, 3, 4, 5]],
+            "without a row limit the superfile count alone cuts"
+        );
+    }
+
+    /// A recorded drain whose batch spans versions and holds more rows than
+    /// a batch may now is found, so it starts over in smaller batches instead
+    /// of loading that batch on every attempt; one whose batches fit, or whose
+    /// only oversized batch is a single version, is resumed as recorded.
+    #[test]
+    fn recorded_batches_over_the_row_limit_are_found() {
+        let at = |id: u128, birth_version: u64, n_docs: u64| {
+            let mut entry = (*fp_entry(id)).clone();
+            entry.birth_version = birth_version;
+            entry.n_docs = n_docs;
+            Arc::new(entry)
+        };
+        let recorded = vec![at(1, 1, 600), at(2, 2, 400), at(3, 3, 2_000)];
+        let limit = DrainBatchLimit {
+            superfiles: 64,
+            rows: 1_000,
+        };
+        let found = |layout: Vec<Vec<u64>>| {
+            oversized_recorded_batch(limit, &layout, &recorded).expect("layout is whole")
+        };
+        assert_eq!(found(vec![vec![1, 2, 3]]), Some(3_000));
+        assert_eq!(found(vec![vec![1], vec![2, 3]]), Some(2_400));
+        assert_eq!(
+            found(vec![vec![1, 2], vec![3]]),
+            None,
+            "the batches that span versions fit; the one over is a single version"
+        );
+        assert_eq!(found(vec![vec![1], vec![2], vec![3]]), None);
     }
 
     /// A drain interrupted after its checkpoint was recorded under one
@@ -20588,17 +21531,12 @@ mod tests {
             .expect("global vector index")
             .column;
         let sources = new_drain_epoch_sources(&table.inner().options, &column, sources);
-        let batch_cfg = drain_batch_superfiles(&table.inner().options);
-        let budget = if batch_cfg < 0 {
-            usize::MAX
-        } else {
-            (batch_cfg as usize).max(1)
-        };
+        let limit = drain_batch_limit(&table.inner().options, &column);
         let source_refs: Vec<DrainCheckpointSource> = sources
             .iter()
             .map(|entry| drain_checkpoint_source(entry))
             .collect();
-        let batches = make_drain_batches(sources, budget);
+        let batches = make_drain_batches(sources, limit);
         let batch_layout = drain_batch_layout(&batches);
         let strategy = user_manifest.get_partition_strategy();
         let options_hash =
@@ -23206,6 +24144,7 @@ mod tests {
         let buffered = [BufferedBatch {
             scalar,
             vectors: vec![vectors],
+            nulls: Vec::new(),
         }];
 
         // What the batch holds: its own bytes, before any IPC round trip.
@@ -24520,6 +25459,7 @@ mod tests {
                 )
                 .expect("batch"),
                 vectors: vec![],
+                nulls: Vec::new(),
             })
             .collect();
         let options = options_id_title();
@@ -24568,6 +25508,7 @@ mod tests {
                 .map(|scalar| BufferedBatch {
                     scalar,
                     vectors: vec![],
+                    nulls: Vec::new(),
                 })
                 .collect();
             assert_eq!(

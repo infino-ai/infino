@@ -42,7 +42,7 @@ use uuid::Uuid;
 
 use crate::{
     runtime_metrics::op_stats,
-    superfile::fts::reader::BoolMode,
+    superfile::{builder::FLAGS_COLUMN, fts::reader::BoolMode},
     supertable::{
         error::QueryError,
         manifest::{
@@ -346,15 +346,22 @@ async fn with_routing(
     let Some(routed) = routes.route(index, leaf, manifest).await? else {
         return Ok(fallback);
     };
+    // The index lists a file's flag terms only when the file carries the
+    // flag index, which its summary of that column records: a file without
+    // one (written before it existed) is listed with none, and keeps what
+    // the summaries say.
+    let flags = matches!(leaf, PruneLeaf::TermPresence { column, .. } if column == FLAGS_COLUMN);
     Ok(superfiles
         .iter()
         .zip(fallback)
-        .map(
-            |(entry, keep)| match index.is_indexed(&entry.superfile_id) {
+        .map(|(entry, keep)| {
+            let routed_here = index.is_indexed(&entry.superfile_id)
+                && (!flags || entry.fts_summary.contains_key(&FieldId::FLAGS));
+            match routed_here {
                 true => routed.contains(&entry.superfile_id),
                 false => keep,
-            },
-        )
+            }
+        })
         .collect())
 }
 
@@ -866,6 +873,7 @@ mod tests {
             ),
         );
         Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1228,6 +1236,7 @@ mod tests {
 
         let id = Uuid::new_v4();
         Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1344,6 +1353,7 @@ mod tests {
         );
         let id = Uuid::new_v4();
         Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -1627,6 +1637,7 @@ mod tests {
         );
         let id = Uuid::new_v4();
         Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,

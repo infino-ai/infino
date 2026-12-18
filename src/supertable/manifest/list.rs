@@ -25,7 +25,7 @@ use std::{
 
 use arrow::compute::concat;
 use arrow_array::{
-    Array, ArrayRef, ArrowPrimitiveType, RecordBatch, UInt64Array,
+    Array, ArrayRef, ArrowPrimitiveType, BooleanArray, RecordBatch, UInt64Array,
     cast::AsArray,
     types::{
         Decimal128Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
@@ -1481,6 +1481,40 @@ impl ScalarStatsAgg {
             sum: self.sum.map(detach),
             ..self
         }
+    }
+
+    /// The statistics of a boolean column false in each of `rows` rows, what
+    /// a superfile's statistics answer for a column its entry records as
+    /// all-false ([`super::ConstantFalse`]) rather than carrying a row for it
+    /// in its summaries section. Must equal what [`Self::from_column`] gives
+    /// an all-false boolean column of `rows` rows, or a file's statistics
+    /// would change with how they are kept:
+    /// `all_false_stats_match_those_of_an_all_false_column` checks it.
+    pub(crate) fn all_false(rows: u64) -> Self {
+        let bound: ArrayRef = Arc::new(BooleanArray::from(vec![false]));
+        Self {
+            min: Arc::clone(&bound),
+            max: bound,
+            null_count: Some(0),
+            sum: None,
+            hll: None,
+            value_counts: ScalarValueCounts::from_entries(vec![(
+                ScalarValue::Boolean(Some(false)),
+                rows,
+            )]),
+        }
+    }
+
+    /// Whether the column is a boolean false in every row: no nulls, and
+    /// both bounds `false`. Such a column's statistics are recorded on its
+    /// file's entry by id ([`super::ConstantFalse::of_stats`]).
+    pub(crate) fn is_all_false(&self) -> bool {
+        let is_false = |bound: &ArrayRef| {
+            bound
+                .as_boolean_opt()
+                .is_some_and(|b| b.len() == 1 && b.is_valid(0) && !b.value(0))
+        };
+        self.null_count == Some(0) && is_false(&self.min) && is_false(&self.max)
     }
 
     /// Whether the column had no non-null value: the min bound is null
@@ -3198,6 +3232,33 @@ mod tests {
     /// Decimal precision and scale for the value-count tests.
     const DECIMAL_PRECISION: u8 = 18;
     const DECIMAL_SCALE: i8 = 4;
+
+    /// `ScalarStatsAgg::all_false` is what `from_column` gives an all-false
+    /// boolean column, so a file's statistics read the same whether a
+    /// column's are kept as a row or recorded as all false; and only such a
+    /// column reads as all false: a NULL, a true or no value at all is not.
+    #[test]
+    fn all_false_stats_match_those_of_an_all_false_column() {
+        for rows in [1usize, 3, COUNTED_ROWS] {
+            let column: ArrayRef = Arc::new(BooleanArray::from(vec![false; rows]));
+            let built = ScalarStatsAgg::from_column(&column).expect("stats");
+            assert!(built.is_all_false(), "{rows} rows");
+            assert_eq!(ScalarStatsAgg::all_false(rows as u64), built, "{rows} rows");
+        }
+        for values in [
+            vec![Some(false), None],
+            vec![Some(false), Some(true)],
+            vec![Some(true)],
+            vec![None],
+        ] {
+            let column: ArrayRef = Arc::new(BooleanArray::from(values.clone()));
+            let built = ScalarStatsAgg::from_column(&column).expect("stats");
+            assert!(!built.is_all_false(), "{values:?}");
+        }
+        let numbers: ArrayRef = Arc::new(Int64Array::from(vec![0_i64; 3]));
+        let built = ScalarStatsAgg::from_column(&numbers).expect("stats");
+        assert!(!built.is_all_false(), "a column of zeros is not a flag");
+    }
 
     /// A low-cardinality value for row `i`: `0..COUNTED_DISTINCT`, shuffled.
     fn low(i: usize) -> i64 {

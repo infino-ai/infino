@@ -405,6 +405,7 @@ mod tests {
 
     fn empty_seg() -> SuperfileEntry {
         SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
