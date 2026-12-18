@@ -1563,45 +1563,61 @@ impl SupertableProvider {
         min_holders: usize,
         looked_up: bool,
     ) -> DfResult<Vec<usize>> {
-        let mut slower = Vec::new();
-        // What reading the scan's columns costs, worked out on first need.
-        let mut scan = None;
-        for (at, filter) in filters.iter().enumerate() {
-            let plan = self.candidate_plan(slice::from_ref(filter));
-            let Some((column, values)) = plan.values_of_one_column().filter(|(_, v)| v.len() > 1)
-            else {
-                continue;
-            };
-            let Some(scan) =
-                *scan.get_or_insert_with(|| self.scan_tokens(projection, files.iter()))
-            else {
-                return Ok(Vec::new());
-            };
-            let words: u64 = values.iter().map(|value| value.len() as u64).sum();
-            let index = self.manifest.term_index().await.map_err(QueryError::from)?;
-            let (Some(id), Some(index)) = (self.manifest.field_id(column), index) else {
-                continue;
-            };
-            let most_pairs = words.saturating_mul(files.len() as u64);
-            let most_lookups = match looked_up {
-                true => 0,
-                false => words.saturating_mul(index.layers() as u64),
-            };
-            let most = most_lookups.saturating_mul(LOOKUP_COST_TOKENS);
-            if most.saturating_add(most_pairs.saturating_mul(MATCH_COST_TOKENS)) <= scan {
-                continue;
+        // Its own span: the lookups it makes run before the scan starts, on object storage a
+        // round trip each.
+        let span = detail_span!(
+            "scan.judge_lists",
+            looked_up = looked_up,
+            slower = tracing::field::Empty,
+        );
+        let judged = async {
+            let mut slower = Vec::new();
+            // What reading the scan's columns costs, worked out on first need.
+            let mut scan = None;
+            for (at, filter) in filters.iter().enumerate() {
+                let plan = self.candidate_plan(slice::from_ref(filter));
+                let Some((column, values)) =
+                    plan.values_of_one_column().filter(|(_, v)| v.len() > 1)
+                else {
+                    continue;
+                };
+                let Some(scan) =
+                    *scan.get_or_insert_with(|| self.scan_tokens(projection, files.iter()))
+                else {
+                    return Ok::<_, DataFusionError>(Vec::new());
+                };
+                let words: u64 = values.iter().map(|value| value.len() as u64).sum();
+                let index = self.manifest.term_index().await.map_err(QueryError::from)?;
+                let (Some(id), Some(index)) = (self.manifest.field_id(column), index) else {
+                    continue;
+                };
+                let most_pairs = words.saturating_mul(files.len() as u64);
+                let most_lookups = match looked_up {
+                    true => 0,
+                    false => words.saturating_mul(index.layers() as u64),
+                };
+                let most = most_lookups.saturating_mul(LOOKUP_COST_TOKENS);
+                if most.saturating_add(most_pairs.saturating_mul(MATCH_COST_TOKENS)) <= scan {
+                    continue;
+                }
+                let costs_more = |lookups: u64, pairs: u64| {
+                    let lookups = if looked_up { 0 } else { lookups };
+                    let cost = lookups.saturating_mul(LOOKUP_COST_TOKENS);
+                    cost.saturating_add(pairs.saturating_mul(MATCH_COST_TOKENS)) > scan
+                };
+                let costs = index.matching_costs_more(id, &values, files, min_holders, costs_more);
+                if costs.await.map_err(QueryError::from)? {
+                    slower.push(at);
+                }
             }
-            let costs_more = |lookups: u64, pairs: u64| {
-                let lookups = if looked_up { 0 } else { lookups };
-                let cost = lookups.saturating_mul(LOOKUP_COST_TOKENS);
-                cost.saturating_add(pairs.saturating_mul(MATCH_COST_TOKENS)) > scan
-            };
-            let costs = index.matching_costs_more(id, &values, files, min_holders, costs_more);
-            if costs.await.map_err(QueryError::from)? {
-                slower.push(at);
-            }
+            Ok(slower)
+        };
+        let slower = judged.instrument(span.clone()).await;
+        if let Ok(slower) = &slower {
+            span.record("slower", slower.len());
         }
-        Ok(slower)
+        trace::end(span);
+        slower
     }
 
     /// Tokens of text to read `projection` whole in `files`, a number counted as one token.
