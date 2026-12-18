@@ -464,14 +464,23 @@ impl SuperfileMerge for CompactionMerge {
             term_heads,
             ..
         } = inputs;
-        let first_vec = inputs.first().and_then(|input| input.reader.vec());
-        let multi_cell = first_vec.is_some_and(|v| v.is_multi_cell());
+        // A cell-packed file none of whose rows has a vector carries no
+        // vector reader; the packed inputs beside it decide the arm, and
+        // inputs that are all such files merge as packed files too.
+        let packed_without_vectors = |input: &&MergeInput| input.reader.is_packed_without_vectors();
+        let first_vec = inputs
+            .iter()
+            .filter(|input| !packed_without_vectors(input))
+            .find_map(|input| input.reader.vec());
+        let all_packed_without_vectors =
+            !inputs.is_empty() && inputs.iter().all(|input| packed_without_vectors(&input));
+        let multi_cell = all_packed_without_vectors || first_vec.is_some_and(|v| v.is_multi_cell());
         let sq8_merge = first_vec.and_then(|v| {
             v.vector_columns_config()
                 .next()
                 .map(|c| c.rerank_codec.is_ivf_mergeable())
         });
-        let stats = if multi_cell && sq8_merge == Some(true) {
+        let stats = if multi_cell && (all_packed_without_vectors || sq8_merge == Some(true)) {
             SuperfileBuilder::build_from_multi_cell_sq8_ivf_readers_to(
                 inputs,
                 superseded,
@@ -481,6 +490,7 @@ impl SuperfileMerge for CompactionMerge {
         } else if sq8_merge == Some(true) {
             SuperfileBuilder::build_from_sq8_ivf_readers_to(inputs, builder_options, output)?
         } else if first_vec.is_none()
+            && !inputs.iter().any(|input| packed_without_vectors(&input))
             && inputs
                 .iter()
                 .all(|input| builder_options.fts_carry_compatible(&input.reader))

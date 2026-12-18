@@ -78,6 +78,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use arrow::buffer::NullBuffer;
 use arrow_array::{
     Array, ArrayRef, Decimal128Array, LargeStringArray, RecordBatch, RecordBatchOptions,
     RecordBatchReader, new_null_array,
@@ -2309,7 +2310,7 @@ impl SuperfileBuilder {
     /// postings arrive by another route, the lanes of a build fed as its
     /// rows arrived.
     pub(crate) fn add_rows_unindexed(&mut self, batch: &RecordBatch) -> Result<(), BuildError> {
-        self.add_batch_inner(batch, &[], false)
+        self.add_batch_inner(batch, &[], &[], false)
     }
 
     /// Hand the finish the commit's frozen lanes and which piece of them
@@ -2348,7 +2349,28 @@ impl SuperfileBuilder {
     /// buffer for `opts.vector_columns[i]`, length
     /// `batch.num_rows() * vector_columns[i].dim`.
     pub fn add_batch(&mut self, batch: &RecordBatch, vectors: &[&[f32]]) -> Result<(), BuildError> {
-        self.add_batch_inner(batch, vectors, true)
+        self.add_batch_inner(batch, vectors, &[], true)
+    }
+
+    /// [`add_batch`](Self::add_batch) where a row may have no vector:
+    /// `nulls[i]` marks which rows of `opts.vector_columns[i]` hold one
+    /// (`None`: all of them). `vectors[i]` still has a slot for every row,
+    /// as an Arrow `FixedSizeList` does; a null row's slot is never read. A
+    /// row with no vector keeps its row position and gets no posting.
+    pub fn add_batch_with_nulls(
+        &mut self,
+        batch: &RecordBatch,
+        vectors: &[&[f32]],
+        nulls: &[Option<&NullBuffer>],
+    ) -> Result<(), BuildError> {
+        if nulls.len() != self.opts.vector_columns.len() {
+            return Err(BuildError::VectorSchemaMismatch(format!(
+                "{} null buffers for {} vector columns",
+                nulls.len(),
+                self.opts.vector_columns.len()
+            )));
+        }
+        self.add_batch_inner(batch, vectors, nulls, true)
     }
 
     /// [`add_batch`](Self::add_batch) body with the FTS feed selectable:
@@ -2360,6 +2382,7 @@ impl SuperfileBuilder {
         &mut self,
         batch: &RecordBatch,
         vectors: &[&[f32]],
+        nulls: &[Option<&NullBuffer>],
         index_fts: bool,
     ) -> Result<(), BuildError> {
         if !same_shape(&batch.schema(), &self.opts.schema) {
@@ -2386,6 +2409,31 @@ impl SuperfileBuilder {
                     actual: vectors[i].len(),
                 });
             }
+            if let Some(Some(n)) = nulls.get(i)
+                && n.len() != n_rows as usize
+            {
+                return Err(BuildError::VectorSchemaMismatch(format!(
+                    "null buffer of vector column {} has {} entries for {n_rows} rows",
+                    vc.column,
+                    n.len()
+                )));
+            }
+        }
+        // Whether row `row` of column `i` holds a vector.
+        let present = |i: usize, row: usize| {
+            nulls
+                .get(i)
+                .copied()
+                .flatten()
+                .is_none_or(|n| n.is_valid(row))
+        };
+        let any_absent = nulls.iter().flatten().any(|n| n.null_count() > 0);
+        if any_absent && self.cell_posting_builder.is_some() {
+            // The cell-posting layout indexes every row. A multi-cell build
+            // takes its cells prebuilt, from the rows that have a vector.
+            return Err(BuildError::VectorSchemaMismatch(
+                "a cell-posting build holds a vector for every row".into(),
+            ));
         }
 
         // Route FTS columns. Pull each column's LargeStringArray once.
@@ -2398,6 +2446,10 @@ impl SuperfileBuilder {
             for (i, vc) in self.opts.vector_columns.iter().enumerate() {
                 let dim = vc.dim;
                 for row in 0..(n_rows as usize) {
+                    if !present(i, row) {
+                        vb.skip(i as u32)?;
+                        continue;
+                    }
                     let start = row * dim;
                     vb.add(i as u32, &vectors[i][start..start + dim])?;
                 }
@@ -2761,7 +2813,7 @@ impl SuperfileBuilder {
 
         let mut rows_of: Vec<Vec<Option<RowId>>> = Vec::with_capacity(inputs.len());
         let mut n_out_docs = 0u32;
-        let mut merge_inputs: Vec<(&VectorReader, &str, u32, Option<Arc<RoaringBitmap>>)> =
+        let mut merge_inputs: Vec<(&VectorReader, &str, u32, u32, Option<Arc<RoaringBitmap>>)> =
             Vec::with_capacity(inputs.len());
         for input in inputs {
             let (reader, deleted) = (&input.reader, &input.deleted);
@@ -2773,7 +2825,7 @@ impl SuperfileBuilder {
             n_out_docs += kept;
             rows_of.push(rows);
             let v = reader.vec().ok_or(BuildError::VectorReadError)?;
-            merge_inputs.push((v, column.as_str(), local_base, deleted.clone()));
+            merge_inputs.push((v, column.as_str(), local_base, n_local, deleted.clone()));
         }
 
         let merged_sub = merge_sq8_ivf_subsections(&merge_inputs)?;
@@ -2883,14 +2935,12 @@ impl SuperfileBuilder {
             )
         };
         let read_span = detail_span!("multi_cell_merge.read_inputs").entered();
-        for input in inputs {
-            let v = input.reader.vec().ok_or(BuildError::VectorReadError)?;
-            if !v.is_multi_cell() {
-                return Err(BuildError::VectorSchemaMismatch(
-                    "build_from_multi_cell_sq8_ivf_readers requires multi-cell inputs".into(),
-                ));
-            }
-        }
+        // Each input's packed cells: `None` for a file none of whose rows
+        // has a vector, which brings rows and no cells.
+        let packed: Vec<Option<&VectorReader>> = inputs
+            .iter()
+            .map(|input| packed_cells_of(&input.reader))
+            .collect::<Result<_, _>>()?;
         // Where each surviving row's stable id is: its input and file row.
         // Only the id column is read; the rows themselves are read a row
         // group of the output at a time, in the order the cells give them.
@@ -2918,8 +2968,10 @@ impl SuperfileBuilder {
             let mut by_cell: HashMap<u32, (usize, Vec<MaterializedIvfRow>)> = HashMap::new();
             let materialize_span = detail_span!("multi_cell_merge.materialize").entered();
             for (reader_idx, input) in inputs.iter().enumerate() {
-                let (reader, deleted) = (&input.reader, &input.deleted);
-                let v = reader.vec().ok_or(BuildError::VectorReadError)?;
+                let deleted = &input.deleted;
+                let Some(v) = packed[reader_idx] else {
+                    continue;
+                };
                 let superseded = superseded_per_reader.get(reader_idx);
                 let mut file_doc_base = 0u32;
                 let cell_cols: Vec<&ColumnReader> = v.vector_columns_config().collect();
@@ -2981,8 +3033,10 @@ impl SuperfileBuilder {
             // its parsed merge input: fragments that agree on fine `n_cent`
             // byte-splice, disagreeing ones re-materialize from those sources.
             let mut by_cell: HashMap<u32, Vec<(usize, usize, Sq8IvfMergeInput)>> = HashMap::new();
-            for (reader_idx, input) in inputs.iter().enumerate() {
-                let v = input.reader.vec().ok_or(BuildError::VectorReadError)?;
+            for (reader_idx, v) in packed.iter().enumerate() {
+                let Some(v) = v else {
+                    continue;
+                };
                 let superseded = superseded_per_reader.get(reader_idx);
                 for (ci, &cell_id) in v.packed_cell_ids().iter().enumerate() {
                     if superseded.is_some_and(|s| s.contains(&cell_id)) {
@@ -3114,23 +3168,38 @@ impl SuperfileBuilder {
             }
         }
 
-        if packed_cells.is_empty() {
+        // Each output row's input and file row, in the packed-cell order. A
+        // row of a superseded cell is in no cell here, and its replacement
+        // claims its id; each id is claimed once. The hidden index's rows
+        // may outnumber its cells' ids, a split cell's rows among them. A
+        // user row with no vector is in no cell: those rows follow the
+        // cells' rows, as they followed them in their inputs.
+        let gather: Vec<(u32, u32)> = match location {
+            Some(location) if !id_only => {
+                let first_without_vector: Vec<u32> = inputs
+                    .iter()
+                    .zip(&packed)
+                    .map(|(input, packed)| first_row_without_vector(&input.reader, *packed))
+                    .collect();
+                gather_cells_then_rows_without_vectors(
+                    location,
+                    &all_stable_ids,
+                    &first_without_vector,
+                )?
+            }
+            Some(location) => gather_in_id_order(location, &all_stable_ids, false)?,
+            None => Vec::new(),
+        };
+        if packed_cells.is_empty() && gather.len() <= all_stable_ids.len() {
             // Every input cell was dropped (all tombstoned, or all superseded by
-            // an in-place cell split). Return an empty (0-doc) result — the same
-            // shape `build_from_readers` yields when every row is deleted — so it
+            // an in-place cell split), and no row without a vector is left.
+            // Return an empty (0-doc) result — the same shape
+            // `build_from_readers` yields when every row is deleted — so it
             // flows through `prepare_superfile` -> None -> NoDocsToBuild and the
             // compaction caller reclaims the dead inputs (removes them, writes no
             // replacement), instead of a hard schema error.
             return Ok(SuperfileStats::from_children(&[]));
         }
-        // Each output row's input and file row, in the packed-cell order. A
-        // row of a superseded cell is in no cell here, and its replacement
-        // claims its id; each id is claimed once. The hidden index's rows
-        // may outnumber its cells' ids, a split cell's rows among them.
-        let gather: Vec<(u32, u32)> = match location {
-            Some(location) => gather_in_id_order(location, &all_stable_ids, !id_only)?,
-            None => Vec::new(),
-        };
 
         // Each input document's output row, for the full-text index.
         let rows_of = match superfile_builder.fts_builder.is_some() {
@@ -3156,7 +3225,16 @@ impl SuperfileBuilder {
             false => Vec::new(),
         };
 
-        superfile_builder.set_prebuilt_multi_cell_ivfs(packed_cells)?;
+        // With no cell left, the output's rows all lack a vector and it is
+        // packed with none ([`packed_cell_ids_kv`]).
+        if !packed_cells.is_empty() {
+            superfile_builder.set_prebuilt_multi_cell_ivfs(packed_cells)?;
+        }
+        let n_out_rows = if id_only {
+            all_stable_ids.len()
+        } else {
+            gather.len()
+        };
         let rows = match id_only {
             // The hidden index's rows are its ids alone, built from the order.
             true => {
@@ -3174,7 +3252,7 @@ impl SuperfileBuilder {
             superfile_builder,
             inputs,
             rows_of,
-            all_stable_ids.len() as u32,
+            n_out_rows as u32,
             PostingMerge::TermByTerm,
             rows,
             output,
@@ -3298,7 +3376,11 @@ impl SuperfileBuilder {
             None,
         )?;
 
+        // Per vector column: every surviving row's slot, and which rows hold
+        // a vector (a row without one has a zeroed slot and no posting).
         let mut vectors: Vec<Vec<f32>> = Vec::new();
+        let mut present: Vec<Vec<bool>> = Vec::new();
+        let n_rows = u32::try_from(reader.n_docs()).map_err(|_| BuildError::VectorReadError)?;
         if let Some(v) = reader.vec() {
             let reader_columns: Vec<_> = v.vector_columns_config().collect();
 
@@ -3325,9 +3407,10 @@ impl SuperfileBuilder {
                 }
 
                 let result = v
-                    .get_vectors_for_merge(&reader_col.name)
+                    .get_vectors_for_merge_by_row(&reader_col.name, n_rows)
                     .map_err(|_| BuildError::VectorReadError)?;
                 let mut this_col_vectors = Vec::with_capacity(builder_col.dim * result.len());
+                let mut this_col_present = Vec::with_capacity(result.len());
                 for (row_idx, single_row) in result.iter().enumerate() {
                     // Skip deleted documents: only include rows not in the deleted_docs_bitmap
                     if let Some(ref bitmap) = deleted_docs_bitmap
@@ -3335,9 +3418,16 @@ impl SuperfileBuilder {
                     {
                         continue;
                     }
-                    this_col_vectors.extend_from_slice(single_row.as_slice());
+                    match single_row {
+                        Some(row) => this_col_vectors.extend_from_slice(row.as_slice()),
+                        None => {
+                            this_col_vectors.resize(this_col_vectors.len() + builder_col.dim, 0.0)
+                        }
+                    }
+                    this_col_present.push(single_row.is_some());
                 }
                 vectors.push(this_col_vectors);
+                present.push(this_col_present);
             }
         }
 
@@ -3373,8 +3463,22 @@ impl SuperfileBuilder {
                         .ok_or(BuildError::VectorReadError)
                 })
                 .collect::<Result<Vec<&[f32]>, _>>()?;
+            let batch_nulls = present
+                .iter()
+                .map(|column| {
+                    let rows = column
+                        .get(first_row..end_row)
+                        .ok_or(BuildError::VectorReadError)?;
+                    Ok(rows
+                        .iter()
+                        .any(|&p| !p)
+                        .then(|| NullBuffer::from(rows.to_vec())))
+                })
+                .collect::<Result<Vec<Option<NullBuffer>>, BuildError>>()?;
+            let null_refs: Vec<Option<&NullBuffer>> =
+                batch_nulls.iter().map(Option::as_ref).collect();
             stats.merge(&SuperfileStats::try_compute_from_record_batch(&batch)?);
-            self.add_batch_inner(&batch, &slices, index_fts)?;
+            self.add_batch_inner(&batch, &slices, &null_refs, index_fts)?;
             first_row = end_row;
         }
         // Each batch took only its own rows' vectors; any left over belong
@@ -4612,9 +4716,7 @@ impl SuperfileBuilder {
 
         // Assemble inf.* KV metadata (cheap; do it before the parallel
         // section so the splice has it ready).
-        let cell_ids: Option<Vec<u32>> = prebuilt_multi_cell
-            .as_ref()
-            .map(|cells| cells.iter().map(|(id, _)| *id).collect());
+        let cell_ids = packed_cell_ids_kv(&self.opts, prebuilt_multi_cell.as_deref());
         let kvs = superfile_kvs(&self.opts, n_docs, cell_ids.as_deref())?;
 
         // A superfile has three independent build outputs: the scalar /
@@ -4721,9 +4823,7 @@ impl SuperfileBuilder {
         let vec_builder = self.vec_builder.take();
         let cell_posting_builder = self.cell_posting_builder.take();
         let prebuilt_multi_cell = self.prebuilt_multi_cell.take();
-        let cell_ids: Option<Vec<u32>> = prebuilt_multi_cell
-            .as_ref()
-            .map(|cells| cells.iter().map(|(id, _)| *id).collect());
+        let cell_ids = packed_cell_ids_kv(&self.opts, prebuilt_multi_cell.as_deref());
         let kvs = superfile_kvs(&self.opts, n_docs, cell_ids.as_deref())?;
         let (fts_file, vec_file) = stream_index_blobs_to_scratch(
             fts_builder,
@@ -5013,6 +5113,24 @@ impl SuperfileBuilder {
     }
 }
 
+/// The packed cell ids a finish records: the prebuilt cells', or, for a
+/// multi-cell build given none because none of its rows has a vector, an
+/// empty list that says so ([`crate::superfile::reader::packed_without_vectors`]).
+fn packed_cell_ids_kv(
+    opts: &BuilderOptions,
+    prebuilt: Option<&[(u32, MergedIvfSubsection)]>,
+) -> Option<Vec<u32>> {
+    match prebuilt {
+        Some(cells) => Some(cells.iter().map(|(id, _)| *id).collect()),
+        None if opts.vector_layout == VectorLayout::MultiCellIvf
+            && !opts.vector_columns.is_empty() =>
+        {
+            Some(Vec::new())
+        }
+        None => None,
+    }
+}
+
 fn superfile_kvs(
     options: &BuilderOptions,
     n_docs: u64,
@@ -5160,6 +5278,74 @@ impl StableIdLocations {
         let (_, _, input, row) = self.rows[at];
         Some((input, row))
     }
+
+    /// The input and file row of every id not claimed, in id order.
+    fn unclaimed(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.rows
+            .iter()
+            .zip(&self.claimed)
+            .filter(|(_, claimed)| !**claimed)
+            .map(|(&(_, _, input, row), _)| (input, row))
+    }
+}
+
+/// A multi-cell merge input's packed cells: its vector reader, or `None` for
+/// a file packed with no vector ([`SuperfileReader::is_packed_without_vectors`]).
+/// Any other file without packed cells is refused.
+fn packed_cells_of(reader: &SuperfileReader) -> Result<Option<&VectorReader>, BuildError> {
+    match reader.vec() {
+        Some(v) if v.is_multi_cell() => Ok(Some(v)),
+        None if reader.is_packed_without_vectors() => Ok(None),
+        _ => Err(BuildError::VectorSchemaMismatch(
+            "build_from_multi_cell_sq8_ivf_readers requires multi-cell inputs".into(),
+        )),
+    }
+}
+
+/// The first file row of a multi-cell merge input that has no vector. A
+/// packed file holds its cells' rows first and its rows without a vector
+/// after them, so this is the number of rows with a posting: none in a file
+/// packed with no vector, else its postings, capped at its rows (a file
+/// whose cells carry boundary stubs has more postings than rows, and no row
+/// without a vector).
+fn first_row_without_vector(reader: &SuperfileReader, packed: Option<&VectorReader>) -> u32 {
+    let postings = packed.map_or(0, VectorReader::n_docs);
+    u32::try_from(postings.min(reader.n_docs())).unwrap_or(u32::MAX)
+}
+
+/// A user multi-cell merge's output rows: `ordered`'s ids (the cells' rows)
+/// first, claimed as [`gather_in_id_order`] claims them, then every row no
+/// cell names, in id order: the rows without a vector. Those rows are an
+/// input's rows from `first_without_vector[input]` on, so a row no cell
+/// names before that, one whose posting the cells lost, is refused rather
+/// than written without its vector.
+fn gather_cells_then_rows_without_vectors(
+    mut location: StableIdLocations,
+    ordered: &[i128],
+    first_without_vector: &[u32],
+) -> Result<Vec<(u32, u32)>, BuildError> {
+    let mut gather = Vec::with_capacity(location.len());
+    for &id in ordered {
+        let (input, row) = location.claim(id).ok_or_else(|| {
+            BuildError::VectorSchemaMismatch(format!(
+                "multi-cell merge: stable_id {id} missing from scalar rows"
+            ))
+        })?;
+        gather.push((input, row));
+    }
+    for (input, row) in location.unclaimed() {
+        let first = first_without_vector
+            .get(input as usize)
+            .copied()
+            .unwrap_or(0);
+        if row < first {
+            return Err(BuildError::VectorSchemaMismatch(format!(
+                "multi-cell merge: input {input} row {row} has a vector but is in no cell"
+            )));
+        }
+        gather.push((input, row));
+    }
+    Ok(gather)
 }
 
 /// Each of `ordered`'s ids' input and file row, in that order, claimed
@@ -5701,6 +5887,7 @@ pub(crate) fn merge_builder_opts(
     let first = inputs.first().ok_or(BuildError::BatchReadError)?;
     let layout = match first.reader.vec() {
         Some(v) if v.is_multi_cell() => VectorLayout::MultiCellIvf,
+        None if first.reader.is_packed_without_vectors() => VectorLayout::MultiCellIvf,
         _ => base.vector_layout,
     };
     let mut opts = base.with_vector_layout(layout).into_merge_source_shape();
@@ -13110,6 +13297,102 @@ mod tests {
         assert_eq!(
             input.stored_row_bytes(&values, &both),
             null_row_bytes(&both) + 1_010
+        );
+    }
+
+    /// A row without a vector keeps its row and gets no posting: the one
+    /// posting names the row that has a vector, and a decoded merge carries
+    /// the same pattern across.
+    #[test]
+    fn rows_without_a_vector_have_no_posting_and_merge_as_such() {
+        let opts = BuilderOptions::new(
+            schema_with_fts(),
+            "doc_id",
+            vec![FtsConfig::new("title")],
+            vec![default_vector_config("emb", 7)],
+        );
+        let mut b = SuperfileBuilder::new(opts.clone()).expect("new SuperfileBuilder");
+        let schema = b.opts.schema.clone();
+        let batch = batch_two_rows(&schema);
+        // Row 0 has no vector (its slot is filler); row 1 has one.
+        let mut v: Vec<f32> = vec![f32::NAN; 32];
+        v[16..].fill(0.0);
+        v[16 + 1] = 1.0;
+        let nulls = NullBuffer::from(vec![false, true]);
+        b.add_batch_with_nulls(&batch, &[v.as_slice()], &[Some(&nulls)])
+            .expect("add_batch_with_nulls");
+        let reader = SuperfileReader::open(Bytes::from(b.finish().expect("finish"))).expect("open");
+        assert_eq!(reader.n_docs(), 2, "both rows are in the body");
+        let vectors = reader.vec().expect("vector blob");
+        assert_eq!(vectors.n_docs(), 1, "one posting");
+        let by_row = vectors
+            .get_vectors_for_merge_by_row("emb", 2)
+            .expect("vectors by row");
+        assert!(by_row[0].is_none(), "row 0 has no posting");
+        assert!(by_row[1].is_some(), "row 1's posting is its own row");
+
+        let mut b2 = SuperfileBuilder::new(opts).expect("new SuperfileBuilder");
+        b2.add_batch_from_reader(&reader, None)
+            .expect("add_batch_from_reader");
+        let merged =
+            SuperfileReader::open(Bytes::from(b2.finish().expect("finish"))).expect("open");
+        assert_eq!(merged.n_docs(), 2);
+        let merged_vectors = merged.vec().expect("vector blob");
+        assert_eq!(merged_vectors.n_docs(), 1);
+        let by_row = merged_vectors
+            .get_vectors_for_merge_by_row("emb", 2)
+            .expect("vectors by row");
+        assert!(
+            by_row[0].is_none(),
+            "the merge keeps row 0 without a vector"
+        );
+        assert!(by_row[1].is_some());
+    }
+
+    /// A user multi-cell merge puts the rows no cell names after the cells'
+    /// rows, and refuses one among its input's rows with a vector: a row
+    /// whose posting the cells lost is not written without its vector.
+    #[test]
+    fn rows_no_cell_names_follow_the_cells_rows_or_are_refused() {
+        let ids = [10i128, 11, 12, 13];
+        let locations = || {
+            let rows = ids
+                .iter()
+                .enumerate()
+                .map(|(row, &id)| {
+                    let (hi, lo) = StableIdLocations::halves(id);
+                    (hi, lo, 0u32, row as u32)
+                })
+                .collect();
+            StableIdLocations::new(rows, true).expect("unique ids")
+        };
+        // Rows 0 and 1 have a vector, which the cells name; rows 2 and 3
+        // have none.
+        let gather =
+            gather_cells_then_rows_without_vectors(locations(), &[11, 10], &[2]).expect("gather");
+        assert_eq!(gather, vec![(0, 1), (0, 0), (0, 2), (0, 3)]);
+        // Row 0 has a vector, but no cell names it: its posting was lost.
+        let err = gather_cells_then_rows_without_vectors(locations(), &[11], &[2])
+            .expect_err("a row with a vector in no cell");
+        assert!(
+            matches!(err, BuildError::VectorSchemaMismatch(ref m) if m.contains("in no cell")),
+            "got {err:?}"
+        );
+        // An input whose every row has a vector leaves no row unnamed, the
+        // last one included.
+        assert!(
+            gather_cells_then_rows_without_vectors(locations(), &[10, 11, 12], &[4]).is_err(),
+            "the last row's lost posting is refused"
+        );
+        // A file packed with no vector names no row, and all of its rows
+        // follow.
+        assert_eq!(
+            gather_cells_then_rows_without_vectors(locations(), &[], &[0]).expect("gather"),
+            vec![(0, 0), (0, 1), (0, 2), (0, 3)]
+        );
+        assert!(
+            gather_cells_then_rows_without_vectors(locations(), &[99], &[2]).is_err(),
+            "an id no row holds is refused"
         );
     }
 

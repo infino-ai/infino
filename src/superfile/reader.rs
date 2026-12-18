@@ -143,6 +143,20 @@ pub(crate) fn vector_layout_from_kv(kv_map: &HashMap<String, String>) -> VectorL
         .unwrap_or(VectorLayout::Ivf)
 }
 
+/// Whether the key-values describe a cell-packed file none of whose rows
+/// has a vector: the vector columns are declared, the packed cell list is
+/// recorded and empty, and there is no vector blob. Said outright by the
+/// file, so a blob lost from any other file still reads as malformed.
+pub(crate) fn packed_without_vectors(kv_map: &HashMap<String, String>) -> bool {
+    vector_layout_from_kv(kv_map) == VectorLayout::MultiCellIvf
+        && kv_map.contains_key(kv::VEC_COLUMNS)
+        && kv_map
+            .get(kv::VEC_CELLS)
+            .is_some_and(|cells| cells.trim() == "[]")
+        && !kv_map.contains_key(kv::VEC_OFFSET)
+        && !kv_map.contains_key(kv::VEC_LENGTH)
+}
+
 /// Per-open knobs for [`SuperfileReader::open_with`]. Defaults to
 /// safe behavior (CRC verification on); flip `verify_crc` to `false`
 /// to skip the ~132 ms scan at 1M × 384 when storage is trusted.
@@ -301,6 +315,9 @@ pub struct SuperfileReader {
     schema: Arc<Schema>,
     id_column: String,
     n_docs: u64,
+    /// Whether the file is cell-packed with no row holding a vector
+    /// ([`packed_without_vectors`]), read off its footer at open.
+    packed_without_vectors: bool,
     fts: Option<FtsReader>,
     /// The most recently derived scored FTS view, kept so a query that
     /// scores against anything other than what the file baked in does
@@ -972,7 +989,7 @@ impl SuperfileReader {
         // misconfigurations fail fast (and don't trigger a
         // wasted range GET).
         let vec_present = all_present(&kv_map, kv::VEC_KEYS);
-        if !vec_present && any_present(&kv_map, kv::VEC_KEYS) {
+        if !vec_present && any_present(&kv_map, kv::VEC_KEYS) && !packed_without_vectors(&kv_map) {
             return Err(ReadError::MalformedKv(
                 "partial inf.vec.* keys present".into(),
             ));
@@ -1049,6 +1066,7 @@ impl SuperfileReader {
             schema,
             id_column,
             n_docs,
+            packed_without_vectors: packed_without_vectors(&kv_map),
             fts,
             scored_fts: RwLock::new(None),
             vec,
@@ -1198,7 +1216,7 @@ impl SuperfileReader {
                     },
                 )?)
             }
-        } else if any_present(&kv_map, kv::VEC_KEYS) {
+        } else if any_present(&kv_map, kv::VEC_KEYS) && !packed_without_vectors(&kv_map) {
             return Err(ReadError::MalformedKv(
                 "partial inf.vec.* keys present".into(),
             ));
@@ -1236,6 +1254,7 @@ impl SuperfileReader {
             schema,
             id_column,
             n_docs,
+            packed_without_vectors: packed_without_vectors(&kv_map),
             fts,
             scored_fts: RwLock::new(None),
             vec,
@@ -1376,6 +1395,7 @@ impl SuperfileReader {
             schema: Arc::clone(&self.schema),
             id_column: self.id_column.clone(),
             n_docs: self.n_docs,
+            packed_without_vectors: self.packed_without_vectors,
             fts: self.fts.as_ref().map(FtsReader::without_query_data),
             scored_fts: RwLock::new(None),
             vec: self.vec.as_ref().map(VectorReader::without_query_data),
@@ -1440,6 +1460,12 @@ impl SuperfileReader {
             ));
         }
         ranges
+    }
+
+    /// Whether this file is cell-packed with no row holding a vector
+    /// ([`packed_without_vectors`]): it has no vector blob by design.
+    pub(crate) fn is_packed_without_vectors(&self) -> bool {
+        self.packed_without_vectors
     }
 
     /// The file's footer metadata: the parse made at open, or the
