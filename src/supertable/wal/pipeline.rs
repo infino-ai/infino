@@ -1177,6 +1177,16 @@ impl TombstonePhaseError {
     }
 
     /// True when the backend refused the credentials in use.
+    /// True when the stamp was refused because a merge froze the table: the
+    /// rows stay, and no later attempt can stamp them.
+    pub(crate) fn is_table_frozen(&self) -> bool {
+        matches!(
+            self,
+            TombstonePhaseError::ManifestStamp(e)
+                if matches!(**e, ManifestCommitError::Build(BuildError::TableFrozen))
+        )
+    }
+
     pub(crate) fn is_permission_denied(&self) -> bool {
         match self {
             TombstonePhaseError::ManifestStamp(e) => e.is_permission_denied(),
@@ -1825,6 +1835,9 @@ async fn do_tombstone_apply(
             wal_cur = doc;
             etag_cur = etag;
         }
+        // The rows were not retired: a frozen table's reads use only the
+        // tombstone bits its manifest stamps.
+        Err(cause) if cause.is_table_frozen() => return Err(cause),
         Err(cause) if cause.is_permission_denied() => {
             return Err(TombstonePhaseError::RetiredButUnfinished {
                 n_tombstoned,
