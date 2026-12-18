@@ -1,7 +1,7 @@
 .PHONY: check fmt test doctest doc \
-        test-remote test-tracing test-no-graph \
+        test-remote test-tracing test-no-graph test-no-graph-1 test-no-graph-2 \
         coverage coverage-summary coverage-ci \
-        coverage-archive coverage-shard coverage-report \
+        coverage-archive coverage-shard coverage-report coverage-unpack coverage-gate \
         bench bench-quick miri asan kani ci clean \
         public-api public-api-update api-parity api-parity-update \
         version-sync release-prep doc-check bench-gate readme-charts \
@@ -170,20 +170,31 @@ coverage-shard:
 	$(LLVM_PROFDATA) merge -sparse -f $(LLVM_COV_TARGET)/shard-profraw-list -o $(COVERAGE_PROFILES)/shard-$(COVERAGE_SHARD)-of-$(COVERAGE_SHARDS).profdata
 	cargo llvm-cov clean --profraw-only
 
-# Refuses to report unless the profiles directory holds exactly slices 1..n
-# of one n: a missing slice would gate on part of the suite.
+# `coverage-report` is `coverage-unpack` then `coverage-gate`; CI runs the two
+# apart, unpacking while the slices still run.
 coverage-report:
-	@n=$$(ls $(COVERAGE_PROFILES) | sed -n 's/^shard-[0-9][0-9]*-of-\([0-9][0-9]*\)\.profdata$$/\1/p' | sort -u); \
-	[ "$$(echo $$n | wc -w)" -eq 1 ] || { echo "coverage-report: want the slices of one shard count in $(COVERAGE_PROFILES), found: $$(echo $$n)"; exit 1; }; \
-	[ "$$(ls $(COVERAGE_PROFILES) | wc -l)" -eq "$$n" ] || { echo "coverage-report: want exactly $$n files in $(COVERAGE_PROFILES)"; ls $(COVERAGE_PROFILES); exit 1; }; \
-	for i in $$(seq 1 $$n); do \
-	  [ -f $(COVERAGE_PROFILES)/shard-$$i-of-$$n.profdata ] || { echo "coverage-report: slice $$i of $$n missing"; exit 1; }; \
-	done; \
-	echo "coverage-report: merging slices 1..$$n"
+	$(MAKE) coverage-unpack
+	$(MAKE) coverage-gate
+
+# Unpacks the archive's binaries where `cargo llvm-cov report` looks for them.
+coverage-unpack:
 	cargo llvm-cov clean --profraw-only
 	rm -rf $(LLVM_COV_TARGET)/target
 	mkdir -p $(LLVM_COV_TARGET)
 	zstd -dc $(COVERAGE_ARCHIVE) | tar -xf - -C $(LLVM_COV_TARGET)
+
+# Merges every slice's profile and applies the thresholds. Refuses unless the
+# profiles directory holds exactly slices 1..n of one n: a missing slice would
+# gate on part of the suite.
+coverage-gate:
+	@n=$$(ls $(COVERAGE_PROFILES) | sed -n 's/^shard-[0-9][0-9]*-of-\([0-9][0-9]*\)\.profdata$$/\1/p' | sort -u); \
+	[ "$$(echo $$n | wc -w)" -eq 1 ] || { echo "coverage-gate: want the slices of one shard count in $(COVERAGE_PROFILES), found: $$(echo $$n)"; exit 1; }; \
+	[ "$$(ls $(COVERAGE_PROFILES) | wc -l)" -eq "$$n" ] || { echo "coverage-gate: want exactly $$n files in $(COVERAGE_PROFILES)"; ls $(COVERAGE_PROFILES); exit 1; }; \
+	for i in $$(seq 1 $$n); do \
+	  [ -f $(COVERAGE_PROFILES)/shard-$$i-of-$$n.profdata ] || { echo "coverage-gate: slice $$i of $$n missing"; exit 1; }; \
+	done; \
+	echo "coverage-gate: merging slices 1..$$n"
+	cargo llvm-cov clean --profraw-only
 	$(LLVM_PROFDATA) merge -sparse $(COVERAGE_PROFILES)/*.profdata -o $(LLVM_COV_TARGET)/$(notdir $(CURDIR)).profdata
 	cargo llvm-cov report --nextest-archive-file $(COVERAGE_ARCHIVE) --summary-only $(COVERAGE_GATE)
 
@@ -289,6 +300,18 @@ test-tracing:
 # a resident index of a kind the build does not know, no walks.
 test-no-graph:
 	cargo test --features test-helpers --lib
+
+# `test-no-graph` in two halves, for two CI runners. Part 1 runs the tests
+# under the modules in NO_GRAPH_PART_1 (libtest filters match substrings of
+# the test path); part 2 runs the same command with each of them as a
+# `--skip`, so the two parts run every test exactly once between them. The
+# list splits the suite's run time roughly in half.
+NO_GRAPH_PART_1 := supertable::query:: supertable::opann:: supertable::optimize:: supertable::handle::
+test-no-graph-1:
+	cargo test --features test-helpers --lib -- $(NO_GRAPH_PART_1)
+
+test-no-graph-2:
+	cargo test --features test-helpers --lib -- $(addprefix --skip ,$(NO_GRAPH_PART_1))
 
 # Build the API docs locally, exactly as docs.rs renders them: crate only
 # (`--no-deps`), default features, opened in a browser. The landing page is

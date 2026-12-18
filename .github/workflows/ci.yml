@@ -61,19 +61,22 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
-      # The default github-hosted ubuntu runner has ~14 GB free at job
-      # start; infino's dep graph (datafusion + lance + tantivy) plus
-      # `cargo llvm-cov`'s separate `target/llvm-cov-target/` directory
-      # (it instruments a second full build of everything) overflows
-      # that, so the build fails with ENOSPC. Removing the unused
-      # toolchains directly takes seconds where the marketplace action's
-      # apt-remove loop took over two minutes.
+      # infino's dep graph (datafusion + lance + tantivy) plus `cargo
+      # llvm-cov`'s separate `target/llvm-cov-target/` directory (it
+      # instruments a second full build of everything) fails with ENOSPC
+      # on a runner with little free disk. Removing the unused toolchains
+      # frees it, but takes one to two minutes, so it runs only when the
+      # runner starts with less than the build needs. The same step, with
+      # its own floor, guards the slices and the report.
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
-          sudo docker image prune --all --force > /dev/null
-          sudo swapoff -a && sudo rm -f /mnt/swapfile
           df -h /
+          if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 60 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+            sudo docker image prune --all --force > /dev/null
+            sudo swapoff -a && sudo rm -f /mnt/swapfile
+            df -h /
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Prebuilt binaries in seconds, instead of `cargo install` (minutes
@@ -116,14 +119,17 @@ jobs:
         shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
-      # The archive, its unpacked binaries and a slice's raw profiles add
-      # up to more than the ~14 GB a default runner has free.
+      # The archive, its unpacked binaries and a slice's raw profiles take
+      # roughly 25 GB.
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
-          sudo docker image prune --all --force > /dev/null
-          sudo swapoff -a && sudo rm -f /mnt/swapfile
           df -h /
+          if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 40 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+            sudo docker image prune --all --force > /dev/null
+            sudo swapoff -a && sudo rm -f /mnt/swapfile
+            df -h /
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
@@ -147,21 +153,32 @@ jobs:
 
   # The gate itself: every slice's profile merged, then `cargo llvm-cov
   # report` over the archive's binaries with the `coverage-ci` thresholds
-  # and ignore regex. Runs only when the build and every slice succeeded.
+  # and ignore regex. It starts alongside the slices and unpacks the
+  # archive while they run, then waits for every `Coverage tests (i)` job
+  # of this run attempt: it fails as soon as one of them does not
+  # succeed, and reports once all have, so only the merge and the report
+  # (seconds) follow the last slice.
   coverage-report:
     name: Coverage report
-    needs: [coverage, coverage-shard]
+    needs: coverage
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      # Read this run's jobs while waiting for the slices.
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v4
-      # The archive and its unpacked binaries come close to the ~14 GB a
-      # default runner has free.
+      # The archive and its unpacked binaries take roughly 20 GB.
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
-          sudo docker image prune --all --force > /dev/null
-          sudo swapoff -a && sudo rm -f /mnt/swapfile
           df -h /
+          if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 30 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+            sudo docker image prune --all --force > /dev/null
+            sudo swapoff -a && sudo rm -f /mnt/swapfile
+            df -h /
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
@@ -170,16 +187,50 @@ jobs:
         with:
           name: coverage-tests
           path: ${{ runner.temp }}
+      - run: make coverage-unpack COVERAGE_ARCHIVE="$RUNNER_TEMP/coverage-tests.tar.zst"
+      # The name prefix is `coverage-shard`'s job name.
+      - name: Wait for every coverage slice
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100"
+          while :; do
+            if ! states=$(gh api --paginate "$jobs" \
+                --jq '.jobs[] | select(.name | startswith("Coverage tests (")) | "\(.status) \(.conclusion)"'); then
+              sleep 20; continue
+            fi
+            total=$(grep -c . <<<"$states" || true)
+            passed=$(grep -c '^completed success$' <<<"$states" || true)
+            echo "coverage slices passed: $passed of $total"
+            if grep '^completed ' <<<"$states" | grep -qv ' success$'; then
+              echo "a coverage slice did not succeed"
+              exit 1
+            fi
+            if [ "$total" -gt 0 ] && [ "$passed" -eq "$total" ]; then
+              break
+            fi
+            sleep 20
+          done
       - uses: actions/download-artifact@v4
         with:
           pattern: coverage-profile-*
           path: target/coverage-profiles
           merge-multiple: true
       # Fails unless the profiles are exactly slices 1..n of one shard count.
-      - run: make coverage-report COVERAGE_ARCHIVE="$RUNNER_TEMP/coverage-tests.tar.zst"
+      - run: make coverage-gate COVERAGE_ARCHIVE="$RUNNER_TEMP/coverage-tests.tar.zst"
 
+  # The lanes outside the coverage number (doctests, the remote transport,
+  # the tracing spans, the feature-off build, RustFS) run as four jobs:
+  # `tests-aux`, `tests-tracing` and the two halves of `tests-no-graph`.
+  # They share one Rust cache. `tests-aux` restores and saves it under
+  # its own key; its doctest and remote builds compile every dependency
+  # the other lanes use (`remote` is the only feature that adds one). The
+  # others restore that same entry and never save: `shared-key:
+  # tests-aux` resolves to `tests-aux`'s key as long as the job env and
+  # cache inputs match it, and `save-if: false` keeps them from adding
+  # entries to the repository's Actions-cache quota.
   tests-aux:
-    name: Doctest, remote & storage
+    name: Doctest & remote
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: -D warnings
@@ -194,9 +245,53 @@ jobs:
             target/infino-bench/rustfs
       - run: make doctest
       - run: make test-remote
+
+  tests-tracing:
+    name: Tracing
+    runs-on: ubuntu-latest
+    # Must match `tests-aux`'s env: it is part of the cache key.
+    env:
+      RUSTFLAGS: -D warnings
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests-aux
+          save-if: false
+          cache-directories: |
+            target/infino-bench/rustfs
       - run: make test-tracing
-      - run: make test-no-graph
+
+  # The feature-off lib tests in two halves (see `test-no-graph-1` in the
+  # Makefile: together they run every test of `make test-no-graph` once).
+  tests-no-graph:
+    name: Feature-off lib tests (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    # Must match `tests-aux`'s env: it is part of the cache key.
+    env:
+      RUSTFLAGS: -D warnings
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests-aux
+          save-if: false
+          cache-directories: |
+            target/infino-bench/rustfs
+      - run: make test-no-graph-${{ matrix.part }}
+      # Same features as the lib tests, so it reuses their build.
       - name: RustFS storage wire + smoke tests
+        if: matrix.part == 1
         run: cargo test --features test-helpers --test supertable 'storage::rustfs_s3_wire::|storage::smoke_rustfs::' -- --test-threads=1
 
   # Aggregate gate carrying the check name branch protection requires.
@@ -205,17 +300,18 @@ jobs:
   # job exists to close.
   check:
     name: Format, Build & Test
-    needs: [lint, coverage, coverage-shard, coverage-report, tests-aux]
+    needs: [lint, coverage, coverage-shard, coverage-report, tests-aux, tests-tracing, tests-no-graph]
     if: always()
     runs-on: ubuntu-latest
     steps:
+      # Every job in `needs`, so a leg added there is gated without
+      # another edit here.
       - name: Every leg green
+        env:
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          results="${{ needs.lint.result }} ${{ needs.coverage.result }} ${{ needs.coverage-shard.result }} ${{ needs.coverage-report.result }} ${{ needs.tests-aux.result }}"
-          echo "lint / coverage build / coverage slices / coverage report / tests-aux: $results"
-          for r in $results; do
-            [ "$r" = "success" ] || exit 1
-          done
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<<"$NEEDS" > /dev/null
 
   public-api:
     name: Public API surface
