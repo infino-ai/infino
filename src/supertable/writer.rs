@@ -4491,11 +4491,15 @@ impl SupertableWriter {
                 stale.built_against
             )));
         }
-        check_staged_superfiles_exist(storage, &staged, &self.inner.query_runtime())?;
         let mut batch = SuperfilePublishBatch::default();
         for one in &staged {
             batch.absorb(one.batch.landed_copy());
         }
+        batch.uploads.push(check_staged_superfiles_exist(
+            storage,
+            &staged,
+            &self.inner.query_runtime(),
+        ));
         let list_metadata = CommitListMetadata {
             expected_schema_id: Some(current),
             idempotency_token: self.idempotency_token.clone(),
@@ -6556,51 +6560,53 @@ fn check_stageable(inner: &SupertableInner) -> Result<&Arc<dyn StorageProvider>,
     Ok(storage)
 }
 
-/// Refuse `staged` unless every superfile it would list is in `storage`: one
-/// that waited past a `gc` sweep's safety gap had its superfiles deleted as
-/// orphans, and published would list superfiles no read can open. Best
-/// effort: the check is not atomic with the publish, so a sweep that runs
-/// between them still deletes a superfile the commit then lists. Committing
-/// well within the safety gap is what keeps them.
+/// Check that every superfile `staged` would list is in `storage`, on
+/// `runtime`, as one more of the publish's uploads: one that waited past a
+/// `gc` sweep's safety gap had its superfiles deleted as orphans, and
+/// published would list superfiles no read can open. The publish waits for
+/// it before the pointer swap, as for any upload, while the commit's other
+/// pieces are built and written beside it. Best effort: the check is not
+/// atomic with the publish, so a sweep that runs between them still deletes
+/// a superfile the commit then lists. Committing well within the safety gap
+/// is what keeps them.
 fn check_staged_superfiles_exist(
     storage: &Arc<dyn StorageProvider>,
     staged: &[&StagedAppend],
     runtime: &Runtime,
-) -> Result<(), BuildError> {
+) -> SuperfileUpload {
     let keys: Vec<String> = staged
         .iter()
         .flat_map(|one| one.batch.new_entries.iter())
         .map(|entry| entry.storage_path())
         .collect();
-    let heads = keys.into_iter().map(|key| {
-        let storage = Arc::clone(storage);
-        async move {
-            storage
-                .head(&key)
-                .await
-                .map(drop)
-                .map_err(|error| (key, error))
-        }
-    });
-    let missing = bridge_on_runtime(
-        async {
-            stream::iter(heads)
-                .buffer_unordered(commit_write_concurrency().get())
-                .filter_map(|head| async move { head.err() })
-                .collect::<Vec<_>>()
-                .await
-        },
-        runtime,
-    );
-    let Some((key, error)) = missing.into_iter().next() else {
-        return Ok(());
-    };
-    Err(match error {
-        StorageError::NotFound { .. } => BuildError::Unsupported(format!(
-            "staged superfile {key} is not in this table's storage: the batch waited past a \
-             garbage-collection sweep that reclaimed it; stage its rows again"
-        )),
-        error => SupertableCommitError::from(error).into(),
+    let storage = Arc::clone(storage);
+    runtime.spawn(async move {
+        let heads = keys.into_iter().map(|key| {
+            let storage = Arc::clone(&storage);
+            async move {
+                storage
+                    .head(&key)
+                    .await
+                    .map(drop)
+                    .map_err(|error| (key, error))
+            }
+        });
+        let missing = stream::iter(heads)
+            .buffer_unordered(commit_write_concurrency().get())
+            .filter_map(|head| async move { head.err() })
+            .collect::<Vec<_>>()
+            .await;
+        let Some((key, error)) = missing.into_iter().next() else {
+            return Ok(());
+        };
+        Err(match error {
+            StorageError::NotFound { .. } => BuildError::Unsupported(format!(
+                "staged superfile {key} is not in this table's storage: the batch waited past a \
+                 garbage-collection sweep that reclaimed it; stage its rows again"
+            ))
+            .into(),
+            error => SupertableCommitError::from(error),
+        })
     })
 }
 
