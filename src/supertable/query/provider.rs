@@ -449,7 +449,9 @@ fn scan_footer_of(
                 // so no group is decoded and nothing is copied for the fold. A column whose runs are
                 // kept reads for free, so it goes through the hold with the rest.
                 let sliced = match &entry.scalar_stats {
-                    ScalarStats::Section { section, row } => section.float_bounds_of(*row, &floats),
+                    ScalarStats::Section { section, row, .. } => {
+                        section.float_bounds_of(*row, &floats)
+                    }
                     _ => HashMap::new(),
                 };
                 let rest: Vec<FieldId> = floats
