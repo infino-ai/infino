@@ -1306,14 +1306,9 @@ pub(crate) async fn write_built(
     write_root(storage.as_ref(), &built.root).await
 }
 
-/// Publish this commit's superfiles as a delta layer appended to `prior`
-/// (the root the current manifest references, or none): write the new
-/// slices, then a new root naming the prior layers plus this one, and
-/// return the root's reference for the manifest CAS. Ordinals continue
-/// from the prior root's superfile count, so earlier postings keep their
-/// meaning. Content-addressed throughout: a retry after a lost CAS
-/// re-derives the same slice hashes and re-PUTs them as no-ops. A fold the
-/// root's layers call for merges on `pool` ([`fold_tail`]).
+/// [`prepare_delta`] with its root written, for a test that publishes a
+/// layer on its own.
+#[cfg(test)]
 pub(crate) async fn append_delta(
     storage: &Arc<dyn StorageProvider>,
     prior: Option<Root>,
@@ -1327,9 +1322,15 @@ pub(crate) async fn append_delta(
         .await
 }
 
-/// [`append_delta`] up to the root: the layer's objects are written and
-/// the root is folded, but not written. A commit writes the root beside its
-/// manifest list, both before the pointer swap that publishes them.
+/// Prepare this commit's superfiles as a delta layer appended to `prior`
+/// (the root the current manifest references, or none): write the new
+/// slices and fold a new root naming the prior layers plus this one, but
+/// do not write it. A commit writes the root beside its manifest list, both
+/// before the pointer swap that publishes them. Ordinals continue from the
+/// prior root's superfile count, so earlier postings keep their meaning.
+/// Content-addressed throughout: a retry after a lost CAS re-derives the
+/// same slice hashes and re-PUTs them as no-ops. A fold the root's layers
+/// call for merges on `pool` ([`fold_tail`]).
 pub(crate) async fn prepare_delta(
     storage: &Arc<dyn StorageProvider>,
     prior: Option<Root>,
@@ -1405,7 +1406,7 @@ pub(crate) async fn reserve_layer(
     })
 }
 
-/// [`append_delta`] for a commit that may retry: the layer is built once,
+/// A delta layer ([`prepare_delta`]) for a commit that may retry: the layer is built once,
 /// numbered from `prior`'s length, and kept in `reserved`. A call at that
 /// length appends it, writing only the root unless the root's layers make a
 /// run [`fold_tail`] merges, on `pool`. When `prior`'s list has grown since,
@@ -1462,8 +1463,8 @@ pub(crate) async fn append_reserved_run(
         .await
 }
 
-/// [`append_reserved_run`] up to the root, as [`prepare_delta`] is to
-/// [`append_delta`].
+/// [`append_reserved_run`] up to the root: the layer's objects are written
+/// and the root is folded, but not written, as for [`prepare_delta`].
 pub(crate) async fn prepare_reserved_run(
     storage: &Arc<dyn StorageProvider>,
     prior: Option<Root>,
@@ -2707,7 +2708,7 @@ async fn list_objects(
 ///
 /// Those deltas name superfiles only by ordinals at or past `prior`'s
 /// length. The checks below cannot see posting ordinals; it holds because
-/// the delta writers, `append_delta` and `append_reserved`, number from at
+/// the delta writers, `prepare_delta` and `append_reserved`, number from at
 /// or past the length of the root they extend. A new root writer must keep
 /// it.
 pub(crate) fn layers_since<'a>(prior: &Root, current: &'a Root) -> Option<&'a [Layer]> {
