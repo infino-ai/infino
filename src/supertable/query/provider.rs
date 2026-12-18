@@ -13708,14 +13708,13 @@ pub(crate) mod tests {
         let storage_dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
-        let options =
-            SupertableOptions::new(
-                Arc::clone(&schema),
-                vec![FtsConfig::new("body"), FtsConfig::new("note")],
-                vec![],
-            )
-                .expect("options")
-                .with_storage(storage);
+        let options = SupertableOptions::new(
+            Arc::clone(&schema),
+            vec![FtsConfig::new("body"), FtsConfig::new("note")],
+            vec![],
+        )
+        .expect("options")
+        .with_storage(storage);
         let table = Supertable::create(options).expect("create");
         let mut writer = table.writer().expect("writer");
         let note = (0..NOTE_WORDS)
@@ -13837,7 +13836,11 @@ pub(crate) mod tests {
             "SELECT note, body FROM supertable WHERE body IN ({})",
             listed.join(",")
         );
-        assert_eq!(run(&sql), (ROUTED_VALUES, 1), "routing still rules files out");
+        assert_eq!(
+            run(&sql),
+            (ROUTED_VALUES, 1),
+            "routing still rules files out"
+        );
         // Beside a filter answered exactly, a scan given a LIMIT returns every row that filter
         // keeps, as the list is checked above it. Literals of the column's type, as SQL plans them.
         let text = |value: &str| lit(ScalarValue::LargeUtf8(Some(value.to_owned())));
