@@ -431,10 +431,14 @@ fn explain(conn: &Connection, sql: &str) -> String {
         .join("\n")
 }
 
+/// The relation a grouping answered from statistics scans its groups from:
+/// a batch of them, not a table.
+const STATISTICS_GROUPS: &str = "__statistics_groups";
+
 /// Whether a plan answers some superfile from statistics: it reads no
 /// table, or its scan says it stands for only some superfiles.
 fn uses_statistics(explained: &str) -> bool {
-    !explained.contains("TableScan") || explained.contains("answered from statistics")
+    !uses_scan(explained) || explained.contains("answered from statistics")
 }
 
 /// Every statement of [`statements`] matches its scan on `fixture`, through
@@ -586,9 +590,12 @@ fn numbers(k: i64, i: Option<i64>, f: Option<f64>) -> Row {
     }
 }
 
-/// Whether a plan reads a table.
+/// Whether a plan reads a table: a scan of any relation but the groups
+/// answered from statistics.
 fn uses_scan(explained: &str) -> bool {
-    explained.contains("TableScan")
+    explained
+        .lines()
+        .any(|line| line.contains("TableScan") && !line.contains(STATISTICS_GROUPS))
 }
 
 /// `statement` answered as its forced scan answers it, through `conn`.
