@@ -3228,6 +3228,8 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    use crate::runtime_bridge::{asking_for_collects_alone, collects_asked};
     use crate::{
         memory::HandBack,
         runtime_bridge::shared_io_runtime,
@@ -5953,6 +5955,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn kept_memory_stays_while_a_running_statement_holds_the_excess() {
+        #[cfg(all(not(miri), feature = "mimalloc"))]
+        let _asking = asking_for_collects_alone();
         let cache = Arc::new(CountedRelease {
             kept: AtomicUsize::new(usize::MAX / 2),
             releases: AtomicUsize::new(0),
@@ -5983,6 +5987,21 @@ mod tests {
             cache.releases.load(Ordering::Relaxed),
             1,
             "a running statement makes room for itself"
+        );
+    }
+
+    /// Making room asks every query worker to collect, not just the calling thread: the allocator
+    /// keeps what a worker freed on that worker's own heap until the worker collects.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    #[test]
+    fn making_room_asks_the_query_workers_to_collect() {
+        let _asking = asking_for_collects_alone();
+        shared_io_runtime();
+        let asked = collects_asked();
+        make_room(u64::MAX, Kept::Stays);
+        assert!(
+            collects_asked() > asked,
+            "making room asked the query workers to collect"
         );
     }
 }

@@ -46,6 +46,11 @@ use std::{
     thread,
     time::Duration,
 };
+#[cfg(all(test, not(miri), feature = "mimalloc"))]
+use std::{
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::Instant,
+};
 
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use tokio::{
@@ -87,6 +92,31 @@ static COLLECTED: AtomicUsize = AtomicUsize::new(0);
 
 /// Set while an ask's wake rounds run.
 static WAKING: AtomicBool = AtomicBool::new(false);
+
+/// Longest a test waits for an ask's wake rounds to end: far longer than all of them take.
+#[cfg(all(test, not(miri), feature = "mimalloc"))]
+const ROUNDS_END_WITHIN: Duration = Duration::from_secs(5);
+
+/// Held by every test that asks for a forced collect: an ask raises the epoch and starts the count
+/// of workers that collected over, so another test's ask would answer for this one's. The idle
+/// purger and statements over the process limit ask without it, but only with the process past a
+/// share of its limit, which no test here brings it to.
+#[cfg(all(test, not(miri), feature = "mimalloc"))]
+pub(crate) fn asking_for_collects_alone() -> MutexGuard<'static, ()> {
+    static ASKING: Mutex<()> = Mutex::new(());
+    ASKING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The forced collects asked for so far, read once no ask's rounds run, so the next ask is not
+/// taken as covered by one under way.
+#[cfg(all(test, not(miri), feature = "mimalloc"))]
+pub(crate) fn collects_asked() -> u64 {
+    let deadline = Instant::now() + ROUNDS_END_WITHIN;
+    while WAKING.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(COLLECT_WAKE_HOLD);
+    }
+    COLLECT_EPOCH.load(Ordering::Acquire)
+}
 
 /// Drive `fut` to completion from a sync context. Uses the ambient
 /// tokio runtime if present (via `block_in_place + Handle::block_on`),
@@ -552,41 +582,28 @@ mod tests {
     const BESIDE_WAITS: Duration = Duration::from_secs(5);
 
     /// An ask for a forced collect reaches every query worker, the parked ones too, and its rounds
-    /// end. The workers are parked before it asks, so only the ask can wake them. Another test's
-    /// ask may be under way, which covers this one, so it asks again until one of its own has
-    /// started.
+    /// end. The workers are parked before it asks, so only the ask can wake them, and tests that
+    /// ask take turns, so every collect counted is this ask's.
     #[cfg(all(not(miri), feature = "mimalloc"))]
     #[test]
     fn a_forced_collect_reaches_every_query_worker() {
+        let _asking = asking_for_collects_alone();
         let runtime = shared_io_runtime();
         let workers = runtime.metrics().num_workers();
         runtime.block_on(async {});
+        let asked = collects_asked();
         thread::sleep(BESIDE_WAITS / 50);
-        let deadline = Instant::now() + BESIDE_WAITS;
-        let asked = loop {
-            let before = COLLECT_EPOCH.load(Ordering::Acquire);
-            collect_on_query_workers();
-            let epoch = COLLECT_EPOCH.load(Ordering::Acquire);
-            if epoch > before || Instant::now() >= deadline {
-                break epoch;
-            }
-            thread::sleep(COLLECT_WAKE_HOLD);
-        };
-        while WAKING.load(Ordering::Acquire) && Instant::now() < deadline {
-            thread::sleep(COLLECT_WAKE_HOLD);
-        }
+        collect_on_query_workers();
+        assert!(collects_asked() > asked, "the ask was raised");
         assert!(!WAKING.load(Ordering::Acquire), "the wake rounds ended");
+        let deadline = Instant::now() + BESIDE_WAITS;
         // The rounds end once one reaches no new worker; a worker busy meanwhile collects when it
         // next parks, and the last round's tasks still wake the parked ones.
-        while COLLECT_EPOCH.load(Ordering::Acquire) == asked
-            && COLLECTED.load(Ordering::Acquire) < workers
-            && Instant::now() < deadline
-        {
+        while COLLECTED.load(Ordering::Acquire) < workers && Instant::now() < deadline {
             thread::sleep(COLLECT_WAKE_HOLD);
         }
         assert!(
-            COLLECT_EPOCH.load(Ordering::Acquire) > asked
-                || COLLECTED.load(Ordering::Acquire) >= workers,
+            COLLECTED.load(Ordering::Acquire) >= workers,
             "{} of {workers} workers collected",
             COLLECTED.load(Ordering::Acquire)
         );
