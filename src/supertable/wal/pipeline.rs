@@ -66,7 +66,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arrow::ipc::reader::StreamReader;
+use arrow::{buffer::NullBuffer, ipc::reader::StreamReader};
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -97,7 +97,10 @@ use crate::{
             error::SchemaError,
             resolve::{conform, resolve_batch, union_schema},
         },
-        utils::{idgen, vector_split::split_vectors},
+        utils::{
+            idgen,
+            vector_split::{SplitBatch, split_vectors},
+        },
         wal::{
             persistence::{Etag, WalStore, WalStoreError},
             state_doc::{
@@ -681,10 +684,13 @@ async fn append_replacement_rows(
     };
     // Vector slices are zero-copy views into `rows`' buffers, alive across
     // the `builder.add_batch` call below.
-    let (scalar_no_id, vector_slices) =
-        split_vectors(&rows, &manifest).map_err(|e| AppendPhaseError::SuperfileBuild {
-            message: format!("vector_split: {e}"),
-        })?;
+    let SplitBatch {
+        scalar: scalar_no_id,
+        vectors: vector_slices,
+        nulls: vector_nulls,
+    } = split_vectors(&rows, &manifest).map_err(|e| AppendPhaseError::SuperfileBuild {
+        message: format!("vector_split: {e}"),
+    })?;
     let scalar_with_id = conform(
         &with_id_column(&scalar_no_id, flat_ids.to_vec(), id_column),
         &manifest.scalar_schema(),
@@ -725,11 +731,13 @@ async fn append_replacement_rows(
                     message: format!("stored columns: {e}"),
                 }
             })?;
-            builder.add_batch(&stored, &vector_slices).map_err(|e| {
-                AppendPhaseError::SuperfileBuild {
+            let null_refs: Vec<Option<&NullBuffer>> =
+                vector_nulls.iter().map(Option::as_ref).collect();
+            builder
+                .add_batch_with_nulls(&stored, &vector_slices, &null_refs)
+                .map_err(|e| AppendPhaseError::SuperfileBuild {
                     message: format!("add_batch: {e}"),
-                }
-            })?;
+                })?;
             let raw = builder
                 .finish()
                 .map_err(|e| AppendPhaseError::SuperfileBuild {
@@ -756,6 +764,7 @@ async fn append_replacement_rows(
                     &pool_manifest,
                     pool_batch,
                     vectors,
+                    vector_nulls,
                     &pool_stats,
                 )
             },

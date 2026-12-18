@@ -134,9 +134,11 @@ mod statement;
 pub(crate) mod stop;
 
 pub(crate) use datafusion_pool::{SqlSpill, budgeted_session_context};
-pub(crate) use kept::{KeptMemory, kept_covers, register_kept, release_kept};
+pub(crate) use kept::{KeptMemory, kept_covers, register_kept, release_could_cover, release_kept};
+#[cfg(test)]
+pub(crate) use resident::HandBack;
 pub(crate) use resident::{
-    give_back_freed_memory, hand_back_freed, over_process_limit, process_limit,
+    LONGEST_REST, ROOM_WAIT, hand_back_freed, over_process_limit, process_limit,
     process_limit_exceeded, process_over_limit, process_over_limit_after_hand_back,
     recent_anon_rss_bytes, recent_anon_rss_reading, stopped_lately, tolerance,
 };

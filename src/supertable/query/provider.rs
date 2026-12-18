@@ -70,7 +70,7 @@ use dashmap::DashMap;
 use datafusion::{
     catalog::{Session, TableProvider},
     common::{
-        ColumnStatistics, DFSchema, Statistics,
+        Column, ColumnStatistics, DFSchema, Statistics,
         runtime::SpawnedTask,
         stats::Precision,
         tree_node::{TreeNode, TreeNodeRecursion},
@@ -659,10 +659,11 @@ async fn open_indexed(
     Ok((reader, tier, indexed))
 }
 
-/// Count what `entry`'s cached reader keeps decoded against its cache's budget, each part once: the
-/// parsed footer, and the scan footer when the reader keeps its own copy, whichever statement first
-/// derives it. A scan footer made for one statement alone goes with it, so it is not counted.
-/// `parsed_bytes` sizes the parsed footer, and is asked only when this call counts it.
+/// Count what `entry`'s cached reader keeps decoded against its cache's budget: the parsed footer,
+/// topped up to its indexed size when a landing counted it without the page index, and the scan
+/// footer once when the reader keeps its own copy, whichever statement first derives it. A scan
+/// footer made for one statement alone goes with it, so it is not counted. `parsed_bytes` sizes
+/// the parsed footer, and is asked only until a count measured it with its page index.
 fn charge_footer(
     disk_cache: Option<&Arc<DiskCacheStore>>,
     entry: &SuperfileEntry,
@@ -673,9 +674,13 @@ fn charge_footer(
     let Some(cache) = disk_cache else { return };
     // The scan shape the reader keeps beside them (a few fields and a name per column) is left out,
     // so this undercounts it.
-    // Once per reader: a warm statement pays a load per file, not a cache lookup.
-    if reader.first_heap_count() {
-        cache.charge_heap(&entry.uri, reader, parsed_bytes());
+    // Until a count measured the footer with its page index (a landing counts it without): a
+    // warm statement then pays a load per file, not a cache lookup.
+    if !reader.footer_counted_indexed() {
+        let grown = reader.footer_charge(parsed_bytes(), true);
+        if grown > 0 {
+            cache.charge_heap(&entry.uri, reader, grown);
+        }
     }
     if !entry.scalar_stats.is_unavailable()
         && reader.keeps_scan_footer(footer)
@@ -7429,10 +7434,11 @@ impl PruneLowering<'_> {
 /// [`ScalarPredicate`]s for superfile skip.
 ///
 /// Each top-level filter is treated as a conjunct; nested `AND`s
-/// are flattened. Only `column <op> literal` (and the mirrored
-/// `literal <op> column`) shapes over a column present in `schema`
-/// are recognized — everything else is silently dropped (it just
-/// doesn't contribute pruning; `FilterExec` still applies it).
+/// are flattened. `column <op> literal` (and the mirrored
+/// `literal <op> column`) shapes over a column present in `schema` are
+/// recognized, and so is a boolean column tested on its own ([`flag_test`]);
+/// everything else is dropped (it just doesn't contribute pruning;
+/// `FilterExec` still applies it).
 pub(crate) fn exprs_to_scalar_predicates(
     filters: &[Expr],
     schema: &SchemaRef,
@@ -7689,8 +7695,13 @@ fn push_null_leaf(inner: &Expr, want_null: bool, schema: &SchemaRef, out: &mut V
 }
 
 /// Recurse through `AND` nodes, pushing any recognized
-/// `column <op> literal` leaf into `out`.
+/// `column <op> literal` leaf into `out`, a boolean column tested on its own
+/// ([`flag_test`]) included.
 fn collect_conjuncts(expr: &Expr, schema: &SchemaRef, out: &mut Vec<ScalarPredicate>) {
+    if let Some(p) = flag_test(expr, schema) {
+        out.push(p);
+        return;
+    }
     if let Expr::BinaryExpr(be) = expr {
         if be.op == Operator::And {
             collect_conjuncts(&be.left, schema, out);
@@ -7698,6 +7709,37 @@ fn collect_conjuncts(expr: &Expr, schema: &SchemaRef, out: &mut Vec<ScalarPredic
         } else if let Some(p) = leaf_to_predicate(&be.left, be.op, &be.right, schema) {
             out.push(p);
         }
+    }
+}
+
+/// A boolean column tested on its own as the `column = literal` it means
+/// in a filter: `flag` and `flag IS TRUE` keep the rows where it is true,
+/// `NOT flag` and `flag IS FALSE` those where it is false, and none of them
+/// keeps a row where it is null, just as the equality does not. The
+/// planner simplifies `flag = true` to `flag` before a scan sees it, so
+/// without this a filter on a flag reads every file.
+pub(crate) fn flag_test(expr: &Expr, schema: &SchemaRef) -> Option<ScalarPredicate> {
+    let (column, value) = flag_shape(expr)?;
+    let (_, field) = schema.column_with_name(&column.name)?;
+    (field.data_type() == &DataType::Boolean).then(|| ScalarPredicate {
+        column: column.name.clone(),
+        op: ScalarOp::Eq,
+        value: ScalarValue::Boolean(Some(value)),
+    })
+}
+
+/// The column a filter tests on its own and the value it keeps rows for:
+/// `c` and `c IS TRUE` keep `true`, `NOT c` and `c IS FALSE` keep `false`.
+/// Reads the shape only, not the column's type: [`flag_test`] checks that
+/// against the schema, and the covered-aggregate rewrite, which has no
+/// schema, classifies files on the column's statistics, which a column of
+/// another type never matches against a boolean.
+pub(crate) fn flag_shape(expr: &Expr) -> Option<(&Column, bool)> {
+    match expr {
+        Expr::Column(c) => Some((c, true)),
+        Expr::IsTrue(inner) => Some((inner.try_as_col()?, true)),
+        Expr::Not(inner) | Expr::IsFalse(inner) => Some((inner.try_as_col()?, false)),
+        _ => None,
     }
 }
 
@@ -8069,9 +8111,9 @@ pub(crate) mod tests {
         },
     };
     use arrow_array::{
-        Array, Date32Array, Float32Array, Float64Array, Int64Array, LargeStringArray, RecordBatch,
-        RecordBatchIterator, StringArray, TimestampNanosecondArray, TimestampSecondArray,
-        cast::AsArray,
+        Array, BooleanArray, Date32Array, Float32Array, Float64Array, Int64Array, LargeStringArray,
+        RecordBatch, RecordBatchIterator, StringArray, TimestampNanosecondArray,
+        TimestampSecondArray, cast::AsArray,
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use datafusion::{
@@ -8127,8 +8169,8 @@ pub(crate) mod tests {
             reader_cache::disk::{
                 HeapBudget,
                 test_support::{
-                    PROMOTE_TIMEOUT, RecordingStorage, cache_buffered, lazy_entries,
-                    reclaimable_lazy_entries,
+                    PROMOTE_TIMEOUT, RecordingStorage, cache_buffered, hold_every_fill_slot,
+                    lazy_entries, reclaimable_lazy_entries,
                 },
             },
             schema::change::{FieldPatch, SchemaPatch},
@@ -8394,6 +8436,46 @@ pub(crate) mod tests {
         assert_eq!(preds.len(), 2);
         assert_eq!(preds[0].column, "x");
         assert_eq!(preds[1].column, "y");
+    }
+
+    /// A boolean column tested on its own prunes as the equality it means;
+    /// a column of another type is never one, and `NOT` over anything but a
+    /// bare column is not read.
+    #[test]
+    fn a_flag_tested_alone_is_its_equality() {
+        let s: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("x", DataType::Int64, true),
+        ]));
+        let one = |expr: Expr| {
+            let preds = exprs_to_scalar_predicates(&[expr], &s);
+            preds
+                .into_iter()
+                .map(|p| (p.column, p.op, p.value))
+                .collect::<Vec<_>>()
+        };
+        let flag = |value: bool| {
+            vec![(
+                "flag".to_string(),
+                ScalarOp::Eq,
+                ScalarValue::Boolean(Some(value)),
+            )]
+        };
+        assert_eq!(one(col("flag")), flag(true));
+        assert_eq!(one(col("flag").is_true()), flag(true));
+        assert_eq!(one(!col("flag")), flag(false));
+        assert_eq!(one(col("flag").is_false()), flag(false));
+        assert!(one(!col("x").gt(lit(1_i64))).is_empty());
+        assert!(one(col("x")).is_empty(), "a bare column of another type");
+        assert!(
+            one(!col("x")).is_empty(),
+            "NOT over a column of another type"
+        );
+        assert!(one(col("flag").is_not_true()).is_empty());
+        assert!(one(col("flag").is_not_false()).is_empty());
+        let both = exprs_to_scalar_predicates(&[col("flag").and(col("x").gt(lit(1_i64)))], &s);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].column, "flag");
     }
 
     #[test]
@@ -8946,6 +9028,74 @@ pub(crate) mod tests {
             0,
             "a range before the table's first row keeps nothing"
         );
+    }
+
+    /// Two flag columns over three superfiles: `quiet` all false with `loud`
+    /// all true; `quiet` true and NULL; `quiet` mixed. With `loud` false in
+    /// the last two.
+    fn provider_over_flag_superfiles() -> (SupertableProvider, runtime::Runtime) {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("quiet", DataType::Boolean, true),
+            Field::new("loud", DataType::Boolean, true),
+        ]));
+        let pool = Arc::new(
+            ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("pool"),
+        );
+        let opts = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("opts")
+            .with_writer_pool(pool);
+        let st = Supertable::create(opts).expect("create");
+        let mut w = st.writer().expect("writer");
+        for (quiet, loud) in [
+            ([Some(false), Some(false)], [Some(true), Some(true)]),
+            ([Some(true), None], [Some(false), Some(false)]),
+            ([Some(true), Some(false)], [Some(false), Some(false)]),
+        ] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(BooleanArray::from(quiet.to_vec())),
+                    Arc::new(BooleanArray::from(loud.to_vec())),
+                ],
+            )
+            .expect("batch");
+            w.append(&batch).expect("append");
+            w.commit().expect("commit");
+        }
+        (provider_of(&st), query_runtime())
+    }
+
+    /// A flag tested on its own keeps only the superfiles whose statistics
+    /// allow a match, in every shape the planner leaves it in, and inside an
+    /// `OR`, which keeps the union of its branches' superfiles.
+    #[test]
+    fn superfile_prune_by_flag() {
+        let (provider, rt) = provider_over_flag_superfiles();
+        let survivors = |filters: &[Expr]| rt.block_on(provider.surviving_superfile_count(filters));
+        assert_eq!(survivors(&[]), 3);
+        for (filter, want, case) in [
+            (col("quiet"), 2, "quiet: the two files holding a true"),
+            (col("quiet").is_true(), 2, "quiet IS TRUE"),
+            (
+                !col("quiet"),
+                2,
+                "NOT quiet: the all-false and the mixed file",
+            ),
+            (col("quiet").is_false(), 2, "quiet IS FALSE"),
+            (col("loud"), 1, "loud: true only in the first file"),
+            (col("quiet").or(col("loud")), 3, "quiet OR loud"),
+            (
+                (!col("quiet")).or(col("loud")),
+                2,
+                "NOT quiet OR loud: the true-and-NULL file holds neither",
+            ),
+            (col("quiet").and(col("loud")), 0, "no file holds both"),
+        ] {
+            assert_eq!(survivors(from_ref(&filter)), want, "{case}");
+        }
     }
 
     /// An `OR` prunes like the union of its branches: a superfile is
@@ -13647,6 +13797,41 @@ pub(crate) mod tests {
         assert_eq!(budget.charged(), footers, "counted at the scan");
     }
 
+    /// A file a landing counted before any scan, without its page index, is topped up to its
+    /// indexed footer by its first scan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_counted_at_landing_is_topped_up_by_its_first_scan() {
+        // Three files mapped whole and counted as a landing counts them, footer only, then one
+        // scan, which loads their page index.
+        // This test pins that the page index a scan adds after a landing's count is counted, as
+        // the first scan of a file no landing counted counts it.
+        let budget = HeapBudget::with_budget(None);
+        let (_storage, _cache_dir, cache, table, storage) = table_charged_to(budget);
+        let reader = table.reader().expect("reader");
+        let mut files = Vec::new();
+        for entry in &reader.manifest().superfiles {
+            let file = cache
+                .reader_synchronous_with_storage(
+                    &entry.uri,
+                    &entry.storage_path(),
+                    Arc::clone(&storage),
+                )
+                .await
+                .expect("load whole");
+            cache.count_footer(&entry.uri, &file);
+            files.push(file);
+        }
+        let landed: u64 = files.iter().map(|file| file.footer_heap_bytes()).sum();
+        assert_eq!(budget.charged(), landed, "counted at landing, footer only");
+        let _done = scan_all(statement_over(&table, &reader)).await;
+        let indexed: u64 = files
+            .iter()
+            .map(|file| file.parquet_metadata().memory_size() as u64)
+            .sum();
+        assert!(indexed > landed, "the scan loaded the page index");
+        assert_eq!(budget.charged(), indexed, "topped up at the scan");
+    }
+
     /// A file held whole in memory, found resident by its first scan, is counted then: it can leave.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_file_held_whole_in_memory_is_counted_at_its_first_scan() {
@@ -13895,9 +14080,12 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_filtered_statement_without_statistics_lets_its_files_go_when_it_ends() {
         // The NaN table opened without statistics behind a budget of one byte, short of memory,
-        // and one statement whose filter makes its scan read them first.
+        // and one statement whose filter makes its scan read them first. Its downloads wait until
+        // it ends, so no landing runs a pass of its own before.
         //  - after it runs, its files are still cached and counted;
-        //  - when it ends, every file goes and the count is back at zero, not past it.
+        //  - when it ends, every file goes but those still downloading;
+        //  - those land counted and their own pass lets them go: the count is back at zero, not
+        //    past it.
         // This test pins that the statement's own provider starts the pass at its end.
         let dir = TempDir::new().expect("tempdir");
         drop(nan_table(&dir));
@@ -13906,6 +14094,7 @@ pub(crate) mod tests {
         let budget = HeapBudget::with_budget(Some(1));
         let (_cache_dir, cache, table) =
             opened_charged_to(nan_options(storage).without_statistics(), budget);
+        let downloads = hold_every_fill_slot(&cache).await;
         let reader = table.reader().expect("reader");
         assert!(!reader.manifest().statistics_loaded());
         let ctx = statement_over(&table, &reader);
@@ -13929,6 +14118,7 @@ pub(crate) mod tests {
             0,
             "its end lets go of every file it can"
         );
+        drop(downloads);
         cache
             .wait_until_fills_settled(PROMOTE_TIMEOUT)
             .await
