@@ -73,11 +73,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     str::from_utf8,
-    sync::{
-        Arc, Condvar, Mutex, PoisonError,
-        atomic::{AtomicU32, Ordering},
-        mpsc::sync_channel,
-    },
+    sync::{Arc, Condvar, Mutex, PoisonError, atomic::Ordering, mpsc::sync_channel},
     thread,
     time::{Duration, Instant},
 };
@@ -124,7 +120,9 @@ use crate::{
             bm25,
             builder::{FrozenLanes, FtsBuilder, LaneView, TermHeadSink},
             reader::{ColumnLengthStats, ColumnMeta, FtsReader},
-            reorder::{BisectParams, ForwardIndex, bisect_order_reported, orient_shorter_first},
+            reorder::{
+                BisectParams, ForwardIndex, as_atomic, bisect_order_reported, orient_shorter_first,
+            },
             sorted_merge::SortedInput,
         },
         id_space::{FtsDocId, RowId},
@@ -905,7 +903,8 @@ fn term_document_counts<T: Sync>(
             "fts merge: counting terms for the document order failed: {e}"
         )))
     };
-    let df: Vec<AtomicU32> = (0..n_buckets).map(|_| AtomicU32::new(0)).collect();
+    let mut counts = vec![0u32; n_buckets];
+    let df = as_atomic(&mut counts);
     readers
         .par_iter()
         .zip(rows_by_blob.par_iter())
@@ -922,8 +921,8 @@ fn term_document_counts<T: Sync>(
                         },
                     ),
                     false => {
-                        // A term's postings arrive together, so each term is
-                        // added to the shared table once rather than per posting.
+                        // A term's postings arrive together, so runs of one bucket
+                        // are summed before one shared add.
                         let mut pending: Option<(u32, u32)> = None;
                         let walked = fts.for_each_term_doc(
                             column_id,
@@ -952,7 +951,7 @@ fn term_document_counts<T: Sync>(
             }
             Ok(())
         })?;
-    Ok(df.into_iter().map(AtomicU32::into_inner).collect())
+    Ok(counts)
 }
 
 /// How many documents carry a term set no other document carries, for the
