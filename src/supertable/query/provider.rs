@@ -50,14 +50,14 @@
 //! without adding another object-store implementation.
 
 use std::{
-    cell, cmp,
+    cmp,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     future::Future,
     mem,
     ops::Range,
     slice,
-    sync::{Arc, Mutex, PoisonError, atomic},
+    sync::{Arc, Mutex, OnceLock, PoisonError, atomic},
     time::Instant,
 };
 
@@ -926,6 +926,9 @@ pub(crate) struct SupertableProvider {
     /// whether the equality is read from the postings (see
     /// [`Self::exact_filter`]). An entry, once in, never changes.
     value_frequencies: Arc<DashMap<(String, String), ValueFrequency>>,
+    /// Whether every file of the snapshot holds the flag index: asked once, the
+    /// first time a filter names a flag, as it walks every file.
+    flags_indexed: Arc<OnceLock<bool>>,
     /// Whether a walk of every term of each column's dictionaries pays, by column, as
     /// [`Self::dictionary_walk_pays`] first judged it: what decides whether a pattern that walks
     /// them is answered from the index (see [`Self::exact_filter`]). An entry, once in, never
@@ -1070,6 +1073,7 @@ impl SupertableProvider {
             scan_footers: Arc::new(DashMap::new()),
             scalar_value_counts: Arc::new(DashMap::new()),
             value_frequencies: Arc::default(),
+            flags_indexed: Arc::default(),
             dictionary_walks: Arc::default(),
             fuzzy_expansions: Arc::default(),
             value_count_carry: Arc::default(),
@@ -1410,6 +1414,7 @@ impl SupertableProvider {
             scan_footers: Arc::clone(&self.scan_footers),
             scalar_value_counts: Arc::clone(&self.scalar_value_counts),
             value_frequencies: Arc::clone(&self.value_frequencies),
+            flags_indexed: Arc::clone(&self.flags_indexed),
             dictionary_walks: Arc::clone(&self.dictionary_walks),
             fuzzy_expansions: Arc::clone(&self.fuzzy_expansions),
             value_count_carry: Arc::clone(&self.value_count_carry),
@@ -1560,7 +1565,7 @@ impl SupertableProvider {
     /// sight), so the pushdown and the scan always decide the same way.
     fn exact_filter(&self, filter: &Expr, fts_cols: &HashSet<&str>) -> Option<ExactFilter> {
         let manifest = &self.manifest;
-        let exact = exact_filter_on(manifest, filter, fts_cols)?;
+        let exact = exact_filter_on(manifest, &self.flags_indexed, filter, fts_cols)?;
         // A fuzzy word becomes the terms it expands to, once a scan has read
         // them; before that (the pushdown's judgement) it stays a fuzzy leaf,
         // exact all the same.
@@ -1768,14 +1773,15 @@ impl SupertableProvider {
                 if out[at].is_some() {
                     continue;
                 }
-                let keyword = exact_filter_on(manifest, filter, fts_cols).filter(|tree| {
-                    let leaves = tree.leaves();
-                    !leaves.is_empty()
-                        && tree.texts().is_empty()
-                        && leaves
-                            .iter()
-                            .all(|leaf| leaf.whole() && is_keyword_column(manifest, &leaf.column))
-                });
+                let keyword = exact_filter_on(manifest, &self.flags_indexed, filter, fts_cols)
+                    .filter(|tree| {
+                        let leaves = tree.leaves();
+                        !leaves.is_empty()
+                            && tree.texts().is_empty()
+                            && leaves.iter().all(|leaf| {
+                                leaf.whole() && is_keyword_column(manifest, &leaf.column)
+                            })
+                    });
                 if let Some(tree) = keyword {
                     out[at] = Some((tree, true));
                 }
@@ -2106,7 +2112,7 @@ impl SupertableProvider {
         let mut wanted: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let exact: Vec<ExactFilter> = filters
             .iter()
-            .filter_map(|filter| exact_filter_on(manifest, filter, &fts_cols))
+            .filter_map(|filter| exact_filter_on(manifest, &self.flags_indexed, filter, &fts_cols))
             .collect();
         for leaf in exact.iter().flat_map(ExactFilter::leaves) {
             let key = (leaf.column.clone(), leaf.needle.clone());
@@ -5084,12 +5090,10 @@ fn exact_limit_rows(
 /// as on a table without the index.
 fn exact_filter_on(
     manifest: &ManifestSnapshot,
+    flags_indexed: &OnceLock<bool>,
     filter: &Expr,
     fts_cols: &HashSet<&str>,
 ) -> Option<ExactFilter> {
-    // Asked once per filter, the first time a flag column comes up: the tokio
-    // `OnceCell` this file imports is the async one.
-    let indexed = cell::OnceCell::new();
     exact_filter(
         filter,
         fts_cols,
@@ -5097,7 +5101,7 @@ fn exact_filter_on(
         &|col| {
             manifest
                 .flag_id(col)
-                .filter(|_| *indexed.get_or_init(|| manifest.flag_index_in_every_superfile()))
+                .filter(|_| *flags_indexed.get_or_init(|| manifest.flag_index_in_every_superfile()))
         },
     )
 }
@@ -11558,24 +11562,27 @@ pub(crate) mod tests {
             1,
             "the lazily opened snapshot lists only the appended file"
         );
+        let reader = st.reader().expect("reader");
+        assert!(
+            reader.manifest().term_index_complete(),
+            "the term index lists every file, so it may prune parts"
+        );
+        let ctx = reader.sql_session_context().expect("session");
         for (sql, want) in [
             ("SELECT count(*) FROM supertable WHERE a", 3),
             ("SELECT count(*) FROM supertable WHERE a AND seq >= 0", 3),
             ("SELECT count(*) FROM supertable WHERE NOT a", 1),
+            (
+                "SELECT count(*) FROM supertable WHERE a AND text_match(title, 'row')",
+                3,
+            ),
         ] {
-            assert_eq!(count_of(&st, sql).await, want, "{sql}");
+            assert_eq!(count_in(&ctx, sql).await, want, "{sql}");
         }
     }
 
-    /// The single count `sql` answers over `st`, run the way the catalog
-    /// runs a statement: a provider over the table's current manifest, in a
-    /// session of its own.
-    async fn count_of(st: &Supertable, sql: &str) -> i64 {
-        let reader = st.reader().expect("reader");
-        let provider = SupertableProvider::new(reader.sql_schemas().scan().clone(), &reader);
-        let ctx = sql_session_context(&st.options().connection_memory_budget, None).expect("ctx");
-        ctx.register_table(TABLE_NAME, Arc::new(provider) as Arc<dyn TableProvider>)
-            .expect("register");
+    /// The single count `sql` answers in `ctx`.
+    async fn count_in(ctx: &SessionContext, sql: &str) -> i64 {
         let batches = ctx
             .sql(sql)
             .await
@@ -11589,6 +11596,18 @@ pub(crate) mod tests {
             .downcast_ref::<Int64Array>()
             .expect("a count")
             .value(0)
+    }
+
+    /// The single count `sql` answers over `st`, run the way the catalog
+    /// runs a statement: a provider over the table's current manifest, in a
+    /// session of its own.
+    async fn count_of(st: &Supertable, sql: &str) -> i64 {
+        let reader = st.reader().expect("reader");
+        let provider = SupertableProvider::new(reader.sql_schemas().scan().clone(), &reader);
+        let ctx = sql_session_context(&st.options().connection_memory_budget, None).expect("ctx");
+        ctx.register_table(TABLE_NAME, Arc::new(provider) as Arc<dyn TableProvider>)
+            .expect("register");
+        count_in(&ctx, sql).await
     }
 
     /// The NaN table's rows counted by SQL, every one the NaN rows pass, as
