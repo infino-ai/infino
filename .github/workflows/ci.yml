@@ -17,10 +17,10 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  # The three legs below split what used to be one serial job, so the
-  # wall time is the longest leg (the coverage build) instead of the
-  # sum. Branch protection requires the aggregate `check` job below,
-  # which keeps the historical check name.
+  # The legs below run in parallel, so the wall time is the longest leg
+  # (the coverage chain: build, slices, report) instead of the sum.
+  # Branch protection requires the aggregate `check` job below, which
+  # keeps the historical check name.
   lint:
     name: Format & Clippy
     runs-on: ubuntu-latest
@@ -44,8 +44,16 @@ jobs:
       - run: make bench-gate
       - run: make check
 
+  # The coverage gate (`make coverage-ci`: features, tests, thresholds and
+  # ignore regex) runs as three stages so the suite's run time splits
+  # across runners: this job builds the instrumented tests once into a
+  # nextest archive, `coverage-shard` runs one slice of it per runner, and
+  # `coverage-report` merges every slice's profile and applies the
+  # thresholds to the whole suite. Only this job restores and saves a Rust
+  # cache; the slices and the report take the archive as an artifact, so
+  # they add nothing to the repository's Actions-cache quota.
   coverage:
-    name: Tests & coverage
+    name: Coverage build
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: -D warnings
@@ -57,9 +65,9 @@ jobs:
       # start; infino's dep graph (datafusion + lance + tantivy) plus
       # `cargo llvm-cov`'s separate `target/llvm-cov-target/` directory
       # (it instruments a second full build of everything) overflows
-      # that, so the coverage step fails with ENOSPC. Removing the
-      # unused toolchains directly takes seconds where the marketplace
-      # action's apt-remove loop took over two minutes.
+      # that, so the build fails with ENOSPC. Removing the unused
+      # toolchains directly takes seconds where the marketplace action's
+      # apt-remove loop took over two minutes.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
@@ -73,10 +81,102 @@ jobs:
       # Versions pinned: the coverage gate's margin is thin (functions
       # 89.1% against an 89 floor), and a tool release that changes how
       # regions are counted must not flip CI by itself — bump deliberately.
+      # The same pins appear in `coverage-shard` and `coverage-report`.
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.143
-      - run: make coverage-ci
+      # The archive goes to the runner's temp dir, outside `target/`, so
+      # the Rust cache never saves it.
+      - run: make coverage-archive COVERAGE_ARCHIVE="$RUNNER_TEMP/coverage-tests.tar.zst"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-tests
+          path: ${{ runner.temp }}/coverage-tests.tar.zst
+          if-no-files-found: error
+          # Already zstd-compressed.
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  # One slice of the instrumented suite per runner. `slice:i/n` deals
+  # every test out round-robin across all test binaries, so each slice
+  # gets an even share. n is the matrix size: add a shard number to the
+  # list to add a runner. Each slice keeps nextest's own config (retries,
+  # the serialized process-memory group); tests that need RustFS fetch
+  # the binary themselves, as they do in a single run.
+  coverage-shard:
+    name: Coverage tests (${{ matrix.shard }})
+    needs: coverage
+    runs-on: ubuntu-latest
+    strategy:
+      # Every slice reports its own failures instead of being cancelled by
+      # the first one.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      # The archive, its unpacked binaries and a slice's raw profiles add
+      # up to more than the ~14 GB a default runner has free.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo docker image prune --all --force > /dev/null
+          sudo swapoff -a && sudo rm -f /mnt/swapfile
+          df -h /
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.143
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage-tests
+          path: ${{ runner.temp }}
+      - run: >-
+          make coverage-shard
+          COVERAGE_ARCHIVE="$RUNNER_TEMP/coverage-tests.tar.zst"
+          COVERAGE_SHARD=${{ matrix.shard }}
+          COVERAGE_SHARDS=${{ strategy.job-total }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-profile-${{ matrix.shard }}
+          path: target/coverage-profiles
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # The gate itself: every slice's profile merged, then `cargo llvm-cov
+  # report` over the archive's binaries with the `coverage-ci` thresholds
+  # and ignore regex. Runs only when the build and every slice succeeded.
+  coverage-report:
+    name: Coverage report
+    needs: [coverage, coverage-shard]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The archive and its unpacked binaries come close to the ~14 GB a
+      # default runner has free.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo docker image prune --all --force > /dev/null
+          sudo swapoff -a && sudo rm -f /mnt/swapfile
+          df -h /
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage-tests
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-profile-*
+          path: target/coverage-profiles
+          merge-multiple: true
+      # Fails unless the profiles are exactly slices 1..n of one shard count.
+      - run: make coverage-report COVERAGE_ARCHIVE="$RUNNER_TEMP/coverage-tests.tar.zst"
 
   tests-aux:
     name: Doctest, remote & storage
@@ -105,14 +205,14 @@ jobs:
   # job exists to close.
   check:
     name: Format, Build & Test
-    needs: [lint, coverage, tests-aux]
+    needs: [lint, coverage, coverage-shard, coverage-report, tests-aux]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Every leg green
         run: |
-          results="${{ needs.lint.result }} ${{ needs.coverage.result }} ${{ needs.tests-aux.result }}"
-          echo "lint / coverage / tests-aux: $results"
+          results="${{ needs.lint.result }} ${{ needs.coverage.result }} ${{ needs.coverage-shard.result }} ${{ needs.coverage-report.result }} ${{ needs.tests-aux.result }}"
+          echo "lint / coverage build / coverage slices / coverage report / tests-aux: $results"
           for r in $results; do
             [ "$r" = "success" ] || exit 1
           done
@@ -175,10 +275,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # The Linux legs build the wheel with the full release profile (thin
+      # LTO, one codegen unit), so every PR proves the shipped build links.
+      # The macOS leg runs on a 3-core runner, where that profile takes
+      # 20-45 minutes for the two crates the Rust cache does not hold
+      # (`infino` and the binding); it builds at opt-level 3 without LTO
+      # and with 16 codegen units instead, and the tests below run on that
+      # build. Set ahead of the Rust cache so these variables are part of
+      # its key: the cached dependencies are built with the same profile.
+      - name: Lighter release profile (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          {
+            echo CARGO_PROFILE_RELEASE_LTO=false
+            echo CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+            echo CARGO_PROFILE_RELEASE_DEBUG=0
+          } >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: infino-python
-      # Release abi3 wheel — the shipped artifact.
+      # Release abi3 wheel — the shipped artifact (on macOS, with the
+      # lighter profile above).
       - run: make python-wheel
       # Test the wheel via the advertised `uv pip install` path.
       # duckdb keeps the Parquet-interop test from being skipped.

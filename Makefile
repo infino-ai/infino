@@ -1,6 +1,7 @@
 .PHONY: check fmt test doctest doc \
         test-remote test-tracing test-no-graph \
-        coverage coverage-summary \
+        coverage coverage-summary coverage-ci \
+        coverage-archive coverage-shard coverage-report \
         bench bench-quick miri asan kani ci clean \
         public-api public-api-update api-parity api-parity-update \
         version-sync release-prep doc-check bench-gate readme-charts \
@@ -124,11 +125,67 @@ test:
 # profdata tops out at ~89.7% functions. Lines/regions weight by executed code
 # rather than variant count, so they stay at 90. Revisit if the coverage job
 # moves to an AVX-512 runner with a multi-tier profdata merge.
+COVERAGE_FEATURES := test-helpers,graph-index
+COVERAGE_GATE := --fail-under-lines 90 --fail-under-functions 89 --fail-under-regions 90 --ignore-filename-regex "test_helpers/"
+
 coverage:                      # CI gate: ≥90% lines/regions, ≥89% functions + lcov.info for codecov upload
-	cargo llvm-cov --summary-only --features test-helpers,graph-index --fail-under-lines 90 --fail-under-functions 89 --fail-under-regions 90 --ignore-filename-regex "test_helpers/"
+	cargo llvm-cov --summary-only --features $(COVERAGE_FEATURES) $(COVERAGE_GATE)
 
 coverage-ci:                    # the CI gate via nextest (same thresholds); needs cargo-nextest installed
-	cargo llvm-cov nextest --summary-only --features test-helpers,graph-index --fail-under-lines 90 --fail-under-functions 89 --fail-under-regions 90 --ignore-filename-regex "test_helpers/"
+	cargo llvm-cov nextest --summary-only --features $(COVERAGE_FEATURES) $(COVERAGE_GATE)
+
+# The `coverage-ci` gate split across machines: the same features, test set,
+# thresholds and ignore regex, with the suite run in slices. CI runs it as
+#   make coverage-archive                                  # once: build
+#   make coverage-shard COVERAGE_SHARD=i COVERAGE_SHARDS=n # per slice, i = 1..n
+#   make coverage-report                                   # once all slices ran
+# `coverage-archive` builds the instrumented tests once into a nextest
+# archive. Each `coverage-shard` runs every n-th test of it (`slice:`
+# partitions across all test binaries, so slices stay even although most
+# binaries hold a handful of tests) and folds that slice's raw profiles into
+# one indexed profile. `coverage-report` merges every slice's profile into the
+# profile `cargo llvm-cov report` reads, unpacks the archive's binaries where
+# the report looks for them, and applies the thresholds to the whole suite.
+# The archive and the profiles directory are what the CI jobs hand between
+# machines; run all three locally to reproduce the gate end to end.
+COVERAGE_ARCHIVE ?= target/coverage-tests.tar.zst
+COVERAGE_PROFILES ?= target/coverage-profiles
+COVERAGE_SHARD ?= 1
+COVERAGE_SHARDS ?= 1
+# Where `cargo llvm-cov` builds, writes raw profiles and reads the merged one.
+LLVM_COV_TARGET = $(or $(CARGO_TARGET_DIR),target)/llvm-cov-target
+# The llvm-profdata `cargo llvm-cov` itself uses: the toolchain's llvm-tools.
+LLVM_PROFDATA = $(shell rustc --print sysroot)/lib/rustlib/$(shell rustc -vV | sed -n 's|host: ||p')/bin/llvm-profdata
+
+coverage-archive:
+	cargo llvm-cov nextest-archive --features $(COVERAGE_FEATURES) --archive-file $(COVERAGE_ARCHIVE)
+
+coverage-shard:
+	cargo llvm-cov clean --profraw-only
+	# nextest extracts the archive here, and needs the directory to exist.
+	mkdir -p $(LLVM_COV_TARGET)
+	cargo llvm-cov nextest --no-report --archive-file $(COVERAGE_ARCHIVE) --extract-overwrite --partition slice:$(COVERAGE_SHARD)/$(COVERAGE_SHARDS)
+	mkdir -p $(COVERAGE_PROFILES)
+	find $(LLVM_COV_TARGET) -maxdepth 1 -name '*.profraw' > $(LLVM_COV_TARGET)/shard-profraw-list
+	$(LLVM_PROFDATA) merge -sparse -f $(LLVM_COV_TARGET)/shard-profraw-list -o $(COVERAGE_PROFILES)/shard-$(COVERAGE_SHARD)-of-$(COVERAGE_SHARDS).profdata
+	cargo llvm-cov clean --profraw-only
+
+# Refuses to report unless the profiles directory holds exactly slices 1..n
+# of one n: a missing slice would gate on part of the suite.
+coverage-report:
+	@n=$$(ls $(COVERAGE_PROFILES) | sed -n 's/^shard-[0-9][0-9]*-of-\([0-9][0-9]*\)\.profdata$$/\1/p' | sort -u); \
+	[ "$$(echo $$n | wc -w)" -eq 1 ] || { echo "coverage-report: want the slices of one shard count in $(COVERAGE_PROFILES), found: $$(echo $$n)"; exit 1; }; \
+	[ "$$(ls $(COVERAGE_PROFILES) | wc -l)" -eq "$$n" ] || { echo "coverage-report: want exactly $$n files in $(COVERAGE_PROFILES)"; ls $(COVERAGE_PROFILES); exit 1; }; \
+	for i in $$(seq 1 $$n); do \
+	  [ -f $(COVERAGE_PROFILES)/shard-$$i-of-$$n.profdata ] || { echo "coverage-report: slice $$i of $$n missing"; exit 1; }; \
+	done; \
+	echo "coverage-report: merging slices 1..$$n"
+	cargo llvm-cov clean --profraw-only
+	rm -rf $(LLVM_COV_TARGET)/target
+	mkdir -p $(LLVM_COV_TARGET)
+	zstd -dc $(COVERAGE_ARCHIVE) | tar -xf - -C $(LLVM_COV_TARGET)
+	$(LLVM_PROFDATA) merge -sparse $(COVERAGE_PROFILES)/*.profdata -o $(LLVM_COV_TARGET)/$(notdir $(CURDIR)).profdata
+	cargo llvm-cov report --nextest-archive-file $(COVERAGE_ARCHIVE) --summary-only $(COVERAGE_GATE)
 
 coverage-summary:              # quick terminal summary
 	cargo llvm-cov --summary-only --features test-helpers,graph-index
