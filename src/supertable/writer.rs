@@ -81,8 +81,8 @@ use std::{
 
 use arrow::{buffer::NullBuffer, compute::take, ipc::writer::StreamWriter};
 use arrow_array::{
-    Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, LargeStringArray,
-    RecordBatch, UInt32Array,
+    Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
+    LargeStringArray, RecordBatch, UInt32Array,
 };
 use arrow_schema::{Field, Schema};
 use blake3::Hasher as Blake3Hasher;
@@ -134,7 +134,10 @@ use crate::{
     storage::{StorageError, StorageProvider, hedged},
     superfile::{
         BuildError as SuperfileBuildError, FtsError, ReadError, SuperfileReader,
-        builder::{BuilderOptions, SuperfileBuilder, VectorConfig, index_fts_rows, project_to},
+        builder::{
+            BuilderOptions, FLAGS_COLUMN, FlagColumns, SuperfileBuilder, VectorConfig,
+            index_fts_rows, project_to,
+        },
         format::{
             CRC_BYTES,
             footer::read_kv_metadata,
@@ -2317,7 +2320,10 @@ impl SupertableWriter {
         // and every row's vector slot, a null row's filler included.
         let scalar_bytes = scalar.get_array_memory_size();
         let vector_bytes = vectors.iter().map(|v| v.len()).sum::<usize>() * mem::size_of::<f32>();
-        let fts_bytes = fts_bytes_u64 as usize;
+        // The flag index's postings, one per true cell, are built beside the
+        // text, so the build reserves memory and scratch for them as it does
+        // for text. They are not text the caller sent, so not counted as it.
+        let fts_bytes = (fts_bytes_u64 as usize).saturating_add(flag_posting_bytes(&scalar_no_id));
 
         // The commit's source label. Two placements matter and both are
         // load-bearing.
@@ -4806,6 +4812,8 @@ struct LiveLanes {
     manifest: Arc<ManifestSnapshot>,
     /// Where each text column sits in a batch, for the lanes.
     col_idxs: Vec<Option<usize>>,
+    /// What feeds the flag index, which the lanes derive from each batch.
+    flags: Option<Arc<FlagColumns>>,
     /// `Some` between feeds; `None` while a feed holds the lanes.
     lanes: Option<Vec<LiveLane>>,
     /// The feed in flight, returning the lanes (or the first error).
@@ -4933,6 +4941,7 @@ impl LiveLanes {
         Ok(Self {
             manifest,
             col_idxs: template.fts_column_indexes(),
+            flags: template.flag_columns(),
             lanes: Some(lanes),
             pending: None,
             rows_fed: 0,
@@ -5012,10 +5021,11 @@ impl LiveLanes {
         let batches = Arc::new(batches);
         let parent = Span::current();
         for (i, mut lane) in lanes.into_iter().enumerate() {
-            let (tx, stats, col_idxs, batches, parent) = (
+            let (tx, stats, col_idxs, flags, batches, parent) = (
                 tx.clone(),
                 stats.clone(),
                 Arc::clone(&col_idxs),
+                self.flags.clone(),
                 Arc::clone(&batches),
                 parent.clone(),
             );
@@ -5043,6 +5053,7 @@ impl LiveLanes {
                                 index_fts_rows(
                                     &mut lane.builder,
                                     &col_idxs,
+                                    flags.as_deref(),
                                     &batch.slice(start, end - start),
                                     first_doc,
                                 )?;
@@ -5361,11 +5372,16 @@ pub(in crate::supertable) fn term_head_sink_for(
     if !manifest.options.keeps_term_index() || manifest.fts_configs().is_empty() {
         return Ok(None);
     }
-    let columns: HashMap<String, FieldId> = manifest
+    let mut columns: HashMap<String, FieldId> = manifest
         .fts_configs()
         .iter()
         .filter_map(|c| Some((c.column.clone(), manifest.field_id(&c.column)?)))
         .collect();
+    // The flag index's terms are indexed like a declared column's, so a flag
+    // filter is routed to the files where the flag is ever true.
+    if manifest.keeps_flag_index() {
+        columns.insert(FLAGS_COLUMN.to_owned(), FieldId::FLAGS);
+    }
     let policy = manifest.options.term_index_build_policy();
     let sink = term_index::HeadSink::new(columns, policy.scratch_root.as_deref())
         .map_err(|e| BuildError::Store(e.to_string()))?;
@@ -5839,8 +5855,19 @@ pub(crate) fn build_fts_summary(
     let Some(fts_reader) = reader.fts() else {
         return Ok(out);
     };
-    for fc in &manifest.fts_configs() {
-        let terms = fts_reader.iter_column_terms(&fc.column)?;
+    // The flag index is summarised like any declared column, so a filter on
+    // a flag no row of the file holds true skips the file.
+    let flags = fts_reader
+        .fts_columns_config()
+        .any(|c| c.name == FLAGS_COLUMN)
+        .then(|| FLAGS_COLUMN.to_string());
+    let columns = manifest
+        .fts_configs()
+        .into_iter()
+        .map(|config| config.column)
+        .chain(flags);
+    for column in columns {
+        let terms = fts_reader.iter_column_terms(&column)?;
         let n_terms_distinct = terms.len() as u32;
         let (min_term, max_term) = match (terms.first(), terms.last()) {
             (Some(min), Some(max)) => (min.clone(), max.clone()),
@@ -5866,12 +5893,12 @@ pub(crate) fn build_fts_summary(
         // unreadable length array fails the summary rather than recording
         // zeros there.
         let length_stats = fts_reader
-            .column_length_stats(&fc.column)?
+            .column_length_stats(&column)?
             .expect("column just registered in this superfile's FTS index");
         let baked_avgdl = fts_reader
-            .column_baked_avgdl(&fc.column)
+            .column_baked_avgdl(&column)
             .expect("column just registered in this superfile's FTS index");
-        let Some(id) = manifest.field_id(&fc.column) else {
+        let Some(id) = manifest.field_id(&column) else {
             continue;
         };
         out.insert(
@@ -6803,6 +6830,21 @@ fn ingested_byte_legs(
         .sum::<u64>();
     (scalar_bytes, vector_bytes, fts_bytes)
 }
+
+/// The bytes the flag index's postings take while a build holds them: one
+/// posting for each true cell of `batch`'s boolean columns.
+fn flag_posting_bytes(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .filter_map(|c| c.as_any().downcast_ref::<BooleanArray>())
+        .map(|c| c.true_count())
+        .sum::<usize>()
+        .saturating_mul(FLAG_POSTING_BYTES)
+}
+
+/// What one posting takes in a build's accumulator: a doc id and a count.
+const FLAG_POSTING_BYTES: usize = 2 * mem::size_of::<u32>();
 
 /// The object size a table's data converges to — compaction's target, in
 /// bytes. The divisor that turns a commit's ingested payload into the

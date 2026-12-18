@@ -41,11 +41,11 @@ use term_index::{PermanentLoadFailure, TermIndex, TermIndexError};
 
 use crate::{
     superfile::{
-        builder::{BuilderOptions, FtsConfig},
-        fts::tokenize::Tokenizer,
+        builder::{BuilderOptions, FLAGS_COLUMN, FtsConfig},
+        fts::{analysis::chain_tokenizer, tokenize::Tokenizer},
         vector::builder::VectorConfig,
     },
-    supertable::options::builder_options_for,
+    supertable::options::{builder_options_for, keeps_flag_index},
 };
 
 pub mod term_range;
@@ -346,6 +346,11 @@ async fn parts_holding_routed_superfiles(
 ) -> Result<Option<HashSet<PartId>>, TermIndexError> {
     let mut kept: Option<HashSet<PartId>> = None;
     for leaf in leaves {
+        // A part may hold files written without the flag index, which the term index lists
+        // with no flag terms: only each file's own summary can rule them out.
+        if leaf.names_flags() {
+            continue;
+        }
         let Some(routed) = index.route_leaf(leaf, snapshot).await? else {
             continue;
         };
@@ -726,9 +731,47 @@ impl ManifestSnapshot {
     pub(crate) fn field_id(&self, column: &str) -> Option<FieldId> {
         if column == self.superfile_list.options.id_column {
             Some(FieldId::ID_COLUMN)
+        } else if column == FLAGS_COLUMN {
+            Some(FieldId::FLAGS)
         } else {
             self.table_schema().id_of(column)
         }
+    }
+
+    /// The term under which the flag index ([`FLAGS_COLUMN`]) holds the rows
+    /// where `column` is true: its id, for a boolean column. `None` for any
+    /// other column, and for one being converted to boolean: a superfile
+    /// written before the conversion holds its old values, which have no
+    /// flag terms.
+    pub(crate) fn flag_id(&self, column: &str) -> Option<FieldId> {
+        let schema = self.table_schema();
+        let field = schema.field_named(column)?;
+        (field.data_type == DataType::Boolean && field.converting_from.is_none())
+            .then_some(field.id)
+    }
+
+    /// Whether every superfile holds the flag index ([`FLAGS_COLUMN`]), as
+    /// its text summaries record. A file written before the index existed,
+    /// or before the table had a boolean column, holds its flags only in
+    /// their columns: until a rewrite derives the index for it, a flag
+    /// filter is read from the columns by the scan, as it is on a table
+    /// without the index. A lazily loaded view that lacks some files cannot
+    /// vouch for them, so it answers no.
+    pub(crate) fn flag_index_in_every_superfile(&self) -> bool {
+        self.complete_flat_superfiles().is_some_and(|all| {
+            all.iter()
+                .all(|entry| entry.fts_summary.contains_key(&FieldId::FLAGS))
+        })
+    }
+
+    /// Whether this table's superfiles keep the flag index
+    /// ([`FLAGS_COLUMN`]; see [`keeps_flag_index`]).
+    pub(crate) fn keeps_flag_index(&self) -> bool {
+        keeps_flag_index(
+            &self
+                .table_schema()
+                .scalar_schema(&self.superfile_list.options.id_column),
+        )
     }
 
     /// Every live column in declared order, unstamped.
@@ -768,6 +811,14 @@ impl ManifestSnapshot {
     /// The analyzer chain of the full-text column `column`, or `None` when
     /// the column carries no full-text index.
     pub(crate) fn try_fts_tokenizer_for(&self, column: &str) -> Option<Arc<dyn Tokenizer>> {
+        if column == FLAGS_COLUMN {
+            let flags = FtsConfig::flags();
+            return Some(chain_tokenizer(
+                flags.analyzer,
+                flags.stopwords,
+                flags.stemmer,
+            ));
+        }
         self.table_schema().fts_tokenizer_for(column)
     }
 

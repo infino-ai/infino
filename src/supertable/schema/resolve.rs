@@ -25,9 +25,12 @@ use super::{
     error::SchemaError, index_from_json, user_metadata,
 };
 use crate::{
-    superfile::fts::{
-        analysis::Analyzer,
-        tokenize::{KEYWORD_TERM_MAX_BYTES, PATTERN_TERM_MAX_BYTES, longest_pattern_run},
+    superfile::{
+        builder::FLAGS_COLUMN,
+        fts::{
+            analysis::Analyzer,
+            tokenize::{KEYWORD_TERM_MAX_BYTES, PATTERN_TERM_MAX_BYTES, longest_pattern_run},
+        },
     },
     utils::nulls::SharedNulls,
 };
@@ -95,9 +98,15 @@ pub fn resolve_batch(
     id_column: &str,
 ) -> Result<ResolvedBatch, SchemaError> {
     let input = batch.schema();
-    if input.fields().iter().any(|f| f.name() == id_column) {
+    // The id column and the flag index's column are the engine's own; a
+    // document's `{"inf": {"flags": ...}}` flattens to the second.
+    if let Some(f) = input
+        .fields()
+        .iter()
+        .find(|f| f.name() == id_column || f.name() == FLAGS_COLUMN)
+    {
         return Err(SchemaError::NameTaken {
-            name: id_column.to_owned(),
+            name: f.name().clone(),
         });
     }
     // A nullable column the batch lacks is filled with the one null array
