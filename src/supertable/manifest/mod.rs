@@ -1633,11 +1633,28 @@ impl ManifestSnapshot {
     }
 
     /// Commit a new manifest version.
+    pub async fn write(
+        &self,
+        storage: &dyn StorageProvider,
+        expected_prev_etag: Option<&str>,
+        parts_to_write: &[(String, Bytes)],
+    ) -> Result<(), CommitError> {
+        self.write_beside(
+            storage,
+            expected_prev_etag,
+            parts_to_write,
+            future::ready(Ok(())),
+        )
+        .await
+    }
+
+    /// Commit a new manifest version, with `beside` (another write the list
+    /// names) run alongside the list and parts, before the pointer swap.
     ///
     /// Orchestrates the four-step sequence:
     ///
-    /// 1. **In parallel** — write each new manifest part + write
-    ///    the new manifest list. Independent of each other; the
+    /// 1. **In parallel** — write each new manifest part, the new
+    ///    manifest list and `beside`. Independent of each other; the
     ///    list references parts by URI (= blake3 of bytes,
     ///    computed before any I/O). Issued via
     ///    [`futures::future::join_all`].
@@ -1666,14 +1683,15 @@ impl ManifestSnapshot {
             )
         )
     )]
-    pub async fn write(
+    pub(crate) async fn write_beside(
         &self,
         storage: &dyn StorageProvider,
         expected_prev_etag: Option<&str>,
         parts_to_write: &[(String, Bytes)],
+        beside: impl Future<Output = Result<(), CommitError>>,
     ) -> Result<(), CommitError> {
         let Some(list_to_write) = self.list.as_ref() else {
-            return Ok(());
+            return beside.await;
         };
         // Step 1+2: parallel write of (list, parts). `parts_to_write` is
         // every object the touched parts publish, by key: the parts, their
@@ -1691,7 +1709,7 @@ impl ManifestSnapshot {
             .map(|(uri, encoded)| write_object_bytes(storage, uri, encoded.clone()));
         let part_join = future::join_all(part_futs);
 
-        let (list_res, part_results) = tokio::join!(list_fut, part_join);
+        let (list_res, part_results, beside_res) = tokio::join!(list_fut, part_join, beside);
         // Translate `Storage(PreconditionFailed)` from sub-writes
         // into `WriteContentionExhausted` so callers (and the
         // writer's OCC retry loop) can match on one variant
@@ -1704,6 +1722,7 @@ impl ManifestSnapshot {
         for part_result in part_results {
             part_result.map_err(translate_contention)?;
         }
+        beside_res?;
 
         // Step 3: build pointer.
         let pointer = PointerFile {

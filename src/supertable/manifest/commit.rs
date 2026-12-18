@@ -316,7 +316,13 @@ impl EncodedPart {
             part_uri(&ContentHash::of(&self.encoded)),
             self.encoded.clone(),
         )];
-        if let Some(routing) = &self.routing_encoded {
+        // A part with no vector summaries encodes the same bytes in both
+        // forms, so the sibling is the part's own object: PUT once.
+        if let Some(routing) = self
+            .routing_encoded
+            .as_ref()
+            .filter(|r| **r != self.encoded)
+        {
             out.push((part_uri(&ContentHash::of(routing)), routing.clone()));
         }
         if let Some((bytes, hash)) = &self.summaries {
