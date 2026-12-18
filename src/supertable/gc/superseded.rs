@@ -329,7 +329,10 @@ mod tests {
         ops::Range,
         path::Path,
         pin::{Pin, pin},
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
         thread,
         time::{Duration, SystemTime},
     };
@@ -920,18 +923,31 @@ mod tests {
     }
 
     /// Publish a successor that names `root` again, through `inner`'s stamp path, after
-    /// `before_publish` runs. The root is put first, as a rebuild that cut the same bytes puts
-    /// it: it is stored, so the put writes nothing.
+    /// `before_publish` runs. The root's bytes are read once and put on every attempt, as a rebuild
+    /// that cut the same bytes holds them across its retries.
     async fn republish_root(
         inner: &SupertableInner,
         root: &RoutingRef,
         before_publish: impl Fn() -> BoxedWait,
     ) -> Result<(), BuildError> {
         let storage = inner.options.storage.clone().expect("storage");
+        let root_bytes = Arc::new(Mutex::new(None));
         stamp_with_retries(inner, &storage, "republished root", |old| {
-            let (storage, wait) = (Arc::clone(&storage), before_publish());
+            let (storage, wait, root_bytes) = (
+                Arc::clone(&storage),
+                before_publish(),
+                Arc::clone(&root_bytes),
+            );
             async move {
-                let (bytes, _) = storage.get(&root.uri).await.map_err(CommitError::from)?;
+                let cached = root_bytes.lock().expect("root bytes").clone();
+                let bytes = match cached {
+                    Some(bytes) => bytes,
+                    None => {
+                        let (bytes, _) = storage.get(&root.uri).await.map_err(CommitError::from)?;
+                        *root_bytes.lock().expect("root bytes") = Some(bytes.clone());
+                        bytes
+                    }
+                };
                 let stored = put_content_addressed(storage.as_ref(), |_| root.uri.clone(), bytes)
                     .await
                     .map_err(CommitError::from)?;
@@ -1000,14 +1016,26 @@ mod tests {
     }
 
     /// A rebuild finds a replaced root and its slices still stored, so writes none of them, and the
-    /// optimize's sweep deletes them before the rebuild publishes. The publish finds them gone and
-    /// gives the attempt up rather than name them; whatever the table publishes after it is
-    /// readable. Without the ticket, the manifest named a root that was gone.
+    /// optimize's sweep deletes them before the rebuild publishes. The first attempt finds them
+    /// gone and is given up rather than name them. The retry writes the root and its slices again,
+    /// so what it publishes is readable. Without the ticket, the manifest named a root that was
+    /// gone.
     #[test]
     fn a_publish_that_found_objects_stored_before_a_sweep_deleted_them_does_not_name_them() {
         let dir = tempdir().expect("tempdir");
         let storage = Hooked::over(dir.path());
         let (st, replaced, superseded) = replaced_term_index(&storage);
+        let slice_objects = Arc::new(block_on(async {
+            let mut objects = Vec::new();
+            for uri in term_index_slices(storage.as_ref(), &replaced)
+                .await
+                .expect("replaced slices")
+            {
+                let (bytes, _) = storage.get(&uri).await.expect("replaced slice");
+                objects.push((uri, bytes));
+            }
+            objects
+        }));
 
         let put_done = Arc::new(Notify::new());
         let sweep_done = Arc::new(Notify::new());
@@ -1015,11 +1043,23 @@ mod tests {
         let republished = block_on(async {
             let republish = republish_root(st.inner(), &replaced, || {
                 let (put_done, sweep_done) = (Arc::clone(&put_done), Arc::clone(&sweep_done));
-                let first = first.swap(false, Ordering::SeqCst);
+                let first_attempt = first.swap(false, Ordering::SeqCst);
+                let (storage, slice_objects) = (Arc::clone(&storage), Arc::clone(&slice_objects));
                 Box::pin(async move {
-                    if first {
+                    if first_attempt {
                         put_done.notify_one();
                         sweep_done.notified().await;
+                    } else {
+                        for (uri, bytes) in slice_objects.iter() {
+                            let stored = put_content_addressed(
+                                storage.as_ref(),
+                                |_| uri.clone(),
+                                bytes.clone(),
+                            )
+                            .await
+                            .expect("re-put a replaced slice");
+                            assert_eq!(&stored.uri, uri);
+                        }
                     }
                 })
             });
@@ -1037,13 +1077,12 @@ mod tests {
             republished
         });
 
+        republished.expect("the retry publishes the rewritten root and slices");
         let latest = st.inner().manifest.load_full();
-        if republished.is_ok() {
-            assert_eq!(latest.term_index_ref(), Some(&replaced));
-        }
+        assert_eq!(latest.term_index_ref(), Some(&replaced));
         assert!(
             latest_term_index_is_whole(&st, &storage, &dir),
-            "the latest manifest names a term-index object that is gone ({republished:?})"
+            "the latest manifest names a term-index object that is gone"
         );
     }
 }
