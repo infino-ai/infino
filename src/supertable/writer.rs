@@ -1828,6 +1828,9 @@ impl Supertable {
     /// through the same pointer swap as an append's. Running mutations of
     /// one handle one at a time keeps a later one's predicate resolving
     /// after an earlier one's rows are retired.
+    ///
+    /// Refused on a table a merge froze, as far as this handle has seen; a
+    /// freeze it has not seen yet refuses the mutation's tombstone stamp.
     fn mutation_writer(&self) -> Result<SupertableWriter, BuildError> {
         self.acquire_writer(SlotKind::Mutation)
     }
@@ -16036,8 +16039,7 @@ struct KeptFold {
 /// - With none left to index, layers fold one run per publish, as
 ///   [`term_index::plan_fold_at_optimize`] picks them, of at most
 ///   what the scratch disk holds together ([`term_index::fold_disk_bound`],
-///   or `unmeasured_fold_max_bytes` when the disk cannot be read; zero runs
-///   no folds), and as
+///   or `unmeasured_fold_max_bytes` when the disk cannot be read), and as
 ///   many layers as the host's free
 ///   memory and open-file limit hold. A fold that loses its publish to commits
 ///   has their layers stacked on it ([`term_index::rebase`]), so a retry
@@ -16053,9 +16055,13 @@ struct KeptFold {
 /// passes are bounded by what the first one finds (see `budget`), so
 /// writers that keep adding superfiles without postings, or commits that
 /// keep a fold due, do not keep one call going.
+///
+/// With `folds` false no layers fold: a merge leaves the layers it stacked
+/// for the next optimize.
 pub(in crate::supertable) async fn stamp_term_index(
     inner: &SupertableInner,
     unmeasured_fold_max_bytes: u64,
+    folds: bool,
 ) -> Result<(), BuildError> {
     let Some(storage) = inner.options.storage.clone() else {
         return Ok(());
@@ -16166,8 +16172,6 @@ pub(in crate::supertable) async fn stamp_term_index(
                     };
                     let mut fold_max_bytes = term_index::fold_disk_bound(reuse_path, disk_per_slice, held)
                         .unwrap_or(unmeasured_fold_max_bytes);
-                    // A zero cap runs no folds: a graft leaves its stacked layers to the next optimize.
-                    let folds = unmeasured_fold_max_bytes > 0;
                     let mut planned = if folds { plan(fold_max_bytes) } else { None };
                     if folds && planned.is_none() && held > 0 && plan(u64::MAX).is_some() {
                         let evict_dir = reuse_path.clone();
@@ -17159,7 +17163,7 @@ pub(in crate::supertable) async fn persist_commit_async(
 }
 
 /// How a commit settled.
-enum CommitLanding {
+pub(in crate::supertable) enum CommitLanding {
     /// This call published the manifest.
     Published(Arc<ManifestSnapshot>),
     /// The table already records the commit's idempotency token from an
@@ -17169,7 +17173,7 @@ enum CommitLanding {
 
 /// [`persist_commit_async`] appending `reserved_layer`, when given, as the
 /// commit's term-index delta (see `term_index::append_reserved`).
-async fn persist_commit_with_layer_async(
+pub(in crate::supertable) async fn persist_commit_with_layer_async(
     inner: &SupertableInner,
     storage: Arc<dyn StorageProvider>,
     new_entries: Vec<Arc<SuperfileEntry>>,

@@ -29,6 +29,7 @@ use crate::{
         Supertable as SupertableHandle,
         companion::check_purpose,
         hydrate::hydrate_from_reader,
+        merge::merge_tables,
         reindex::{PlannedRepair, ReindexReport, StalenessReport},
         schema::{TableSchema, change::SchemaPatch},
         writer::StagedAppend,
@@ -1225,8 +1226,7 @@ impl Supertable {
             .iter()
             .map(|s| s.local_engine())
             .collect::<Result<Vec<_>, _>>()?;
-        crate::supertable::merge::merge_tables(self.local_engine()?, &sources)
-            .map_err(InfinoError::from)
+        merge_tables(self.local_engine()?, &sources)
     }
 
     fn local_engine(&self) -> Result<&SupertableHandle, InfinoError> {
