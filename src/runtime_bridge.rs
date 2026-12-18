@@ -40,6 +40,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, OnceLock},
     thread,
+    time::Duration,
 };
 
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -57,6 +58,12 @@ const FALLBACK_QUERY_RUNTIME_WORKERS: usize = 4;
 /// 16 MiB workers instead of tokio's 2 MiB default: DataFusion planning recurses heavily on large
 /// queries (2 MiB overflows near 1000 OR terms), and a stack overflow aborts, it does not error.
 const QUERY_RUNTIME_WORKER_STACK: usize = 16 * 1024 * 1024;
+
+/// How long an idle thread of the blocking pool lives. The allocator keeps memory a thread freed
+/// until that thread allocates again or exits. Tokio wakes idle threads in turn, so a steady
+/// stream of tasks keeps about as many threads as start in this time, and at tokio's 10 s that is
+/// every thread a burst ever started.
+const IDLE_THREAD_LIVES: Duration = Duration::from_millis(100);
 
 /// Drive `fut` to completion from a sync context. Uses the ambient
 /// tokio runtime if present (via `block_in_place + Handle::block_on`),
@@ -398,6 +405,7 @@ fn build_query_runtime(thread_name: &str) -> Arc<runtime::Runtime> {
         runtime::Builder::new_multi_thread()
             .worker_threads(workers)
             .thread_stack_size(QUERY_RUNTIME_WORKER_STACK)
+            .thread_keep_alive(IDLE_THREAD_LIVES)
             .enable_all()
             .thread_name(thread_name)
             .build()
@@ -435,10 +443,9 @@ pub(crate) fn held_pool() -> (ThreadPool, mpsc::Sender<()>) {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::atomic::{AtomicBool, Ordering},
-        time::Duration,
-    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(target_os = "linux")]
+    use std::{fs, sync::Barrier, time::Instant};
 
     use futures::FutureExt;
 
@@ -447,6 +454,19 @@ mod tests {
     /// How long blocking work waits for the task beside it: far longer than a spawned task takes to
     /// run on a free worker.
     const BESIDE_WAITS: Duration = Duration::from_secs(5);
+
+    /// Names one test's runtime threads. Linux keeps 15 characters.
+    #[cfg(target_os = "linux")]
+    const BURST_THREAD_NAME: &str = "infino-io-burst";
+    /// Blocking tasks that run at once.
+    #[cfg(target_os = "linux")]
+    const BURST: usize = 64;
+    /// Often enough to wake each of the burst's threads every third of a second.
+    #[cfg(target_os = "linux")]
+    const SHORT_TASK_EVERY: Duration = Duration::from_millis(5);
+    /// Well under tokio's own 10 s keep-alive.
+    #[cfg(target_os = "linux")]
+    const SHRINKS_WITHIN: Duration = Duration::from_secs(5);
 
     /// Blocking work on a runtime worker leaves the worker's other tasks running: with one worker,
     /// a task spawned beside it still runs while the work waits on it.
@@ -478,6 +498,49 @@ mod tests {
         INSTALLED.get_or_init(|| {
             let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
         });
+    }
+
+    /// A burst of blocking work grows the pool; short tasks that follow in a steady stream, which
+    /// wake the idle threads in turn, do not keep it that size.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_burst_of_blocking_work_leaves_few_threads_behind() {
+        let runtime = build_query_runtime(BURST_THREAD_NAME);
+        let all_running = Arc::new(Barrier::new(BURST + 1));
+        for _ in 0..BURST {
+            let all_running = Arc::clone(&all_running);
+            drop(runtime.spawn_blocking(move || all_running.wait()));
+        }
+        let mut named_threads = 0;
+        let workers = runtime.metrics().num_workers();
+        let deadline = Instant::now() + SHRINKS_WITHIN;
+        // A thread takes its name only once it runs.
+        while named_threads < workers + BURST && Instant::now() < deadline {
+            thread::sleep(SHORT_TASK_EVERY);
+            named_threads = threads_named(BURST_THREAD_NAME);
+        }
+        all_running.wait();
+        assert_eq!(named_threads, workers + BURST, "threads started");
+
+        let deadline = Instant::now() + SHRINKS_WITHIN;
+        while named_threads > workers + BURST / 2 {
+            assert!(Instant::now() < deadline, "{named_threads} threads left");
+            runtime
+                .block_on(runtime.spawn_blocking(|| {}))
+                .expect("short task");
+            thread::sleep(SHORT_TASK_EVERY);
+            named_threads = threads_named(BURST_THREAD_NAME);
+        }
+    }
+
+    /// This process's threads called `name`.
+    #[cfg(target_os = "linux")]
+    fn threads_named(name: &str) -> usize {
+        fs::read_dir("/proc/self/task")
+            .expect("threads")
+            .filter_map(|thread| fs::read_to_string(thread.ok()?.path().join("comm")).ok())
+            .filter(|comm| comm.trim_end() == name)
+            .count()
     }
 
     #[test]
