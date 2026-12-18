@@ -131,6 +131,7 @@ use uuid::Uuid;
 use crate::supertable::{manifest::ColumnStats, query::provider::tests::FOLDED_FROM_COPIES};
 use crate::{
     memory::stop::{Stopped, current as current_stop},
+    runtime_metrics::op_stats::OpStatsCollector,
     storage::StorageProvider,
     superfile::{
         ReadError, SuperfileReader,
@@ -1020,21 +1021,21 @@ impl fmt::Debug for SupertableProvider {
     }
 }
 
-/// Rewrite non-FTS `Utf8`/`LargeUtf8` columns to `Utf8View` for the scan.
+/// Rewrite `Utf8`/`LargeUtf8` columns to `Utf8View` for the scan.
 ///
 /// - Why: a view compares a 4-byte prefix before full bytes, so string
 ///   GROUP BY / ORDER BY / equality skip most `memcmp`.
 /// - Stored bytes are unchanged, and `expand_views_at_output` (set in
 ///   `budgeted_session_context`) coerces the views back to `LargeUtf8` at the
 ///   plan output, so the view stays internal and SQL results expose no view.
-/// - FTS columns keep their stored type: pruning resolves them by it, so
-///   viewing one would silently disable its pruning.
-pub(crate) fn view_string_schema(schema: &Schema, fts_columns: &HashSet<&str>) -> SchemaRef {
+/// - Memory: grouping keeps view keys in fixed-size blocks, where the other
+///   string types keep them in one buffer that doubles as it grows.
+pub(crate) fn view_string_schema(schema: &Schema) -> SchemaRef {
     let fields = schema
         .fields()
         .iter()
         .map(|f| match f.data_type() {
-            DataType::Utf8 | DataType::LargeUtf8 if !fts_columns.contains(f.name().as_str()) => {
+            DataType::Utf8 | DataType::LargeUtf8 => {
                 // clone + retype: keeps nullability and metadata (`Field::new` drops it).
                 Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8View))
             }
@@ -1816,12 +1817,11 @@ impl SupertableProvider {
             return Ok(None);
         }
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-        let stored = hit_output_schema(&self.manifest.stored_schema(), &names)?;
         let op_stats = self.scan_store.op_stats();
         let in_flight = self.manifest.options.superfiles_in_flight;
         let batches = try_join_bounded(
             files.iter().cloned().map(|entry| {
-                let (names, stored, schema, op_stats) = (&names, &stored, &schema, &op_stats);
+                let (names, schema, op_stats) = (&names, &schema, &op_stats);
                 async move {
                     // The top-k left deleted rows out of what it handed.
                     let locals: Vec<u32> = rows
@@ -1832,22 +1832,15 @@ impl SupertableProvider {
                         return Ok::<_, DataFusionError>(None);
                     }
                     let prepared = self.prepared_scan_file(Arc::clone(&entry)).await?;
-                    let taken = take_file_columns(
+                    let batch = take_scan_columns(
                         &self.manifest,
                         &prepared.reader,
                         locals,
                         names,
-                        stored,
+                        schema,
                         op_stats,
                     )
                     .await?;
-                    let columns = taken
-                        .columns()
-                        .iter()
-                        .zip(schema.fields())
-                        .map(|(column, field)| as_scan_type(column, field.data_type()))
-                        .collect::<DfResult<Vec<_>>>()?;
-                    let batch = RecordBatch::try_new(Arc::clone(schema), columns)?;
                     Ok(Some((prepared.path.to_string(), batch)))
                 }
             }),
@@ -5526,7 +5519,7 @@ impl ExactCheck {
                 break;
             }
             let batch =
-                take_file_columns(manifest, reader, chunk.clone(), &names, &self.schema, &None)
+                take_scan_columns(manifest, reader, chunk.clone(), &names, &self.schema, &None)
                     .await?;
             if batch.num_rows() != chunk.len() {
                 return Err(DataFusionError::Internal(format!(
@@ -5546,6 +5539,27 @@ impl ExactCheck {
         }
         Ok(kept)
     }
+}
+
+/// [`take_file_columns`] in the scan's types: `schema` is the scan schema's
+/// fields for `names`, which views strings the files store whole.
+async fn take_scan_columns(
+    manifest: &ManifestSnapshot,
+    reader: &Arc<SuperfileReader>,
+    locals: Vec<u32>,
+    names: &[&str],
+    schema: &SchemaRef,
+    op_stats: &Option<Arc<OpStatsCollector>>,
+) -> DfResult<RecordBatch> {
+    let stored = hit_output_schema(&manifest.stored_schema(), names)?;
+    let taken = take_file_columns(manifest, reader, locals, names, &stored, op_stats).await?;
+    let columns = taken
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(column, field)| as_scan_type(column, field.data_type()))
+        .collect::<DfResult<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
 /// Whether walking a column's whole dictionary (`terms` distinct terms) is
@@ -5597,7 +5611,9 @@ impl ScanFooter {
 /// Used to tokenize an equality literal for FTS-bloom pruning.
 fn scalar_as_str(v: &ScalarValue) -> Option<&str> {
     match v {
-        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => Some(s.as_str()),
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Some(s.as_str()),
         _ => None,
     }
 }
@@ -8272,12 +8288,10 @@ pub(crate) mod tests {
         Some(default_tokenizer())
     }
 
-    /// `view_string_schema` views scalar `Utf8`/`LargeUtf8` columns as
-    /// `Utf8View`, but leaves FTS columns as-is (their bloom / term-range
-    /// pruning resolves by the stored type) and passes non-string columns
-    /// through. Nullability and metadata are preserved.
+    /// `view_string_schema` views `Utf8`/`LargeUtf8` columns as `Utf8View` and
+    /// passes the others through. Nullability and metadata are preserved.
     #[test]
-    fn view_string_schema_views_scalars_excludes_fts_and_nonstrings() {
+    fn view_string_schema_views_strings_and_keeps_the_rest() {
         let mut schema_md = HashMap::new();
         schema_md.insert("k".to_string(), "v".to_string());
         // `category` carries per-field metadata: it must survive the retype
@@ -8287,19 +8301,17 @@ pub(crate) mod tests {
         let schema = Schema::new_with_metadata(
             vec![
                 Field::new("category", DataType::LargeUtf8, false).with_metadata(field_md), // -> view
-                Field::new("body", DataType::LargeUtf8, false), // FTS -> unchanged
-                Field::new("small", DataType::Utf8, true),      // scalar Utf8 -> view
-                Field::new("n", DataType::Int64, false),        // non-string -> unchanged
+                Field::new("small", DataType::Utf8, true), // -> view
+                Field::new("n", DataType::Int64, false),   // non-string -> unchanged
             ],
             schema_md,
         );
-        let fts: HashSet<&str> = ["body"].into_iter().collect();
 
-        let out = view_string_schema(&schema, &fts);
+        let out = view_string_schema(&schema);
         assert_eq!(
             out.field(0).data_type(),
             &DataType::Utf8View,
-            "scalar LargeUtf8 becomes a view"
+            "LargeUtf8 becomes a view"
         );
         assert_eq!(
             out.field(0).metadata().get("ext").map(String::as_str),
@@ -8308,17 +8320,12 @@ pub(crate) mod tests {
         );
         assert_eq!(
             out.field(1).data_type(),
-            &DataType::LargeUtf8,
-            "FTS column must stay LargeUtf8 or pruning silently breaks"
+            &DataType::Utf8View,
+            "Utf8 becomes a view"
         );
+        assert!(out.field(1).is_nullable(), "nullability preserved");
         assert_eq!(
             out.field(2).data_type(),
-            &DataType::Utf8View,
-            "scalar Utf8 becomes a view"
-        );
-        assert!(out.field(2).is_nullable(), "nullability preserved");
-        assert_eq!(
-            out.field(3).data_type(),
             &DataType::Int64,
             "non-string column untouched"
         );
@@ -8715,6 +8722,11 @@ pub(crate) mod tests {
         assert!(
             has_bloom(vec![lit("Foo Bar"), lit("Bar Baz")]),
             "every value has a token"
+        );
+        let view = |text: &str| lit(ScalarValue::Utf8View(Some(text.into())));
+        assert!(
+            has_bloom(vec![view("Foo Bar"), view("Bar Baz")]),
+            "the scan hands its literals over as views"
         );
     }
 

@@ -90,6 +90,14 @@ const POOL_NAME: &str = "ConnectionBudgetPool";
 /// cardinality groupings, which still dedup below this fraction, keep it.
 const PARTIAL_AGG_SKIP_PROBE_RATIO: f64 = 0.5;
 
+/// Rows each partition of a partial aggregate reads before it checks
+/// [`PARTIAL_AGG_SKIP_PROBE_RATIO`]; DataFusion's default is 100,000. Until the
+/// check, every partition keeps its own copy of the keys it has seen, which on
+/// a text key is the text itself: four partitions reading 100,000 distinct
+/// 2 KB keys each hold 800 MB beside the final aggregate's copy. The bound is
+/// per partition, so it grows with the partition count, which is the CPU count.
+const PARTIAL_AGG_SKIP_PROBE_ROWS: usize = 20_000;
+
 /// Folder, under a connection's disk cache folder, that its SQL spills into.
 /// A table name cannot start with `_`, so it never names a table's cache.
 const SQL_SPILL_SUBDIR: &str = "_sql-spill";
@@ -262,12 +270,16 @@ pub(crate) fn budgeted_session_context(
     config.options_mut().optimizer.expand_views_at_output = true;
 
     // Skip DataFusion's partial (pre-)aggregation sooner on high-cardinality
-    // GROUP BY (see PARTIAL_AGG_SKIP_PROBE_RATIO). Execution strategy only;
-    // results are identical.
+    // GROUP BY (see PARTIAL_AGG_SKIP_PROBE_RATIO and PARTIAL_AGG_SKIP_PROBE_ROWS).
+    // Execution strategy only; results are identical.
     config
         .options_mut()
         .execution
         .skip_partial_aggregation_probe_ratio_threshold = PARTIAL_AGG_SKIP_PROBE_RATIO;
+    config
+        .options_mut()
+        .execution
+        .skip_partial_aggregation_probe_rows_threshold = PARTIAL_AGG_SKIP_PROBE_ROWS;
 
     // Predicates run in a `FilterExec` above the scan, not as Parquet row
     // filters, except under a `LIMIT` (see `RowFilterUnderTopK`).
@@ -788,6 +800,77 @@ mod tests {
                 prev_peak = peak;
             }
         });
+    }
+
+    /// Partitions of the distinct-text table below.
+    const TEXT_PARTITIONS: usize = 4;
+    /// Rows in each: fewer than DataFusion's default probe, more than ours.
+    const TEXT_ROWS_PER_PARTITION: usize = 60_000;
+    /// Bytes of each distinct text key.
+    const TEXT_KEY_BYTES: usize = 256;
+    /// DataFusion's partial aggregate metric for the rows it passed on
+    /// without aggregating them.
+    const SKIPPED_AGGREGATION_ROWS: &str = "skipped_aggregation_rows";
+
+    /// A count of distinct text keys that barely repeat stops pre-aggregating
+    /// them within the partitions it reads, rather than keep each partition's
+    /// keys beside the final aggregate's copy until DataFusion's probe at
+    /// 100,000 rows a partition.
+    #[test]
+    fn partial_aggregation_of_keys_that_barely_repeat_stops_early() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        let partitions: Vec<Vec<RecordBatch>> = (0..TEXT_PARTITIONS)
+            .map(|p| {
+                (0..TEXT_ROWS_PER_PARTITION)
+                    .step_by(BATCH_ROWS)
+                    .map(|start| {
+                        let end = (start + BATCH_ROWS).min(TEXT_ROWS_PER_PARTITION);
+                        let keys = StringViewArray::from_iter_values(
+                            (start..end).map(|i| format!("{p}-{i:>TEXT_KEY_BYTES$}")),
+                        );
+                        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(keys)])
+                            .expect("batch")
+                    })
+                    .collect()
+            })
+            .collect();
+        let budget = ConnectionMemoryBudget::measured();
+        let runtime = Runtime::new().expect("tokio runtime");
+        let (count, skipped) = runtime.block_on(async {
+            let ctx = budgeted_session_context(&budget, None).expect("session");
+            // As many partitions as the table, so each reads past the probe on any host.
+            ctx.sql(&format!(
+                "SET datafusion.execution.target_partitions = {TEXT_PARTITIONS}"
+            ))
+            .await
+            .expect("set partitions");
+            let table = MemTable::try_new(Arc::clone(&schema), partitions).expect("memtable");
+            ctx.register_table("t", Arc::new(table)).expect("register");
+            let plan = ctx
+                .sql("SELECT count(DISTINCT s) FROM t")
+                .await
+                .expect("plan")
+                .create_physical_plan()
+                .await
+                .expect("physical plan");
+            let out = collect(Arc::clone(&plan), ctx.task_ctx())
+                .await
+                .expect("collect");
+            let skipped = total_metric(plan.as_ref(), &|m| {
+                m.sum_by_name(SKIPPED_AGGREGATION_ROWS)
+                    .map(|v| v.as_usize())
+            });
+            (
+                out[0].column(0).as_primitive::<Int64Type>().value(0),
+                skipped,
+            )
+        });
+        assert_eq!(count, (TEXT_PARTITIONS * TEXT_ROWS_PER_PARTITION) as i64);
+        assert!(skipped > 0, "the partial aggregates kept every key");
     }
 
     /// `t`: a `Utf8View` group key `g` (zero-padded, so it sorts as a string)

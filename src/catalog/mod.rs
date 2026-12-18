@@ -13173,14 +13173,12 @@ mod tests {
         );
     }
 
-    /// Public path: a non-FTS `LargeUtf8` column is scanned as `Utf8View`, but
+    /// Public path: a `LargeUtf8` column is scanned as `Utf8View`, but
     /// `Connection::query_sql` returns it as `LargeUtf8` (the scan view is
     /// coerced at the plan output), so no `Utf8View` leaks to a caller.
     #[test]
     fn query_sql_public_string_result_is_large_utf8_not_view() {
         let conn = connect("memory://").expect("connect");
-        // No FTS on `title`, so it is a plain scalar string and gets viewed
-        // (the case the view targets).
         let docs = conn
             .create_table("docs", schema_id_title(), IndexSpec::new())
             .expect("create docs");

@@ -62,7 +62,7 @@ const FASTEST_GROWTH: f64 = (64u64 << 30) as f64;
 
 /// How long after a statement is stopped its memory is looked for: work it had already started
 /// frees its memory only when it finishes.
-const STOPPED_LATELY: Duration = Duration::from_secs(10);
+pub(super) const STOPPED_LATELY: Duration = Duration::from_secs(10);
 
 /// In that time, how often freed memory is given back to the OS while no statement is
 /// watching.

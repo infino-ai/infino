@@ -38,7 +38,10 @@ use futures::TryStreamExt;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    resident::{statement_stopped, stopped_memory_let_go},
+    resident::{
+        STOPPED_LATELY, recent_anon_rss_bytes, statement_stopped, stopped_lately,
+        stopped_memory_let_go,
+    },
     stop::Stopped,
 };
 use crate::runtime_metrics::ingest::visible_array_bytes;
@@ -58,6 +61,31 @@ static STATEMENTS: Mutex<Statements> = Mutex::new(Statements {
     measured_at: None,
     measured: false,
 });
+
+/// The most a statement stopped within [`STOPPED_LATELY`] held when it let go, when, and the
+/// process's memory then: it has left [`STATEMENTS`], but its memory may not be back yet.
+static STOPPED_HELD: Mutex<Option<StoppedHeld>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct StoppedHeld {
+    at: Instant,
+    held: usize,
+    anon: Option<u64>,
+}
+
+/// What a statement stopped within [`STOPPED_LATELY`] held, the most of any, while the process
+/// has not grown since: memory on its way back only shrinks it, so growth means something else
+/// fills what it gave back.
+fn stopped_lately_held() -> usize {
+    let stopped = *STOPPED_HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    stopped
+        .filter(|stopped| stopped.at.elapsed() < STOPPED_LATELY)
+        .filter(|stopped| match (stopped.anon, recent_anon_rss_bytes()) {
+            (Some(then), Some(now)) => now <= then,
+            _ => true,
+        })
+        .map_or(0, |stopped| stopped.held)
+}
 
 struct Statements {
     list: Vec<Weak<StatementMemory>>,
@@ -185,7 +213,7 @@ impl StatementMemory {
     ///
     /// In the first window of a stretch over the limit nothing is measured yet, so each statement
     /// with another beside it is spared for that window. The caller refuses it anyway past its
-    /// tolerance.
+    /// tolerance, unless refusing it could not help ([`Self::refusing_cannot_help`]).
     pub(crate) fn is_outweighed(&self, excess: u64) -> bool {
         let mut statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
         statements.measure(Instant::now());
@@ -225,6 +253,25 @@ impl StatementMemory {
         self.read_lately.store(read_lately, Ordering::Relaxed);
     }
 
+    /// Whether refusing this statement cannot bring the process back under its limit, over by
+    /// `excess`: it holds and grew lately less than that, and another statement holds at least
+    /// that much. One stopped lately counts while its memory is on its way back: if
+    /// `any_stop_counts`, whatever it held, otherwise only if it held at least the excess too.
+    pub(crate) fn refusing_cannot_help(&self, excess: u64, any_stop_counts: bool) -> bool {
+        let awaited = if any_stop_counts && stopped_lately() {
+            u64::MAX
+        } else {
+            stopped_lately_held() as u64
+        };
+        let statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let others: Vec<usize> = statements
+            .live()
+            .filter(|other| !ptr::eq(Arc::as_ptr(other), self))
+            .map(|other| other.held())
+            .collect();
+        cannot_help(self.growth(), &others, awaited, excess)
+    }
+
     fn growth(&self) -> Growth {
         Growth {
             reserved: self.reserved_lately.load(Ordering::Relaxed),
@@ -246,6 +293,16 @@ pub(crate) fn a_running_statement_accounts_for(excess: u64) -> bool {
 impl Drop for StatementMemory {
     fn drop(&mut self) {
         if !*self.finished.get_mut() {
+            let held = self.held();
+            let mut stopped = STOPPED_HELD.lock().unwrap_or_else(PoisonError::into_inner);
+            if stopped.is_none_or(|last| last.at.elapsed() >= STOPPED_LATELY || last.held <= held) {
+                *stopped = Some(StoppedHeld {
+                    at: Instant::now(),
+                    held,
+                    anon: recent_anon_rss_bytes(),
+                });
+            }
+            drop(stopped);
             stopped_memory_let_go();
         }
     }
@@ -263,6 +320,14 @@ impl Growth {
     fn grew(&self) -> u64 {
         self.reserved.saturating_add(self.read)
     }
+}
+
+/// Whether refusing `mine` cannot bring the process back under, over its limit by `excess`, with
+/// `others_held` the bytes each other statement holds and `awaited` what one stopped lately is
+/// giving back ([`StatementMemory::refusing_cannot_help`]).
+fn cannot_help(mine: Growth, others_held: &[usize], awaited: u64, excess: u64) -> bool {
+    (mine.held as u64).saturating_add(mine.grew()) < excess
+        && (awaited >= excess || others_held.iter().any(|&held| held as u64 >= excess))
 }
 
 /// Whether one of `others` is the statement to stop rather than `mine`, over the limit by `excess`
@@ -445,6 +510,50 @@ mod tests {
         assert!(
             !outweighs(&[dashboard], GROWING_SCAN, EXCESS),
             "the scan is stopped"
+        );
+    }
+
+    #[test]
+    fn only_a_statement_whose_refusal_cannot_help_is_spared() {
+        let light = Growth {
+            reserved: 0,
+            read: 0,
+            held: 1,
+        };
+        let big = 2 * EXCESS as usize;
+        assert!(
+            cannot_help(light, &[big], 0, EXCESS),
+            "a light statement beside one holding the excess"
+        );
+        assert!(
+            !cannot_help(light, &[1], 0, EXCESS),
+            "no other statement holds the excess"
+        );
+        assert!(
+            cannot_help(light, &[1], big as u64, EXCESS),
+            "the one that held it was stopped and is giving its memory back"
+        );
+        assert!(
+            !cannot_help(light, &[1], 1, EXCESS),
+            "the one stopped lately held too little to account for the excess"
+        );
+        let reading = Growth {
+            reserved: 0,
+            read: EXCESS,
+            held: 1,
+        };
+        assert!(
+            !cannot_help(reading, &[big], big as u64, EXCESS),
+            "a statement that grew by the excess, though it holds little"
+        );
+        let sorting = Growth {
+            reserved: EXCESS / 2,
+            read: 0,
+            held: big,
+        };
+        assert!(
+            !cannot_help(sorting, &[big, big], big as u64, EXCESS),
+            "sorts holding the excess each are refused, not spared by one another"
         );
     }
 
