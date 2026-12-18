@@ -8062,6 +8062,182 @@ mod tests {
         );
     }
 
+    /// A recalibration whose decoded rows the connection budget cannot hold
+    /// does not run: it stamps nothing and the stamped law stays as it was.
+    /// Once the budget has room, the same pass stamps.
+    #[test]
+    fn recalibration_the_budget_refuses_keeps_the_stamped_law() {
+        use std::sync::Arc;
+
+        use arrow_array::{Array, FixedSizeListArray, Float32Array, LargeStringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        use crate::{
+            memory::ConnectionMemoryBudget,
+            superfile::{
+                builder::{FtsConfig, VectorConfig},
+                vector::{distance::Metric, rerank_codec::RerankCodec},
+            },
+            supertable::{
+                manifest::list::PartitionStrategy,
+                writer::{CommitListMetadata, persist_commit_async, recalibrate_probe_laws},
+            },
+        };
+
+        const LIMIT: u64 = 1 << 30;
+        /// What the held reservation leaves free: less than one decoded row.
+        const LEFT_FREE: usize = 64;
+        const STALE_WIDTH: u32 = 33;
+        const N: usize = 48;
+
+        let dim = 16usize;
+        let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new(
+                "emb",
+                DataType::FixedSizeList(item_field.clone(), dim as i32),
+                false,
+            ),
+        ]));
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("pool"),
+        );
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let mut options = SupertableOptions::new(
+            schema.clone(),
+            vec![FtsConfig::new("title")],
+            vec![VectorConfig {
+                column: "emb".into(),
+                dim,
+                rot_seed: 7,
+                metric: Metric::Cosine,
+                rerank_codec: RerankCodec::Sq8Residual,
+                provided_centroids: None,
+            }],
+        )
+        .expect("valid options")
+        .with_storage(Arc::clone(&storage))
+        .with_writer_pool(pool);
+        options.connection_memory_budget = ConnectionMemoryBudget::with_limit(LIMIT);
+        let budget = Arc::clone(&options.connection_memory_budget);
+        let st = Supertable::create(options).expect("create");
+
+        let titles = LargeStringArray::from((0..N).map(|i| format!("doc-{i}")).collect::<Vec<_>>());
+        let flat = Float32Array::from(vec![1.0f32; N * dim]);
+        let fsl = FixedSizeListArray::new(item_field.clone(), dim as i32, Arc::new(flat), None);
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(titles) as Arc<dyn Array>,
+                Arc::new(fsl) as Arc<dyn Array>,
+            ],
+        )
+        .expect("batch");
+        let mut w = st.writer().expect("writer");
+        w.append(&batch).expect("append");
+        w.commit().expect("commit");
+        drop(w);
+        st.drain_vectors_to_cells_sync().expect("drain to cells");
+
+        let hidden = st
+            .reader()
+            .expect("reader")
+            .vector_index_table()
+            .expect("hidden index")
+            .clone();
+        let width_law = || match hidden
+            .reader()
+            .expect("hidden reader")
+            .manifest()
+            .get_partition_strategy()
+        {
+            PartitionStrategy::VectorCell { routing, .. } => routing.width_for_k,
+            other => panic!("hidden index must be VectorCell, got {other:?}"),
+        };
+        // Plant a stale width so a pass that runs has a change to stamp.
+        let PartitionStrategy::VectorCell {
+            clusters,
+            column,
+            routing: mut planted,
+        } = hidden
+            .reader()
+            .expect("hidden reader")
+            .manifest()
+            .get_partition_strategy()
+        else {
+            panic!("hidden index must be VectorCell");
+        };
+        planted.width_for_k = [STALE_WIDTH; 4];
+        let list_metadata = CommitListMetadata {
+            partition_strategy: Some(PartitionStrategy::VectorCell {
+                column,
+                clusters,
+                routing: planted,
+            }),
+            drained_ranges: None,
+            global_vector_index: None,
+            superseded_cells_additions: None,
+            tombstone_stamps: None,
+            split_checks_additions: None,
+            graph_ref: None,
+            schema: None,
+            expected_schema_id: None,
+            built_schema: None,
+            bootstrap_grid: false,
+            idempotency_token: None,
+            mark_mutation_tokens: false,
+        };
+        let no_removals = Vec::new();
+        let planted_manifest = hidden
+            .block_on_query(persist_commit_async(
+                hidden.inner(),
+                hidden
+                    .inner()
+                    .options
+                    .storage
+                    .clone()
+                    .expect("hidden table has storage"),
+                Vec::new(),
+                &no_removals,
+                Vec::new(),
+                Vec::new(),
+                list_metadata,
+                Vec::new(),
+            ))
+            .expect("plant stale law");
+        hidden.inner().manifest.store(planted_manifest);
+        assert!(
+            Arc::ptr_eq(&budget, &hidden.inner().options.connection_memory_budget),
+            "the hidden index draws on its table's budget"
+        );
+
+        let held = budget
+            .try_reserve(budget.remaining().expect("a bounded budget") - LEFT_FREE)
+            .expect("hold all but a few bytes");
+        let stamped = hidden
+            .block_on_query(recalibrate_probe_laws(hidden.inner()))
+            .expect("a refused recalibration is not an error");
+        assert!(!stamped, "a refused pass stamps nothing");
+        assert_eq!(width_law(), [STALE_WIDTH; 4], "the stamped law stays");
+
+        drop(held);
+        let stamped = hidden
+            .block_on_query(recalibrate_probe_laws(hidden.inner()))
+            .expect("recalibrate with room");
+        assert!(stamped, "with room, the pass stamps");
+        assert!(
+            width_law()[0] < STALE_WIDTH,
+            "the measured width replaces the stale one, got {:?}",
+            width_law()
+        );
+    }
+
     /// The derived vector-index table runs the same code as the user table,
     /// so its spans are only distinguishable by the `role` tag threaded
     /// through handle construction. Assert the two handles disagree — a

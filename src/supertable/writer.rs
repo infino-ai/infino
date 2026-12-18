@@ -7786,12 +7786,35 @@ fn drain_spill_folders(options: &SupertableOptions, epoch_id: &str) -> Vec<PathB
     }
 }
 
+/// The rows of the first batch in a recorded drain's `layout` over `recorded`
+/// that holds more rows than `limit` (a batch starting now, see
+/// [`drain_batch_limit`]) and could be cut smaller, i.e. spans more than one
+/// commit version. An epoch recorded before
+/// batches were held to memory, or when more was free, would otherwise load
+/// that batch on every attempt and be killed for it each time, never
+/// reaching the batches after it.
+fn oversized_recorded_batch(
+    limit: DrainBatchLimit,
+    layout: &[Vec<u64>],
+    recorded: &[Arc<SuperfileEntry>],
+) -> Result<Option<u64>, BuildError> {
+    let batches = drain_batches_from_layout(recorded.to_vec(), layout)?;
+    Ok(batches
+        .iter()
+        .filter(|(versions, _)| versions.len() > 1)
+        .map(|(_, sources)| sources.iter().map(|source| source.n_docs).sum::<u64>())
+        .find(|&rows| rows > limit.rows))
+}
+
 /// Whether a recorded drain epoch over `recorded` (sorted by
 /// `birth_version`) is started over as a smaller one: it has uploaded no
 /// shard, and a drain starting now would take fewer commits. An epoch
 /// recorded when there was more room, or before drains were held to a row
 /// limit, could otherwise never finish, with every later commit waiting
 /// behind it.
+///
+/// An epoch that has spilled nothing also starts over when one of its batches
+/// holds more rows than memory allows (see [`oversized_recorded_batch`]).
 ///
 /// An epoch that has spilled a batch starts over only when the scratch disk
 /// could not hold it even with its own spill counted as room (see
@@ -7811,6 +7834,19 @@ async fn recorded_drain_starts_over(
     for folder in &folders {
         spilled |= load_drain_local_checkpoint(folder, &checkpoint.epoch_id)?
             .is_some_and(|local| local.batches_done > 0);
+    }
+    if !spilled
+        && let Some(batch_rows) = oversized_recorded_batch(
+            drain_batch_limit(options, column),
+            &checkpoint.batch_layout,
+            recorded,
+        )?
+    {
+        info!(
+            batch_rows,
+            "[supertable drain] the recorded drain has spilled nothing and a batch of it holds more rows than memory allows; starting over in smaller batches"
+        );
+        return Ok(true);
     }
     let limit = if spilled {
         let on_disk = spawn_blocking(move || {
@@ -7848,9 +7884,78 @@ async fn recorded_drain_starts_over(
     Ok(true)
 }
 
+/// How much one drain batch may hold. A batch materializes every vector row
+/// of its superfiles before it spills them, so it holds all of them in memory
+/// at once, and a count of superfiles alone does not bound that: on a table
+/// whose superfiles hold many rows each, the configured count holds more rows
+/// than the process has memory for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrainBatchLimit {
+    /// Superfiles per batch: `vector.drain_batch_superfiles`, unbounded for `-1`.
+    superfiles: usize,
+    /// Rows per batch the drain's memory budget holds (see
+    /// [`drain_batch_limit`]). Unbounded where no memory limit can be read.
+    rows: u64,
+}
+
+impl DrainBatchLimit {
+    /// A limit on superfiles alone, for tests that cut batches by count.
+    #[cfg(test)]
+    fn superfiles(superfiles: usize) -> Self {
+        Self {
+            superfiles,
+            rows: u64::MAX,
+        }
+    }
+}
+
+/// The batch limit for a drain of `column` starting now: the configured
+/// superfile count, and the rows that fit [`drain_memory_budget`] at
+/// [`drain_row_memory_bytes`] each.
+fn drain_batch_limit(options: &SupertableOptions, column: &str) -> DrainBatchLimit {
+    let configured = drain_batch_superfiles(options);
+    let superfiles = if configured < 0 {
+        usize::MAX
+    } else {
+        (configured as usize).max(1)
+    };
+    let rows = match (
+        drain_memory_budget(),
+        drain_row_memory_bytes(options, column),
+    ) {
+        (Some(budget), Some(row_bytes)) => (budget / row_bytes.max(1)).max(1),
+        _ => u64::MAX,
+    };
+    DrainBatchLimit { superfiles, rows }
+}
+
+/// Memory one materialized row of `column` holds while its batch is in
+/// flight: the row itself with its 1-bit code and rerank payload, its stable
+/// id in its superfile's id list and in the batch's dedupe set, and its entry
+/// in the batch's list of distinct rows. `None` for a column the table does
+/// not index.
+fn drain_row_memory_bytes(options: &SupertableOptions, column: &str) -> Option<u64> {
+    let vc = options
+        .vector_columns
+        .iter()
+        .find(|vc| vc.column == column)?;
+    let payload = vc.dim.div_ceil(u8::BITS as usize) + vc.rerank_codec.per_vector_bytes(vc.dim);
+    let id_list = mem::size_of::<i128>();
+    let dedupe_set = mem::size_of::<i128>();
+    let distinct_list = mem::size_of::<&MaterializedIvfRow>();
+    Some(
+        (mem::size_of::<MaterializedIvfRow>() + payload + id_list + dedupe_set + distinct_list)
+            as u64,
+    )
+}
+
+/// Cuts `sources` into drain batches, oldest commit first, each within
+/// `limit`. Whole commit versions only (a version split across batches would
+/// be marked drained by the first), so a version that alone exceeds the limit
+/// is a batch of its own.
 fn make_drain_batches(
     sources: Vec<Arc<SuperfileEntry>>,
-    budget: usize,
+    limit: DrainBatchLimit,
 ) -> Vec<(Vec<u64>, Vec<Arc<SuperfileEntry>>)> {
     let mut by_version = std::collections::BTreeMap::<u64, Vec<Arc<SuperfileEntry>>>::new();
     for source in sources {
@@ -7862,16 +7967,22 @@ fn make_drain_batches(
     let mut batches = Vec::new();
     let mut versions = Vec::new();
     let mut superfiles = Vec::new();
+    let mut rows = 0u64;
     for (version, mut version_superfiles) in by_version {
+        let version_rows: u64 = version_superfiles.iter().map(|s| s.n_docs).sum();
         if !superfiles.is_empty()
-            && superfiles.len().saturating_add(version_superfiles.len()) > budget
+            && (superfiles.len().saturating_add(version_superfiles.len()) > limit.superfiles
+                || rows.saturating_add(version_rows) > limit.rows)
         {
             batches.push((mem::take(&mut versions), mem::take(&mut superfiles)));
+            rows = 0;
         }
         versions.push(version);
         superfiles.append(&mut version_superfiles);
-        if superfiles.len() >= budget {
+        rows = rows.saturating_add(version_rows);
+        if superfiles.len() >= limit.superfiles || rows >= limit.rows {
             batches.push((mem::take(&mut versions), mem::take(&mut superfiles)));
+            rows = 0;
         }
     }
     if !superfiles.is_empty() {
@@ -8134,8 +8245,9 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
     // drain working-set RAM stays O(batch) instead of O(corpus) (the >3M memory
     // wall). Each batch opens its readers, builds its cell superfiles, publishes
     // them (append — one file per touched cell), then frees its working set.
-    // Batch size is `vector.drain_batch_superfiles`: `0` = skip, `-1` =
-    // unbounded single merge.
+    // A batch holds at most `vector.drain_batch_superfiles` superfiles (`0` =
+    // skip, `-1` = no count) and at most the rows the memory budget holds
+    // (see [`drain_batch_limit`]).
     let user_manifest = user_inner.manifest.load_full();
     // A cold-open user manifest is parts-backed and may have an empty flat
     // view. Drain must hydrate the authoritative user parts; reading only
@@ -8298,12 +8410,14 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             .iter()
             .map(|entry| drain_checkpoint_source(entry))
             .collect();
-        let budget = if batch_cfg < 0 {
-            usize::MAX
-        } else {
-            (batch_cfg as usize).max(1)
-        };
-        let batches = make_drain_batches(selected, budget);
+        let limit = drain_batch_limit(&user_inner.options, &column);
+        let batches = make_drain_batches(selected, limit);
+        info!(
+            batches = batches.len(),
+            limit_superfiles = limit.superfiles,
+            limit_rows = limit.rows,
+            "[supertable drain] new drain cut into batches"
+        );
         let batch_layout = drain_batch_layout(&batches);
         let shard_count = packed_cell_shard_count(&hidden_inner.options);
         let epoch_id = drain_epoch_id(
@@ -9381,7 +9495,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         // the page cache keeps charged to this process, so a pool's worth of
         // large cells can pass the process's memory limit and stall every
         // thread reclaiming pages.
-        let built_cells: Vec<(usize, u32, SpilledPackedCell)> = match drain_cell_memory_budget() {
+        let built_cells: Vec<(usize, u32, SpilledPackedCell)> = match drain_memory_budget() {
             Some(budget) => {
                 info!(
                     budget_bytes = budget,
@@ -10597,20 +10711,22 @@ fn assign_cells<'a>(
 /// the cell's row count (independent of any caller knob), via the shared
 /// [`fine_run_target_n_cent`] — the same sizing merge re-applies, so a cell's
 /// fine runs stay near target through drains and compactions alike.
-/// Share of the memory free when a drain starts building cells that those
-/// builds may hold at once, in divisor form. The rest is for the page cache
-/// of the spills they read, which the process's memory limit counts too,
-/// and for everything else the process is running.
-const DRAIN_CELL_MEMORY_SHARE_DIVISOR: u64 = 2;
+/// Share of the free memory a drain phase may hold at once, in divisor form:
+/// the rows of one batch while it is materialized, or the cell builds at the
+/// end. The rest is for the page cache of the superfiles and spills they
+/// read, which the process's memory limit counts too, and for everything else
+/// the process is running.
+const DRAIN_MEMORY_SHARE_DIVISOR: u64 = 2;
 
-/// The memory a drain's cell builds may hold at once: a share of what is
-/// left under the process's memory limit (its cgroup's, else the host's)
-/// after the memory the process already holds. `None` when no limit can be
-/// read, which leaves the builds bound only by the pool's threads.
-fn drain_cell_memory_budget() -> Option<u64> {
+/// The memory a drain phase may hold at once: a share of what is left under
+/// the process's memory limit (its cgroup's, else the host's) after the
+/// memory the process already holds. `None` when no limit can be read, which
+/// leaves batches bound only by their superfile count and cell builds only
+/// by the pool's threads.
+fn drain_memory_budget() -> Option<u64> {
     let limit = total_memory_bytes()?;
     let in_use = status_anon_rss_bytes().unwrap_or(0);
-    Some(limit.saturating_sub(in_use) / DRAIN_CELL_MEMORY_SHARE_DIVISOR)
+    Some(limit.saturating_sub(in_use) / DRAIN_MEMORY_SHARE_DIVISOR)
 }
 
 /// The most memory building `source` holds at once (see
@@ -11494,6 +11610,21 @@ fn estimate_split_resident_bytes(physical_rows: u64, dim: u32) -> u64 {
     physical_rows
         .saturating_mul(u64::from(dim))
         .saturating_mul(SPLIT_RESIDENT_BYTES_PER_ROW_DIM)
+}
+
+/// Report a cell the split pass leaves over cap because the connection
+/// budget refused even its lone split. The split is not run unreserved: its
+/// resident estimate can be many times the process memory (a cell of
+/// millions of rows), and running it anyway is how the process gets killed.
+/// The cell stays whole and queries still read it; the next optimize tries
+/// again, against whatever budget is free then.
+fn refuse_unreserved_split(cell: u32, physical_rows: u64, dim: u32) {
+    warn!(
+        cell,
+        rows = physical_rows,
+        estimated_mb = estimate_split_resident_bytes(physical_rows, dim) / (1024 * 1024),
+        "cell split: memory budget refused this cell's split; it stays over cap this optimize"
+    );
 }
 
 /// Pick the next split batch from the live physical counts: largest
@@ -12518,8 +12649,8 @@ pub(in crate::supertable) async fn split_repack_bulk(
         }
         // Same refuse-and-shrink gate as the batched loop: reserve the wave
         // against the connection budget; on denial shrink to the largest
-        // cell alone (which proceeds unreserved — parity with the batched
-        // path's single-split fallback), re-queueing the rest.
+        // cell alone, re-queueing the rest. A lone cell the budget still
+        // denies is not split this pass (parity with the batched loop).
         let wave_reservation: Option<Reservation> = match inner
             .options
             .connection_memory_budget
@@ -12547,12 +12678,12 @@ pub(in crate::supertable) async fn split_repack_bulk(
             }
             Err(_) => None,
         };
-        if wave_reservation.is_none() {
-            debug!(
-                cell = wave_cells[0],
-                "repack: budget denied; single-cell wave proceeds unreserved"
-            );
-        }
+        let Some(_wave_reservation) = wave_reservation else {
+            let cell = wave_cells[0];
+            refuse_unreserved_split(cell, cell_bytes.get(&cell).copied().unwrap_or(0), dim);
+            noop_cells.push(cell);
+            continue;
+        };
 
         wave += 1;
         let jobs = live_split_extraction_jobs(&wave_cells, parents_by_cell, superseded_map);
@@ -13121,11 +13252,11 @@ pub(in crate::supertable) async fn split_overflow_cells(
             .sum();
         // Reserve the window against the connection budget — the same
         // refuse-only gate compaction's merge uses. On denial, shrink to a
-        // single cell; a single split proceeds unreserved (the pre-batch
-        // path never reserved, and failing the pass here would regress it).
+        // single cell; a single cell the budget still denies is not split
+        // this pass (left over cap, warned, retried by the next optimize):
+        // splitting it unreserved can need many times the process memory.
         // Fail closed on narrow targets: an estimate that doesn't fit usize
-        // reserves usize::MAX, which is always denied and takes the shrink
-        // path below instead of silently under-reserving.
+        // reserves usize::MAX, which is always denied.
         let reservation: Option<Reservation> = match inner
             .options
             .connection_memory_budget
@@ -13148,12 +13279,12 @@ pub(in crate::supertable) async fn split_overflow_cells(
                 }
             }
         };
-        if reservation.is_none() {
-            debug!(
-                cell = batch[0],
-                "cell split: budget denied; single split proceeds unreserved"
-            );
-        }
+        let Some(reservation) = reservation else {
+            let cell = batch[0];
+            refuse_unreserved_split(cell, cell_counts.get(&cell).copied().unwrap_or(0), dim);
+            unsplittable.insert(cell);
+            continue;
+        };
         // Freshest snapshot per batch — batch N+1 must see batch N's
         // commit; the incrementally-maintained parents index shares this
         // lineage.
@@ -13244,6 +13375,14 @@ pub(in crate::supertable) async fn split_overflow_cells(
     Ok(())
 }
 
+/// Heap bytes one decoded hidden-index row ([`MaterializedIvfRow`]) holds:
+/// its 1-bit code and rerank codes, plus the row's own struct, its vector
+/// headers and allocator rounding.
+fn decoded_row_bytes(dim: usize, rerank_codec: RerankCodec) -> u64 {
+    const ROW_OVERHEAD_BYTES: usize = 224;
+    (dim.div_ceil(8) + rerank_codec.per_vector_bytes(dim) + ROW_OVERHEAD_BYTES) as u64
+}
+
 /// Re-measure both probe laws (width + fine depth) over the CURRENT cell
 /// geometry, from stored bytes, and stamp them into the manifest routing.
 ///
@@ -13288,33 +13427,41 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
     inner: &Arc<SupertableInner>,
 ) -> Result<bool, BuildError> {
     let manifest = inner.manifest.load_full();
-    let (clusters, column, routing, metric, rot_seed) = match manifest.get_partition_strategy() {
-        PartitionStrategy::VectorCell {
-            clusters,
-            column,
-            routing,
-        } => {
-            // Resolve the config by the strategy's OWN column name — a
-            // positional `first()` would silently calibrate with the wrong
-            // metric/rotation if a table ever carries several vector columns.
-            // A VectorCell manifest whose column is missing from the options
-            // is an invariant violation, not a nothing-to-do: silently
-            // skipping would leave stale routing in place, so fail the
-            // optimize loudly instead.
-            let Some(vec_col) = inner
-                .options
-                .vector_columns
-                .iter()
-                .find(|cfg| cfg.column == column)
-            else {
-                return Err(BuildError::Store(format!(
-                    "vector routing column {column:?} missing from table options"
-                )));
-            };
-            (clusters, column, routing, vec_col.metric, vec_col.rot_seed)
-        }
-        _ => return Ok(false),
-    };
+    let (clusters, column, routing, metric, rot_seed, rerank_codec) =
+        match manifest.get_partition_strategy() {
+            PartitionStrategy::VectorCell {
+                clusters,
+                column,
+                routing,
+            } => {
+                // Resolve the config by the strategy's OWN column name — a
+                // positional `first()` would silently calibrate with the wrong
+                // metric/rotation if a table ever carries several vector columns.
+                // A VectorCell manifest whose column is missing from the options
+                // is an invariant violation, not a nothing-to-do: silently
+                // skipping would leave stale routing in place, so fail the
+                // optimize loudly instead.
+                let Some(vec_col) = inner
+                    .options
+                    .vector_columns
+                    .iter()
+                    .find(|cfg| cfg.column == column)
+                else {
+                    return Err(BuildError::Store(format!(
+                        "vector routing column {column:?} missing from table options"
+                    )));
+                };
+                (
+                    clusters,
+                    column,
+                    routing,
+                    vec_col.metric,
+                    vec_col.rot_seed,
+                    vec_col.rerank_codec,
+                )
+            }
+            _ => return Ok(false),
+        };
     if clusters.n_cent == 0 || clusters.dim == 0 {
         return Ok(false);
     }
@@ -13358,6 +13505,64 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
         work.iter().map(|(_, cells)| cells.len()).sum::<usize>(),
     );
     record("docs", total_docs);
+
+    // Reserve what the passes below hold at once before any of them runs.
+    // The scoring passes decode a chunk of up to a pool's width of cells
+    // together (the sample pass one cell), every row of each; the router
+    // build and the depth observation open each superfile whole, which for
+    // a file not on this host's disk can be the whole file in memory. A cell
+    // of millions of rows needs many times the process memory either way, so
+    // when the budget refuses, the pass does not run: the stamped laws stay,
+    // with a warning, and the next optimize tries again.
+    let pool = maint_pool()?;
+    let chunk_cells = pool.current_num_threads().max(1);
+    let row_bytes = decoded_row_bytes(clusters.dim as usize, rerank_codec);
+    let decoded_peak = work
+        .iter()
+        .flat_map(|(_, cells)| {
+            cells
+                .chunks(chunk_cells)
+                .map(|chunk| chunk.iter().map(|&(_, n)| u64::from(n)).sum::<u64>())
+        })
+        .max()
+        .unwrap_or(0)
+        .saturating_mul(row_bytes);
+    let whole_peak = work
+        .iter()
+        .filter(|(entry, _)| storage.local_path(&entry.storage_path()).is_none())
+        .map(|(entry, cells)| {
+            entry.subsection_offsets.as_ref().map_or_else(
+                || {
+                    cells
+                        .iter()
+                        .map(|&(_, n)| u64::from(n))
+                        .sum::<u64>()
+                        .saturating_mul(row_bytes)
+                },
+                |offsets| offsets.total_size,
+            )
+        })
+        .max()
+        .unwrap_or(0);
+    let estimated_bytes = decoded_peak.max(whole_peak);
+    let Ok(_reservation) = inner
+        .options
+        .connection_memory_budget
+        .try_reserve(usize::try_from(estimated_bytes).unwrap_or(usize::MAX))
+    else {
+        let largest_cell = work
+            .iter()
+            .flat_map(|(_, cells)| cells.iter().map(|&(_, n)| n))
+            .max()
+            .unwrap_or(0);
+        warn!(
+            largest_cell_rows = largest_cell,
+            estimated_mb = estimated_bytes / (1024 * 1024),
+            "probe-law recalibration: memory budget refused this pass; the stamped laws stay \
+             this optimize"
+        );
+        return Ok(false);
+    };
 
     // Evidence basis for the width stamp below: the exact superfile set
     // this scan measures. A drain that commits between the scan and the
@@ -13444,7 +13649,6 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
     // unlike the drain's freeze, which rides the global pool). The grid
     // moves into the task and comes back with the frozen state: no
     // centroid clone.
-    let pool = maint_pool()?;
     // Pool from the entry stamp: recalibration always has the width law
     // in hand, so the distractor pool covers the geometry queries
     // actually sweep — the fix for the cleared-law default (a fixed
@@ -13593,7 +13797,6 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
     // loads stay sequential (async), the CPU fans out across the chunk on
     // the maintenance pool (`vector.maintenance_threads`), and transient
     // memory stays bounded at one chunk of materialized cells.
-    let chunk_cells = pool.current_num_threads().max(1);
     // Each pass alternates loading a chunk of cells here with scoring it on
     // the pool; `load_ms` and `pool_ms` split the pass's wall between them.
     let shortlist_span = detail_span!(
@@ -18967,7 +19170,10 @@ mod tests {
             .iter()
             .map(|entry| drain_checkpoint_source(entry))
             .collect();
-        let batch_layout = drain_batch_layout(&make_drain_batches(sources.clone(), usize::MAX));
+        let batch_layout = drain_batch_layout(&make_drain_batches(
+            sources.clone(),
+            DrainBatchLimit::superfiles(usize::MAX),
+        ));
         let shard_count = packed_cell_shard_count(&hidden.inner().options);
         let checkpoint = DrainRemoteCheckpoint {
             schema: DRAIN_CHECKPOINT_SCHEMA,
@@ -19834,7 +20040,10 @@ mod tests {
         // where the current budget would group every version together.
         let recorded = vec![vec![3], vec![5], vec![7]];
         assert_ne!(
-            drain_batch_layout(&make_drain_batches(sources.clone(), 64)),
+            drain_batch_layout(&make_drain_batches(
+                sources.clone(),
+                DrainBatchLimit::superfiles(64)
+            )),
             recorded,
             "the current budget alone would re-batch this epoch"
         );
@@ -19849,7 +20058,7 @@ mod tests {
             "a version's sources stay together, in source order"
         );
         // Rebuilding the layout a fresh drain records yields that drain's batches.
-        let fresh = make_drain_batches(sources.clone(), 2);
+        let fresh = make_drain_batches(sources.clone(), DrainBatchLimit::superfiles(2));
         let rebuilt = drain_batches_from_layout(sources.clone(), &drain_batch_layout(&fresh))
             .expect("rebuild");
         assert_eq!(drain_batch_layout(&rebuilt), drain_batch_layout(&fresh));
@@ -19881,6 +20090,82 @@ mod tests {
                 "a layout that {why}: {error}"
             );
         }
+    }
+
+    /// A batch closes at the row limit as well as at the superfile count, so
+    /// a few superfiles holding many rows each are not loaded together; a
+    /// version is never split, and one over the limit is a batch of its own.
+    #[test]
+    fn drain_batches_are_cut_by_rows_as_well_as_superfiles() {
+        let at = |id: u128, birth_version: u64, n_docs: u64| {
+            let mut entry = (*fp_entry(id)).clone();
+            entry.birth_version = birth_version;
+            entry.n_docs = n_docs;
+            Arc::new(entry)
+        };
+        let sources = vec![
+            at(1, 1, 400),
+            at(2, 2, 400),
+            at(3, 3, 300),
+            at(4, 3, 300),
+            at(5, 4, 1_500),
+            at(6, 5, 100),
+        ];
+        let limit = DrainBatchLimit {
+            superfiles: 64,
+            rows: 1_000,
+        };
+        let batches = make_drain_batches(sources.clone(), limit);
+        assert_eq!(
+            drain_batch_layout(&batches),
+            vec![vec![1, 2], vec![3], vec![4], vec![5]],
+            "rows close a batch before the superfile count does"
+        );
+        for (versions, batch) in &batches {
+            let rows: u64 = batch.iter().map(|entry| entry.n_docs).sum();
+            assert!(
+                rows <= limit.rows || versions.len() == 1,
+                "batch {versions:?} holds {rows} rows over the limit with a version to spare"
+            );
+        }
+        assert_eq!(
+            drain_batch_layout(&make_drain_batches(
+                sources,
+                DrainBatchLimit::superfiles(64)
+            )),
+            vec![vec![1, 2, 3, 4, 5]],
+            "without a row limit the superfile count alone cuts"
+        );
+    }
+
+    /// A recorded drain whose batch spans versions and holds more rows than
+    /// a batch may now is found, so it starts over in smaller batches instead
+    /// of loading that batch on every attempt; one whose batches fit, or whose
+    /// only oversized batch is a single version, is resumed as recorded.
+    #[test]
+    fn recorded_batches_over_the_row_limit_are_found() {
+        let at = |id: u128, birth_version: u64, n_docs: u64| {
+            let mut entry = (*fp_entry(id)).clone();
+            entry.birth_version = birth_version;
+            entry.n_docs = n_docs;
+            Arc::new(entry)
+        };
+        let recorded = vec![at(1, 1, 600), at(2, 2, 400), at(3, 3, 2_000)];
+        let limit = DrainBatchLimit {
+            superfiles: 64,
+            rows: 1_000,
+        };
+        let found = |layout: Vec<Vec<u64>>| {
+            oversized_recorded_batch(limit, &layout, &recorded).expect("layout is whole")
+        };
+        assert_eq!(found(vec![vec![1, 2, 3]]), Some(3_000));
+        assert_eq!(found(vec![vec![1], vec![2, 3]]), Some(2_400));
+        assert_eq!(
+            found(vec![vec![1, 2], vec![3]]),
+            None,
+            "the batches that span versions fit; the one over is a single version"
+        );
+        assert_eq!(found(vec![vec![1], vec![2], vec![3]]), None);
     }
 
     /// A drain interrupted after its checkpoint was recorded under one
@@ -20634,17 +20919,12 @@ mod tests {
             .expect("global vector index")
             .column;
         let sources = new_drain_epoch_sources(&table.inner().options, &column, sources);
-        let batch_cfg = drain_batch_superfiles(&table.inner().options);
-        let budget = if batch_cfg < 0 {
-            usize::MAX
-        } else {
-            (batch_cfg as usize).max(1)
-        };
+        let limit = drain_batch_limit(&table.inner().options, &column);
         let source_refs: Vec<DrainCheckpointSource> = sources
             .iter()
             .map(|entry| drain_checkpoint_source(entry))
             .collect();
-        let batches = make_drain_batches(sources, budget);
+        let batches = make_drain_batches(sources, limit);
         let batch_layout = drain_batch_layout(&batches);
         let strategy = user_manifest.get_partition_strategy();
         let options_hash =
