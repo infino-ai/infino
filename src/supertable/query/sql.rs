@@ -50,7 +50,7 @@
 //! `LargeUtf8`, regardless of how they are stored or scanned. The scan may
 //! run a string column internally as `Utf8View` (faster comparisons, and
 //! grouping keeps its keys in blocks), but that view is coerced back to
-//! `LargeUtf8` at the plan output and never reaches a caller — a `SELECT`,
+//! `LargeUtf8` at the plan output and never reaches a caller: a `SELECT`,
 //! `GROUP BY` key, or `MIN`/`MAX` over a string column always comes back
 //! `LargeUtf8`.
 
