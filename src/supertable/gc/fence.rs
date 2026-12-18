@@ -16,10 +16,12 @@
 //!
 //! Every read through that manifest then fails on X, and so does every write that reads first.
 //!
-//! So a sweep holds the gate exclusively from reading the latest manifest until its last delete,
-//! and records what it deleted; a publish holds the gate shared from its check to its pointer
-//! swap. The first order cannot happen: the sweep reads a manifest at least as new as any publish
-//! before it. For the second, a publish carries a ticket taken before its first upload. Before
+//! So a sweep holds the gate exclusively for one batch at a time, from reading the latest manifest
+//! until that batch's last delete, and records what the batch deleted; a publish holds the gate
+//! shared from its check to its pointer swap. A publish that lands between batches is picked up by
+//! the next batch's re-read, so the first order cannot happen: the sweep reads a manifest at least
+//! as new as any publish before it. For the second, a publish carries a ticket taken before its
+//! first upload. Before
 //! swapping the pointer it asks storage for each object it names that a sweep since the ticket
 //! deleted. One that is not there gives the attempt up as a lost race, with nothing published,
 //! and the retry writes it again.
@@ -53,8 +55,8 @@ use crate::{
 /// A handle's sweeps and publishes, kept apart; see the module docs.
 #[derive(Default)]
 pub(in crate::supertable) struct ReclaimFence {
-    /// Exclusive for a sweep from reading the latest manifest to its last delete; shared for a
-    /// publish from its check to its pointer swap.
+    /// Exclusive for one batch of a sweep, from reading the latest manifest to that batch's last
+    /// delete; shared for a publish from its check to its pointer swap.
     gate: RwLock<()>,
     log: Mutex<SweepLog>,
 }
@@ -88,7 +90,8 @@ impl ReclaimFence {
         self.log.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Hold the fence for a sweep. Take it before reading the latest manifest the sweep keeps.
+    /// Hold the fence for one batch of a sweep's deletes. Take it before reading the latest manifest
+    /// the batch keeps; the caller takes it again for each batch.
     pub(in crate::supertable) async fn sweep(&self) -> Sweeping<'_> {
         Sweeping {
             fence: self,
@@ -106,15 +109,16 @@ impl ReclaimFence {
     }
 }
 
-/// A sweep holding the fence: no publish on the handle swaps the pointer until it is dropped.
+/// One batch of a sweep holding the fence: no publish on the handle swaps the pointer until it is
+/// dropped.
 pub(in crate::supertable) struct Sweeping<'a> {
     fence: &'a ReclaimFence,
     _gate: RwLockWriteGuard<'a, ()>,
 }
 
 impl Sweeping<'_> {
-    /// Record that the sweep deleted `keys`, for the publishes whose tickets predate it, and let
-    /// the fence go. Record every key the sweep tried to delete: a publish asks storage about
+    /// Record that this batch deleted `keys`, for the publishes whose tickets predate it, and let
+    /// the fence go. Record every key the batch tried to delete: a publish asks storage about
     /// each, so one still there costs a request and nothing more.
     pub(in crate::supertable) fn deleted(self, keys: HashSet<String>) {
         if keys.is_empty() {
