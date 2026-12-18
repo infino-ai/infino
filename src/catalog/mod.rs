@@ -9660,7 +9660,7 @@ mod tests {
     /// id. Filters and counts over the flag are right on a fresh connection that reads the
     /// entries back, and the counts the statistics answer are answered without a scan.
     #[test]
-    fn an_all_false_flag_is_recorded_by_id_and_still_answers() {
+    fn an_all_false_flag_is_recorded_constant_and_still_answers() {
         let dir = tempfile::tempdir().expect("tempdir");
         let uri = dir.path().to_str().expect("utf8 path").to_string();
         let schema = Arc::new(Schema::new(vec![

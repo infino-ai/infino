@@ -4992,22 +4992,51 @@ impl From<HashMap<FieldId, ScalarStatsAgg>> for ScalarStats {
 /// once and handed out by reference: a table of thousands of flags holds a
 /// group or two per superfile, not an aggregate per column.
 ///
+/// Held as the bytes a part carries, and decoded only when a reader first
+/// asks for a column: a part load reads every entry of the part, and most of
+/// them no statement ever asks.
+///
 /// The columns stay stored in the superfile, with their values: this records
 /// what their statistics say, nothing about the file's layout, so any
 /// Parquet reader still reads every column as before.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct ConstantColumns {
-    groups: Vec<ConstantGroup>,
+    /// The record as a part entry carries it ([`Self::to_bytes`]).
+    bytes: Vec<u8>,
+    /// The superfile's rows, which each group's statistics are built over.
+    n_docs: u64,
+    /// The groups, decoded on first use. None when the bytes do not read
+    /// back: the columns then have no statistics, which every reader takes
+    /// as "cannot tell", so a corrupt record costs its superfile's pruning,
+    /// not the part.
+    groups: OnceLock<Vec<ConstantGroup>>,
+}
+
+impl PartialEq for ConstantColumns {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes && self.n_docs == other.n_docs
+    }
 }
 
 /// The columns of one superfile that hold the same one value.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 struct ConstantGroup {
     /// The value every row holds; a typed null for columns null throughout.
     value: ScalarValue,
     ids: IdSet,
-    /// [`ScalarStatsAgg::constant`] of `value` over the superfile's rows.
-    stats: ScalarStatsAgg,
+    /// [`ScalarStatsAgg::constant`] of `value` over the superfile's rows,
+    /// built when one of the group's columns is first asked for: a query
+    /// asks a few columns, and builds only their groups'. None when it
+    /// cannot be built, which leaves the group's columns without statistics.
+    stats: OnceLock<Option<ScalarStatsAgg>>,
+}
+
+impl ConstantGroup {
+    fn stats(&self, n_docs: u64) -> Option<&ScalarStatsAgg> {
+        self.stats
+            .get_or_init(|| ScalarStatsAgg::constant(&self.value, n_docs))
+            .as_ref()
+    }
 }
 
 impl ConstantColumns {
@@ -5061,38 +5090,47 @@ impl ConstantColumns {
                 ids.insert(id.0);
             }
         }
-        let groups: Vec<ConstantGroup> = groups
+        let groups: Vec<(ScalarValue, RoaringBitmap)> = groups
             .into_iter()
             .filter(|(_, ids, _)| !ids.is_empty())
-            .map(|(value, ids, stats)| ConstantGroup {
-                value,
-                ids: IdSet::of(ids),
-                stats,
-            })
+            .map(|(value, ids, _)| (value, ids))
             .collect();
-        (!groups.is_empty()).then(|| Arc::new(Self { groups }))
+        if groups.is_empty() {
+            return None;
+        }
+        let bytes = encode_constant_columns(
+            groups
+                .iter()
+                .map(|(value, ids)| (value, IdSet::of(ids.clone()).to_bytes())),
+        );
+        Some(Arc::new(Self::from_bytes(bytes, n_docs)))
     }
 
     /// The record as a part entry carries it: one Arrow IPC batch of one
-    /// row, each group's value and its serialized id bitmap.
-    pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        encode_constant_columns(
-            self.groups
-                .iter()
-                .map(|group| (&group.value, group.ids.to_bytes())),
-        )
+    /// row, each group's value and its encoded ids ([`IdSet::to_bytes`]).
+    pub(crate) fn to_bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
-    /// [`Self::to_bytes`] read back for a superfile of `n_docs` rows.
-    pub(crate) fn from_bytes(bytes: &[u8], n_docs: u64) -> Result<Option<Arc<Self>>, String> {
-        let mut groups = Vec::new();
-        for (value, ids) in decode_constant_columns(bytes).map_err(|e| e.to_string())? {
-            let ids = IdSet::from_bytes(&ids)?;
-            let stats = ScalarStatsAgg::constant(&value, n_docs)
-                .ok_or_else(|| format!("constant columns: no statistics for {value:?}"))?;
-            groups.push(ConstantGroup { value, ids, stats });
+    /// [`Self::to_bytes`] of a superfile of `n_docs` rows, read back when
+    /// first used.
+    pub(crate) fn from_bytes(bytes: Vec<u8>, n_docs: u64) -> Self {
+        Self {
+            bytes,
+            n_docs,
+            groups: OnceLock::new(),
         }
-        Ok((!groups.is_empty()).then(|| Arc::new(Self { groups })))
+    }
+
+    /// The groups, decoded once. A record that does not read back has none,
+    /// and says so once.
+    fn groups(&self) -> &[ConstantGroup] {
+        self.groups.get_or_init(|| {
+            decode_groups(&self.bytes).unwrap_or_else(|error| {
+                warn!(%error, "constant columns unreadable: their statistics are left unknown");
+                Vec::new()
+            })
+        })
     }
 
     /// Whether `column` is one of the superfile's constant columns.
@@ -5100,20 +5138,38 @@ impl ConstantColumns {
         self.get(column).is_some()
     }
 
-    /// The statistics of `column` when it is constant.
+    /// The statistics of `column` when it is constant. A walk of the groups:
+    /// a superfile has as many as distinct constant values, few for flags.
     fn get(&self, column: FieldId) -> Option<&ScalarStatsAgg> {
-        self.groups
+        self.groups()
             .iter()
             .find(|group| group.ids.contains(column.0))
-            .map(|group| &group.stats)
+            .and_then(|group| group.stats(self.n_docs))
     }
 
     /// Every constant column with the statistics it reads as.
     fn columns(&self) -> impl Iterator<Item = (FieldId, &ScalarStatsAgg)> + '_ {
-        self.groups
+        self.groups()
             .iter()
-            .flat_map(|group| group.ids.iter().map(move |id| (FieldId(id), &group.stats)))
+            .filter_map(|group| Some((group, group.stats(self.n_docs)?)))
+            .flat_map(|(group, stats)| group.ids.iter().map(move |id| (FieldId(id), stats)))
     }
+}
+
+/// [`ConstantColumns::to_bytes`] decoded: each group's value and ids, with
+/// its statistics left to build when first asked.
+fn decode_groups(bytes: &[u8]) -> Result<Vec<ConstantGroup>, String> {
+    decode_constant_columns(bytes)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(value, ids)| {
+            Ok(ConstantGroup {
+                value,
+                ids: IdSet::from_bytes(&ids)?,
+                stats: OnceLock::new(),
+            })
+        })
+        .collect()
 }
 
 /// Bytes of an [`IdSet`]'s header: the complement flag and the range's two
@@ -6586,10 +6642,6 @@ pub(crate) fn scale_sum(sum: &ArrayRef, by: u64) -> Option<ArrayRef> {
             let v = sum.as_any().downcast_ref::<UInt64Array>()?.value(0);
             let total = u64::try_from(u128::from(v).checked_mul(u128::from(by))?).ok()?;
             Some(Arc::new(UInt64Array::from(vec![total])) as ArrayRef)
-        }
-        DataType::Float64 => {
-            let v = sum.as_any().downcast_ref::<Float64Array>()?.value(0);
-            Some(Arc::new(Float64Array::from(vec![v * by as f64])) as ArrayRef)
         }
         _ => None,
     }
@@ -11941,6 +11993,74 @@ mod tests {
         sectioned_through(cache, &plain).await
     }
 
+    /// A record of constants of each type a column takes reads back, after its bytes, as the
+    /// statistics the columns were built with, in a timezone, a decimal scale, a wide string
+    /// and an unsigned integer as much as a flag.
+    #[test]
+    fn constant_columns_of_every_type_read_back_as_written() {
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(BooleanArray::from(vec![false; 3])),
+            Arc::new(Int64Array::from(vec![-4; 3])),
+            Arc::new(UInt64Array::from(vec![9; 3])),
+            Arc::new(StringArray::from(vec!["eu"; 3])),
+            Arc::new(LargeStringArray::from(vec!["us"; 3])),
+            Arc::new(
+                Decimal128Array::from(vec![1234; 3])
+                    .with_precision_and_scale(10, 2)
+                    .expect("decimal"),
+            ),
+            Arc::new(TimestampMicrosecondArray::from(vec![7; 3]).with_timezone("+05:30")),
+            Arc::new(Int64Array::from(vec![None::<i64>; 3])),
+        ];
+        let stats: HashMap<FieldId, ScalarStatsAgg> = columns
+            .iter()
+            .enumerate()
+            .map(|(at, column)| {
+                let stats = ScalarStatsAgg::from_column(column).expect("statistics");
+                (FieldId(at as u32 + 1), stats)
+            })
+            .collect();
+        let written = ConstantColumns::of_stats(&stats, 3).expect("constants");
+        let read = ConstantColumns::from_bytes(written.to_bytes().to_vec(), 3);
+        for (id, want) in &stats {
+            let got = read.get(*id);
+            if got.is_none() {
+                // Only what the record could rebuild exactly is in it.
+                assert!(!written.contains(*id), "{id:?}");
+                continue;
+            }
+            assert_eq!(got, Some(want), "{id:?}");
+        }
+        assert!(read.contains(FieldId(1)) && read.contains(FieldId(4)));
+    }
+
+    /// A record that does not read back leaves its columns without statistics, which readers
+    /// take as "cannot tell", rather than fail the part that carries it.
+    #[test]
+    fn an_unreadable_constant_record_reads_as_no_constants() {
+        let flag = FieldId(1);
+        let stats = HashMap::from([(
+            flag,
+            ScalarStatsAgg::from_column(
+                &(Arc::new(BooleanArray::from(vec![false; 2])) as ArrayRef),
+            )
+            .expect("statistics"),
+        )]);
+        let good = ConstantColumns::of_stats(&stats, 2).expect("constants");
+        assert!(good.contains(flag));
+        let mut bytes = good.to_bytes().to_vec();
+        let last = bytes.len() - 1;
+        bytes.truncate(last);
+        let bad = ConstantColumns::from_bytes(bytes, 2);
+        assert!(!bad.contains(flag));
+        assert_eq!(bad.columns().count(), 0);
+        assert!(
+            ConstantColumns::from_bytes(b"not a record".to_vec(), 2)
+                .groups()
+                .is_empty()
+        );
+    }
+
     /// A float column one value or null throughout a superfile is never recorded constant: its
     /// statistics keep their section row, which the scan's footer derive reads its bounds from.
     #[test]
@@ -15999,8 +16119,8 @@ mod tests {
         );
     }
 
-    /// Ids a superfile's constant groups take: a lone id, a sparse handful, a dense run with
-    /// a few holes, a full run, and a run past the first roaring container.
+    /// Ids a superfile's constant groups take: a lone id, a sparse handful spanning roaring
+    /// containers, and a short run with holes.
     const ID_SET_SHAPES: &[&[u32]] = &[&[7], &[3, 900, 70_000], &[1, 2, 4, 5, 6, 8, 9, 10]];
 
     /// A set of ids reads back as the same ids in either form, keeps the smaller one, and

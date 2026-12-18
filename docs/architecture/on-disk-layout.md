@@ -48,8 +48,8 @@ mydb/                                     database root (the connect() path)
 │   │       │          the file's physical schema (each distinct schema once per
 │   │       │          part, entries pointing at theirs), its columns that
 │   │       │          hold one value in every row (null throughout, or one
-│   │       │          value and no nulls), grouped by value with a roaring
-│   │       │          bitmap of ids each (those columns get no row in the
+│   │       │          value and no nulls), grouped by value with the ids
+│   │       │          of each, as one Arrow IPC batch (those columns get no row in the
 │   │       │          summaries section); format 4.0 (majors 1 to 3 still read),
 │   │       │          term range + BM25 length statistics (a term bloom only
 │   │       │          on a table with no storage attached); per-column

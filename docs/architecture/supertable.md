@@ -214,10 +214,13 @@ entry records the column's id under that value, and the column's
 statistics are rebuilt from the value and the superfile's row count. A
 writer records a column this way only when the rebuilt statistics equal
 the ones it computed from the column, so they always read the same as
-the row would have; a column they cannot match, such as a float whose
-sum the rebuild would round differently, keeps its row. On a wide,
-sparse table most columns of a superfile are null or false throughout,
-and their rows were most of the section. The column itself stays in
+the row would have; a column they cannot match keeps its row. A float
+column always keeps its row: a float has no exact value table to show
+it holds one value, and the scan reads float bounds from the section.
+A nullable column no row of a superfile sets is not stored in it at
+all, and had no row before either; on a wide table the saving is the
+columns false, true or one value throughout, most of a sparse table's
+flags. The column itself stays in
 the superfile with its values like any other, so any Parquet reader
 reads the file as before. A part also writes each distinct physical
 schema once, and its entries point at theirs, so a part of many
@@ -228,7 +231,11 @@ constant column: an engine of an older major would find no statistics
 for those columns and answer a count over one from the other
 superfiles alone, so it refuses the part instead. A deployment that has
 committed with this format cannot be rolled back to an engine of part
-major 3; such an engine reads nothing of a table it has committed to. The loader writes each section into the table's metadata disk
+major 3; such an engine reads nothing of a table it has committed to.
+Upgrade every reader before any writer: a reader still on part major 3
+cannot load a table once one writer on major 4 has committed to it.
+
+The loader writes each section into the table's metadata disk
 cache, and a handle keeps only the section's header (the part id, the
 superfile ids, the directory and the group table): a query decodes the
 columns it asks about, reading the type group a column sits in back

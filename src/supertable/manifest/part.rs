@@ -80,8 +80,8 @@ pub const FORMAT_VERSION_IDS: &str = "3.0";
 
 /// Format version of every part this engine writes: the id-keyed shape,
 /// with each distinct physical schema written once per part and pointed at
-/// by index from its entries, and each entry's all-false boolean columns
-/// recorded by id ([`SuperfileEntry::constant_columns`]), with no statistics
+/// by index from its entries, and each entry's constant columns recorded by
+/// value and id ([`SuperfileEntry::constant_columns`]), with no statistics
 /// row in the summaries section.
 ///
 /// A MAJOR bump for the second: an engine from before it would find no
@@ -370,7 +370,7 @@ fn schema_ids() -> &'static AvroSchema {
 
 /// The record a [`FORMAT_VERSION_SHARED_SCHEMAS`] part is written with: the
 /// part's distinct physical schemas once each, entries pointing at theirs
-/// by index, and each entry's all-false column ids.
+/// by index, and each entry's constant columns.
 fn schema_shared() -> &'static AvroSchema {
     static SCHEMA: OnceLock<AvroSchema> = OnceLock::new();
     SCHEMA.get_or_init(|| {
@@ -646,7 +646,7 @@ fn encode_at(part: &ManifestPart, mode: SummaryWireMode, format: WireFormat) -> 
                         optional(
                             seg.constant_columns
                                 .as_ref()
-                                .map(|all| AvroValue::Bytes(all.to_bytes())),
+                                .map(|all| AvroValue::Bytes(all.to_bytes().to_vec())),
                         ),
                     ));
                 }
@@ -991,11 +991,8 @@ fn decode_superfile(
                 )),
                 None => None,
             };
-            let constant_columns = match take_optional_bytes(&mut map, "constant_columns")? {
-                Some(bytes) => ConstantColumns::from_bytes(&bytes, n_docs)
-                    .map_err(PartParseError::SchemaMismatch)?,
-                None => None,
-            };
+            let constant_columns = take_optional_bytes(&mut map, "constant_columns")?
+                .map(|bytes| Arc::new(ConstantColumns::from_bytes(bytes, n_docs)));
             (physical_schema, constant_columns)
         }
         // Absent on every part written before the field existed.
