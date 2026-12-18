@@ -2150,10 +2150,10 @@ impl WidthLawCalibration {
         if n_queries == 0 {
             return Ok(profile);
         }
-        let mut partial: Vec<Vec<(f32, u32, i128, f32)>> = vec![Vec::new(); n_queries];
+        // The cell's candidates and counts, from every wave.
+        let mut cell_score = ChunkScore::empty(n_queries, 0);
         let members = self.pool_members(cell);
         profile.pool_queries = members.len();
-        let mut hist_local: HashMap<usize, Vec<u64>> = HashMap::new();
         let wave = current_num_threads().max(1) * WIDTH_LAW_SCORE_CHUNKS_PER_THREAD;
         let mut reader = spill.reader()?;
         let mut remaining = spill.n_rows();
@@ -2172,9 +2172,11 @@ impl WidthLawCalibration {
                 chunks.push(chunk);
             }
             add_elapsed(&mut profile.read, read_t0);
-            // Each thread scores the chunks it takes into one accumulator of
-            // its own, and the threads' accumulators are combined pairwise:
-            // the wave holds one accumulator per thread, not one per chunk.
+            // Each split job rayon makes scores its chunks into one
+            // accumulator of its own (one per job, not one per thread: a wave
+            // can hold up to one per chunk), each holding every frozen
+            // query's candidates until its slice cuts them back; the jobs'
+            // accumulators are combined pairwise.
             let wave_score = chunks
                 .par_iter()
                 .fold(
@@ -2193,21 +2195,18 @@ impl WidthLawCalibration {
                 );
             drop(chunks);
             let fold_t0 = profile_clock();
-            let ChunkScore {
-                partial: wave_partial,
-                hist_local: wave_hist,
-                profile: wave_profile,
-                ..
-            } = wave_score;
-            fold_candidates(&mut partial, wave_partial);
-            for (qi, delta) in wave_hist {
-                add_counts(hist_local.entry(qi).or_default(), delta);
-            }
-            profile.estimate += wave_profile.estimate;
-            profile.exact += wave_profile.exact;
-            profile.trim += wave_profile.trim;
+            cell_score.absorb(wave_score);
             add_elapsed(&mut profile.trim, fold_t0);
         }
+        let ChunkScore {
+            partial,
+            hist_local,
+            profile: scored,
+            ..
+        } = cell_score;
+        profile.estimate += scored.estimate;
+        profile.exact += scored.exact;
+        profile.trim += scored.trim;
         let merge_t0 = profile_clock();
         self.merge_partial(partial, hist_local, None);
         add_elapsed(&mut profile.merge, merge_t0);

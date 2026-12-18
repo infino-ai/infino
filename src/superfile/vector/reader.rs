@@ -2901,7 +2901,7 @@ impl VectorReader {
     pub(crate) fn materialized_cell_rows_range_at(
         &self,
         col_idx: usize,
-        rows: std::ops::Range<usize>,
+        rows: Range<usize>,
     ) -> Result<Vec<MaterializedIvfRow>, BuildError> {
         let col = self.columns.get(col_idx).ok_or_else(|| {
             BuildError::VectorSchemaMismatch(format!("cell column index {col_idx} out of range"))
@@ -2957,7 +2957,7 @@ impl VectorReader {
     pub(crate) async fn materialized_cell_rows_range_async_at(
         &self,
         col_idx: usize,
-        rows: std::ops::Range<usize>,
+        rows: Range<usize>,
     ) -> Result<Vec<MaterializedIvfRow>, BuildError> {
         let shared = self.cell_slot_shared_async(col_idx).await?;
         let piece = self
@@ -3036,7 +3036,7 @@ impl VectorReader {
         &self,
         col_idx: usize,
         shared: &CellSlotShared,
-        rows: std::ops::Range<usize>,
+        rows: Range<usize>,
     ) -> Result<CellPieceBytes, BuildError> {
         let col = self.cell_column(col_idx)?;
         let base = col.subsection_range.start;
@@ -3056,7 +3056,7 @@ impl VectorReader {
         let id_bytes = format::vec::DOC_ID_BYTES;
         let per_vec = col.rerank_codec.per_vector_bytes(col.dim);
         let stride = col.per_cluster_doc_stride();
-        let mut wanted: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut wanted: Vec<Range<usize>> = Vec::new();
         let mut first = 0usize;
         for c in 0..n_cent {
             if first >= rows.end {
@@ -3094,7 +3094,7 @@ impl VectorReader {
         col_idx: usize,
         shared: &CellSlotShared,
         piece: CellPieceBytes,
-        rows: std::ops::Range<usize>,
+        rows: Range<usize>,
     ) -> Result<Vec<MaterializedIvfRow>, BuildError> {
         let col = self.cell_column(col_idx)?;
         let mut windows = vec![(col.cluster_idx_off, shared.index.clone())];
@@ -3131,7 +3131,7 @@ impl VectorReader {
     async fn fetch_cell_range(
         &self,
         col: &ColumnReader,
-        range: std::ops::Range<usize>,
+        range: Range<usize>,
     ) -> Result<Bytes, BuildError> {
         self.source
             .range_async(range.clone())
@@ -3427,7 +3427,7 @@ impl VectorReader {
         sub: &(impl SubsectionBytes + ?Sized),
         scale: &[f32],
         offset: &[f32],
-        rows: std::ops::Range<usize>,
+        rows: Range<usize>,
     ) -> Result<Vec<MaterializedIvfRow>, BuildError> {
         let dim = col.dim;
         let code_bytes = col.quant.code_bytes();
@@ -7183,10 +7183,10 @@ const COALESCE_GAP_BYTES: usize = 64 * 1024;
 
 /// `ranges` sorted and merged where they overlap or lie within
 /// [`COALESCE_GAP_BYTES`] of each other.
-fn coalesce_ranges(mut ranges: Vec<std::ops::Range<usize>>) -> Vec<std::ops::Range<usize>> {
+fn coalesce_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     ranges.retain(|range| !range.is_empty());
     ranges.sort_by_key(|range| range.start);
-    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    let mut out: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
     for range in ranges {
         match out.last_mut() {
             Some(last) if range.start <= last.end.saturating_add(COALESCE_GAP_BYTES) => {
@@ -7202,11 +7202,11 @@ fn coalesce_ranges(mut ranges: Vec<std::ops::Range<usize>>) -> Vec<std::ops::Ran
 /// stored rows: the whole subsection, or the pieces a ranged read fetched.
 trait SubsectionBytes {
     /// The bytes at `range`, `None` when they are not all held.
-    fn at(&self, range: std::ops::Range<usize>) -> Option<&[u8]>;
+    fn at(&self, range: Range<usize>) -> Option<&[u8]>;
 }
 
 impl SubsectionBytes for [u8] {
-    fn at(&self, range: std::ops::Range<usize>) -> Option<&[u8]> {
+    fn at(&self, range: Range<usize>) -> Option<&[u8]> {
         self.get(range)
     }
 }
@@ -7231,7 +7231,7 @@ pub(crate) struct CellPieceBytes(Vec<(usize, Bytes)>);
 struct SubsectionWindows(Vec<(usize, Bytes)>);
 
 impl SubsectionBytes for SubsectionWindows {
-    fn at(&self, range: std::ops::Range<usize>) -> Option<&[u8]> {
+    fn at(&self, range: Range<usize>) -> Option<&[u8]> {
         self.0.iter().find_map(|(start, bytes)| {
             let from = range.start.checked_sub(*start)?;
             bytes.get(from..from + range.len())

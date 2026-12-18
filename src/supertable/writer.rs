@@ -165,7 +165,7 @@ use crate::{
             },
             cell_posting::{EncodedCellRow, MaterializedIvfRow, transcode_clamped_components},
             distance::{Metric, distance},
-            hnsw::PayloadKind,
+            hnsw::{PayloadKind, splitmix64},
             ivf_merge::{
                 MergedIvfSubsection, effective_fine_n_cent, fine_run_target_n_cent,
                 merge_fragment_subsections, route_clusters_into_cells,
@@ -282,10 +282,13 @@ const HEAP_ALLOCATION_OVERHEAD_BYTES: usize = 16;
 /// batch costs a fixed overhead beside its rows (opening its superfiles, a
 /// checkpoint fsync per touched cell), and a commit is never split across
 /// batches, so a limit of a few hundred rows would make every commit a batch
-/// of its own. 65,536 rows is one small superfile's worth; at the widest row
-/// a drain prices (about 2.5 KB at 1024 dimensions with a 16-bit rerank
-/// codec) it is about 160 MiB, far below the tens of GB an unbounded batch
-/// needed, so the floor cannot bring that back.
+/// of its own. 65,536 rows is one small superfile's worth. A row's price
+/// follows its column (`drain_row_memory_bytes`): about 0.5 KB at 128
+/// dimensions with an 8-bit codec, 2.5 KB at 1024 with a 16-bit one, 13 KB at
+/// 3072 with Fp32 rerank. So the floor holds about 30 MiB to 850 MiB: far
+/// below the tens of GB an unbounded batch needed, but on a process with
+/// almost nothing free at the widest rows it can still pass what is free,
+/// which the warning below says.
 const DRAIN_BATCH_MIN_ROWS: u64 = 65_536;
 
 /// Control bytes a hash set keeps per slot beside the slot's value.
@@ -8033,10 +8036,10 @@ struct DrainBatchLimit {
     /// Rows per batch the drain's memory budget holds (see
     /// [`drain_batch_limit`]). Unbounded where no memory limit can be read.
     rows: u64,
-    /// The budget's bytes per row, when the batch's superfiles are opened
-    /// whole on the heap (no disk cache maps them and they are not on this
-    /// host's disk): each then also costs its file's bytes, as rows at this
-    /// price. `None` when they are mapped from disk.
+    /// The budget's bytes per row, when the batch's superfiles may be opened
+    /// whole on the heap (they are not on this host's disk; see
+    /// [`drain_batch_limit_within`]): each then also costs its file's bytes,
+    /// as rows at this price. `None` when they are mapped from disk.
     heap_reader_row_bytes: Option<u64>,
 }
 
@@ -8104,13 +8107,15 @@ fn drain_batch_limit_within(
         _ => u64::MAX,
     };
     // A batch opens its superfiles whole (see `open_whole_superfile`): mapped
-    // from this host's disk or through the disk cache, else read onto the
-    // heap. The storage provider decides which for every file alike.
-    let readers_on_heap = options.disk_cache.is_none()
-        && options
-            .storage
-            .as_ref()
-            .is_some_and(|storage| storage.local_path("").is_none());
+    // from this host's disk, else through the disk cache, which maps them
+    // unless it holds a lazy or holed copy, read onto the heap then. Which
+    // files the cache holds so is not known when batches are cut, so every
+    // file not on this host's disk is priced as read onto the heap: batches
+    // may come out smaller than memory allows, never larger.
+    let readers_on_heap = options
+        .storage
+        .as_ref()
+        .is_some_and(|storage| storage.local_path("").is_none());
     DrainBatchLimit {
         superfiles,
         rows,
@@ -12613,15 +12618,6 @@ fn plan_streamed_children(
 /// Spill files a streamed split's child holds open while it is routed.
 const STREAMED_SPLIT_FILES_PER_CHILD: usize = 2;
 
-/// The next value of a splitmix64 sequence in `state`.
-fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
 /// Where `cell`'s rows sit in a packed multi-cell superfile's vector blob:
 /// its column slot, the file-local doc id of its first row (file-local doc
 /// bases follow cell-directory order, as in `group_multicell_rows`), and its
@@ -13531,10 +13527,9 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
 /// merge's existing all-dead pure-reclaim path. Each wave reserves its
 /// extraction against the connection budget; a lone cell the budget refuses
 /// whole is split streamed ([`stream_split_cell`]), and one it refuses even
-/// that window is left whole for the next optimize. When 047's probe-law calibration lands,
-/// its hooks ride this pass (offer at wave routing, score at shard pack,
-/// finish + stamp inside the commit; REPLACE semantics) — seams marked
-/// below.
+/// that window is left whole for the next optimize. Probe laws are not
+/// measured here: the recalibration that follows the split pass
+/// (`recalibrate_probe_laws`) re-measures them over the new cells.
 #[cfg_attr(
     feature = "detailed-tracing",
     tracing::instrument(
@@ -13695,7 +13690,9 @@ pub(in crate::supertable) async fn split_repack_bulk(
         };
         // A lone cell the budget refuses whole is split streamed: its rows
         // are read a piece at a time and spilled to its children, so it
-        // holds a bounded window whatever the cell's size. Only a budget
+        // holds a window bounded by a sample, one piece and the children's
+        // spill buffers, plus one parent's stable ids (16 bytes a row), which
+        // `streamed_split_resident_bytes` charges. Only a budget
         // that refuses even that window leaves the cell whole, deferred: no
         // verdict is recorded for it, so the next optimize tries again.
         let Some(_wave_reservation) = wave_reservation else {
@@ -13705,6 +13702,13 @@ pub(in crate::supertable) async fn split_repack_bulk(
             // on the mode count of every row, which the streamed split does
             // not take: it is not read at all.
             if modality_d > 0.0 && !opann::split_overflow_needed(rows) {
+                warn!(
+                    cell,
+                    rows,
+                    "cell split: memory budget refused this cell's split, and under the cap with \
+                     the modality trigger on it is not split streamed; it stays whole this \
+                     optimize"
+                );
                 deferred_cells.push(cell);
                 continue;
             }
@@ -13821,8 +13825,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
         // Route + spill + per-child streamed pack, splits fanning out on
         // the maintenance pool. Children within a split build sequentially,
         // bounding per-split scratch fds and memory; the wave's rows drop
-        // here. (047 L4 seam: `offer` rides this routing — distinct rows
-        // only — and `score_rows` rides the per-child pack.)
+        // here.
         let wave_scratch = scratch.clone();
         let wave_cfg = base_cfg.clone();
         let build_jobs: Vec<(PlannedCellSplit, Vec<u32>)> =
@@ -13953,8 +13956,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
     let final_clusters = opann::apply_cell_count_updates(&running_clusters, &count_updates);
 
     // Assemble each shard's packed superfile once, in parallel on the
-    // maintenance pool. (047 L4 seam: `observe_shard_views` rides this
-    // stage; `freeze` precedes it — the folded grid is final here.)
+    // maintenance pool; the folded grid is final here.
     let shard_count = packed_cell_shard_count(&inner.options);
     let buckets = group_cells_by_packed_shard(packed_children, shard_count);
     let build_inner = Arc::clone(inner);
@@ -14038,7 +14040,6 @@ pub(in crate::supertable) async fn split_repack_bulk(
     // ONE OCC commit for the whole reshape: shard entries + grown grid +
     // superseded union. The commit's own slow-state restamp carries no
     // pending state, so publication clears the upload pin atomically.
-    // (047 L4 seam: `finish` + the law stamp ride this commit.)
     let list_metadata = CommitListMetadata {
         partition_strategy: Some(PartitionStrategy::VectorCell {
             column: column.clone(),
@@ -14667,28 +14668,34 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
     // serve queries.
     let pool = maint_pool()?;
     let row_bytes = materialized_row_bytes(clusters.dim as usize, rerank_codec);
-    let whole_peak = if inner.options.disk_cache.is_some() {
-        // Opened through the disk cache, a superfile is mapped from local
-        // disk, not copied onto the heap.
-        0
-    } else {
-        work.iter()
-            .filter(|(entry, _)| storage.local_path(&entry.storage_path()).is_none())
-            .map(|(entry, cells)| {
-                entry.subsection_offsets.as_ref().map_or_else(
-                    || {
-                        cells
-                            .iter()
-                            .map(|&(_, n)| u64::from(n))
-                            .sum::<u64>()
-                            .saturating_mul(row_bytes)
-                    },
-                    |offsets| offsets.total_size,
-                )
-            })
-            .max()
-            .unwrap_or(0)
-    };
+    // A superfile opened whole lands on the heap unless it is on this host's
+    // disk, or the disk cache maps it: the cache serves a copy it already
+    // holds only when that copy is the whole file, fully resident, and maps
+    // a file it does not hold; a lazy or holed copy is read onto the heap.
+    let whole_peak = work
+        .iter()
+        .filter(|(entry, _)| {
+            storage.local_path(&entry.storage_path()).is_none()
+                && inner
+                    .options
+                    .disk_cache
+                    .as_ref()
+                    .is_none_or(|cache| cache.holds_partial_copy(&entry.uri))
+        })
+        .map(|(entry, cells)| {
+            entry.subsection_offsets.as_ref().map_or_else(
+                || {
+                    cells
+                        .iter()
+                        .map(|&(_, n)| u64::from(n))
+                        .sum::<u64>()
+                        .saturating_mul(row_bytes)
+                },
+                |offsets| offsets.total_size,
+            )
+        })
+        .max()
+        .unwrap_or(0);
     let budget = &inner.options.connection_memory_budget;
     let cells_by_superfile: Vec<&[(u32, u32)]> =
         work.iter().map(|(_, cells)| cells.as_slice()).collect();
