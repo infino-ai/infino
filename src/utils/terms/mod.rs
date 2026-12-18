@@ -309,6 +309,25 @@ impl<'a> TermBlocks<'a> {
         lookup_in_block(&self.bytes[self.index.block_range(b)?], key)
     }
 
+    /// [`Self::lookup`] of each of `keys`, which ascend: one pass over the blocks they fall in.
+    pub(crate) fn lookup_ascending<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k [u8]>,
+    ) -> Vec<Option<DictEntry>> {
+        let mut open: Option<(usize, AscendingLookup<'a>)> = None;
+        keys.into_iter()
+            .map(|key| {
+                let from = open.as_ref().map_or(0, |(b, _)| *b);
+                let b = self.index.block_for_from(from, key)?;
+                if open.as_ref().is_none_or(|(at, _)| *at != b) {
+                    let block = &self.bytes[self.index.block_range(b)?];
+                    open = Some((b, AscendingLookup::new(block)));
+                }
+                open.as_mut()?.1.lookup(key)
+            })
+            .collect()
+    }
+
     /// Every `(key, entry)` whose key starts with `prefix`, in order.
     pub(crate) fn iter_prefix(&self, prefix: &[u8]) -> Vec<(Vec<u8>, DictEntry)> {
         let mut out = Vec::new();
@@ -446,15 +465,36 @@ impl<'a> BlockIndex<'a> {
     /// Index of the last block whose first key is `<= key`, if any. A
     /// malformed entry sorts as greater, so it is never chosen.
     pub(crate) fn block_for(&self, key: &[u8]) -> Option<usize> {
-        let (mut lo, mut hi) = (0usize, self.n_blocks);
+        self.block_within(0..self.n_blocks, key)
+    }
+
+    /// [`Self::block_for`] of a key no block before `from` holds. Costs the distance from `from`,
+    /// not the number of blocks.
+    fn block_for_from(&self, from: usize, key: &[u8]) -> Option<usize> {
+        let (mut lo, mut step) = (from, 1);
+        while self.starts_by(lo + step - 1, key) {
+            lo += step;
+            step *= 2;
+        }
+        self.block_within(lo..self.n_blocks.min(lo + step - 1), key)
+    }
+
+    /// [`Self::block_for`] where blocks before `within` start by `key` and those after it do not.
+    fn block_within(&self, within: Range<usize>, key: &[u8]) -> Option<usize> {
+        let (mut lo, mut hi) = (within.start, within.end);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match self.first_key(mid) {
-                Some(first) if first <= key => lo = mid + 1,
-                _ => hi = mid,
+            match self.starts_by(mid, key) {
+                true => lo = mid + 1,
+                false => hi = mid,
             }
         }
         lo.checked_sub(1)
+    }
+
+    /// Whether block `b` is there and its first key is `<= key`.
+    fn starts_by(&self, b: usize, key: &[u8]) -> bool {
+        self.first_key(b).is_some_and(|first| first <= key)
     }
 
     /// The first block and the byte range in the dictionary of the blocks that may hold a key
@@ -525,15 +565,47 @@ pub(crate) fn for_each_in_block(block: &[u8], mut visit: impl FnMut(&[u8], DictE
 
 /// The entry for `key` in one block, read from that block's bytes alone.
 pub(crate) fn lookup_in_block(block: &[u8], key: &[u8]) -> Option<DictEntry> {
-    let mut cur = BlockCursor::new(block);
-    while let Some(entry) = cur.next() {
-        match cur.key.as_slice().cmp(key) {
-            Ordering::Less => continue,
-            Ordering::Equal => return Some(entry),
-            Ordering::Greater => return None,
+    AscendingLookup::new(block).lookup(key)
+}
+
+/// Lookups of ascending keys in one block, read once from its start.
+pub(crate) struct AscendingLookup<'a> {
+    cur: BlockCursor<'a>,
+    /// The entry `cur` stands at; `None` past the block's end.
+    entry: Option<DictEntry>,
+    /// The last key asked, as a smaller one would read as absent.
+    #[cfg(debug_assertions)]
+    asked: Vec<u8>,
+}
+
+impl<'a> AscendingLookup<'a> {
+    pub(crate) fn new(block: &'a [u8]) -> Self {
+        let mut cur = BlockCursor::new(block);
+        let entry = cur.next();
+        Self {
+            cur,
+            entry,
+            #[cfg(debug_assertions)]
+            asked: Vec::new(),
         }
     }
-    None
+
+    /// The entry for `key`, which is at or past every key asked before.
+    pub(crate) fn lookup(&mut self, key: &[u8]) -> Option<DictEntry> {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(self.asked.as_slice() <= key, "keys asked out of order");
+            self.asked = key.to_vec();
+        }
+        while let Some(entry) = self.entry {
+            match self.cur.key.as_slice().cmp(key) {
+                Ordering::Less => self.entry = self.cur.next(),
+                Ordering::Equal => return Some(entry),
+                Ordering::Greater => return None,
+            }
+        }
+        None
+    }
 }
 
 /// Sequential decoder over one block's front-coded entries.
@@ -621,6 +693,8 @@ impl TermDictBuilder {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     fn entries(n: u32) -> Vec<(Vec<u8>, DictEntry)> {
@@ -790,6 +864,35 @@ mod tests {
                 .iter_prefix(k)
                 .is_empty()
         );
+    }
+
+    proptest! {
+        /// One pass over ascending keys finds what a lookup of each key alone finds, for keys
+        /// present, repeated, between two terms and past either end.
+        #[test]
+        fn ascending_lookups_match_single_ones(
+            stored in prop::collection::btree_set("[ab]{0,8}", 0..200),
+            mut asked in prop::collection::vec("[abc]{0,8}", 0..100),
+            repeated in prop::collection::vec(any::<prop::sample::Index>(), 0..50),
+        ) {
+            let stored: Vec<String> = stored.into_iter().collect();
+            if !stored.is_empty() {
+                asked.extend(repeated.iter().map(|at| at.get(&stored).clone()));
+            }
+            asked.sort_unstable();
+            let mut w = TermBlockWriter::new(Vec::new());
+            for (i, term) in stored.iter().enumerate() {
+                let value = DictEntry::Inline { doc_id: i as u32, tf: 1 };
+                w.insert_sorted(term.as_bytes(), value).expect("vec sink");
+            }
+            let bytes = w.finish().expect("vec sink");
+            let terms = TermBlocks::open(&bytes).expect("opens");
+            let alone: Vec<_> = asked.iter().map(|key| terms.lookup(key.as_bytes())).collect();
+            for (key, found) in asked.iter().zip(&alone) {
+                prop_assert_eq!(found.is_some(), stored.binary_search(key).is_ok());
+            }
+            prop_assert_eq!(terms.lookup_ascending(asked.iter().map(|key| key.as_bytes())), alone);
+        }
     }
 
     #[test]

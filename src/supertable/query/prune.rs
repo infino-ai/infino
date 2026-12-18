@@ -27,7 +27,7 @@
 //! path.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     num::NonZeroUsize,
     ops::Range,
     ptr,
@@ -53,13 +53,13 @@ use crate::{
             part::PartId,
             sections_budget,
             summaries::SummariesSection,
-            term_index::{TermIndex, TermIndexError},
+            term_index::{TermIndex, TermIndexError, routable},
             unkept_sections,
         },
         query::skip::{
             ColumnTypeGuard, ScalarOp, ScalarPredicate, fts_bloom_skip, fts_prefix_skip,
-            null_check_may_match, null_check_skip, scalar_skip, scalar_value_may_match,
-            scalar_value_set_skip,
+            lowercased_value_set_skip, null_check_may_match, null_check_skip, scalar_skip,
+            scalar_value_may_match, scalar_value_set_skip,
         },
         reader_cache::disk::HeapBudget,
         schema::FieldId,
@@ -87,6 +87,12 @@ pub(crate) enum PruneLeaf {
         column: String,
         values: Vec<ScalarValue>,
     },
+    /// `lower(column) IN (values)` → keep if the exact value table, where the
+    /// superfile has one, holds a value that lowercases to one of them.
+    LowercasedValueSet {
+        column: String,
+        values: HashSet<String>,
+    },
     /// `column IS NULL` (`want_null`) / `IS NOT NULL` → keep via the
     /// per-column null count and all-null check.
     NullCheck { column: String, want_null: bool },
@@ -110,6 +116,33 @@ impl PruneLeaf {
         Some(PruneLeaf::AnyOf(branches))
     }
 
+    /// The superfiles that hold every term of some set in `term_sets`, one set per value. Sets of
+    /// one term each make a single `OR` leaf: one index lookup, not one per value. `None` without
+    /// a set, or when one has no term.
+    pub(crate) fn any_term_set(
+        column: &str,
+        term_sets: BTreeSet<Vec<String>>,
+    ) -> Option<PruneLeaf> {
+        let presence = |terms, mode| PruneLeaf::TermPresence {
+            column: column.to_owned(),
+            terms,
+            mode,
+        };
+        if !term_sets.is_empty() && term_sets.iter().all(|terms| terms.len() == 1) {
+            let terms = term_sets.into_iter().flatten().collect();
+            return Some(presence(terms, BoolMode::Or));
+        }
+        if term_sets.iter().any(Vec::is_empty) {
+            return None;
+        }
+        PruneLeaf::any_of(
+            term_sets
+                .into_iter()
+                .map(|terms| vec![presence(terms, BoolMode::And)])
+                .collect(),
+        )
+    }
+
     /// Whether this leaf, or one of its branches, tests the flag index ([`FLAGS_COLUMN`]).
     pub(crate) fn names_flags(&self) -> bool {
         match self {
@@ -118,6 +151,7 @@ impl PruneLeaf {
             PruneLeaf::Prefix { .. }
             | PruneLeaf::Scalar(_)
             | PruneLeaf::ScalarValueSet { .. }
+            | PruneLeaf::LowercasedValueSet { .. }
             | PruneLeaf::NullCheck { .. } => false,
         }
     }
@@ -129,6 +163,7 @@ impl PruneLeaf {
             PruneLeaf::AnyOf(branches) => branches.iter().flatten().any(Self::reads_term_index),
             PruneLeaf::Scalar(_)
             | PruneLeaf::ScalarValueSet { .. }
+            | PruneLeaf::LowercasedValueSet { .. }
             | PruneLeaf::NullCheck { .. } => false,
         }
     }
@@ -192,6 +227,8 @@ impl PruneLeaf {
                     values,
                 ))
             }
+            // A part carries no value table.
+            PruneLeaf::LowercasedValueSet { .. } => Some(all()),
             PruneLeaf::NullCheck { column, want_null } => {
                 let Some(id) = manifest.field_id(column) else {
                     return Some(all());
@@ -608,6 +645,18 @@ pub(crate) async fn select_superfiles(
     manifest: &ManifestSnapshot,
     leaves: &[PruneLeaf],
 ) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
+    select_superfiles_with(manifest, leaves, Vec::new()).await
+}
+
+/// [`select_superfiles`], with `unrouted` leaves of the same conjunction tested
+/// against the manifest's scalar statistics alone (min/max, value tables, null
+/// counts). Their term and prefix leaves are dropped: without the term index a
+/// long list would probe each file's bloom once per value.
+pub(crate) async fn select_superfiles_with(
+    manifest: &ManifestSnapshot,
+    leaves: &[PruneLeaf],
+    mut unrouted: Vec<PruneLeaf>,
+) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
     // ---- Tier A: part-level prune (only when a hierarchical list
     // exists; otherwise the flat superfile view is the whole table).
     let superfiles = manifest
@@ -622,12 +671,23 @@ pub(crate) async fn select_superfiles(
     // ---- Tier B: per-superfile prune. The statistics it reads are read
     // and decoded off the runtime first, a part at a time; the masks then
     // read them in place.
-    let mut columns: Vec<FieldId> = Vec::new();
-    statistics_columns(leaves, &mut |column| {
-        if let Some(id) = manifest.field_id(column) {
-            columns.push(id);
-        }
+    unrouted.retain(|leaf| {
+        matches!(
+            leaf,
+            PruneLeaf::Scalar(_)
+                | PruneLeaf::ScalarValueSet { .. }
+                | PruneLeaf::LowercasedValueSet { .. }
+                | PruneLeaf::NullCheck { .. }
+        )
     });
+    let mut columns: Vec<FieldId> = Vec::new();
+    for leaves in [leaves, unrouted.as_slice()] {
+        statistics_columns(leaves, &mut |column| {
+            if let Some(id) = manifest.field_id(column) {
+                columns.push(id);
+            }
+        });
+    }
     columns.sort_unstable();
     columns.dedup();
     let term_index = manifest.term_index().await?;
@@ -641,11 +701,16 @@ pub(crate) async fn select_superfiles(
     .await?;
 
     let considered = superfiles.len() as u64;
-    let kept: Vec<Arc<SuperfileEntry>> = superfiles
+    let mut kept: Vec<Arc<SuperfileEntry>> = superfiles
         .into_iter()
         .zip(mask)
         .filter_map(|(entry, keep)| keep.then_some(entry))
         .collect();
+    if !unrouted.is_empty() && !kept.is_empty() {
+        let mask = streamed_keep_mask(manifest, &kept, None, &unrouted, &columns).await?;
+        let mut mask = mask.into_iter();
+        kept.retain(|_| mask.next().unwrap_or(true));
+    }
     // What the summaries and the term index spared this query, separately from
     // what the fan-out then opened. Without both numbers a query that opens the
     // whole table is ambiguous: the prune may have failed, or the term may
@@ -664,9 +729,9 @@ fn statistics_columns<'a>(leaves: &'a [PruneLeaf], found: &mut dyn FnMut(&'a str
     for leaf in leaves {
         match leaf {
             PruneLeaf::Scalar(predicate) => found(&predicate.column),
-            PruneLeaf::ScalarValueSet { column, .. } | PruneLeaf::NullCheck { column, .. } => {
-                found(column)
-            }
+            PruneLeaf::ScalarValueSet { column, .. }
+            | PruneLeaf::LowercasedValueSet { column, .. }
+            | PruneLeaf::NullCheck { column, .. } => found(column),
             PruneLeaf::AnyOf(branches) => {
                 for branch in branches {
                     statistics_columns(branch, found);
@@ -741,6 +806,12 @@ fn keep_mask<'a>(
                         &scalar_value_set_skip(manifest, superfiles, column_id, values),
                     );
                 }
+                PruneLeaf::LowercasedValueSet { column, values } => {
+                    let Some(column_id) = manifest.field_id(column) else {
+                        continue;
+                    };
+                    lowercased_value_set_skip(manifest, superfiles, column_id, values, &mut mask);
+                }
                 PruneLeaf::NullCheck { column, want_null } => {
                     let Some(column_id) = manifest.field_id(column) else {
                         continue;
@@ -758,7 +829,7 @@ fn keep_mask<'a>(
         for leaf in leaves {
             if let PruneLeaf::AnyOf(branches) = leaf {
                 any_of_into(
-                    manifest, superfiles, term_index, routes, branches, &mut mask,
+                    manifest, superfiles, term_index, routes, leaf, branches, &mut mask,
                 )
                 .await?;
             }
@@ -770,16 +841,35 @@ fn keep_mask<'a>(
 /// Narrow `mask` to the superfiles some branch keeps. A branch sees only
 /// the superfiles still in `mask` that no earlier branch kept, so the work
 /// shrinks as branches match, and stops once nothing is left to decide.
+/// An `OR` (`leaf`) the term index answers whole takes one lookup of every
+/// branch's terms; only superfiles the index does not list go branch by branch.
 async fn any_of_into(
     manifest: &ManifestSnapshot,
     superfiles: &[Arc<SuperfileEntry>],
     term_index: Option<&TermIndex>,
     routes: &RouteMemo,
+    leaf: &PruneLeaf,
     branches: &[Vec<PruneLeaf>],
     mask: &mut [bool],
 ) -> Result<(), QueryError> {
     let mut undecided: Vec<usize> = (0..superfiles.len()).filter(|&i| mask[i]).collect();
     let mut kept = vec![false; superfiles.len()];
+    // An `OR` nested in a branch may hold leaves its route leaves out.
+    let only_routed = branches
+        .iter()
+        .flatten()
+        .all(|leaf| !matches!(leaf, PruneLeaf::AnyOf(_)) && routable(leaf, manifest));
+    if only_routed
+        && !undecided.is_empty()
+        && let Some(index) = term_index
+        && let Some(routed) = routes.route(index, leaf, manifest).await?
+    {
+        undecided.retain(|&i| {
+            let id = &superfiles[i].superfile_id;
+            kept[i] = routed.contains(id);
+            !index.is_indexed(id)
+        });
+    }
     for branch in branches {
         if undecided.is_empty() {
             break;
@@ -2185,10 +2275,63 @@ mod tests {
                 .collect(),
             ),
             (
+                "term or term",
+                PruneLeaf::any_of(vec![
+                    vec![term("title", &["parquet"], BoolMode::And)],
+                    vec![term("title", &["rust"], BoolMode::And)],
+                ])
+                .into_iter()
+                .collect(),
+            ),
+            (
                 "term in no superfile",
                 vec![term("title", &["absent"], BoolMode::And)],
             ),
         ]
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_or_of_words_is_routed_once_and_keeps_what_its_branches_keep() {
+        // Branches of one word, of two and of a word no superfile holds, then a superfile the
+        // index does not list, which only its own statistics may drop.
+        let indexed = indexed_table();
+        let manifest = indexed.table.manifest_snapshot();
+        let index = manifest.term_index().await.expect("loads").expect("index");
+        let word = |word: &str| term("title", &[word], BoolMode::And);
+        let branches = vec![
+            vec![word("parquet")],
+            vec![word("rust"), word("bloom")],
+            vec![word("absent")],
+        ];
+        let mut want = HashSet::new();
+        for branch in &branches {
+            want.extend(whole_table_survivors(&manifest, branch).await);
+        }
+        assert!(!want.is_empty() && want.len() < INDEXED_COMMITS);
+        let unlisted = seg_int("n", 0, 1);
+        want.insert(unlisted.superfile_id);
+        let mut superfiles = manifest.get_all_superfiles_loaded().await.expect("entries");
+        superfiles.push(unlisted);
+
+        let any = [PruneLeaf::any_of(branches).expect("an OR")];
+        let before = route_lookups::of(&index);
+        let mask = keep_mask(
+            &manifest,
+            &superfiles,
+            Some(&index),
+            &any,
+            &RouteMemo::default(),
+        )
+        .await
+        .expect("prunes");
+        let kept: HashSet<Uuid> = superfiles
+            .iter()
+            .zip(mask)
+            .filter_map(|(entry, keep)| keep.then_some(entry.superfile_id))
+            .collect();
+        assert_eq!(kept, want);
+        // One lookup for the `OR`, and one for the branch that keeps the unlisted superfile.
+        assert_eq!(route_lookups::of(&index) - before, 2);
     }
 
     /// Every summaries section `manifest`'s superfiles read, once each.

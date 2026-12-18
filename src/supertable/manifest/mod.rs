@@ -2254,7 +2254,10 @@ impl ManifestSnapshot {
         let (Some(reference), Some(loader)) = (self.term_index_ref(), self.loader.as_ref()) else {
             return Ok(None);
         };
-        loader.term_index(reference).await.map(Some)
+        loader
+            .term_index(reference, &self.options.reader_pool)
+            .await
+            .map(Some)
     }
 
     /// This manifest with the term-index root reference replaced, id
@@ -4107,6 +4110,7 @@ impl ManifestPartLoader {
     pub(crate) async fn term_index(
         &self,
         reference: &RoutingRef,
+        pool: &Arc<ThreadPool>,
     ) -> Result<Arc<TermIndex>, TermIndexError> {
         let mut slot = self.term_index.lock().await;
         match slot.as_ref() {
@@ -4126,7 +4130,9 @@ impl ManifestPartLoader {
         .await
         {
             Ok(index) => {
-                let mut index = index.with_tier_chunk_cache(Arc::clone(&self.tier_chunks));
+                let mut index = index
+                    .with_tier_chunk_cache(Arc::clone(&self.tier_chunks))
+                    .with_lookup_pool(Arc::clone(pool));
                 if self.keep == KeepBetweenQueries::Metadata {
                     index = index.without_promotion();
                 }

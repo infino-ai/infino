@@ -44,7 +44,7 @@
 //! without yet committing to a specific early-termination
 //! algorithm.
 
-use std::{cmp::Ordering, slice, sync::Arc};
+use std::{cmp::Ordering, collections::HashSet, slice, sync::Arc};
 
 use arrow_schema::DataType;
 use datafusion::scalar::ScalarValue;
@@ -321,6 +321,39 @@ pub fn scalar_value_set_skip(
             in_bounds && !holds_none(entry, column, exact.as_ref())
         })
         .collect()
+}
+
+/// Drop from `mask` each superfile whose exact value table for `column` holds no value that
+/// lowercases to one of `values`. A superfile without a table stays.
+pub(crate) fn lowercased_value_set_skip(
+    manifest: &ManifestSnapshot,
+    superfiles: &[Arc<SuperfileEntry>],
+    column: FieldId,
+    values: &HashSet<String>,
+    mask: &mut [bool],
+) {
+    let guard = ColumnTypeGuard::new(manifest, column);
+    let mut lowercased = String::new();
+    for (entry, keep) in superfiles.iter().zip(mask).filter(|(_, keep)| **keep) {
+        if guard.absent_from(entry) {
+            *keep = false;
+        } else if !guard.stats_are_stale(entry)
+            && let Some(stats) = entry.scalar_stats.column(column)
+        {
+            let held = stats.any_text_value(|text| {
+                lowercased.clear();
+                match text.is_ascii() {
+                    true => {
+                        lowercased.push_str(text);
+                        lowercased.make_ascii_lowercase();
+                    }
+                    false => lowercased = text.to_lowercase(),
+                }
+                values.contains(&lowercased)
+            });
+            *keep = held != Some(false);
+        }
+    }
 }
 
 /// Keep each superfile whose `column` stats could still satisfy
@@ -1742,6 +1775,33 @@ mod tests {
                 scalar_value_set_skip(&m, &booleans, id(&m, "b"), &[flag(true)]),
                 vec![true]
             );
+        }
+
+        #[test]
+        fn a_lowercased_list_keeps_the_files_whose_values_it_spells() {
+            // Three files hold "Web", "ÉTÉ" and "api"; a fourth has no value table.
+            // This test pins that stored values are compared lowercased, the list as written.
+            let m = manifest();
+            let text = |v: &str| ScalarValue::LargeUtf8(Some(v.to_owned()));
+            let bound = |v: &str| -> ArrayRef { Arc::new(LargeStringArray::from(vec![v])) };
+            let held = |v: &str| file(&m, "s", vec![text(v)], bound(v), bound(v));
+            let files = vec![
+                held("Web"),
+                held("ÉTÉ"),
+                held("api"),
+                file(&m, "s", vec![], bound("a"), bound("z")),
+            ];
+            for (list, want) in [
+                (vec!["web", "api"], [true, false, true, true]),
+                (vec!["été"], [false, true, false, true]),
+                (vec!["Web"], [false, false, false, true]),
+                (vec![], [false, false, false, true]),
+            ] {
+                let list: HashSet<String> = list.into_iter().map(str::to_owned).collect();
+                let mut mask = vec![true; files.len()];
+                lowercased_value_set_skip(&m, &files, id(&m, "s"), &list, &mut mask);
+                assert_eq!(mask, want, "{list:?}");
+            }
         }
 
         #[test]
