@@ -921,7 +921,9 @@ pub struct VectorSettings {
     /// For `ivf_router = centroid_graph` with `global_fine_per_cluster_budget`
     /// on: how many of the pooled candidates, best 1-bit estimate first, are
     /// exact-reranked per query. `0` (default) sizes it from the vector width
-    /// and `k`; a non-zero value is used as is (never under `k`).
+    /// and `k` (about 5,000 at 768 dims and wider, at `k = 10`); a non-zero
+    /// value is used as is (never under `k`). No effect until the pool is
+    /// larger than the shortlist.
     pub global_fine_rerank_shortlist: usize,
     /// For `ivf_router = centroid_graph`: store the graph as a full copy plus
     /// one small change per drain, instead of whole after every drain.

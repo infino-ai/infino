@@ -1580,14 +1580,18 @@ fn graph_rerank_rows_per_cluster(dim: usize, k: usize, fanout: usize) -> usize {
 }
 
 /// Rows the centroid-graph path exact-reranks per query: the per-cluster
-/// pool is cut to this many best 1-bit estimates. Grows with the square of
-/// the width ratio and the square root of `k`, like the per-cluster depth,
-/// and is never under `k`. A non-zero `configured` value is used as is.
+/// pool is cut to this many best 1-bit estimates. Below the reference width
+/// it grows with the square of the width ratio, and it grows with the square
+/// root of `k` above the reference `k`. Wider vectors keep the reference size
+/// rather than shrinking it, because recall above the reference width is not
+/// measured. It is never under `k`. Unlike the per-cluster depth it has no
+/// total cap: at low widths the 1-bit estimate is weak and the cut must stay
+/// deep. A non-zero `configured` value is used as is.
 fn graph_rerank_shortlist(configured: usize, dim: usize, k: usize) -> usize {
     if configured > 0 {
         return configured.max(k);
     }
-    let width = GRAPH_RERANK_REFERENCE_DIM / dim.max(1) as f64;
+    let width = (GRAPH_RERANK_REFERENCE_DIM / dim.max(1) as f64).max(1.0);
     let k_scale = (k.max(GRAPH_RERANK_REFERENCE_K) as f64 / GRAPH_RERANK_REFERENCE_K as f64).sqrt();
     ((GRAPH_RERANK_REFERENCE_SHORTLIST * width * width * k_scale).ceil() as usize).max(k)
 }
@@ -5491,11 +5495,13 @@ impl SupertableReader {
         // one cross-cell shortlist cut, reranked where the winners live.
         if !pooled.is_empty() {
             // Per-cluster budget: every scanned cluster already kept its best rows, so the
-            // pool is cut to a fixed number of best 1-bit estimates that grows with the
-            // width ratio and `k` (`graph_rerank_shortlist`). On 768-d data the final
-            // top-10 sit within the pool's best ~2,000 by estimate whatever the fanout, so
-            // the cut keeps the true neighbours while the exact rerank stops growing with
-            // the fanout.
+            // pool is cut to a fixed number of best 1-bit estimates (`graph_rerank_shortlist`,
+            // 5,000 at 768 dims and k=10). On 768-d data the final top-10 sit within the
+            // pool's best ~2,000 by estimate whatever the fanout, so the cut keeps the true
+            // neighbours, and once the pool is larger than the cut the exact rerank no longer
+            // grows with the fanout. Measured for k up to 100. No per-cell floor (`0` below):
+            // each cluster's own best rows are already in the pool, and the flat global rank
+            // of the true neighbours means a floor would only add rerank work.
             //
             // Per-cell budget: the cut is proportional to the pool (at least ~3%), because
             // that pool's true neighbours sit within its top ~2-3% and a fixed
@@ -9611,7 +9617,9 @@ mod tests {
         /// A configured shortlist size.
         const CONFIGURED: usize = 1_234;
 
-        // Width: x4 per halving.
+        // Width: x4 per halving below the reference; wider keeps the reference size.
+        assert_eq!(graph_rerank_shortlist(0, 1536, 10), SHORTLIST_768);
+        assert_eq!(graph_rerank_shortlist(0, 3072, 10), SHORTLIST_768);
         assert_eq!(graph_rerank_shortlist(0, 768, 10), SHORTLIST_768);
         assert_eq!(graph_rerank_shortlist(0, 384, 10), SHORTLIST_768 * 4);
         assert_eq!(graph_rerank_shortlist(0, 96, 10), SHORTLIST_768 * 64);
