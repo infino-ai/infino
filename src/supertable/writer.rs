@@ -1850,6 +1850,9 @@ impl Supertable {
     /// Refused on a table a merge froze, as far as this handle has seen; a
     /// freeze it has not seen yet refuses the mutation's tombstone stamp.
     fn mutation_writer(&self) -> Result<SupertableWriter, BuildError> {
+        if self.inner().manifest.load().is_frozen() {
+            return Err(BuildError::TableFrozen);
+        }
         self.acquire_writer(SlotKind::Mutation)
     }
 

@@ -691,6 +691,12 @@ impl From<SupertableCommitError> for InfinoError {
         if e.is_permission_denied() {
             return InfinoError::PermissionDenied(msg);
         }
+        if matches!(
+            e,
+            SupertableCommitError::Build(SupertableBuildError::TableFrozen)
+        ) {
+            return InfinoError::Unsupported(msg);
+        }
         match e {
             // Reached by commit paths that surface the typed error directly
             // (the append path converts to `BuildError::TableGone` first).
@@ -725,6 +731,9 @@ impl From<MutationError> for InfinoError {
         }
         if e.is_permission_denied() {
             return InfinoError::PermissionDenied(msg);
+        }
+        if e.is_table_frozen() {
+            return InfinoError::Unsupported(msg);
         }
         match e {
             // Routes over-budget through From<QueryError> when the predicate
@@ -767,10 +776,7 @@ impl From<MutationCommitError> for InfinoError {
         ) {
             return InfinoError::NotFound(e.to_string());
         }
-        if matches!(
-            &e,
-            MutationCommitError::AppendFlush(SupertableBuildError::TableFrozen)
-        ) {
+        if e.is_table_frozen() {
             return InfinoError::Unsupported(e.to_string());
         }
         // A buffer the table's schema refuses at commit (a peer froze a
