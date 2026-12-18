@@ -18331,10 +18331,9 @@ async fn put_new_hedged(
     bytes: Bytes,
 ) -> Result<(), StorageError> {
     hedged(bytes.len() as u64, None, || {
-        storage.put_atomic(uri, bytes.clone())
+        storage.put_content(uri, bytes.clone())
     })
     .await
-    .map(drop)
 }
 
 /// Persist `bytes` under the name `uri_for` derives from their content

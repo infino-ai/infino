@@ -371,14 +371,9 @@ pub async fn write_manifest_part(
     let size_compressed = compressed.len() as u64;
     let size_uncompressed = frame_content_size(&compressed, size_compressed);
 
-    match storage.put_atomic(&uri, Bytes::from(compressed)).await {
-        Ok(_) => {}
-        // Content-addressed: same hash → same bytes. Already
-        // there is benign — another writer wrote the same
-        // content. Treat as success.
-        Err(StorageError::PreconditionFailed { .. }) => {}
-        Err(e) => return Err(e.into()),
-    }
+    // Content-addressed: same hash → same bytes, so an object already
+    // there (another writer wrote the same content) is success.
+    storage.put_content(&uri, Bytes::from(compressed)).await?;
 
     Ok(PartWriteResult {
         part_id: part.part_id,
@@ -417,10 +412,7 @@ pub(crate) async fn write_object_bytes(
     uri: &str,
     bytes: Bytes,
 ) -> Result<(), CommitError> {
-    match storage.put_atomic(uri, bytes).await {
-        Ok(_) | Err(StorageError::PreconditionFailed { .. }) => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    Ok(storage.put_content(uri, bytes).await?)
 }
 
 /// Encode + write a manifest list. Conditional-create

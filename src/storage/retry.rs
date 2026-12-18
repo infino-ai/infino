@@ -350,6 +350,49 @@ where
     }
 }
 
+/// Run a create-only PUT of content-addressed bytes through the app-level
+/// transient budget: `true` when this call created the object, `false`
+/// when one was already there.
+///
+/// The key is derived from the bytes, so an object already under it holds
+/// the same bytes whoever wrote it. A `PreconditionFailed` is therefore
+/// success and needs no HEAD to tell this call's write from a peer's (as
+/// [`create_with_reissue`] must for a minted key), and a re-issue is safe
+/// for the same reason. A transient failure is still settled by a bounded
+/// HEAD before it is re-issued, for the store that refuses a create against
+/// a held key by closing the connection: there the key being held is the
+/// answer.
+///
+/// `create` performs one create-only PUT, `exists` one HEAD answering
+/// whether the key is held. Both are already translated to `StorageError`.
+pub(crate) async fn create_content<C, CFut, H, HFut>(
+    mut create: C,
+    mut exists: H,
+) -> Result<bool, StorageError>
+where
+    C: FnMut() -> CFut,
+    CFut: Future<Output = Result<(), StorageError>>,
+    H: FnMut() -> HFut,
+    HFut: Future<Output = Result<(), StorageError>>,
+{
+    let mut attempt = 0u32;
+    loop {
+        match create().await {
+            Ok(()) => return Ok(true),
+            Err(StorageError::PreconditionFailed { .. }) => return Ok(false),
+            Err(e) if is_retryable(&e) && attempt < MAX_TRANSIENT_RETRIES => {
+                if let Ok(Ok(())) = time::timeout(SETTLE_HEAD_TIMEOUT, exists()).await {
+                    return Ok(false);
+                }
+                warn!(attempt, error = %e, "transient object-store error; re-issuing");
+                time::sleep(backoff(attempt)).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Run a DELETE through the app-level transient budget.
 ///
 /// A delete is idempotent: a re-issue of one that landed meets no object,
