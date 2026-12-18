@@ -3109,4 +3109,69 @@ mod tests {
         assert!(many.rest.capacity() >= 5);
         assert_eq!(&many.into_bytes()[..], b"abcde");
     }
+
+    /// Create [`BYTES`] at `path` as a content-addressed write, counting the
+    /// creates and HEADs; with `drops_on_held_key` the store refuses a create
+    /// against a held key by dropping the connection.
+    async fn create_content_at(
+        store: &InMemory,
+        path: &ObjPath,
+        drops_on_held_key: bool,
+        puts: &Cell<u32>,
+        heads: &Cell<u32>,
+    ) -> Result<bool, StorageError> {
+        create_content(
+            || {
+                puts.set(puts.get() + 1);
+                async move {
+                    if drops_on_held_key && store.head(path).await.is_ok() {
+                        return Err(transient());
+                    }
+                    store
+                        .put_opts(path, PutPayload::from_static(BYTES), PutMode::Create.into())
+                        .await
+                        .map(drop)
+                        .map_err(translate)
+                }
+            },
+            || {
+                heads.set(heads.get() + 1);
+                async move { store.head(path).await.map(drop).map_err(translate) }
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_content_addressed_create_takes_a_held_key_without_a_head() {
+        let store = InMemory::new();
+        let path = ObjPath::from(CREATE_URI);
+        let (puts, heads) = (Cell::new(0), Cell::new(0));
+        let created = create_content_at(&store, &path, false, &puts, &heads).await;
+        assert!(created.expect("free key"), "a free key is created");
+        let again = create_content_at(&store, &path, false, &puts, &heads).await;
+        assert!(
+            !again.expect("held key"),
+            "a held key is success, not a create"
+        );
+        assert_eq!((puts.get(), heads.get()), (2, 0), "one PUT each, no HEAD");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_content_addressed_create_dropped_on_a_held_key_is_settled_by_one_head() {
+        let store = InMemory::new();
+        let path = ObjPath::from(CREATE_URI);
+        store
+            .put(&path, PutPayload::from_static(BYTES))
+            .await
+            .expect("seed");
+        let (puts, heads) = (Cell::new(0), Cell::new(0));
+        let created = create_content_at(&store, &path, true, &puts, &heads).await;
+        assert!(!created.expect("held key"), "the held key answers");
+        assert_eq!(
+            (puts.get(), heads.get()),
+            (1, 1),
+            "no re-issue once the HEAD answers"
+        );
+    }
 }

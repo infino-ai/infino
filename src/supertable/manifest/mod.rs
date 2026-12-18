@@ -11321,6 +11321,21 @@ mod tests {
         );
     }
 
+    /// A user part with no vector summaries encodes the same bytes in both
+    /// wire forms, so its routing sibling is the part's own object: the
+    /// commit PUTs it once, not twice under one key.
+    #[tokio::test]
+    async fn a_part_whose_sibling_is_its_own_bytes_is_written_once() {
+        let (entry, encoded_part) =
+            rebuild_part_and_entry(vec![], vec![make_new_entry(10)], None, false).expect("rebuild");
+        let routing = entry.routing.expect("sibling stamped");
+        assert_eq!(routing.uri, entry.uri, "no vector summaries: one encoding");
+        let keys: Vec<String> = encoded_part.objects().into_iter().map(|(k, _)| k).collect();
+        let distinct: HashSet<&String> = keys.iter().collect();
+        assert_eq!(distinct.len(), keys.len(), "each object PUT once: {keys:?}");
+        assert!(keys.contains(&entry.uri));
+    }
+
     /// [`rebuild_part_and_entry`] stamps the routing sibling on USER
     /// manifests: the entry's ref addresses exactly the sibling bytes
     /// returned for the commit PUT. Hidden (VectorCell) manifests write
