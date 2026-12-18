@@ -1,5 +1,6 @@
 name: Profiling wheel
 on:
+  workflow_dispatch:
   push:
     branches: [prof/symbols-wheel]
 jobs:
