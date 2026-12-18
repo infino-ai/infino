@@ -869,7 +869,7 @@ mod tests {
             Vec::new(),
             Some(storage),
             Some(Manifest {
-                frozen: false,
+                merge_freeze: None,
                 tombstone_seqs: Default::default(),
                 superseded_cells: Default::default(),
                 split_checks: Default::default(),
@@ -1028,7 +1028,7 @@ mod tests {
             Vec::new(),
             Some(storage),
             Some(Manifest {
-                frozen: false,
+                merge_freeze: None,
                 tombstone_seqs: Default::default(),
                 superseded_cells: Default::default(),
                 split_checks: Default::default(),
@@ -1201,7 +1201,7 @@ mod tests {
             Vec::new(),
             Some(storage),
             Some(Manifest {
-                frozen: false,
+                merge_freeze: None,
                 tombstone_seqs: Default::default(),
                 superseded_cells: Default::default(),
                 split_checks: Default::default(),
