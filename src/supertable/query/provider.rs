@@ -5076,16 +5076,27 @@ fn exact_limit_rows(
 /// [`exact_filter`] under `manifest`: its columns' analysis, and which are
 /// flags the flag index answers. The one place the query path decides it,
 /// so the pushdown, the scan and the prune always decide alike.
+///
+/// The flag index answers a flag only when every superfile holds it. A file
+/// without it would have each of its live rows fetched and checked against
+/// the flags' columns, which on a wide table is slower than the scan reading
+/// the columns it filters on: on such a table the flag stays a row filter,
+/// as on a table without the index.
 fn exact_filter_on(
     manifest: &ManifestSnapshot,
     filter: &Expr,
     fts_cols: &HashSet<&str>,
 ) -> Option<ExactFilter> {
+    let indexed = std::cell::OnceCell::new();
     exact_filter(
         filter,
         fts_cols,
         &|col| manifest.try_fts_tokenizer_for(col),
-        &|col| manifest.flag_id(col),
+        &|col| {
+            manifest
+                .flag_id(col)
+                .filter(|_| *indexed.get_or_init(|| manifest.flag_index_in_every_superfile()))
+        },
     )
 }
 

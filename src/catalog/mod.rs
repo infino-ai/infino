@@ -10814,7 +10814,8 @@ mod tests {
 
     /// A reindex finds the files written without the flag index, derives it for them from
     /// their rows, and leaves the text index as it was: the filters read the same rows before
-    /// and after, and a second run finds nothing to do.
+    /// and after, and a second run finds nothing to do. Before it, the file without the index
+    /// leaves a flag a row filter, read from its column; after it, the index answers the flag.
     #[test]
     fn reindex_derives_the_flag_index_a_file_lacks() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10855,6 +10856,12 @@ mod tests {
             FlagExpr::Or(Box::new(FlagExpr::Bare(1)), Box::new(FlagExpr::IsFalse(2))),
         ];
         check_flag_exprs(&conn, &rows, &exprs, "before the reindex");
+        let bare = format!("SELECT title FROM flagprop WHERE {}", FLAG_NAMES[0]);
+        let plan = plan_of(&conn, &bare);
+        assert!(
+            plan.contains("Filter: "),
+            "a file without the flag index leaves the flag a row filter:\n{plan}"
+        );
         let report = table.reindex(&ReindexOptions::default()).expect("reindex");
         assert_eq!(
             report.rewritten, 1,
@@ -10865,6 +10872,11 @@ mod tests {
             "the reindex derives the flag index"
         );
         check_flag_exprs(&conn, &rows, &exprs, "after the reindex");
+        let plan = plan_of(&conn, &bare);
+        assert!(
+            !plan.contains("Filter: "),
+            "with the flag index in every file, it answers the flag whole:\n{plan}"
+        );
         let again = table.reindex(&ReindexOptions::default()).expect("reindex");
         assert_eq!(again.rewritten, 0, "nothing is left to repair");
     }
