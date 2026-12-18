@@ -1259,6 +1259,56 @@ mod tests {
         ));
     }
 
+    /// A vector read error with the cell and the superfile it came from in
+    /// front is classified as it is without them, and its message names both:
+    /// a failed fetch, a part that does not parse, a codec misuse, a budget
+    /// refusal and refused credentials alike.
+    #[test]
+    fn a_vector_read_error_keeps_its_class_under_its_context() {
+        let cases: Vec<(VectorError, fn(&QueryError) -> bool)> = vec![
+            (
+                VectorError::LazySource(LazyByteSourceError::Storage(
+                    StorageError::PermissionDenied { uri: "u".into() },
+                )),
+                |e| matches!(e, QueryError::PermissionDenied(_)),
+            ),
+            (
+                VectorError::LazySource(LazyByteSourceError::ShortRead {
+                    start: 0,
+                    requested: 8,
+                    got: 4,
+                }),
+                |e| matches!(e, QueryError::Parquet(_)),
+            ),
+            (
+                VectorError::Read(ReadError::ChecksumMismatch {
+                    section: "vec/subsection",
+                    column: String::new(),
+                }),
+                |e| matches!(e, QueryError::Parquet(_)),
+            ),
+            (
+                VectorError::Read(ReadError::WrongCodecPath("fp32 only".into())),
+                |e| matches!(e, QueryError::Internal(_)),
+            ),
+            (VectorError::OverBudget("gate".into()), |e| {
+                matches!(e, QueryError::OverBudget(_))
+            }),
+        ];
+        for (error, is_its_class) in cases {
+            let rendered = error.to_string();
+            let error = QueryError::from(error.within("cell 7").within("superfile f"));
+            assert!(is_its_class(&error), "{rendered}: classified as {error:?}");
+            if !matches!(error, QueryError::OverBudget(_)) {
+                let message = error.to_string();
+                assert!(
+                    message.contains("superfile f: cell 7: "),
+                    "names where: {message}"
+                );
+            }
+        }
+    }
+
     /// A superfile read carries its storage error inside an `io::Error`, whose
     /// `source()` skips the error it wraps. Refused credentials must still be
     /// found there, and a budget refusal and the caller's own FTS mistake kept

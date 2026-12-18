@@ -3825,8 +3825,9 @@ mod tests {
         let stream_blob = b.finish().expect("finish streaming");
         let stream_reader =
             VectorReader::open(Bytes::from(stream_blob), &json).expect("open streaming");
-        let mut stream_rows =
-            block_on(stream_reader.materialized_index_rows_async("v")).expect("streaming rows");
+        let mut stream_rows = block_on(stream_reader.materialized_index_rows_async("v"))
+            .expect("streaming rows")
+            .expect("index column present");
         // Streaming subsection has no inline region.
         assert!(
             stream_rows.iter().all(|r| r.stable_id == 0),
@@ -3850,8 +3851,9 @@ mod tests {
             VectorReader::open(Bytes::from(mat_blob), &json).expect("open materialized");
         assert_eq!(mat_reader.n_docs(), n as u64);
 
-        let mat_rows =
-            block_on(mat_reader.materialized_index_rows_async("v")).expect("materialized rows");
+        let mat_rows = block_on(mat_reader.materialized_index_rows_async("v"))
+            .expect("materialized rows")
+            .expect("index column present");
         assert_eq!(mat_rows.len(), n);
         for r in &mat_rows {
             assert_eq!(
@@ -3905,7 +3907,9 @@ mod tests {
             }
             let stream = b.finish().expect("finish streaming");
             let r = VectorReader::open(Bytes::from(stream), &json).expect("open streaming");
-            let mut rows = block_on(r.materialized_index_rows_async("v")).expect("rows");
+            let mut rows = block_on(r.materialized_index_rows_async("v"))
+                .expect("rows")
+                .expect("index column present");
             for row in &mut rows {
                 row.stable_id = id_base + row.local_doc_id as i128;
                 row.encoded.stable_id = row.stable_id;
@@ -3939,7 +3943,9 @@ mod tests {
         let merged_blob = wb.finish().expect("finish merged");
         let reader_m = VectorReader::open(Bytes::from(merged_blob), &json).expect("open merged");
 
-        let rows = block_on(reader_m.materialized_index_rows_async("v")).expect("merged rows");
+        let rows = block_on(reader_m.materialized_index_rows_async("v"))
+            .expect("merged rows")
+            .expect("index column present");
         assert_eq!(rows.len(), na + nb);
         for r in &rows {
             // A occupies merged locals 0..na (id 5000+local); B occupies
@@ -4975,8 +4981,9 @@ mod tests {
                 .vector_columns_config()
                 .all(|column| column.rerank_codec == RerankCodec::Sq8FixedResidual)
         );
-        let mut rebuilt =
-            block_on(reader.materialized_index_rows_async("emb")).expect("materialize fixed rows");
+        let mut rebuilt = block_on(reader.materialized_index_rows_async("emb"))
+            .expect("materialize fixed rows")
+            .expect("index column present");
         rebuilt.sort_by_key(|row| row.stable_id);
         let mut expected = source_rows;
         expected.sort_by_key(|row| row.stable_id);
@@ -5290,7 +5297,8 @@ mod tests {
         let all = reader
             .materialized_index_rows_async("emb")
             .await
-            .expect("all cells");
+            .expect("all cells")
+            .expect("index column present");
         assert_eq!(all.len(), 5);
         // File-local ids: cell 7 → 0..2, cell 15 → 3..4.
         let locals: Vec<u32> = all.iter().map(|r| r.local_doc_id).collect();

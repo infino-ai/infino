@@ -185,7 +185,7 @@ use crate::{
     supertable::{
         CommitError as SupertableCommitError, ManifestLoadError,
         build::{fanout_shards, fanout_shards_metered, fanout_within_memory},
-        error::{BuildError, ManifestError},
+        error::{BuildError, ManifestError, QueryError},
         handle::{
             GLOBAL_VECTOR_KMEANS_ITERS, GLOBAL_VECTOR_KMEANS_SEED, Supertable, SupertableInner,
             hidden_vector_cell_count, user_vector_cell_count,
@@ -1153,6 +1153,7 @@ async fn materialized_ivf_rows_in_doc_order(
     let mut rows = vec_reader
         .materialized_index_rows_async(column)
         .await
+        .map_err(ReadError::from)?
         .ok_or_else(|| {
             BuildError::Store(format!(
                 "IVF maintenance: column '{column}' missing Sq8Residual index"
@@ -8338,11 +8339,7 @@ async fn materialized_user_rows_for_drain(
         let cells = vec_reader
             .materialized_cells_rows_async(None)
             .await
-            .ok_or_else(|| {
-                BuildError::Store(format!(
-                    "drain materialize: multi-cell column '{column}' missing Sq8Residual index"
-                ))
-            })?;
+            .map_err(ReadError::from)?;
         // One physical row per `_id`: boundary stubs share the primary's
         // stable_id, so `or_insert` keeps the first posting seen.
         let mut by_id: HashMap<i128, MaterializedIvfRow> = HashMap::new();
@@ -9198,6 +9195,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                                     bitmap.as_deref(),
                                 )
                                 .await
+                                .map_err(|error| in_superfile(error, entry.superfile_id))
                             }
                         },
                     ))
@@ -10262,8 +10260,9 @@ async fn load_materialized_rows_from_ivf_superfile(
         .ok_or_else(|| BuildError::Store("IVF cell superfile missing vector index".into()))?;
 
     if vec_reader.is_multi_cell() {
-        let groups =
-            group_multicell_rows(vec_reader, column, only_cells, bitmap.as_deref()).await?;
+        let groups = group_multicell_rows(vec_reader, only_cells, bitmap.as_deref())
+            .await
+            .map_err(|error| in_superfile(error, entry.superfile_id))?;
         return Ok(groups.into_iter().flat_map(|(_, rows)| rows).collect());
     }
 
@@ -10272,7 +10271,21 @@ async fn load_materialized_rows_from_ivf_superfile(
     let stable_ids = stable_ids_by_local_for_routing(&manifest, entry, &reader, &None)
         .await
         .map_err(|e| BuildError::Store(e.to_string()))?;
-    materialized_ivf_rows_in_doc_order(vec_reader, column, &stable_ids, bitmap.as_deref()).await
+    materialized_ivf_rows_in_doc_order(vec_reader, column, &stable_ids, bitmap.as_deref())
+        .await
+        .map_err(|error| in_superfile(error, entry.superfile_id))
+}
+
+/// `error`, saying which superfile it came from: a failed row read names the file to look at.
+/// Covers both classes a read error reaches the build as (see `From<ReadError> for
+/// BuildError`), and keeps the class, so the public mapping reads it the same way.
+fn in_superfile(error: BuildError, superfile_id: Uuid) -> BuildError {
+    let within = |message: String| format!("superfile {superfile_id}: {message}");
+    match error {
+        BuildError::Store(message) => BuildError::Store(within(message)),
+        BuildError::Unsupported(message) => BuildError::Unsupported(within(message)),
+        other => other,
+    }
 }
 
 /// Open a maintenance reader for `entry` plus its tombstone bitmap (if a
@@ -10311,18 +10324,13 @@ async fn open_ivf_reader_with_tombstones(
 /// multi-cell (callers check).
 async fn group_multicell_rows(
     vec_reader: &VectorReader,
-    column: &str,
     only_cells: Option<&[u32]>,
     tombstones: Option<&roaring::RoaringBitmap>,
 ) -> Result<Vec<(u32, Vec<MaterializedIvfRow>)>, BuildError> {
     let cells = vec_reader
         .materialized_cells_rows_async(only_cells)
         .await
-        .ok_or_else(|| {
-            BuildError::Store(format!(
-                "IVF maintenance: multi-cell column '{column}' missing Sq8Residual index"
-            ))
-        })?;
+        .map_err(ReadError::from)?;
     // File-local doc bases follow cell-directory order (same as parquet).
     let mut file_doc_base_by_cell: HashMap<u32, u32> = HashMap::new();
     let mut running = 0u32;
@@ -15568,11 +15576,45 @@ pub(in crate::supertable) async fn publish_resident_index(
     }
 }
 
+/// Run a resident index build, and once more if a read under it failed.
+///
+/// A drain publishes no index when its build fails, and queries serve ivf until a later drain
+/// builds one, so a read that fails once (a storage error past the provider's own retries, a
+/// short range) would otherwise cost the table its index for a whole drain interval. A second
+/// attempt reads every file again. Only a failed read is retried: an error the engine raises
+/// against its own invariants (a short row count, a codec misuse), a budget refusal, refused
+/// credentials or a format this engine does not read fail the same way on every attempt.
+async fn assemble_retrying_a_failed_read<F, Fut>(
+    what: &str,
+    assemble: F,
+) -> Result<IndexOutcome<Vec<u8>>, QueryError>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<IndexOutcome<Vec<u8>>, QueryError>>,
+{
+    match assemble().await {
+        Err(error) if is_failed_read(&error) => {
+            warn!("{what}: a read failed ({error}); building once more");
+            assemble().await
+        }
+        outcome => outcome,
+    }
+}
+
+/// Whether `error` is a superfile read that failed: the classes a storage error or bytes that
+/// came back wrong reach a query as (see `From<ReadError> for QueryError`). Bytes that do not
+/// parse land in the same class, since the read error is a message by then; retrying one costs
+/// a build and fails again.
+fn is_failed_read(error: &QueryError) -> bool {
+    matches!(error, QueryError::Store(_) | QueryError::Parquet(_))
+}
+
 /// Build and publish the persisted `hnsw` graph blob for a settled
 /// generation, returning its manifest ref (`None` when nothing is
-/// persisted). Best-effort: any read/build/publish problem logs and
-/// returns `None` so the drain stamp is never blocked and the query falls
-/// back to the lazy build or scan path.
+/// persisted). Best-effort: a full build whose read fails is run once more
+/// ([`assemble_retrying_a_failed_read`]); any read/build/publish problem left
+/// logs and returns `None` so the drain stamp is never blocked and the query
+/// falls back to the lazy build or scan path.
 ///
 /// When the prior generation already persisted a graph and this settle only
 /// **appended** rows, the delta is inserted into a copy of that graph
@@ -15624,21 +15666,22 @@ async fn build_flat_index_ref(
         .max()
         .unwrap_or(0);
     let t0 = std::time::Instant::now();
-    let data_bundle =
-        match crate::supertable::query::vector::assemble_flat_sections(manifest, &column, &None)
-            .await
-        {
-            // A decline carries its reason; `or_warn` is the single place that
-            // reports one, so no path can fall back quietly by forgetting to.
-            Ok(outcome) => match outcome.or_warn("flat build") {
-                Some(bundle) => bundle,
-                None => return None,
-            },
-            Err(error) => {
-                tracing::warn!("flat build: assemble failed: {error}");
-                return None;
-            }
-        };
+    let data_bundle = match assemble_retrying_a_failed_read("flat build", || {
+        crate::supertable::query::vector::assemble_flat_sections(manifest, &column, &None)
+    })
+    .await
+    {
+        // A decline carries its reason; `or_warn` is the single place that
+        // reports one, so no path can fall back quietly by forgetting to.
+        Ok(outcome) => match outcome.or_warn("flat build") {
+            Some(bundle) => bundle,
+            None => return None,
+        },
+        Err(error) => {
+            tracing::warn!("flat build: assemble failed: {error}");
+            return None;
+        }
+    };
     tracing::debug!(
         data_bundle_mib = data_bundle.len() / (1024 * 1024),
         wall_s = t0.elapsed().as_secs_f64(),
@@ -15746,21 +15789,22 @@ async fn build_hnsw_graph_ref(
     }
 
     // Full rebuild.
-    let data_bundle =
-        match crate::supertable::query::vector::assemble_hnsw_sections(manifest, &column, &None)
-            .await
-        {
-            // A decline carries its reason; `or_warn` is the single place that
-            // reports one, so no path can fall back quietly by forgetting to.
-            Ok(outcome) => match outcome.or_warn("hnsw build") {
-                Some(bundle) => bundle,
-                None => return None,
-            },
-            Err(error) => {
-                tracing::warn!("hnsw build: assemble failed: {error}");
-                return None;
-            }
-        };
+    let data_bundle = match assemble_retrying_a_failed_read("hnsw build", || {
+        crate::supertable::query::vector::assemble_hnsw_sections(manifest, &column, &None)
+    })
+    .await
+    {
+        // A decline carries its reason; `or_warn` is the single place that
+        // reports one, so no path can fall back quietly by forgetting to.
+        Ok(outcome) => match outcome.or_warn("hnsw build") {
+            Some(bundle) => bundle,
+            None => return None,
+        },
+        Err(error) => {
+            tracing::warn!("hnsw build: assemble failed: {error}");
+            return None;
+        }
+    };
     tracing::debug!(
         total_docs,
         data_bundle_mib = data_bundle.len() / (1024 * 1024),
@@ -18535,18 +18579,30 @@ mod tests {
             BytesLazyByteSource, LazyByteSource, LazyByteSourceError, PrefetchedSource,
             builder::{FtsConfig, VectorConfig},
             fts::reader::{Bm25SearchOptions, BoolMode},
-            vector::{cell_posting, distance::Metric, rerank_codec::RerankCodec},
+            vector::{
+                cell_posting,
+                distance::Metric,
+                reader::{
+                    OpenOptions as VectorOpenOptions, VectorReader,
+                    tests::{FlakyLazyByteSource, build_small_superfile},
+                },
+                rerank_codec::RerankCodec,
+            },
         },
         supertable::{
             SupertableOptions,
+            error::QueryError,
             gc::superseded::reclaim,
-            handle::{Supertable, probe_open_before_registering},
+            handle::{Supertable, SupertableReader, probe_open_before_registering},
             manifest::{
                 CellVectorSummary, ClusterCentroids, SUPERFILE_DATA_DIR, SUPERFILE_KEY_SUFFIX,
                 VectorSummary,
                 commit::{MANIFEST_DIR, POINTER_PATH, manifest_uri},
             },
-            query::vector::assemble_hnsw_incremental,
+            query::vector::{
+                assemble_flat_sections, assemble_hnsw_incremental, assemble_hnsw_sections,
+                collect_hnsw_plane,
+            },
             reader_cache::{
                 config::DiskCacheConfig,
                 disk::{DiskCacheStore, give_back_temp_file_charge},
@@ -18909,6 +18965,339 @@ mod tests {
         assert!(
             nearest(&prior, 1) < 0.05,
             "full-build graph must serve a batch-1 row"
+        );
+    }
+
+    /// Rows in each drained file of the failed-read test: their vectors run past the tail a lazy
+    /// open fetches with the footer, so the index build reads them from storage.
+    const FAULTED_BUILD_ROWS: usize = 4096;
+
+    /// A read that fails while a resident index is built fails the build with
+    /// the storage error, so the drain publishes no index and queries serve
+    /// ivf, instead of an index that leaves the unread file's rows out while
+    /// claiming the whole table. Covers the graph's full build, the flat
+    /// build, and the graph's incremental extend over a second drain. The
+    /// drain's build runs once more after a failed read, so a read that fails
+    /// once still publishes the index, and one that keeps failing does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_read_during_a_resident_index_build_fails_the_build() {
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(local);
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        // Opened lazily, so an index build reads each file's rows from storage, not from bytes
+        // loaded when the file opened or kept when it was written.
+        let options = || {
+            options_title_emb_sq16(FLAT_DRAIN_DIM)
+                .with_storage(Arc::clone(&storage))
+                .with_drain_batch_superfiles(1)
+                .with_eager_load_threshold(0)
+        };
+        let table = Supertable::create(options()).expect("create");
+        table
+            .append(&build_distinct_vector_batch(FAULTED_BUILD_ROWS, FLAT_DRAIN_DIM, 1).0)
+            .expect("append batch 1");
+        // Drains what the table holds, then reopens it cold and reads the drained files back.
+        let drain_and_reopen = |table: Supertable| {
+            let options = &options;
+            async move {
+                let (hidden, _epoch) = current_drain_epoch(&table).await;
+                drain_user_superfiles_to_hidden_cells(
+                    Arc::clone(table.inner()),
+                    Arc::clone(hidden.inner()),
+                )
+                .await
+                .expect("drain");
+                drop((hidden, table));
+                let table = Supertable::open(options()).expect("reopen");
+                let (hidden, _epoch) = current_drain_epoch(&table).await;
+                let reader = hidden.reader().expect("hidden reader");
+                (table, reader)
+            }
+        };
+        // Opens every drained file, then fails the next `times` range reads of
+        // `victim`: the open is done, so only the index's row read meets the fault.
+        let fail_rows_of = |reader: &SupertableReader, victim: Uuid, times: usize| {
+            let faults = Arc::clone(&faults);
+            let manifest = reader.manifest().clone();
+            async move {
+                let mut victim_path = None;
+                for entry in manifest.get_all_superfiles() {
+                    if entry.superfile_id == victim {
+                        victim_path = Some(entry.storage_path());
+                    }
+                    open_reader(
+                        &manifest.options.store,
+                        manifest.options.disk_cache.as_ref(),
+                        manifest.options.storage.as_ref(),
+                        entry,
+                        ReadIntent::Stream,
+                    )
+                    .await
+                    .expect("open drained file");
+                }
+                faults.clear();
+                let victim_path = victim_path.expect("the victim is a drained file");
+                faults.fail(FaultOp::GetRange, &victim_path, times);
+            }
+        };
+        // `fired_before` is the fault count taken just before the build: the count only grows,
+        // so a fault that fired for an earlier build cannot stand in for this one's.
+        let names_the_fault = |error: QueryError, fired_before: usize, build: &str| {
+            assert!(
+                faults.fired() > fired_before,
+                "{build}: the injected read never ran"
+            );
+            let error = error.to_string();
+            assert!(
+                error.contains("materialize rows"),
+                "{build}: the error names the read that failed: {error}"
+            );
+            assert!(
+                !error.contains("missing"),
+                "{build}: a failed read is not a missing index: {error}"
+            );
+        };
+
+        let (table, first) = drain_and_reopen(table).await;
+        let victim = first.manifest().get_all_superfiles()[0].superfile_id;
+        fail_rows_of(&first, victim, usize::MAX).await;
+        let fired_before = faults.fired();
+        let error = assemble_hnsw_sections(first.manifest(), "emb", &None)
+            .await
+            .err()
+            .expect("a graph is built past a failed read");
+        names_the_fault(error, fired_before, "graph");
+        let fired_before = faults.fired();
+        assert!(
+            build_hnsw_graph_ref(storage.as_ref(), first.manifest())
+                .await
+                .is_none(),
+            "a graph whose build failed is published"
+        );
+        assert!(
+            faults.fired() >= fired_before + 2,
+            "the drain's graph build runs once more after a failed read"
+        );
+        fail_rows_of(&first, victim, usize::MAX).await;
+        let fired_before = faults.fired();
+        let error = assemble_flat_sections(first.manifest(), "emb", &None)
+            .await
+            .err()
+            .expect("a flat index is built past a failed read");
+        names_the_fault(error, fired_before, "flat");
+        // A table past the probe cap gathers its full plane separately; the same read fails it.
+        fail_rows_of(&first, victim, usize::MAX).await;
+        let fired_before = faults.fired();
+        let error = collect_hnsw_plane(
+            first.manifest(),
+            "emb",
+            FLAT_DRAIN_DIM,
+            None,
+            Metric::Cosine,
+        )
+        .await
+        .err()
+        .expect("a full plane is gathered past a failed read");
+        names_the_fault(error, fired_before, "plane");
+
+        // A read that fails once: the second attempt reads it, and the index publishes.
+        fail_rows_of(&first, victim, 1).await;
+        let fired_before = faults.fired();
+        assert!(
+            build_flat_index_ref(storage.as_ref(), first.manifest())
+                .await
+                .is_some(),
+            "a flat build whose read failed once publishes no index"
+        );
+        assert_eq!(
+            faults.fired(),
+            fired_before + 1,
+            "flat: the one-time fault fired"
+        );
+        fail_rows_of(&first, victim, 1).await;
+        let fired_before = faults.fired();
+        let graph_ref = build_hnsw_graph_ref(storage.as_ref(), first.manifest())
+            .await
+            .expect("a graph build whose read failed once publishes no index");
+        assert_eq!(
+            faults.fired(),
+            fired_before + 1,
+            "graph: the one-time fault fired"
+        );
+        faults.clear();
+        let sections = slow_vector_state::hydrate_resident_index(
+            storage.as_ref(),
+            &graph_ref,
+            slow_vector_state::WalkPlaneRequest::AsStored,
+        )
+        .await
+        .expect("fetch built graph");
+        let Some(slow_vector_state::ResidentIndexKind::Graph(prior)) = sections.data else {
+            panic!("a data graph after the full build");
+        };
+
+        table
+            .append(&build_distinct_vector_batch(FAULTED_BUILD_ROWS, FLAT_DRAIN_DIM, 2).0)
+            .expect("append batch 2");
+        let (_table, second) = drain_and_reopen(table).await;
+        let added = second
+            .manifest()
+            .get_all_superfiles()
+            .iter()
+            .map(|e| e.superfile_id)
+            .find(|&id| id != victim)
+            .expect("the second drain adds a file");
+        fail_rows_of(&second, added, usize::MAX).await;
+        let fired_before = faults.fired();
+        let error = assemble_hnsw_incremental(
+            second.manifest(),
+            "emb",
+            &None,
+            prior,
+            sections.high_water_id,
+        )
+        .await
+        .err()
+        .expect("a graph is extended past a failed read");
+        names_the_fault(error, fired_before, "extend");
+    }
+
+    /// Vectors in each append of the failed-row-read test, and appends: each drain writes a
+    /// file that packs many cells.
+    const FAILED_ROW_READ_ROWS: usize = 2048;
+    const FAILED_ROW_READ_APPENDS: u64 = 3;
+    const FAILED_ROW_READ_DIM: usize = 32;
+
+    /// Cell maintenance whose read of a file's rows fails says so: the error names the file, the
+    /// cell and the storage error, never a missing index, which an optimize used to report for
+    /// the same failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_row_read_in_cell_maintenance_names_the_file_and_the_cell() {
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(local);
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let options = || {
+            SupertableOptions::new(
+                schema_id_title_emb(FAILED_ROW_READ_DIM),
+                vec![],
+                vec![VectorConfig {
+                    column: "emb".into(),
+                    dim: FAILED_ROW_READ_DIM,
+                    rot_seed: 7,
+                    metric: Metric::Cosine,
+                    rerank_codec: RerankCodec::Sq8Residual,
+                    provided_centroids: None,
+                }],
+            )
+            .expect("valid options")
+            .with_writer_pool(writer_pool_with(1))
+            .with_storage(Arc::clone(&storage))
+            .with_drain_batch_superfiles(1)
+        };
+        {
+            let table = Supertable::create(options()).expect("create");
+            for seed in 0..FAILED_ROW_READ_APPENDS {
+                let (batch, _) = build_distinct_vector_batch(
+                    FAILED_ROW_READ_ROWS,
+                    FAILED_ROW_READ_DIM,
+                    seed + 1,
+                );
+                table.append(&batch).expect("append");
+                let (hidden, _) = current_drain_epoch(&table).await;
+                drain_user_superfiles_to_hidden_cells(
+                    Arc::clone(table.inner()),
+                    Arc::clone(hidden.inner()),
+                )
+                .await
+                .expect("drain");
+            }
+        }
+        // Reopened cold, so the rows are read from storage, not from bytes the writer kept.
+        let table = Supertable::open(options()).expect("reopen");
+        let (hidden, _) = current_drain_epoch(&table).await;
+        let manifest = hidden.reader().expect("hidden reader").manifest().clone();
+        let entry = manifest
+            .get_all_superfiles()
+            .iter()
+            .find(|entry| entry.vector_summary.values().any(|s| s.cells.len() > 1))
+            .cloned()
+            .expect("a multi-cell file");
+        let now = time::Instant::now();
+        // Opened first, so the fault meets the row read and not the open.
+        open_ivf_reader_with_tombstones(hidden.inner(), &entry, now)
+            .await
+            .expect("open");
+        faults.fail(FaultOp::GetRange, &entry.storage_path(), usize::MAX);
+
+        let error =
+            load_materialized_rows_from_ivf_superfile(hidden.inner(), &entry, "emb", now, None)
+                .await
+                .expect_err("the rows of a file whose read fails");
+        assert!(faults.fired() > 0, "the injected read never ran");
+        let error = error.to_string();
+        for names in [
+            entry.superfile_id.to_string().as_str(),
+            "cell ",
+            "materialize rows",
+            "injected fault",
+        ] {
+            assert!(error.contains(names), "names {names:?}: {error}");
+        }
+        assert!(
+            !error.contains("missing"),
+            "a failed read is not a missing index: {error}"
+        );
+
+        faults.clear();
+        let rows =
+            load_materialized_rows_from_ivf_superfile(hidden.inner(), &entry, "emb", now, None)
+                .await
+                .expect("the rows once reads succeed");
+        assert!(!rows.is_empty());
+    }
+
+    /// A failed read of a single-cell file's rows names the read, never a missing index: rows
+    /// read in document order are the path that used to report the failure as missing.
+    #[tokio::test]
+    async fn a_failed_row_read_in_document_order_is_not_a_missing_index() {
+        const DIM: usize = 32;
+        const N_CENT: usize = 4;
+        const N_DOCS: u32 = 64;
+        let (blob, json, _) = build_small_superfile(
+            DIM,
+            N_CENT,
+            N_DOCS,
+            RerankCodec::Sq8Residual,
+            Metric::Cosine,
+        );
+        let source = Arc::new(FlakyLazyByteSource::new(blob));
+        let reader = VectorReader::open_lazy(
+            Arc::clone(&source) as Arc<dyn LazyByteSource>,
+            &json,
+            VectorOpenOptions::for_object_store(),
+        )
+        .await
+        .expect("lazy open");
+        assert!(!reader.is_multi_cell(), "the fixture is a single-cell file");
+        let stable_ids = vec![0i128; N_DOCS as usize];
+        // Opened first, so the fault meets the row read and not the open.
+        source.fail_from_now();
+
+        let error = materialized_ivf_rows_in_doc_order(&reader, "v", &stable_ids, None)
+            .await
+            .expect_err("the rows of a file whose read fails")
+            .to_string();
+        assert!(
+            error.contains("materialize rows"),
+            "names the read: {error}"
+        );
+        assert!(
+            !error.contains("missing"),
+            "a failed read is not a missing index: {error}"
         );
     }
 
