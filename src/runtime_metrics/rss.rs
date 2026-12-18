@@ -22,7 +22,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tracing::debug;
@@ -46,9 +46,11 @@ pub fn hold_purges() -> MutexGuard<'static, ()> {
 /// heap. A no-op on any other allocator.
 ///
 /// One caller at a time: mimalloc skips a purge while another runs, so without the lock the
-/// second caller would return with nothing given back.
-pub fn purge_allocator() {
+/// second caller would return with nothing given back. Returns how long its own purge took, without
+/// the wait for another's.
+pub fn purge_allocator() -> Duration {
     let _purging = PURGING.lock().unwrap_or_else(PoisonError::into_inner);
+    let started = Instant::now();
     #[cfg(all(not(miri), feature = "mimalloc"))]
     {
         // SAFETY: `mi_collect` is documented safe to call from any thread
@@ -70,6 +72,7 @@ pub fn purge_allocator() {
         // and only releases memory no allocation holds.
         unsafe { malloc_trim(0) };
     }
+    started.elapsed()
 }
 
 const DEFAULT_INTERVAL: Duration = Duration::from_millis(50);
