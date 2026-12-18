@@ -179,7 +179,7 @@ const SPLIT_SELF_TUNE_K_STEP: f64 = 1.5;
 /// Cap on how far the self-tuning split may raise `k` above the cap-minimum
 /// `⌈rows/cap⌉`. Bounds the extra children (and the retry cost) when even a fine
 /// split can't reach the fidelity target (near-degenerate / one-giant-blob).
-const SPLIT_SELF_TUNE_K_MAX_FACTOR: usize = 4;
+pub(crate) const SPLIT_SELF_TUNE_K_MAX_FACTOR: usize = 4;
 /// Primary cell assignment plus the row's replica-candidate cells.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BoundaryAssignment {

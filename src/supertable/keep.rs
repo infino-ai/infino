@@ -242,6 +242,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Metadata("which files' id sidecars failed their checks"),
     ),
     c("SupertableOptions", "row_group_size", NotACache),
+    c("SupertableOptions", "streams_cell_splits", NotACache),
     c(
         "SupertableOptions",
         "user_centroid_cache",

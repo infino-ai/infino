@@ -662,6 +662,11 @@ pub struct SupertableOptions {
     /// with a few thousand rows.
     #[cfg(test)]
     pub(crate) row_group_size: Option<usize>,
+    /// Split every cell of a bulk repack streamed (`stream_split_cell`),
+    /// as one whose whole split the memory budget refuses is, so a test
+    /// reaches that path with a few rows.
+    #[cfg(test)]
+    pub(crate) streams_cell_splits: Arc<std::sync::atomic::AtomicBool>,
     /// Single-slot cache for the user table's fp32 fine centroids, hydrated
     /// once per manifest generation from the FULL manifest parts on the
     /// first stripped-summary rescore (consumers open with routing parts,
@@ -1036,6 +1041,8 @@ impl SupertableOptions {
             damaged_id_sidecars: Arc::new(Mutex::new(HashSet::new())),
             #[cfg(test)]
             row_group_size: None,
+            #[cfg(test)]
+            streams_cell_splits: Arc::default(),
             user_centroid_cache: Arc::new(TokioMutex::new(None)),
             prepopulate_cache_on_commit: true,
             partition_strategy: None,
