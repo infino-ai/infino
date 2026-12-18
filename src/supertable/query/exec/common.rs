@@ -452,7 +452,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                 (anon, limit) = passing(limit) => {
                     let excess = anon - limit;
                     let tolerance = tolerance(limit);
-                    if running.0.is_outweighed(excess) {
+                    if running.0.is_outweighed(excess, tolerance) {
                         if excess < tolerance {
                             continue;
                         }
@@ -472,7 +472,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                     };
                     // A larger statement may have grown meanwhile, and be the one to stop.
                     if let Some(anon) = over
-                        && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit))
+                        && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit, tolerance))
                     {
                         return Err(over_process_limit(anon, limit));
                     }
@@ -5690,8 +5690,8 @@ mod tests {
             releases: AtomicUsize::new(0),
         });
         crate::memory::register_kept(&cache);
-        let anon = status_anon_rss_bytes().expect("the process reads its memory");
-        let limit = anon / 2;
+        // The process stays over this whatever the tests beside this one free.
+        let limit = 1;
         let statement = StatementMemory::start();
         let task_ctx = shared_io_runtime().block_on(
             Arc::clone(&statement).scope(async { metered(Arc::new(TaskContext::default())) }),
