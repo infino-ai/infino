@@ -82,6 +82,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableInner", "manifest", Holds("ManifestSnapshot")),
     c("SupertableInner", "statistics_loading", NotACache),
     c("SupertableInner", "recalibrations_refused", NotACache),
+    c("SupertableInner", "recalibration_owed", NotACache),
     c("SupertableInner", "writer_slot", NotACache),
     c("SupertableInner", "append_queue", NotACache),
     c("SupertableInner", "compaction_outstanding", NotACache),

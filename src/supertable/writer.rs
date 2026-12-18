@@ -293,7 +293,7 @@ const HASH_SET_WORST_SLOTS_PER_ENTRY: usize = 2;
 /// Share of the connection budget, in percent, probe-law recalibration may
 /// hold. The pass is maintenance; the rest stays for the queries running
 /// beside it.
-pub(in crate::supertable) const RECALIBRATION_BUDGET_SHARE_PERCENT: usize = 50;
+const RECALIBRATION_BUDGET_SHARE_PERCENT: usize = 50;
 
 /// Packed-shard count for the update append phase: every cell an update's
 /// replacement rows land in packs into ONE superfile, so the WAL's single
@@ -12309,11 +12309,89 @@ fn streamed_split_room(live: u64, start_k: usize) -> u64 {
     live.div_ceil(u64::try_from(start_k.max(1)).unwrap_or(u64::MAX))
 }
 
-/// Most spill files a streamed split keeps open at once: each child's spill
-/// holds two (rows and quantizers) for the whole routing pass. Well under
-/// the common 1,024 open-file limit, so the split leaves room for the files
-/// and sockets the rest of the process holds.
+/// Most spill files a streamed split keeps open at once, whatever the
+/// process's open-file limit: each child's spill holds two (rows and
+/// quantizers) for the whole routing pass.
 const STREAMED_SPLIT_MAX_OPEN_FILES: usize = 256;
+
+/// The open-file limit assumed where the process's own cannot be read: the
+/// macOS default, the lowest common one.
+const ASSUMED_SOFT_OPEN_FILES: usize = 256;
+
+/// Share of the process's soft open-file limit, as a divisor, a streamed
+/// split's spills may hold: the rest is for the superfiles, sockets and
+/// spills the rest of the process has open.
+const STREAMED_SPLIT_OPEN_FILES_SHARE_DIVISOR: usize = 2;
+
+/// The `Max open files` line of `/proc/self/limits`.
+const PROC_LIMITS_OPEN_FILES: &str = "Max open files";
+
+/// The process's soft open-file limit, read from `/proc/self/limits` where
+/// there is one (`None` elsewhere, or when it is unlimited).
+fn soft_open_file_limit() -> Option<usize> {
+    let limits = fs::read_to_string("/proc/self/limits").ok()?;
+    limits
+        .lines()
+        .find_map(|line| line.strip_prefix(PROC_LIMITS_OPEN_FILES))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|soft| soft.parse().ok())
+}
+
+/// Most spill files a streamed split may hold open: half the process's soft
+/// open-file limit (an assumed low one where it cannot be read), at most
+/// [`STREAMED_SPLIT_MAX_OPEN_FILES`].
+fn streamed_split_open_files(options: &SupertableOptions) -> usize {
+    #[cfg(test)]
+    {
+        let set = options
+            .streamed_split_max_open_files
+            .load(Ordering::Relaxed);
+        if set > 0 {
+            return set;
+        }
+    }
+    #[cfg(not(test))]
+    let _ = options;
+    (soft_open_file_limit().unwrap_or(ASSUMED_SOFT_OPEN_FILES)
+        / STREAMED_SPLIT_OPEN_FILES_SHARE_DIVISOR)
+        .min(STREAMED_SPLIT_MAX_OPEN_FILES)
+}
+
+/// The child count a streamed split of `live` rows starts its plan from: the
+/// cap-derived count, at most `max_children` (the children whose spills may
+/// be open at once). Children of a clamped split may stay over the cap, and
+/// split again on a later optimize. `None` when not even two children fit.
+fn streamed_split_start_children(live: u64, max_children: usize) -> Option<usize> {
+    if max_children < 2 {
+        return None;
+    }
+    Some(
+        usize::try_from(live.div_ceil(opann::cell_split_doc_cap().max(1)))
+            .unwrap_or(usize::MAX)
+            .max(2)
+            .min(max_children),
+    )
+}
+
+/// Plan a streamed split's children from `sample`: the k-way planner from
+/// `start_k`, raising the count for route fidelity; a plan past
+/// `max_children` is planned again at exactly `max_children`.
+fn plan_streamed_children(
+    sample: &[MaterializedIvfRow],
+    clusters: &ClusterCentroids,
+    cell: u32,
+    metric: Metric,
+    start_k: usize,
+    max_children: usize,
+) -> Vec<f32> {
+    let refs: Vec<&EncodedCellRow> = sample.iter().map(|row| &row.encoded).collect();
+    let centroids = opann::plan_sq8_split_kway(&refs, clusters, cell, metric, start_k, true).0;
+    let dim = clusters.dim as usize;
+    if dim == 0 || centroids.len() / dim <= max_children {
+        return centroids;
+    }
+    opann::plan_sq8_split_kway(&refs, clusters, cell, metric, max_children, false).0
+}
 
 /// Spill files a streamed split's child holds open while it is routed.
 const STREAMED_SPLIT_FILES_PER_CHILD: usize = 2;
@@ -12640,6 +12718,17 @@ async fn stream_split_cell(
         );
         return Ok(StreamedSplitOutcome::LeftWhole);
     }
+    let max_open_files = streamed_split_open_files(&inner.options);
+    let max_children = max_open_files / STREAMED_SPLIT_FILES_PER_CHILD;
+    let Some(k) = streamed_split_start_children(live, max_children) else {
+        warn!(
+            cell,
+            max_open_files,
+            "streamed cell split: not even two children can have their spills open at once; the \
+             cell stays whole this optimize"
+        );
+        return Ok(StreamedSplitOutcome::Deferred);
+    };
 
     // Pass 1: a reservoir sample of the live rows, sampled on the pool.
     let mut sample = StreamedSample::new(cell);
@@ -12659,13 +12748,9 @@ async fn stream_split_cell(
         )));
     }
     let sample = sample.rows;
-    let k = usize::try_from(live.div_ceil(opann::cell_split_doc_cap().max(1)))
-        .unwrap_or(usize::MAX)
-        .max(2);
     let plan_clusters = clusters.clone();
     let centroids = run_on_pool(Some(pool), "streamed cell split plan", move || {
-        let refs: Vec<&EncodedCellRow> = sample.iter().map(|row| &row.encoded).collect();
-        opann::plan_sq8_split_kway(&refs, &plan_clusters, cell, metric, k, true).0
+        plan_streamed_children(&sample, &plan_clusters, cell, metric, k, max_children)
     })
     .await
     .map_err(|e| BuildError::Store(e.to_string()))?;
@@ -12679,27 +12764,6 @@ async fn stream_split_cell(
         return Ok(StreamedSplitOutcome::LeftWhole);
     }
     let children = centroids.len() / dim;
-    #[cfg(test)]
-    let max_open_files = match inner
-        .options
-        .streamed_split_max_open_files
-        .load(Ordering::Relaxed)
-    {
-        0 => STREAMED_SPLIT_MAX_OPEN_FILES,
-        set => set,
-    };
-    #[cfg(not(test))]
-    let max_open_files = STREAMED_SPLIT_MAX_OPEN_FILES;
-    if children.saturating_mul(STREAMED_SPLIT_FILES_PER_CHILD) > max_open_files {
-        warn!(
-            cell,
-            children,
-            max_open_files,
-            "streamed cell split: the plan has more children than can have their spills open at \
-             once; the cell stays whole this optimize"
-        );
-        return Ok(StreamedSplitOutcome::Deferred);
-    }
     let (next_clusters, mut ids) =
         opann::insert_split_centroids_batch(clusters, &[(cell, centroids.as_slice(), children)]);
     let child_ids = ids
@@ -14188,20 +14252,23 @@ pub(in crate::supertable) async fn split_overflow_cells(
     Ok(())
 }
 
-/// The cells the recalibration passes decode together, and the bytes the
-/// pass holds at once with that many: the most rows any chunk of
-/// `chunk_cells` consecutive cells of one superfile holds, at `row_bytes`
-/// each, or `whole_peak` (one superfile opened whole), whichever is larger.
-/// The chunk is `max_cells` wide when that fits `room`, and narrower when
-/// not; `None` when not even one cell at a time fits. With no `room` (a
-/// measure-only budget) the chunk is `max_cells` wide.
-fn recalibration_chunk_cells(
+/// The cells the recalibration passes decode together, and what `reserve`
+/// granted for the bytes the pass holds at once with that many: the most
+/// rows any chunk of `chunk_cells` consecutive cells of one superfile holds,
+/// at `row_bytes` each, or `whole_peak` (one superfile opened whole),
+/// whichever is larger. Widths from `max_cells` down are offered to
+/// `reserve` in turn, skipping any whose bytes pass `share` (the most the
+/// pass may hold) or equal a width already refused; `None` when no width,
+/// down to one cell at a time, is granted. With no `share` (a measure-only
+/// budget) every width may be offered.
+fn recalibration_chunk_cells<R>(
     cells_by_superfile: &[&[(u32, u32)]],
     max_cells: usize,
     row_bytes: u64,
     whole_peak: u64,
-    room: Option<u64>,
-) -> Option<(usize, u64)> {
+    share: Option<u64>,
+    mut reserve: impl FnMut(u64) -> Option<R>,
+) -> Option<(usize, R)> {
     let held = |chunk_cells: usize| {
         cells_by_superfile
             .iter()
@@ -14215,14 +14282,18 @@ fn recalibration_chunk_cells(
             .saturating_mul(row_bytes)
             .max(whole_peak)
     };
-    let max_cells = max_cells.max(1);
-    let Some(room) = room else {
-        return Some((max_cells, held(max_cells)));
-    };
-    (1..=max_cells)
-        .rev()
-        .map(|chunk_cells| (chunk_cells, held(chunk_cells)))
-        .find(|&(_, bytes)| bytes <= room)
+    let mut refused: Option<u64> = None;
+    for chunk_cells in (1..=max_cells.max(1)).rev() {
+        let bytes = held(chunk_cells);
+        if share.is_some_and(|share| bytes > share) || refused == Some(bytes) {
+            continue;
+        }
+        match reserve(bytes) {
+            Some(granted) => return Some((chunk_cells, granted)),
+            None => refused = Some(bytes),
+        }
+    }
+    None
 }
 
 /// Warn that the budget refused probe-law recalibration even one cell at a
@@ -14234,6 +14305,7 @@ fn refuse_recalibration(
     whole_peak: u64,
 ) {
     inner.recalibrations_refused.fetch_add(1, Ordering::Relaxed);
+    inner.recalibration_owed.store(true, Ordering::Relaxed);
     warn!(
         largest_cell_rows,
         largest_cell_mb = u64::from(largest_cell_rows).saturating_mul(row_bytes) / MIB as u64,
@@ -14408,25 +14480,31 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
         .flat_map(|(_, cells)| cells.iter().map(|&(_, n)| n))
         .max()
         .unwrap_or(0);
-    let Some((chunk_cells, estimated_bytes)) = recalibration_chunk_cells(
+    // A chunk is sized to the pass's share of the whole limit, which caches
+    // can be asked to give back: when even one cell does not fit that share
+    // the refusal is certain and no cache is asked. Otherwise each width, from
+    // the widest down, is reserved as the budget usually is (asking caches
+    // for memory back when needed) until one is granted.
+    let share = budget
+        .share_of_limit(RECALIBRATION_BUDGET_SHARE_PERCENT)
+        .map(|share| u64::try_from(share).unwrap_or(u64::MAX));
+    let Some((chunk_cells, _reservation)) = recalibration_chunk_cells(
         &cells_by_superfile,
         pool.current_num_threads().max(1),
         row_bytes,
         whole_peak,
-        budget
-            .share_room(RECALIBRATION_BUDGET_SHARE_PERCENT)
-            .map(|room| u64::try_from(room).unwrap_or(u64::MAX)),
+        share,
+        |bytes| {
+            budget
+                .try_reserve(usize::try_from(bytes).unwrap_or(usize::MAX))
+                .ok()
+        },
     ) else {
         refuse_recalibration(inner, largest_cell, row_bytes, whole_peak);
         return Ok(false);
     };
-    let Some(_reservation) = budget.try_reserve_within_share(
-        usize::try_from(estimated_bytes).unwrap_or(usize::MAX),
-        RECALIBRATION_BUDGET_SHARE_PERCENT,
-    ) else {
-        refuse_recalibration(inner, largest_cell, row_bytes, whole_peak);
-        return Ok(false);
-    };
+    // The pass runs: a recalibration an earlier refusal left owed is now done.
+    inner.recalibration_owed.store(false, Ordering::Relaxed);
 
     // Evidence basis for the width stamp below: the exact superfile set
     // this scan measures. A drain that commits between the scan and the
@@ -21053,15 +21131,10 @@ mod tests {
         faithful as f64 / rows.len() as f64
     }
 
-    /// The streamed split's second pass ([`StreamedRoute`]) on a skewed cell,
-    /// against the planner's own capacitated assignment (what the whole
-    /// split lands). With each child's room set from the planner's starting
-    /// child count ([`streamed_split_room`]) the streamed route keeps as many
-    /// rows on their nearest child as the whole split. With the room set
-    /// from the raised child count instead, a large group overflows its
-    /// child and many of its rows land off their nearest one.
-    #[test]
-    fn streamed_route_keeps_rows_on_their_nearest_child() {
+    /// A cell of [`SKEWED_CELL_ROWS`] rows of [`SKEWED_CELL_DIM`], in groups
+    /// of the given shares (percent) around random centres, interleaved as
+    /// rows arrive in a real cell.
+    fn grouped_cell_rows(percents: &[usize]) -> Vec<EncodedCellRow> {
         use rand::{SeedableRng, rngs::StdRng};
         use rand_distr::{Distribution, Normal};
 
@@ -21071,7 +21144,7 @@ mod tests {
         let noise = Normal::new(0.0f32, SKEWED_GROUP_SIGMA).expect("noise normal");
         let mut ids = Vec::new();
         let mut vectors = Vec::new();
-        for percent in SKEWED_GROUP_PERCENTS {
+        for &percent in percents {
             let centre: Vec<f32> = (0..dim).map(|_| unit.sample(&mut rng)).collect();
             for _ in 0..SKEWED_CELL_ROWS * percent / 100 {
                 ids.push(ids.len() as u32);
@@ -21083,12 +21156,77 @@ mod tests {
             cell_posting::encode_blob(Metric::L2Sq, dim, &ids, &vectors, RerankCodec::Sq8Residual)
                 .expect("encode");
         let stable_ids: Vec<i128> = (0..n).map(|i| i as i128).collect();
-        let mut rows =
+        let rows =
             cell_posting::load_encoded_rows_from_blob(&blob, &stable_ids, None).expect("load");
-        // Interleave the groups, as rows arrive in a real cell.
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|&i| (i * SKEWED_INTERLEAVE_STRIDE) % n);
-        rows = order.iter().map(|&i| rows[i].clone()).collect();
+        order.iter().map(|&i| rows[i].clone()).collect()
+    }
+
+    /// A streamed split starts from the cap-derived child count, clamped to
+    /// the children whose spills may be open at once, and is not run at all
+    /// when not even two fit; a plan the self-tune raises past the clamp is
+    /// planned again at the clamp.
+    #[test]
+    fn a_streamed_split_plans_no_more_children_than_files_allow() {
+        /// Children room for in the clamp checks.
+        const MAX_CHILDREN: usize = 4;
+        let cap = opann::cell_split_doc_cap();
+        assert_eq!(
+            streamed_split_start_children(10, 1),
+            None,
+            "two children at least"
+        );
+        assert_eq!(streamed_split_start_children(10, MAX_CHILDREN), Some(2));
+        assert_eq!(
+            streamed_split_start_children(3 * cap, MAX_CHILDREN),
+            Some(3)
+        );
+        assert_eq!(
+            streamed_split_start_children(100 * cap, MAX_CHILDREN),
+            Some(MAX_CHILDREN),
+            "a cell that starts past the clamp starts at it"
+        );
+
+        let rows: Vec<MaterializedIvfRow> = grouped_cell_rows(&SKEWED_GROUP_PERCENTS)
+            .into_iter()
+            .map(|encoded| MaterializedIvfRow {
+                local_doc_id: encoded.stable_id as u32,
+                stable_id: encoded.stable_id,
+                cluster: 0,
+                rabitq_code: vec![0u8; SKEWED_CELL_DIM.div_ceil(u8::BITS as usize)],
+                encoded,
+            })
+            .collect();
+        let grid = ClusterCentroids::from_fp32(
+            1,
+            SKEWED_CELL_DIM as u32,
+            &[0.0f32; SKEWED_CELL_DIM],
+            vec![rows.len() as u32],
+        );
+        let children = |max_children| {
+            plan_streamed_children(&rows, &grid, 0, Metric::L2Sq, 2, max_children).len()
+                / SKEWED_CELL_DIM
+        };
+        assert!(
+            children(usize::MAX) > 2,
+            "the skew raises the plan past two children"
+        );
+        assert_eq!(children(2), 2, "a raised plan is clamped");
+    }
+
+    /// The streamed split's second pass ([`StreamedRoute`]) on a skewed cell,
+    /// against the planner's own capacitated assignment (what the whole
+    /// split lands). With each child's room set from the planner's starting
+    /// child count ([`streamed_split_room`]) the streamed route keeps as many
+    /// rows on their nearest child as the whole split. With the room set
+    /// from the raised child count instead, a large group overflows its
+    /// child and many of its rows land off their nearest one.
+    #[test]
+    fn streamed_route_keeps_rows_on_their_nearest_child() {
+        let dim = SKEWED_CELL_DIM;
+        let rows = grouped_cell_rows(&SKEWED_GROUP_PERCENTS);
+        let n = rows.len();
 
         let grid = ClusterCentroids::from_fp32(1, dim as u32, &vec![0.0f32; dim], vec![n as u32]);
         let refs: Vec<&EncodedCellRow> = rows.iter().collect();
@@ -21337,44 +21475,59 @@ mod tests {
     }
 
     /// Recalibration decodes as many cells at once as the pool is wide when
-    /// that fits the room, fewer when not, and refuses only when one cell at
-    /// a time does not fit; a superfile opened whole sets a floor.
+    /// the budget grants that, fewer when not, and refuses only when one cell
+    /// at a time is not granted; widths past the share are never asked for,
+    /// nor a width as large as one already refused; a superfile opened whole
+    /// sets a floor.
     #[test]
-    fn recalibration_chunk_narrows_to_the_room() {
+    fn recalibration_chunk_narrows_to_what_the_budget_grants() {
         let first: &[(u32, u32)] = &[(0, 100), (1, 300), (2, 200), (3, 50)];
         let second: &[(u32, u32)] = &[(4, 250)];
         let cells = [first, second];
         // Widths 4, 3, 2, 1 hold at most 650, 600, 400, 300 rows at once.
+        let chunk = |row_bytes, whole_peak, share, room: u64| {
+            let mut asked = Vec::new();
+            let chunk =
+                recalibration_chunk_cells(&cells, 4, row_bytes, whole_peak, share, |bytes| {
+                    asked.push(bytes);
+                    (bytes <= room).then_some(bytes)
+                });
+            (chunk, asked)
+        };
+        assert_eq!(chunk(1, 0, None, u64::MAX), (Some((4, 650)), vec![650]));
         assert_eq!(
-            recalibration_chunk_cells(&cells, 4, 1, 0, None),
-            Some((4, 650)),
-            "a measure-only budget takes the pool's width"
+            chunk(1, 0, None, 599),
+            (Some((2, 400)), vec![650, 600, 400]),
+            "narrows until a width is granted"
         );
         assert_eq!(
-            recalibration_chunk_cells(&cells, 4, 1, 0, Some(650)),
-            Some((4, 650))
+            chunk(1, 0, None, 399),
+            (Some((1, 300)), vec![650, 600, 400, 300])
         );
         assert_eq!(
-            recalibration_chunk_cells(&cells, 4, 1, 0, Some(599)),
-            Some((2, 400))
-        );
-        assert_eq!(
-            recalibration_chunk_cells(&cells, 4, 1, 0, Some(399)),
-            Some((1, 300))
-        );
-        assert_eq!(
-            recalibration_chunk_cells(&cells, 4, 1, 0, Some(299)),
+            chunk(1, 0, None, 299).0,
             None,
-            "the largest cell alone does not fit"
+            "the largest cell alone is not granted"
         );
         assert_eq!(
-            recalibration_chunk_cells(&cells, 4, 2, 1_000, Some(1_000)),
-            Some((2, 1_000)),
+            chunk(1, 0, Some(450), u64::MAX),
+            (Some((2, 400)), vec![400]),
+            "widths past the share are not asked for"
+        );
+        assert_eq!(
+            chunk(1, 0, Some(299), u64::MAX),
+            (None, Vec::new()),
+            "a certain refusal asks for nothing"
+        );
+        assert_eq!(
+            chunk(2, 1_000, None, 1_000),
+            (Some((2, 1_000)), vec![1_300, 1_200, 1_000]),
             "a superfile opened whole is held whatever the chunk"
         );
         assert_eq!(
-            recalibration_chunk_cells(&cells, 4, 1, 1_001, Some(1_000)),
-            None
+            chunk(1, 1_000, None, 999),
+            (None, vec![1_000]),
+            "a width as large as one refused is not asked for again"
         );
     }
 

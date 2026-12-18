@@ -421,6 +421,12 @@ pub(super) struct SupertableInner {
     /// stamped laws stayed. Counted so a test or a caller can tell a refused
     /// pass from one that found nothing to change.
     pub(super) recalibrations_refused: AtomicU64,
+    /// A probe-law recalibration was refused since the laws were last
+    /// measured, so the next optimize runs one even when nothing else asks
+    /// for it (a refused pass after a split would otherwise leave the laws on
+    /// the coarser grid until the table grew). Held in memory only: a
+    /// restart forgets it, and then the usual triggers decide.
+    pub(super) recalibration_owed: AtomicBool,
     /// What opening one superfile for a ranked query costs on this table,
     /// in nanoseconds of query wall time: a running average over the
     /// ceiling-ordered fan-outs, each contributing its wall divided by
@@ -2830,6 +2836,7 @@ async fn build_handle(
         append_queue: AppendQueue::default(),
         compaction_outstanding: AtomicBool::new(false),
         recalibrations_refused: AtomicU64::new(0),
+        recalibration_owed: AtomicBool::new(false),
         open_cost_ns: AtomicU64::new(0),
         tier_entry_cost_ns: AtomicU64::new(0),
         tier_policy: crate::supertable::query::tier::TierPolicy::new(),
@@ -8332,6 +8339,13 @@ mod tests {
             panic!("hidden index must be VectorCell");
         };
         planted.width_for_k = [STALE_WIDTH; 4];
+        // As if the laws were just measured over every row, so growth does
+        // not ask for a recalibration.
+        planted.last_recal_rows = hidden
+            .reader()
+            .expect("hidden reader")
+            .manifest()
+            .n_docs_total();
         let list_metadata = CommitListMetadata {
             partition_strategy: Some(PartitionStrategy::VectorCell {
                 column,
@@ -8410,6 +8424,48 @@ mod tests {
             "the measured width replaces the stale one, got {:?}",
             width_law(&hidden)
         );
+    }
+
+    /// A recalibration the budget refused is owed: the next optimize runs one
+    /// even when nothing else asks for it, and stamps; while none is owed and
+    /// nothing changed, an optimize leaves the laws alone.
+    #[test]
+    fn a_refused_recalibration_reruns_on_the_next_optimize() {
+        use crate::supertable::writer::recalibrate_probe_laws;
+
+        /// Rows of the one cell.
+        const N: usize = 48;
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let budget = ConnectionMemoryBudget::with_limit(HIDDEN_TEST_BUDGET);
+        let (st, hidden) = drained_axis_table(storage, Arc::clone(&budget), &[vec![0; N]]);
+        plant_stale_width_law(&hidden);
+
+        st.optimize(&OptimizeOptions::default()).expect("optimize");
+        assert_eq!(
+            width_law(&hidden),
+            [STALE_WIDTH; 4],
+            "with nothing changed and nothing owed, the laws stay"
+        );
+
+        let held = budget
+            .try_reserve(budget.remaining().expect("a bounded budget") - HIDDEN_TEST_LEFT_FREE)
+            .expect("hold all but a few bytes");
+        let stamped = hidden
+            .block_on_query(recalibrate_probe_laws(hidden.inner()))
+            .expect("a refused recalibration is not an error");
+        drop(held);
+        assert!(!stamped, "refused");
+        assert_eq!(width_law(&hidden), [STALE_WIDTH; 4]);
+
+        st.optimize(&OptimizeOptions::default()).expect("optimize");
+        assert!(
+            width_law(&hidden)[0] < STALE_WIDTH,
+            "the owed recalibration ran and stamped, got {:?}",
+            width_law(&hidden)
+        );
+        assert_eq!(hidden.recalibrations_refused(), 1);
     }
 
     /// Dimension of the hidden-index split and recalibration tests' vectors.
@@ -8598,8 +8654,9 @@ mod tests {
         }
     }
 
-    /// A streamed split whose children would hold more spill files open than
-    /// it may is not run: the cell is left whole and deferred, not an error.
+    /// A streamed split for which not even two children can have their spill
+    /// files open is not run, and reads nothing: the cell is left whole and
+    /// deferred, not an error.
     #[test]
     fn a_streamed_split_with_too_many_children_for_its_files_is_deferred() {
         use crate::supertable::writer::split_repack_bulk;
@@ -8756,8 +8813,7 @@ mod tests {
     #[test]
     fn recalibration_narrows_its_chunk_to_the_budget() {
         use crate::supertable::writer::{
-            RECALIBRATION_BUDGET_SHARE_PERCENT, maint_pool, materialized_row_bytes,
-            recalibrate_probe_laws,
+            maint_pool, materialized_row_bytes, recalibrate_probe_laws,
         };
 
         /// Axes the rows point along: one cell each.
@@ -8789,9 +8845,7 @@ mod tests {
         let row_bytes = materialized_row_bytes(HIDDEN_TEST_DIM, RerankCodec::Sq8Residual);
         let largest = cells.iter().map(|&(_, n)| n).max().expect("cells");
         let one_cell = usize::try_from(largest * row_bytes).expect("small");
-        let room = budget
-            .share_room(RECALIBRATION_BUDGET_SHARE_PERCENT)
-            .expect("a bounded budget");
+        let room = budget.remaining().expect("a bounded budget");
         let held = budget
             .try_reserve(room - one_cell)
             .expect("leave room for one cell");
