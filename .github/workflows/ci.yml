@@ -289,10 +289,13 @@ jobs:
           cache-directories: |
             target/infino-bench/rustfs
       - run: make test-no-graph-${{ matrix.part }}
-      # Same features as the lib tests, so it reuses their build.
+      # Same features as the lib tests, so it reuses their build. On the
+      # half whose lib tests finish sooner.
       - name: RustFS storage wire + smoke tests
-        if: matrix.part == 1
-        run: cargo test --features test-helpers --test supertable 'storage::rustfs_s3_wire::|storage::smoke_rustfs::' -- --test-threads=1
+        if: matrix.part == 2
+        # Two filters: libtest matches each as a plain substring and runs
+        # a test that matches either.
+        run: cargo test --features test-helpers --test supertable -- 'storage::rustfs_s3_wire::' 'storage::smoke_rustfs::' --test-threads=1
 
   # Aggregate gate carrying the check name branch protection requires.
   # `if: always()` so it reports a real failure — a skipped required
