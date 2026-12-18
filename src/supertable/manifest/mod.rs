@@ -743,6 +743,18 @@ impl ManifestSnapshot {
             .then_some(field.id)
     }
 
+    /// Whether every superfile holds the flag index ([`FLAGS_COLUMN`]), as
+    /// its text summaries record. A file written before the index existed,
+    /// or before the table had a boolean column, holds its flags only in
+    /// their columns: until a rewrite derives the index for it, a flag
+    /// filter is read from the columns by the scan, as it is on a table
+    /// without the index.
+    pub(crate) fn flag_index_in_every_superfile(&self) -> bool {
+        self.get_all_superfiles()
+            .iter()
+            .all(|entry| entry.fts_summary.contains_key(&FieldId::FLAGS))
+    }
+
     /// Whether this table's superfiles keep the flag index
     /// ([`FLAGS_COLUMN`]; see [`keeps_flag_index`]).
     pub(crate) fn keeps_flag_index(&self) -> bool {
