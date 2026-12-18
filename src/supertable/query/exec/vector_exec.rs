@@ -65,9 +65,10 @@ use crate::{
         query::{
             candidate::CandidatePlan,
             exec::common::{
-                Arity, PushedPredicate, arg_to_string, arg_to_usize, candidate_plan_for_filters,
-                exact_scope, fill_top_k, fill_top_k_within, live_reader, output_schema_with_score,
-                resolve_hits, scope_to_call, top_k_statistics, traced_tvf, widening_ended_short,
+                Arity, PushedPredicate, RowCheck, arg_to_string, arg_to_usize,
+                candidate_plan_where_walks_pay, exact_scope, fill_top_k, fill_top_k_within,
+                live_reader, output_schema_with_score, resolve_hits, scope_to_call,
+                top_k_statistics, traced_tvf, widening_ended_short,
             },
             vector::{
                 hits_id_score_batch, sql_id_score_projection, user_placement_for_scalar_resolve,
@@ -392,7 +393,12 @@ impl ExecutionPlan for VectorSearchExec {
             // nearer rows a superset bound or a scalar predicate rejects no
             // longer use up the search. What the filtered search then misses
             // is what its cluster probes don't reach.
-            let plan = candidate_plan_for_filters(reader.manifest(), &filters);
+            let predicate = PushedPredicate::compile(&filters, &output_schema);
+            let checks_rows = match &predicate {
+                Some(predicate) => RowCheck::new(&reader, predicate, &output_schema)?.is_some(),
+                None => false,
+            };
+            let plan = candidate_plan_where_walks_pay(reader.manifest(), &filters, checks_rows);
             // The superfiles a bounded plan may match in, chosen once for every widening round. A
             // search for no rows finds none, so it reads nothing to choose them.
             let superfiles = match &plan {
@@ -449,7 +455,6 @@ impl ExecutionPlan for VectorSearchExec {
                 )
                 .await;
             }
-            let predicate = PushedPredicate::compile(&filters, &output_schema);
             let placed = |want: usize| {
                 let search = &search;
                 let reader = &reader;
@@ -1529,7 +1534,8 @@ mod tests {
         // Only the farthest rows hold "outfoxed", past the most hits a widened search asks for.
         // `score` is not stored, so the predicate cannot be checked before ranking.
         // - Every row has words of its own, so walking the dictionary costs more than the text.
-        // This test pins that the `LIKE` still bounds the search, the only way to those rows.
+        // - Without `score` the walk is skipped and the search checks its own rows instead.
+        // This test pins that either way the search reaches those rows.
         let dim = 16;
         let k = 3;
         let titles: Vec<String> = (0..N_NEAR_PAST_THE_CEILING + k)
@@ -1545,17 +1551,22 @@ mod tests {
         let reader = st.reader().expect("reader");
         assert!(!dictionary_walk_pays(reader.manifest(), "title", None));
         let q = csv_one_hot(dim, 0);
-        for title in ["title", "lower(title)"] {
+        for (title, rest) in [
+            ("title", " AND score >= 0"),
+            ("lower(title)", " AND score >= 0"),
+            ("title", ""),
+            ("lower(title)", ""),
+        ] {
             let rows = reader
                 .query_sql(&format!(
                     "SELECT title, score FROM vector_search('emb', '{q}', {k}) \
-                     WHERE {title} LIKE '%fox%' AND score >= 0"
+                     WHERE {title} LIKE '%fox%'{rest}"
                 ))
                 .expect("query_sql");
             assert_eq!(
                 titles_of(&rows),
                 titles[N_NEAR_PAST_THE_CEILING..],
-                "{title}"
+                "{title}{rest}"
             );
         }
     }

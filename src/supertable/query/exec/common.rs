@@ -809,9 +809,9 @@ impl SearchPlans {
 /// candidate plan its kernel ranks within: a token-match superset over
 /// the FTS-indexed columns and a range superset over the range-indexed
 /// ones, [`Unbounded`](CandidatePlan::Unbounded) when no filter is
-/// index-resolvable. One lowering for all three search functions, so a
-/// predicate bounds `vector_search`, `bm25_search` and `hybrid_search`
-/// identically.
+/// index-resolvable. One lowering for all three search functions; each
+/// then leaves out the dictionary walks that do not pay for it where it can
+/// check its own rows instead.
 pub(crate) fn candidate_plan_for_filters(
     manifest: &ManifestSnapshot,
     filters: &[Expr],
@@ -830,6 +830,24 @@ pub(crate) fn candidate_plan_for_filters(
         &|col| manifest.try_fts_tokenizer_for(col),
         &|col| manifest.field_id(col),
     )
+}
+
+/// [`candidate_plan_for_filters`], without the walks of a whole dictionary that cost more than
+/// reading the column's text when the search `checks_rows` of its `WHERE` itself ([`RowCheck`]):
+/// those conjuncts are then checked on its own rows. A `WHERE` it cannot check, as one on `score`,
+/// keeps every walk, so the plan alone bounds the rows it ranks.
+pub(crate) fn candidate_plan_where_walks_pay(
+    manifest: &ManifestSnapshot,
+    filters: &[Expr],
+    checks_rows: bool,
+) -> CandidatePlan {
+    let plan = candidate_plan_for_filters(manifest, filters);
+    match checks_rows {
+        true => {
+            plan.without_dictionary_walks(&|column| !dictionary_walk_pays(manifest, column, None))
+        }
+        false => plan,
+    }
 }
 
 /// The exact `WHERE` a search table function was handed, ready to run

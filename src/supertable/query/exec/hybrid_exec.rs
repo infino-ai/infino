@@ -101,8 +101,8 @@ use crate::{
             dispatch::attach_stable_ids_to_hits,
             exec::{
                 common::{
-                    Arity, PushedPredicate, arg_to_string, arg_to_usize,
-                    candidate_plan_for_filters, exact_scope, fill_ceiling, fill_top_k_within,
+                    Arity, PushedPredicate, RowCheck, arg_to_string, arg_to_usize,
+                    candidate_plan_where_walks_pay, exact_scope, fill_ceiling, fill_top_k_within,
                     live_reader, output_schema_with_score, resolve_hits_named, scope_to_call,
                     top_k_statistics, traced_tvf, widening_ended_short,
                 },
@@ -743,7 +743,14 @@ impl ExecutionPlan for HybridSearchExec {
             let scope = match filters.is_empty() {
                 true => None,
                 false => {
-                    let plan = candidate_plan_for_filters(reader.manifest(), &filters);
+                    let checks_rows = match &predicate {
+                        Some(predicate) => {
+                            RowCheck::new(&reader, predicate, &output_schema)?.is_some()
+                        }
+                        None => false,
+                    };
+                    let plan =
+                        candidate_plan_where_walks_pay(reader.manifest(), &filters, checks_rows);
                     Some(reader.candidate_scope(&filters, &plan).await?)
                 }
             };
@@ -2349,17 +2356,23 @@ mod tests {
         let reader = st.reader().expect("reader");
         assert!(!dictionary_walk_pays(reader.manifest(), "title", None));
         let q = csv_one_hot(PAST_THE_CEILING_DIM, 0);
-        for title in ["title", "lower(title)"] {
+        // Without `score` the walk is skipped and the search checks its own rows instead.
+        for (title, rest) in [
+            ("title", " AND score >= 0"),
+            ("lower(title)", " AND score >= 0"),
+            ("title", ""),
+            ("lower(title)", ""),
+        ] {
             let found = reader
                 .query_sql(&format!(
                     "SELECT title FROM hybrid_search('title', 'common', 'emb', '{q}', \
-                     {K_PAST_EVERY_MATCH}) WHERE {title} LIKE '%rare%' AND score >= 0"
+                     {K_PAST_EVERY_MATCH}) WHERE {title} LIKE '%rare%'{rest}"
                 ))
                 .expect("query_sql");
             assert_eq!(
                 strings_of(&found, "title").len(),
                 N_FAR_PAST_THE_CEILING,
-                "{title}"
+                "{title}{rest}"
             );
         }
     }
