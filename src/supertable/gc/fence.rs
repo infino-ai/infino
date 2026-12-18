@@ -129,7 +129,7 @@ impl Sweeping<'_> {
 }
 
 /// A publish's place against the sweeps on its handle; see [`ReclaimFence::ticket`].
-pub(in crate::supertable) struct PublishTicket<'a> {
+pub(crate) struct PublishTicket<'a> {
     fence: &'a ReclaimFence,
     at: u64,
 }
@@ -194,7 +194,7 @@ async fn swept_object(
 ) -> Result<Option<String>, CommitError> {
     let was_deleted = |uri: &str| deleted.iter().any(|keys| keys.contains(uri));
     let named: Vec<String> = list_refs(manifest)
-        .filter(|uri| was_deleted(*uri))
+        .filter(|uri| was_deleted(uri))
         .map(str::to_owned)
         .collect();
     if let Some(gone) = first_absent(storage, named).await? {
