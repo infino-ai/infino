@@ -233,7 +233,7 @@ use crate::{
             TableSchema,
             change::{MergeContext, SchemaPatch, merge},
             error::SchemaError,
-            resolve::{positions_by_name, resolve_batch, try_conform, union_schema},
+            resolve::{resolve_batch, try_conform, union_schema},
         },
         slow_vector_state::{self, CentroidSection, fetch_centroid_section},
         utils::{
@@ -255,6 +255,7 @@ use crate::{
     utils::{
         disk::disk_space,
         join::run_spawned,
+        names::positions_by_name,
         nulls::{concat_sharing_nulls, populated_columns, set_cell_bytes, take_sharing_nulls},
         trace::{self, detail_span, record},
     },
@@ -986,17 +987,15 @@ fn piece_bounds(weights: &[u64], n: usize) -> Vec<usize> {
 }
 
 /// Whether `batch` holds exactly the columns of `table`, in any order.
-/// Asked of every live-fed batch, so the table's names are hashed once
+/// Asked of every live-fed batch, so the names are matched in one pass
 /// rather than scanned once per column.
 fn same_columns(batch: &Schema, table: &Schema) -> bool {
-    if batch.fields().len() != table.fields().len() {
-        return false;
-    }
-    let held = positions_by_name(table);
-    batch
-        .fields()
-        .iter()
-        .all(|f| held.contains_key(f.name().as_str()))
+    batch.fields().len() == table.fields().len()
+        && positions_by_name(
+            batch.fields().iter().map(|f| f.name().as_str()),
+            table.fields().iter().map(|f| f.name().as_str()),
+        )
+        .all_found()
 }
 
 /// The buffered bytes one superfile of a commit is cut at, from

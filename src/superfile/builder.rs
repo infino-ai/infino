@@ -95,6 +95,7 @@ use parquet::{
 };
 use rayon::{join, prelude::*};
 use roaring::RoaringBitmap;
+use rustc_hash::FxHashMap;
 use tempfile::NamedTempFile;
 use tracing::{info, warn};
 
@@ -146,8 +147,9 @@ use crate::{
             rerank_codec::RerankCodec,
         },
     },
-    supertable::schema::{FieldId, PhysicalKind, field_id_of, map::FileSchemaMap, with_field_id},
+    supertable::schema::{FieldId, field_id_of, map::FileSchemaMap, with_field_id},
     utils::{
+        names::positions_by_name,
         nulls::{null_row_bytes, share_null_columns},
         terms::validate_column_name,
         trace::{detail_span, record},
@@ -6517,10 +6519,13 @@ fn read_rows<'a>(
     let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
     let stored = input.stored_names(&names);
     let file_schema = metadata.schema();
-    let columns: Vec<usize> = stored
-        .iter()
-        .filter_map(|name| file_schema.index_of(name).ok())
-        .collect();
+    let columns: Vec<usize> = positions_by_name(
+        stored.iter().copied(),
+        file_schema.fields().iter().map(|f| f.name().as_str()),
+    )
+    .iter()
+    .flatten()
+    .collect();
     let read_names: HashSet<&str> = stored.iter().copied().collect();
     let batch_rows = window.batch_rows(&open.values, &schema, Some(&read_names));
     let adapter = input.adapter.as_ref();
@@ -6705,23 +6710,29 @@ impl MergeInput {
     pub(crate) fn populated_columns(&self, out: &Schema) -> HashSet<String> {
         let metadata = self.reader.parquet_metadata();
         let file_schema = self.reader.schema();
-        out.fields()
+        // Every lookup by name is one pass over all of `out`'s columns: one column at a time,
+        // each scans every column, once per input of a merge.
+        let names: Vec<&str> = out.fields().iter().map(|f| f.name().as_str()).collect();
+        let stored: Vec<(&str, &str)> = match &self.adapter {
+            Some(map) => names
+                .iter()
+                .zip(map.stored_columns(&names))
+                .filter_map(|(&name, physical)| Some((name, physical?.name.as_str())))
+                .collect(),
+            None => names.iter().map(|&name| (name, name)).collect(),
+        };
+        let in_file = positions_by_name(
+            stored.iter().map(|&(_, stored)| stored),
+            file_schema.fields().iter().map(|f| f.name().as_str()),
+        );
+        let null_throughout = NullThroughout::of(&metadata);
+        stored
             .iter()
-            .filter_map(|field| {
-                let stored = match &self.adapter {
-                    Some(map) => map
-                        .resolve(field.name())?
-                        .physical
-                        .as_ref()
-                        .filter(|p| p.kind == PhysicalKind::Stored)?
-                        .name
-                        .clone(),
-                    None => field.name().clone(),
-                };
-                let in_file = file_schema.field_with_name(&stored).ok()?;
-                let null_throughout =
-                    !in_file.data_type().is_nested() && column_null_throughout(&metadata, &stored);
-                (!null_throughout).then(|| field.name().clone())
+            .zip(in_file.iter())
+            .filter_map(|(&(name, stored), at)| {
+                let in_file = file_schema.field(at?);
+                let null = !in_file.data_type().is_nested() && null_throughout.holds(stored);
+                (!null).then(|| name.to_owned())
             })
             .collect()
     }
@@ -6744,22 +6755,50 @@ impl MergeInput {
     }
 }
 
-/// Whether the flat column `name` of the file `metadata` describes is null
-/// in every row: every row group records a null count equal to its rows.
-/// A row group with no null count, or no chunk for the column, says
-/// nothing, and the column is taken to hold values.
-fn column_null_throughout(metadata: &ParquetMetaData, name: &str) -> bool {
-    metadata.row_groups().iter().all(|rg| {
-        rg.columns()
-            .iter()
-            .find(|chunk| {
-                let parts = chunk.column_path().parts();
-                parts.len() == 1 && parts[0] == name
-            })
-            .and_then(|chunk| chunk.statistics())
-            .and_then(|stats| stats.null_count_opt())
-            .is_some_and(|nulls| i64::try_from(nulls).is_ok_and(|n| n == rg.num_rows()))
-    })
+/// Which flat columns of the file a [`ParquetMetaData`] describes are null in every row: every
+/// row group records a null count equal to its rows. A row group with no null count, or no chunk
+/// for the column, says nothing, and the column is taken to hold values. Built in one pass over
+/// the column chunks, so asking about each column does not scan them.
+struct NullThroughout<'m> {
+    row_groups: usize,
+    /// Per flat column, the last row group seen and how many record it null in every row.
+    null_in: FxHashMap<&'m str, (usize, usize)>,
+}
+
+impl<'m> NullThroughout<'m> {
+    fn of(metadata: &'m ParquetMetaData) -> Self {
+        let mut null_in: FxHashMap<&str, (usize, usize)> = FxHashMap::default();
+        for (g, rg) in metadata.row_groups().iter().enumerate() {
+            for chunk in rg.columns() {
+                let [name] = chunk.column_path().parts() else {
+                    continue;
+                };
+                // Only a name's first chunk in a row group counts, so one group counts once.
+                let (seen_in, null_groups) =
+                    null_in.entry(name.as_str()).or_insert((usize::MAX, 0));
+                if *seen_in == g {
+                    continue;
+                }
+                *seen_in = g;
+                let null = chunk
+                    .statistics()
+                    .and_then(|stats| stats.null_count_opt())
+                    .is_some_and(|nulls| i64::try_from(nulls).is_ok_and(|n| n == rg.num_rows()));
+                if null {
+                    *null_groups += 1;
+                }
+            }
+        }
+        Self {
+            row_groups: metadata.num_row_groups(),
+            null_in,
+        }
+    }
+
+    /// Whether the flat column `name` is null in every row of every row group.
+    fn holds(&self, name: &str) -> bool {
+        self.null_in.get(name).map_or(0, |&(_, groups)| groups) == self.row_groups
+    }
 }
 
 /// `batch` with only the columns `schema` names, in `schema`'s order, or
@@ -6768,12 +6807,22 @@ pub(crate) fn project_to(batch: &RecordBatch, schema: &Schema) -> Result<RecordB
     if same_shape(&batch.schema(), schema) {
         return Ok(batch.clone());
     }
-    let indices = schema
-        .fields()
-        .iter()
-        .map(|f| batch.schema().index_of(f.name()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| BuildError::Footer(e.into()))?;
+    // A commit's builder stores only the columns its rows fill, so on a sparse table the shapes
+    // differ on nearly every batch: the names are matched once, not scanned for one by one.
+    let input = batch.schema_ref().fields();
+    let indices = positions_by_name(
+        schema.fields().iter().map(|f| f.name().as_str()),
+        input.iter().map(|f| f.name().as_str()),
+    )
+    .iter()
+    .zip(schema.fields())
+    .map(|(at, f)| {
+        at.ok_or_else(|| {
+            ArrowError::SchemaError(format!("column {:?} is not in the batch", f.name()))
+        })
+    })
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| BuildError::Footer(e.into()))?;
     batch
         .project(&indices)
         .map_err(|e| BuildError::Footer(e.into()))
@@ -7132,7 +7181,10 @@ mod tests {
                 rerank_codec::{RerankCodec, SQ8_FIXED_OFFSET, SQ8_FIXED_SCALE},
             },
         },
-        supertable::manifest::ScalarStatsAgg,
+        supertable::{
+            manifest::ScalarStatsAgg,
+            schema::{PhysicalSchema, TableSchema, change::SchemaChange},
+        },
         test_helpers::{decimal128_ids, default_vector_config},
         utils::terms::DictEntry,
     };
@@ -11108,6 +11160,98 @@ mod tests {
         let mut b = SuperfileBuilder::new(opts).expect("new SuperfileBuilder");
         b.add_batch(&batch, &[]).expect("add_batch");
         Arc::new(SuperfileReader::open(Bytes::from(b.finish().expect("finish"))).expect("open"))
+    }
+
+    /// What a merge input may hold values in, with and without an adapter: a column its file
+    /// sets counts; one the file stores null in every row, leaves out, or never had does not.
+    /// Renamed, a column is judged by what its file stores under the old name and answers to the
+    /// new one.
+    #[test]
+    fn an_input_holds_values_only_in_the_columns_its_file_sets() {
+        let out = Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, true),
+            Field::new("notes", DataType::LargeUtf8, true),
+            Field::new("late", DataType::Int64, true),
+        ]);
+        let table = TableSchema::from_user_schema(&out);
+        let rename = |from: &str, to: &str| SchemaChange::RenameColumn {
+            id: table.id_of(from).expect("a table column"),
+            to: to.to_string(),
+        };
+        let renamed = table
+            .apply(&[rename("title", "headline"), rename("notes", "remark")])
+            .expect("rename");
+        let renamed_out = Schema::new(vec![
+            Field::new("headline", DataType::LargeUtf8, true),
+            Field::new("remark", DataType::LargeUtf8, true),
+            Field::new("late", DataType::Int64, true),
+        ]);
+        for leaves_out in [false, true] {
+            let reader = notes_input(0, leaves_out);
+            let physical = PhysicalSchema::of_stored_schema(reader.schema());
+            let adapted = |table: &TableSchema| {
+                let mut input = MergeInput::same_shape(Arc::clone(&reader), None);
+                input.adapter = Some(FileSchemaMap::new(table, "doc_id", &physical));
+                input
+            };
+            let plain = MergeInput::same_shape(Arc::clone(&reader), None);
+            for (input, out, holds, how) in [
+                (plain, &out, "title", "as is"),
+                (adapted(&table), &out, "title", "adapted"),
+                (adapted(&renamed), &renamed_out, "headline", "renamed"),
+            ] {
+                assert_eq!(
+                    input.populated_columns(out),
+                    HashSet::from([holds.to_string()]),
+                    "{how}, notes left out: {leaves_out}"
+                );
+            }
+        }
+    }
+
+    /// `project_to` takes each of the schema's columns, the batch's own array, from wherever
+    /// the batch holds it: a batch in another order, one with columns the schema leaves out, and
+    /// for a schema of fewer columns. A column the batch lacks is an error that names it.
+    #[test]
+    fn project_to_takes_each_column_from_where_the_batch_holds_it() {
+        let text = |name: &str| Field::new(name, DataType::LargeUtf8, true);
+        let names = ["c", "x", "a", "b"];
+        let arrays: Vec<ArrayRef> = names
+            .iter()
+            .map(|n| {
+                Arc::new(LargeStringArray::from(vec![
+                    format!("{n}1"),
+                    format!("{n}2"),
+                ])) as ArrayRef
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(
+                names.iter().map(|n| text(n)).collect::<Vec<_>>(),
+            )),
+            arrays.clone(),
+        )
+        .expect("batch");
+        let at = |name: &str| {
+            names
+                .iter()
+                .position(|n| *n == name)
+                .expect("a batch column")
+        };
+        for want in [vec!["a", "b", "c"], vec!["b"], vec!["c", "x", "a", "b"]] {
+            let schema = Schema::new(want.iter().map(|n| text(n)).collect::<Vec<_>>());
+            let got = project_to(&batch, &schema).expect("project");
+            assert_eq!(got.schema().fields(), schema.fields(), "{want:?}");
+            for (column, name) in got.columns().iter().zip(&want) {
+                assert!(Arc::ptr_eq(column, &arrays[at(name)]), "{name} in {want:?}");
+            }
+        }
+        let missing = Schema::new(vec![text("a"), text("gone")]);
+        let err = project_to(&batch, &missing).expect_err("a column the batch lacks");
+        assert!(
+            err.to_string().contains("\"gone\" is not in the batch"),
+            "{err}"
+        );
     }
 
     /// Options read back from a file that leaves a stored full-text column
