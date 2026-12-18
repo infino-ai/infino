@@ -361,7 +361,14 @@ const DEFAULT_SPILL_THRESHOLD_BYTES: usize = 256 * 1024 * 1024;
 /// in a [`ChunkedVectorSource`] for pass 2.
 struct ColumnState {
     config: VectorConfig,
+    /// Vectors added: the postings the column's index will hold.
     n_docs: u32,
+    /// Rows seen, with a vector or without ([`VectorBuilder::skip`]).
+    n_rows: u32,
+    /// Each added vector's row, in add order, once a row without a vector
+    /// has been seen; `None` while every row has one, where a vector's row
+    /// is its add order. A posting's local doc id is its row.
+    doc_ids: Option<Vec<u32>>,
     reservoir: Reservoir,
     /// Cosine ingest normalizes every corpus vector through this reused
     /// scratch before anything downstream sees it (issue #512: the
@@ -562,6 +569,8 @@ impl VectorBuilder {
         self.columns.push(ColumnState {
             config,
             n_docs: 0,
+            n_rows: 0,
+            doc_ids: None,
             reservoir,
             unit_scratch: Vec::new(),
             pre_spill_buffer: Vec::new(),
@@ -687,6 +696,10 @@ impl VectorBuilder {
                     actual: format!("vec.len()={} != dim={}", vec.len(), col.config.dim),
                 });
             }
+            if let Some(doc_ids) = col.doc_ids.as_mut() {
+                doc_ids.push(col.n_rows);
+            }
+            col.n_rows += 1;
             // See `unit_scratch`: cosine corpus vectors are normalized
             // here, at the single seam every downstream consumer reads
             // through.
@@ -741,6 +754,29 @@ impl VectorBuilder {
         col.pre_spill_buffer = Vec::new();
         col.spill = Some(spill);
         col.n_docs += 1;
+        Ok(())
+    }
+
+    /// Record a row of the named column that has no vector: it takes the
+    /// next row position and no posting, so the column's index holds only
+    /// the rows that have a vector, each under its own row.
+    pub fn skip(&mut self, column_id: u32) -> Result<(), BuildError> {
+        let col = self.columns.get_mut(column_id as usize).ok_or_else(|| {
+            BuildError::FtsColumnTypeInvalid {
+                column: format!("(unregistered vector column_id {column_id})"),
+                actual: "n/a".to_string(),
+            }
+        })?;
+        if col.inline_stable_ids.is_some() {
+            return Err(BuildError::VectorSchemaMismatch(format!(
+                "column {:?}: a build with inline stable ids holds a vector for every row",
+                col.config.column
+            )));
+        }
+        if col.doc_ids.is_none() {
+            col.doc_ids = Some((0..col.n_rows).collect());
+        }
+        col.n_rows += 1;
         Ok(())
     }
 
@@ -2612,6 +2648,8 @@ fn build_subsection_streaming(
     let ColumnState {
         config: cfg,
         n_docs: n_docs_u32,
+        n_rows: _,
+        doc_ids,
         reservoir,
         unit_scratch: _,
         pre_spill_buffer,
@@ -2622,6 +2660,12 @@ fn build_subsection_streaming(
         inline_stable_ids,
     } = col;
 
+    if doc_ids.is_some() && (materialized_rows.is_some() || inline_stable_ids.is_some()) {
+        return Err(BuildError::VectorSchemaMismatch(format!(
+            "column {:?}: rows without a vector need the streaming build",
+            cfg.column
+        )));
+    }
     if let Some(rows) = materialized_rows {
         drop(reservoir);
         drop(inline_stable_ids);
@@ -2755,6 +2799,7 @@ fn build_subsection_streaming(
         };
         run_pass2(
             source.as_mut(),
+            doc_ids.as_deref(),
             dim,
             n_cent,
             code_bytes,
@@ -3423,6 +3468,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn run_pass2(
     source: &mut dyn ChunkedVectorSource,
+    doc_ids: Option<&[u32]>,
     dim: usize,
     n_cent: usize,
     code_bytes: usize,
@@ -3492,7 +3538,18 @@ fn run_pass2(
         let mut sq8_acc = sq8_min_max.as_mut();
         for r in 0..actual_rows {
             let cid = asgn[r] as usize;
-            let local_doc_id = global_doc_id + r as u32;
+            // The row this vector belongs to: its add order unless rows
+            // without a vector came between.
+            let ordinal = global_doc_id + r as u32;
+            let local_doc_id = match doc_ids {
+                Some(doc_ids) => *doc_ids.get(ordinal as usize).ok_or_else(|| {
+                    BuildError::VectorSchemaMismatch(format!(
+                        "vector {ordinal} has no recorded row ({} recorded)",
+                        doc_ids.len()
+                    ))
+                })?,
+                None => ordinal,
+            };
             let writer = &mut bucket_writers[cid];
             writer.write_all(&local_doc_id.to_le_bytes())?;
             writer.write_all(&chunk_codes[r * code_bytes..(r + 1) * code_bytes])?;
@@ -3870,8 +3927,8 @@ mod tests {
 
         // Merge: B's local ids shift by `na` (its doc_id_offset).
         let merged = merge_sq8_ivf_subsections(&[
-            (&reader_a, "v", 0, None),
-            (&reader_b, "v", na as u32, None),
+            (&reader_a, "v", 0, na as u32, None),
+            (&reader_b, "v", na as u32, nb as u32, None),
         ])
         .expect("merge");
         assert_eq!(merged.n_docs as usize, na + nb);

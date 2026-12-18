@@ -106,8 +106,8 @@ pub enum BuildError {
     },
 
     #[error(
-        "vector column {column:?} contains null entries at row offsets {first_nulls:?}; \
-         null vectors are not permitted in v1"
+        "vector column {column:?} has null lanes inside a vector at value offsets \
+         {first_nulls:?}; a vector is whole or null"
     )]
     VectorColumnHasNulls {
         column: String,

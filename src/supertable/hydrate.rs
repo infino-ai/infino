@@ -26,7 +26,7 @@ use crate::{
         handle::{Supertable, SupertableInner},
         manifest::{ManifestSnapshot, ScalarStatsAgg},
         schema::{error::SchemaError, resolve::resolve_batch},
-        utils::vector_split::split_vectors,
+        utils::vector_split::{SplitBatch, split_vectors},
         writer::{
             CommitListMetadata, ShardOutput, builder_options_of, commit_output_stats,
             persist_superfile_publish_batch_async, planned_data_objects,
@@ -340,7 +340,10 @@ fn build_hydrate_shard(
     let mut ided: Vec<RecordBatch> = Vec::with_capacity(chunk.batches.len());
     for batch in &chunk.batches {
         let resolved = resolve_to_table(batch, manifest, id_column)?;
-        let (scalar_no_id, _) = split_vectors(&resolved, manifest)?;
+        let SplitBatch {
+            scalar: scalar_no_id,
+            ..
+        } = split_vectors(&resolved, manifest)?;
         let batch_ids = (&mut ids).take(scalar_no_id.num_rows()).collect();
         ided.push(with_id_column(&scalar_no_id, batch_ids, id_column));
     }
