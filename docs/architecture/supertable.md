@@ -116,7 +116,12 @@ tokens under `ILIKE`, and `NOT LIKE`, scan. On a plain `standard`
 column, `=`, `IN`, `LIKE` and `ILIKE` on `lower(column)` are bounded like
 the same filter on the column, by their ASCII tokens. On any text column,
 `=` and `IN` on `lower(column)` also skip a superfile whose stored list of
-distinct values, when it has one, holds none of them. Search is
+distinct values, when it has one, holds none of them. `hybrid_search`
+ranks within the rows such a filter admits, so it changes the fused
+scores. The index bounds the filter by its ASCII words alone, and rows it
+cannot rule out are checked against their text, so the rows ranked, and
+with them the scores, can differ with how tight that bound is and with
+which path answered. Search is
 also reachable from SQL through table-valued functions, so a query can
 filter, project, join, and order search results alongside scalar
 columns:
