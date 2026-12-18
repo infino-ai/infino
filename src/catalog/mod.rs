@@ -3102,7 +3102,8 @@ mod tests {
     };
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
-        Float64Array, Int64Array, LargeStringArray, StringViewArray, TimestampNanosecondArray,
+        Float64Array, Int64Array, LargeStringArray, StringArray, StringViewArray,
+        TimestampNanosecondArray,
         cast::AsArray,
         types::{Decimal128Type, Float32Type, Int64Type},
     };
@@ -3132,6 +3133,7 @@ mod tests {
         superfile::fts::{fuzzy_term::MAX_EXPANSIONS, tokenize::MAX_TOKEN_CHARS},
         supertable::{
             manifest::{
+                ScalarStatsAgg,
                 commit::{MANIFEST_PARTS_DIR, POINTER_PATH},
                 list::VALUE_TABLES_BUDGET_BYTES,
                 rollups::MANIFEST_ROLLUPS_DIR,
@@ -3146,6 +3148,7 @@ mod tests {
                 },
                 value_count_carry::MAX_TABLE_VALUE_COUNTS,
             },
+            schema::FieldId,
             wal::{
                 WalStore,
                 lease::DEFAULT_LEASE_DURATION,
@@ -9838,6 +9841,432 @@ mod tests {
         ] {
             assert_eq!(value(sql), want, "{sql}");
         }
+    }
+
+    /// A file whose rows all hold `false` in a flag column keeps the column, listed in its
+    /// physical schema like any other, and records the flag's statistics on its manifest entry by
+    /// id. Filters and counts over the flag are right on a fresh connection that reads the
+    /// entries back, and the counts the statistics answer are answered without a scan.
+    #[test]
+    fn an_all_false_flag_is_recorded_constant_and_still_answers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("quiet", DataType::Boolean, true),
+        ]));
+        let rows = |titles: &[&str], quiet: Vec<Option<bool>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(titles.to_vec())),
+                    Arc::new(BooleanArray::from(quiet)),
+                ],
+            )
+            .expect("batch")
+        };
+        {
+            let conn = connect(&uri).expect("connect");
+            let table = conn
+                .create_table("flags", Arc::clone(&schema), IndexSpec::new())
+                .expect("create");
+            table
+                .append(&rows(&["a", "b", "c"], vec![Some(false); 3]), None)
+                .expect("append all false");
+            table
+                .append(&rows(&["d", "e"], vec![Some(true), None]), None)
+                .expect("append mixed");
+            let reader = table.local_handle().reader().expect("reader");
+            let quiet = reader.manifest().field_id("quiet").expect("quiet");
+            let entries = reader.manifest().get_all_superfiles().to_vec();
+            let entry = |n_docs: u64| {
+                entries
+                    .iter()
+                    .find(|e| e.n_docs == n_docs)
+                    .expect("one entry per append")
+            };
+            for e in [entry(3), entry(2)] {
+                let physical = e.physical_schema.as_ref().expect("stamped");
+                assert!(
+                    physical.column_by_id(quiet).is_some(),
+                    "the file keeps the column"
+                );
+            }
+            assert!(
+                entry(3)
+                    .constant_columns
+                    .as_ref()
+                    .is_some_and(|all| all.contains(quiet))
+            );
+            assert!(entry(2).constant_columns.is_none());
+        }
+        let conn = connect(&uri).expect("reconnect");
+        for (sql, want) in [
+            ("SELECT count(*) FROM flags WHERE quiet = true", 1),
+            ("SELECT count(*) FROM flags WHERE quiet = false", 3),
+            ("SELECT count(*) FROM flags WHERE NOT quiet", 3),
+            ("SELECT count(*) FROM flags WHERE quiet IS NULL", 1),
+            ("SELECT count(*) FROM flags WHERE quiet IS NOT NULL", 4),
+            ("SELECT count(quiet) FROM flags", 4),
+            (
+                "SELECT count(*) FROM flags WHERE quiet = false AND title = 'b'",
+                1,
+            ),
+        ] {
+            let n = conn.query_sql(sql).expect(sql)[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 count")
+                .value(0);
+            assert_eq!(n, want, "{sql}");
+        }
+        for sql in [
+            "SELECT count(quiet) FROM flags",
+            "SELECT min(quiet), max(quiet) FROM flags",
+        ] {
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            assert!(!scans(&plan), "{sql} answered from statistics");
+        }
+    }
+
+    /// What a flag column holds across the table, counted from its scanned rows: the truth the
+    /// answers read from statistics are held to.
+    #[derive(Debug, PartialEq)]
+    struct FlagTruth {
+        true_rows: i64,
+        false_rows: i64,
+        null_rows: i64,
+        min: String,
+        max: String,
+    }
+
+    /// [`FlagTruth`] of `flag` in `table`, from its rows, and the same five figures asked the
+    /// ways the statistics answer them, which must agree.
+    fn assert_flag_answers_match_rows(conn: &Connection, table: &str, flag: &str, step: &str) {
+        let scanned = conn
+            .query_sql(&format!("SELECT title, {flag} FROM {table}"))
+            .expect("scan");
+        let (mut true_rows, mut false_rows, mut null_rows) = (0, 0, 0);
+        for batch in &scanned {
+            let values = batch.column(1).as_boolean();
+            for i in 0..values.len() {
+                match values.is_valid(i).then(|| values.value(i)) {
+                    Some(true) => true_rows += 1,
+                    Some(false) => false_rows += 1,
+                    None => null_rows += 1,
+                }
+            }
+        }
+        let bound = |want: bool| match (true_rows > 0, false_rows > 0) {
+            (false, false) => "".to_owned(),
+            (t, f) => (if want { t } else { !f }).to_string(),
+        };
+        let truth = FlagTruth {
+            true_rows,
+            false_rows,
+            null_rows,
+            min: bound(false),
+            max: bound(true),
+        };
+        let one = |sql: String| {
+            let batches = conn.query_sql(&sql).expect(&sql);
+            array_value_to_string(batches[0].column(0), 0).expect("value as text")
+        };
+        let count = |sql: String| one(sql).parse::<i64>().expect("a count");
+        let answered = FlagTruth {
+            true_rows: count(format!("SELECT count(*) FROM {table} WHERE {flag}")),
+            false_rows: count(format!("SELECT count(*) FROM {table} WHERE NOT {flag}")),
+            null_rows: count(format!("SELECT count(*) FROM {table} WHERE {flag} IS NULL")),
+            min: one(format!("SELECT min({flag}) FROM {table}")),
+            max: one(format!("SELECT max({flag}) FROM {table}")),
+        };
+        assert_eq!(answered, truth, "{flag} {step}");
+        for (sql, want) in [
+            (
+                format!("SELECT count(*) FROM {table} WHERE {flag} = false"),
+                false_rows,
+            ),
+            (
+                format!("SELECT count(*) FROM {table} WHERE {flag} IS NOT TRUE"),
+                false_rows + null_rows,
+            ),
+            (
+                format!("SELECT count({flag}) FROM {table}"),
+                true_rows + false_rows,
+            ),
+        ] {
+            assert_eq!(count(sql.clone()), want, "{sql} {step}");
+        }
+    }
+
+    /// Every column of every file of `table` whose statistics are those of one value throughout
+    /// is recorded on its entry as constant, whichever path wrote the file: so a writer that
+    /// stopped recording them shows here, not only as a slower query.
+    fn assert_constant_columns_recorded(conn: &Connection, table: &str, step: &str) {
+        let handle = conn.open_table(table).expect("open");
+        let reader = handle.local_handle().reader().expect("reader");
+        for entry in reader.manifest().get_all_superfiles() {
+            for (column, found) in entry.scalar_stats.columns() {
+                let stats = found.stats();
+                let rebuilt = stats
+                    .constant_value(entry.n_docs)
+                    .and_then(|value| ScalarStatsAgg::constant(&value, entry.n_docs));
+                if column == FieldId::ID_COLUMN
+                    || stats.min.data_type().is_floating()
+                    || rebuilt.as_ref() != Some(&stats)
+                {
+                    continue;
+                }
+                assert!(
+                    entry
+                        .constant_columns
+                        .as_ref()
+                        .is_some_and(|constant| constant.contains(column)),
+                    "{table}: column {column:?} of a {}-row file is constant but not recorded {step}",
+                    entry.n_docs
+                );
+            }
+        }
+    }
+
+    /// Answers about flag columns read from statistics equal what the rows hold, through every
+    /// change a table goes through: files that are all false, false with nulls, false with a
+    /// true, and all null; an update that turns an all-false file's row true; a delete; a rename;
+    /// a compaction that merges the files; and a fresh connection that reads it all back.
+    #[test]
+    fn flag_answers_from_statistics_match_the_rows_through_every_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("quiet", DataType::Boolean, true),
+            Field::new("loud", DataType::Boolean, true),
+        ]));
+        let rows = |titles: &[&str], quiet: Vec<Option<bool>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(titles.to_vec())),
+                    Arc::new(BooleanArray::from(quiet)),
+                    Arc::new(BooleanArray::from(vec![Some(false); titles.len()])),
+                ],
+            )
+            .expect("batch")
+        };
+        let check = |conn: &Connection, flags: [&str; 2], step: &str| {
+            for flag in flags {
+                assert_flag_answers_match_rows(conn, "flags", flag, step);
+            }
+            assert_constant_columns_recorded(conn, "flags", step);
+        };
+        {
+            let conn = connect(&uri).expect("connect");
+            let table = conn
+                .create_table("flags", Arc::clone(&schema), IndexSpec::new())
+                .expect("create");
+            for (titles, quiet) in [
+                (&["a", "b", "c"][..], vec![Some(false); 3]),
+                (&["d", "e"][..], vec![Some(false), None]),
+                (&["f", "g"][..], vec![Some(false), Some(true)]),
+                (&["h", "i"][..], vec![None, None]),
+            ] {
+                table.append(&rows(titles, quiet), None).expect("append");
+            }
+            check(&conn, ["quiet", "loud"], "after the appends");
+            for flag in ["quiet", "loud"] {
+                for sql in [
+                    format!("SELECT count({flag}) FROM flags"),
+                    format!("SELECT min({flag}), max({flag}) FROM flags"),
+                ] {
+                    let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+                    assert!(!scans(&plan), "{sql} answered from statistics");
+                }
+            }
+
+            table
+                .update(col("title").eq(lit("b")), &rows(&["b"], vec![Some(true)]))
+                .expect("update");
+            check(&conn, ["quiet", "loud"], "after an update");
+
+            table.delete(col("title").eq(lit("g"))).expect("delete");
+            check(&conn, ["quiet", "loud"], "after a delete");
+
+            let quiet = conn
+                .schema("flags")
+                .expect("schema")
+                .fields()
+                .iter()
+                .find(|f| f.name == "quiet")
+                .expect("quiet")
+                .id;
+            conn.apply_schema(
+                "flags",
+                &SchemaPatch::new(vec![FieldPatch::named("hushed").with_id(quiet)]),
+                None,
+            )
+            .expect("rename");
+            check(&conn, ["hushed", "loud"], "after a rename");
+
+            conn.open_table("flags")
+                .expect("open")
+                .optimize(&OptimizeOptions::compact(CompactionSettings {
+                    min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                    ..CompactionSettings::default()
+                }))
+                .expect("optimize");
+            check(&conn, ["hushed", "loud"], "after a compaction");
+        }
+        let conn = connect(&uri).expect("reconnect");
+        check(&conn, ["hushed", "loud"], "on a fresh connection");
+
+        // A flag converted to another type reads as the converted values, and its statistics,
+        // recorded as constant or not, still answer as the rows do.
+        conn.apply_schema(
+            "flags",
+            &SchemaPatch::new(vec![FieldPatch::named("loud").with_type(DataType::Int64)]),
+            None,
+        )
+        .expect("convert");
+        let scanned: Vec<Option<i64>> = conn
+            .query_sql("SELECT loud FROM flags")
+            .expect("scan")
+            .iter()
+            .flat_map(|batch| {
+                let values = batch.column(0).as_primitive::<Int64Type>();
+                (0..values.len())
+                    .map(|i| values.is_valid(i).then(|| values.value(i)))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let present: Vec<i64> = scanned.iter().flatten().copied().collect();
+        let one = |sql: &str| {
+            let batches = conn.query_sql(sql).expect(sql);
+            array_value_to_string(batches[0].column(0), 0).expect("value as text")
+        };
+        assert_eq!(
+            one("SELECT count(loud) FROM flags"),
+            present.len().to_string()
+        );
+        assert_eq!(
+            one("SELECT count(*) FROM flags WHERE loud = 0"),
+            present.iter().filter(|v| **v == 0).count().to_string()
+        );
+        let bound = |v: Option<&i64>| v.map(i64::to_string).unwrap_or_default();
+        assert_eq!(
+            one("SELECT min(loud) FROM flags"),
+            bound(present.iter().min())
+        );
+        assert_eq!(
+            one("SELECT max(loud) FROM flags"),
+            bound(present.iter().max())
+        );
+        assert_constant_columns_recorded(&conn, "flags", "after a conversion");
+    }
+
+    /// Columns of other types that hold one value throughout a file (a string, an integer) are
+    /// recorded as constant too, and every answer their statistics give is the rows' answer,
+    /// before and after a reconnect, with counts and bounds answered without a scan. A column
+    /// null throughout the file is not stored in it at all, as before.
+    #[test]
+    fn constant_columns_of_any_type_answer_as_their_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("n", DataType::Int64, true),
+            Field::new("empty", DataType::Int64, true),
+        ]));
+        let rows = |titles: &[&str], region: Vec<Option<&str>>, n: Vec<Option<i64>>, empty| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(titles.to_vec())),
+                    Arc::new(StringArray::from(region)),
+                    Arc::new(Int64Array::from(n)),
+                    Arc::new(Int64Array::from(empty)),
+                ],
+            )
+            .expect("batch")
+        };
+        // (sql, answer): a file constant in every column, then one constant in none.
+        let answers: &[(&str, &str)] = &[
+            ("SELECT count(region) FROM t", "4"),
+            ("SELECT count(*) FROM t WHERE region = 'eu'", "4"),
+            ("SELECT count(*) FROM t WHERE region IS NULL", "1"),
+            ("SELECT min(region) FROM t", "eu"),
+            ("SELECT max(region) FROM t", "eu"),
+            ("SELECT count(n) FROM t", "4"),
+            ("SELECT count(*) FROM t WHERE n = 5", "3"),
+            ("SELECT min(n) FROM t", "5"),
+            ("SELECT max(n) FROM t", "9"),
+            ("SELECT sum(n) FROM t", "24"),
+            ("SELECT count(empty) FROM t", "1"),
+            ("SELECT count(*) FROM t WHERE empty IS NULL", "4"),
+            ("SELECT max(empty) FROM t", "2"),
+        ];
+        let check = |conn: &Connection, step: &str| {
+            for (sql, want) in answers {
+                let batches = conn.query_sql(sql).expect(sql);
+                let got = array_value_to_string(batches[0].column(0), 0).expect("text");
+                assert_eq!(got, *want, "{sql} {step}");
+            }
+            assert_constant_columns_recorded(conn, "t", step);
+        };
+        {
+            let conn = connect(&uri).expect("connect");
+            let table = conn
+                .create_table("t", Arc::clone(&schema), IndexSpec::new())
+                .expect("create");
+            table
+                .append(
+                    &rows(
+                        &["a", "b", "c"],
+                        vec![Some("eu"); 3],
+                        vec![Some(5); 3],
+                        vec![None; 3],
+                    ),
+                    None,
+                )
+                .expect("append constant");
+            table
+                .append(
+                    &rows(
+                        &["d", "e"],
+                        vec![Some("eu"), None],
+                        vec![Some(9), None],
+                        vec![Some(2), None],
+                    ),
+                    None,
+                )
+                .expect("append mixed");
+            let reader = table.local_handle().reader().expect("reader");
+            let entries = reader.manifest().get_all_superfiles().to_vec();
+            let constant = entries
+                .iter()
+                .find(|e| e.n_docs == 3)
+                .and_then(|e| e.constant_columns.clone())
+                .expect("the constant file records its columns");
+            for name in ["region", "n"] {
+                let id = reader.manifest().field_id(name).expect(name);
+                assert!(constant.contains(id), "{name} is recorded");
+            }
+            // A column no row of the file sets is left out of the file, as before, and so has
+            // no statistics to record: it reads back as null like any column a file lacks.
+            let empty = reader.manifest().field_id("empty").expect("empty");
+            assert!(!constant.contains(empty));
+            check(&conn, "after the appends");
+            for sql in [
+                "SELECT count(region) FROM t",
+                "SELECT min(n), max(n) FROM t",
+                "SELECT count(empty) FROM t",
+            ] {
+                let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+                assert!(!scans(&plan), "{sql} answered from statistics");
+            }
+        }
+        check(&connect(&uri).expect("reconnect"), "on a fresh connection");
     }
 
     /// Distinct values one append of the past-the-limits fixture holds: a table past what a

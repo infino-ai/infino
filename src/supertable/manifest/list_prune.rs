@@ -250,6 +250,7 @@ mod tests {
             );
         }
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -358,6 +359,7 @@ mod tests {
             ),
         );
         let s_c = Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -397,6 +399,7 @@ mod tests {
             ),
         );
         let s = Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -438,6 +441,7 @@ mod tests {
             let mx: ArrayRef = Arc::new(Int64Array::from(vec![ts_hi]));
             cols.insert(fid("ts"), ScalarStatsAgg::from_min_max(mn, mx));
             Arc::new(SuperfileEntry {
+                constant_columns: None,
                 physical_schema: None,
                 stem: None,
                 birth_version: 0,
@@ -487,6 +491,7 @@ mod tests {
             );
             cols.insert(fid("_id"), ScalarStatsAgg::from_min_max(mn, mx));
             Arc::new(SuperfileEntry {
+                constant_columns: None,
                 physical_schema: None,
                 stem: None,
                 birth_version: 0,
