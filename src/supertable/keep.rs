@@ -512,6 +512,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SuperfileReader", "schema", NotACache),
     c("SuperfileReader", "id_column", NotACache),
     c("SuperfileReader", "n_docs", NotACache),
+    c("SuperfileReader", "packed_without_vectors", NotACache),
     c("SuperfileReader", "fts", Holds("FtsReader")),
     c(
         "SuperfileReader",
