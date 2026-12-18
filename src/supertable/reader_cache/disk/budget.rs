@@ -403,8 +403,9 @@ impl DiskCacheStore {
     /// Evict never-opened files (whole-file copies, then retained block files), then the copies
     /// the metadata budget let go, least recently used first, to bring `current_bytes` back under
     /// budget. Live cached entries are left to the async reservation path. Runs on paths that add
-    /// already-on-disk bytes without a reservation (restart scan, block adoption), so a read-only
-    /// reopen still self-corrects to budget.
+    /// already-on-disk bytes without a reservation (restart scan, block adoption) and once a
+    /// metadata load has applied the room it keeps whole, so a read-only reopen still
+    /// self-corrects to budget.
     pub(crate) fn trim_cold_to_budget(&self) {
         let budget = self.disk_budget_bytes();
         let cur = self.current_bytes.load(Ordering::Acquire);
@@ -671,13 +672,13 @@ impl DiskCacheStore {
     }
 
     /// Charge `bytes` of metadata already on disk when the table opens. They take the disk
-    /// either way, like the cache files found at startup, so they are counted at once; cache
-    /// files no read has opened go now, and the next reservation evicts the rest back under
-    /// the budget.
+    /// either way, like the cache files found at startup, so they are counted at once. The
+    /// cold-file trim waits for the metadata cache to apply the room of what it keeps whole
+    /// (`keep_whole`): those bytes are held beside this budget, so trimming now would evict
+    /// cache files for bytes the first load then takes out of the charge.
     pub(crate) fn adopt_metadata(&self, bytes: u64) {
         self.current_bytes.fetch_add(bytes, Ordering::Release);
         self.metadata_bytes.fetch_add(bytes, Ordering::AcqRel);
-        self.trim_cold_to_budget();
     }
 
     /// Give back `bytes` charged for metadata that left the disk.
@@ -2216,6 +2217,52 @@ mod tests {
         drop(metadata);
         assert_eq!(store.stats().metadata_bytes, 0);
         store.assert_budget_consistent();
+    }
+
+    /// A restart trims the disk budget only once a load has applied the room of the manifest
+    /// it keeps whole: the cold cache files do not make room for bytes the room then holds
+    /// beside the budget.
+    #[tokio::test]
+    async fn a_reopened_metadata_cache_trims_after_its_kept_whole_room() {
+        let file = tiny_superfile_bytes().len() as u64;
+        let budget = SCRATCH_TEST_BUDGET_FILES * file;
+        let (dir, store) = test_store_with(|cfg| cfg.disk_budget_bytes = budget);
+        let uris = cache_tiny_superfiles(&store, SCRATCH_TEST_BUDGET_FILES as usize).await;
+        let metadata_root = dir.path().join("metadata");
+        // A manifest larger than the whole disk budget, kept whole beside it.
+        let manifest_bytes = 2 * budget;
+        let manifest = Bytes::from(vec![7u8; manifest_bytes as usize]);
+        {
+            let metadata = MetadataDiskCache::new(
+                metadata_root.clone(),
+                METADATA_TEST_BUDGET_BYTES,
+                Some(Arc::clone(&store)),
+            )
+            .expect("metadata cache");
+            metadata.keep_whole(KeptWhole::Manifest, manifest_bytes);
+            assert!(metadata.put(ContentHash::of(&manifest), manifest).await);
+            assert_eq!(store.stats().metadata_bytes, 0);
+        }
+
+        // A restart: the cache files are cold, and the whole on-disk manifest is charged
+        // before any load has said how much of it is kept whole.
+        let restarted = reopen_store(&store, |cfg| cfg.disk_budget_bytes = budget);
+        let metadata = MetadataDiskCache::new(
+            metadata_root,
+            METADATA_TEST_BUDGET_BYTES,
+            Some(Arc::clone(&restarted)),
+        )
+        .expect("metadata cache");
+        assert_eq!(restarted.stats().metadata_bytes, manifest_bytes);
+        metadata.keep_whole(KeptWhole::Manifest, manifest_bytes);
+
+        assert_eq!(restarted.stats().metadata_bytes, 0);
+        assert_eq!(restarted.stats().n_evictions, 0);
+        assert!(
+            uris.iter().all(|uri| restarted.cache_path(uri).exists()),
+            "no cache file made room for the manifest"
+        );
+        restarted.assert_budget_consistent();
     }
 
     /// A metadata cache that is full swaps an old object for the new one within its own

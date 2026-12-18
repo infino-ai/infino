@@ -494,16 +494,17 @@ impl MetadataDiskCache {
     }
 
     /// Give the table's disk budget back what it is charged past what is
-    /// due: after objects leave, or the room kept whole grows.
-    fn release_excess_charge(&self) {
+    /// due: after objects leave, or the room kept whole grows. Returns
+    /// whether a charge was given back.
+    fn release_excess_charge(&self) -> bool {
         let Some(table_cache) = &self.table_cache else {
-            return;
+            return false;
         };
         loop {
             let charged = self.charged.load(Ordering::Acquire);
             let due = self.charge_due();
             if charged <= due {
-                return;
+                return false;
             }
             if self
                 .charged
@@ -511,7 +512,7 @@ impl MetadataDiskCache {
                 .is_ok()
             {
                 table_cache.release_metadata(charged - due);
-                return;
+                return true;
             }
         }
     }
@@ -927,8 +928,14 @@ impl MetadataDiskCache {
         };
         room.store(with_headroom, Ordering::Release);
         // A larger room leaves less to charge; a smaller one is charged by
-        // the next write.
-        self.release_excess_charge();
+        // the next write. Trim only once the room is applied: at open the
+        // whole on-disk cache is charged, so trimming earlier would evict
+        // cache files for bytes the room then holds beside the budget.
+        if self.release_excess_charge()
+            && let Some(table_cache) = &self.table_cache
+        {
+            table_cache.trim_cold_to_budget();
+        }
     }
 
     /// Snapshot of the cache's load. Cheap: reads atomics + a
