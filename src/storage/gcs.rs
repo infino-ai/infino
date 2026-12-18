@@ -310,12 +310,13 @@ impl StorageProvider for GcsStorageProvider {
         uri: &str,
         from: &dyn StorageProvider,
         from_uri: &str,
+        size: Option<u64>,
     ) -> Result<bool, StorageError> {
         let Some((_, key)) = from
             .server_side_key(from_uri)
             .filter(|(bucket, _)| *bucket == self.bucket)
         else {
-            return super::copy_through(self, uri, from, from_uri).await;
+            return super::copy_through(self, uri, from, from_uri, size).await;
         };
         let source = ObjPath::parse(&key).map_err(|e| StorageError::Permanent {
             uri: from_uri.into(),

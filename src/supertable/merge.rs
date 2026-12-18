@@ -59,9 +59,9 @@ const MAX_GRAFT_ROUNDS: usize = 8;
 /// Copies [`merge_tables`] keeps in flight when the store copies server side: each is one small request.
 const SERVER_COPIES_IN_FLIGHT: usize = 256;
 
-/// Copies [`merge_tables`] keeps in flight when they stream through this process: each holds a
-/// superfile in memory.
-const STREAMED_COPIES_IN_FLIGHT: usize = 4;
+/// Copies [`merge_tables`] keeps in flight when they stream through this process: each holds
+/// a few parts of its object in memory, whatever the object's size.
+const STREAMED_COPIES_IN_FLIGHT: usize = 8;
 
 fn backend(e: impl Display) -> InfinoError {
     InfinoError::Backend(format!("merge: {e}"))
@@ -76,11 +76,11 @@ fn store(e: impl Display) -> BuildError {
 }
 
 /// Objects `graft` needs under the destination, at the same keys as in the
-/// source: the superfiles the destination does not list yet, with sizes,
+/// source: the superfiles the destination does not list yet, with sizes where known,
 /// and with `reuse_term_index` every slice and tier the source's root names.
 #[derive(Debug, Default)]
 struct GraftObjects {
-    superfiles: Vec<(String, u64)>,
+    superfiles: Vec<(String, Option<u64>)>,
     term_index: Vec<String>,
     /// Whether the source's term-index layers can be stacked; when not, a
     /// graft makes the destination read every superfile to index it.
@@ -281,7 +281,7 @@ fn objects_to_copy(
         .map(|(_, e)| {
             (
                 e.storage_path(),
-                e.subsection_offsets.as_ref().map_or(0, |o| o.total_size),
+                e.subsection_offsets.as_ref().map(|o| o.total_size),
             )
         })
         .collect();
@@ -656,18 +656,22 @@ pub(crate) fn merge_tables(
             (storage.server_side_key(""), source_storage.server_side_key("")),
             (Some((a, _)), Some((b, _))) if a == b
         );
-        let keys: Vec<&String> = objects
+        let keys: Vec<(&String, Option<u64>)> = objects
             .superfiles
             .iter()
-            .map(|(key, _)| key)
-            .chain(&objects.term_index)
+            .map(|(key, size)| (key, *size))
+            .chain(objects.term_index.iter().map(|key| (key, None)))
             .collect();
         let copied: Vec<bool> = table
             .block_on_query(
                 stream::iter(&keys)
-                    .map(|key| {
+                    .map(|&(key, size)| {
                         let (storage, source_storage) = (&storage, &source_storage);
-                        async move { storage.copy_in(key, source_storage.as_ref(), key).await }
+                        async move {
+                            storage
+                                .copy_in(key, source_storage.as_ref(), key, size)
+                                .await
+                        }
                     })
                     .buffer_unordered(match server_side {
                         true => SERVER_COPIES_IN_FLIGHT,
