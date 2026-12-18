@@ -70,7 +70,7 @@ use dashmap::DashMap;
 use datafusion::{
     catalog::{Session, TableProvider},
     common::{
-        ColumnStatistics, DFSchema, Statistics,
+        Column, ColumnStatistics, DFSchema, Statistics,
         runtime::SpawnedTask,
         stats::Precision,
         tree_node::{TreeNode, TreeNodeRecursion},
@@ -7468,10 +7468,11 @@ impl PruneLowering<'_> {
 /// [`ScalarPredicate`]s for superfile skip.
 ///
 /// Each top-level filter is treated as a conjunct; nested `AND`s
-/// are flattened. Only `column <op> literal` (and the mirrored
-/// `literal <op> column`) shapes over a column present in `schema`
-/// are recognized — everything else is silently dropped (it just
-/// doesn't contribute pruning; `FilterExec` still applies it).
+/// are flattened. `column <op> literal` (and the mirrored
+/// `literal <op> column`) shapes over a column present in `schema` are
+/// recognized, and so is a boolean column tested on its own ([`flag_test`]);
+/// everything else is dropped (it just doesn't contribute pruning;
+/// `FilterExec` still applies it).
 pub(crate) fn exprs_to_scalar_predicates(
     filters: &[Expr],
     schema: &SchemaRef,
@@ -7752,13 +7753,8 @@ fn collect_conjuncts(expr: &Expr, schema: &SchemaRef, out: &mut Vec<ScalarPredic
 /// planner simplifies `flag = true` to `flag` before a scan sees it, so
 /// without this a filter on a flag reads every file.
 pub(crate) fn flag_test(expr: &Expr, schema: &SchemaRef) -> Option<ScalarPredicate> {
-    let (column, value) = match expr {
-        Expr::Column(c) => (c, true),
-        Expr::IsTrue(inner) => (bare_column(inner)?, true),
-        Expr::Not(inner) | Expr::IsFalse(inner) => (bare_column(inner)?, false),
-        _ => return None,
-    };
-    let field = schema.field_with_name(&column.name).ok()?;
+    let (column, value) = flag_shape(expr)?;
+    let (_, field) = schema.column_with_name(&column.name)?;
     (field.data_type() == &DataType::Boolean).then(|| ScalarPredicate {
         column: column.name.clone(),
         op: ScalarOp::Eq,
@@ -7766,10 +7762,17 @@ pub(crate) fn flag_test(expr: &Expr, schema: &SchemaRef) -> Option<ScalarPredica
     })
 }
 
-/// The column `expr` is, when it is a bare one.
-fn bare_column(expr: &Expr) -> Option<&datafusion::common::Column> {
+/// The column a filter tests on its own and the value it keeps rows for:
+/// `c` and `c IS TRUE` keep `true`, `NOT c` and `c IS FALSE` keep `false`.
+/// Reads the shape only, not the column's type: [`flag_test`] checks that
+/// against the schema, and the covered-aggregate rewrite, which has no
+/// schema, classifies files on the column's statistics, which a column of
+/// another type never matches against a boolean.
+pub(crate) fn flag_shape(expr: &Expr) -> Option<(&Column, bool)> {
     match expr {
-        Expr::Column(c) => Some(c),
+        Expr::Column(c) => Some((c, true)),
+        Expr::IsTrue(inner) => Some((inner.try_as_col()?, true)),
+        Expr::Not(inner) | Expr::IsFalse(inner) => Some((inner.try_as_col()?, false)),
         _ => None,
     }
 }
@@ -8142,9 +8145,9 @@ pub(crate) mod tests {
         },
     };
     use arrow_array::{
-        Array, Date32Array, Float32Array, Float64Array, Int64Array, LargeStringArray, RecordBatch,
-        RecordBatchIterator, StringArray, TimestampNanosecondArray, TimestampSecondArray,
-        cast::AsArray,
+        Array, BooleanArray, Date32Array, Float32Array, Float64Array, Int64Array, LargeStringArray,
+        RecordBatch, RecordBatchIterator, StringArray, TimestampNanosecondArray,
+        TimestampSecondArray, cast::AsArray,
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use datafusion::{
@@ -8494,7 +8497,13 @@ pub(crate) mod tests {
         assert_eq!(one(!col("flag")), flag(false));
         assert_eq!(one(col("flag").is_false()), flag(false));
         assert!(one(!col("x").gt(lit(1_i64))).is_empty());
+        assert!(one(col("x")).is_empty(), "a bare column of another type");
+        assert!(
+            one(!col("x")).is_empty(),
+            "NOT over a column of another type"
+        );
         assert!(one(col("flag").is_not_true()).is_empty());
+        assert!(one(col("flag").is_not_false()).is_empty());
         let both = exprs_to_scalar_predicates(&[col("flag").and(col("x").gt(lit(1_i64)))], &s);
         assert_eq!(both.len(), 2);
         assert_eq!(both[0].column, "flag");
@@ -9050,6 +9059,74 @@ pub(crate) mod tests {
             0,
             "a range before the table's first row keeps nothing"
         );
+    }
+
+    /// Two flag columns over three superfiles: `quiet` all false with `loud`
+    /// all true; `quiet` true and NULL; `quiet` mixed. With `loud` false in
+    /// the last two.
+    fn provider_over_flag_superfiles() -> (SupertableProvider, runtime::Runtime) {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("quiet", DataType::Boolean, true),
+            Field::new("loud", DataType::Boolean, true),
+        ]));
+        let pool = Arc::new(
+            ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("pool"),
+        );
+        let opts = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("opts")
+            .with_writer_pool(pool);
+        let st = Supertable::create(opts).expect("create");
+        let mut w = st.writer().expect("writer");
+        for (quiet, loud) in [
+            ([Some(false), Some(false)], [Some(true), Some(true)]),
+            ([Some(true), None], [Some(false), Some(false)]),
+            ([Some(true), Some(false)], [Some(false), Some(false)]),
+        ] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(BooleanArray::from(quiet.to_vec())),
+                    Arc::new(BooleanArray::from(loud.to_vec())),
+                ],
+            )
+            .expect("batch");
+            w.append(&batch).expect("append");
+            w.commit().expect("commit");
+        }
+        (provider_of(&st), query_runtime())
+    }
+
+    /// A flag tested on its own keeps only the superfiles whose statistics
+    /// allow a match, in every shape the planner leaves it in, and inside an
+    /// `OR`, which keeps the union of its branches' superfiles.
+    #[test]
+    fn superfile_prune_by_flag() {
+        let (provider, rt) = provider_over_flag_superfiles();
+        let survivors = |filters: &[Expr]| rt.block_on(provider.surviving_superfile_count(filters));
+        assert_eq!(survivors(&[]), 3);
+        for (filter, want, case) in [
+            (col("quiet"), 2, "quiet: the two files holding a true"),
+            (col("quiet").is_true(), 2, "quiet IS TRUE"),
+            (
+                !col("quiet"),
+                2,
+                "NOT quiet: the all-false and the mixed file",
+            ),
+            (col("quiet").is_false(), 2, "quiet IS FALSE"),
+            (col("loud"), 1, "loud: true only in the first file"),
+            (col("quiet").or(col("loud")), 3, "quiet OR loud"),
+            (
+                (!col("quiet")).or(col("loud")),
+                2,
+                "NOT quiet OR loud: the true-and-NULL file holds neither",
+            ),
+            (col("quiet").and(col("loud")), 0, "no file holds both"),
+        ] {
+            assert_eq!(survivors(from_ref(&filter)), want, "{case}");
+        }
     }
 
     /// An `OR` prunes like the union of its branches: a superfile is
