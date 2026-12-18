@@ -668,6 +668,11 @@ pub struct SupertableOptions {
     /// of the options, so a test can switch it mid-way.
     #[cfg(test)]
     pub(crate) writes_without_flag_index: Arc<std::sync::atomic::AtomicBool>,
+    /// Split every cell of a bulk repack streamed (`stream_split_cell`),
+    /// as one whose whole split the memory budget refuses is, so a test
+    /// reaches that path with a few rows.
+    #[cfg(test)]
+    pub(crate) streams_cell_splits: Arc<std::sync::atomic::AtomicBool>,
     /// Single-slot cache for the user table's fp32 fine centroids, hydrated
     /// once per manifest generation from the FULL manifest parts on the
     /// first stripped-summary rescore (consumers open with routing parts,
@@ -1048,6 +1053,7 @@ impl SupertableOptions {
             row_group_size: None,
             #[cfg(test)]
             writes_without_flag_index: Arc::default(),
+            streams_cell_splits: Arc::default(),
             user_centroid_cache: Arc::new(TokioMutex::new(None)),
             prepopulate_cache_on_commit: true,
             partition_strategy: None,

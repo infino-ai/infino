@@ -2884,6 +2884,20 @@ impl VectorReader {
         &self,
         col_idx: usize,
     ) -> Result<Vec<MaterializedIvfRow>, BuildError> {
+        self.materialized_cell_rows_range_at(col_idx, 0..usize::MAX)
+    }
+
+    /// The rows at positions `rows` of one cell column slot, in stored order
+    /// (fine cluster by fine cluster, the order [`Self::materialized_cell_rows_at`]
+    /// returns), decoded from resident bytes. A range past the slot's rows is
+    /// cut to them. Lets a pass over a large cell hold a piece of its rows
+    /// decoded at a time rather than all of them: the stored bytes stay mapped
+    /// and paged, while a decoded row carries its codes in heap vectors.
+    pub(crate) fn materialized_cell_rows_range_at(
+        &self,
+        col_idx: usize,
+        rows: std::ops::Range<usize>,
+    ) -> Result<Vec<MaterializedIvfRow>, BuildError> {
         let col = self.columns.get(col_idx).ok_or_else(|| {
             BuildError::VectorSchemaMismatch(format!("cell column index {col_idx} out of range"))
         })?;
@@ -2921,7 +2935,7 @@ impl VectorReader {
             .source
             .try_get_range_sync(col.subsection_range.clone())
             .ok_or(BuildError::VectorReadError)?;
-        Self::parse_materialized_index_rows(col, sub.as_ref(), &scale, &offset)
+        Self::parse_materialized_index_rows_in(col, sub.as_ref(), &scale, &offset, rows)
     }
 
     /// Async materialize of one cell column slot (v1 single column or one
@@ -3160,6 +3174,19 @@ impl VectorReader {
         scale: &[f32],
         offset: &[f32],
     ) -> Result<Vec<MaterializedIvfRow>, BuildError> {
+        Self::parse_materialized_index_rows_in(col, sub, scale, offset, 0..usize::MAX)
+    }
+
+    /// [`Self::parse_materialized_index_rows`] for the rows at positions
+    /// `rows` in stored order only; clusters wholly outside the range are
+    /// skipped without decoding.
+    fn parse_materialized_index_rows_in(
+        col: &ColumnReader,
+        sub: &[u8],
+        scale: &[f32],
+        offset: &[f32],
+        rows: std::ops::Range<usize>,
+    ) -> Result<Vec<MaterializedIvfRow>, BuildError> {
         let dim = col.dim;
         let code_bytes = col.quant.code_bytes();
         let stride = col.per_cluster_doc_stride();
@@ -3182,14 +3209,24 @@ impl VectorReader {
         // caller later overlays from a scalar `_id` column.
         let stable_ids_rel = col.stable_ids_off;
 
-        let mut out = Vec::with_capacity(col.n_docs as usize);
+        let n_docs = col.n_docs as usize;
+        let rows = rows.start.min(n_docs)..rows.end.min(n_docs);
+        let mut out = Vec::with_capacity(rows.len());
+        // Stored-order position of cluster `c`'s first row.
+        let mut first = 0usize;
         for c in 0..n_cent {
+            if first >= rows.end {
+                break;
+            }
             let e = col.cluster_idx_off + c * CLUSTER_IDX_ENTRY_BYTES;
             let doc_off = u32_at(e)? as usize;
             let count = u32_at(e + CLUSTER_IDX_COUNT_OFFSET)? as usize;
-            if count == 0 {
+            let start = first;
+            first += count;
+            if count == 0 || first <= rows.start {
                 continue;
             }
+            let wanted = rows.start.saturating_sub(start)..(rows.end - start).min(count);
             let block = col.per_cluster_blocks_off + doc_off * stride;
             let doc_ids_at = block + count * code_bytes;
             let full_at = block + count * (code_bytes + id_bytes);
@@ -3218,7 +3255,7 @@ impl VectorReader {
                         std::sync::Arc::from(Vec::new()),
                     )
                 };
-            for i in 0..count {
+            for i in wanted {
                 let local_id = u32_at(doc_ids_at + i * id_bytes)?;
                 let rabitq = sub
                     .get(block + i * code_bytes..block + (i + 1) * code_bytes)

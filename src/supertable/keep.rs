@@ -243,6 +243,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     ),
     c("SupertableOptions", "row_group_size", NotACache),
     c("SupertableOptions", "writes_without_flag_index", NotACache),
+    c("SupertableOptions", "streams_cell_splits", NotACache),
     c(
         "SupertableOptions",
         "user_centroid_cache",

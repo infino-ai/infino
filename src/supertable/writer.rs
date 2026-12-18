@@ -164,7 +164,7 @@ use crate::{
                 build_merged_subsection_from_spilled_materialized, cell_build_peak_bytes,
             },
             cell_posting::{EncodedCellRow, MaterializedIvfRow, transcode_clamped_components},
-            distance::Metric,
+            distance::{Metric, distance},
             hnsw::PayloadKind,
             ivf_merge::{
                 MergedIvfSubsection, fine_run_target_n_cent, merge_fragment_subsections,
@@ -10108,6 +10108,18 @@ async fn open_ivf_reader_with_tombstones(
     entry: &Arc<SuperfileEntry>,
     now: time::Instant,
 ) -> Result<(Arc<SuperfileReader>, Option<Arc<roaring::RoaringBitmap>>), BuildError> {
+    open_ivf_reader_for(inner, entry, now, ReadIntent::Warm).await
+}
+
+/// [`open_ivf_reader_with_tombstones`] under `intent`: the streamed split
+/// loads each parent whole ([`ReadIntent::Load`]), so its cell's bytes are
+/// mapped and read a piece at a time without a download per piece.
+async fn open_ivf_reader_for(
+    inner: &SupertableInner,
+    entry: &Arc<SuperfileEntry>,
+    now: time::Instant,
+    intent: ReadIntent,
+) -> Result<(Arc<SuperfileReader>, Option<Arc<roaring::RoaringBitmap>>), BuildError> {
     let storage = inner
         .options
         .storage
@@ -10125,7 +10137,7 @@ async fn open_ivf_reader_with_tombstones(
         disk_cache,
         Some(storage),
         entry,
-        ReadIntent::Warm,
+        intent,
     )
     .await
     .map_err(BuildError::from)?;
@@ -12213,6 +12225,319 @@ struct RepackedSplit {
     packed: Vec<(u32, SpilledPackedCell)>,
 }
 
+/// Add one packed split to a repack's commit: its parents give up the cell,
+/// its children take their counts, and their packed cells wait for the
+/// shard assembly.
+fn fold_repacked_split(
+    split: RepackedSplit,
+    superseded_additions: &mut BTreeMap<Uuid, BTreeSet<u32>>,
+    count_updates: &mut HashMap<u32, u32>,
+    committed_cells: &mut Vec<(u32, Vec<(u32, u64)>)>,
+    packed_children: &mut Vec<(u32, SpilledPackedCell)>,
+) {
+    for parent in &split.parent_ids {
+        superseded_additions
+            .entry(*parent)
+            .or_default()
+            .insert(split.cell);
+    }
+    count_updates.extend(
+        split
+            .child_ids
+            .iter()
+            .copied()
+            .zip(split.child_counts.iter().copied()),
+    );
+    committed_cells.push((
+        split.cell,
+        split
+            .child_ids
+            .iter()
+            .copied()
+            .zip(split.child_counts.iter().map(|&c| u64::from(c)))
+            .collect(),
+    ));
+    packed_children.extend(split.packed);
+}
+
+/// Rows of a cell the streamed split ([`stream_split_cell`]) decodes at a
+/// time.
+const STREAMED_SPLIT_CHUNK_ROWS: usize = 65_536;
+
+/// Most rows the streamed split plans a cell's children from: a uniform
+/// sample of the cell's live rows, as many as the k-way planner trains on
+/// at the largest child count the self-tune reaches for a cell of tens of
+/// millions of rows.
+const STREAMED_SPLIT_SAMPLE_ROWS: usize = 262_144;
+
+/// Mixed with the cell id to seed the streamed split's row sample, so a
+/// cell samples the same rows each time its parents are the same.
+const STREAMED_SPLIT_SAMPLE_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Most children a split of `rows` rows makes: the cap-derived count the
+/// self-tune starts from, times the most it raises it by.
+fn streamed_split_max_children(rows: u64) -> u64 {
+    rows.div_ceil(opann::cell_split_doc_cap().max(1))
+        .max(2)
+        .saturating_mul(opann::SPLIT_SELF_TUNE_K_MAX_FACTOR as u64)
+}
+
+/// Resident bytes the streamed split of a cell of `rows` rows holds at
+/// most: its sample and one decoded piece at the split's per-row estimate,
+/// and each child's open spill (two files, each behind a 1 MiB buffer).
+fn streamed_split_resident_bytes(rows: u64, dim: u32) -> u64 {
+    let held = (STREAMED_SPLIT_SAMPLE_ROWS + STREAMED_SPLIT_CHUNK_ROWS) as u64;
+    estimate_split_resident_bytes(held, dim)
+        .saturating_add(streamed_split_max_children(rows).saturating_mul(2 * MIB as u64))
+}
+
+/// The next value of a splitmix64 sequence in `state`.
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Visit the live rows `cell` holds in each of `parents`, at most
+/// [`STREAMED_SPLIT_CHUNK_ROWS`] decoded at a time, in a fixed order: the
+/// parents in the order given, each one's rows in stored order. A parent
+/// that is not a packed multi-cell superfile is an error: every superfile a
+/// cell split reads is one.
+fn for_each_cell_chunk(
+    parents: &[(Arc<SuperfileReader>, Option<Arc<roaring::RoaringBitmap>>)],
+    cell: u32,
+    mut visit: impl FnMut(Vec<MaterializedIvfRow>) -> Result<(), BuildError>,
+) -> Result<(), BuildError> {
+    for (reader, tombstones) in parents {
+        let vec_reader = reader.vec().ok_or_else(|| {
+            BuildError::Store("streamed cell split: parent has no vector index".into())
+        })?;
+        if !vec_reader.is_multi_cell() {
+            return Err(BuildError::Store(
+                "streamed cell split: parent is not a packed multi-cell superfile".into(),
+            ));
+        }
+        // File-local doc bases follow cell-directory order, as in
+        // `group_multicell_rows`.
+        let mut base = 0u32;
+        let mut slot = None;
+        for (ci, (&id, config)) in vec_reader
+            .packed_cell_ids()
+            .iter()
+            .zip(vec_reader.vector_columns_config())
+            .enumerate()
+        {
+            if id == cell {
+                slot = Some((ci, base, config.n_docs as usize));
+                break;
+            }
+            base = base.saturating_add(config.n_docs);
+        }
+        let Some((ci, base, n_docs)) = slot else {
+            continue;
+        };
+        let mut start = 0usize;
+        while start < n_docs {
+            let end = (start + STREAMED_SPLIT_CHUNK_ROWS).min(n_docs);
+            let mut rows = vec_reader.materialized_cell_rows_range_at(ci, start..end)?;
+            if let Some(bitmap) = tombstones {
+                rows.retain(|row| !bitmap.contains(base + row.local_doc_id));
+            }
+            visit(rows)?;
+            start = end;
+        }
+    }
+    Ok(())
+}
+
+/// A cell split by [`stream_split_cell`], and the grid with its children's
+/// ids folded in.
+struct StreamedSplit {
+    split: RepackedSplit,
+    clusters: ClusterCentroids,
+}
+
+/// Split one over-cap `cell` without holding its rows, for a cell whose
+/// whole-cell split the memory budget refuses. Two passes over its parents,
+/// each decoding [`STREAMED_SPLIT_CHUNK_ROWS`] rows at a time:
+///
+/// 1. **Plan** — a seeded uniform sample of at most
+///    [`STREAMED_SPLIT_SAMPLE_ROWS`] live rows; the k-way planner picks the
+///    children's centroids from it, starting at the cap-derived count for
+///    the cell's live rows. The ids fold onto `clusters`.
+/// 2. **Route** — each row goes to its nearest child with room, each child
+///    holding at most its share of the live rows (the planner's
+///    capacitated assignment, filled in read order), and is spilled to that
+///    child's file on `scratch`.
+///
+/// Each child is then packed from its spill, as the repack packs one.
+/// `Ok(None)` (warned, with why) leaves the cell whole: too few live rows to
+/// split (under the cap with the modality trigger on, the whole-cell
+/// decision reads every row), or a plan without two children.
+#[allow(clippy::too_many_arguments)]
+async fn stream_split_cell(
+    inner: &Arc<SupertableInner>,
+    cell: u32,
+    parents: Vec<Arc<SuperfileEntry>>,
+    clusters: &ClusterCentroids,
+    metric: Metric,
+    modality_d: f64,
+    vector_config: &VectorConfig,
+    scratch: &Path,
+    now: time::Instant,
+) -> Result<Option<StreamedSplit>, BuildError> {
+    let mut readers = Vec::with_capacity(parents.len());
+    for parent in &parents {
+        readers.push(open_ivf_reader_for(inner, parent, now, ReadIntent::Load).await?);
+    }
+    let parent_ids: Vec<Uuid> = parents.iter().map(|entry| entry.superfile_id).collect();
+    let clusters = clusters.clone();
+    let vector_config = vector_config.clone();
+    let scratch = scratch.to_path_buf();
+    run_on_pool(Some(maint_pool()?), "streamed cell split", move || {
+        let dim = clusters.dim as usize;
+        // Pass 1: a reservoir sample of the live rows, and their count.
+        let mut sample: Vec<MaterializedIvfRow> = Vec::new();
+        let mut live = 0u64;
+        let mut state = STREAMED_SPLIT_SAMPLE_SEED ^ u64::from(cell);
+        for_each_cell_chunk(&readers, cell, |rows| {
+            for row in rows {
+                if sample.len() < STREAMED_SPLIT_SAMPLE_ROWS {
+                    sample.push(row);
+                } else {
+                    let at = splitmix64(&mut state) % (live + 1);
+                    if let Some(slot) = usize::try_from(at)
+                        .ok()
+                        .and_then(|at| sample.get_mut(at))
+                    {
+                        *slot = row;
+                    }
+                }
+                live += 1;
+            }
+            Ok(())
+        })?;
+        // The whole-cell split's decision (`cell_split_plan`) on the live
+        // rows: over the cap, or with the modality trigger off, the cell
+        // splits into the cap-derived count. Below the cap with the trigger
+        // on, the decision needs the mode count of every row, which a sample
+        // does not give: the cell stays whole.
+        if live < MIN_ROWS_TO_SPLIT_CELL as u64
+            || (modality_d > 0.0 && !opann::split_overflow_needed(live))
+        {
+            warn!(
+                cell,
+                live_rows = live,
+                "streamed cell split: too few live rows past the cap to split; the cell stays whole"
+            );
+            return Ok(None);
+        }
+        let k = usize::try_from(live.div_ceil(opann::cell_split_doc_cap().max(1)))
+            .unwrap_or(usize::MAX)
+            .max(2);
+        let refs: Vec<&EncodedCellRow> = sample.iter().map(|row| &row.encoded).collect();
+        let (centroids, _) = opann::plan_sq8_split_kway(&refs, &clusters, cell, metric, k, true);
+        drop(refs);
+        drop(sample);
+        if centroids.is_empty() || centroids.len() % dim != 0 || centroids.len() / dim < 2 {
+            warn!(
+                cell,
+                centroid_floats = centroids.len(),
+                dim,
+                "streamed cell split: the plan has fewer than two children; the cell stays whole"
+            );
+            return Ok(None);
+        }
+        let children = centroids.len() / dim;
+        let (next_clusters, mut ids) =
+            opann::insert_split_centroids_batch(&clusters, &[(cell, centroids.as_slice(), children)]);
+        let child_ids = ids.pop().filter(|ids| ids.len() == children).ok_or_else(|| {
+            BuildError::Store(format!(
+                "streamed cell split: cell {cell} folded to the wrong number of child ids"
+            ))
+        })?;
+
+        // Pass 2: route each live row to its nearest child with room.
+        let room = live.div_ceil(children as u64);
+        let mut counts = vec![0u64; children];
+        let mut spills: HashMap<u32, MaterializedRowSpillWriter> = HashMap::new();
+        let mut added: HashMap<u32, u32> = HashMap::new();
+        let mut distances = vec![0f32; children];
+        for_each_cell_chunk(&readers, cell, |rows| {
+            for row in rows {
+                let vector = opann::dequantize_row(&row.encoded, dim);
+                for (child, distance_to) in distances.iter_mut().enumerate() {
+                    *distance_to = distance(
+                        metric,
+                        &vector,
+                        &centroids[child * dim..(child + 1) * dim],
+                    );
+                }
+                let nearest_with_room = (0..children)
+                    .filter(|&child| counts[child] < room)
+                    .min_by(|&a, &b| distances[a].total_cmp(&distances[b]));
+                // Every child full: the shares cover the live rows, so only a
+                // second pass that read more rows than the first gets here.
+                let child = nearest_with_room.ok_or_else(|| {
+                    BuildError::Store(format!(
+                        "streamed cell split: cell {cell} read more live rows than its sample pass counted"
+                    ))
+                })?;
+                spill_row_to_cell(&mut spills, &mut added, &scratch, child_ids[child], &row)?;
+                counts[child] += 1;
+            }
+            Ok(())
+        })?;
+        let routed: u64 = counts.iter().sum();
+        if routed != live {
+            return Err(BuildError::Store(format!(
+                "streamed cell split: cell {cell} routed {routed} rows of the {live} its sample pass counted"
+            )));
+        }
+
+        // Pack each child from its spill.
+        let mut packed = Vec::with_capacity(children);
+        let mut child_counts = Vec::with_capacity(children);
+        for (&child_id, &count) in child_ids.iter().zip(&counts) {
+            child_counts.push(u32::try_from(count).map_err(|_| {
+                BuildError::Store(format!(
+                    "streamed cell split: child {child_id} holds {count} rows, past a cell's count"
+                ))
+            })?);
+            let Some(writer) = spills.remove(&child_id) else {
+                continue;
+            };
+            let spill = writer.finish()?;
+            let packed_cell =
+                build_spilled_packed_cell_from_rows(&scratch, child_id, &spill, &vector_config)?;
+            spill.remove_files();
+            packed.push((child_id, packed_cell));
+        }
+        info!(
+            cell,
+            live_rows = live,
+            children,
+            largest_child = counts.iter().copied().max().unwrap_or(0),
+            smallest_child = counts.iter().copied().min().unwrap_or(0),
+            "streamed cell split: split without holding the cell"
+        );
+        Ok(Some(StreamedSplit {
+            split: RepackedSplit {
+                cell,
+                parent_ids,
+                child_ids,
+                child_counts,
+                packed,
+            },
+            clusters: next_clusters,
+        }))
+    })
+    .await
+    .map_err(|e| BuildError::Store(e.to_string()))?
+}
+
 /// Build one split child as a packed single-cell superfile (extracted from
 /// the singleton path's inline closure so the batch wave can call it on the
 /// maintenance pool). Pure per-child work — no shared mutable state, safe to
@@ -12786,11 +13111,28 @@ pub(in crate::supertable) async fn split_repack_bulk(
         // against the connection budget; on denial shrink to the largest
         // cell alone, re-queueing the rest. A lone cell the budget still
         // denies is not split this pass (parity with the batched loop).
+        #[cfg(test)]
+        let streams_every_cell = inner
+            .options
+            .streams_cell_splits
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let streams_every_cell = false;
+        if streams_every_cell && wave_cells.len() > 1 {
+            let mut restored: Vec<(u32, u64)> = wave_cells
+                .split_off(1)
+                .into_iter()
+                .map(|cell| (cell, cell_bytes.get(&cell).copied().unwrap_or(0)))
+                .collect();
+            restored.append(&mut queue);
+            queue = restored;
+        }
         let wave_reservation: Option<Reservation> = match inner
             .options
             .connection_memory_budget
             .try_reserve(usize::try_from(wave_bytes).unwrap_or(usize::MAX))
         {
+            _ if streams_every_cell => None,
             Ok(reservation) => Some(reservation),
             Err(_) if wave_cells.len() > 1 => {
                 let requeue: Vec<(u32, u64)> = wave_cells
@@ -12813,10 +13155,50 @@ pub(in crate::supertable) async fn split_repack_bulk(
             }
             Err(_) => None,
         };
+        // A lone cell the budget refuses whole is split streamed: its rows
+        // are read a piece at a time and spilled to its children, so it
+        // holds a bounded window whatever the cell's size. Only a budget
+        // that refuses even that window leaves the cell whole.
         let Some(_wave_reservation) = wave_reservation else {
             let cell = wave_cells[0];
-            refuse_unreserved_split(cell, cell_bytes.get(&cell).copied().unwrap_or(0), dim);
-            noop_cells.push(cell);
+            let rows = cell_bytes.get(&cell).copied().unwrap_or(0);
+            let window =
+                usize::try_from(streamed_split_resident_bytes(rows, dim)).unwrap_or(usize::MAX);
+            let Ok(reservation) = inner.options.connection_memory_budget.try_reserve(window) else {
+                refuse_unreserved_split(cell, rows, dim);
+                noop_cells.push(cell);
+                continue;
+            };
+            let parents = live_split_extraction_jobs(&[cell], parents_by_cell, superseded_map)
+                .into_iter()
+                .flat_map(|(_, parents)| parents)
+                .collect();
+            let streamed = stream_split_cell(
+                inner,
+                cell,
+                parents,
+                &running_clusters,
+                metric,
+                modality_d,
+                &base_cfg,
+                &scratch,
+                now,
+            )
+            .await?;
+            drop(reservation);
+            match streamed {
+                Some(StreamedSplit { split, clusters }) => {
+                    running_clusters = clusters;
+                    fold_repacked_split(
+                        split,
+                        &mut superseded_additions,
+                        &mut count_updates,
+                        &mut committed_cells,
+                        &mut packed_children,
+                    );
+                }
+                None => noop_cells.push(cell),
+            }
             continue;
         };
 
@@ -12989,29 +13371,13 @@ pub(in crate::supertable) async fn split_repack_bulk(
             .map_err(|e| BuildError::Store(e.to_string()))??;
 
         for split in repacked {
-            for parent in &split.parent_ids {
-                superseded_additions
-                    .entry(*parent)
-                    .or_default()
-                    .insert(split.cell);
-            }
-            count_updates.extend(
-                split
-                    .child_ids
-                    .iter()
-                    .copied()
-                    .zip(split.child_counts.iter().copied()),
+            fold_repacked_split(
+                split,
+                &mut superseded_additions,
+                &mut count_updates,
+                &mut committed_cells,
+                &mut packed_children,
             );
-            committed_cells.push((
-                split.cell,
-                split
-                    .child_ids
-                    .iter()
-                    .copied()
-                    .zip(split.child_counts.iter().map(|&c| u64::from(c)))
-                    .collect(),
-            ));
-            packed_children.extend(split.packed);
         }
     }
     record("waves", wave);
@@ -13414,10 +13780,32 @@ pub(in crate::supertable) async fn split_overflow_cells(
                 }
             }
         };
+        // A lone cell the budget refuses whole goes through the repack, which
+        // splits it streamed (see `stream_split_cell`) and commits its
+        // children packed; a cell it leaves whole comes back as a no-op, and
+        // is not tried again this pass.
         let Some(reservation) = reservation else {
             let cell = batch[0];
-            refuse_unreserved_split(cell, cell_counts.get(&cell).copied().unwrap_or(0), dim);
-            unsplittable.insert(cell);
+            let rows = cell_counts.get(&cell).copied().unwrap_or(0);
+            let batch_manifest = inner.manifest.load_full();
+            let outcome = split_repack_bulk(
+                &inner,
+                &batch_manifest,
+                vec![(cell, rows)],
+                modality_d,
+                &parents_by_cell,
+            )
+            .await?;
+            apply_split_outcome_to_pass(
+                outcome,
+                &mut cell_counts,
+                &mut unsplittable,
+                &mut parents_by_cell,
+                &mut splits_committed,
+            );
+            if splits_committed >= MAX_SPLITS_PER_OPTIMIZE {
+                break;
+            }
             continue;
         };
         // Freshest snapshot per batch — batch N+1 must see batch N's
