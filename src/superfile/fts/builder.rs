@@ -96,6 +96,7 @@ use std::{
     fs,
     fs::File,
     io::{self, BufReader, BufWriter, Error, ErrorKind, Read, Seek, SeekFrom, Write},
+    iter,
     mem::{self, transmute},
     ops::Range,
     path::{Path, PathBuf},
@@ -1957,6 +1958,21 @@ struct HeadOut {
     /// being gathered; zero where none. Reset through `buckets` after each
     /// term, so a rare term does not clear the whole table.
     bucket_scratch: Vec<u32>,
+}
+
+impl HeadOut {
+    /// A head of `df` documents with none kept and nothing to rank them by.
+    fn count_only(&mut self, df: u64, enc: &TermEncoding<'_>) {
+        self.df = df;
+        self.facts.clear();
+        // Encoded as an empty head (its count alone), which the table's index reads back.
+        push_head(&mut self.facts, iter::empty());
+        self.buckets.clear();
+        self.bound = 0.0;
+        self.tail = 0.0;
+        self.avgdl = enc.avgdl;
+        self.params = enc.params;
+    }
 }
 
 /// A term with at most this many documents in a blob keeps every one in
@@ -5116,16 +5132,22 @@ fn encode_term(
             )
         }));
     };
-    if enc.heads {
-        score_all(scratch);
-        term_head(
-            pairs,
-            &scratch.scores,
-            enc,
-            &mut scratch.head_heap,
-            &mut scratch.head_kept,
-            &mut scratch.head,
-        );
+    match (enc.heads, enc.scored) {
+        (true, true) => {
+            score_all(scratch);
+            term_head(
+                pairs,
+                &scratch.scores,
+                enc,
+                &mut scratch.head_heap,
+                &mut scratch.head_kept,
+                &mut scratch.head,
+            );
+        }
+        // Nothing ranks an unscored column: its terms reach the table's index with their
+        // document count only, which routes a filter to the files that hold them.
+        (true, false) => scratch.head.count_only(pairs.len() as u64, enc),
+        (false, _) => {}
     }
 
     // A df=1 posting inlines into the dictionary entry when the WHOLE
@@ -5181,7 +5203,7 @@ fn encode_term(
         EncodedTerm::Short
     } else {
         profile.encode_pfor += 1;
-        if !enc.heads {
+        if !(enc.heads && enc.scored) {
             score_all(scratch);
         }
         // Reuse `scratch.encoded_blocks` / `scratch.min_dl_per_block`

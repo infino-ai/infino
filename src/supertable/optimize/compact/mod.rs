@@ -3435,8 +3435,8 @@ mod tests {
 
     use arrow::util::pretty::pretty_format_batches;
     use arrow_array::{
-        ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, Int64Array, LargeStringArray,
-        RecordBatch,
+        ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array, Int64Array,
+        LargeStringArray, RecordBatch,
     };
     use arrow_schema::{DataType, Field, Schema};
     use async_trait::async_trait;
@@ -7184,6 +7184,61 @@ mod tests {
             );
             let got = st.reader().expect("reader").query_sql(&sql).expect("sql");
             assert_eq!(titles_of(&got), vec![expected[n].clone()], "doc {n}");
+        }
+    }
+
+    /// A merge chooses its blob's document order from the text it indexes. A table whose only
+    /// full-text column is the flag index has no text to cluster by: the merged file keeps its
+    /// documents in row order, with no doc map, as a table without booleans does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_merge_does_not_order_documents_by_their_flags() {
+        const BATCHES: usize = 60;
+        const PER_BATCH: usize = 80;
+        /// Each flag is true in one row in this many: common enough to group rows by.
+        const TRUE_EVERY: [usize; 3] = [3, 5, 7];
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let pool = Arc::new(
+            ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("pool"),
+        );
+        let mut fields = vec![Field::new("title", DataType::LargeUtf8, false)];
+        fields.extend(
+            (0..TRUE_EVERY.len()).map(|f| Field::new(format!("f{f}"), DataType::Boolean, true)),
+        );
+        let schema = Arc::new(Schema::new(fields));
+        let opts = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("options")
+            .with_writer_pool(pool)
+            .with_storage(Arc::clone(&storage));
+        let st = Supertable::create(opts).expect("create");
+        for b in 0..BATCHES {
+            let rows = b * PER_BATCH..(b + 1) * PER_BATCH;
+            let mut columns: Vec<ArrayRef> = vec![Arc::new(LargeStringArray::from(
+                rows.clone().map(|n| format!("r{n}")).collect::<Vec<_>>(),
+            ))];
+            columns.extend(TRUE_EVERY.iter().map(|&every| {
+                Arc::new(BooleanArray::from(
+                    rows.clone().map(|n| n % every == 0).collect::<Vec<_>>(),
+                )) as ArrayRef
+            }));
+            let mut w = st.writer().expect("writer");
+            w.append(&RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch"))
+                .expect("append");
+            w.commit().expect("commit");
+        }
+        st.compact_async(&small_compact_cfg())
+            .await
+            .expect("compact");
+        assert!(superfile_count(&st) < BATCHES, "the compaction merges");
+        for entry in st.reader().expect("reader").manifest().get_all_superfiles() {
+            let (bytes, _) = storage.get(&entry.storage_path()).await.expect("get");
+            let reader = SuperfileReader::open(bytes).expect("open");
+            let fts = reader.fts().expect("the flag index");
+            assert!(!fts.has_doc_map(), "a merge keeps flag rows in row order");
         }
     }
 

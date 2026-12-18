@@ -50,7 +50,7 @@
 //! without adding another object-store implementation.
 
 use std::{
-    cmp,
+    cell, cmp,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     future::Future,
@@ -5087,7 +5087,9 @@ fn exact_filter_on(
     filter: &Expr,
     fts_cols: &HashSet<&str>,
 ) -> Option<ExactFilter> {
-    let indexed = std::cell::OnceCell::new();
+    // Asked once per filter, the first time a flag column comes up: the tokio
+    // `OnceCell` this file imports is the async one.
+    let indexed = cell::OnceCell::new();
     exact_filter(
         filter,
         fts_cols,
@@ -8174,7 +8176,7 @@ pub(crate) mod tests {
         hash::{DefaultHasher, Hash, Hasher},
         ops::Range,
         slice::from_ref,
-        sync::{LazyLock, mpsc::channel},
+        sync::{LazyLock, atomic::Ordering, mpsc::channel},
         thread,
         time::Duration,
     };
@@ -11504,6 +11506,65 @@ pub(crate) mod tests {
         assert!(refreshed, "the peer's commit is new to the handle");
         assert_eq!(st.manifest_id(), peer.manifest_id());
         assert!(st.statistics_loaded());
+    }
+
+    /// A table opened lazily lists only the files it has loaded: here the one appended after
+    /// the open, which holds the flag index. The older files, written before it, still hold true
+    /// rows, and a flag filter counts every one of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lazily_opened_table_counts_the_flags_of_files_it_has_not_loaded() {
+        let dir = TempDir::new().expect("tempdir");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("a", DataType::Boolean, true),
+        ]));
+        let options = || {
+            let storage: Arc<dyn StorageProvider> =
+                Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+            SupertableOptions::new(Arc::clone(&schema), vec![FtsConfig::new("title")], vec![])
+                .expect("options")
+                .with_storage(storage)
+                // Every commit spills its files into a part of their own.
+                .with_part_size_threshold_bytes(1)
+        };
+        let append = |st: &Supertable, seq: i64, a: Option<bool>| {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![seq])),
+                    Arc::new(LargeStringArray::from(vec![format!("row {seq}")])),
+                    Arc::new(BooleanArray::from(vec![a])),
+                ],
+            )
+            .expect("batch");
+            let mut writer = st.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        };
+        let created = Supertable::create(options()).expect("create");
+        created
+            .options()
+            .writes_without_flag_index
+            .store(true, Ordering::Relaxed);
+        append(&created, 0, Some(true));
+        append(&created, 1, Some(false));
+        append(&created, 2, Some(true));
+        drop(created);
+        let st = Supertable::open(options().with_eager_load_threshold(0)).expect("open lazily");
+        append(&st, 3, Some(true));
+        assert_eq!(
+            st.reader().expect("reader").manifest().superfiles.len(),
+            1,
+            "the lazily opened snapshot lists only the appended file"
+        );
+        for (sql, want) in [
+            ("SELECT count(*) FROM supertable WHERE a", 3),
+            ("SELECT count(*) FROM supertable WHERE a AND seq >= 0", 3),
+            ("SELECT count(*) FROM supertable WHERE NOT a", 1),
+        ] {
+            assert_eq!(count_of(&st, sql).await, want, "{sql}");
+        }
     }
 
     /// The single count `sql` answers over `st`, run the way the catalog

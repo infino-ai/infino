@@ -10901,6 +10901,197 @@ mod tests {
         assert_eq!(again.rewritten, 0, "{shape}: nothing is left to repair");
     }
 
+    /// A repair derives a file's flag index by column id, not name: after a rename the flag
+    /// keeps the rows the file holds under its old name, and a column re-added under a dropped
+    /// one's name holds none of the old file's rows. Checked for a reindex and for a merge, with
+    /// the rename alone (the old file is carried, its columns under their old names) and with a
+    /// drop and re-add beside it.
+    #[test]
+    fn derived_flags_follow_the_column_id() {
+        for (merge, drop_b) in [(false, false), (true, false), (false, true), (true, true)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+            let flags = |names: [&str; 2]| {
+                let mut fields = vec![Field::new("title", DataType::LargeUtf8, false)];
+                fields.extend(names.map(|n| Field::new(n, DataType::Boolean, true)));
+                Arc::new(Schema::new(fields))
+            };
+            let batch = |schema: &SchemaRef, titles: Vec<&str>, x: Vec<bool>, y: Vec<bool>| {
+                let columns: Vec<ArrayRef> = vec![
+                    Arc::new(LargeStringArray::from(titles)),
+                    Arc::new(BooleanArray::from(x)),
+                    Arc::new(BooleanArray::from(y)),
+                ];
+                RecordBatch::try_new(Arc::clone(schema), columns).expect("batch")
+            };
+            let old = flags(["a", "b"]);
+            let table = conn
+                .create_table("ids", Arc::clone(&old), IndexSpec::new())
+                .expect("create");
+            write_without_flag_index(&table, true);
+            let old_rows = batch(
+                &old,
+                vec!["o1", "o2", "o3"],
+                vec![true, true, false],
+                vec![true; 3],
+            );
+            table.append(&old_rows, None).expect("append old");
+            write_without_flag_index(&table, false);
+            // A patch that changes nothing reads the schema back.
+            let schema = table
+                .apply_schema(&SchemaPatch::new(Vec::new()), None)
+                .expect("schema");
+            let a = schema.id_of("a").expect("a has an id");
+            table
+                .apply_schema(
+                    &SchemaPatch::new(vec![FieldPatch::named("renamed").with_id(a)]),
+                    None,
+                )
+                .expect("rename a");
+            if drop_b {
+                table
+                    .apply_schema(
+                        &SchemaPatch::new(vec![FieldPatch::named("b").dropped()]),
+                        None,
+                    )
+                    .expect("drop b");
+                table
+                    .apply_schema(
+                        &SchemaPatch::new(vec![
+                            FieldPatch::named("b").with_type(DataType::Boolean),
+                        ]),
+                        None,
+                    )
+                    .expect("re-add b");
+            }
+            let new = flags(["renamed", "b"]);
+            let new_rows = batch(&new, vec!["n1", "n2"], vec![true, false], vec![false, true]);
+            table.append(&new_rows, None).expect("append new");
+            match merge {
+                true => {
+                    table
+                        .optimize(&OptimizeOptions::compact(CompactionSettings {
+                            min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                            ..CompactionSettings::default()
+                        }))
+                        .expect("optimize");
+                }
+                false => {
+                    table.reindex(&ReindexOptions::default()).expect("reindex");
+                }
+            }
+            assert!(
+                every_file_flagged(&table),
+                "merge {merge}, drop {drop_b}: the repair derives the flag index"
+            );
+            let plan = plan_of(&conn, "SELECT title FROM ids WHERE renamed");
+            assert!(
+                !plan.contains("Filter: "),
+                "merge {merge}, drop {drop_b}: the index answers:\n{plan}"
+            );
+            // A re-added `b` is null in the old file's rows; a kept one is true in all three.
+            let b_rows = if drop_b { 1 } else { 4 };
+            for (filter, want) in [("renamed", 3), ("b", b_rows), ("NOT b", 1)] {
+                let sql = format!("SELECT title FROM ids WHERE {filter}");
+                let rows: usize = conn
+                    .query_sql(&sql)
+                    .expect("query")
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .sum();
+                assert_eq!(
+                    rows, want,
+                    "merge {merge}, drop {drop_b}: rows where {filter}"
+                );
+            }
+        }
+    }
+
+    /// The flag index's terms enter the table's term index beside the text's and leave it
+    /// readable: through appends and a merge, the text ranks exactly as on a table written
+    /// without the flag index, and the flags filter as their columns do.
+    #[test]
+    fn flag_terms_leave_text_ranking_and_the_term_index_intact() {
+        const APPENDS: usize = 4;
+        const ROWS_PER_APPEND: usize = 10;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let rows: Vec<FlagRow> = (0..APPENDS * ROWS_PER_APPEND)
+            .map(|n| FlagRow {
+                title: format!("r{n:03}"),
+                red: n % 3 != 0,
+                flags: [
+                    Some(n % 2 == 0),
+                    (n % 5 != 0).then_some(n % 4 == 0),
+                    Some(n % 7 == 0),
+                ],
+            })
+            .collect();
+        let ranked = |name: &str, flagged: bool| {
+            let table = conn
+                .create_table(name, flag_table_schema(), IndexSpec::new().fts("tag"))
+                .expect("create");
+            write_without_flag_index(&table, !flagged);
+            for chunk in rows.chunks(ROWS_PER_APPEND) {
+                table.append(&flag_batch(chunk), None).expect("append");
+            }
+            table
+                .optimize(&OptimizeOptions::compact(CompactionSettings {
+                    min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                    ..CompactionSettings::default()
+                }))
+                .expect("optimize");
+            let hits = table
+                .bm25_search(
+                    "tag",
+                    "red",
+                    rows.len(),
+                    Bm25SearchOptions::new(),
+                    Some(&["title", "score"]),
+                )
+                .expect("bm25_search");
+            let mut ranked: Vec<(String, u32)> = Vec::new();
+            for batch in &hits {
+                let titles = batch.column(0).as_any().downcast_ref::<LargeStringArray>();
+                let scores = batch.column(1).as_any().downcast_ref::<Float32Array>();
+                let (Some(titles), Some(scores)) = (titles, scores) else {
+                    panic!("title and score columns: {:?}", batch.schema());
+                };
+                ranked.extend(
+                    (0..batch.num_rows())
+                        .map(|i| (titles.value(i).to_owned(), scores.value(i).to_bits())),
+                );
+            }
+            ranked.sort();
+            (table, ranked)
+        };
+        let (flagged, with_flags) = ranked("flagprop", true);
+        let (_, without_flags) = ranked("plain", false);
+        assert!(
+            every_file_flagged(&flagged),
+            "the merged file holds the flag index"
+        );
+        assert_eq!(
+            with_flags.len(),
+            rows.iter().filter(|r| r.red).count(),
+            "every red row ranks"
+        );
+        assert_eq!(
+            with_flags, without_flags,
+            "the flag index leaves the text's ranking alone"
+        );
+        let exprs = [
+            FlagExpr::Bare(0),
+            FlagExpr::And(Box::new(FlagExpr::Red), Box::new(FlagExpr::Bare(2))),
+            FlagExpr::Or(Box::new(FlagExpr::Bare(1)), Box::new(FlagExpr::IsFalse(2))),
+            FlagExpr::And(
+                Box::new(FlagExpr::Red),
+                Box::new(FlagExpr::Not(Box::new(FlagExpr::Bare(1)))),
+            ),
+        ];
+        check_flag_exprs(&conn, &rows, &exprs, "after the merge");
+    }
+
     /// Hydrate loads a table with boolean columns, and the files it writes hold the flag index,
     /// derived from their rows, so flag filters read it.
     #[test]

@@ -750,11 +750,13 @@ impl ManifestSnapshot {
     /// or before the table had a boolean column, holds its flags only in
     /// their columns: until a rewrite derives the index for it, a flag
     /// filter is read from the columns by the scan, as it is on a table
-    /// without the index.
+    /// without the index. A lazily loaded view that lacks some files cannot
+    /// vouch for them, so it answers no.
     pub(crate) fn flag_index_in_every_superfile(&self) -> bool {
-        self.get_all_superfiles()
-            .iter()
-            .all(|entry| entry.fts_summary.contains_key(&FieldId::FLAGS))
+        self.complete_flat_superfiles().is_some_and(|all| {
+            all.iter()
+                .all(|entry| entry.fts_summary.contains_key(&FieldId::FLAGS))
+        })
     }
 
     /// Whether this table's superfiles keep the flag index

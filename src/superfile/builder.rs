@@ -4676,9 +4676,12 @@ impl SuperfileBuilder {
         // keeps arrival order: its postings come from the rows as they are
         // written, under the ids they are written at.
         let reorder = superfile_builder.fts_builder.is_some() && !reanalyze;
+        // The order clusters documents by their text. The flag index, the last
+        // full-text column, is no text: a table with only it keeps arrival order.
+        let n_text_columns = flags_column.unwrap_or(n_fts_columns);
         // A merge deriving its flags keeps arrival order (see above), while
         // still carrying the text through the shared numbering.
-        let choose_order = reorder && !derive_flags;
+        let choose_order = reorder && !derive_flags && n_text_columns > 0;
         let readers: Vec<(Arc<SuperfileReader>, Option<Arc<RoaringBitmap>>)> = inputs
             .iter()
             .map(|input| (Arc::clone(&input.reader), input.deleted.clone()))
@@ -4695,7 +4698,7 @@ impl SuperfileBuilder {
             || match choose_order {
                 true => Self::merge_doc_order(
                     &readers,
-                    n_fts_columns,
+                    n_text_columns,
                     n_out_docs,
                     &rows_of,
                     merge_input_mb,
@@ -5200,12 +5203,13 @@ impl SuperfileBuilder {
         if !self.opts.derives_flags_for(source) {
             return Ok(());
         }
-        let (Some(columns), Some(fb)) = (self.flags.clone(), self.fts_builder.as_mut()) else {
+        let (Some(columns), Some(fb)) = (self.flags.as_deref(), self.fts_builder.as_mut()) else {
             return Ok(());
         };
         // Only the boolean columns the file stores are decoded: one it leaves
         // out is null in every row, so true in none.
         let stored = source.schema();
+        let columns = columns.as_stored(stored);
         let names: Vec<&str> = stored
             .fields()
             .iter()
@@ -5906,6 +5910,31 @@ impl FlagColumns {
             .filter_map(|f| Some((f.name().clone(), field_id_of(f)?.to_string())))
             .collect();
         Ok(Some(Arc::new(Self { column, terms })))
+    }
+
+    /// These flags under the names a file stores them by, matched by field id:
+    /// a file written before a rename holds a flag under its old name, and a
+    /// column under a dropped one's name is no flag of this build.
+    fn as_stored(&self, stored: &Schema) -> Self {
+        let live: HashSet<&str> = self.terms.values().map(String::as_str).collect();
+        let terms = stored
+            .fields()
+            .iter()
+            .filter(|f| f.data_type() == &DataType::Boolean)
+            .filter_map(|f| {
+                let term = match field_id_of(f) {
+                    Some(id) => id.to_string(),
+                    // A file from before field ids holds each column under its name.
+                    None => self.terms.get(f.name())?.clone(),
+                };
+                live.contains(term.as_str())
+                    .then(|| (f.name().clone(), term))
+            })
+            .collect();
+        Self {
+            column: self.column,
+            terms,
+        }
     }
 
     /// File `batch`'s flags, its rows taking document ids from `first_doc`
