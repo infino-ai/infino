@@ -1843,7 +1843,7 @@ async fn lazy_background_fill(
     // The lazy entry's footer is already decoded: the swapped-in reader shares it.
     let Some((block_source, lazy_footer)) = store.cached.get(uri).and_then(|entry| {
         let source = entry.block_source().cloned()?;
-        Some((source, (!holed).then(|| entry.reader.decoded_footer())))
+        Some((source, (!holed).then(|| entry.reader.parquet_metadata())))
     }) else {
         // Check the bytes as an install would: a file under the cache name has always passed.
         if !holed && store.config.crc_verification.verifies_on_landing() {
@@ -3359,6 +3359,10 @@ mod tests {
     /// How many bytes at the end of a file the corrupt-download test zeroes: enough to break the
     /// footer, which every open reads.
     const CORRUPT_FOOTER_BYTES: usize = 16;
+
+    /// How many bytes at the end of a file the damaged-tail test zeroes: the footer length and
+    /// the trailing magic, which a landing sharing a decoded footer reads nowhere else.
+    const DAMAGED_TAIL_BYTES: usize = 8;
 
     /// However a fill ends, its exit unregisters it, gives back what it still holds reserved and
     /// deletes its partial download, and leaves the file's entry alone: the entry serves reads
@@ -6514,6 +6518,40 @@ mod tests {
             );
             drop(lazy);
         }
+    }
+
+    /// A download landing in the file's lazy entry shares the footer that entry decoded, and still
+    /// has its own tail checked: one whose tail is damaged is refused before the rename.
+    #[tokio::test]
+    async fn a_download_with_a_damaged_tail_does_not_land_in_the_lazy_entry() {
+        let (_dir, store, _budget) = landing_store(UNBOUNDED_HEAP);
+        let uri = SuperfileUri::new_v4();
+        put_superfile(&store, &uri, tiny_superfile_bytes()).await;
+        let downloads = hold_every_fill_slot(&store).await;
+        let lazy = store.reader(&uri).await.expect("lazy cold");
+        // The object now arrives with a damaged tail, after the lazy entry decoded its footer.
+        let mut damaged = tiny_superfile_bytes().to_vec();
+        let end = damaged.len();
+        damaged[end - DAMAGED_TAIL_BYTES..end].fill(0);
+        store
+            .storage
+            .put_overwrite(&uri.storage_path(), Bytes::from(damaged))
+            .await
+            .expect("overwrite");
+        drop(lazy);
+        drop(downloads);
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("the download ends");
+        assert!(!store.cache_path(&uri).exists(), "nothing lands");
+        assert!(!store.is_mmap_promoted(&uri));
+        assert!(
+            fill_of(&store, &uri).failed_at_us.get().is_some(),
+            "it failed"
+        );
+        assert_eq!(leftover_tempfiles(&store), 0);
+        store.assert_budget_consistent();
     }
 
     /// Over its budget, a download that lands after its query let go of the file is counted and

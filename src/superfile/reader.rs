@@ -214,13 +214,6 @@ impl Deref for ScoredFts<'_> {
     }
 }
 
-/// A footer a reader decoded, shared with another reader of the same file.
-pub(crate) struct DecodedFooter {
-    parquet: Arc<ParquetMetaData>,
-    /// Whether `parquet` carries the page index, loaded by a scan.
-    indexed: bool,
-}
-
 /// A superfile's Parquet footer, as a reader holds it.
 ///
 /// A footer is roughly half a KiB per column per row group, so a file with
@@ -1095,36 +1088,18 @@ impl SuperfileReader {
         })
     }
 
-    /// [`Self::open_with`] over `bytes` whose footer another reader of the same file already
-    /// decoded (see [`Self::decoded_footer`]): the footer is shared, not parsed again, and neither
-    /// is its page index when that one loaded it.
+    /// [`Self::open_with`] over `bytes` whose footer `parquet` another reader of the same file
+    /// already decoded (see [`Self::parquet_metadata`]): the footer is shared, not parsed again,
+    /// and neither is its page index when that one loaded it. The tail of `bytes` is still
+    /// checked, so a copy with a damaged footer is refused.
     pub(crate) fn open_with_footer(
         bytes: Bytes,
-        decoded: DecodedFooter,
+        parquet: Arc<ParquetMetaData>,
         opts: OpenOptions,
     ) -> Result<Self, ReadError> {
-        let DecodedFooter { parquet, indexed } = decoded;
+        footer::footer_range(&bytes).map_err(ReadError::Footer)?;
         let kv_map = footer::extract_kv_map(&parquet).map_err(ReadError::Footer)?;
-        let mut reader = Self::open_resident(bytes, kv_map, opts, |_| resolve_arrow(parquet))?;
-        if indexed {
-            reader.page_index_loaded = OnceCell::new_with(Some(()));
-        }
-        Ok(reader)
-    }
-
-    /// The footer this reader has decoded, with its page index once loaded, for another reader of
-    /// the same file to open over (see [`Self::open_with_footer`]).
-    pub(crate) fn decoded_footer(&self) -> DecodedFooter {
-        match self.loaded_parquet_metadata_with_page_index() {
-            Some(parquet) => DecodedFooter {
-                parquet,
-                indexed: true,
-            },
-            None => DecodedFooter {
-                parquet: self.parquet_metadata(),
-                indexed: false,
-            },
-        }
+        Self::open_resident(bytes, kv_map, opts, |_| resolve_arrow(parquet))
     }
 
     /// The eager open after its key-value metadata is read; `parse_footer` gives the parsed footer
