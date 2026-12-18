@@ -232,6 +232,17 @@ impl DiskCacheStore {
             .map(|entry| entry.reader.byte_source())
     }
 
+    /// Whether the cache holds a copy of `uri` that is not the whole file
+    /// fully resident (a lazy or holed entry). Opening such a file whole for
+    /// synchronous reads (`open_whole_superfile`) cannot use the copy and
+    /// reads the file onto the heap; a file the cache does not hold is mapped
+    /// through it instead.
+    pub(crate) fn holds_partial_copy(&self, uri: &SuperfileUri) -> bool {
+        self.cached
+            .get(uri)
+            .is_some_and(|entry| !(entry.has_whole_file() && entry.reader.is_fully_resident()))
+    }
+
     /// Tier 3: a cached lazy ([`Residency::Paged`]) entry. A query shares its block cache instead
     /// of opening a second stream.
     fn open_lazy_reader(&self, uri: &SuperfileUri) -> Option<Arc<CachedEntry>> {

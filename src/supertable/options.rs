@@ -662,6 +662,16 @@ pub struct SupertableOptions {
     /// with a few thousand rows.
     #[cfg(test)]
     pub(crate) row_group_size: Option<usize>,
+    /// Split every cell of a bulk repack streamed (`stream_split_cell`),
+    /// as one whose whole split the memory budget refuses is, so a test
+    /// reaches that path with a few rows.
+    #[cfg(test)]
+    pub(crate) streams_cell_splits: Arc<std::sync::atomic::AtomicBool>,
+    /// Most spill files a streamed split may hold open, in place of the
+    /// default, so a test reaches the refusal with a two-child split. `0`
+    /// keeps the default.
+    #[cfg(test)]
+    pub(crate) streamed_split_max_open_files: Arc<std::sync::atomic::AtomicUsize>,
     /// While set, the superfiles this table writes hold no flag index, as an
     /// engine without one writes them, so a test can check what reads,
     /// merges, repairs and loads make of such files. Shared by every copy
@@ -717,9 +727,11 @@ pub struct SupertableOptions {
     /// draining at 10M/1B on a fixed-memory box. Each batch appends one
     /// superfile per touched cell; compaction collapses them later.
     ///
-    /// `-1` = unbounded (all user superfiles in one merge: lowest cell
-    /// fragmentation, but O(corpus) RAM — the pre-batching behavior). `0` =
-    /// skip the drain entirely. Defaults to `vector.drain_batch_superfiles`
+    /// A batch also closes at the rows a share of the process's free memory
+    /// holds, so a few superfiles with many rows each are not loaded
+    /// together. `-1` = no superfile count (batches bound by memory alone;
+    /// one batch when no memory limit can be read). `0` = skip the drain
+    /// entirely. Defaults to `vector.drain_batch_superfiles`
     /// from config (64 when unset); [`Self::with_drain_batch_superfiles`]
     /// overrides per table. A drain resumed from a checkpoint keeps the
     /// batches that checkpoint recorded; this setting shapes the next fresh
@@ -1047,6 +1059,10 @@ impl SupertableOptions {
             #[cfg(test)]
             row_group_size: None,
             #[cfg(test)]
+            streams_cell_splits: Arc::default(),
+            #[cfg(test)]
+            streamed_split_max_open_files: Arc::default(),
+            #[cfg(test)]
             writes_without_flag_index: Arc::default(),
             user_centroid_cache: Arc::new(TokioMutex::new(None)),
             prepopulate_cache_on_commit: true,
@@ -1364,7 +1380,8 @@ impl SupertableOptions {
     }
 
     /// Override the hidden-index drain batch size (user superfiles per batch).
-    /// `-1` = unbounded single merge, `0` = skip the drain. See
+    /// `-1` = no superfile count (batches bound by memory alone), `0` = skip
+    /// the drain. See
     /// [`Self::drain_batch_superfiles`].
     pub fn with_drain_batch_superfiles(mut self, n: i64) -> Self {
         self.drain_batch_superfiles = n;

@@ -615,6 +615,12 @@ impl ConnectionMemoryBudget {
         self.used.load(Ordering::Relaxed)
     }
 
+    /// `percent` of the limit, in bytes: the most a holder kept to that share
+    /// could reserve with nothing else held. `None` for a measure-only budget.
+    pub(crate) fn share_of_limit(&self, percent: usize) -> Option<usize> {
+        self.limit.map(|limit| limit.saturating_mul(percent) / 100)
+    }
+
     /// Bytes still free under the ceiling, or `None` for a measure-only budget.
     pub(crate) fn remaining(&self) -> Option<usize> {
         self.limit.map(|limit| limit.saturating_sub(self.used()))
