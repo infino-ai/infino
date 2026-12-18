@@ -9656,10 +9656,10 @@ mod tests {
         assert!(!scans(&plan), "answered from manifest stats, no scan");
     }
 
-    /// A file whose rows all hold `false` in a flag column records the flag on its manifest entry
-    /// by id alone, and every question about the flag still answers as if it were listed: the
-    /// file holds it (it is not taken for a file that leaves it out, whose rows read null), and
-    /// filters and counts over it are right on a fresh connection that reads the entries back.
+    /// A file whose rows all hold `false` in a flag column keeps the column, listed in its
+    /// physical schema like any other, and records the flag's statistics on its manifest entry by
+    /// id. Filters and counts over the flag are right on a fresh connection that reads the
+    /// entries back, and the counts the statistics answer are answered without a scan.
     #[test]
     fn an_all_false_flag_is_recorded_by_id_and_still_answers() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -9692,18 +9692,26 @@ mod tests {
             let reader = table.local_handle().reader().expect("reader");
             let quiet = reader.manifest().field_id("quiet").expect("quiet");
             let entries = reader.manifest().get_all_superfiles().to_vec();
-            let physical = |n_docs: u64| {
-                let entry = entries
+            let entry = |n_docs: u64| {
+                entries
                     .iter()
                     .find(|e| e.n_docs == n_docs)
-                    .expect("one entry per append");
-                Arc::clone(entry.physical_schema.as_ref().expect("stamped"))
+                    .expect("one entry per append")
             };
-            let all_false = physical(3);
-            assert_eq!(all_false.constant_false(), &[quiet]);
-            assert!(all_false.column_by_id(quiet).is_none() && all_false.holds(quiet));
-            let mixed = physical(2);
-            assert!(mixed.constant_false().is_empty() && mixed.column_by_id(quiet).is_some());
+            for e in [entry(3), entry(2)] {
+                let physical = e.physical_schema.as_ref().expect("stamped");
+                assert!(
+                    physical.column_by_id(quiet).is_some(),
+                    "the file keeps the column"
+                );
+            }
+            assert!(
+                entry(3)
+                    .constant_false
+                    .as_ref()
+                    .is_some_and(|all| all.contains(quiet))
+            );
+            assert!(entry(2).constant_false.is_none());
         }
         let conn = connect(&uri).expect("reconnect");
         for (sql, want) in [
@@ -9726,6 +9734,164 @@ mod tests {
                 .value(0);
             assert_eq!(n, want, "{sql}");
         }
+        for sql in [
+            "SELECT count(quiet) FROM flags",
+            "SELECT min(quiet), max(quiet) FROM flags",
+        ] {
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            assert!(!scans(&plan), "{sql} answered from statistics");
+        }
+    }
+
+    /// What a flag column holds across the table, counted from its scanned rows: the truth the
+    /// answers read from statistics are held to.
+    #[derive(Debug, PartialEq)]
+    struct FlagTruth {
+        true_rows: i64,
+        false_rows: i64,
+        null_rows: i64,
+        min: String,
+        max: String,
+    }
+
+    /// [`FlagTruth`] of `flag` in `table`, from its rows, and the same five figures asked the
+    /// ways the statistics answer them, which must agree.
+    fn assert_flag_answers_match_rows(conn: &Connection, table: &str, flag: &str, step: &str) {
+        let scanned = conn
+            .query_sql(&format!("SELECT title, {flag} FROM {table}"))
+            .expect("scan");
+        let (mut true_rows, mut false_rows, mut null_rows) = (0, 0, 0);
+        for batch in &scanned {
+            let values = batch.column(1).as_boolean();
+            for i in 0..values.len() {
+                match values.is_valid(i).then(|| values.value(i)) {
+                    Some(true) => true_rows += 1,
+                    Some(false) => false_rows += 1,
+                    None => null_rows += 1,
+                }
+            }
+        }
+        let bound = |want: bool| match (true_rows > 0, false_rows > 0) {
+            (false, false) => "".to_owned(),
+            (t, f) => (if want { t } else { !f }).to_string(),
+        };
+        let truth = FlagTruth {
+            true_rows,
+            false_rows,
+            null_rows,
+            min: bound(false),
+            max: bound(true),
+        };
+        let one = |sql: String| {
+            let batches = conn.query_sql(&sql).expect(&sql);
+            array_value_to_string(batches[0].column(0), 0).expect("value as text")
+        };
+        let count = |sql: String| one(sql).parse::<i64>().expect("a count");
+        let answered = FlagTruth {
+            true_rows: count(format!("SELECT count(*) FROM {table} WHERE {flag}")),
+            false_rows: count(format!("SELECT count(*) FROM {table} WHERE NOT {flag}")),
+            null_rows: count(format!("SELECT count(*) FROM {table} WHERE {flag} IS NULL")),
+            min: one(format!("SELECT min({flag}) FROM {table}")),
+            max: one(format!("SELECT max({flag}) FROM {table}")),
+        };
+        assert_eq!(answered, truth, "{flag} {step}");
+        for (sql, want) in [
+            (
+                format!("SELECT count(*) FROM {table} WHERE {flag} = false"),
+                false_rows,
+            ),
+            (
+                format!("SELECT count(*) FROM {table} WHERE {flag} IS NOT TRUE"),
+                false_rows + null_rows,
+            ),
+            (
+                format!("SELECT count({flag}) FROM {table}"),
+                true_rows + false_rows,
+            ),
+        ] {
+            assert_eq!(count(sql.clone()), want, "{sql} {step}");
+        }
+    }
+
+    /// Answers about flag columns read from statistics equal what the rows hold, through every
+    /// change a table goes through: files that are all false, false with nulls, false with a
+    /// true, and all null; an update that turns an all-false file's row true; a delete; a rename;
+    /// a compaction that merges the files; and a fresh connection that reads it all back.
+    #[test]
+    fn flag_answers_from_statistics_match_the_rows_through_every_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("quiet", DataType::Boolean, true),
+            Field::new("loud", DataType::Boolean, true),
+        ]));
+        let rows = |titles: &[&str], quiet: Vec<Option<bool>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(titles.to_vec())),
+                    Arc::new(BooleanArray::from(quiet)),
+                    Arc::new(BooleanArray::from(vec![Some(false); titles.len()])),
+                ],
+            )
+            .expect("batch")
+        };
+        let check = |conn: &Connection, flags: [&str; 2], step: &str| {
+            for flag in flags {
+                assert_flag_answers_match_rows(conn, "flags", flag, step);
+            }
+        };
+        {
+            let conn = connect(&uri).expect("connect");
+            let table = conn
+                .create_table("flags", Arc::clone(&schema), IndexSpec::new())
+                .expect("create");
+            for (titles, quiet) in [
+                (&["a", "b", "c"][..], vec![Some(false); 3]),
+                (&["d", "e"][..], vec![Some(false), None]),
+                (&["f", "g"][..], vec![Some(false), Some(true)]),
+                (&["h", "i"][..], vec![None, None]),
+            ] {
+                table.append(&rows(titles, quiet), None).expect("append");
+            }
+            check(&conn, ["quiet", "loud"], "after the appends");
+
+            table
+                .update(col("title").eq(lit("b")), &rows(&["b"], vec![Some(true)]))
+                .expect("update");
+            check(&conn, ["quiet", "loud"], "after an update");
+
+            table.delete(col("title").eq(lit("g"))).expect("delete");
+            check(&conn, ["quiet", "loud"], "after a delete");
+
+            let quiet = conn
+                .schema("flags")
+                .expect("schema")
+                .fields()
+                .iter()
+                .find(|f| f.name == "quiet")
+                .expect("quiet")
+                .id;
+            conn.apply_schema(
+                "flags",
+                &SchemaPatch::new(vec![FieldPatch::named("hushed").with_id(quiet)]),
+                None,
+            )
+            .expect("rename");
+            check(&conn, ["hushed", "loud"], "after a rename");
+
+            conn.open_table("flags")
+                .expect("open")
+                .optimize(&OptimizeOptions::compact(CompactionSettings {
+                    min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                    ..CompactionSettings::default()
+                }))
+                .expect("optimize");
+            check(&conn, ["hushed", "loud"], "after a compaction");
+        }
+        let conn = connect(&uri).expect("reconnect");
+        check(&conn, ["hushed", "loud"], "on a fresh connection");
     }
 
     /// A filter on a flag column alone (`flag`, `NOT flag`, `flag IS TRUE`), which the planner

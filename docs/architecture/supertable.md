@@ -208,7 +208,16 @@ persisted table these do not sit in the entry: each manifest part has a
 summaries section beside it (one content-addressed object holding every
 superfile's statistics, one Arrow batch per column type, with a
 directory from column to its rows), and an entry holds its row of that
-section. The loader writes each section into the table's metadata disk
+section. A boolean column false in every row of a superfile has no row
+there: the entry records the column's id in a small bitmap, and the
+column's statistics read as those of an all-false column of the
+superfile's row count, the same statistics the row would hold. The
+column itself stays in the superfile like any other. Parts that record
+these ids are written at part major 4, which an engine of an older major
+refuses rather than answer a count over the column from the other
+superfiles alone. A part also writes each distinct physical schema once,
+and its entries point at theirs, so a part of many superfiles of one wide
+schema holds and decodes that schema once. The loader writes each section into the table's metadata disk
 cache, and a handle keeps only the section's header (the part id, the
 superfile ids, the directory and the group table): a query decodes the
 columns it asks about, reading the type group a column sits in back

@@ -193,7 +193,7 @@ use crate::{
         hidden_deleted::{self, encode_deleted_ids},
         idempotency::{self, IdempotencyToken, OwnedToken, TokenRefused, TokenStatus},
         manifest::{
-            CellVectorSummary, ClusterCentroids, FtsSummaryAgg, ManifestSnapshot,
+            CellVectorSummary, ClusterCentroids, ConstantFalse, FtsSummaryAgg, ManifestSnapshot,
             RabitqAdmitContext, RebuiltParts, RoutingRef, ScalarStatsAgg, SubsectionOffsets,
             SuperfileEntry, SuperfileUri, VectorSummary,
             bloom::BloomBuilder,
@@ -6100,15 +6100,11 @@ pub(super) fn prepare_superfile_named(
         superfile_id: shard.superfile_id,
         uri,
         stem: stem.map(str::to_owned),
-        physical_schema: Some(Arc::new(
-            PhysicalSchema::of_reader(&reader, &manifest.options.legacy_names())
-                .with_constant_false(|id| {
-                    shard
-                        .scalar_stats
-                        .get(&id)
-                        .is_some_and(ScalarStatsAgg::is_all_false)
-                }),
-        )),
+        physical_schema: Some(Arc::new(PhysicalSchema::of_reader(
+            &reader,
+            &manifest.options.legacy_names(),
+        ))),
+        constant_false: ConstantFalse::of_stats(&shard.scalar_stats, shard.n_docs),
         n_docs: shard.n_docs,
         id_min: shard.id_min,
         id_max: shard.id_max,
@@ -6161,6 +6157,7 @@ fn finish_superfile_entry(
         uri: old.uri,
         stem: old.stem.clone(),
         physical_schema: old.physical_schema.clone(),
+        constant_false: old.constant_false.clone(),
         n_docs: old.n_docs,
         id_min: old.id_min,
         id_max: old.id_max,
@@ -17747,6 +17744,7 @@ mod tests {
         let uuid = Uuid::from_u128(UPLOAD_TEST_UUID_BASE + u128::from(shard_id));
         let uri = SuperfileUri(uuid);
         let entry = Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             birth_version: 0,
             superfile_id: uuid,
@@ -17778,6 +17776,7 @@ mod tests {
 
     fn fp_entry(id: u128) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             birth_version: 0,
             superfile_id: Uuid::from_u128(id),

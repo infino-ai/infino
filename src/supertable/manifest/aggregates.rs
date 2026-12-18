@@ -239,7 +239,6 @@ mod tests {
     use arrow_array::{
         ArrayRef, BooleanArray, Int32Array, Int64Array, LargeStringArray, StringArray,
     };
-    use arrow_schema::DataType;
     use bytes::Bytes;
     use datafusion::scalar::ScalarValue;
     use uuid::Uuid;
@@ -249,11 +248,12 @@ mod tests {
         superfile::vector::layout::VectorLayout,
         supertable::{
             manifest::{
-                FtsSummaryAgg, ScalarStats, ScalarStatsAgg, SuperfileEntry, SuperfileUri,
+                ConstantFalse, FtsSummaryAgg, ScalarStats, ScalarStatsAgg, SuperfileEntry,
+                SuperfileUri,
                 part::{ContentHash, PartId},
                 summaries::{SummariesSection, rows_from_entries},
             },
-            schema::{FieldId, PhysicalColumn, PhysicalKind, PhysicalSchema},
+            schema::FieldId,
         },
         test_helpers::fid,
     };
@@ -331,6 +331,7 @@ mod tests {
         let mut cols = HashMap::new();
         cols.insert(fid(col), ScalarStatsAgg::from_min_max(mn, mx));
         Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -397,6 +398,7 @@ mod tests {
             ScalarStatsAgg::from_column(&arr).expect("i64 is orderable"),
         );
         Arc::new(SuperfileEntry {
+            constant_false: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -491,20 +493,14 @@ mod tests {
             ScalarStatsAgg::from_column(&bools).expect("bool stats"),
         );
         assert!(cols[&flag].is_all_false() && !cols[&n].is_all_false());
-        let column = |name: &str, id: FieldId, data_type: DataType| PhysicalColumn {
-            name: name.to_owned(),
-            id: Some(id),
-            data_type,
-            kind: PhysicalKind::Stored,
-        };
-        let physical = PhysicalSchema::new(vec![
-            column("n", n, DataType::Int64),
-            column("flag", flag, DataType::Boolean),
-        ])
-        .with_constant_false(|id| cols.get(&id).is_some_and(ScalarStatsAgg::is_all_false));
-        assert_eq!(physical.constant_false(), &[flag]);
+        let constant_false = ConstantFalse::of_stats(&cols, rows);
+        assert!(
+            constant_false
+                .as_ref()
+                .is_some_and(|all| all.contains(flag) && !all.contains(n))
+        );
         let decoded = vec![Arc::new(SuperfileEntry {
-            physical_schema: Some(Arc::new(physical)),
+            constant_false,
             n_docs: rows,
             scalar_stats: cols.into(),
             ..(*seg_with_i64("n", vec![1, 3])).clone()
@@ -595,6 +591,7 @@ mod tests {
             let mut cols = HashMap::new();
             cols.insert(fid("n"), ScalarStatsAgg::from_min_max(mn, mx));
             Arc::new(SuperfileEntry {
+                constant_false: None,
                 physical_schema: None,
                 stem: None,
                 birth_version: 0,
