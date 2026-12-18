@@ -2725,7 +2725,7 @@ fn terms_all(
 }
 
 /// Extract a UTF-8 string from a scalar literal, if it is one.
-fn scalar_str(v: &ScalarValue) -> Option<&str> {
+pub(crate) fn scalar_str(v: &ScalarValue) -> Option<&str> {
     match v {
         ScalarValue::Utf8(Some(s))
         | ScalarValue::LargeUtf8(Some(s))
