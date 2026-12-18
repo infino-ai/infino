@@ -9082,7 +9082,7 @@ mod tests {
                 });
             }
         }
-        stamp_term_index(st.inner(), u64::MAX)
+        stamp_term_index(st.inner(), u64::MAX, true)
             .await
             .expect("refresh the term index");
         assert_eq!(

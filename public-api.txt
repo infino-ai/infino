@@ -2280,7 +2280,7 @@ impl core::marker::Unpin for infino::IndexSpec
 impl core::marker::UnsafeUnpin for infino::IndexSpec
 impl core::panic::unwind_safe::RefUnwindSafe for infino::IndexSpec
 impl core::panic::unwind_safe::UnwindSafe for infino::IndexSpec
-pub struct infino::MergeReport
+#[non_exhaustive] pub struct infino::MergeReport
 pub infino::MergeReport::copied: usize
 pub infino::MergeReport::merged: usize
 pub infino::MergeReport::present: usize
