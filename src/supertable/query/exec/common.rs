@@ -526,7 +526,8 @@ impl Drop for NoteIfStopped {
 /// `make_room`'s reading of the process, tried again for up to [`ROOM_WAIT`]. Only for a statement
 /// not yet started, which holds no memory while it waits. Only the first try may let go of what is
 /// kept: the later ones wait for stopped statements to let theirs go. The last one may cut short the
-/// rest after a slow hand-back, so the statement is not refused for memory freed since that one.
+/// rest after a slow hand-back, once between full rests, so the statement is not refused for memory
+/// freed since that one.
 async fn still_over_after_waiting<F: Future<Output = Option<u64>>>(
     mut try_room: impl FnMut(Kept, bool) -> F,
 ) -> Option<u64> {
@@ -547,10 +548,8 @@ async fn still_over_after_waiting<F: Future<Output = Option<u64>>>(
 /// takes a while. Returns the process's memory if it is still over `limit`.
 async fn still_over_after_making_room(limit: u64, kept: Kept, last_try: bool) -> Option<u64> {
     let kept_can_go = |anon| kept.may_go(anon - limit) && release_could_cover(anon - limit);
-    process_over_limit_after_hand_back(limit, last_try, kept_can_go, move |resting| {
-        make_room(limit, kept, resting)
-    })
-    .await
+    process_over_limit_after_hand_back(limit, last_try, kept_can_go, move || make_room(limit, kept))
+        .await
 }
 
 /// Whether making room may let go of what is kept between queries.
@@ -581,13 +580,8 @@ impl Kept {
 /// between queries, least recently used first, if `kept` allows and it can cover the rest. Returns
 /// the process's memory if it is still over, and how long its purges took. Letting kept memory go takes
 /// a second purge, to see how far the process shrank: on glibc each can take 200 ms on a heap of 5 GB.
-/// While `resting` after a hand-back that did not help, it skips the first.
-fn make_room(limit: u64, kept: Kept, resting: bool) -> (Option<u64>, Duration) {
-    let mut purging = if resting {
-        Duration::ZERO
-    } else {
-        hand_back_freed()
-    };
+fn make_room(limit: u64, kept: Kept) -> (Option<u64>, Duration) {
+    let mut purging = hand_back_freed();
     let Some(anon) = process_over_limit(limit) else {
         return (None, purging);
     };
@@ -5684,7 +5678,7 @@ mod tests {
         let purges = Arc::new(AtomicUsize::new(0));
         let over = still_over_after_waiting(|_, last_try| {
             let purges = Arc::clone(&purges);
-            let purge = move |_| {
+            let purge = move || {
                 purges.fetch_add(1, Ordering::Relaxed);
                 sleep(SLOW_PURGE);
                 (Some(OVER), SLOW_PURGE)
@@ -5741,7 +5735,7 @@ mod tests {
         // `u64::MAX / 2` no running statement may hold in the statement tests.
         held.grow(usize::MAX / 4);
         assert!(
-            make_room(limit, Kept::MayGoUnlessHeld, false).0.is_some(),
+            make_room(limit, Kept::MayGoUnlessHeld).0.is_some(),
             "the statement holds the excess"
         );
         assert_eq!(
@@ -5750,7 +5744,7 @@ mod tests {
             "what is kept stays"
         );
         // The statement itself over the limit lets it go, to keep running.
-        make_room(limit, Kept::MayGo, false);
+        make_room(limit, Kept::MayGo);
         assert_eq!(
             cache.releases.load(Ordering::Relaxed),
             1,
