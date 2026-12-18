@@ -1329,7 +1329,11 @@ mod tests {
     use crate::{
         superfile::LazyByteSource,
         supertable::{
-            manifest::{SuperfileUri, disk_cache::MetadataDiskCache, part::ContentHash},
+            manifest::{
+                SuperfileUri,
+                disk_cache::{KeptWhole, MetadataDiskCache},
+                part::ContentHash,
+            },
             reader_cache::{
                 block_source::CACHE_BLOCK_BYTES,
                 config::ColdFetchMode,
@@ -2159,6 +2163,57 @@ mod tests {
         let metadata = open();
         assert_eq!(store.stats().metadata_bytes, file);
         metadata.remove(&hash);
+        assert_eq!(store.stats().metadata_bytes, 0);
+        store.assert_budget_consistent();
+    }
+
+    /// What a metadata cache keeps whole (the table's manifest) is held beside the disk budget:
+    /// a manifest larger than the whole budget is cached without evicting a cache file, and only
+    /// what the cache holds past the manifest's room is charged.
+    #[tokio::test]
+    async fn a_manifest_kept_whole_is_held_beside_the_disk_budget() {
+        let file = tiny_superfile_bytes().len() as u64;
+        let budget = SCRATCH_TEST_BUDGET_FILES * file;
+        let (dir, store) = test_store_with(|cfg| cfg.disk_budget_bytes = budget);
+        let uris = cache_tiny_superfiles(&store, SCRATCH_TEST_BUDGET_FILES as usize).await;
+        let metadata = MetadataDiskCache::new(
+            dir.path().join("metadata"),
+            METADATA_TEST_BUDGET_BYTES,
+            Some(Arc::clone(&store)),
+        )
+        .expect("metadata cache");
+
+        // A manifest of two parts, each as large as the whole disk budget.
+        let part = |tag: u8| Bytes::from(vec![tag; budget as usize]);
+        metadata.keep_whole(KeptWhole::Manifest, 2 * budget);
+        let room = metadata.budget_bytes() - METADATA_TEST_BUDGET_BYTES;
+        for tag in [1, 2] {
+            assert!(metadata.put(ContentHash::of(&part(tag)), part(tag)).await);
+        }
+        assert_eq!(
+            store.stats().metadata_bytes,
+            0,
+            "the manifest is not charged"
+        );
+        assert!(
+            uris.iter().all(|uri| store.is_cached(uri)),
+            "no cache file made room for it"
+        );
+        store.assert_budget_consistent();
+
+        // An object that fills the manifest's headroom and takes one file past it is charged
+        // that file, which evicts a cache file.
+        let past_room = room - 2 * budget + file;
+        let extra = Bytes::from(vec![3u8; past_room as usize]);
+        assert!(metadata.put(ContentHash::of(&extra), extra.clone()).await);
+        assert_eq!(store.stats().metadata_bytes, file);
+        assert_eq!(uris.iter().filter(|uri| !store.is_cached(uri)).count(), 1);
+        store.assert_budget_consistent();
+
+        // When it leaves, the charge goes with it; dropping the cache gives back the rest.
+        metadata.remove(&ContentHash::of(&extra));
+        assert_eq!(store.stats().metadata_bytes, 0);
+        drop(metadata);
         assert_eq!(store.stats().metadata_bytes, 0);
         store.assert_budget_consistent();
     }
