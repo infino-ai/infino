@@ -220,7 +220,9 @@ impl ReadError {
     pub(crate) fn is_internal(&self) -> bool {
         match self {
             ReadError::DocIdOutOfRange { .. } | ReadError::WrongCodecPath(_) => true,
-            ReadError::Vector(v) => matches!(v.as_ref(), VectorError::Read(r) if r.is_internal()),
+            ReadError::Vector(v) => {
+                matches!(v.without_context(), VectorError::Read(r) if r.is_internal())
+            }
             ReadError::Fts(f) => match f.as_ref() {
                 FtsError::Read(r) => r.is_internal(),
                 FtsError::MissingIdf => true,
@@ -259,23 +261,6 @@ pub(crate) fn unreadable_format_in_chain(e: &(dyn StdError + 'static)) -> bool {
 impl From<FtsError> for ReadError {
     fn from(e: FtsError) -> Self {
         ReadError::Fts(Box::new(e))
-    }
-}
-
-impl VectorError {
-    /// This error with `context`, the cell or the superfile it came from, leading its message: a
-    /// failed fetch or an unreadable part then says where it was.
-    pub(crate) fn within(self, context: impl fmt::Display) -> Self {
-        match self {
-            VectorError::RangeFetch { what, source } => VectorError::RangeFetch {
-                what: format!("{context}: {what}"),
-                source,
-            },
-            VectorError::Read(ReadError::Malformed(message)) => {
-                VectorError::Read(ReadError::Malformed(format!("{context}: {message}")))
-            }
-            other => other,
-        }
     }
 }
 
@@ -445,12 +430,40 @@ pub enum VectorError {
     /// the process panicking on a map index.
     #[error("vector index inconsistency: {0}")]
     InconsistentIndex(String),
+
+    /// `source` with where it happened, the cell or the superfile it came from, leading its
+    /// message. Built by [`Self::within`]; [`Self::without_context`] looks through it, so the error is
+    /// classified the same way with or without the context.
+    #[error("{context}: {source}")]
+    Within {
+        context: String,
+        #[source]
+        source: Box<VectorError>,
+    },
 }
 
 impl VectorError {
+    /// This error with `context`, the cell or the superfile it came from, leading its message:
+    /// whatever failed, a fetch or a part that does not parse, then says where it was. The error
+    /// stays typed under the context (see [`Self::Within`]).
+    pub(crate) fn within(self, context: impl fmt::Display) -> Self {
+        VectorError::Within {
+            context: context.to_string(),
+            source: Box::new(self),
+        }
+    }
+
+    /// The error under any [`Self::Within`] context: what to classify this one by.
+    pub(crate) fn without_context(&self) -> &VectorError {
+        match self {
+            VectorError::Within { source, .. } => source.without_context(),
+            other => other,
+        }
+    }
+
     /// The over-budget message if this is a budget refusal, else `None`.
     pub(crate) fn over_budget(&self) -> Option<&str> {
-        match self {
+        match self.without_context() {
             VectorError::OverBudget(m) => Some(m),
             _ => None,
         }

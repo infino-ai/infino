@@ -9853,11 +9853,13 @@ async fn load_materialized_rows_from_ivf_superfile(
 }
 
 /// `error`, saying which superfile it came from: a failed row read names the file to look at.
+/// Covers both classes a read error reaches the build as (see `From<ReadError> for
+/// BuildError`), and keeps the class, so the public mapping reads it the same way.
 fn in_superfile(error: BuildError, superfile_id: Uuid) -> BuildError {
+    let within = |message: String| format!("superfile {superfile_id}: {message}");
     match error {
-        BuildError::Store(message) => {
-            BuildError::Store(format!("superfile {superfile_id}: {message}"))
-        }
+        BuildError::Store(message) => BuildError::Store(within(message)),
+        BuildError::Unsupported(message) => BuildError::Unsupported(within(message)),
         other => other,
     }
 }
