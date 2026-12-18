@@ -7411,7 +7411,8 @@ mod tests {
     const EVERY_ROW_ROWS: i64 = 50;
 
     /// A range on a range-indexed column that every file's statistics show holds every row is
-    /// checked nowhere in the plan; one they cannot show is.
+    /// checked nowhere in the plan, and a count or sum under it alone is answered from the
+    /// statistics; one they cannot show is checked.
     #[test]
     fn a_range_every_row_of_the_table_holds_is_not_checked() {
         // Two tables of EVERY_ROW_FILES files of EVERY_ROW_ROWS rows, `seq` (range indexed,
@@ -7497,6 +7498,20 @@ mod tests {
                 let sql = format!("SELECT count(*) FROM {table} WHERE {filter}");
                 let want = count(&format!("SELECT count(*) FROM {table} WHERE {oracle}"));
                 assert_eq!(count(&sql), want, "{sql}");
+                let sum = format!("SELECT sum(seq) FROM {table} WHERE {filter}");
+                let sum_want = count(&format!("SELECT sum(seq) FROM {table} WHERE {oracle}"));
+                assert_eq!(count(&sum), sum_want, "{sum}");
+                // A range every row holds leaves the count and the sum to the statistics, reading
+                // no file.
+                if dropped && !filter.contains("svc") {
+                    for sql in [&sql, &sum] {
+                        let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+                        assert!(
+                            !scans(&plan),
+                            "answered from manifest stats, no scan: {sql}"
+                        );
+                    }
+                }
                 let select = format!("SELECT seq, svc FROM {table} WHERE {filter}");
                 assert_eq!(checks_seq(&select), !dropped, "{select}");
                 let limited = format!("{select} LIMIT 7");
@@ -9650,6 +9665,179 @@ mod tests {
         assert_eq!((column(0), column(1)), (2, 5));
         let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
         assert!(!scans(&plan), "answered from manifest stats, no scan");
+    }
+
+    /// A filter on a flag column alone (`flag`, `NOT flag`, `flag IS TRUE`), which the planner
+    /// simplifies `flag = true` to, is counted from the manifest's value counts with no scan, and
+    /// reads only the files that can hold a match.
+    #[test]
+    fn a_flag_filter_is_counted_from_stats() {
+        flag_filter_counts(false);
+    }
+
+    /// [`a_flag_filter_is_counted_from_stats`] on a stored table read after a reopen: the flag's
+    /// value counts come back from storage and the manifest is opened again.
+    #[test]
+    fn a_flag_filter_is_counted_from_stats_after_a_reopen() {
+        flag_filter_counts(true);
+    }
+
+    /// The flag counts and rows of [`a_flag_filter_is_counted_from_stats`], on a table in memory,
+    /// or, when `durable`, on one stored and reopened before it is read.
+    fn flag_filter_counts(durable: bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = match durable {
+            true => dir.path().to_str().expect("utf8 path"),
+            false => "memory://",
+        };
+        let conn = connect(uri).expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("quiet", DataType::Boolean, true),
+        ]));
+        let table = conn
+            .create_table("flags", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let rows = |titles: &[&str], quiet: Vec<Option<bool>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(LargeStringArray::from(titles.to_vec())),
+                    Arc::new(BooleanArray::from(quiet)),
+                ],
+            )
+            .expect("batch")
+        };
+        table
+            .append(&rows(&["a", "b", "c"], vec![Some(false); 3]), None)
+            .expect("append all false");
+        table
+            .append(
+                &rows(&["d", "e", "f"], vec![Some(true), None, Some(false)]),
+                None,
+            )
+            .expect("append mixed");
+        let conn = match durable {
+            true => reopen(&dir),
+            false => conn,
+        };
+        let count = |sql: &str| {
+            conn.query_sql(sql).expect(sql)[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 count")
+                .value(0)
+        };
+        for (sql, want) in [
+            ("SELECT count(*) FROM flags WHERE quiet", 1),
+            ("SELECT count(*) FROM flags WHERE quiet = true", 1),
+            ("SELECT count(*) FROM flags WHERE quiet IS TRUE", 1),
+            ("SELECT count(*) FROM flags WHERE NOT quiet", 4),
+            ("SELECT count(*) FROM flags WHERE quiet IS FALSE", 4),
+        ] {
+            assert_eq!(count(sql), want, "{sql}");
+            let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+            assert!(
+                !scans(&plan),
+                "answered from manifest stats, no scan: {sql}"
+            );
+        }
+        let titles = |sql: &str| {
+            let mut out: Vec<String> = conn
+                .query_sql(sql)
+                .expect(sql)
+                .iter()
+                .flat_map(|b| {
+                    let t = b.column(0).as_string::<i64>();
+                    (0..b.num_rows())
+                        .map(|i| t.value(i).to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(titles("SELECT title FROM flags WHERE quiet"), vec!["d"]);
+        assert_eq!(
+            titles("SELECT title FROM flags WHERE NOT quiet"),
+            vec!["a", "b", "c", "f"]
+        );
+        assert_eq!(
+            titles("SELECT title FROM flags WHERE quiet IS NOT TRUE"),
+            vec!["a", "b", "c", "e", "f"]
+        );
+    }
+
+    /// Flag filters answer like the row filter they stand for, whether the files are counted,
+    /// classified on the flag's statistics or scanned: counts, sums and extremes under `quiet`
+    /// and `NOT quiet`, the NULL-keeping `IS NOT TRUE` / `IS NOT FALSE`, and `OR` of two flags,
+    /// over an all-false file, a mixed one and an all-true one holding a NULL.
+    #[test]
+    fn flag_filters_answer_like_row_filters() {
+        let conn = connect("memory://").expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("quiet", DataType::Boolean, true),
+            Field::new("loud", DataType::Boolean, true),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let table = conn
+            .create_table("flags", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        for (quiet, loud, n) in [
+            (
+                [Some(false), Some(false), Some(false)],
+                [Some(true), Some(false), Some(false)],
+                [1_i64, 2, 3],
+            ),
+            (
+                [Some(true), None, Some(false)],
+                [Some(false), Some(false), Some(true)],
+                [10, 20, 30],
+            ),
+            (
+                [Some(true), Some(true), None],
+                [Some(false), Some(false), Some(false)],
+                [100, 200, 300],
+            ),
+        ] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(BooleanArray::from(quiet.to_vec())),
+                    Arc::new(BooleanArray::from(loud.to_vec())),
+                    Arc::new(Int64Array::from(n.to_vec())),
+                ],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        let value = |sql: &str| {
+            conn.query_sql(sql).expect(sql)[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 result")
+                .value(0)
+        };
+        for (sql, want) in [
+            ("SELECT count(*) FROM flags WHERE quiet", 3),
+            ("SELECT count(*) FROM flags WHERE NOT quiet", 4),
+            ("SELECT count(*) FROM flags WHERE quiet IS NOT TRUE", 6),
+            ("SELECT count(*) FROM flags WHERE quiet IS NOT FALSE", 5),
+            ("SELECT sum(n) FROM flags WHERE quiet", 310),
+            ("SELECT max(n) FROM flags WHERE quiet", 200),
+            ("SELECT min(n) FROM flags WHERE quiet", 10),
+            ("SELECT sum(n) FROM flags WHERE NOT quiet", 36),
+            ("SELECT max(n) FROM flags WHERE NOT quiet", 30),
+            ("SELECT min(n) FROM flags WHERE NOT quiet", 1),
+            ("SELECT count(*) FROM flags WHERE quiet OR loud", 5),
+            ("SELECT count(*) FROM flags WHERE NOT quiet OR loud", 4),
+            ("SELECT sum(n) FROM flags WHERE quiet OR loud", 341),
+            ("SELECT count(*) FROM flags WHERE quiet AND NOT loud", 3),
+        ] {
+            assert_eq!(value(sql), want, "{sql}");
+        }
     }
 
     /// Distinct values one append of the past-the-limits fixture holds: a table past what a
