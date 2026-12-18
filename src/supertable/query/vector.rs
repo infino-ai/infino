@@ -1256,7 +1256,7 @@ fn union_cell_selection(grid: &[u32], fine: &[u32]) -> Vec<u32> {
 /// index, flat cluster id)` the stamped per-cell read plan expects, so the
 /// downstream read is byte-identical.
 pub(crate) struct CentroidRouterGraph {
-    scorer: crate::superfile::vector::hnsw::Fp32Scorer,
+    scorer: CentroidScorer,
     graph: Arc<crate::superfile::vector::hnsw::Hnsw>,
     /// `node_map[i] = (superfile index, per-superfile flat cluster)` for graph
     /// node `i`, or [`HOLE_NODE`] for a hole (a node no search returns).
@@ -1276,6 +1276,420 @@ pub(crate) struct CentroidRouterGraph {
 
 /// The [`CentroidRouterGraph::node_map`] entry of a hole.
 const HOLE_NODE: (usize, u32) = (usize::MAX, u32::MAX);
+
+/// The memory win. Instead of a resident [`Fp32Scorer`] holding
+/// every fine centroid in RAM, keep only per-node fetch keys + a handle to the
+/// (NVMe-spilled, page-cache-evictable) [`CentroidSection`], and read the fp32
+/// centroids of the PROPOSED candidate set on-demand for the refine. The
+/// resident routing set drops from the full fp32 centroids (~tens of GB at 10B)
+/// to the 1-bit slab — the difference between fitting and OOM at 10B+.
+///
+/// `fetch_keys[node] = (superfile_id, cell_id, local ordinal within the cell)`,
+/// computed at build (readers are available then) so the query path needs no
+/// reader. The refine batches the candidates by `(superfile_id, cell_id)`,
+/// reads each cell's fp32 bytes once via [`CentroidSection::read_cell_bytes`]
+/// (a page-cache-backed pread, not a resident copy), slices each candidate's
+/// centroid, metric-prepares it, and scores it through a SMALL throwaway
+/// [`Fp32Scorer`] over just the fetched subset — so the exact-rescore scoring
+/// is byte-identical to the resident path, only the storage changed.
+pub(crate) struct OnDemandFp32 {
+    section: std::sync::Arc<crate::supertable::slow_vector_state::CentroidSection>,
+    column_id: FieldId,
+    /// Per graph-node: `(superfile_id, cell_id, local ordinal within the cell)`.
+    fetch_keys: Vec<(uuid::Uuid, Option<u32>, u32)>,
+    dim: usize,
+    metric: Metric,
+}
+
+impl OnDemandFp32 {
+    /// Fetch the fp32 centroids of `nodes` from the section (grouped so each
+    /// cell's bytes are read at most once) and return `(node, metric-prepared
+    /// centroid)` pairs in `nodes` order. Nodes whose cell is absent/short are
+    /// skipped (defense-in-depth; the fetch keys are built from the same walk
+    /// the node map is).
+    fn fetch(&self, nodes: &[u32]) -> Vec<(u32, Vec<f32>)> {
+        let stride = self.dim * 4;
+        // Read each needed (superfile, cell) once; reused across nodes in it.
+        let mut cell_cache: HashMap<(uuid::Uuid, Option<u32>), Option<Vec<u8>>> = HashMap::new();
+        let mut out: Vec<(u32, Vec<f32>)> = Vec::with_capacity(nodes.len());
+        for &node in nodes {
+            let Some(&(sfid, cell_id, local)) = self.fetch_keys.get(node as usize) else {
+                continue;
+            };
+            let bytes = cell_cache.entry((sfid, cell_id)).or_insert_with(|| {
+                self.section
+                    .read_cell_bytes(sfid, self.column_id, cell_id)
+                    .ok()
+                    .flatten()
+            });
+            let Some(bytes) = bytes.as_ref() else {
+                continue;
+            };
+            let off = local as usize * stride;
+            let Some(slab) = bytes.get(off..off + stride) else {
+                continue;
+            };
+            let mut v: Vec<f32> = slab
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().expect("chunks_exact(4)")))
+                .collect();
+            gfc_prepare_for_metric(self.metric, &mut v);
+            out.push((node, v));
+        }
+        out
+    }
+
+    /// Exact-rescore the candidate `nodes` (ascending 1-bit distance ignored —
+    /// we re-rank by fp32) and return the top-`k` `(node, exact distance)`,
+    /// nearest first. Reads the candidates' fp32 on-demand; nothing fp32 is
+    /// held resident between queries.
+    fn refine_topk(&self, query: &[f32], nodes: &[u32], k: usize) -> Vec<(u32, f32)> {
+        use crate::superfile::vector::hnsw::{Fp32Scorer, NodeScorer};
+        let fetched = self.fetch(nodes);
+        if fetched.is_empty() {
+            return Vec::new();
+        }
+        let vecs: Vec<Vec<f32>> = fetched.iter().map(|(_, v)| v.clone()).collect();
+        let scorer = Fp32Scorer::from_vectors(&vecs, self.dim, self.metric);
+        let q = scorer.prepare(query);
+        let mut scored: Vec<(u32, f32)> = fetched
+            .iter()
+            .enumerate()
+            .map(|(i, &(node, _))| (node, scorer.score(&q, i as u32)))
+            .collect();
+        scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+        scored.truncate(k);
+        scored
+    }
+
+    /// Error-bound refine: fetch + exact-score only the clusters that could be
+    /// top-`k`, instead of all `m` candidates. `cands` is `(node, 1-bit est)`
+    /// ASCENDING by est. Seed the exact scores from the top-`k` by est, measure
+    /// the 1-bit-to-exact residual `bound = max(est − exact)` on that seed, then
+    /// admit a further candidate only while `est − bound ≤` the k-th seed exact
+    /// (early-stop: `cands` is sorted, so once it fails it fails for all later).
+    /// So the on-demand fetch touches seed + a handful, keeping the fetch — and
+    /// thus the latency — flat as the candidate set grows with scale. Mirrors
+    /// the resident BitHybrid error-bound path; the scoring is identical, only
+    /// fp32 is read on-demand rather than held resident.
+    fn refine_topk_error_bound(
+        &self,
+        query: &[f32],
+        cands: &[(u32, f32)],
+        k: usize,
+    ) -> Vec<(u32, f32)> {
+        use crate::superfile::vector::hnsw::{Fp32Scorer, NodeScorer};
+        if cands.is_empty() {
+            return Vec::new();
+        }
+        let est_of: HashMap<u32, f32> = cands.iter().copied().collect();
+        let score_batch = |nodes: &[u32]| -> Vec<(u32, f32)> {
+            let fetched = self.fetch(nodes);
+            if fetched.is_empty() {
+                return Vec::new();
+            }
+            let vecs: Vec<Vec<f32>> = fetched.iter().map(|(_, v)| v.clone()).collect();
+            let scorer = Fp32Scorer::from_vectors(&vecs, self.dim, self.metric);
+            let q = scorer.prepare(query);
+            fetched
+                .iter()
+                .enumerate()
+                .map(|(i, &(node, _))| (node, scorer.score(&q, i as u32)))
+                .collect()
+        };
+        let seed_n = k.min(cands.len());
+        let seed_nodes: Vec<u32> = cands[..seed_n].iter().map(|&(n, _)| n).collect();
+        let mut scored = score_batch(&seed_nodes);
+        // bound = max(est − exact) over the seed; cutoff = k-th seed exact.
+        let mut bound = 0.0f32;
+        for &(node, exact) in &scored {
+            if let Some(&est) = est_of.get(&node) {
+                bound = bound.max(est - exact);
+            }
+        }
+        let mut by_dist = scored.clone();
+        by_dist.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let cutoff = by_dist
+            .get(k.saturating_sub(1))
+            .or_else(|| by_dist.last())
+            .map(|&(_, d)| d)
+            .unwrap_or(f32::INFINITY);
+        // Admit further candidates (est ascending) until est − bound exceeds cutoff.
+        let mut admitted: Vec<u32> = Vec::new();
+        for &(node, est) in cands.iter().skip(seed_n) {
+            if est - bound <= cutoff {
+                admitted.push(node);
+            } else {
+                break;
+            }
+        }
+        if !admitted.is_empty() {
+            scored.extend(score_batch(&admitted));
+        }
+        if std::env::var_os("INFINO_ADMIT_DUMP").is_some() {
+            eprintln!(
+                "[admit-dump-ondemand] cands={} fetched={} (seed={} k={})",
+                cands.len(),
+                scored.len(),
+                seed_n,
+                k
+            );
+        }
+        scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+        scored.truncate(k);
+        scored
+    }
+}
+
+/// The centroid-graph's node scorer: fp32 by default, or 1-bit sign codes
+/// when `vector.global_fine_centroid_graph_1bit` is set (the 1T-scale
+/// lever). Both drive the SAME [`Hnsw`] topology type; the enum lets one
+/// `CentroidRouterGraph` hold either without making every caller generic.
+pub(crate) enum CentroidScorer {
+    Fp32(crate::superfile::vector::hnsw::Fp32Scorer),
+    Bit(crate::superfile::vector::hnsw::BitScorer),
+    /// Hybrid: walk the 1-bit graph at a widened fanout, then EXACT-rescore
+    /// the candidates with fp32 and keep the top-k. Mirrors the admit path's
+    /// 1-bit-shortlist → fp32-confirm (`score_fine_candidates`): the cheap
+    /// 1-bit walk proposes, fp32 disposes — dim-agnostic recovery of the
+    /// recall that pure 1-bit selection loses at low sign-code resolution.
+    BitHybrid {
+        bit: crate::superfile::vector::hnsw::BitScorer,
+        fp32: crate::superfile::vector::hnsw::Fp32Scorer,
+    },
+    /// Like [`CentroidScorer::BitHybrid`] but the fp32 refine reads the
+    /// candidate centroids ON-DEMAND from the section instead of a resident
+    /// [`Fp32Scorer`]. The 1-bit propose is identical; only the refine's fp32
+    /// storage changed, so recall tracks the hybrid while the resident set is
+    /// just the 1-bit slab (the 10B/1T memory win).
+    BitOnDemand {
+        bit: crate::superfile::vector::hnsw::BitScorer,
+        fp32: OnDemandFp32,
+    },
+}
+
+impl CentroidScorer {
+    /// Walk `graph` for the top-`k` nearest centroid nodes under this scorer.
+    fn search(
+        &self,
+        graph: &crate::superfile::vector::hnsw::Hnsw,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+    ) -> Vec<(u32, f32)> {
+        use crate::superfile::vector::hnsw::NodeScorer;
+        match self {
+            CentroidScorer::Fp32(s) => graph.search(s, query, k, ef),
+            CentroidScorer::Bit(s) => graph.search(s, query, k, ef),
+            CentroidScorer::BitHybrid { bit, fp32 } => {
+                // 1-bit walk proposes a widened candidate set so the fp32-near
+                // clusters have a chance to be present even when 1-bit ranks
+                // them poorly; fp32 then exact-rescores and keeps the top-k.
+                let vcfg = &config::global().vector;
+                let widen = vcfg.global_fine_centroid_graph_hybrid_widen.max(1);
+                let m = k.saturating_mul(widen);
+                let ef2 = ef.max(m);
+                // Candidate set, ascending by 1-bit distance. Two front ends:
+                // FLAT SCAN scores every centroid on its 1-bit code (full
+                // coverage, no graph walk) — at 1B-scale the ~114k Hamming ops
+                // (~1ms) beat a wide HNSW walk (ef heap churn) AND avoid the
+                // low-dim mis-navigation that forces the walk wide. The GRAPH
+                // WALK is kept for the true-1T regime where a flat scan is too
+                // slow. Both feed the same error-bound refine below.
+                let cands = onebit_candidates(
+                    bit,
+                    graph,
+                    query,
+                    m,
+                    ef2,
+                    vcfg.global_fine_centroid_graph_flat_scan,
+                );
+                let q = fp32.prepare(query);
+                if !vcfg.global_fine_centroid_graph_error_bound {
+                    // Fixed-widen: exact-rescore ALL `m` candidates (upper bound
+                    // on recall for this walk breadth, but refines everything).
+                    let mut all: Vec<(u32, f32)> =
+                        cands.iter().map(|&(n, _)| (n, fp32.score(&q, n))).collect();
+                    all.sort_by(|a, b| a.1.total_cmp(&b.1));
+                    all.truncate(k);
+                    return all;
+                }
+                // Error-bound admission: exact-score only a top-k seed, measure
+                // the 1-bit-estimate-to-exact residual on it, and admit a further
+                // candidate only when its 1-bit estimate MINUS that residual could
+                // still beat the current k-th exact distance — so the fp32 refine
+                // (and the on-demand fetch) touches only the few clusters that could
+                // be top-k. Mirrors the #515 self-measured admit extension.
+                let seed_n = k.min(cands.len());
+                let mut scored: Vec<(u32, f32)> = Vec::with_capacity(cands.len());
+                let mut bound = 0.0f32; // max(est_distance − exact_distance) over the seed
+                for &(node, est) in cands.iter().take(seed_n) {
+                    let exact = fp32.score(&q, node);
+                    bound = bound.max(est - exact);
+                    scored.push((node, exact));
+                }
+                // Current k-th best exact among the seed = the admission cutoff.
+                scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let cutoff = scored
+                    .get(k.saturating_sub(1))
+                    .or_else(|| scored.last())
+                    .map(|&(_, d)| d)
+                    .unwrap_or(f32::INFINITY);
+                // Admit any further candidate whose best-possible exact
+                // (`est − bound`) could enter the top-k.
+                for &(node, est) in cands.iter().skip(seed_n) {
+                    if est - bound <= cutoff {
+                        scored.push((node, fp32.score(&q, node)));
+                    }
+                }
+                if std::env::var_os("INFINO_ADMIT_DUMP").is_some() {
+                    eprintln!(
+                        "[admit-dump] walked={} refined={} (seed={} k={})",
+                        cands.len(),
+                        scored.len(),
+                        seed_n,
+                        k
+                    );
+                }
+                scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+                scored.truncate(k);
+                scored
+            }
+            CentroidScorer::BitOnDemand { bit, fp32 } => {
+                // Identical 1-bit propose, but the fp32 refine reads
+                // the candidates' centroids on-demand from the section — the
+                // resident set is just the 1-bit slab, not the fp32 centroids.
+                let vcfg = &config::global().vector;
+                let widen = vcfg.global_fine_centroid_graph_hybrid_widen.max(1);
+                let m = k.saturating_mul(widen);
+                let ef2 = ef.max(m);
+                let cands = onebit_candidates(
+                    bit,
+                    graph,
+                    query,
+                    m,
+                    ef2,
+                    vcfg.global_fine_centroid_graph_flat_scan,
+                );
+                if vcfg.global_fine_centroid_graph_error_bound {
+                    // Admit only the clusters that could be top-k → the fetch
+                    // (and latency) stays flat as the candidate set grows.
+                    fp32.refine_topk_error_bound(query, &cands, k)
+                } else {
+                    let nodes: Vec<u32> = cands.iter().map(|&(n, _)| n).collect();
+                    fp32.refine_topk(query, &nodes, k)
+                }
+            }
+        }
+    }
+
+    /// The resident fp32 centroid for `node`, for the incremental-load reuse
+    /// path (persisted fp32 section). Only the fp32 scorer carries resident
+    /// rows; the 1-bit paths bypass that path (the loader returns `None` and a
+    /// fresh rebuild runs), so the other arms are unreachable here.
+    fn row(&self, node: u32) -> &[f32] {
+        match self {
+            CentroidScorer::Fp32(s) => s.row(node),
+            _ => &[],
+        }
+    }
+}
+
+/// Generate the 1-bit candidate set (ascending 1-bit distance) for the hybrid
+/// refine. FLAT SCAN scores every centroid on its sign code (full coverage, no
+/// mis-navigation) then caps at the global top-`m`; the GRAPH WALK reaches a
+/// local top-`m` at breadth `ef` and is kept for the true-1T regime where a
+/// flat scan over all centroids is too slow. Shared by the resident-refine
+/// (`BitHybrid`) and on-demand-refine (`BitOnDemand`) paths.
+fn onebit_candidates(
+    bit: &crate::superfile::vector::hnsw::BitScorer,
+    graph: &crate::superfile::vector::hnsw::Hnsw,
+    query: &[f32],
+    m: usize,
+    ef: usize,
+    flat_scan: bool,
+) -> Vec<(u32, f32)> {
+    use crate::superfile::vector::hnsw::NodeScorer;
+    if flat_scan {
+        let bq = bit.prepare(query);
+        let n = bit.len();
+        let mut all: Vec<(u32, f32)> = (0..n as u32)
+            .map(|node| (node, bit.score(&bq, node)))
+            .collect();
+        all.sort_by(|a, b| a.1.total_cmp(&b.1));
+        all.truncate(m);
+        all
+    } else {
+        graph.search(bit, query, m, ef)
+    }
+}
+
+/// Build the centroid-router scorer + its HNSW from prepared centroids,
+/// honoring `vector.global_fine_centroid_graph_1bit`. The scorer variant and
+/// the graph are built together so the topology is laid out under the same
+/// distance the walk will use. `serial` picks the deterministic single-thread
+/// build (drain-side placement) over the parallel one.
+fn build_centroid_scorer_and_graph(
+    vecs: &[Vec<f32>],
+    dim: usize,
+    metric: Metric,
+    serial: bool,
+) -> (CentroidScorer, crate::superfile::vector::hnsw::Hnsw) {
+    use crate::superfile::vector::hnsw::{BitScorer, Fp32Scorer, Hnsw, HnswParams};
+    let vcfg = config::global();
+    if vcfg.vector.global_fine_centroid_graph_1bit {
+        let hybrid = vcfg.vector.global_fine_centroid_graph_hybrid_widen > 1;
+        let fp32_topology = vcfg.vector.global_fine_centroid_graph_fp32_topology;
+        let bit = BitScorer::from_vectors(vecs, dim, metric);
+        if hybrid {
+            // Hybrid: 1-bit walk + fp32 exact rescore. The TOPOLOGY (edges) can
+            // be laid out under fp32 (`fp32_topology`) so the walk follows the
+            // true geometry and reaches the real-neighbor clusters — the 1-bit
+            // walk then only has to ORDER within reachable nodes, which fp32
+            // rescore fixes. Edges are built once at drain where fp32 is free;
+            // only the 1-bit codes (walk) stay resident, fp32 centroids fetched
+            // on demand for the selected set.
+            let fp32 = Fp32Scorer::from_vectors(vecs, dim, metric);
+            let graph = if fp32_topology {
+                if serial {
+                    Hnsw::build_serial(&fp32, HnswParams::default())
+                } else {
+                    Hnsw::build(&fp32, HnswParams::default())
+                }
+            } else if serial {
+                Hnsw::build_serial(&bit, HnswParams::default())
+            } else {
+                Hnsw::build(&bit, HnswParams::default())
+            };
+            (CentroidScorer::BitHybrid { bit, fp32 }, graph)
+        } else {
+            let graph = if serial {
+                Hnsw::build_serial(&bit, HnswParams::default())
+            } else {
+                Hnsw::build(&bit, HnswParams::default())
+            };
+            (CentroidScorer::Bit(bit), graph)
+        }
+    } else {
+        let scorer = Fp32Scorer::from_vectors(vecs, dim, metric);
+        let graph = if serial {
+            Hnsw::build_serial(&scorer, HnswParams::default())
+        } else {
+            Hnsw::build(&scorer, HnswParams::default())
+        };
+        (CentroidScorer::Fp32(scorer), graph)
+    }
+}
+
+impl CentroidRouterGraph {
+    /// Walk the graph for the top-`k` nearest fine-centroid nodes under
+    /// whichever scorer this router holds. `query` is already metric-prepared
+    /// by the caller ([`gfc_prepare_for_metric`]); `ef` is the walk's
+    /// candidate breadth.
+    fn route(&self, query: &[f32], k: usize, ef: usize) -> Vec<(u32, f32)> {
+        self.scorer.search(&self.graph, query, k, ef)
+    }
+}
 
 /// A [`CentroidRouterGraph`] stamped with the `(generation, column)` its nodes
 /// were built for: the hidden manifest generation (`manifest_id`) and the
@@ -1340,7 +1754,7 @@ impl FineAssignRouter {
         // dedup when several fine centroids share a cell.
         let n_place = ((REPLICA_CLOSURE_MAX_REPLICAS + 1) * 8).min(graph.live_nodes.max(1));
         let ef = n_place.saturating_mul(2).max(n_place);
-        let hits = graph.graph.search(&graph.scorer, &q, n_place, ef);
+        let hits = graph.route(&q, n_place, ef);
         let n_cent = clusters.n_cent as usize;
         // Distinct, bounds-checked cells in walk order. `[0]` is the primary
         // (nearest fine centroid's cell); the rest are replica candidates.
@@ -1686,6 +2100,33 @@ fn centroid_router_walk(
     Ok((vecs, node_map))
 }
 
+/// Diagnostic (env `INFINO_ROUTER_MEM_DUMP`): report the RESIDENT routing-set
+/// bytes for the chosen scorer, so the on-demand memory reduction is measured
+/// directly (exact, scale-independent bytes/centroid) instead of inferred from
+/// gross process RSS (which the row data dominates). `fp32` holds the full fp32
+/// centroids; `ondemand` holds only the 1-bit slab + per-node fetch keys (fp32
+/// read on demand); `resident_1bit` holds both (the parity reference).
+fn router_mem_dump(mode: &str, n_nodes: usize, dim: usize) {
+    if std::env::var_os("INFINO_ROUTER_MEM_DUMP").is_none() {
+        return;
+    }
+    let fp32 = n_nodes * dim * 4;
+    let onebit = n_nodes * dim.div_ceil(8);
+    let fetch_keys = n_nodes * std::mem::size_of::<(uuid::Uuid, Option<u32>, u32)>();
+    let resident = match mode {
+        "ondemand" => onebit + fetch_keys,
+        "resident_1bit" => onebit + fp32,
+        _ => fp32,
+    };
+    eprintln!(
+        "[router-mem] mode={mode} nodes={n_nodes} dim={dim} resident_bytes={resident} \
+         fp32_ref_bytes={fp32} onebit_slab_bytes={onebit} \
+         resident_per_centroid={:.1} reduction_vs_fp32={:.2}x",
+        resident as f64 / n_nodes.max(1) as f64,
+        fp32 as f64 / resident.max(1) as f64
+    );
+}
+
 /// Build the in-memory centroid router from the resident centroid section — the
 /// legacy fallback for a generation that carries no persisted centroid-graph
 /// section (older tables, router-off-at-drain, or a build failure). `metric` is
@@ -1706,10 +2147,80 @@ fn build_centroid_router(
     metric: Metric,
     serial: bool,
     superseded: Option<&BTreeMap<Uuid, BTreeSet<u32>>>,
+    // When the on-demand knob is on, the Arc the on-demand fp32 refine
+    // reads through. `None` for every non-query path (persist/recalibration/
+    // tests), which keeps the resident fp32 scorer.
+    ondemand_section: Option<std::sync::Arc<crate::supertable::slow_vector_state::CentroidSection>>,
 ) -> Result<CentroidRouterGraph, QueryError> {
     let (vecs, walk_map) = centroid_router_walk(
         superfiles, readers, column, column_id, section, metric, superseded,
     )?;
+    let vcfg = &config::global().vector;
+
+    // On-demand path: resident = the 1-bit slab only; the fp32 refine
+    // reads the candidates' centroids from the section on demand. Returns early
+    // (bypasses the incremental fp32 graph cache). Per-node fetch keys
+    // (superfile_id, cell_id, local ordinal) are resolved here while the readers
+    // are in hand — the query path then needs no reader.
+    if let Some(section_arc) = ondemand_section
+        && vcfg.global_fine_centroid_graph_1bit
+        && vcfg.global_fine_centroid_graph_ondemand_fp32
+    {
+        use crate::superfile::vector::hnsw::{BitScorer, Hnsw, HnswParams};
+        let bit = BitScorer::from_vectors(&vecs, dim, metric);
+        let graph = if serial {
+            Hnsw::build_serial(&bit, HnswParams::default())
+        } else {
+            Hnsw::build(&bit, HnswParams::default())
+        };
+        let mut fetch_keys: Vec<(Uuid, Option<u32>, u32)> = Vec::with_capacity(walk_map.len());
+        for &(si, flat) in &walk_map {
+            let sfid = superfiles[si].superfile_id;
+            let vr = readers[si].vec();
+            let cell_id = vr.and_then(|v| v.global_cell_of_flat(flat));
+            let local = vr
+                .and_then(|v| v.resolve_flat_cluster(flat))
+                .map(|(_, local)| local)
+                .unwrap_or(0);
+            fetch_keys.push((sfid, cell_id, local));
+        }
+        let fp32 = OnDemandFp32 {
+            section: section_arc,
+            column_id,
+            fetch_keys,
+            dim,
+            metric,
+        };
+        router_mem_dump("ondemand", walk_map.len(), dim);
+        let live_nodes = walk_map.len();
+        return Ok(CentroidRouterGraph {
+            scorer: CentroidScorer::BitOnDemand { bit, fp32 },
+            graph: Arc::new(graph),
+            node_map: walk_map,
+            live_nodes,
+            metric,
+            stored: None,
+        });
+    }
+
+    // 1-bit resident path (Bit / BitHybrid): build the scorer per the 1-bit
+    // knobs. No incremental fp32 graph cache (that cache keys an fp32 scorer).
+    if vcfg.global_fine_centroid_graph_1bit {
+        let (scorer, graph) = build_centroid_scorer_and_graph(&vecs, dim, metric, serial);
+        router_mem_dump("resident_1bit", walk_map.len(), dim);
+        let live_nodes = walk_map.len();
+        return Ok(CentroidRouterGraph {
+            scorer,
+            graph: Arc::new(graph),
+            node_map: walk_map,
+            live_nodes,
+            metric,
+            stored: None,
+        });
+    }
+
+    // Default fp32 path: main's incremental graph cache (holes, stable node
+    // keys, live_nodes from the keyed node set).
     // Key each node by (superfile id, flat cluster) so the previous build of
     // this table's graph can be updated rather than rebuilt.
     let mut keyed: Vec<(FineNodeKey, usize)> = walk_map
@@ -1741,10 +2252,12 @@ fn build_centroid_router(
         nodes = order.len(),
         "centroid router graph"
     );
-    let node_map = order
+    let node_map: Vec<(usize, u32)> = order
         .iter()
         .map(|i| i.map_or(HOLE_NODE, |i| walk_map[walk_index[i]]))
         .collect();
+    let scorer = CentroidScorer::Fp32(scorer);
+    router_mem_dump("fp32", node_map.len(), dim);
     Ok(CentroidRouterGraph {
         scorer,
         graph: Arc::new(graph),
@@ -1950,7 +2463,10 @@ fn assemble_centroid_router(
         rows.extend_from_slice(row);
         node_map.push((si, key.1));
     }
-    let scorer = Fp32Scorer::from_rows(rows, dim, metric);
+    // The persisted section carries fp32 topology; the 1-bit knob bypasses this
+    // path (the loader returns None, forcing a fresh rebuild through
+    // `build_centroid_router`), so pair the fp32 scorer with that fp32 topology.
+    let scorer = CentroidScorer::Fp32(Fp32Scorer::from_rows(rows, dim, metric));
     let live_nodes = graph.live_len();
     Some(CentroidRouterGraph {
         scorer,
@@ -2046,6 +2562,7 @@ pub(crate) async fn publish_centroid_router_section(
         metric,
         false,
         manifest.get_superseded_cells(),
+        None,
     ) {
         Ok(router) => router,
         Err(error) => {
@@ -2100,7 +2617,6 @@ pub(crate) fn build_centroid_router_from_cluster_vectors(
     dim: usize,
     metric: Metric,
 ) -> Result<CentroidRouterGraph, QueryError> {
-    use crate::superfile::vector::hnsw::{Fp32Scorer, Hnsw, HnswParams};
     let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(cluster_vectors.len());
     let mut node_map: Vec<(usize, u32)> = Vec::with_capacity(cluster_vectors.len());
     for (si, flat, mut vec) in cluster_vectors {
@@ -2108,8 +2624,7 @@ pub(crate) fn build_centroid_router_from_cluster_vectors(
         vecs.push(vec);
         node_map.push((si, flat));
     }
-    let scorer = Fp32Scorer::from_vectors(&vecs, dim, metric);
-    let graph = Hnsw::build(&scorer, HnswParams::default());
+    let (scorer, graph) = build_centroid_scorer_and_graph(&vecs, dim, metric, false);
     let live_nodes = node_map.len();
     Ok(CentroidRouterGraph {
         scorer,
@@ -2198,9 +2713,7 @@ pub(crate) fn build_router_fanout_selection(
             }
         }
         gfc_prepare_for_metric(metric, &mut q);
-        let mut hits = router
-            .graph
-            .search(&router.scorer, &q, max_fanout, graph_ef);
+        let mut hits = router.route(&q, max_fanout, graph_ef);
         // Nearest first — assign the selection rank by ascending distance.
         hits.sort_by(|a, b| a.1.total_cmp(&b.1));
         for (rank, (node, _)) in hits.iter().enumerate() {
@@ -5332,7 +5845,7 @@ impl SupertableReader {
                     metric,
                     superfiles,
                     &readers,
-                    section.as_ref(),
+                    &section,
                     // Query-side selection: the parallel build is fine (the
                     // router only ranks clusters, never places rows).
                     false,
@@ -5351,7 +5864,17 @@ impl SupertableReader {
                 fc.saturating_mul(2)
             }
             .max(fc);
-            let hits = router.graph.search(&router.scorer, &q, fc, ef);
+            let hits = router.route(&q, fc, ef);
+            // Diagnostic (INFINO_ROUTE_DUMP): emit the sorted selected fine-cluster
+            // node ids for THIS query, one line per query. Node ids index node_map
+            // and are stable across an fp32 vs 1-bit run of the same table, so two
+            // runs' lines can be compared per query to measure routing overlap.
+            if std::env::var_os("INFINO_ROUTE_DUMP").is_some() {
+                let mut nodes: Vec<u32> = hits.iter().map(|(n, _)| *n).collect();
+                nodes.sort_unstable();
+                let line: Vec<String> = nodes.iter().map(|n| n.to_string()).collect();
+                eprintln!("[route-dump] {}", line.join(","));
+            }
             // A selected fine cluster whose owning cell has been SUPERSEDED by an
             // in-place split points at dead on-disk blocks the whole-cell scan
             // paths filter out (see `postings_by_cell_from_summaries`); the graph
@@ -5574,7 +6097,7 @@ impl SupertableReader {
         metric: Metric,
         superfiles: &[Arc<SuperfileEntry>],
         readers: &[Arc<SuperfileReader>],
-        section: &CentroidSection,
+        section: &Arc<CentroidSection>,
         serial_build: bool,
     ) -> Result<Arc<StampedCentroidRouter>, QueryError> {
         let manifest = self.manifest();
@@ -5594,7 +6117,14 @@ impl SupertableReader {
             return Ok(entry);
         }
         let graph = match self
-            .load_persisted_centroid_router(column, dim, metric, superfiles, readers, section)
+            .load_persisted_centroid_router(
+                column,
+                dim,
+                metric,
+                superfiles,
+                readers,
+                section.as_ref(),
+            )
             .await
         {
             Some(graph) => graph,
@@ -5607,11 +6137,12 @@ impl SupertableReader {
                     readers,
                     column,
                     column_id,
-                    section,
+                    section.as_ref(),
                     dim,
                     metric,
                     serial_build,
                     manifest.get_superseded_cells(),
+                    Some(Arc::clone(section)),
                 )?
             }
         };
@@ -5642,6 +6173,12 @@ impl SupertableReader {
         readers: &[Arc<SuperfileReader>],
         section: &CentroidSection,
     ) -> Option<CentroidRouterGraph> {
+        // The persisted section carries an fp32-built topology. Under the 1-bit
+        // knob the router must be rebuilt fresh so both the topology and the
+        // walk run on sign codes; skip the persisted load to force that rebuild.
+        if config::global().vector.global_fine_centroid_graph_1bit {
+            return None;
+        }
         let manifest = self.manifest();
         let reference = manifest.slow_vector_state_centroid_graph_blob()?.clone();
         let storage = manifest.options.storage.as_ref()?;
@@ -5707,13 +6244,7 @@ impl SupertableReader {
         }
         let readers = self.open_superfile_readers(&entries).await?;
         self.resident_centroid_router(
-            column,
-            generation,
-            dim,
-            metric,
-            &entries,
-            &readers,
-            section.as_ref(),
+            column, generation, dim, metric, &entries, &readers, &section,
             // Eager serving-side warm: parallel build (selection only).
             false,
         )
@@ -5829,6 +6360,9 @@ impl SupertableReader {
         }
         let node_map: Vec<(usize, u32)> =
             (0..order.len()).map(|node| (node, node as u32)).collect();
+        // Drain-side placement stays on the fp32 cached-graph path; the 1-bit
+        // assign is separate future work. Wrap the fp32 scorer in the enum.
+        let scorer = CentroidScorer::Fp32(scorer);
         let stamped = Arc::new(StampedCentroidRouter {
             generation: manifest.manifest_id,
             column: column.to_string(),
@@ -9352,7 +9886,7 @@ mod tests {
     use roaring::RoaringBitmap;
 
     use super::{
-        IndexOutcome, graph_rerank_mult, graph_rerank_rows_per_cluster,
+        CentroidScorer, IndexOutcome, graph_rerank_mult, graph_rerank_rows_per_cluster,
         publish_centroid_router_section,
     };
     use crate::{
@@ -12589,8 +13123,7 @@ mod tests {
                 let fanout = 3usize;
                 let ef = fanout.saturating_mul(2).max(fanout);
                 let mut sel: Vec<(usize, u32)> = router
-                    .graph
-                    .search(&router.scorer, q, fanout, ef)
+                    .route(q, fanout, ef)
                     .into_iter()
                     .filter_map(|(node, _)| router.node_map.get(node as usize).copied())
                     .collect();
@@ -12612,6 +13145,7 @@ mod tests {
                     dim,
                     metric,
                     false,
+                    None,
                     None,
                 )
                 .expect("build_centroid_router");
@@ -12708,6 +13242,7 @@ mod tests {
                     Metric::Cosine,
                     false,
                     ss,
+                    None,
                 )
                 .expect("router build")
                 .live_nodes
@@ -12851,7 +13386,10 @@ mod tests {
 
         /// What each test query selects from `router`, by cluster name.
         fn picks(&self, router: &CentroidRouterGraph) -> Vec<Vec<(Uuid, u32)>> {
-            stored_graph_picks(&router.graph, &router.scorer, |node| {
+            let CentroidScorer::Fp32(scorer) = &router.scorer else {
+                panic!("stored-graph tests use the resident fp32 scorer");
+            };
+            stored_graph_picks(&router.graph, scorer, |node| {
                 let (si, flat) = router.node_map[node as usize];
                 (self.entries[si].superfile_id, flat)
             })
@@ -12918,6 +13456,7 @@ mod tests {
                     STORED_GRAPH_DIM,
                     Metric::Cosine,
                     true,
+                    None,
                     None,
                 )
                 .expect("build");
@@ -13076,6 +13615,7 @@ mod tests {
                 Metric::Cosine,
                 true,
                 None,
+                None,
             )
             .expect("build");
             let whole = encode_centroid_router_section(&built, &second.entries, dim);
@@ -13132,6 +13672,7 @@ mod tests {
                 Metric::Cosine,
                 false,
                 None,
+                None,
             )
             .expect("build_centroid_router");
             let bytes = encode_centroid_router_section(&built, &entries, dim);
@@ -13163,8 +13704,7 @@ mod tests {
                 let fanout = 3usize;
                 let ef = fanout.saturating_mul(2).max(fanout);
                 let mut sel: Vec<(uuid::Uuid, u32)> = router
-                    .graph
-                    .search(&router.scorer, q, fanout, ef)
+                    .route(q, fanout, ef)
                     .into_iter()
                     .filter_map(|(node, _)| {
                         router
@@ -13252,7 +13792,7 @@ mod tests {
                     Metric::Cosine,
                     &entries,
                     &readers,
-                    section.as_ref(),
+                    &section,
                     false,
                 )
                 .await
