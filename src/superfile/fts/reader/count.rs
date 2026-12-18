@@ -575,6 +575,13 @@ impl FtsReader {
             }
             _ => {
                 let docs = or_merge_unranked(cursors);
+                // The ids stand for rows where the blob is in row order: one past the blob's
+                // end is a damaged blob, refused before it names a row the file does not hold.
+                if docs.last().is_some_and(|&doc| doc >= n_docs) {
+                    return Err(FtsError::Read(ReadError::Malformed(
+                        "fts posting names a document past the blob's end".into(),
+                    )));
+                }
                 Ok(RoaringBitmap::from_sorted_iter(docs.iter().copied())
                     .unwrap_or_else(|_| docs.into_iter().collect()))
             }

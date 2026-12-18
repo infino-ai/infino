@@ -2056,8 +2056,8 @@ impl SupertableProvider {
 
     /// Where the term index says each of `terms`' postings sit in `survivors`,
     /// by column, so a superfile reads them from its postings rather than
-    /// through its dictionary. `phrase_terms` (by column) are a phrase's members, whose positions
-    /// a superfile reads beside their postings.
+    /// through its dictionary. `phrase_terms` are phrases, each with its column and its members,
+    /// whose positions a superfile reads beside their postings where it holds every member.
     async fn located_terms(
         &self,
         terms: Vec<(String, Vec<String>)>,
@@ -2085,12 +2085,12 @@ impl SupertableProvider {
         let located = try_join_all(by_column.into_iter().map(|(column, terms)| async move {
             let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
             let at = index_locations_for(&self.manifest, &column, &refs, survivors).await?;
-            let members: Vec<&str> = phrase_terms
+            let phrases: Vec<Vec<&str>> = phrase_terms
                 .iter()
                 .filter(|(of, _)| *of == column)
-                .flat_map(|(_, members)| members.iter().map(String::as_str))
+                .map(|(_, members)| members.iter().map(String::as_str).collect())
                 .collect();
-            Ok::<_, DataFusionError>((column, LocatedTerms::with_positions_for(&at, &members)))
+            Ok::<_, DataFusionError>((column, LocatedTerms::with_positions_for(&at, &phrases)))
         }))
         .await?;
         Ok(located.into_iter().collect())
@@ -3257,7 +3257,9 @@ impl SupertableProvider {
     ///   the deleted rows themselves.
     /// - **The index lists every file, with a count of the term in it.** A file it does not list
     ///   has no recorded count, and a term it lists with none it could not describe. A listed
-    ///   file without the term holds none of its rows, the same reading the prune routes by.
+    ///   file without the term holds none of its rows, the same reading the prune routes by. For
+    ///   a flag, every file must also carry the flag index: the index lists one written without
+    ///   it with no flags, which says nothing of them.
     ///
     /// The table API's count holds the same conditions (`count_from_term_index` in the full-text
     /// reader) over its own parsed query and the index's postings; a scan holds a compiled check
@@ -3270,6 +3272,15 @@ impl SupertableProvider {
         let Some(leaf) = check.lone_whole_term() else {
             return Ok(None);
         };
+        // The index lists a file written without the flag index with no flag terms, which says
+        // nothing of its flags: the prune keeps such a file, and so must the count.
+        if leaf.column == FLAGS_COLUMN
+            && survivors
+                .iter()
+                .any(|entry| !entry.fts_summary.contains_key(&FieldId::FLAGS))
+        {
+            return Ok(None);
+        }
         if let Some(cache) = self.tombstone_cache.as_ref()
             && survivors
                 .iter()
@@ -5684,16 +5695,19 @@ impl ExactCheck {
         out
     }
 
-    /// The members of the conjunction's texts' phrases, by column: the terms whose positions a
-    /// superfile reads to check a phrase.
+    /// The conjunction's texts' phrases, each with its column and its members: the terms whose
+    /// positions a superfile reads to check it.
     fn phrase_terms(&self) -> Vec<(String, Vec<String>)> {
-        let mut out: Vec<(String, Vec<String>)> = Vec::new();
-        for text in self.filter.texts() {
-            for phrase in &text.query.phrases {
-                add_terms(&mut out, &text.column, phrase.terms.iter().cloned());
-            }
-        }
-        out
+        self.filter
+            .texts()
+            .into_iter()
+            .flat_map(|text| {
+                text.query
+                    .phrases
+                    .iter()
+                    .map(|phrase| (text.column.clone(), phrase.terms.clone()))
+            })
+            .collect()
     }
 
     /// Of `rows` in `reader`'s superfile, the ones the conjunction holds

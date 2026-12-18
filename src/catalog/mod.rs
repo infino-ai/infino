@@ -7602,6 +7602,88 @@ mod tests {
         );
     }
 
+    /// A SQL search whose hits tie across files returns the rows the table API returns, in its
+    /// order: ties go by `_id`, whether a hit sits in a merged file whose ids are stored or in an
+    /// appended one, at a cut inside the ties and past the last hit.
+    #[test]
+    fn a_ranked_search_with_ties_across_files_orders_them_as_the_table_api_does() {
+        // TIES_MERGED_APPENDS appends merged into one reordered file, then TIES_LATER_APPENDS more
+        // left as they are; every row `error sN` or `ok sN`, so every hit of `error` scores the
+        // same. For k of TIES_CUT_HITS and TIES_PAST_HITS, the SQL search's bodies equal the
+        // table API's, which resolves every hit's `_id`. This test pins the SQL search resolving
+        // `_id`s only for tied hits: a tie it ordered without one would differ.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "body",
+            DataType::LargeUtf8,
+            false,
+        )]));
+        let table = conn
+            .create_table(
+                "logs_ties",
+                Arc::clone(&schema),
+                IndexSpec::new().fts("body"),
+            )
+            .expect("create");
+        let append = |from: usize| {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(LargeStringArray::from(
+                    (from..from + TIES_ROWS_PER_APPEND)
+                        .map(|r| match r % 3 {
+                            0 => format!("error s{r}"),
+                            _ => format!("ok s{r}"),
+                        })
+                        .collect::<Vec<_>>(),
+                ))],
+            )
+            .expect("batch");
+            table.append(&batch, None).expect("append");
+        };
+        for at in 0..TIES_MERGED_APPENDS {
+            append(at * TIES_ROWS_PER_APPEND);
+        }
+        table
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        for at in TIES_MERGED_APPENDS..TIES_MERGED_APPENDS + TIES_LATER_APPENDS {
+            append(at * TIES_ROWS_PER_APPEND);
+        }
+        let bodies = |batches: &[RecordBatch]| -> Vec<String> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let body = batch.column(0).as_string::<i64>();
+                    (0..batch.num_rows())
+                        .map(|i| body.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        for k in [TIES_CUT_HITS, TIES_PAST_HITS] {
+            let sql = format!("SELECT body FROM bm25_search('logs_ties', 'body', 'error', {k})");
+            let got = bodies(&conn.query_sql(&sql).expect("sql"));
+            let want = bodies(
+                &table
+                    .bm25_search(
+                        "body",
+                        "error",
+                        k,
+                        Bm25SearchOptions::new(),
+                        Some(&["body"]),
+                    )
+                    .expect("bm25_search"),
+            );
+            assert!(!want.is_empty(), "{sql}: hits");
+            assert!(want.iter().all(|b| b.starts_with("error ")), "{want:?}");
+            assert_eq!(got, want, "{sql}");
+        }
+    }
+
     /// A SQL search for rows, not `_id`, on a merged file whose ids are stored reads no id
     /// before its rows: hits of distinct scores need no `_id` to order them.
     #[test]
@@ -10946,6 +11028,9 @@ mod tests {
     /// The flag columns of the flag property tables.
     const FLAG_NAMES: [&str; 3] = ["a", "b", "c"];
 
+    /// Rows in each file of [`a_flag_count_counts_a_file_written_without_the_flag_index`].
+    const FLAG_COUNT_ROWS_PER_FILE: usize = 12;
+
     /// A flag property table: a unique `title`, a `tag` with a text index, and the nullable
     /// flags [`FLAG_NAMES`].
     fn flag_table_schema() -> SchemaRef {
@@ -11199,6 +11284,48 @@ mod tests {
             prop_assert!(every_file_flagged(&table), "the compaction derives the flag index");
             check_flag_exprs(&conn, &rows, &exprs, "compacted");
         }
+    }
+
+    /// A count of one flag over a file written without the flag index counts that file's rows:
+    /// the term index lists the file with no flag terms, which says nothing of its flags.
+    #[test]
+    fn a_flag_count_counts_a_file_written_without_the_flag_index() {
+        // Two files, the first written without the flag index, every row with `a` set; each
+        // single-flag count is every row's, the first file's included. This test pins that a
+        // count read from the term index's frequencies declines a file whose summary records no
+        // flag index, which the index lists with a count of 0 for every flag.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let table = conn
+            .create_table("flagprop", flag_table_schema(), IndexSpec::new().fts("tag"))
+            .expect("create");
+        let mut rows: Vec<FlagRow> = Vec::new();
+        for (file, without) in [true, false].into_iter().enumerate() {
+            let batch: Vec<FlagRow> = (0..FLAG_COUNT_ROWS_PER_FILE)
+                .map(|i| FlagRow {
+                    title: format!("f{file}r{i:03}"),
+                    red: i % 2 == 0,
+                    flags: [Some(true), Some(i % 3 == 0), None],
+                })
+                .collect();
+            write_without_flag_index(&table, without);
+            table.append(&flag_batch(&batch), None).expect("append");
+            rows.extend(batch);
+        }
+        write_without_flag_index(&table, false);
+        assert!(!every_file_flagged(&table), "one file lacks the flag index");
+        check_flag_exprs(
+            &conn,
+            &rows,
+            &[
+                FlagExpr::Bare(0),
+                FlagExpr::EqTrue(0),
+                FlagExpr::IsTrue(0),
+                FlagExpr::Bare(1),
+                FlagExpr::Red,
+            ],
+            "one file without the flag index",
+        );
     }
 
     /// A reindex finds the files written without the flag index, derives it for them from
@@ -11844,6 +11971,15 @@ mod tests {
     /// Superfiles that trigger a merge in the value-count fixture's compaction, whatever
     /// their size: as few as merging takes.
     const MERGE_AT_SUPERFILES: u64 = 2;
+
+    /// Rows in each append of [`a_ranked_search_with_ties_across_files_orders_them_as_the_table_api_does`].
+    const TIES_ROWS_PER_APPEND: usize = 30;
+    /// Its appends merged into one file, and those appended after the merge.
+    const TIES_MERGED_APPENDS: usize = 3;
+    const TIES_LATER_APPENDS: usize = 2;
+    /// A cut inside its tied hits, and one past every hit.
+    const TIES_CUT_HITS: usize = 7;
+    const TIES_PAST_HITS: usize = 100;
 
     /// `(value, count)` pairs of a grouped count, the value as text (`None` for the null
     /// group), sorted.

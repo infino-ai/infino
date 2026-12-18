@@ -167,16 +167,22 @@ impl KeptRanges {
         Some(bytes)
     }
 
+    /// Whether a range of `len` bytes is one these ranges would keep: not empty, not too long,
+    /// and within the budget on its own.
+    fn would_keep(&self, len: usize) -> bool {
+        len > 0 && len <= self.max_range_bytes && RangeKey::weight(len) <= self.max_bytes
+    }
+
     /// Keep a copy of `bytes`, fetched for `key`, unless it is empty, too long, or the budget
     /// refuses it. A copy, so a kept range never holds on to the larger read it was cut from. The
     /// budget is asked first, so a refused range is never copied, and the copy is made and the
     /// evicted ranges freed outside the lock, so neither stalls another query's lookup.
     fn insert(&self, key: RangeKey, bytes: &[u8]) {
         let len = bytes.len();
-        let weight = RangeKey::weight(len);
-        if len == 0 || len > self.max_range_bytes || weight > self.max_bytes {
+        if !self.would_keep(len) {
             return;
         }
+        let weight = RangeKey::weight(len);
         let budget = {
             let mut state = self.state();
             if state.ranges.contains_key(&key) {
@@ -350,6 +356,12 @@ impl KeptRangesHandle {
     /// `file`'s ranges in `ranges`.
     pub(crate) fn new(ranges: Arc<KeptRanges>, file: SuperfileUri) -> Self {
         Self { ranges, file }
+    }
+
+    /// Whether a range of `len` bytes is one the ranges would keep, so reading it ahead of its
+    /// reader would leave it read.
+    pub(crate) fn would_keep(&self, len: usize) -> bool {
+        self.ranges.would_keep(len)
     }
 
     fn key(&self, range: &Range<usize>) -> RangeKey {
@@ -596,6 +608,26 @@ mod tests {
             "a range heavier than the whole bound is refused, evicting nothing"
         );
         assert_eq!(small.bytes(), RANGE_WEIGHT);
+    }
+
+    /// What the handle says it would keep is what an insert keeps: a range up to the limit, not
+    /// an empty one, one past the limit, or one heavier than the whole bound.
+    #[test]
+    fn a_handle_would_keep_what_an_insert_keeps() {
+        let kept = Arc::new(KeptRanges::with_range_limit(ROOM_FOR_THREE, RANGE_BYTES));
+        let handle = KeptRangesHandle::new(Arc::clone(&kept), file(1));
+        assert!(
+            handle.would_keep(RANGE_BYTES),
+            "a range of exactly the limit"
+        );
+        assert!(!handle.would_keep(0), "an empty range");
+        assert!(!handle.would_keep(RANGE_BYTES + 1), "one past the limit");
+        let small = Arc::new(KeptRanges::with_range_limit(RANGE_WEIGHT, ROOM_FOR_THREE));
+        let small_handle = KeptRangesHandle::new(Arc::clone(&small), file(1));
+        assert!(
+            !small_handle.would_keep(2 * RANGE_BYTES),
+            "a range heavier than the whole bound"
+        );
     }
 
     #[test]

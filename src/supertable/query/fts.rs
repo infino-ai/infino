@@ -961,22 +961,31 @@ impl SharedTopK {
 pub(crate) struct LocatedTerms {
     terms: Vec<String>,
     by_superfile: HashMap<Uuid, Arc<Vec<(String, u64, term_index::Location)>>>,
-    /// The terms whose positions a superfile's memo reads beside their postings, where the
-    /// index carries where they sit: a phrase's members. Sorted.
-    positions_for: Vec<String>,
+    /// The phrases whose members' positions a superfile's memo reads beside their postings,
+    /// where the index carries where they sit, each phrase's members sorted. A superfile reads a
+    /// phrase's ahead only where it holds every member, as only there will the phrase read them.
+    positions_for: Vec<Vec<String>>,
 }
 
 impl LocatedTerms {
-    /// `located` with `terms`' positions read beside their postings (see
-    /// [`memo_from_locations`]): for a phrase's members, whose positions a phrase reads after
-    /// their postings otherwise.
-    pub(crate) fn with_positions_for(located: &IndexLocations, terms: &[&str]) -> IndexLocations {
-        if terms.is_empty() {
+    /// `located` with `phrases`' members' positions read beside their postings (see
+    /// [`memo_from_locations`]), whose positions a phrase reads after their postings otherwise.
+    pub(crate) fn with_positions_for(
+        located: &IndexLocations,
+        phrases: &[Vec<&str>],
+    ) -> IndexLocations {
+        if phrases.is_empty() {
             return Arc::clone(located);
         }
-        let mut positions_for: Vec<String> = terms.iter().map(|t| (*t).to_owned()).collect();
-        positions_for.sort_unstable();
-        positions_for.dedup();
+        let positions_for: Vec<Vec<String>> = phrases
+            .iter()
+            .map(|members| {
+                let mut members: Vec<String> = members.iter().map(|t| (*t).to_owned()).collect();
+                members.sort_unstable();
+                members.dedup();
+                members
+            })
+            .collect();
         Arc::new(LocatedTerms {
             terms: located.terms.clone(),
             by_superfile: located.by_superfile.clone(),
@@ -1186,6 +1195,32 @@ pub(crate) async fn memo_from_locations(
     memo_from_locations_except(r, locations, superfile, &|_| false).await
 }
 
+/// The positions runs `located`'s superfile reads beside its postings for `phrases`, as the
+/// index records them: a phrase member's, where the index says where they sit, so the phrase
+/// finds them read rather than reading them after the postings' header. Only a phrase the
+/// superfile holds every member of reads them, so only its members' go; a term `skip` names
+/// goes nowhere.
+fn positions_to_read_ahead(
+    located: &HeldTerms<'_>,
+    phrases: &[Vec<String>],
+    skip: &(dyn Fn(&str) -> bool + Sync),
+) -> Vec<(u64, u32)> {
+    let mut ahead: Vec<&str> = phrases
+        .iter()
+        .filter(|members| members.iter().all(|t| located.entry(t).is_some()))
+        .flatten()
+        .map(String::as_str)
+        .filter(|t| !skip(t))
+        .collect();
+    ahead.sort_unstable();
+    ahead.dedup();
+    ahead
+        .iter()
+        .filter_map(|t| located.entry(t))
+        .filter_map(|(_, _, loc)| loc.positions())
+        .collect()
+}
+
 /// [`memo_from_locations`] without the terms `skip` names, which stay out of the memo.
 async fn memo_from_locations_except(
     r: &SuperfileReader,
@@ -1200,14 +1235,7 @@ async fn memo_from_locations_except(
         .filter(|(t, _, _)| !skip(t))
         .filter_map(|(t, df, loc)| loc.to_dict_value().map(|v| (t.as_str(), *df, v)))
         .collect();
-    // A phrase member's positions, where the index says where they sit, go beside its postings:
-    // the phrase finds them read rather than reading them after the postings' header.
-    let positions: Vec<(u64, u32)> = located
-        .held
-        .iter()
-        .filter(|(t, _, _)| !skip(t) && locations.positions_for.binary_search(t).is_ok())
-        .filter_map(|(_, _, loc)| loc.positions())
-        .collect();
+    let positions = positions_to_read_ahead(&located, &locations.positions_for, skip);
     let read_positions = async {
         if let Some(fts) = r.fts()
             && !positions.is_empty()
@@ -2466,14 +2494,14 @@ impl SupertableReader {
             .index_locations(column, &located, &kept)
             .instrument(term_span.clone())
             .await?;
-        // A phrase's members' positions are read beside their postings.
-        let members: Vec<&str> = must_phrases
+        // A phrase's members' positions are read beside their postings. A negative phrase's
+        // are not: it reads them only where a row already matches, which most files may not hold.
+        let phrases: Vec<Vec<&str>> = must_phrases
             .iter()
             .chain(should_phrases.iter())
-            .chain(negative_phrases.iter())
-            .flat_map(|p| p.iter().map(String::as_str))
+            .map(|p| p.iter().map(String::as_str).collect())
             .collect();
-        let index_locations = LocatedTerms::with_positions_for(&index_locations, &members);
+        let index_locations = LocatedTerms::with_positions_for(&index_locations, &phrases);
         term_span.record("terms", located.len());
         trace::end(term_span);
         let kept_refs: Vec<&Arc<SuperfileEntry>> = kept.iter().collect();
@@ -6467,7 +6495,7 @@ mod tests {
     use super::{
         BoolMode, CHECKED_UNIT_GROWTH, CHECKED_UNIT_MAX_ROWS, FEW_NORMS_MAX_DOCS, FanOut,
         FuzzyWeights, LocatedTerms, SharedTopK, SuperfileHit, SupertableReader, build_work_units,
-        ceilings_at_table_avgdl, fanout_for, next_checked_want, walk_dict,
+        ceilings_at_table_avgdl, fanout_for, next_checked_want, positions_to_read_ahead, walk_dict,
     };
     use crate::{
         Analyzer,
@@ -10140,5 +10168,51 @@ mod tests {
             .collect();
         assert_eq!(dfs, vec![Some(3), Some(0), Some(7), None, None]);
         assert!(located.held(Uuid::from_u128(2)).is_none());
+    }
+
+    /// A superfile reads ahead the positions of a phrase's members only where it holds every
+    /// member, and once for a member two phrases share.
+    #[test]
+    fn positions_are_read_ahead_only_for_phrases_a_superfile_holds_whole() {
+        // One listed superfile holding `error`, `in` and `ok`, each with positions where the
+        // index says: phrases `"error in"`, `"ok in"` and `"error zyzzyva"`:
+        //  - `error`'s, `in`'s and `ok`'s runs are read ahead, `in`'s once;
+        //  - none for `"error zyzzyva"` alone, which the superfile cannot hold;
+        //  - none for a member `skip` names.
+        // This test pins that a phrase a superfile cannot match reads no positions there.
+        let listed = Uuid::from_u128(1);
+        let at = |offset: u64| Location::Pfor {
+            offset,
+            len: 1,
+            positions: Some((offset, 1)),
+        };
+        let located = LocatedTerms {
+            terms: vec!["error".into(), "in".into(), "ok".into(), "zyzzyva".into()],
+            by_superfile: HashMap::from([(
+                listed,
+                Arc::new(vec![
+                    ("error".to_owned(), 2, at(10)),
+                    ("in".to_owned(), 4, at(20)),
+                    ("ok".to_owned(), 2, at(30)),
+                ]),
+            )]),
+            positions_for: Vec::new(),
+        };
+        let held = located.held(listed).expect("a listed superfile");
+        let phrase =
+            |members: &[&str]| -> Vec<String> { members.iter().map(|m| (*m).to_owned()).collect() };
+        let none = |_: &str| false;
+        let both = [phrase(&["error", "in"]), phrase(&["in", "ok"])];
+        assert_eq!(
+            positions_to_read_ahead(&held, &both, &none),
+            vec![(10, 1), (20, 1), (30, 1)]
+        );
+        let unmatched = [phrase(&["error", "zyzzyva"])];
+        assert!(positions_to_read_ahead(&held, &unmatched, &none).is_empty());
+        let skip_in = |t: &str| t == "in";
+        assert_eq!(
+            positions_to_read_ahead(&held, &both, &skip_in),
+            vec![(10, 1), (30, 1)]
+        );
     }
 }

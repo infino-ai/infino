@@ -233,13 +233,13 @@ const HEAD_LEVELS_READ_BYTES: u64 = 128 * 1024;
 /// first, and the term's run alone after it.
 const BLOCK_RUNS_READ_MAX_BYTES: u64 = 64 * 1024;
 
-/// Largest gap between two pieces of a slice that one read spans. Reading
-/// 256 KiB more costs less than the first byte of another request, so
 /// A prefix walk reads a slice by range when the prefix's blocks are at most one part in this
 /// many of the slice's bytes: past that, the two ranged rounds (blocks, then runs) cost more than
 /// reading the slice whole saves.
 const PREFIX_RANGED_MAX_SHARE: u64 = 2;
 
+/// Largest gap between two pieces of a slice that one read spans. Reading
+/// 256 KiB more costs less than the first byte of another request, so
 /// neighbouring terms share a read.
 const SLICE_READ_MERGE_GAP_BYTES: usize = 256 * 1024;
 
