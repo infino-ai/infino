@@ -2211,6 +2211,15 @@ mod tests {
         assert_eq!(uris.iter().filter(|uri| !store.is_cached(uri)).count(), 1);
         store.assert_budget_consistent();
 
+        // A larger kept-whole room gives back the charge for what it now holds.
+        metadata.keep_whole(KeptWhole::Manifest, 3 * budget);
+        assert_eq!(
+            store.stats().metadata_bytes,
+            0,
+            "the larger room releases the charge"
+        );
+        store.assert_budget_consistent();
+
         // When it leaves, the charge goes with it; dropping the cache gives back the rest.
         metadata.remove(&ContentHash::of(&extra));
         assert_eq!(store.stats().metadata_bytes, 0);
