@@ -622,6 +622,18 @@ pub(crate) async fn select_superfiles(
     manifest: &ManifestSnapshot,
     leaves: &[PruneLeaf],
 ) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
+    select_superfiles_with(manifest, leaves, Vec::new()).await
+}
+
+/// [`select_superfiles`], with `unrouted` leaves of the same conjunction tested
+/// against the manifest's scalar statistics alone (min/max, value tables, null
+/// counts). Their term and prefix leaves are dropped: without the term index a
+/// long list would probe each file's bloom once per value.
+pub(crate) async fn select_superfiles_with(
+    manifest: &ManifestSnapshot,
+    leaves: &[PruneLeaf],
+    mut unrouted: Vec<PruneLeaf>,
+) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
     // ---- Tier A: part-level prune (only when a hierarchical list
     // exists; otherwise the flat superfile view is the whole table).
     let superfiles = manifest
@@ -636,12 +648,23 @@ pub(crate) async fn select_superfiles(
     // ---- Tier B: per-superfile prune. The statistics it reads are read
     // and decoded off the runtime first, a part at a time; the masks then
     // read them in place.
-    let mut columns: Vec<FieldId> = Vec::new();
-    statistics_columns(leaves, &mut |column| {
-        if let Some(id) = manifest.field_id(column) {
-            columns.push(id);
-        }
+    unrouted.retain(|leaf| {
+        matches!(
+            leaf,
+            PruneLeaf::Scalar(_)
+                | PruneLeaf::ScalarValueSet { .. }
+                | PruneLeaf::LowercasedValueSet { .. }
+                | PruneLeaf::NullCheck { .. }
+        )
     });
+    let mut columns: Vec<FieldId> = Vec::new();
+    for leaves in [leaves, unrouted.as_slice()] {
+        statistics_columns(leaves, &mut |column| {
+            if let Some(id) = manifest.field_id(column) {
+                columns.push(id);
+            }
+        });
+    }
     columns.sort_unstable();
     columns.dedup();
     let term_index = manifest.term_index().await?;
@@ -655,11 +678,16 @@ pub(crate) async fn select_superfiles(
     .await?;
 
     let considered = superfiles.len() as u64;
-    let kept: Vec<Arc<SuperfileEntry>> = superfiles
+    let mut kept: Vec<Arc<SuperfileEntry>> = superfiles
         .into_iter()
         .zip(mask)
         .filter_map(|(entry, keep)| keep.then_some(entry))
         .collect();
+    if !unrouted.is_empty() && !kept.is_empty() {
+        let mask = streamed_keep_mask(manifest, &kept, None, &unrouted, &columns).await?;
+        let mut mask = mask.into_iter();
+        kept.retain(|_| mask.next().unwrap_or(true));
+    }
     // What the summaries and the term index spared this query, separately from
     // what the fan-out then opened. Without both numbers a query that opens the
     // whole table is ambiguous: the prune may have failed, or the term may
