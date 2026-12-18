@@ -1759,7 +1759,7 @@ fn combine_with_residual(
 /// The covered statistic as a literal, cast to the aggregate's own output
 /// type when the stored value's type differs. Optimizer rules run after
 /// the analyzer's type-coercion pass, so nothing downstream repairs a
-/// mismatch — and one exists for every non-FTS string column: the scan
+/// mismatch — and one exists for every string column: the scan
 /// serves it as `Utf8View` while the manifest stores its bounds as
 /// `LargeUtf8`. Uncast, the bound fails arrow's comparison kernel at
 /// execution (filtered arm) or breaks the rewritten plan's schema
