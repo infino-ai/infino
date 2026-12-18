@@ -197,7 +197,10 @@ use crate::{
             RabitqAdmitContext, RebuiltParts, RoutingRef, ScalarStatsAgg, SubsectionOffsets,
             SuperfileEntry, SuperfileUri, VectorSummary,
             bloom::BloomBuilder,
-            commit::{get_current_manifest_etag, manifest_uri},
+            commit::{
+                PublishedPointer, get_current_manifest_etag, known_or_current_manifest_etag,
+                manifest_uri,
+            },
             list::{
                 CellRoutingParams, CellSplitCheck, DrainedVersionRanges, GlobalVectorIndex,
                 PartitionStrategy, WIDTH_LAW_KS,
@@ -15290,6 +15293,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             None,
             None,
             None,
+            Some(&inner.published_pointer),
         )
         .await
         {
@@ -17273,6 +17277,7 @@ async fn persist_commit_with_layer_async(
                 reserved_layers.as_deref_mut(),
                 None,
                 None,
+                Some(&inner.published_pointer),
             )
             .await
             {
@@ -17774,6 +17779,11 @@ pub(crate) async fn try_commit_attempt(
     mut rebuilt_parts: Option<&mut RebuiltParts>,
     // Checked immediately before the pointer PUT; see [`CommitFence`].
     fence: Option<&mut dyn CommitFence>,
+    // The pointer the handle's last commit published (see
+    // [`PublishedPointer`]): its etag stands in for the read of step 3 when
+    // `current_manifest` is the manifest it names, and the pointer this
+    // attempt publishes replaces it.
+    published: Option<&PublishedPointer>,
 ) -> Result<ManifestSnapshot, SupertableCommitError> {
     // 3. Read the prior pointer's etag for the CAS, while steps 1 and 2
     //    run: neither needs the other. Every storage-backed
@@ -17800,7 +17810,7 @@ pub(crate) async fn try_commit_attempt(
     };
     let reads = async {
         tokio::join!(
-            get_current_manifest_etag(&storage, Arc::clone(&current_manifest)),
+            known_or_current_manifest_etag(&storage, Arc::clone(&current_manifest), published),
             prior_root
         )
     };
@@ -18053,14 +18063,21 @@ pub(crate) async fn try_commit_attempt(
             None => Ok(()),
         }
     };
-    new_manifest
+    let written = new_manifest
         .write_beside(
             storage.as_ref(),
             prev_etag.as_deref(),
             &encoded_parts,
             root_write,
         )
-        .await?;
+        .await;
+    if let Some(published) = published {
+        match &written {
+            Ok(etag) => published.published(new_manifest.get_manifest_id(), etag.clone()),
+            Err(_) => published.forget(),
+        }
+    }
+    written?;
     // Silence the unused-import warning when no path uses
     // `PartId` / `part_mod` directly (helpers consume them
     // from inside `build_part_and_entry`).
@@ -18247,7 +18264,16 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
             return Ok(Vec::new());
         };
         let attempted_id = new_manifest.get_manifest_id();
-        let prev_etag = match get_current_manifest_etag(&storage, Arc::clone(&old)).await {
+        // The pointer this handle's last commit published stands in for a read
+        // of it, as for any commit attempt ([`PublishedPointer`]): an update
+        // stamps right after the commit that published its replacement rows.
+        let prev_etag = match known_or_current_manifest_etag(
+            &storage,
+            Arc::clone(&old),
+            Some(&inner.published_pointer),
+        )
+        .await
+        {
             Ok(etag) => etag,
             // Pointer moved past our snapshot — reload and retry.
             Err(SupertableCommitError::WriteContentionExhausted) if attempt + 1 < max_retries => {
@@ -18261,10 +18287,18 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
             }
         };
         match new_manifest
-            .write(storage.as_ref(), prev_etag.as_deref(), &[])
+            .write_beside(
+                storage.as_ref(),
+                prev_etag.as_deref(),
+                &[],
+                std::future::ready(Ok(())),
+            )
             .await
         {
-            Ok(()) => {
+            Ok(etag) => {
+                inner
+                    .published_pointer
+                    .published(new_manifest.get_manifest_id(), etag);
                 let stamped = stamped_seqs(&new_manifest, touched.iter().copied());
                 inner.note_superseded(&old, &new_manifest, &[]);
                 inner.advance_manifest(Arc::new(new_manifest));
@@ -18272,11 +18306,15 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
                 return Ok(stamped);
             }
             Err(SupertableCommitError::WriteContentionExhausted) if attempt + 1 < max_retries => {
+                inner.published_pointer.forget();
                 next_id_floor = next_id_floor
                     .max(refresh_and_orphaned_id_floor(inner, &storage, attempted_id).await?);
                 sleep(backoff_delay(attempt)).await;
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                inner.published_pointer.forget();
+                return Err(e);
+            }
         }
     }
     Err(SupertableCommitError::WriteContentionExhausted)
@@ -29171,6 +29209,7 @@ mod lost_write_span_tests {
                 None,
                 None,
                 fence,
+                None,
             )
             .instrument(attempt_span()),
         );

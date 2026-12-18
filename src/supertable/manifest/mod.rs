@@ -126,7 +126,7 @@ use crate::{
         manifest::{
             commit::{
                 EncodedPart, PointerFile, frame_content_size, part_uri, read_pointer,
-                translate_contention, write_manifest, write_object_bytes, write_pointer,
+                translate_contention, write_manifest, write_object_bytes, write_pointer_etag,
             },
             disk_cache::{KeptWhole, MetadataDiskCache},
             encoding::{SummaryWireMode, decode_constant_columns, encode_constant_columns},
@@ -1646,6 +1646,7 @@ impl ManifestSnapshot {
             future::ready(Ok(())),
         )
         .await
+        .map(drop)
     }
 
     /// Commit a new manifest version, with `beside` (another write the list
@@ -1689,9 +1690,9 @@ impl ManifestSnapshot {
         expected_prev_etag: Option<&str>,
         parts_to_write: &[(String, Bytes)],
         beside: impl Future<Output = Result<(), CommitError>>,
-    ) -> Result<(), CommitError> {
+    ) -> Result<Option<String>, CommitError> {
         let Some(list_to_write) = self.list.as_ref() else {
-            return beside.await;
+            return beside.await.map(|()| None);
         };
         // Step 1+2: parallel write of (list, parts). `parts_to_write` is
         // every object the touched parts publish, by key: the parts, their
@@ -1734,23 +1735,27 @@ impl ManifestSnapshot {
         // Step 4: conditional pointer write — the visibility
         // barrier. Until this succeeds, no reader sees the new
         // manifest version.
-        let published = match write_pointer(storage, &pointer, expected_prev_etag)
+        // The etag of the pointer written, for the handle's next commit to
+        // condition on; a write settled after an error gives none.
+        let published = match write_pointer_etag(storage, &pointer, expected_prev_etag)
             .instrument(detail_span!("manifest.write_pointer"))
             .await
         {
-            Ok(()) => Ok(()),
+            Ok(etag) => Ok(etag),
             Err(CommitError::WriteContentionExhausted) => {
                 record("lost", "pointer");
                 Err(CommitError::WriteContentionExhausted)
             }
             Err(error) => {
                 let tokened = list_to_write.idempotency.recorded_in(pointer.manifest_id);
-                settle_pointer_write(storage, &pointer, expected_prev_etag, tokened, error).await
+                settle_pointer_write(storage, &pointer, expected_prev_etag, tokened, error)
+                    .await
+                    .map(|()| None)
             }
         };
-        published?;
+        let etag = published?;
         self.release_sealed_sections(parts_to_write).await;
-        Ok(())
+        Ok(etag)
     }
 
     /// Let every summaries section except the open latest part's go of its
@@ -7765,6 +7770,7 @@ mod tests {
     };
 
     use super::{section_gate::Gate, *};
+    use crate::supertable::manifest::commit::write_pointer;
     use crate::{
         IndexSpec, connect,
         runtime_metrics::{io::UsageMeter, rss::purge_allocator},

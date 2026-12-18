@@ -1654,6 +1654,7 @@ impl Supertable {
                 Some(&mut reserved_run),
                 Some(&mut rebuilt_parts),
                 Some(&mut fence),
+                None,
             )
             .instrument(detail_span!(
                 "compaction_commit_attempt",

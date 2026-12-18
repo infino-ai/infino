@@ -70,7 +70,7 @@ use crate::{
     supertable::{
         ManifestLoadError, SuperfileUri, SupertableStats,
         gc::superseded::Superseded,
-        manifest::commit::{PointerProbe, probe_pointer, read_pointer},
+        manifest::commit::{PointerProbe, PublishedPointer, probe_pointer, read_pointer},
         optimize::compact::RetiredScratch,
         options::Consistency,
         query::{
@@ -531,6 +531,10 @@ pub(super) struct SupertableInner {
     /// (which rewrite the pointer without capturing its new etag) —
     /// the next probe then takes the full-read path and re-seeds it.
     pub(super) last_pointer_etag: Mutex<Option<String>>,
+    /// The pointer this handle's last commit published, whose etag its next
+    /// commit conditions on without reading the pointer
+    /// ([`PublishedPointer`]).
+    pub(super) published_pointer: PublishedPointer,
     /// Keys this handle's commits dropped since its last deferred sweep was scheduled. Every
     /// pointer-swapping commit adds to it (`note_superseded`); scheduling a sweep takes it all.
     pub(super) superseded: Mutex<Superseded>,
@@ -2855,6 +2859,7 @@ async fn build_handle(
         hidden_index_open_error: std::sync::OnceLock::new(),
         last_pointer_check: Mutex::new(None),
         last_pointer_etag: Mutex::new(None),
+        published_pointer: PublishedPointer::default(),
         superseded: Mutex::default(),
         live_superfiles: Mutex::default(),
         pointer_vanished: OnceLock::new(),
@@ -12224,5 +12229,68 @@ mod tests {
             matches!(err, CommitError::PointerVanished),
             "expected PointerVanished, got {err:?}"
         );
+    }
+
+    /// A commit whose base is the manifest the handle's last commit
+    /// published conditions its pointer write on the etag that write
+    /// returned, and reads no pointer.
+    #[test]
+    fn a_commit_after_this_handles_own_reads_no_pointer() {
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let faults = FaultStorage::wrap(local);
+        let table = Supertable::create(
+            opts().with_storage(Arc::clone(&faults) as Arc<dyn StorageProvider>),
+        )
+        .expect("create");
+        let mut w = table.writer().expect("writer");
+        w.append(&title_batch(&["first"])).expect("append");
+        w.commit().expect("first commit");
+
+        faults.fail(FaultOp::Get, POINTER_PATH, usize::MAX);
+        w.append(&title_batch(&["second"])).expect("append");
+        w.commit()
+            .expect("a commit that reads no pointer meets no fault");
+        assert_eq!(faults.fired(), 0, "pointer reads by the second commit");
+        faults.clear();
+        drop(w);
+
+        let reopened =
+            Supertable::open(opts().with_storage(Arc::clone(&faults) as Arc<dyn StorageProvider>))
+                .expect("reopen");
+        assert_eq!(bm25_title_hits(&reopened, "first"), 1);
+        assert_eq!(bm25_title_hits(&reopened, "second"), 1);
+    }
+
+    /// The etag a handle kept from its own commit is stale once another
+    /// handle commits: the next commit through it loses the race it would
+    /// have lost after reading the pointer, reads it, and lands on top of
+    /// the other handle's commit, which keeps its rows.
+    #[test]
+    fn a_kept_etag_another_commit_made_stale_loses_and_lands_after_it() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let first = Supertable::create(opts().with_storage(Arc::clone(&storage))).expect("create");
+        let mut w = first.writer().expect("writer");
+        w.append(&title_batch(&["alpha"])).expect("append");
+        w.commit().expect("first handle's commit");
+
+        let second = Supertable::open(opts().with_storage(Arc::clone(&storage))).expect("open");
+        let mut other = second.writer().expect("other writer");
+        other.append(&title_batch(&["beta"])).expect("append");
+        other.commit().expect("second handle's commit");
+        drop(other);
+
+        w.append(&title_batch(&["gamma"])).expect("append");
+        w.commit()
+            .expect("the commit on the stale etag lands after reading the pointer");
+        drop(w);
+
+        let reopened = Supertable::open(opts().with_storage(Arc::clone(&storage))).expect("reopen");
+        for word in ["alpha", "beta", "gamma"] {
+            assert_eq!(bm25_title_hits(&reopened, word), 1, "{word}");
+        }
     }
 }
