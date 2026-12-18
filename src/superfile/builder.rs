@@ -73,7 +73,11 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     str::from_utf8,
-    sync::{Arc, Condvar, Mutex, PoisonError, mpsc::sync_channel},
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicU32, Ordering},
+        mpsc::sync_channel,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -884,12 +888,12 @@ fn term_bucket(term: &[u8]) -> u32 {
 /// first `n_fts_columns` text columns, where `rows_by_blob[i][doc]` is
 /// `Some` for the documents of input `i` the merge keeps.
 ///
-/// The inputs are counted side by side, each thread into its own table,
-/// and the tables summed: counts come out the same in any order. An input
-/// that keeps every document contributes each term's stored count, read
-/// from the term's header, so no posting is decoded for it; one that
-/// drops documents has its postings walked, since only the surviving ones
-/// count.
+/// The inputs are counted side by side into one shared table, so a merge
+/// holds a single table however many threads count, and the counts come
+/// out the same in any order. An input that keeps every document
+/// contributes each term's stored count, read from the term's header, so
+/// no posting is decoded for it; one that drops documents has its postings
+/// walked, since only the surviving ones count.
 fn term_document_counts<T: Sync>(
     readers: &[(Arc<SuperfileReader>, Option<Arc<RoaringBitmap>>)],
     rows_by_blob: &[Vec<Option<T>>],
@@ -901,45 +905,54 @@ fn term_document_counts<T: Sync>(
             "fts merge: counting terms for the document order failed: {e}"
         )))
     };
+    let df: Vec<AtomicU32> = (0..n_buckets).map(|_| AtomicU32::new(0)).collect();
     readers
         .par_iter()
         .zip(rows_by_blob.par_iter())
-        .try_fold(
-            || vec![0u32; n_buckets],
-            |mut df, ((reader, _), rows)| -> Result<Vec<u32>, BuildError> {
-                let fts = reader.fts().ok_or(BuildError::BatchReadError)?;
-                let keeps_every_doc = rows.iter().all(Option::is_some);
-                for column_id in 0..n_fts_columns {
-                    match keeps_every_doc {
-                        true => fts.for_each_term_df(
-                            column_id,
-                            |term| Some(term_bucket(term)),
-                            |&t, term_df| df[t as usize] += term_df,
-                        ),
-                        false => fts.for_each_term_doc(
+        .try_for_each(|((reader, _), rows)| -> Result<(), BuildError> {
+            let fts = reader.fts().ok_or(BuildError::BatchReadError)?;
+            let keeps_every_doc = rows.iter().all(Option::is_some);
+            for column_id in 0..n_fts_columns {
+                match keeps_every_doc {
+                    true => fts.for_each_term_df(
+                        column_id,
+                        |term| Some(term_bucket(term)),
+                        |&t, term_df| {
+                            df[t as usize].fetch_add(term_df, Ordering::Relaxed);
+                        },
+                    ),
+                    false => {
+                        // A term's postings arrive together, so each term is
+                        // added to the shared table once rather than per posting.
+                        let mut pending: Option<(u32, u32)> = None;
+                        let walked = fts.for_each_term_doc(
                             column_id,
                             |term| Some(term_bucket(term)),
                             |&t, local_doc| {
-                                if rows[local_doc as usize].is_some() {
-                                    df[t as usize] += 1;
+                                if rows[local_doc as usize].is_none() {
+                                    return;
+                                }
+                                match &mut pending {
+                                    Some((bucket, n)) if *bucket == t => *n += 1,
+                                    _ => {
+                                        if let Some((bucket, n)) = pending.replace((t, 1)) {
+                                            df[bucket as usize].fetch_add(n, Ordering::Relaxed);
+                                        }
+                                    }
                                 }
                             },
-                        ),
+                        );
+                        if let Some((bucket, n)) = pending {
+                            df[bucket as usize].fetch_add(n, Ordering::Relaxed);
+                        }
+                        walked
                     }
-                    .map_err(count_failed)?;
                 }
-                Ok(df)
-            },
-        )
-        .try_reduce(
-            || vec![0u32; n_buckets],
-            |mut a, b| {
-                for (x, y) in a.iter_mut().zip(&b) {
-                    *x += y;
-                }
-                Ok(a)
-            },
-        )
+                .map_err(count_failed)?;
+            }
+            Ok(())
+        })?;
+    Ok(df.into_iter().map(AtomicU32::into_inner).collect())
 }
 
 /// How many documents carry a term set no other document carries, for the
@@ -3676,7 +3689,7 @@ impl SuperfileBuilder {
                         by_depth = tracing::field::Empty,
                     )
                     .entered();
-                    let fwd = ForwardIndex::from_docs(&docs);
+                    let fwd = ForwardIndex::from_docs(&docs).renumbered();
                     drop(docs);
                     let (mut run_order, report) =
                         bisect_order_reported(&fwd, BisectParams::default());

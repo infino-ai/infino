@@ -46,6 +46,7 @@ use std::{
 #[cfg(feature = "detailed-tracing")]
 use rayon::current_thread_index;
 use rayon::{current_num_threads, iter::repeat_n, join, prelude::*};
+use rustc_hash::FxHashMap;
 use tracing::Span;
 
 use crate::{
@@ -621,6 +622,27 @@ impl ForwardIndex {
             starts,
             n_terms,
         }
+    }
+
+    /// The same documents with their terms renumbered into a dense range, keeping the ids'
+    /// order, so the bisection's tables are as wide as the terms present rather than the largest
+    /// id. Degrees and gains are unchanged; what can move is where the recursion renumbers again,
+    /// and with it the order a large partition sums its gains in, so a near tie may settle the
+    /// other way.
+    pub(crate) fn renumbered(mut self) -> Self {
+        let mut distinct = self.terms.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        let dense: FxHashMap<u32, u32> = distinct
+            .iter()
+            .enumerate()
+            .map(|(id, &term)| (term, id as u32))
+            .collect();
+        for term in &mut self.terms {
+            *term = dense[&*term];
+        }
+        self.n_terms = distinct.len();
+        self
     }
 
     /// Documents in the index.
@@ -2000,6 +2022,7 @@ pub(crate) fn order_cost(fwd: &ForwardIndex, order: &[u32], window: usize) -> f6
 mod tests {
     use std::collections::HashSet;
 
+    use proptest::{collection::vec as vec_of, prelude::*};
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use rayon::ThreadPoolBuilder;
 
@@ -2708,6 +2731,38 @@ mod tests {
              the path it exists for"
         );
         assert_eq!(order, reference_order(&fwd));
+    }
+
+    /// Distinct terms in the renumbering property's corpora, and the gap between their ids, which
+    /// spreads them over most of a merge's 22-bit term buckets.
+    const SPARSE_VOCABULARY: u32 = 60;
+    const SPARSE_ID_GAP: u32 = 65_537;
+    /// Enough documents to split a few levels down.
+    const SPARSE_MAX_DOCS: usize = 8 * MIN_PARTITION;
+    const SPARSE_MAX_TERMS_PER_DOC: usize = 12;
+
+    proptest! {
+        /// Renumbering a corpus's terms into a dense range bisects it to the same order while its
+        /// partitions are small enough to be refined serially.
+        #[test]
+        fn renumbering_the_terms_keeps_the_order(
+            docs in vec_of(
+                vec_of(0..SPARSE_VOCABULARY, 0..SPARSE_MAX_TERMS_PER_DOC),
+                0..SPARSE_MAX_DOCS,
+            )
+        ) {
+            let sparse: Vec<Vec<u32>> = docs
+                .iter()
+                .map(|doc| doc.iter().map(|&t| t * SPARSE_ID_GAP).collect())
+                .collect();
+            let fwd = ForwardIndex::from_docs(&sparse);
+            let dense = ForwardIndex::from_docs(&sparse).renumbered();
+            prop_assert!(dense.n_terms <= SPARSE_VOCABULARY as usize);
+            prop_assert_eq!(
+                bisect_order(&fwd, BisectParams::default()),
+                bisect_order(&dense, BisectParams::default())
+            );
+        }
     }
 
     /// A dense vocabulary renumbers too, once the recursion has cut a

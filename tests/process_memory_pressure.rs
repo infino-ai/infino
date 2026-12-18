@@ -23,7 +23,8 @@ use std::{
 };
 
 use infino::{
-    Bm25SearchOptions, Connection, IndexSpec, InfinoError, QueryCancel, Supertable,
+    Bm25SearchOptions, Connection, IndexSpec, InfinoError, OptimizeOptions, QueryCancel,
+    Supertable,
     arrow_array::{LargeStringArray, RecordBatch},
     arrow_schema::{DataType, Field, Schema},
     connect,
@@ -342,4 +343,44 @@ fn what_tables_keep_between_searches_makes_way_for_a_statement() {
     set_process_memory_limit(Some(before + KEPT_HEADROOM));
     db.query_sql(SMALL_QUERY)
         .expect("what the tables keep makes way");
+}
+
+/// Small superfiles merged into one, and the rows of each: enough rows that the merge chooses
+/// its own document order.
+const MERGED_FILES: usize = 64;
+const ROWS_PER_FILE: usize = 128;
+/// Twice what the merge needs, and a third of what it took while its term tables were sized by
+/// the hash space rather than by the terms.
+const SMALL_MERGE_BOUND: u64 = 128 * MIB;
+
+#[test]
+fn merging_small_superfiles_holds_little_memory() {
+    let _turn = alone();
+    let dir = TempDir::new().expect("tempdir");
+    let db = connection(&dir);
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "body",
+        DataType::LargeUtf8,
+        false,
+    )]));
+    let table = db
+        .create_table("small", Arc::clone(&schema), IndexSpec::new().fts("body"))
+        .expect("create");
+    for file in 0..MERGED_FILES {
+        let bodies = (0..ROWS_PER_FILE).map(|row| format!("word{file} word{row} common"));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(LargeStringArray::from_iter_values(bodies))],
+        )
+        .expect("batch");
+        table.append(&batch, None).expect("append");
+    }
+
+    let before = resting_bytes();
+    fs::write("/proc/self/clear_refs", RESET_PEAK).expect("reset the peak");
+    table
+        .optimize(&OptimizeOptions::default())
+        .expect("optimize");
+    let grew = peak_anon_bytes().saturating_sub(before);
+    assert!(grew <= SMALL_MERGE_BOUND, "{} MiB", grew / MIB);
 }
