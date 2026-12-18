@@ -573,17 +573,30 @@ pub(crate) struct AscendingLookup<'a> {
     cur: BlockCursor<'a>,
     /// The entry `cur` stands at; `None` past the block's end.
     entry: Option<DictEntry>,
+    /// The last key asked, as a smaller one would read as absent.
+    #[cfg(debug_assertions)]
+    asked: Vec<u8>,
 }
 
 impl<'a> AscendingLookup<'a> {
     pub(crate) fn new(block: &'a [u8]) -> Self {
         let mut cur = BlockCursor::new(block);
         let entry = cur.next();
-        Self { cur, entry }
+        Self {
+            cur,
+            entry,
+            #[cfg(debug_assertions)]
+            asked: Vec::new(),
+        }
     }
 
     /// The entry for `key`, which is at or past every key asked before.
     pub(crate) fn lookup(&mut self, key: &[u8]) -> Option<DictEntry> {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(self.asked.as_slice() <= key, "keys asked out of order");
+            self.asked = key.to_vec();
+        }
         while let Some(entry) = self.entry {
             match self.cur.key.as_slice().cmp(key) {
                 Ordering::Less => self.entry = self.cur.next(),

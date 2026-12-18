@@ -683,6 +683,17 @@ impl FtsReader {
                 expected: STANDARD_TOKENIZER,
             });
         }
+        // Unfolded, a match stays inside one term only for what `exact_contains` lets through: a
+        // needle that is one lowercase ASCII token.
+        debug_assert!(
+            fold || needles.iter().all(|needle| {
+                let mut tokens = col.tokenizer.tokenize(needle);
+                needle.is_ascii()
+                    && tokens.next().is_some_and(|token| token == *needle)
+                    && tokens.next().is_none()
+            }),
+            "an unfolded contains needs one lowercase ASCII token"
+        );
         let patterns = needles
             .iter()
             .map(|needle| OwnedPattern::Contains((*needle).to_owned()))
