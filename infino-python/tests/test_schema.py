@@ -78,3 +78,37 @@ def test_schema_write_creates_an_absent_table():
     assert db.list_tables() == ["fresh"]
     with pytest.raises(ValueError, match="fresh"):
         db.create_table("fresh", _title_schema(), infino.IndexSpec())
+
+
+def test_a_column_sets_its_dictionary_in_its_field_metadata():
+    def dictionary(choice: str) -> dict[str, str]:
+        return {"infino:dictionary": choice}
+
+    schema = pa.schema(
+        [
+            pa.field("title", pa.large_utf8(), nullable=False),
+            pa.field("body", pa.large_utf8(), metadata=dictionary("off")),
+            pa.field("tag", pa.large_utf8(), metadata=dictionary("on")),
+        ]
+    )
+    db = infino.connect("memory://")
+    docs = db.create_table("docs", schema, infino.IndexSpec().fts("title"))
+    docs.append(pa.table({"title": ["a"], "body": ["x"], "tag": ["t"]}, schema=schema))
+    fields = {f["name"]: f for f in db.schema("docs")["fields"]}
+    assert fields["body"]["metadata"] == dictionary("off")
+    assert fields["tag"]["metadata"] == dictionary("on")
+    assert db.query_sql("SELECT body, tag FROM docs").to_pylist() == [{"body": "x", "tag": "t"}]
+
+    added = pa.schema(
+        [
+            pa.field("title", pa.large_utf8(), nullable=False),
+            pa.field("note", pa.large_utf8(), metadata=dictionary("off")),
+        ]
+    )
+    docs.append(pa.table({"title": ["b"], "note": ["n"]}, schema=added))
+    note = next(f for f in db.schema("docs")["fields"] if f["name"] == "note")
+    assert note["metadata"] == dictionary("off")
+
+    bad = pa.schema([pa.field("title", pa.large_utf8(), metadata=dictionary("plain"))])
+    with pytest.raises(ValueError, match="use `on`, `off` or `auto`"):
+        db.create_table("bad", bad, infino.IndexSpec().fts("title"))

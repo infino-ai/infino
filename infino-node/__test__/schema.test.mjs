@@ -8,7 +8,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { connect, IndexSpec } from "../infino/index.js";
-import { Schema, Field, LargeUtf8, Int64, Binary, FixedSizeList, Float32, Table, tableToIPC, vectorFromArray } from "apache-arrow";
+import { Schema, Field, LargeUtf8, Int64, Binary, FixedSizeList, Float32, Table, RecordBatch, Struct, makeData, tableToIPC, vectorFromArray } from "apache-arrow";
 
 const titleSchema = () => new Schema([new Field("title", new LargeUtf8(), false)]);
 const names = (doc) => doc.fields.map((f) => [f.name, f.id]);
@@ -123,4 +123,41 @@ test("a row value JSON cannot spell is refused, not silently converted", () => {
   // Ordinary rows still take the document path and still grow the schema.
   t.append([{ title: "b", extra: 7 }]);
   assert.ok(db.schema("docs").fields.some((f) => f.name === "extra"));
+});
+
+test("a column sets its dictionary in its field metadata", () => {
+  const dictionary = (choice) => new Map([["infino:dictionary", choice]]);
+  const schema = new Schema([
+    new Field("title", new LargeUtf8(), false),
+    new Field("body", new LargeUtf8(), true, dictionary("off")),
+    new Field("tag", new LargeUtf8(), true, dictionary("on")),
+  ]);
+  const db = connect("memory://");
+  const docs = db.createTable("docs", schema, new IndexSpec().fts("title"));
+  docs.append([{ title: "a", body: "x", tag: "t" }]);
+  const fields = Object.fromEntries(db.schema("docs").fields.map((f) => [f.name, f]));
+  assert.deepEqual(fields.body.metadata, { "infino:dictionary": "off" });
+  assert.deepEqual(fields.tag.metadata, { "infino:dictionary": "on" });
+  assert.deepEqual(
+    db.querySql("SELECT body, tag FROM docs").map((r) => ({ body: r.body, tag: r.tag })),
+    [{ body: "x", tag: "t" }],
+  );
+
+  const added = new Schema([
+    new Field("title", new LargeUtf8(), false),
+    new Field("note", new LargeUtf8(), true, dictionary("off")),
+  ]);
+  const children = [vectorFromArray(["b"], new LargeUtf8()), vectorFromArray(["n"], new LargeUtf8())];
+  const struct = makeData({
+    type: new Struct(added.fields),
+    length: 1,
+    nullCount: 0,
+    children: children.map((c) => c.data[0]),
+  });
+  docs.append(new Table([new RecordBatch(added, struct)]));
+  const note = db.schema("docs").fields.find((f) => f.name === "note");
+  assert.deepEqual(note.metadata, { "infino:dictionary": "off" });
+
+  const bad = new Schema([new Field("title", new LargeUtf8(), false, dictionary("plain"))]);
+  assert.throws(() => db.createTable("bad", bad, new IndexSpec().fts("title")), /use `on`, `off` or `auto`/);
 });

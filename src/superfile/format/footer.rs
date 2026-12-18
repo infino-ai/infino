@@ -930,6 +930,9 @@ pub(crate) struct BodyPlan {
     pub(crate) row_group_size: usize,
     /// Flat top-level columns whose dictionary may be dropped.
     pub(crate) dictionary_candidates: Vec<String>,
+    /// Flat top-level columns written without a dictionary and not
+    /// measured: their schema turns it off (`infino:dictionary` is `off`).
+    pub(crate) plain_columns: Vec<String>,
     /// Per-column data-page size limits, as for [`encode_parquet_body`].
     pub(crate) column_page_size_limits: Vec<(String, usize)>,
     /// Encode several full row groups side by side on the pool, one task
@@ -955,15 +958,17 @@ impl BodyPlan {
         schema: &Arc<Schema>,
         sample: &[RecordBatch],
     ) -> Result<Vec<String>, FooterError> {
-        if self.dictionary_candidates.is_empty() {
-            return Ok(Vec::new());
+        let mut plain_columns = self.plain_columns.clone();
+        if !self.dictionary_candidates.is_empty() {
+            let (dictionary, plain) = self.measure(schema, sample)?;
+            plain_columns.extend(plain_where_smaller(
+                &self.dictionary_candidates,
+                &dictionary,
+                &plain,
+            ));
         }
-        let (dictionary, plain) = self.measure(schema, sample)?;
-        Ok(plain_where_smaller(
-            &self.dictionary_candidates,
-            &dictionary,
-            &plain,
-        ))
+        plain_columns.sort();
+        Ok(plain_columns)
     }
 
     /// Compressed bytes of each candidate column when the batches of
@@ -997,7 +1002,8 @@ impl BodyPlan {
     }
 
     /// Writers for the fields of `schema` under this plan: every field with
-    /// its dictionary, and every candidate without.
+    /// its dictionary, and every candidate and every column whose schema turns
+    /// the dictionary off without.
     fn field_writers(
         &self,
         schema: &Arc<Schema>,
@@ -1011,7 +1017,9 @@ impl BodyPlan {
                 plain,
             ))
         };
-        let (with, without) = (props(&[]), props(&self.dictionary_candidates));
+        let without_dictionary =
+            [&self.dictionary_candidates[..], &self.plain_columns[..]].concat();
+        let (with, without) = (props(&[]), props(&without_dictionary));
         let parquet = ArrowSchemaConverter::new()
             .with_coerce_types(with.coerce_types())
             .convert(schema)?;
@@ -1311,12 +1319,17 @@ impl PassBodyEncoder {
             body_file,
             writer,
             schema: Arc::clone(schema),
-            // A field that is no candidate keeps its dictionary: nothing to
-            // choose, so its pass need not hold rows to measure.
+            // A field that is no candidate has its choice made already: plain
+            // when its schema turns the dictionary off, with it otherwise.
+            // Its pass need not hold rows to measure.
             plain_fields: schema
                 .fields()
                 .iter()
-                .map(|field| (!plan.dictionary_candidates.contains(field.name())).then_some(false))
+                .map(|field| {
+                    let name = field.name();
+                    (!plan.dictionary_candidates.contains(name))
+                        .then(|| plan.plain_columns.contains(name))
+                })
                 .collect(),
             plan,
             dictionary,
@@ -2647,6 +2660,7 @@ mod tests {
             compression: Compression::ZSTD(ZstdLevel::try_new(3).expect("valid zstd level")),
             row_group_size: TEST_GROUP_ROWS,
             dictionary_candidates: schema.fields().iter().map(|f| f.name().clone()).collect(),
+            plain_columns: Vec::new(),
             column_page_size_limits: Vec::new(),
             encode_groups_together: true,
             held_group_bytes: HELD_GROUP_BYTES,
@@ -2913,6 +2927,31 @@ mod tests {
             dictionaries(&body)[0][0],
             ("status".to_string(), true),
             "measured over the row group, the column keeps its dictionary"
+        );
+    }
+
+    /// A column whose schema turns the dictionary off is written without its
+    /// dictionary, unmeasured, even where the dictionary would be smaller,
+    /// by rows and in passes alike; the other columns are still measured.
+    #[test]
+    fn a_column_with_its_dictionary_off_is_written_without_a_trial() {
+        let (schema, batch) = unique_and_status(2 * TEST_GROUP_ROWS);
+        let plan = BodyPlan {
+            dictionary_candidates: vec!["unique".to_string()],
+            plain_columns: vec!["status".to_string()],
+            ..plan(&schema)
+        };
+        let want = vec![("unique".to_string(), false), ("status".to_string(), false)];
+        let rows = encode_parquet_body_planned(&schema, slice::from_ref(&batch), plan.clone())
+            .expect("planned body");
+        assert!(
+            dictionaries(&rows).iter().all(|group| *group == want),
+            "by rows"
+        );
+        let passes = write_in_passes(&schema, &batch, plan, 1);
+        assert!(
+            dictionaries(&passes).iter().all(|group| *group == want),
+            "in passes"
         );
     }
 
