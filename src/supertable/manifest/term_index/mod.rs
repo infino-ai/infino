@@ -746,10 +746,6 @@ fn utf8_prefix(bytes: &[u8]) -> &str {
     }
 }
 
-/// Words [`TermIndex::matching_costs_more`] looks up first; each later step takes twice as many, so
-/// a long list still takes few rounds of reads.
-const COUNTED_WORDS_AT_FIRST: usize = 256;
-
 /// Terms looked up in one slice from which the lookup runs on the pool: that many take tens of
 /// microseconds, more than the hop to a pool thread and back.
 const POOLED_LOOKUP_MIN_TERMS: usize = 128;
@@ -3417,28 +3413,6 @@ fn term_leaf<'a>(
     }
 }
 
-/// `sets` joined under `mode`: their union for `Or`, their intersection
-/// for `And`. Empty when there are no sets. A superfile listed twice may post
-/// a term at one listing only, so an `And` of ordinals can miss it: only an
-/// estimate takes one; pruning intersects ids ([`TermIndex::holders`]).
-fn combine<'a>(
-    sets: impl IntoIterator<Item = &'a FxHashSet<u32>>,
-    mode: BoolMode,
-) -> FxHashSet<u32> {
-    let mut sets: Vec<_> = sets.into_iter().collect();
-    // An intersection is no larger than its smallest set.
-    sets.sort_unstable_by_key(|set| set.len());
-    let mut sets = sets.into_iter();
-    let mut out = sets.next().cloned().unwrap_or_default();
-    for set in sets {
-        match mode {
-            BoolMode::Or => out.extend(set),
-            BoolMode::And => out.retain(|ordinal| set.contains(ordinal)),
-        }
-    }
-    out
-}
-
 impl TermIndex {
     /// Wrap a loaded root.
     pub(crate) fn new(
@@ -3713,7 +3687,7 @@ impl TermIndex {
         mode: BoolMode,
     ) -> HashSet<Uuid> {
         match mode {
-            BoolMode::Or => self.superfile_ids(combine(sets, mode)),
+            BoolMode::Or => self.superfile_ids(sets.into_iter().flatten().copied().collect()),
             BoolMode::And => {
                 let mut sets: Vec<_> = sets.into_iter().collect();
                 // An intersection is no larger than its smallest set.
@@ -4900,70 +4874,6 @@ impl TermIndex {
             .into_iter()
             .map(|run| run.expect("every term resolved above"))
             .collect())
-    }
-
-    /// Whether `costs_more(lookups, pairs)` holds once at least `min_holders` of `among` may hold
-    /// one of `values`, each the words a row must hold. Pairs are projected from the values looked
-    /// up so far, so a high guess can only send the values to a scan.
-    pub(crate) async fn matching_costs_more(
-        &self,
-        column: FieldId,
-        values: &[&[String]],
-        among: &[Arc<SuperfileEntry>],
-        min_holders: usize,
-        costs_more: impl Fn(u64, u64) -> bool,
-    ) -> Result<bool, TermIndexError> {
-        let words: BTreeSet<&str> = values
-            .iter()
-            .flat_map(|v| v.iter().map(String::as_str))
-            .collect();
-        let lookups = words
-            .iter()
-            .map(|word| {
-                self.root
-                    .based_slices_for_key(&column.term_key(word))
-                    .count() as u64
-            })
-            .sum();
-        let among: HashSet<Uuid> = among.iter().map(|entry| entry.superfile_id).collect();
-        let mut files_of: HashMap<&str, FxHashSet<u32>> = HashMap::new();
-        let mut holders: FxHashSet<u32> = FxHashSet::default();
-        let total_words: usize = values.iter().map(|value| value.len()).sum();
-        let (mut seen_words, mut at_once, mut rest) = (0, COUNTED_WORDS_AT_FIRST, values);
-        while !rest.is_empty() {
-            let mut words = 0;
-            let taken = rest.iter().take_while(|value| {
-                let under = words < at_once;
-                words += value.len();
-                under
-            });
-            let (values, after) = rest.split_at(taken.count());
-            seen_words += values.iter().map(|value| value.len()).sum::<usize>();
-            let asked: BTreeSet<&str> = values
-                .iter()
-                .flat_map(|value| value.iter().map(String::as_str))
-                .filter(|word| !files_of.contains_key(word))
-                .collect();
-            let asked: Vec<&str> = asked.into_iter().collect();
-            let sets = self.term_sets(column, &asked).await?;
-            files_of.extend(asked.into_iter().zip(sets));
-            for value in values {
-                let files = value.iter().map(|word| &files_of[word.as_str()]);
-                holders.extend(combine(files, BoolMode::And).into_iter().filter(|&file| {
-                    self.superfile_id(file)
-                        .is_some_and(|id| among.contains(&id))
-                }));
-            }
-            let project = |count: u64| count.saturating_mul(total_words as u64) / seen_words as u64;
-            if holders.len() >= min_holders {
-                let read = |files: &FxHashSet<u32>| files.intersection(&holders).count() as u64;
-                if costs_more(lookups, project(files_of.values().map(read).sum())) {
-                    return Ok(true);
-                }
-            }
-            (rest, at_once) = (after, at_once * 2);
-        }
-        Ok(false)
     }
 
     /// The chunks of one term's tier — each its parsed directory and every
