@@ -333,7 +333,7 @@ fn refuses_only_over(heavy: &str, index: IndexSpec) {
         refused.load(Ordering::Relaxed),
         served.load(Ordering::Relaxed),
     );
-    assert!(served > 0);
+    assert!(served > 0, "{refused} refused");
     assert_eq!(refused, 0, "{served} served");
 }
 

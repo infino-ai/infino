@@ -515,12 +515,14 @@ fn finished<T>(statement: &StatementMemory, joined: Result<T, JoinError>) -> DfR
 /// Whether `statement` is left running while the process is over its limit by `excess`, being
 /// `outweighed` by another ([`StatementMemory::is_outweighed`]). Under `tolerance` either is enough:
 /// outweighed, or refusing it cannot bring the process back under
-/// ([`StatementMemory::refusing_cannot_help`]). Past it, both.
+/// ([`StatementMemory::refusing_cannot_help`]). Past it, both, and a statement stopped lately no
+/// longer counts as what will bring the process back under: one that grows unseen would otherwise
+/// be spared while each refusal beside it starts the wait again.
 fn is_spared(statement: &StatementMemory, outweighed: bool, excess: u64, tolerance: u64) -> bool {
     if excess < tolerance {
-        outweighed || statement.refusing_cannot_help(excess)
+        outweighed || statement.refusing_cannot_help(excess, true)
     } else {
-        outweighed && statement.refusing_cannot_help(excess)
+        outweighed && statement.refusing_cannot_help(excess, false)
     }
 }
 
