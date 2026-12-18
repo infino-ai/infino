@@ -143,9 +143,19 @@ pub const FORMAT_VERSION_TOKENS: &str = "5.0";
 /// never cleared, so once a fence above epoch zero commits, or a mutation
 /// is planned under a token, the table stays at this major. Every reader
 /// and writer of a table must run an engine that knows it before any
-/// caller passes a fence, or a token to an update or delete. The next
-/// incompatible change to the list takes major 7.
+/// caller passes a fence, or a token to an update or delete.
 pub const FORMAT_VERSION_FENCES: &str = "6.0";
+
+/// Wire format version for a list frozen by a merge ([`Manifest::merge_freeze`]).
+///
+/// A reader of major 6 decodes such a list and ignores the freeze it does not
+/// know, and when it writes, it drops the freeze. Its appends and compactions
+/// then land on a table a merge has listed, and the next run of that merge
+/// copies the rewritten rows a second time. This major makes a major 6 engine
+/// refuse the list instead. The freeze is never cleared, so a frozen table
+/// stays at this major; the merge that froze it expects it to be dropped. The
+/// next incompatible change to the list takes major 8.
+pub const FORMAT_VERSION_FROZEN: &str = "7.0";
 
 /// The major before rollups objects: every part's rollups inline in the
 /// list. Read, never written.
@@ -232,9 +242,10 @@ pub struct Manifest {
     /// every other table, and then absent from the wire, so a list without
     /// companions encodes exactly as before the field existed.
     pub companions: BTreeMap<String, String>,
-    /// Set when the table is merged into another: it takes no more writes and no compaction, so
-    /// a later merge of it can never see its rows rewritten under new superfile ids.
-    pub frozen: bool,
+    /// Set when the table is merged into another: it takes no more writes and
+    /// no compaction, so a later merge of it can never see its rows rewritten
+    /// under new superfile ids. Never cleared.
+    pub merge_freeze: Option<MergeFreeze>,
     /// Global vector cell-index coordination state, owned by THIS (the user)
     /// table. Source of truth for the immutable cell grids trained from the
     /// first committed batch: `grid` at `hidden_cell_count` cells (read
@@ -342,6 +353,21 @@ impl Manifest {
         self.manifest_id = manifest_id;
         self.commit_token = Uuid::new_v4();
     }
+}
+
+/// A table's freeze by a merge: the id that names the merge, which the
+/// target records its progress under, and when the freeze landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeFreeze {
+    pub merge_id: Uuid,
+    /// Milliseconds since the Unix epoch.
+    pub frozen_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MergeFreezeDto {
+    merge_id: String,
+    frozen_ms: u64,
 }
 
 /// A cached split-check result for one cell. `fingerprint` identifies the
@@ -2267,8 +2293,8 @@ struct ManifestDto {
     vector_index_storage_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     companions: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    frozen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merge_freeze: Option<MergeFreezeDto>,
     #[serde(default)]
     deleted_user_ids_inline_b64: Option<String>, // base64 of encoded id set
     #[serde(default)]
@@ -2954,7 +2980,9 @@ fn list_to_dto(l: &Manifest) -> Result<ManifestDto, ListEncodeError> {
         // forward would label new content with the old major, and the next
         // decode would resolve id keys as column names and silently drop
         // every aggregate. Mirrors `part::encode_with_mode`.
-        format_version: if l.idempotency.needs_fences_major() {
+        format_version: if l.merge_freeze.is_some() {
+            FORMAT_VERSION_FROZEN
+        } else if l.idempotency.needs_fences_major() {
             FORMAT_VERSION_FENCES
         } else if l.idempotency.holds_tokens() {
             FORMAT_VERSION_TOKENS
@@ -2970,7 +2998,10 @@ fn list_to_dto(l: &Manifest) -> Result<ManifestDto, ListEncodeError> {
         partition_strategy: strategy_to_dto(&l.partition_strategy),
         vector_index_storage_prefix: l.vector_index_storage_prefix.clone(),
         companions: l.companions.clone(),
-        frozen: l.frozen,
+        merge_freeze: l.merge_freeze.map(|f| MergeFreezeDto {
+            merge_id: f.merge_id.to_string(),
+            frozen_ms: f.frozen_ms,
+        }),
         global_vector_index: l
             .global_vector_index
             .as_ref()
@@ -3065,7 +3096,17 @@ fn list_from_dto(d: ManifestDto, legacy: &LegacyNames) -> Result<Manifest, ListP
         partition_strategy: strategy_from_dto(d.partition_strategy)?,
         vector_index_storage_prefix: d.vector_index_storage_prefix,
         companions: d.companions,
-        frozen: d.frozen,
+        merge_freeze: d
+            .merge_freeze
+            .map(|f| -> Result<MergeFreeze, ListParseError> {
+                Ok(MergeFreeze {
+                    merge_id: Uuid::parse_str(&f.merge_id).map_err(|e| {
+                        ListParseError::BadFieldValue("merge_freeze", e.to_string())
+                    })?,
+                    frozen_ms: f.frozen_ms,
+                })
+            })
+            .transpose()?,
         global_vector_index: d
             .global_vector_index
             .map(|g| -> Result<GlobalVectorIndex, ListParseError> {
@@ -3249,10 +3290,15 @@ fn check_major(fv: &str) -> Result<(), ListParseError> {
         .split('.')
         .next()
         .expect("constant has a dot");
+    let frozen_major = FORMAT_VERSION_FROZEN
+        .split('.')
+        .next()
+        .expect("constant has a dot");
     let got_major = fv.split('.').next().unwrap_or("");
     if got_major != supported_major
         && got_major != tokens_major
         && got_major != fences_major
+        && got_major != frozen_major
         && got_major != FORMAT_MAJOR_SECTIONS
         && got_major != FORMAT_MAJOR_INLINE
         && got_major != FORMAT_MAJOR_NAMED
@@ -4772,7 +4818,7 @@ mod tests {
 
     fn empty_list() -> Manifest {
         Manifest {
-            frozen: false,
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -5932,8 +5978,8 @@ mod tests {
 
     #[test]
     fn incompatible_major_version_rejected() {
-        let bytes = restamped(&empty_list(), "7.0");
-        let err = decode(&bytes, &LegacyNames::none()).expect_err("major 7 must reject");
+        let bytes = restamped(&empty_list(), "8.0");
+        let err = decode(&bytes, &LegacyNames::none()).expect_err("major 8 must reject");
         assert!(
             matches!(err, ListParseError::IncompatibleMajorVersion { .. }),
             "expected IncompatibleMajorVersion, got {err:?}"
@@ -5955,6 +6001,25 @@ mod tests {
             week,
         );
         list
+    }
+
+    /// A list frozen by a merge is written at the frozen major, above every
+    /// other, whatever else it holds; it decodes back with its freeze.
+    #[test]
+    fn a_frozen_list_is_written_at_the_frozen_major() {
+        let freeze = MergeFreeze {
+            merge_id: Uuid::from_u128(7),
+            frozen_ms: 1_000,
+        };
+        let list = Manifest {
+            merge_freeze: Some(freeze),
+            ..with_tokens(empty_list())
+        };
+        let decoded =
+            decode(&encode(&list).expect("encode"), &LegacyNames::none()).expect("decode");
+        assert_eq!(decoded.format_version, FORMAT_VERSION_FROZEN);
+        assert_eq!(decoded.merge_freeze, Some(freeze));
+        assert_eq!(decoded.idempotency, list.idempotency);
     }
 
     /// A list holding tokens is written at the tokens major, which an engine
@@ -6386,8 +6451,8 @@ mod tests {
             "a list without a document has none to read"
         );
 
-        let bytes = restamped(&list, "7.0");
-        let err = decode_schema(&bytes).expect_err("major 7 must reject");
+        let bytes = restamped(&list, "8.0");
+        let err = decode_schema(&bytes).expect_err("major 8 must reject");
         assert!(
             matches!(err, ListParseError::IncompatibleMajorVersion { .. }),
             "expected IncompatibleMajorVersion, got {err:?}"
