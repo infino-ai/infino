@@ -3554,7 +3554,11 @@ mod tests {
         time::Duration,
     };
 
-    use arrow_array::{Array, FixedSizeListArray, Float32Array, LargeStringArray, RecordBatch};
+    use arrow::util::display::array_value_to_string;
+    use arrow_array::{
+        Array, ArrayRef, FixedSizeListArray, Float32Array, LargeStringArray, RecordBatch,
+        cast::AsArray,
+    };
     use arrow_schema::{DataType, Field, Schema};
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -3574,7 +3578,7 @@ mod tests {
         supertable::{
             gc::superseded::reclaim,
             manifest::{
-                ScalarStats, SuperfileEntry, SuperfileUri,
+                ScalarStats, ScalarStatsAgg, SuperfileEntry, SuperfileUri,
                 commit::{POINTER_PATH, get_current_manifest_etag},
                 disk_cache::MetadataDiskCache,
                 list::PartitionStrategy,
@@ -3586,7 +3590,7 @@ mod tests {
                 ColdFetchMode, DiskCacheConfig, DiskCacheStore,
                 disk::test_support::read_and_release,
             },
-            schema::LegacyNames,
+            schema::{FieldId, LegacyNames},
             slow_vector_state::{self, PendingDrainState},
             writer::{
                 DRAIN_CHECKPOINT_SCHEMA, REPACK_CHECKPOINT_SCHEMA, split_overflow_cell,
@@ -3594,7 +3598,8 @@ mod tests {
             },
         },
         test_helpers::{
-            build_title_batch, default_disk_cache, default_supertable_options, default_tokenizer,
+            build_title_batch, copy_dir_recursive, default_disk_cache, default_supertable_options,
+            default_tokenizer,
             fault_storage::{FaultOp, FaultStorage},
             slow_storage::SlowStorage,
         },
@@ -4053,6 +4058,139 @@ mod tests {
             .iter()
             .map(|entry| entry.uri)
             .collect()
+    }
+
+    /// The committed fixture, a table whose manifest parts an older engine wrote at part
+    /// major 3, opened by this one. Its counts, extremes and filters answer as its rows do: read
+    /// as it is; after an append, which writes a part at the current major beside the old ones,
+    /// its new file recording any column it holds one value in and the old files recording
+    /// none; after an optimize; and on a fresh handle.
+    #[test]
+    fn a_table_of_older_manifest_parts_answers_as_its_rows_through_new_commits() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pre_checked_term_index_table");
+        let dir = TempDir::new().expect("tempdir");
+        copy_dir_recursive(&fixture, dir.path());
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "body",
+            DataType::LargeUtf8,
+            true,
+        )]));
+        let options = || {
+            let storage: Arc<dyn StorageProvider> =
+                Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+            let mut fts = FtsConfig::new("body");
+            fts.positions = true;
+            SupertableOptions::new(Arc::clone(&schema), vec![fts], vec![])
+                .expect("options")
+                .with_storage(storage)
+        };
+        let repeated = "the same words in every row";
+        let one = |st: &Supertable, sql: &str| -> String {
+            let batches = st.reader().expect("reader").query_sql(sql).expect(sql);
+            array_value_to_string(batches[0].column(0), 0).expect("text")
+        };
+        let check = |st: &Supertable, step: &str| {
+            let bodies: Vec<Option<String>> = st
+                .reader()
+                .expect("reader")
+                .query_sql("SELECT body FROM supertable")
+                .expect("scan")
+                .iter()
+                .flat_map(|batch| {
+                    let bodies = batch.column(0).as_string::<i64>();
+                    (0..bodies.len())
+                        .map(|i| bodies.is_valid(i).then(|| bodies.value(i).to_owned()))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let present: Vec<&String> = bodies.iter().flatten().collect();
+            let truth = [
+                bodies.len().to_string(),
+                present.len().to_string(),
+                present
+                    .iter()
+                    .min()
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                present
+                    .iter()
+                    .max()
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                present
+                    .iter()
+                    .filter(|v| **v == repeated)
+                    .count()
+                    .to_string(),
+            ];
+            let answered = [
+                one(st, "SELECT count(*) FROM supertable"),
+                one(st, "SELECT count(body) FROM supertable"),
+                one(st, "SELECT min(body) FROM supertable"),
+                one(st, "SELECT max(body) FROM supertable"),
+                one(
+                    st,
+                    &format!("SELECT count(*) FROM supertable WHERE body = '{repeated}'"),
+                ),
+            ];
+            assert_eq!(answered, truth, "{step}");
+        };
+        let st = Supertable::open(options()).expect("open the fixture");
+        let old: HashSet<Uuid> = st
+            .inner()
+            .manifest
+            .load_full()
+            .get_all_superfiles()
+            .iter()
+            .map(|e| e.superfile_id)
+            .collect();
+        assert!(!old.is_empty());
+        check(&st, "read as the older engine left it");
+
+        let mut w = st.writer().expect("writer");
+        let col: ArrayRef = Arc::new(LargeStringArray::from(vec![repeated; 20]));
+        w.append(&RecordBatch::try_new(Arc::clone(&schema), vec![col]).expect("batch"))
+            .expect("append");
+        w.commit().expect("commit");
+        drop(w);
+        check(&st, "after this engine's first commit");
+        let manifest = st.inner().manifest.load_full();
+        for entry in manifest.get_all_superfiles() {
+            if old.contains(&entry.superfile_id) {
+                assert!(
+                    entry.constant_columns.is_none(),
+                    "an older file records nothing"
+                );
+            }
+            for (column, stats) in entry.scalar_stats.columns() {
+                let stats = stats.stats();
+                let constant = stats
+                    .constant_value(entry.n_docs)
+                    .and_then(|value| ScalarStatsAgg::constant(&value, entry.n_docs));
+                if old.contains(&entry.superfile_id)
+                    || column == FieldId::ID_COLUMN
+                    || constant.as_ref() != Some(&stats)
+                {
+                    continue;
+                }
+                assert!(
+                    entry
+                        .constant_columns
+                        .as_ref()
+                        .is_some_and(|c| c.contains(column)),
+                    "the new file records column {column:?}"
+                );
+            }
+        }
+
+        st.optimize(&OptimizeOptions::default()).expect("optimize");
+        check(&st, "after an optimize");
+        drop(st);
+        check(
+            &Supertable::open(options()).expect("reopen"),
+            "on a fresh handle",
+        );
     }
 
     /// What the disk cache is told is live is the current manifest's files: a compaction's inputs
