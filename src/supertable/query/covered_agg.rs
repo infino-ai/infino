@@ -581,7 +581,9 @@ fn whole_table_input<'a>(
     agg: &'a Aggregate,
     kinds: &[AggKind],
 ) -> Option<(&'a TableScan, Vec<AggKind>, Option<Expr>)> {
-    if let Some(scan) = peel_unfiltered_scan(agg.input.as_ref()) {
+    if let Some(scan) = peel_unfiltered_scan(agg.input.as_ref())
+        && scan.filters.is_empty()
+    {
         return Some((scan, kinds.to_vec(), None));
     }
     let (predicate, scan) = peel_input(agg.input.as_ref())?;
@@ -726,12 +728,16 @@ fn try_rewrite_wanting(
     }
 
     // Input shape: Filter over TableScan (a pure-column Projection in
-    // between is looked through).
-    let (predicate, scan) = match peel_input(agg.input.as_ref()) {
-        Some(found) => found,
-        None => return Ok(None),
+    // between is looked through), or a scan that answers its flag filters
+    // itself ([`peel_flag_scan`]).
+    let (predicate, scan, provider) = match peel_input(agg.input.as_ref()) {
+        Some((predicate, scan)) => (predicate, scan, provider_of(scan)),
+        None => match peel_flag_scan(agg.input.as_ref()) {
+            Some((predicate, scan)) => (predicate, scan, provider_beside_filters(scan)),
+            None => return Ok(None),
+        },
     };
-    let Some(provider) = provider_of(scan) else {
+    let Some(provider) = provider else {
         return Ok(None);
     };
     let predicate = without_implied_not_null(&predicate);
@@ -2957,6 +2963,24 @@ fn peel_input(input: &LogicalPlan) -> Option<(Expr, &TableScan)> {
     Some((predicate.clone(), scan))
 }
 
+/// A table scan that applies its own filters, each a flag tested on its own
+/// ([`flag_shape`]), with nothing left above it: the scan answers them
+/// exactly from a flag index, so the planner leaves no `Filter`. They are
+/// still the filter the flag's statistics count, so their conjunction is
+/// returned beside the scan; a residual scan applies it again as a filter.
+/// `None` for a scan with no filters or with any other kind.
+fn peel_flag_scan(input: &LogicalPlan) -> Option<(Expr, &TableScan)> {
+    let scan = peel_unfiltered_scan(input)?;
+    if !scan
+        .filters
+        .iter()
+        .all(|filter| flag_shape(filter).is_some())
+    {
+        return None;
+    }
+    Some((conjunction(scan.filters.iter().cloned())?, scan))
+}
+
 /// Peel an unfiltered aggregate input down to its table scan, looking through
 /// the same pure-column projection admitted by [`peel_input`].
 fn peel_unfiltered_scan(input: &LogicalPlan) -> Option<&TableScan> {
@@ -2998,14 +3022,17 @@ fn peel_not_null_filter<'a>(input: &'a LogicalPlan, column: &str) -> Option<&'a 
 /// counting provider (this rule's own range count) is refused for the same
 /// reason.
 fn provider_of(scan: &TableScan) -> Option<&SupertableProvider> {
+    provider_beside_filters(scan).filter(|provider| !provider.has_exact_filter(&scan.filters))
+}
+
+/// [`provider_of`] without its refusal of a scan's exact filters, for a
+/// rewrite that answers those filters itself ([`peel_flag_scan`]).
+fn provider_beside_filters(scan: &TableScan) -> Option<&SupertableProvider> {
     // DataFusion 54 dropped `as_any` for an `Any` supertrait; downcast through
     // its provided `downcast_ref` (auto-derefs the `Arc`).
     let source = scan.source.downcast_ref::<DefaultTableSource>()?;
     let provider = source.table_provider.downcast_ref::<SupertableProvider>()?;
-    (!provider.is_segment_restricted()
-        && !provider.has_exact_filter(&scan.filters)
-        && !provider.is_counting())
-    .then_some(provider)
+    (!provider.is_segment_restricted() && !provider.is_counting()).then_some(provider)
 }
 
 /// Strictly extract a single-column range from the predicate: a
