@@ -1921,6 +1921,8 @@ fn assemble_centroid_router(
         if !to_read.contains(&sfid) {
             continue;
         }
+        // A failed read only rejects the stored router: the caller rebuilds it
+        // through `centroid_router_walk`, which fails on that read instead.
         for (flat, mut vec) in vr
             .global_fine_cluster_vectors(column, column_id, section, sfid, None)
             .ok()?
@@ -3308,7 +3310,7 @@ const HNSW_CALIB_SEED: u64 = 0x_C0FF_EE00_CA11_B000;
 /// per-cluster) is decoded to fp32 so the caller can refit it onto ONE global
 /// ruler. Node ordering is identical either way — the gather iteration is what
 /// defines what node index N means, and the metric only changes the payload.
-enum GatheredPlane {
+pub(crate) enum GatheredPlane {
     /// `rows × dim × 2` fixed-grid Sq16 code bytes (cosine).
     Codes(Vec<u8>),
     /// `rows × dim` decoded fp32, row-major (a fitted-ruler metric).
@@ -3361,7 +3363,7 @@ fn decode_adaptive_row_into(enc: &EncodedCellRow, out: &mut [f32]) {
     dequantize_sq16_adaptive_into(&enc.codes, &enc.scale, &enc.offset, out);
 }
 
-async fn collect_hnsw_plane(
+pub(crate) async fn collect_hnsw_plane(
     manifest: &ManifestSnapshot,
     column: &str,
     dim: usize,
@@ -3392,12 +3394,15 @@ async fn collect_hnsw_plane(
         let Some(file_column) = reader.vector_label(manifest.field_id(column), column) else {
             continue;
         };
+        // `None` is a file without the column; a failed read fails the build,
+        // which then publishes nothing rather than an index missing this file.
         let Some(rows) = vr
             .materialized_index_rows_excluding_async(
                 file_column,
                 superseded.get(&entry.superfile_id),
             )
             .await
+            .map_err(|error| error.within(format_args!("superfile {}", entry.superfile_id)))?
         else {
             continue;
         };
@@ -3524,8 +3529,6 @@ pub(crate) enum IndexUnavailable {
     },
     /// The built index did not clear its per-index-type register floor.
     BelowRegisterFloor { recall: f64, floor: f64 },
-    /// The row gather returned nothing despite a non-zero pre-count.
-    GatherEmpty { column: String, pre_count: usize },
     /// The decoded plane's row count disagrees with the doc-id count.
     PlaneRowMismatch { doc_ids: usize, decoded: usize },
     /// No index is hydrated for this generation.
@@ -3592,11 +3595,6 @@ impl std::fmt::Display for IndexUnavailable {
             IndexUnavailable::BelowRegisterFloor { recall, floor } => write!(
                 f,
                 "measured recall {recall:.4} is below the register floor {floor:.4}"
-            ),
-            IndexUnavailable::GatherEmpty { column, pre_count } => write!(
-                f,
-                "the row gather for `{column}` returned nothing despite a pre-count \
-                 of {pre_count}"
             ),
             IndexUnavailable::PlaneRowMismatch { doc_ids, decoded } => write!(
                 f,
@@ -3740,8 +3738,6 @@ fn warn_once(message: &str) -> bool {
 /// Read every superfile's materialized Sq16 rows for `column` ONCE and return
 /// the node-ordered `(stable doc ids, carried code plane)`.
 ///
-/// `None` when the column yields no rows at all (absent, not Sq16, or empty).
-///
 /// `probe_step` selects what the second return value carries, because the two
 /// callers want different amounts of the plane and neither can afford a second
 /// decode pass:
@@ -3768,7 +3764,7 @@ async fn gather_sq16_rows(
     n: usize,
     probe_step: Option<usize>,
     metric: Metric,
-) -> Result<Option<(Vec<i128>, GatheredPlane)>, QueryError> {
+) -> Result<(Vec<i128>, GatheredPlane), QueryError> {
     let stride = dim * 2;
     // A fitted-ruler metric (Sq16Adaptive) carries per-cluster codes, so the raw
     // bytes are meaningless as one plane; decode each row to fp32 through its own
@@ -3799,12 +3795,15 @@ async fn gather_sq16_rows(
         let Some(file_column) = reader.vector_label(manifest.field_id(column), column) else {
             continue;
         };
+        // `None` is a file without the column; a failed read fails the build,
+        // which then publishes nothing rather than an index missing this file.
         let Some(rows) = vr
             .materialized_index_rows_excluding_async(
                 file_column,
                 superseded.get(&entry.superfile_id),
             )
             .await
+            .map_err(|error| error.within(format_args!("superfile {}", entry.superfile_id)))?
         else {
             continue;
         };
@@ -3840,23 +3839,20 @@ async fn gather_sq16_rows(
             gi += 1;
         }
     }
-    // The cheap pre-count must equal the decoded row count, or a strided step
-    // was sized against the wrong total and the sample would not be the one
-    // the caller asked for.
-    debug_assert_eq!(
-        doc_ids.len(),
-        n,
-        "vector index pre-count vs decoded row count mismatch"
-    );
-    if doc_ids.is_empty() {
-        return Ok(None);
+    // The cheap pre-count must equal the decoded row count: a short count means
+    // rows went missing, and an index built from them would not cover the table.
+    if doc_ids.len() != n {
+        return Err(QueryError::Internal(format!(
+            "vector index on `{column}`: decoded {} rows, the table counts {n}",
+            doc_ids.len()
+        )));
     }
     let plane = if metric_aware {
         GatheredPlane::Fp32(carried_fp32)
     } else {
         GatheredPlane::Codes(carried_codes)
     };
-    Ok(Some((doc_ids, plane)))
+    Ok((doc_ids, plane))
 }
 
 /// Build and encode the flat 4-bit index for `column` — the drain path for
@@ -3931,14 +3927,8 @@ pub(crate) async fn assemble_flat_sections(
     // a subsample whose recall would be optimistic.
     // The flat arm is metric-gated to cosine above, so the gather always yields
     // the raw fixed-grid Sq16 codes this build fits from.
-    let Some((doc_ids, plane)) =
-        gather_sq16_rows(manifest, column, dim, op_stats, n, None, Metric::Cosine).await?
-    else {
-        return Ok(IndexOutcome::Unavailable(IndexUnavailable::GatherEmpty {
-            column: column.to_string(),
-            pre_count: n,
-        }));
-    };
+    let (doc_ids, plane) =
+        gather_sq16_rows(manifest, column, dim, op_stats, n, None, Metric::Cosine).await?;
     let sq16_codes = plane.expect_codes();
     // The bare 4-bit plane, always. The 1.0 B/dim residual rung was carved out
     // pending a matched-bytes comparison against a single 8-bit plane — the
@@ -4083,14 +4073,8 @@ pub(crate) async fn assemble_hnsw_sections(
     // the sample is ~probe_cap rows. `None` = small corpus, no probe.
     let probe_step: Option<usize> = (n > probe_cap).then(|| (n / probe_cap).max(1));
 
-    let Some((doc_ids, mut carried_plane)) =
-        gather_sq16_rows(manifest, column, dim, op_stats, n, probe_step, metric).await?
-    else {
-        return Ok(IndexOutcome::Unavailable(IndexUnavailable::GatherEmpty {
-            column: column.to_string(),
-            pre_count: n,
-        }));
-    };
+    let (doc_ids, mut carried_plane) =
+        gather_sq16_rows(manifest, column, dim, op_stats, n, probe_step, metric).await?;
 
     if probe_step.is_some() {
         // Reuse the strided sample gathered in the merged pass above — no second
@@ -4444,12 +4428,15 @@ pub(crate) async fn assemble_hnsw_incremental(
         let Some(file_column) = reader.vector_label(manifest.field_id(column), column) else {
             continue;
         };
+        // `None` is a file without the column; a failed read fails the build,
+        // which then publishes nothing rather than an index missing this file.
         let Some(rows) = vr
             .materialized_index_rows_excluding_async(
                 file_column,
                 superseded.get(&entry.superfile_id),
             )
             .await
+            .map_err(|error| error.within(format_args!("superfile {}", entry.superfile_id)))?
         else {
             continue;
         };
@@ -15730,13 +15717,6 @@ mod tests {
                     floor: 0.98,
                 },
                 vec!["0.9371", "0.9800"],
-            ),
-            (
-                IndexUnavailable::GatherEmpty {
-                    column: "emb".into(),
-                    pre_count: 7,
-                },
-                vec!["emb", "7"],
             ),
             (
                 IndexUnavailable::PlaneRowMismatch {

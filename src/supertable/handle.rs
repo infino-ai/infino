@@ -3689,7 +3689,8 @@ mod tests {
             .expect("open superfile");
             let vector = reader.vec().expect("vector reader");
             let rows = bridge_sync_to_async(vector.materialized_index_rows_async("emb"))
-                .expect("materialized residual rows");
+                .expect("materialized residual rows")
+                .expect("index column present");
             for row in rows {
                 let mut bytes = row.encoded.codes;
                 bytes.extend_from_slice(&row.encoded.residuals);

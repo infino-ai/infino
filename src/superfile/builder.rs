@@ -12901,7 +12901,8 @@ mod tests {
                 .expect("vector reader")
                 .materialized_index_rows_async("emb"),
         )
-        .expect("materialized rows");
+        .expect("materialized rows")
+        .expect("index column present");
         rows.into_iter()
             .map(|row| {
                 let mut payload = row.encoded.codes;
@@ -13259,7 +13260,8 @@ mod tests {
                     .downcast_ref::<LargeStringArray>()
                     .expect("bodies");
                 let vectors = bridge_sync_to_async(v.materialized_index_rows_async("emb"))
-                    .expect("vector rows");
+                    .expect("vector rows")
+                    .expect("index column present");
                 assert_eq!(vectors.len(), batch.num_rows(), "{label}");
                 for vector in &vectors {
                     assert_eq!(

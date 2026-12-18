@@ -7,7 +7,7 @@
 //! type without circular imports; the constructors are in the
 //! modules that produce each error.
 
-use std::error::Error as StdError;
+use std::{error::Error as StdError, fmt};
 
 use thiserror::Error;
 
@@ -259,6 +259,23 @@ pub(crate) fn unreadable_format_in_chain(e: &(dyn StdError + 'static)) -> bool {
 impl From<FtsError> for ReadError {
     fn from(e: FtsError) -> Self {
         ReadError::Fts(Box::new(e))
+    }
+}
+
+impl VectorError {
+    /// This error with `context`, the cell or the superfile it came from, leading its message: a
+    /// failed fetch or an unreadable part then says where it was.
+    pub(crate) fn within(self, context: impl fmt::Display) -> Self {
+        match self {
+            VectorError::RangeFetch { what, source } => VectorError::RangeFetch {
+                what: format!("{context}: {what}"),
+                source,
+            },
+            VectorError::Read(ReadError::Malformed(message)) => {
+                VectorError::Read(ReadError::Malformed(format!("{context}: {message}")))
+            }
+            other => other,
+        }
     }
 }
 
