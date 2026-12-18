@@ -7948,7 +7948,7 @@ enum EqualityTarget<'s> {
 }
 
 impl EqualityTarget<'_> {
-    fn column<'e>(self, expr: &'e Expr) -> Option<&'e str> {
+    fn column(self, expr: &Expr) -> Option<&str> {
         match self {
             Self::Bare(schema) => match expr {
                 Expr::Column(c) if schema.field_with_name(&c.name).is_ok() => Some(&c.name),
