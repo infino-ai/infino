@@ -8245,7 +8245,10 @@ pub(crate) mod tests {
             },
             query::{
                 column_cache::DecodedColumnCache,
-                read_ahead::{PAGE_READ_THROUGH_BYTES, file_pruning, fixture, statistics_pruned},
+                read_ahead::{
+                    PAGE_READ_THROUGH_BYTES, file_pruning, fixture, parsed_file_schema,
+                    statistics_pruned,
+                },
                 sql::sql_session_context,
             },
             reader_cache::disk::{
@@ -11300,6 +11303,24 @@ pub(crate) mod tests {
             .with_storage(storage)
     }
 
+    /// The Arrow schema a superfile's reader parsed at open, which the scan's
+    /// row-group pruning reads the file by, is the one its footer parses to,
+    /// the raw footer's and the scan footer's alike.
+    #[test]
+    fn a_readers_schema_is_the_one_its_footer_parses_to() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = nan_table(&dir);
+        let provider = provider_of(&st);
+        let rt = query_runtime();
+        for entry in &provider.manifest().superfiles {
+            let prepared = rt
+                .block_on(provider.prepared_scan_file(Arc::clone(entry)))
+                .expect("prepare");
+            let parsed = parsed_file_schema(&prepared.footer).expect("parses");
+            assert_eq!(parsed.as_ref(), prepared.reader.schema().as_ref());
+        }
+    }
+
     /// Whether the footer `provider` registers for `entry`'s superfile leaves
     /// its one row group to read under `filter`, written against the table:
     /// the statistics check DataFusion's Parquet opener and the kept-column
@@ -11318,8 +11339,13 @@ pub(crate) mod tests {
             create_physical_expr(filter, &schema, &ExecutionProps::new()).expect("predicate");
         let adapter: Arc<dyn PhysicalExprAdapterFactory> =
             Arc::new(TableExprAdapterFactory::new(provider.manifest()));
-        let pruning = file_pruning(&predicate, &adapter, &provider.schema, &prepared.footer)
-            .expect("pruning");
+        let pruning = file_pruning(
+            &predicate,
+            &adapter,
+            &provider.schema,
+            prepared.reader.schema(),
+        )
+        .expect("pruning");
         statistics_pruned(
             ParquetAccessPlan::new_all(prepared.shape.row_counts.len()),
             &prepared.footer,
