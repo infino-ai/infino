@@ -138,9 +138,9 @@ pub(crate) use kept::{KeptMemory, kept_covers, register_kept, release_could_cove
 #[cfg(test)]
 pub(crate) use resident::HandBack;
 pub(crate) use resident::{
-    LONGEST_REST, ROOM_WAIT, hand_back_freed, over_process_limit, process_limit,
-    process_limit_exceeded, process_over_limit, process_over_limit_after_hand_back,
-    recent_anon_rss_bytes, recent_anon_rss_reading, stopped_lately, tolerance,
+    ROOM_WAIT, hand_back_freed, over_process_limit, process_limit, process_limit_exceeded,
+    process_over_limit, process_over_limit_after_hand_back, recent_anon_rss_bytes,
+    recent_anon_rss_reading, stopped_lately, tolerance,
 };
 pub(crate) use statement::{
     StatementMemory, a_running_statement_accounts_for, collect_unless_stopped, metered,
