@@ -1053,6 +1053,7 @@ impl SupertableOptions {
             row_group_size: None,
             #[cfg(test)]
             writes_without_flag_index: Arc::default(),
+            #[cfg(test)]
             streams_cell_splits: Arc::default(),
             user_centroid_cache: Arc::new(TokioMutex::new(None)),
             prepopulate_cache_on_commit: true,
