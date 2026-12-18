@@ -7411,7 +7411,8 @@ mod tests {
     const EVERY_ROW_ROWS: i64 = 50;
 
     /// A range on a range-indexed column that every file's statistics show holds every row is
-    /// checked nowhere in the plan; one they cannot show is.
+    /// checked nowhere in the plan, and a count under it alone is answered from the statistics;
+    /// one they cannot show is checked.
     #[test]
     fn a_range_every_row_of_the_table_holds_is_not_checked() {
         // Two tables of EVERY_ROW_FILES files of EVERY_ROW_ROWS rows, `seq` (range indexed,
@@ -7497,6 +7498,14 @@ mod tests {
                 let sql = format!("SELECT count(*) FROM {table} WHERE {filter}");
                 let want = count(&format!("SELECT count(*) FROM {table} WHERE {oracle}"));
                 assert_eq!(count(&sql), want, "{sql}");
+                // A range every row holds leaves the count to the statistics, reading no file.
+                if dropped && !filter.contains("svc") {
+                    let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+                    assert!(
+                        !scans(&plan),
+                        "answered from manifest stats, no scan: {sql}"
+                    );
+                }
                 let select = format!("SELECT seq, svc FROM {table} WHERE {filter}");
                 assert_eq!(checks_seq(&select), !dropped, "{select}");
                 let limited = format!("{select} LIMIT 7");
