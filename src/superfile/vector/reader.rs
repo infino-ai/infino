@@ -2961,11 +2961,12 @@ impl VectorReader {
             self.source
                 .range_async(range.clone())
                 .await
-                .map_err(|error| {
-                    BuildError::Store(format!(
-                        "cell rows: bytes {}..{} of column {:?} unread: {error}",
+                .map_err(|source| BuildError::RangeFetch {
+                    what: format!(
+                        "cell rows: bytes {}..{} of column {:?}",
                         range.start, range.end, col.name
-                    ))
+                    ),
+                    source,
                 })
         };
         let dim = col.dim;

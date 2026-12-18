@@ -10108,18 +10108,6 @@ async fn open_ivf_reader_with_tombstones(
     entry: &Arc<SuperfileEntry>,
     now: time::Instant,
 ) -> Result<(Arc<SuperfileReader>, Option<Arc<roaring::RoaringBitmap>>), BuildError> {
-    open_ivf_reader_for(inner, entry, now, ReadIntent::Warm).await
-}
-
-/// [`open_ivf_reader_with_tombstones`] under `intent`: the streamed split
-/// loads each parent whole ([`ReadIntent::Load`]), so its cell's bytes are
-/// mapped and read a piece at a time without a download per piece.
-async fn open_ivf_reader_for(
-    inner: &SupertableInner,
-    entry: &Arc<SuperfileEntry>,
-    now: time::Instant,
-    intent: ReadIntent,
-) -> Result<(Arc<SuperfileReader>, Option<Arc<roaring::RoaringBitmap>>), BuildError> {
     let storage = inner
         .options
         .storage
@@ -10137,7 +10125,7 @@ async fn open_ivf_reader_for(
         disk_cache,
         Some(storage),
         entry,
-        intent,
+        ReadIntent::Warm,
     )
     .await
     .map_err(BuildError::from)?;
@@ -12487,7 +12475,7 @@ async fn stream_split_cell(
 ) -> Result<Option<StreamedSplit>, BuildError> {
     let mut readers = Vec::with_capacity(parents.len());
     for parent in &parents {
-        readers.push(open_ivf_reader_for(inner, parent, now, ReadIntent::Load).await?);
+        readers.push(open_ivf_reader_with_tombstones(inner, parent, now).await?);
     }
     let parent_ids: Vec<Uuid> = parents.iter().map(|entry| entry.superfile_id).collect();
     let pool = maint_pool()?;
