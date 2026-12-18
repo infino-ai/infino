@@ -291,21 +291,19 @@ pub(crate) async fn prepare_aggregate_inputs(
     read_value_frequencies(plan).await?;
     let mut sources: Vec<Arc<dyn TableSource>> = Vec::new();
     let mut aggregated: Vec<Arc<dyn TableSource>> = Vec::new();
-    // The columns the plan groups by alone, and the `keyword` columns of the
-    // tables it reads: term counts can answer only a grouping of one of
+    // The columns the plan groups by alone, and the tables it reads: term
+    // counts can answer only a grouping of a `keyword` column of one of
     // those, so only such a plan pays for the dry run below.
     let mut grouped: Vec<String> = Vec::new();
-    let mut keywords: Vec<(SupertableProvider, String)> = Vec::new();
+    let mut scanned: Vec<Arc<dyn TableSource>> = Vec::new();
     plan.apply_with_subqueries(|node| {
         if let Some(column) = single_grouped_column(node) {
             grouped.push(column.to_string());
         }
         if let LogicalPlan::TableScan(scan) = node
-            && let Some(provider) = supertable_provider(&scan.source)
+            && supertable_provider(&scan.source).is_some()
         {
-            for column in keyword_columns(provider.manifest()) {
-                keywords.push((provider.share(), column));
-            }
+            scanned.push(Arc::clone(&scan.source));
         }
         if let LogicalPlan::Aggregate(agg) = node
             && let Some(scan) = aggregated_scan(agg)
@@ -321,12 +319,18 @@ pub(crate) async fn prepare_aggregate_inputs(
     })
     .map_err(QueryError::DataFusion)?;
     // The dry run costs about what a small grouping does, so it runs for
-    // term counts only when a grouped `keyword` column would read them.
+    // term counts only when a grouped `keyword` column would read them. Only
+    // the grouped columns are looked up: a wide table holds hundreds of
+    // `keyword` columns, and a plan groups by one at most.
     let mut over_keywords = false;
-    for (provider, column) in &keywords {
-        if grouped.contains(column) && term_counts_wanted(provider, column).await {
-            over_keywords = true;
-            break;
+    'tables: for provider in scanned.iter().filter_map(supertable_provider) {
+        for column in &grouped {
+            if is_keyword_column(provider.manifest(), column)
+                && term_counts_wanted(provider, column).await
+            {
+                over_keywords = true;
+                break 'tables;
+            }
         }
     }
     try_join_all(
@@ -408,7 +412,7 @@ async fn read_value_frequencies(plan: &LogicalPlan) -> Result<(), QueryError> {
             LogicalPlan::TableScan(scan) => {
                 filters.extend(scan.filters.iter().cloned());
                 if let Some(provider) = supertable_provider(&scan.source)
-                    && !keyword_columns(provider.manifest()).is_empty()
+                    && provider.manifest().table_schema().has_keyword_column()
                 {
                     providers.push(provider.share());
                 }
@@ -484,22 +488,9 @@ async fn term_counts_wanted(provider: &SupertableProvider, column: &str) -> bool
 }
 
 /// Whether `column` is indexed by the `keyword` analyzer, which holds each
-/// whole value as one term. Read from the column's analyzer, as
-/// [`keyword_columns`] reads every column's.
+/// whole value as one term. Read from the column's analyzer, found by name.
 pub(crate) fn is_keyword_column(manifest: &ManifestSnapshot, column: &str) -> bool {
     manifest.table_schema().fts_analyzer_for(column) == Some(Analyzer::Keyword)
-}
-
-/// The `keyword` columns of `manifest`'s table, read from each column's
-/// analyzer in one pass: this runs on every statement, and looking each
-/// column up by name costs time in the square of a wide table's columns.
-fn keyword_columns(manifest: &ManifestSnapshot) -> Vec<String> {
-    manifest
-        .fts_configs()
-        .into_iter()
-        .filter(|config| config.analyzer == Analyzer::Keyword)
-        .map(|config| config.column)
-        .collect()
 }
 
 /// The one column `node` groups by, as the statement is written, before
