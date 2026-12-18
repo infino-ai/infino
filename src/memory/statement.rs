@@ -185,7 +185,7 @@ impl StatementMemory {
     ///
     /// In the first window of a stretch over the limit nothing is measured yet, so each statement
     /// with another beside it is spared for that window. The caller refuses it anyway past its
-    /// tolerance.
+    /// tolerance, unless refusing it could not help ([`Self::refusing_cannot_help`]).
     pub(crate) fn is_outweighed(&self, excess: u64) -> bool {
         let mut statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
         statements.measure(Instant::now());
@@ -223,6 +223,19 @@ impl StatementMemory {
         self.reserved_lately
             .store(reserved_lately, Ordering::Relaxed);
         self.read_lately.store(read_lately, Ordering::Relaxed);
+    }
+
+    /// Whether refusing this statement cannot bring the process back under its limit, over by
+    /// `excess`: it holds and grew lately less than that, and another statement, running or
+    /// stopped and giving its memory back, holds at least that much.
+    pub(crate) fn refusing_cannot_help(&self, excess: u64) -> bool {
+        let statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let others: Vec<usize> = statements
+            .live()
+            .filter(|other| !ptr::eq(Arc::as_ptr(other), self))
+            .map(|other| other.held())
+            .collect();
+        cannot_help(self.growth(), &others, excess)
     }
 
     fn growth(&self) -> Growth {
@@ -263,6 +276,13 @@ impl Growth {
     fn grew(&self) -> u64 {
         self.reserved.saturating_add(self.read)
     }
+}
+
+/// Whether refusing `mine` cannot bring the process back under, over its limit by `excess`, with
+/// `others_held` the bytes each other statement holds ([`StatementMemory::refusing_cannot_help`]).
+fn cannot_help(mine: Growth, others_held: &[usize], excess: u64) -> bool {
+    (mine.held as u64).saturating_add(mine.grew()) < excess
+        && others_held.iter().any(|&held| held as u64 >= excess)
 }
 
 /// Whether one of `others` is the statement to stop rather than `mine`, over the limit by `excess`
@@ -445,6 +465,33 @@ mod tests {
         assert!(
             !outweighs(&[dashboard], GROWING_SCAN, EXCESS),
             "the scan is stopped"
+        );
+    }
+
+    #[test]
+    fn past_tolerance_only_a_statement_whose_refusal_cannot_help_is_spared() {
+        let light = Growth {
+            reserved: 0,
+            read: 0,
+            held: 1,
+        };
+        let big = 2 * EXCESS as usize;
+        assert!(
+            cannot_help(light, &[big], EXCESS),
+            "a light statement beside one holding the excess"
+        );
+        assert!(
+            !cannot_help(light, &[1], EXCESS),
+            "no other statement holds the excess"
+        );
+        let sorting = Growth {
+            reserved: EXCESS / 2,
+            read: 0,
+            held: big,
+        };
+        assert!(
+            !cannot_help(sorting, &[big, big], EXCESS),
+            "sorts holding the excess each are refused, not spared by one another"
         );
     }
 

@@ -409,7 +409,9 @@ const GROWTH_DIVISOR: u64 = 4;
 ///  - over the limit while it runs: refused, unless giving back what a statement stopped lately
 ///    freed, or what is kept between queries, brings the process back under. Left running while a
 ///    larger statement accounts for the excess ([`StatementMemory::is_outweighed`]), as that one
-///    is being stopped, until the process is past the limit by [`tolerance`]. Refused as well if
+///    is being stopped, until the process is past the limit by [`tolerance`]; past it, only while
+///    refusing it could not bring the process back under ([`StatementMemory::refusing_cannot_help`]). Refused
+///    as well if
 ///    the process grows on while memory is given back ([`GROWTH_DIVISOR`]).
 ///  - it runs on a task of its own, limit or not, as work over cached data can finish in one poll:
 ///    a check in the same task would only run after it, and so would the caller's cancel. The task
@@ -450,7 +452,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                     let excess = anon - limit;
                     let tolerance = tolerance(limit);
                     if running.0.is_outweighed(excess) {
-                        if excess < tolerance {
+                        if excess < tolerance || running.0.refusing_cannot_help(excess) {
                             continue;
                         }
                         return Err(over_process_limit(anon, limit));
@@ -469,7 +471,9 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                     };
                     // A larger statement may have grown meanwhile, and be the one to stop.
                     if let Some(anon) = over
-                        && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit))
+                        && !(running.0.is_outweighed(anon - limit)
+                            && (anon - limit < tolerance
+                                || running.0.refusing_cannot_help(anon - limit)))
                     {
                         return Err(over_process_limit(anon, limit));
                     }

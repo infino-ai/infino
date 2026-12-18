@@ -83,6 +83,10 @@ fn resting_bytes() -> u64 {
 
 /// A table `name(name, body)` with `body` full-text indexed; every body holds the word `common`.
 fn load(db: &Connection, name: &str) {
+    load_indexed(db, name, IndexSpec::new().fts("body"));
+}
+
+fn load_indexed(db: &Connection, name: &str, index: IndexSpec) {
     let schema = Arc::new(Schema::new(vec![
         Field::new("name", DataType::LargeUtf8, false),
         Field::new("body", DataType::LargeUtf8, false),
@@ -97,7 +101,7 @@ fn load(db: &Connection, name: &str) {
         ],
     )
     .expect("batch");
-    db.create_table(name, schema, IndexSpec::new().fts("body"))
+    db.create_table(name, schema, index)
         .expect("create")
         .append(&batch, None)
         .expect("append");
@@ -270,6 +274,12 @@ fn a_statement_that_fills_memory_is_the_one_refused() {
     refuses_only(HEAVY_QUERY);
 }
 
+/// Text with no index is scanned as views, which a sort takes in larger steps.
+#[test]
+fn a_statement_that_fills_memory_with_unindexed_text_is_the_one_refused() {
+    refuses_only_over(HEAVY_QUERY, IndexSpec::new());
+}
+
 #[test]
 fn a_statement_whose_result_fills_memory_is_the_one_refused() {
     refuses_only(LARGE_RESULT_QUERY);
@@ -278,10 +288,15 @@ fn a_statement_whose_result_fills_memory_is_the_one_refused() {
 /// Runs `heavy`, which passes the limit, beside light statements, and checks none of those is
 /// refused.
 fn refuses_only(heavy: &str) {
+    refuses_only_over(heavy, IndexSpec::new().fts("body"));
+}
+
+/// [`refuses_only`] over a table indexed by `index`.
+fn refuses_only_over(heavy: &str, index: IndexSpec) {
     let _turn = alone();
     let dir = TempDir::new().expect("tempdir");
     let db = connection(&dir);
-    load(&db, "docs");
+    load_indexed(&db, "docs", index);
     set_process_memory_limit(None);
     db.query_sql(LIGHT_QUERY).expect("no limit");
     set_process_memory_limit(Some(resting_bytes() + SHARED_HEADROOM));
