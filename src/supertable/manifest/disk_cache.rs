@@ -642,6 +642,15 @@ impl MetadataDiskCache {
             .collect())
     }
 
+    /// The file of the object cached under `hash`, for positional reads of pieces the caller
+    /// checks itself. `NotFound` as [`Self::read_range`].
+    pub(crate) fn open_object(&self, hash: &ContentHash) -> io::Result<File> {
+        let file = self.open_indexed(hash)?;
+        self.touch(hash);
+        self.n_hits.fetch_add(1, Ordering::AcqRel);
+        Ok(file)
+    }
+
     /// Read `len` bytes at `offset` of the object cached under `hash`.
     fn read_at(&self, hash: &ContentHash, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         let mut file = self.open_indexed(hash)?;

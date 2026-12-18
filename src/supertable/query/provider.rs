@@ -130,7 +130,7 @@ use uuid::Uuid;
 #[cfg(test)]
 use crate::supertable::{manifest::ColumnStats, query::provider::tests::FOLDED_FROM_COPIES};
 use crate::{
-    memory::stop::current as current_stop,
+    memory::stop::{Stopped, current as current_stop},
     storage::StorageProvider,
     superfile::{
         ReadError, SuperfileReader,
@@ -441,15 +441,40 @@ fn scan_footer_of(
             |indexed| {
                 #[cfg(test)]
                 derive_stops::derived(entry.superfile_id, stop.is_some());
+                // A stopped statement derives nothing, even where it would read no group.
+                if stop.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(Stopped.into());
+                }
+                let floats = float_columns(&indexed);
+                // Past the group line a cached section reads float bounds from their blocks alone,
+                // so no group is decoded and nothing is copied for the fold. A column whose runs are
+                // kept reads for free, so it goes through the hold with the rest.
+                let sliced = match &entry.scalar_stats {
+                    ScalarStats::Section { section, row, .. } => {
+                        section.float_bounds_of(*row, &floats)
+                    }
+                    _ => HashMap::new(),
+                };
+                let rest: Vec<FieldId> = floats
+                    .iter()
+                    .copied()
+                    .filter(|column| !sliced.contains_key(column))
+                    .collect();
+                let bounds = |column| match sliced.get(&column) {
+                    Some(sliced) => sliced.clone(),
+                    None => bounds(column),
+                };
+                if rest.is_empty() && !sliced.is_empty() {
+                    return Ok(without_nan_blind_bounds(indexed, bounds)?);
+                }
                 // Held for the derive, which reads every float column's bounds: past the group
                 // line no group is kept, and each read would decode the part's groups again.
-                let floats = float_columns(&indexed);
                 // Asked before the hold: under the group line it keeps the groups it reads, which
                 // then read as kept.
-                let to_copy = derived.and_then(|derived| derived.to_copy(entry, &floats));
+                let to_copy = derived.and_then(|derived| derived.to_copy(entry, &rest));
                 let _held = match &entry.scalar_stats {
                     ScalarStats::Section { section, .. } => {
-                        Some(section.hold_groups_for(&floats, stop)?)
+                        Some(section.hold_groups_for(&rest, stop)?)
                     }
                     _ => None,
                 };
@@ -8174,7 +8199,10 @@ pub(crate) mod tests {
     };
     use futures::StreamExt;
     use object_store::OBJECT_STORE_COALESCE_DEFAULT;
-    use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+    use parquet::{
+        arrow::arrow_reader::{RowSelection, RowSelector},
+        file::statistics::Statistics as ParquetStatistics,
+    };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use rayon::ThreadPoolBuilder;
     use tempfile::TempDir;
@@ -14737,6 +14765,11 @@ pub(crate) mod tests {
     /// and [`DERIVED_FLOAT_COLUMNS`] float columns, one of them null throughout the first part, its
     /// statistics counted against a roomy budget.
     fn derived_stats_table() -> DerivedStatsTable {
+        derived_stats_table_of(DERIVED_FLOAT_COLUMNS, DERIVED_ROWS_PER_COMMIT)
+    }
+
+    /// [`derived_stats_table`] with `floats` float columns and `rows` rows per commit.
+    fn derived_stats_table_of(floats: usize, rows: usize) -> DerivedStatsTable {
         let budget = HeapBudget::with_budget(Some(DERIVED_ROOMY_BUDGET_BYTES));
         budget.set_short_of_memory(false);
         let dir = TempDir::new().expect("tempdir");
@@ -14753,10 +14786,7 @@ pub(crate) mod tests {
         )
         .expect("metadata cache");
         let mut fields = vec![Field::new("k", DataType::Int64, false)];
-        fields.extend(
-            (0..DERIVED_FLOAT_COLUMNS)
-                .map(|c| Field::new(format!("f{c}"), DataType::Float64, true)),
-        );
+        fields.extend((0..floats).map(|c| Field::new(format!("f{c}"), DataType::Float64, true)));
         let schema = Arc::new(Schema::new(fields));
         let options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
             .expect("options")
@@ -14766,10 +14796,10 @@ pub(crate) mod tests {
             .with_target_superfiles_per_part(DERIVED_PART_FILES as u64);
         let table = Supertable::create(options).expect("create");
         for commit in 0..DERIVED_PART_FILES * DERIVED_PARTS {
-            let first = (commit * DERIVED_ROWS_PER_COMMIT) as i64;
-            let keys: Vec<i64> = (first..first + DERIVED_ROWS_PER_COMMIT as i64).collect();
+            let first = (commit * rows) as i64;
+            let keys: Vec<i64> = (first..first + rows as i64).collect();
             let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(keys.clone()))];
-            columns.extend((0..DERIVED_FLOAT_COLUMNS).map(|c| {
+            columns.extend((0..floats).map(|c| {
                 let null = c == DERIVED_NULL_COLUMN && commit < DERIVED_PART_FILES;
                 Arc::new(Float64Array::from(
                     keys.iter()
@@ -14892,6 +14922,105 @@ pub(crate) mod tests {
             walked_decodes > copied_decodes,
             "the walk decodes the float groups too"
         );
+    }
+
+    /// A table whose float groups read by slices: most columns carry a sketch.
+    const WIDE_DERIVED_FLOAT_COLUMNS: usize = 256;
+    /// The start of a derived-statistics table's float column names.
+    const FLOAT_COLUMN_PREFIX: &str = "f";
+    const WIDE_DERIVED_ROWS: usize = 64;
+
+    #[test]
+    fn past_the_line_a_cached_wide_part_derives_its_footers_from_bounds_alone() {
+        // Past both lines, learned groups' footer derives read bounds by slices: nothing
+        // decoded or copied, and the fold's statistics match a walk under the line.
+        let derived_table = derived_stats_table_of(WIDE_DERIVED_FLOAT_COLUMNS, WIDE_DERIVED_ROWS);
+        derived_table.budget.set_past_run_line(true);
+        let provider = provider_of(&derived_table.table);
+        let rt = query_runtime();
+        let loaded = rt
+            .block_on(provider.manifest().get_all_superfiles_loaded())
+            .expect("entries");
+        let sections = cached_sections(&loaded);
+        assert!(!sections.is_empty(), "parts read through the caches");
+        for section in &sections {
+            assert!(
+                section.learn_large_groups() > 0,
+                "a group learns its blocks"
+            );
+        }
+
+        // A stopped statement reaches the derive and derives nothing, reading no bounds.
+        let derived = provider
+            .derived_stats(provider.statistics_budget(), None)
+            .expect("a planning share");
+        let entry = Arc::clone(&loaded[0]);
+        derive_stops::watch([entry.superfile_id]);
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let ended = rt.block_on(stopping(Some(stop), async {
+            provider
+                .prepared_scan_file_with(Arc::clone(&entry), Some(Arc::clone(&derived)))
+                .await
+        }));
+        assert_eq!(derive_stops::of(&[entry.superfile_id]), (1, 0));
+        assert!(
+            matches!(ended, Err(DataFusionError::Execution(_))),
+            "a stopped statement derives nothing"
+        );
+        let sliced = || -> usize {
+            sections
+                .iter()
+                .map(|section| section.group_slice_bytes())
+                .sum()
+        };
+        assert_eq!(sliced(), 0, "nor reads any bounds");
+
+        let entries = prepare_recording(&provider, &rt, &derived);
+        assert!(derived.take().is_empty(), "nothing is copied");
+        assert_eq!(section_decodes(&sections), 0, "no group is decoded");
+        // The footers carry the bounds the same table's derive under the line gives.
+        let under_table = derived_stats_table_of(WIDE_DERIVED_FLOAT_COLUMNS, WIDE_DERIVED_ROWS);
+        let under = provider_of(&under_table.table);
+        let under_entries = rt
+            .block_on(under.manifest().get_all_superfiles_loaded())
+            .expect("entries");
+        assert_eq!(
+            footer_statistics(&provider, &rt, &entries),
+            footer_statistics(&under, &rt, &under_entries),
+            "the same footer bounds"
+        );
+
+        let walked = provider.statistics_for(&entries, &|_| true, None);
+        derived_table.budget.set_past_run_line(false);
+        let under_the_line = provider.statistics_for(&entries, &|_| true, None);
+        assert_eq!(walked, under_the_line, "the same statistics");
+    }
+
+    /// Each of `entries`' scan footers' float column statistics, file by file, as `provider`
+    /// prepared them: the bounds the derive rewrites. Other columns, such as the ids, differ
+    /// between two tables.
+    fn footer_statistics(
+        provider: &SupertableProvider,
+        rt: &runtime::Runtime,
+        entries: &[Arc<SuperfileEntry>],
+    ) -> Vec<Vec<Option<ParquetStatistics>>> {
+        entries
+            .iter()
+            .map(|entry| {
+                let prepared = rt
+                    .block_on(provider.prepared_scan_file(Arc::clone(entry)))
+                    .expect("prepared");
+                prepared
+                    .footer
+                    .row_groups()
+                    .iter()
+                    .flat_map(|group| group.columns())
+                    .filter(|chunk| chunk.column_descr().name().starts_with(FLOAT_COLUMN_PREFIX))
+                    .map(|chunk| chunk.statistics().cloned())
+                    .collect()
+            })
+            .collect()
     }
 
     /// Copies past the cap are not made, and the fold walks those files as with none.
