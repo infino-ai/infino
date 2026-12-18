@@ -707,8 +707,9 @@ fn try_rewrite_wanting(
     // the superfiles they don't answer for are scanned. So is an aggregate
     // under a filter that changes none of its outputs, the scan's own
     // filters included when each holds for every row. A scan whose filters
-    // the index answers keeps fewer rows than the statistics describe: it is
-    // left to the filtered shapes below, which count a flag the index answers.
+    // an index answers exactly keeps fewer rows than the statistics describe:
+    // it is left to the filtered shapes below, which count flag filters the
+    // scan applies itself ([`peel_flag_scan`]).
     if let Some((scan, whole, filter)) = whole_table_input(agg, &kinds)
         && let Some(provider) = provider_of(scan)
     {
@@ -728,7 +729,7 @@ fn try_rewrite_wanting(
     }
 
     // Input shape: Filter over TableScan (a pure-column Projection in
-    // between is looked through), or a scan that answers its flag filters
+    // between is looked through), or a scan that applies its flag filters
     // itself ([`peel_flag_scan`]).
     let (predicate, scan, provider) = match peel_input(agg.input.as_ref()) {
         Some((predicate, scan)) => (predicate, scan, provider_of(scan)),
@@ -2964,9 +2965,11 @@ fn peel_input(input: &LogicalPlan) -> Option<(Expr, &TableScan)> {
 }
 
 /// A table scan that applies its own filters, each a flag tested on its own
-/// ([`flag_shape`]), with nothing left above it: the scan answers them
-/// exactly from a flag index, so the planner leaves no `Filter`. They are
-/// still the filter the flag's statistics count, so their conjunction is
+/// ([`flag_shape`]), with nothing left above it: the shape a flag filter
+/// takes once the provider pushes it down exact, so the planner leaves no
+/// `Filter`. The provider pushes a flag filter down inexact today, so it
+/// keeps its `Filter` and comes through [`peel_input`] instead. The filters
+/// are still what the flag's statistics count, so their conjunction is
 /// returned beside the scan; a residual scan applies it again as a filter.
 /// `None` for a scan with no filters or with any other kind.
 fn peel_flag_scan(input: &LogicalPlan) -> Option<(Expr, &TableScan)> {
