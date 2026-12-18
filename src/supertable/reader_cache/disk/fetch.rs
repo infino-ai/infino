@@ -6464,6 +6464,9 @@ mod tests {
             let (_dir, store, budget) = landing_store(UNBOUNDED_HEAP);
             let uri = SuperfileUri::new_v4();
             put_superfile(&store, &uri, tiny_superfile_bytes()).await;
+            // The download waits until the scan has loaded what it loads, so it lands after: one
+            // landing mid-load shares the footer without the index, which a later scan loads again.
+            let downloads = hold_every_fill_slot(&store).await;
             let lazy = store.reader(&uri).await.expect("lazy cold");
             // A scan loads the page index into the lazy reader's footer; the landing shares that.
             let footer = match scanned {
@@ -6474,6 +6477,7 @@ mod tests {
                 false => lazy.parquet_metadata(),
             };
             let lazy = held.then_some(lazy);
+            drop(downloads);
             assert!(
                 poll_until_mmap_promoted(&store, &uri, PROMOTE_TIMEOUT).await,
                 "held {held}"
