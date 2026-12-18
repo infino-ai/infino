@@ -716,9 +716,11 @@ pub struct SupertableOptions {
     /// draining at 10M/1B on a fixed-memory box. Each batch appends one
     /// superfile per touched cell; compaction collapses them later.
     ///
-    /// `-1` = unbounded (all user superfiles in one merge: lowest cell
-    /// fragmentation, but O(corpus) RAM — the pre-batching behavior). `0` =
-    /// skip the drain entirely. Defaults to `vector.drain_batch_superfiles`
+    /// A batch also closes at the rows a share of the process's free memory
+    /// holds, so a few superfiles with many rows each are not loaded
+    /// together. `-1` = no superfile count (batches bound by memory alone;
+    /// one batch when no memory limit can be read). `0` = skip the drain
+    /// entirely. Defaults to `vector.drain_batch_superfiles`
     /// from config (64 when unset); [`Self::with_drain_batch_superfiles`]
     /// overrides per table. A drain resumed from a checkpoint keeps the
     /// batches that checkpoint recorded; this setting shapes the next fresh
@@ -1359,7 +1361,8 @@ impl SupertableOptions {
     }
 
     /// Override the hidden-index drain batch size (user superfiles per batch).
-    /// `-1` = unbounded single merge, `0` = skip the drain. See
+    /// `-1` = no superfile count (batches bound by memory alone), `0` = skip
+    /// the drain. See
     /// [`Self::drain_batch_superfiles`].
     pub fn with_drain_batch_superfiles(mut self, n: i64) -> Self {
         self.drain_batch_superfiles = n;

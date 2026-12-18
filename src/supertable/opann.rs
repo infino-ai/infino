@@ -1062,6 +1062,18 @@ const WIDTH_LAW_SCORE_CHUNK: usize = 1024;
 /// finishes early takes another chunk rather than waiting on the wave's
 /// slowest one.
 const WIDTH_LAW_SCORE_CHUNKS_PER_THREAD: usize = 2;
+
+/// Most rows of a spilled cell of `n_rows` rows that
+/// [`WidthLawCalibration::score_cell`] holds decoded at once on a pool of
+/// `threads` threads: one read wave.
+pub(crate) fn width_law_wave_rows(n_rows: usize, threads: usize) -> usize {
+    n_rows.min(
+        threads
+            .max(1)
+            .saturating_mul(WIDTH_LAW_SCORE_CHUNKS_PER_THREAD)
+            .saturating_mul(WIDTH_LAW_SCORE_CHUNK),
+    )
+}
 /// Length past which a query's exact top-k accumulator is compacted (dedup by
 /// stable id, truncate to [`WIDTH_LAW_MAX_K`]). Merging appends a cell's
 /// candidates and compacts only here, so a compaction always admits at least
@@ -1856,12 +1868,75 @@ fn add_elapsed(total: &mut Duration, start: Option<Instant>) {
     }
 }
 
-/// One chunk's share of [`WidthLawCalibration::score_cell`]: what
-/// [`ScoreSink`] would have accumulated for it alone.
+/// One thread's share of a read wave in [`WidthLawCalibration::score_cell`]:
+/// what [`ScoreSink`] accumulates for the chunks that thread scored, with
+/// the scratch it scores them in.
 struct ChunkScore {
     partial: Vec<Vec<(f32, u32, i128, f32)>>,
     hist_local: HashMap<usize, Vec<u64>>,
     profile: ScoreProfile,
+    scratch: Vec<f32>,
+}
+
+impl ChunkScore {
+    fn empty(n_queries: usize, dim: usize) -> Self {
+        Self {
+            partial: vec![Vec::new(); n_queries],
+            hist_local: HashMap::new(),
+            profile: ScoreProfile::default(),
+            scratch: vec![0f32; dim],
+        }
+    }
+
+    /// Score `rows` of `cell` into this accumulator, as the single pass does
+    /// chunk after chunk. The drain never calibrates the router fanout (no
+    /// `FanoutScoreCtx`), so the prefix partials stay empty.
+    fn score(
+        &mut self,
+        calibration: &WidthLawCalibration,
+        frozen: &WidthLawQueries,
+        cell: u32,
+        rows: &[MaterializedIvfRow],
+        members: &[usize],
+    ) {
+        let mut prefix_partial: Vec<Vec<PrefixCand>> = Vec::new();
+        let mut sink = ScoreSink {
+            partial: &mut self.partial,
+            hist_local: &mut self.hist_local,
+            prefix_partial: &mut prefix_partial,
+            profile: &mut self.profile,
+        };
+        calibration.score_slice(
+            frozen,
+            cell,
+            rows,
+            members,
+            &mut self.scratch,
+            &mut sink,
+            None,
+        );
+    }
+
+    /// Add `other`'s candidates, counts and time into this accumulator.
+    fn absorb(&mut self, other: Self) {
+        fold_candidates(&mut self.partial, other.partial);
+        for (qi, delta) in other.hist_local {
+            add_counts(self.hist_local.entry(qi).or_default(), delta);
+        }
+        self.profile.estimate += other.profile.estimate;
+        self.profile.exact += other.profile.exact;
+        self.profile.trim += other.profile.trim;
+    }
+}
+
+/// Fold per-query candidates `from` into `into`, keeping each query's best
+/// [`WIDTH_LAW_MAX_K`] by the total order a single pass keeps them in, so the
+/// result does not depend on how the rows were split up.
+fn fold_candidates(into: &mut [Vec<(f32, u32, i128, f32)>], from: Vec<Vec<(f32, u32, i128, f32)>>) {
+    for (acc, cand) in into.iter_mut().zip(from) {
+        acc.extend(cand);
+        truncate_ascending(acc, WIDTH_LAW_MAX_K);
+    }
 }
 
 /// Add histogram `delta` into `slot`, bin by bin; an empty `slot` (a query no
@@ -2053,11 +2128,13 @@ impl WidthLawCalibration {
     /// (the drain's pool, from its fan-out workers). Every row costs one
     /// exact distance per frozen query, so a cell of millions of rows scored
     /// on one thread held the drain on one core while the rest of its pool
-    /// sat idle. Each chunk is scored into its own accumulators and folded
-    /// into the cell's in read order; the fold keeps each query's best
-    /// [`WIDTH_LAW_MAX_K`] candidates by the same total order a single pass
-    /// keeps, and adds histogram counts, so the result is the one a single
-    /// pass produces.
+    /// sat idle. Each thread scores the chunks it takes into accumulators of
+    /// its own, and those are combined (see [`fold_candidates`]): each
+    /// query's best [`WIDTH_LAW_MAX_K`] candidates by the same total order a
+    /// single pass keeps, with histogram counts added, so the result is the
+    /// one a single pass produces. A wave holds its decoded chunks
+    /// ([`width_law_wave_rows`]) and one accumulator per thread; the
+    /// drain's cell build cost counts the chunks.
     pub(crate) fn score_cell(
         &self,
         cell: u32,
@@ -2095,55 +2172,46 @@ impl WidthLawCalibration {
                 chunks.push(chunk);
             }
             add_elapsed(&mut profile.read, read_t0);
-            let scored: Vec<ChunkScore> = chunks
+            // Each thread scores the chunks it takes into one accumulator of
+            // its own, and the threads' accumulators are combined pairwise:
+            // the wave holds one accumulator per thread, not one per chunk.
+            let wave_score = chunks
                 .par_iter()
-                .map(|chunk| self.score_chunk(frozen, cell, chunk, &members, n_queries))
-                .collect();
-            for chunk in scored {
-                for (acc, cand) in partial.iter_mut().zip(chunk.partial) {
-                    acc.extend(cand);
-                    truncate_ascending(acc, WIDTH_LAW_MAX_K);
-                }
-                for (qi, delta) in chunk.hist_local {
-                    add_counts(hist_local.entry(qi).or_default(), delta);
-                }
-                profile.estimate += chunk.profile.estimate;
-                profile.exact += chunk.profile.exact;
-                profile.trim += chunk.profile.trim;
+                .fold(
+                    || ChunkScore::empty(n_queries, self.dim),
+                    |mut score, chunk| {
+                        score.score(self, frozen, cell, chunk, &members);
+                        score
+                    },
+                )
+                .reduce(
+                    || ChunkScore::empty(n_queries, self.dim),
+                    |mut left, right| {
+                        left.absorb(right);
+                        left
+                    },
+                );
+            drop(chunks);
+            let fold_t0 = profile_clock();
+            let ChunkScore {
+                partial: wave_partial,
+                hist_local: wave_hist,
+                profile: wave_profile,
+                ..
+            } = wave_score;
+            fold_candidates(&mut partial, wave_partial);
+            for (qi, delta) in wave_hist {
+                add_counts(hist_local.entry(qi).or_default(), delta);
             }
+            profile.estimate += wave_profile.estimate;
+            profile.exact += wave_profile.exact;
+            profile.trim += wave_profile.trim;
+            add_elapsed(&mut profile.trim, fold_t0);
         }
         let merge_t0 = profile_clock();
         self.merge_partial(partial, hist_local, None);
         add_elapsed(&mut profile.merge, merge_t0);
         Ok(profile)
-    }
-
-    /// One chunk of a spilled cell scored into accumulators of its own, for
-    /// [`Self::score_cell`] to fold. The drain never calibrates the router
-    /// fanout (no `FanoutScoreCtx`), so the prefix partials stay empty.
-    fn score_chunk(
-        &self,
-        frozen: &WidthLawQueries,
-        cell: u32,
-        rows: &[MaterializedIvfRow],
-        members: &[usize],
-        n_queries: usize,
-    ) -> ChunkScore {
-        let mut score = ChunkScore {
-            partial: vec![Vec::new(); n_queries],
-            hist_local: HashMap::new(),
-            profile: ScoreProfile::default(),
-        };
-        let mut prefix_partial: Vec<Vec<PrefixCand>> = Vec::new();
-        let mut scratch = vec![0f32; self.dim];
-        let mut sink = ScoreSink {
-            partial: &mut score.partial,
-            hist_local: &mut score.hist_local,
-            prefix_partial: &mut prefix_partial,
-            profile: &mut score.profile,
-        };
-        self.score_slice(frozen, cell, rows, members, &mut scratch, &mut sink, None);
-        score
     }
 
     /// [`Self::score_cell`] for already-materialized rows: an exhaustive fp32

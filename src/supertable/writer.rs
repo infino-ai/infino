@@ -164,13 +164,13 @@ use crate::{
             distance::{Metric, distance},
             hnsw::PayloadKind,
             ivf_merge::{
-                MergedIvfSubsection, fine_run_target_n_cent, merge_fragment_subsections,
-                route_clusters_into_cells,
+                MergedIvfSubsection, effective_fine_n_cent, fine_run_target_n_cent,
+                merge_fragment_subsections, route_clusters_into_cells,
             },
             kmeans::kmeans_with_assignments,
             layout::VectorLayout,
             quant::BitQuantizer,
-            reader::{VectorColumnConfig, VectorReader},
+            reader::{CellSlotShared, VectorColumnConfig, VectorReader},
             rerank_codec::RerankCodec,
             rotation::RandomRotation,
             spill::{
@@ -262,6 +262,28 @@ const DRAIN_ID_BATCH_ROWS: usize = 64 * 1024;
 
 /// One mebibyte; converts `superfile_buffer_split_mb` into bytes.
 const MIB: usize = 1 << 20;
+
+/// Heap allocations one decoded hidden-index row ([`MaterializedIvfRow`])
+/// owns: its 1-bit code, its rerank codes and its residuals. The quantizer
+/// scale and offset it points at are shared by every row of a cluster.
+const MATERIALIZED_ROW_HEAP_ALLOCATIONS: usize = 3;
+
+/// Bytes the allocator adds to each small heap allocation, for its
+/// bookkeeping and the rounding up to its size class.
+const HEAP_ALLOCATION_OVERHEAD_BYTES: usize = 16;
+
+/// Control bytes a hash set keeps per slot beside the slot's value.
+const HASH_SET_CONTROL_BYTES: usize = 1;
+
+/// Slots a hash set sized for its entries holds per entry, about, at worst:
+/// its table is a power of two kept under 7/8 full, so it can hold nearly
+/// twice the slots it needs.
+const HASH_SET_WORST_SLOTS_PER_ENTRY: usize = 2;
+
+/// Share of the connection budget, in percent, probe-law recalibration may
+/// hold. The pass is maintenance; the rest stays for the queries running
+/// beside it.
+pub(in crate::supertable) const RECALIBRATION_BUDGET_SHARE_PERCENT: usize = 50;
 
 /// Packed-shard count for the update append phase: every cell an update's
 /// replacement rows land in packs into ONE superfile, so the WAL's single
@@ -7758,7 +7780,12 @@ fn oversized_recorded_batch(
     Ok(batches
         .iter()
         .filter(|(versions, _)| versions.len() > 1)
-        .map(|(_, sources)| sources.iter().map(|source| source.n_docs).sum::<u64>())
+        .map(|(_, sources)| {
+            sources
+                .iter()
+                .map(|source| limit.source_rows(source))
+                .sum::<u64>()
+        })
         .find(|&rows| rows > limit.rows))
 }
 
@@ -7782,6 +7809,24 @@ async fn recorded_drain_starts_over(
     checkpoint: &DrainRemoteCheckpoint,
     recorded: &[Arc<SuperfileEntry>],
 ) -> Result<bool, BuildError> {
+    recorded_drain_starts_over_within(
+        options,
+        column,
+        checkpoint,
+        recorded,
+        drain_batch_limit(options, column),
+    )
+    .await
+}
+
+/// [`recorded_drain_starts_over`] against the batch limit `batch_limit`.
+async fn recorded_drain_starts_over_within(
+    options: &SupertableOptions,
+    column: &str,
+    checkpoint: &DrainRemoteCheckpoint,
+    recorded: &[Arc<SuperfileEntry>],
+    batch_limit: DrainBatchLimit,
+) -> Result<bool, BuildError> {
     if !checkpoint.completed_shards.is_empty() {
         return Ok(false);
     }
@@ -7792,11 +7837,8 @@ async fn recorded_drain_starts_over(
             .is_some_and(|local| local.batches_done > 0);
     }
     if !spilled
-        && let Some(batch_rows) = oversized_recorded_batch(
-            drain_batch_limit(options, column),
-            &checkpoint.batch_layout,
-            recorded,
-        )?
+        && let Some(batch_rows) =
+            oversized_recorded_batch(batch_limit, &checkpoint.batch_layout, recorded)?
     {
         info!(
             batch_rows,
@@ -7852,6 +7894,11 @@ struct DrainBatchLimit {
     /// Rows per batch the drain's memory budget holds (see
     /// [`drain_batch_limit`]). Unbounded where no memory limit can be read.
     rows: u64,
+    /// The budget's bytes per row, when the batch's superfiles are opened
+    /// whole on the heap (no disk cache maps them and they are not on this
+    /// host's disk): each then also costs its file's bytes, as rows at this
+    /// price. `None` when they are mapped from disk.
+    heap_reader_row_bytes: Option<u64>,
 }
 
 impl DrainBatchLimit {
@@ -7861,54 +7908,110 @@ impl DrainBatchLimit {
         Self {
             superfiles,
             rows: u64::MAX,
+            heap_reader_row_bytes: None,
         }
+    }
+
+    /// What `source` costs a batch, in rows: its rows, plus its file's bytes
+    /// as rows when the batch holds it whole on the heap. A file whose size
+    /// the manifest does not record costs its rows alone.
+    fn source_rows(&self, source: &SuperfileEntry) -> u64 {
+        let reader = self.heap_reader_row_bytes.map_or(0, |row_bytes| {
+            source
+                .subsection_offsets
+                .as_ref()
+                .map_or(0, |offsets| offsets.total_size.div_ceil(row_bytes.max(1)))
+        });
+        source.n_docs.saturating_add(reader)
     }
 }
 
 /// The batch limit for a drain of `column` starting now: the configured
 /// superfile count, and the rows that fit [`drain_memory_budget`] at
-/// [`drain_row_memory_bytes`] each.
+/// [`drain_row_memory_bytes`] each (see [`drain_batch_limit_within`]).
 fn drain_batch_limit(options: &SupertableOptions, column: &str) -> DrainBatchLimit {
+    drain_batch_limit_within(options, column, drain_memory_budget())
+}
+
+/// [`drain_batch_limit`] for a drain memory `budget` (`None` when no memory
+/// limit can be read, which leaves the rows unbounded).
+fn drain_batch_limit_within(
+    options: &SupertableOptions,
+    column: &str,
+    budget: Option<u64>,
+) -> DrainBatchLimit {
     let configured = drain_batch_superfiles(options);
     let superfiles = if configured < 0 {
         usize::MAX
     } else {
         (configured as usize).max(1)
     };
-    let rows = match (
-        drain_memory_budget(),
-        drain_row_memory_bytes(options, column),
-    ) {
+    let row_bytes = drain_row_memory_bytes(options, column);
+    let rows = match (budget, row_bytes) {
         (Some(budget), Some(row_bytes)) => (budget / row_bytes.max(1)).max(1),
         _ => u64::MAX,
     };
-    DrainBatchLimit { superfiles, rows }
+    // A batch opens its superfiles whole (see `open_whole_superfile`): mapped
+    // from this host's disk or through the disk cache, else read onto the
+    // heap. The storage provider decides which for every file alike.
+    let readers_on_heap = options.disk_cache.is_none()
+        && options
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.local_path("").is_none());
+    DrainBatchLimit {
+        superfiles,
+        rows,
+        heap_reader_row_bytes: row_bytes.filter(|_| readers_on_heap && budget.is_some()),
+    }
+}
+
+/// Heap bytes one decoded hidden-index row ([`MaterializedIvfRow`]) of
+/// dimension `dim` holds: the row's own struct, its 1-bit code and rerank
+/// payload, and the allocator's overhead on each of its heap allocations.
+/// The one price every pass that decodes rows (the drain's batches,
+/// probe-law recalibration) charges per row.
+pub(in crate::supertable) fn materialized_row_bytes(dim: usize, rerank_codec: RerankCodec) -> u64 {
+    (mem::size_of::<MaterializedIvfRow>()
+        + dim.div_ceil(u8::BITS as usize)
+        + rerank_codec.per_vector_bytes(dim)
+        + MATERIALIZED_ROW_HEAP_ALLOCATIONS * HEAP_ALLOCATION_OVERHEAD_BYTES) as u64
 }
 
 /// Memory one materialized row of `column` holds while its batch is in
-/// flight: the row itself with its 1-bit code and rerank payload, its stable
-/// id in its superfile's id list and in the batch's dedupe set, and its entry
-/// in the batch's list of distinct rows. `None` for a column the table does
-/// not index.
+/// flight, at the batch's peak:
+///
+/// - the row itself ([`materialized_row_bytes`]), and its struct a second
+///   time while the per-superfile row lists are flattened into one;
+/// - its stable id in its superfile's id list, and in the batch's dedupe
+///   set at the set's worst load;
+/// - its entry in the batch's list of distinct rows, and its cell
+///   assignment.
+///
+/// `None` for a column the table does not index.
 fn drain_row_memory_bytes(options: &SupertableOptions, column: &str) -> Option<u64> {
     let vc = options
         .vector_columns
         .iter()
         .find(|vc| vc.column == column)?;
-    let payload = vc.dim.div_ceil(u8::BITS as usize) + vc.rerank_codec.per_vector_bytes(vc.dim);
+    let flatten_copy = mem::size_of::<MaterializedIvfRow>();
     let id_list = mem::size_of::<i128>();
-    let dedupe_set = mem::size_of::<i128>();
+    let dedupe_set =
+        (mem::size_of::<i128>() + HASH_SET_CONTROL_BYTES) * HASH_SET_WORST_SLOTS_PER_ENTRY;
     let distinct_list = mem::size_of::<&MaterializedIvfRow>();
+    let assignment = mem::size_of::<opann::BoundaryAssignment>();
     Some(
-        (mem::size_of::<MaterializedIvfRow>() + payload + id_list + dedupe_set + distinct_list)
-            as u64,
+        materialized_row_bytes(vc.dim, vc.rerank_codec)
+            + (flatten_copy + id_list + dedupe_set + distinct_list + assignment) as u64,
     )
 }
 
 /// Cuts `sources` into drain batches, oldest commit first, each within
-/// `limit`. Whole commit versions only (a version split across batches would
-/// be marked drained by the first), so a version that alone exceeds the limit
-/// is a batch of its own.
+/// `limit`. Whole commit versions only: the epoch's recorded layout names
+/// each batch by its versions, not its superfiles (see
+/// [`drain_batches_from_layout`]), so a version cannot be shared between two
+/// batches. A version that alone exceeds the limit is a batch of its own,
+/// held in memory whole, with a warning.
 fn make_drain_batches(
     sources: Vec<Arc<SuperfileEntry>>,
     limit: DrainBatchLimit,
@@ -7925,7 +8028,20 @@ fn make_drain_batches(
     let mut superfiles = Vec::new();
     let mut rows = 0u64;
     for (version, mut version_superfiles) in by_version {
-        let version_rows: u64 = version_superfiles.iter().map(|s| s.n_docs).sum();
+        let version_rows: u64 = version_superfiles
+            .iter()
+            .map(|source| limit.source_rows(source))
+            .sum();
+        if version_rows > limit.rows {
+            warn!(
+                version,
+                rows = version_rows,
+                limit_rows = limit.rows,
+                superfiles = version_superfiles.len(),
+                "[supertable drain] one commit holds more rows than a drain batch may; it drains \
+                 as one batch over the limit, since a batch cannot split a commit"
+            );
+        }
         if !superfiles.is_empty()
             && (superfiles.len().saturating_add(version_superfiles.len()) > limit.superfiles
                 || rows.saturating_add(version_rows) > limit.rows)
@@ -9451,6 +9567,9 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         // the page cache keeps charged to this process, so a pool's worth of
         // large cells can pass the process's memory limit and stall every
         // thread reclaiming pages.
+        // A cell calibrated before it builds holds its calibration's read
+        // wave first, on threads of the same pool.
+        let calibration_threads = width_law_ref.map(|_| drain_pool.current_num_threads());
         let built_cells: Vec<(usize, u32, SpilledPackedCell)> = match drain_memory_budget() {
             Some(budget) => {
                 info!(
@@ -9462,7 +9581,9 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                     drain_pool,
                     &cell_tasks,
                     budget,
-                    |&(_, _, source)| drain_cell_build_bytes(source, &vector_config),
+                    |&(_, _, source)| {
+                        drain_cell_build_bytes(source, &vector_config, calibration_threads)
+                    },
                     build_one,
                 )?
             }
@@ -10686,8 +10807,15 @@ fn drain_memory_budget() -> Option<u64> {
 }
 
 /// The most memory building `source` holds at once (see
-/// [`cell_build_peak_bytes`]); a cell already packed costs nothing.
-fn drain_cell_build_bytes(source: &DrainCellSource, vector_config: &VectorConfig) -> u64 {
+/// [`cell_build_peak_bytes`]); a cell already packed costs nothing. A cell
+/// the width law is calibrated on (`calibration_threads` is the scoring
+/// pool's width) first holds a read wave of decoded rows
+/// ([`opann::width_law_wave_rows`]), so it costs the larger of the two.
+fn drain_cell_build_bytes(
+    source: &DrainCellSource,
+    vector_config: &VectorConfig,
+    calibration_threads: Option<usize>,
+) -> u64 {
     match source {
         DrainCellSource::Packed(_) => 0,
         DrainCellSource::Rows(spill) => {
@@ -10698,7 +10826,12 @@ fn drain_cell_build_bytes(source: &DrainCellSource, vector_config: &VectorConfig
                 cell_config.dim.div_ceil(u8::BITS as usize),
                 spill.rerank_codec(),
             );
-            cell_build_peak_bytes(cell_config.dim, n_cent, rows, row_bytes)
+            let build = cell_build_peak_bytes(cell_config.dim, n_cent, rows, row_bytes);
+            let calibration = calibration_threads.map_or(0, |threads| {
+                (opann::width_law_wave_rows(rows, threads) as u64)
+                    .saturating_mul(materialized_row_bytes(spill.dim(), spill.rerank_codec()))
+            });
+            build.max(calibration)
         }
     }
 }
@@ -11569,11 +11702,13 @@ fn estimate_split_resident_bytes(physical_rows: u64, dim: u32) -> u64 {
 }
 
 /// Report a cell the split pass leaves over cap because the connection
-/// budget refused even its lone split. The split is not run unreserved: its
-/// resident estimate can be many times the process memory (a cell of
-/// millions of rows), and running it anyway is how the process gets killed.
-/// The cell stays whole and queries still read it; the next optimize tries
-/// again, against whatever budget is free then.
+/// budget refused even the window of its streamed split
+/// ([`streamed_split_resident_bytes`]). The split is not run unreserved: a
+/// whole-cell split's resident estimate can be many times the process memory
+/// (a cell of millions of rows), and running it anyway is how the process
+/// gets killed. The cell stays whole and queries still read it; it is
+/// deferred (no verdict recorded), so the next optimize tries again, against
+/// whatever budget is free then.
 fn refuse_unreserved_split(cell: u32, physical_rows: u64, dim: u32) {
     warn!(
         cell,
@@ -11730,14 +11865,30 @@ struct BuiltCellSplit {
 pub(in crate::supertable) struct SplitBatchOutcome {
     pub(in crate::supertable) per_cell: Vec<(u32, Option<Vec<(u32, u64)>>)>,
     pub(in crate::supertable) new_entries_by_cell: Vec<(u32, Arc<SuperfileEntry>)>,
+    /// Cells left whole without being decided this pass (the memory budget
+    /// refused their split, or it needed what the streamed split does not
+    /// read): a `per_cell` no-op that must not be recorded as checked, so
+    /// the next optimize tries again.
+    pub(in crate::supertable) deferred: Vec<u32>,
 }
 
 impl SplitBatchOutcome {
     /// Every cell a defensive no-op — nothing planned, nothing committed.
     fn no_op_cells(cells: Vec<u32>) -> Self {
+        Self::left_whole(cells, Vec::new())
+    }
+
+    /// Nothing committed: `checked` cells left whole, and `deferred` ones
+    /// left whole undecided.
+    fn left_whole(checked: Vec<u32>, deferred: Vec<u32>) -> Self {
         Self {
-            per_cell: cells.into_iter().map(|cell| (cell, None)).collect(),
+            per_cell: checked
+                .into_iter()
+                .chain(deferred.iter().copied())
+                .map(|cell| (cell, None))
+                .collect(),
             new_entries_by_cell: Vec::new(),
+            deferred,
         }
     }
 }
@@ -12071,13 +12222,23 @@ fn fold_repacked_split(
 
 /// Rows of a cell the streamed split ([`stream_split_cell`]) decodes at a
 /// time.
+#[cfg(not(test))]
 const STREAMED_SPLIT_CHUNK_ROWS: usize = 65_536;
+/// [`STREAMED_SPLIT_CHUNK_ROWS`] under test: a few rows, so a cell of a few
+/// dozen rows is read in several pieces.
+#[cfg(test)]
+const STREAMED_SPLIT_CHUNK_ROWS: usize = 5;
 
 /// Most rows the streamed split plans a cell's children from: a uniform
 /// sample of the cell's live rows, as many as the k-way planner trains on
 /// at the largest child count the self-tune reaches for a cell of tens of
 /// millions of rows.
+#[cfg(not(test))]
 const STREAMED_SPLIT_SAMPLE_ROWS: usize = 262_144;
+/// [`STREAMED_SPLIT_SAMPLE_ROWS`] under test: fewer rows than a test cell
+/// holds, so the sample replaces rows as a large cell's would.
+#[cfg(test)]
+const STREAMED_SPLIT_SAMPLE_ROWS: usize = 12;
 
 /// Mixed with the cell id to seed the streamed split's row sample, so a
 /// cell samples the same rows each time its parents are the same.
@@ -12093,11 +12254,36 @@ fn streamed_split_max_children(rows: u64) -> u64 {
 
 /// Resident bytes the streamed split of a cell of `rows` rows holds at
 /// most: its sample and one decoded piece at the split's per-row estimate,
-/// and each child's open spill (two files, each behind a 1 MiB buffer).
-fn streamed_split_resident_bytes(rows: u64, dim: u32) -> u64 {
+/// each child's open spill (two files, each behind a 1 MiB buffer), and the
+/// bytes one parent's pieces share (see `CellSlotShared`): the stable id of
+/// every row, and a scale and offset vector per fine cluster.
+fn streamed_split_resident_bytes(rows: u64, dim: u32, rerank_codec: RerankCodec) -> u64 {
     let held = (STREAMED_SPLIT_SAMPLE_ROWS + STREAMED_SPLIT_CHUNK_ROWS) as u64;
+    let fine_clusters = effective_fine_n_cent(
+        dim as usize,
+        rerank_codec,
+        usize::try_from(rows).unwrap_or(usize::MAX),
+    ) as u64;
+    let shared = rows.saturating_mul(STABLE_ID_BYTES as u64).saturating_add(
+        fine_clusters
+            .saturating_mul(u64::from(dim))
+            .saturating_mul(2 * mem::size_of::<f32>() as u64),
+    );
     estimate_split_resident_bytes(held, dim)
         .saturating_add(streamed_split_max_children(rows).saturating_mul(2 * MIB as u64))
+        .saturating_add(shared)
+}
+
+/// Most rows one child of a streamed split takes: the cell's live rows over
+/// `start_k`, the cap-derived child count the planner starts from, as the
+/// whole-cell split's capacitated assignment caps its children
+/// (`opann::plan_sq8_split_kway`). The planner may raise the child count
+/// above `start_k` for route fidelity; those extra children are there so rows
+/// can stay on their nearest centroid, so they must add room, not shrink
+/// every child's share. Each child stays within the split cap, since
+/// `start_k` is at least the live rows over the cap.
+fn streamed_split_room(live: u64, start_k: usize) -> u64 {
+    live.div_ceil(u64::try_from(start_k.max(1)).unwrap_or(u64::MAX))
 }
 
 /// The next value of a splitmix64 sequence in `state`.
@@ -12129,77 +12315,135 @@ fn packed_cell_slot(vec_reader: &VectorReader, cell: u32) -> Option<(usize, u32,
     None
 }
 
+/// One parent of a streamed split ([`stream_split_cell`]): its reader, its
+/// tombstones, and where its rows of the cell are ([`packed_cell_slot`]).
+struct StreamedParent {
+    reader: Arc<SuperfileReader>,
+    tombstones: Option<Arc<roaring::RoaringBitmap>>,
+    /// The cell's column slot, the file-local doc id of its first row, and
+    /// its row count.
+    slot: (usize, u32, usize),
+}
+
+impl StreamedParent {
+    /// Live rows of the cell in this parent: its rows less the tombstoned
+    /// ones, counted from the bitmap without decoding a row.
+    fn live_rows(&self) -> u64 {
+        let (_, base, n_docs) = self.slot;
+        let rows = n_docs as u64;
+        let dead = self.tombstones.as_ref().map_or(0, |bitmap| {
+            bitmap.range_cardinality(base..base.saturating_add(n_docs as u32))
+        });
+        rows.saturating_sub(dead)
+    }
+}
+
 /// The live rows `cell` holds in each of `parents`, at most
 /// [`STREAMED_SPLIT_CHUNK_ROWS`] decoded at a time, in a fixed order: the
-/// parents in the order given, each one's rows in stored order. Each piece
-/// fetches only its own bytes. A parent that is not a packed multi-cell
-/// superfile is an error: every superfile a cell split reads is one.
+/// parents in the order given, each one's rows in stored order. A parent's
+/// shared bytes (its quantizer, cluster index and stable ids) are fetched
+/// once when the pass reaches it; each piece then fetches only its own
+/// rows' bytes, and is decoded on the maintenance pool.
 struct CellChunks<'a> {
-    parents: &'a [(Arc<SuperfileReader>, Option<Arc<roaring::RoaringBitmap>>)],
-    cell: u32,
-    /// The parent being read, and where its rows of the cell are.
+    parents: &'a [StreamedParent],
+    pool: &'static ThreadPool,
+    /// The parent being read, and its shared bytes once fetched.
     at: usize,
-    slot: Option<(usize, u32, usize)>,
+    shared: Option<Arc<CellSlotShared>>,
     /// The next row of the slot to read.
     next_row: usize,
 }
 
 impl<'a> CellChunks<'a> {
-    fn new(
-        parents: &'a [(Arc<SuperfileReader>, Option<Arc<roaring::RoaringBitmap>>)],
-        cell: u32,
-    ) -> Self {
+    fn new(parents: &'a [StreamedParent], pool: &'static ThreadPool) -> Self {
         Self {
             parents,
-            cell,
+            pool,
             at: 0,
-            slot: None,
+            shared: None,
             next_row: 0,
         }
     }
 
     async fn next(&mut self) -> Result<Option<Vec<MaterializedIvfRow>>, BuildError> {
         loop {
-            let Some((reader, tombstones)) = self.parents.get(self.at) else {
+            let Some(parent) = self.parents.get(self.at) else {
                 return Ok(None);
             };
-            let vec_reader = reader.vec().ok_or_else(|| {
-                BuildError::Store("streamed cell split: parent has no vector index".into())
-            })?;
-            if !vec_reader.is_multi_cell() {
-                return Err(BuildError::Store(
-                    "streamed cell split: parent is not a packed multi-cell superfile".into(),
-                ));
-            }
-            let slot = match self.slot {
-                Some(slot) => slot,
-                None => match packed_cell_slot(vec_reader, self.cell) {
-                    Some(slot) => {
-                        self.slot = Some(slot);
-                        slot
-                    }
-                    None => {
-                        self.at += 1;
-                        continue;
-                    }
-                },
-            };
-            let (column, base, n_docs) = slot;
+            let (column, base, n_docs) = parent.slot;
             if self.next_row >= n_docs {
                 self.at += 1;
-                self.slot = None;
+                self.shared = None;
                 self.next_row = 0;
                 continue;
             }
+            let vec_reader = parent.reader.vec().ok_or_else(|| {
+                BuildError::Store("streamed cell split: parent has no vector index".into())
+            })?;
+            let shared = match &self.shared {
+                Some(shared) => Arc::clone(shared),
+                None => {
+                    let shared = Arc::new(vec_reader.cell_slot_shared_async(column).await?);
+                    self.shared = Some(Arc::clone(&shared));
+                    shared
+                }
+            };
             let end = (self.next_row + STREAMED_SPLIT_CHUNK_ROWS).min(n_docs);
-            let mut rows = vec_reader
-                .materialized_cell_rows_range_async_at(column, self.next_row..end)
+            let rows = self.next_row..end;
+            let piece = vec_reader
+                .cell_piece_bytes_async(column, &shared, rows.clone())
                 .await?;
             self.next_row = end;
-            if let Some(bitmap) = tombstones {
-                rows.retain(|row| !bitmap.contains(base + row.local_doc_id));
+            let reader = Arc::clone(&parent.reader);
+            let tombstones = parent.tombstones.clone();
+            let decoded = run_on_pool(Some(self.pool), "streamed cell split decode", move || {
+                let vec_reader = reader.vec().ok_or_else(|| {
+                    BuildError::Store("streamed cell split: parent has no vector index".into())
+                })?;
+                let mut rows = vec_reader.decode_cell_piece(column, &shared, piece, rows)?;
+                if let Some(bitmap) = tombstones {
+                    rows.retain(|row| !bitmap.contains(base + row.local_doc_id));
+                }
+                Ok::<_, BuildError>(rows)
+            })
+            .await
+            .map_err(|e| BuildError::Store(e.to_string()))??;
+            return Ok(Some(decoded));
+        }
+    }
+}
+
+/// A seeded uniform sample of at most [`STREAMED_SPLIT_SAMPLE_ROWS`] of the
+/// rows offered to it (reservoir sampling), and how many were offered.
+struct StreamedSample {
+    rows: Vec<MaterializedIvfRow>,
+    seen: u64,
+    state: u64,
+}
+
+impl StreamedSample {
+    fn new(cell: u32) -> Self {
+        Self {
+            rows: Vec::new(),
+            seen: 0,
+            state: STREAMED_SPLIT_SAMPLE_SEED ^ u64::from(cell),
+        }
+    }
+
+    fn offer(&mut self, rows: Vec<MaterializedIvfRow>) {
+        for row in rows {
+            if self.rows.len() < STREAMED_SPLIT_SAMPLE_ROWS {
+                self.rows.push(row);
+            } else {
+                let at = splitmix64(&mut self.state) % (self.seen + 1);
+                if let Some(slot) = usize::try_from(at)
+                    .ok()
+                    .and_then(|at| self.rows.get_mut(at))
+                {
+                    *slot = row;
+                }
             }
-            return Ok(Some(rows));
+            self.seen += 1;
         }
     }
 }
@@ -12212,7 +12456,7 @@ struct StreamedRoute {
     metric: Metric,
     centroids: Vec<f32>,
     child_ids: Vec<u32>,
-    /// Most rows one child takes: its share of the cell's live rows.
+    /// Most rows one child takes (see [`streamed_split_room`]).
     room: u64,
     counts: Vec<u64>,
     spills: HashMap<u32, MaterializedRowSpillWriter>,
@@ -12264,6 +12508,20 @@ struct StreamedSplit {
     clusters: ClusterCentroids,
 }
 
+/// What [`stream_split_cell`] did with a cell.
+enum StreamedSplitOutcome {
+    /// Split into children.
+    Split(Box<StreamedSplit>),
+    /// Checked and left whole: too few live rows, or a plan without two
+    /// children. A verdict may be recorded for it.
+    LeftWhole,
+    /// Not decided this pass, so no verdict is recorded and the next optimize
+    /// tries again: the whole-cell decision needs every row (the modality
+    /// trigger on a cell under the cap), or a parent is not a packed
+    /// multi-cell superfile.
+    Deferred,
+}
+
 /// Split one over-cap `cell` without holding its rows, for a cell whose
 /// whole-cell split the memory budget refuses. Two passes over its parents
 /// ([`CellChunks`]), each decoding [`STREAMED_SPLIT_CHUNK_ROWS`] rows at a
@@ -12274,14 +12532,17 @@ struct StreamedSplit {
 ///    children's centroids from it, starting at the cap-derived count for
 ///    the cell's live rows. The ids fold onto `clusters`.
 /// 2. **Route** — each row goes to its nearest child with room, each child
-///    holding at most its share of the live rows (the planner's
-///    capacitated assignment, filled in read order), and is spilled to that
-///    child's file on `scratch`.
+///    holding at most [`streamed_split_room`] rows (the whole split's cap,
+///    filled in read order), and is spilled to that child's file on
+///    `scratch`. Only a natural group larger than that cap bumps rows off
+///    their nearest child; which of its rows bump follows read order, where
+///    the whole split bumps the rows with the smallest margin.
 ///
 /// Each child is then packed from its spill, as the repack packs one.
-/// `Ok(None)` (warned, with why) leaves the cell whole: too few live rows to
-/// split (under the cap with the modality trigger on, the whole-cell
-/// decision reads every row), or a plan without two children.
+/// Before reading a row, the cell's live rows are counted from its parents'
+/// slots and tombstones: a cell the whole split would not split for its
+/// count, or one with a parent that is not a packed multi-cell superfile,
+/// is not read (see [`StreamedSplitOutcome`]).
 #[allow(clippy::too_many_arguments)]
 async fn stream_split_cell(
     inner: &Arc<SupertableInner>,
@@ -12293,48 +12554,79 @@ async fn stream_split_cell(
     vector_config: &VectorConfig,
     scratch: &Path,
     now: time::Instant,
-) -> Result<Option<StreamedSplit>, BuildError> {
-    let mut readers = Vec::with_capacity(parents.len());
+) -> Result<StreamedSplitOutcome, BuildError> {
+    let mut streamed_parents = Vec::with_capacity(parents.len());
     for parent in &parents {
-        readers.push(open_ivf_reader_with_tombstones(inner, parent, now).await?);
+        let (reader, tombstones) = open_ivf_reader_with_tombstones(inner, parent, now).await?;
+        let Some(vec_reader) = reader.vec() else {
+            return Err(BuildError::Store(
+                "streamed cell split: parent has no vector index".into(),
+            ));
+        };
+        if !vec_reader.is_multi_cell() {
+            warn!(
+                cell,
+                parent = %parent.superfile_id,
+                "streamed cell split: a parent is not a packed multi-cell superfile; the cell \
+                 stays whole this optimize"
+            );
+            return Ok(StreamedSplitOutcome::Deferred);
+        }
+        let Some(slot) = packed_cell_slot(vec_reader, cell) else {
+            continue;
+        };
+        streamed_parents.push(StreamedParent {
+            reader,
+            tombstones,
+            slot,
+        });
     }
     let parent_ids: Vec<Uuid> = parents.iter().map(|entry| entry.superfile_id).collect();
     let pool = maint_pool()?;
     let dim = clusters.dim as usize;
 
-    // Pass 1: a reservoir sample of the live rows, and their count.
-    let mut sample: Vec<MaterializedIvfRow> = Vec::new();
-    let mut live = 0u64;
-    let mut state = STREAMED_SPLIT_SAMPLE_SEED ^ u64::from(cell);
-    let mut chunks = CellChunks::new(&readers, cell);
-    while let Some(rows) = chunks.next().await? {
-        for row in rows {
-            if sample.len() < STREAMED_SPLIT_SAMPLE_ROWS {
-                sample.push(row);
-            } else {
-                let at = splitmix64(&mut state) % (live + 1);
-                if let Some(slot) = usize::try_from(at).ok().and_then(|at| sample.get_mut(at)) {
-                    *slot = row;
-                }
-            }
-            live += 1;
-        }
-    }
-    // The whole-cell split's decision (`cell_split_plan`) on the live rows:
-    // over the cap, or with the modality trigger off, the cell splits into
-    // the cap-derived count. Below the cap with the trigger on, the decision
-    // needs the mode count of every row, which a sample does not give: the
-    // cell stays whole.
-    if live < MIN_ROWS_TO_SPLIT_CELL as u64
-        || (modality_d > 0.0 && !opann::split_overflow_needed(live))
-    {
+    // The whole-cell split's decision (`cell_split_plan`) on the live rows,
+    // counted without decoding: over the cap, or with the modality trigger
+    // off, the cell splits into the cap-derived count. Below the cap with
+    // the trigger on, the decision needs the mode count of every row, which
+    // a sample does not give: the cell is not read, and stays whole.
+    let live: u64 = streamed_parents.iter().map(StreamedParent::live_rows).sum();
+    if modality_d > 0.0 && !opann::split_overflow_needed(live) {
         warn!(
             cell,
             live_rows = live,
-            "streamed cell split: too few live rows past the cap to split; the cell stays whole"
+            "streamed cell split: under the cap with the modality trigger on, the split decision \
+             needs every row; the cell stays whole this optimize"
         );
-        return Ok(None);
+        return Ok(StreamedSplitOutcome::Deferred);
     }
+    if live < MIN_ROWS_TO_SPLIT_CELL as u64 {
+        warn!(
+            cell,
+            live_rows = live,
+            "streamed cell split: too few live rows to split; the cell stays whole"
+        );
+        return Ok(StreamedSplitOutcome::LeftWhole);
+    }
+
+    // Pass 1: a reservoir sample of the live rows, sampled on the pool.
+    let mut sample = StreamedSample::new(cell);
+    let mut chunks = CellChunks::new(&streamed_parents, pool);
+    while let Some(rows) = chunks.next().await? {
+        sample = run_on_pool(Some(pool), "streamed cell split sample", move || {
+            sample.offer(rows);
+            sample
+        })
+        .await
+        .map_err(|e| BuildError::Store(e.to_string()))?;
+    }
+    if sample.seen != live {
+        return Err(BuildError::Store(format!(
+            "streamed cell split: cell {cell} read {} live rows of the {live} its parents count",
+            sample.seen
+        )));
+    }
+    let sample = sample.rows;
     let k = usize::try_from(live.div_ceil(opann::cell_split_doc_cap().max(1)))
         .unwrap_or(usize::MAX)
         .max(2);
@@ -12352,7 +12644,7 @@ async fn stream_split_cell(
             dim,
             "streamed cell split: the plan has fewer than two children; the cell stays whole"
         );
-        return Ok(None);
+        return Ok(StreamedSplitOutcome::LeftWhole);
     }
     let children = centroids.len() / dim;
     let (next_clusters, mut ids) =
@@ -12374,13 +12666,13 @@ async fn stream_split_cell(
         metric,
         centroids,
         child_ids,
-        room: live.div_ceil(children as u64),
+        room: streamed_split_room(live, k),
         counts: vec![0; children],
         spills: HashMap::new(),
         added: HashMap::new(),
         scratch: scratch.to_path_buf(),
     };
-    let mut chunks = CellChunks::new(&readers, cell);
+    let mut chunks = CellChunks::new(&streamed_parents, pool);
     while let Some(rows) = chunks.next().await? {
         route = run_on_pool(Some(pool), "streamed cell split route", move || {
             route.route(rows).map(|()| route)
@@ -12435,7 +12727,7 @@ async fn stream_split_cell(
         smallest_child = counts.iter().copied().min().unwrap_or(0),
         "streamed cell split: split without holding the cell"
     );
-    Ok(Some(StreamedSplit {
+    Ok(StreamedSplitOutcome::Split(Box::new(StreamedSplit {
         split: RepackedSplit {
             cell,
             parent_ids,
@@ -12444,7 +12736,7 @@ async fn stream_split_cell(
             packed,
         },
         clusters: next_clusters,
-    }))
+    })))
 }
 
 /// Build one split child as a packed single-cell superfile (extracted from
@@ -12859,6 +13151,7 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
     Ok(SplitBatchOutcome {
         per_cell,
         new_entries_by_cell,
+        deferred: Vec::new(),
     })
 }
 
@@ -12901,9 +13194,10 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
 ///
 /// The merge phase afterwards finds nothing to consolidate for repack
 /// output; superseded parents in a bulk reshape are ~fully dead and take
-/// merge's existing all-dead pure-reclaim path. Memory is bounded
-/// structurally (waves + disk spill, the drain's model), so no connection-
-/// budget reservation is taken. When 047's probe-law calibration lands,
+/// merge's existing all-dead pure-reclaim path. Each wave reserves its
+/// extraction against the connection budget; a lone cell the budget refuses
+/// whole is split streamed ([`stream_split_cell`]), and one it refuses even
+/// that window is left whole for the next optimize. When 047's probe-law calibration lands,
 /// its hooks ride this pass (offer at wave routing, score at shard pack,
 /// finish + stamp inside the commit; REPLACE semantics) — seams marked
 /// below.
@@ -12984,6 +13278,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
 
     let mut running_clusters = clusters;
     let mut noop_cells: Vec<u32> = Vec::new();
+    let mut deferred_cells: Vec<u32> = Vec::new();
     let mut committed_cells: Vec<(u32, Vec<(u32, u64)>)> = Vec::new();
     let mut superseded_additions: BTreeMap<Uuid, BTreeSet<u32>> = BTreeMap::new();
     let mut count_updates: HashMap<u32, u32> = HashMap::new();
@@ -13019,7 +13314,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
         // Same refuse-and-shrink gate as the batched loop: reserve the wave
         // against the connection budget; on denial shrink to the largest
         // cell alone, re-queueing the rest. A lone cell the budget still
-        // denies is not split this pass (parity with the batched loop).
+        // denies whole is split streamed below.
         #[cfg(test)]
         let streams_every_cell = inner
             .options
@@ -13067,15 +13362,27 @@ pub(in crate::supertable) async fn split_repack_bulk(
         // A lone cell the budget refuses whole is split streamed: its rows
         // are read a piece at a time and spilled to its children, so it
         // holds a bounded window whatever the cell's size. Only a budget
-        // that refuses even that window leaves the cell whole.
+        // that refuses even that window leaves the cell whole, deferred: no
+        // verdict is recorded for it, so the next optimize tries again.
         let Some(_wave_reservation) = wave_reservation else {
             let cell = wave_cells[0];
             let rows = cell_bytes.get(&cell).copied().unwrap_or(0);
-            let window =
-                usize::try_from(streamed_split_resident_bytes(rows, dim)).unwrap_or(usize::MAX);
+            // With the modality trigger on, a cell under the cap splits only
+            // on the mode count of every row, which the streamed split does
+            // not take: it is not read at all.
+            if modality_d > 0.0 && !opann::split_overflow_needed(rows) {
+                deferred_cells.push(cell);
+                continue;
+            }
+            let window = usize::try_from(streamed_split_resident_bytes(
+                rows,
+                dim,
+                base_cfg.rerank_codec,
+            ))
+            .unwrap_or(usize::MAX);
             let Ok(reservation) = inner.options.connection_memory_budget.try_reserve(window) else {
                 refuse_unreserved_split(cell, rows, dim);
-                noop_cells.push(cell);
+                deferred_cells.push(cell);
                 continue;
             };
             let parents = live_split_extraction_jobs(&[cell], parents_by_cell, superseded_map)
@@ -13096,7 +13403,8 @@ pub(in crate::supertable) async fn split_repack_bulk(
             .await?;
             drop(reservation);
             match streamed {
-                Some(StreamedSplit { split, clusters }) => {
+                StreamedSplitOutcome::Split(streamed) => {
+                    let StreamedSplit { split, clusters } = *streamed;
                     running_clusters = clusters;
                     fold_repacked_split(
                         split,
@@ -13106,7 +13414,8 @@ pub(in crate::supertable) async fn split_repack_bulk(
                         &mut packed_children,
                     );
                 }
-                None => noop_cells.push(cell),
+                StreamedSplitOutcome::LeftWhole => noop_cells.push(cell),
+                StreamedSplitOutcome::Deferred => deferred_cells.push(cell),
             }
             continue;
         };
@@ -13293,7 +13602,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
     record("cells_split", committed_cells.len());
     record("children", packed_children.len());
     if packed_children.is_empty() {
-        return Ok(SplitBatchOutcome::no_op_cells(noop_cells));
+        return Ok(SplitBatchOutcome::left_whole(noop_cells, deferred_cells));
     }
 
     // Counts apply AFTER the full fold (out-of-range keys are silently
@@ -13451,10 +13760,16 @@ pub(in crate::supertable) async fn split_repack_bulk(
         .into_iter()
         .map(|(cell, children)| (cell, Some(children)))
         .collect();
-    per_cell.extend(noop_cells.into_iter().map(|cell| (cell, None)));
+    per_cell.extend(
+        noop_cells
+            .into_iter()
+            .chain(deferred_cells.iter().copied())
+            .map(|cell| (cell, None)),
+    );
     Ok(SplitBatchOutcome {
         per_cell,
         new_entries_by_cell,
+        deferred: deferred_cells,
     })
 }
 
@@ -13504,9 +13819,11 @@ fn apply_split_outcome_to_pass(
     outcome: SplitBatchOutcome,
     cell_counts: &mut HashMap<u32, u64>,
     unsplittable: &mut HashSet<u32>,
+    deferred: &mut HashSet<u32>,
     parents_by_cell: &mut HashMap<u32, Vec<Arc<SuperfileEntry>>>,
     splits_committed: &mut usize,
 ) {
+    deferred.extend(outcome.deferred);
     for (cell, entry) in outcome.new_entries_by_cell {
         parents_by_cell.entry(cell).or_default().push(entry);
     }
@@ -13580,6 +13897,9 @@ pub(in crate::supertable) async fn split_overflow_cells(
     // Hidden user deletes use the resident deleted-id set, not hidden
     // tombstones; this is not the normal delete-heavy-table path.
     let mut unsplittable: HashSet<u32> = HashSet::new();
+    // Cells left whole undecided this pass (see `SplitBatchOutcome::deferred`):
+    // no verdict is recorded for them.
+    let mut deferred: HashSet<u32> = HashSet::new();
     let mut splits_committed = 0usize;
     let budget_bytes = split_batch_memory_budget_bytes();
 
@@ -13636,6 +13956,7 @@ pub(in crate::supertable) async fn split_overflow_cells(
             outcome,
             &mut cell_counts,
             &mut unsplittable,
+            &mut deferred,
             &mut parents_by_cell,
             &mut splits_committed,
         );
@@ -13662,9 +13983,9 @@ pub(in crate::supertable) async fn split_overflow_cells(
             .sum();
         // Reserve the window against the connection budget — the same
         // refuse-only gate compaction's merge uses. On denial, shrink to a
-        // single cell; a single cell the budget still denies is not split
-        // this pass (left over cap, warned, retried by the next optimize):
-        // splitting it unreserved can need many times the process memory.
+        // single cell; a single cell the budget still denies whole is not
+        // split unreserved (that can need many times the process memory):
+        // it goes through the repack below, which splits it streamed.
         // Fail closed on narrow targets: an estimate that doesn't fit usize
         // reserves usize::MAX, which is always denied.
         let reservation: Option<Reservation> = match inner
@@ -13709,6 +14030,7 @@ pub(in crate::supertable) async fn split_overflow_cells(
                 outcome,
                 &mut cell_counts,
                 &mut unsplittable,
+                &mut deferred,
                 &mut parents_by_cell,
                 &mut splits_committed,
             );
@@ -13734,6 +14056,7 @@ pub(in crate::supertable) async fn split_overflow_cells(
             outcome,
             &mut cell_counts,
             &mut unsplittable,
+            &mut deferred,
             &mut parents_by_cell,
             &mut splits_committed,
         );
@@ -13765,12 +14088,17 @@ pub(in crate::supertable) async fn split_overflow_cells(
     }
 
     // Record a verdict for each cell we checked and left whole, so the next
-    // pass can skip it. Split cells are gone; whole ones are in `unsplittable`.
+    // pass can skip it. Split cells are gone; whole ones are in `unsplittable`;
+    // ones left whole undecided (`deferred`) get none, so the next pass
+    // checks them again.
     // Nothing new to record means no commit.
     let mut new_checks: BTreeMap<u32, CellSplitCheck> = BTreeMap::new();
     for (cell, fingerprint) in pending_fingerprints {
         let count = cell_counts.get(&cell).copied().unwrap_or(0);
-        if !opann::split_overflow_needed(count) && unsplittable.contains(&cell) {
+        if !opann::split_overflow_needed(count)
+            && unsplittable.contains(&cell)
+            && !deferred.contains(&cell)
+        {
             new_checks.insert(
                 cell,
                 CellSplitCheck {
@@ -13807,12 +14135,53 @@ pub(in crate::supertable) async fn split_overflow_cells(
     Ok(())
 }
 
-/// Heap bytes one decoded hidden-index row ([`MaterializedIvfRow`]) holds:
-/// its 1-bit code and rerank codes, plus the row's own struct, its vector
-/// headers and allocator rounding.
-fn decoded_row_bytes(dim: usize, rerank_codec: RerankCodec) -> u64 {
-    const ROW_OVERHEAD_BYTES: usize = 224;
-    (dim.div_ceil(8) + rerank_codec.per_vector_bytes(dim) + ROW_OVERHEAD_BYTES) as u64
+/// The cells the recalibration passes decode together, and the bytes the
+/// pass holds at once with that many: the most rows any chunk of
+/// `chunk_cells` consecutive cells of one superfile holds, at `row_bytes`
+/// each, or `whole_peak` (one superfile opened whole), whichever is larger.
+/// The chunk is `max_cells` wide when that fits `room`, and narrower when
+/// not; `None` when not even one cell at a time fits. With no `room` (a
+/// measure-only budget) the chunk is `max_cells` wide.
+fn recalibration_chunk_cells(
+    cells_by_superfile: &[&[(u32, u32)]],
+    max_cells: usize,
+    row_bytes: u64,
+    whole_peak: u64,
+    room: Option<u64>,
+) -> Option<(usize, u64)> {
+    let held = |chunk_cells: usize| {
+        cells_by_superfile
+            .iter()
+            .flat_map(|cells| {
+                cells
+                    .chunks(chunk_cells)
+                    .map(|chunk| chunk.iter().map(|&(_, n)| u64::from(n)).sum::<u64>())
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_mul(row_bytes)
+            .max(whole_peak)
+    };
+    let max_cells = max_cells.max(1);
+    let Some(room) = room else {
+        return Some((max_cells, held(max_cells)));
+    };
+    (1..=max_cells)
+        .rev()
+        .map(|chunk_cells| (chunk_cells, held(chunk_cells)))
+        .find(|&(_, bytes)| bytes <= room)
+}
+
+/// Warn that the budget refused probe-law recalibration even one cell at a
+/// time: the stamped laws stay this optimize.
+fn refuse_recalibration(largest_cell_rows: u32, row_bytes: u64, whole_peak: u64) {
+    warn!(
+        largest_cell_rows,
+        largest_cell_mb = u64::from(largest_cell_rows).saturating_mul(row_bytes) / MIB as u64,
+        whole_superfile_mb = whole_peak / MIB as u64,
+        "probe-law recalibration: memory budget refused this pass even one cell at a time; \
+         the stamped laws stay this optimize"
+    );
 }
 
 /// Re-measure both probe laws (width + fine depth) over the CURRENT cell
@@ -13938,61 +14307,65 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
     );
     record("docs", total_docs);
 
-    // Reserve what the passes below hold at once before any of them runs.
-    // The scoring passes decode a chunk of up to a pool's width of cells
-    // together (the sample pass one cell), every row of each; the router
-    // build and the depth observation open each superfile whole, which for
-    // a file not on this host's disk can be the whole file in memory. A cell
-    // of millions of rows needs many times the process memory either way, so
-    // when the budget refuses, the pass does not run: the stamped laws stay,
-    // with a warning, and the next optimize tries again.
+    // Reserve what the passes below hold at once before any of them runs:
+    // the decoded rows of one chunk of cells (the scoring passes; the sample
+    // pass decodes one cell at a time), or one superfile opened whole for the
+    // depth observation and the router build, whichever is larger. A chunk
+    // is as many cells as the pool is wide when that fits the pass's share
+    // of the budget, and fewer when it does not, down to one. Only a pass
+    // that cannot hold even one cell is refused: the stamped laws stay, with
+    // a warning, and the next optimize tries again. A refusal asks no cache
+    // to give memory back, since the pass is maintenance and the caches
+    // serve queries.
     let pool = maint_pool()?;
-    let chunk_cells = pool.current_num_threads().max(1);
-    let row_bytes = decoded_row_bytes(clusters.dim as usize, rerank_codec);
-    let decoded_peak = work
+    let row_bytes = materialized_row_bytes(clusters.dim as usize, rerank_codec);
+    let whole_peak = if inner.options.disk_cache.is_some() {
+        // Opened through the disk cache, a superfile is mapped from local
+        // disk, not copied onto the heap.
+        0
+    } else {
+        work.iter()
+            .filter(|(entry, _)| storage.local_path(&entry.storage_path()).is_none())
+            .map(|(entry, cells)| {
+                entry.subsection_offsets.as_ref().map_or_else(
+                    || {
+                        cells
+                            .iter()
+                            .map(|&(_, n)| u64::from(n))
+                            .sum::<u64>()
+                            .saturating_mul(row_bytes)
+                    },
+                    |offsets| offsets.total_size,
+                )
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let budget = &inner.options.connection_memory_budget;
+    let cells_by_superfile: Vec<&[(u32, u32)]> =
+        work.iter().map(|(_, cells)| cells.as_slice()).collect();
+    let largest_cell = work
         .iter()
-        .flat_map(|(_, cells)| {
-            cells
-                .chunks(chunk_cells)
-                .map(|chunk| chunk.iter().map(|&(_, n)| u64::from(n)).sum::<u64>())
-        })
-        .max()
-        .unwrap_or(0)
-        .saturating_mul(row_bytes);
-    let whole_peak = work
-        .iter()
-        .filter(|(entry, _)| storage.local_path(&entry.storage_path()).is_none())
-        .map(|(entry, cells)| {
-            entry.subsection_offsets.as_ref().map_or_else(
-                || {
-                    cells
-                        .iter()
-                        .map(|&(_, n)| u64::from(n))
-                        .sum::<u64>()
-                        .saturating_mul(row_bytes)
-                },
-                |offsets| offsets.total_size,
-            )
-        })
+        .flat_map(|(_, cells)| cells.iter().map(|&(_, n)| n))
         .max()
         .unwrap_or(0);
-    let estimated_bytes = decoded_peak.max(whole_peak);
-    let Ok(_reservation) = inner
-        .options
-        .connection_memory_budget
-        .try_reserve(usize::try_from(estimated_bytes).unwrap_or(usize::MAX))
-    else {
-        let largest_cell = work
-            .iter()
-            .flat_map(|(_, cells)| cells.iter().map(|&(_, n)| n))
-            .max()
-            .unwrap_or(0);
-        warn!(
-            largest_cell_rows = largest_cell,
-            estimated_mb = estimated_bytes / (1024 * 1024),
-            "probe-law recalibration: memory budget refused this pass; the stamped laws stay \
-             this optimize"
-        );
+    let Some((chunk_cells, estimated_bytes)) = recalibration_chunk_cells(
+        &cells_by_superfile,
+        pool.current_num_threads().max(1),
+        row_bytes,
+        whole_peak,
+        budget
+            .share_room(RECALIBRATION_BUDGET_SHARE_PERCENT)
+            .map(|room| u64::try_from(room).unwrap_or(u64::MAX)),
+    ) else {
+        refuse_recalibration(largest_cell, row_bytes, whole_peak);
+        return Ok(false);
+    };
+    let Some(_reservation) = budget.try_reserve_within_share(
+        usize::try_from(estimated_bytes).unwrap_or(usize::MAX),
+        RECALIBRATION_BUDGET_SHARE_PERCENT,
+    ) else {
+        refuse_recalibration(largest_cell, row_bytes, whole_peak);
         return Ok(false);
     };
 
@@ -17816,7 +18189,7 @@ mod tests {
             BytesLazyByteSource, LazyByteSource, LazyByteSourceError, PrefetchedSource,
             builder::{FtsConfig, VectorConfig},
             fts::reader::{Bm25SearchOptions, BoolMode},
-            vector::{distance::Metric, rerank_codec::RerankCodec},
+            vector::{cell_posting, distance::Metric, rerank_codec::RerankCodec},
         },
         supertable::{
             SupertableOptions,
@@ -20544,6 +20917,7 @@ mod tests {
         let limit = DrainBatchLimit {
             superfiles: 64,
             rows: 1_000,
+            heap_reader_row_bytes: None,
         };
         let batches = make_drain_batches(sources.clone(), limit);
         assert_eq!(
@@ -20568,6 +20942,171 @@ mod tests {
         );
     }
 
+    /// Rows of each natural group in [`streamed_route_keeps_rows_on_their_nearest_child`],
+    /// as a share of the cell: one group larger than a child's room, the
+    /// rest small (the skew that made the planner raise its child count).
+    const SKEWED_GROUP_PERCENTS: [usize; 5] = [40, 30, 10, 10, 10];
+    /// Rows of the skewed cell in the streamed-route test.
+    const SKEWED_CELL_ROWS: usize = 3_000;
+    /// Dimension of the skewed cell's vectors.
+    const SKEWED_CELL_DIM: usize = 32;
+    /// Spread of each group's rows around its centre.
+    const SKEWED_GROUP_SIGMA: f32 = 0.05;
+    /// Seed of the skewed cell's vectors.
+    const SKEWED_CELL_SEED: u64 = 11;
+    /// A prime stride that interleaves the groups' rows into read order.
+    const SKEWED_INTERLEAVE_STRIDE: usize = 7_919;
+    /// The cap-derived child count the planner starts from (a 1.2M-row
+    /// cell under a 500k cap).
+    const SKEWED_START_K: usize = 3;
+    /// Most the streamed route may trail the whole split's own assignment
+    /// in route fidelity: the two bump different rows of an over-room group
+    /// (read order against margin), not more of them.
+    const STREAMED_ROUTE_FIDELITY_SLACK: f64 = 0.02;
+
+    /// Share of `rows` whose child (`assign`) is the child with the nearest
+    /// centroid: the rows a query probing one cell still finds.
+    fn route_fidelity(
+        rows: &[EncodedCellRow],
+        assign: &[usize],
+        centroids: &[f32],
+        dim: usize,
+    ) -> f64 {
+        let children = centroids.len() / dim;
+        let faithful = rows
+            .iter()
+            .zip(assign)
+            .filter(|&(row, &child)| {
+                let vector = opann::dequantize_row(row, dim);
+                let nearest = (0..children)
+                    .min_by(|&a, &b| {
+                        distance(Metric::L2Sq, &vector, &centroids[a * dim..(a + 1) * dim])
+                            .total_cmp(&distance(
+                                Metric::L2Sq,
+                                &vector,
+                                &centroids[b * dim..(b + 1) * dim],
+                            ))
+                    })
+                    .unwrap_or(0);
+                nearest == child
+            })
+            .count();
+        faithful as f64 / rows.len() as f64
+    }
+
+    /// The streamed split's second pass ([`StreamedRoute`]) on a skewed cell,
+    /// against the planner's own capacitated assignment (what the whole
+    /// split lands). With each child's room set from the planner's starting
+    /// child count ([`streamed_split_room`]) the streamed route keeps as many
+    /// rows on their nearest child as the whole split. With the room set
+    /// from the raised child count instead, a large group overflows its
+    /// child and many of its rows land off their nearest one.
+    #[test]
+    fn streamed_route_keeps_rows_on_their_nearest_child() {
+        use rand::{SeedableRng, rngs::StdRng};
+        use rand_distr::{Distribution, Normal};
+
+        let dim = SKEWED_CELL_DIM;
+        let mut rng = StdRng::seed_from_u64(SKEWED_CELL_SEED);
+        let unit = Normal::new(0.0f32, 1.0).expect("unit normal");
+        let noise = Normal::new(0.0f32, SKEWED_GROUP_SIGMA).expect("noise normal");
+        let mut ids = Vec::new();
+        let mut vectors = Vec::new();
+        for percent in SKEWED_GROUP_PERCENTS {
+            let centre: Vec<f32> = (0..dim).map(|_| unit.sample(&mut rng)).collect();
+            for _ in 0..SKEWED_CELL_ROWS * percent / 100 {
+                ids.push(ids.len() as u32);
+                vectors.extend(centre.iter().map(|c| c + noise.sample(&mut rng)));
+            }
+        }
+        let n = ids.len();
+        let blob =
+            cell_posting::encode_blob(Metric::L2Sq, dim, &ids, &vectors, RerankCodec::Sq8Residual)
+                .expect("encode");
+        let stable_ids: Vec<i128> = (0..n).map(|i| i as i128).collect();
+        let mut rows =
+            cell_posting::load_encoded_rows_from_blob(&blob, &stable_ids, None).expect("load");
+        // Interleave the groups, as rows arrive in a real cell.
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| (i * SKEWED_INTERLEAVE_STRIDE) % n);
+        rows = order.iter().map(|&i| rows[i].clone()).collect();
+
+        let grid = ClusterCentroids::from_fp32(1, dim as u32, &vec![0.0f32; dim], vec![n as u32]);
+        let refs: Vec<&EncodedCellRow> = rows.iter().collect();
+        let (centroids, planned) =
+            opann::plan_sq8_split_kway(&refs, &grid, 0, Metric::L2Sq, SKEWED_START_K, true);
+        let children = centroids.len() / dim;
+        assert!(
+            children > SKEWED_START_K,
+            "the skew must make the planner raise its child count, got {children}"
+        );
+        let planned: Vec<usize> = planned.iter().map(|&child| child as usize).collect();
+        let whole = route_fidelity(&rows, &planned, &centroids, dim);
+
+        let streamed = |room: u64| {
+            let scratch = TempDir::new().expect("scratch");
+            let child_ids: Vec<u32> = (0..children as u32).collect();
+            let mut route = StreamedRoute {
+                cell: 0,
+                dim,
+                metric: Metric::L2Sq,
+                centroids: centroids.clone(),
+                child_ids: child_ids.clone(),
+                room,
+                counts: vec![0; children],
+                spills: HashMap::new(),
+                added: HashMap::new(),
+                scratch: scratch.path().to_path_buf(),
+            };
+            let materialized: Vec<MaterializedIvfRow> = rows
+                .iter()
+                .map(|row| MaterializedIvfRow {
+                    local_doc_id: row.stable_id as u32,
+                    stable_id: row.stable_id,
+                    cluster: 0,
+                    rabitq_code: vec![0u8; dim.div_ceil(u8::BITS as usize)],
+                    encoded: row.clone(),
+                })
+                .collect();
+            for piece in materialized.chunks(SKEWED_CELL_ROWS / 4) {
+                route.route(piece.to_vec()).expect("route");
+            }
+            let mut child_of = HashMap::new();
+            for child in child_ids {
+                let Some(writer) = route.spills.remove(&child) else {
+                    continue;
+                };
+                let spill = writer.finish().expect("finish spill");
+                for row in spill
+                    .reader()
+                    .expect("reader")
+                    .next_chunk(n)
+                    .expect("read spill")
+                {
+                    child_of.insert(row.stable_id, child as usize);
+                }
+            }
+            let assign: Vec<usize> = rows.iter().map(|row| child_of[&row.stable_id]).collect();
+            route_fidelity(&rows, &assign, &centroids, dim)
+        };
+        let fixed = streamed(streamed_split_room(n as u64, SKEWED_START_K));
+        let raised = streamed(streamed_split_room(n as u64, children));
+        eprintln!(
+            "[streamed-route] children={children} whole={whole:.3} streamed={fixed:.3} \
+             streamed_with_raised_room={raised:.3}"
+        );
+        assert!(
+            fixed + STREAMED_ROUTE_FIDELITY_SLACK >= whole,
+            "the streamed route ({fixed:.3}) must keep rows on their nearest child as the whole \
+             split does ({whole:.3})"
+        );
+        assert!(
+            raised < fixed,
+            "room from the raised child count ({raised:.3}) must route worse than room from \
+             the start count ({fixed:.3}), or this test does not reach the skew"
+        );
+    }
+
     /// A recorded drain whose batch spans versions and holds more rows than
     /// a batch may now is found, so it starts over in smaller batches instead
     /// of loading that batch on every attempt; one whose batches fit, or whose
@@ -20584,6 +21123,7 @@ mod tests {
         let limit = DrainBatchLimit {
             superfiles: 64,
             rows: 1_000,
+            heap_reader_row_bytes: None,
         };
         let found = |layout: Vec<Vec<u64>>| {
             oversized_recorded_batch(limit, &layout, &recorded).expect("layout is whole")
@@ -20596,6 +21136,181 @@ mod tests {
             "the batches that span versions fit; the one over is a single version"
         );
         assert_eq!(found(vec![vec![1], vec![2], vec![3]]), None);
+    }
+
+    /// Rows of a drain batch the start-over and limit tests hold to.
+    const TEST_BATCH_ROWS: u64 = 500;
+
+    /// A recorded drain whose multi-version batch holds more rows than a
+    /// batch may now starts over in smaller batches while it has spilled
+    /// nothing; one whose batches fit is resumed; and once a batch has
+    /// spilled, the oversized batch is no reason to start over (the spill
+    /// would be thrown away).
+    #[tokio::test]
+    async fn a_recorded_drain_with_an_oversized_batch_starts_over_until_it_spills() {
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let options =
+            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM).with_storage(Arc::clone(&storage));
+        let column = options.vector_columns[0].column.clone();
+        let at = |id: u128, birth_version: u64, n_docs: u64| {
+            let mut entry = (*fp_entry(id)).clone();
+            entry.birth_version = birth_version;
+            entry.n_docs = n_docs;
+            Arc::new(entry)
+        };
+        let recorded = vec![at(1, 1, 300), at(2, 2, 300)];
+        let limit = DrainBatchLimit {
+            superfiles: 64,
+            rows: TEST_BATCH_ROWS,
+            heap_reader_row_bytes: None,
+        };
+        // An epoch of its own: a drain's spill folders can sit in the shared
+        // temp directory, where another run's checkpoint must not be found.
+        let epoch_id = format!("oversized-batch-{}", Uuid::new_v4());
+        let checkpoint = |batch_layout: Vec<Vec<u64>>| DrainRemoteCheckpoint {
+            schema: DRAIN_CHECKPOINT_SCHEMA,
+            epoch_id: epoch_id.clone(),
+            options_hash: String::new(),
+            sources: Vec::new(),
+            batch_layout,
+            shard_count: 1,
+            completed_shards: Vec::new(),
+        };
+        let oversized = checkpoint(vec![vec![1, 2]]);
+        let fitting = checkpoint(vec![vec![1], vec![2]]);
+        let starts_over = |checkpoint: DrainRemoteCheckpoint| {
+            let options = &options;
+            let column = &column;
+            let recorded = &recorded;
+            async move {
+                recorded_drain_starts_over_within(options, column, &checkpoint, recorded, limit)
+                    .await
+                    .expect("decide")
+            }
+        };
+        assert!(
+            starts_over(oversized.clone()).await,
+            "a batch of 600 rows over a 500-row limit, nothing spilled: start over"
+        );
+        assert!(
+            !starts_over(fitting.clone()).await,
+            "batches that fit are resumed"
+        );
+
+        let folder = drain_spill_folders(&options, &oversized.epoch_id)
+            .into_iter()
+            .next()
+            .expect("a spill folder");
+        let mut local = DrainLocalCheckpoint::new(oversized.epoch_id.clone());
+        local.batches_done = 1;
+        save_drain_local_checkpoint(&folder, &local).expect("record a spilled batch");
+        let spilled_starts_over = starts_over(oversized).await;
+        fs::remove_dir_all(&folder).expect("remove the recorded spill");
+        assert!(
+            !spilled_starts_over,
+            "an epoch that spilled a batch keeps its recorded layout"
+        );
+    }
+
+    /// The row limit a drain batch is held to is its memory budget over the
+    /// price of one row, at least one row, and unbounded with no budget; a
+    /// superfile held whole on the heap also costs its file's bytes, as rows.
+    #[test]
+    fn drain_batch_limit_holds_the_rows_its_budget_prices() {
+        let options = options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM);
+        let column = options.vector_columns[0].column.clone();
+        let row_bytes = drain_row_memory_bytes(&options, &column).expect("an indexed column");
+        assert!(
+            row_bytes > materialized_row_bytes(COMMIT_AS_DRAIN_TEST_DIM, RerankCodec::Sq8Residual),
+            "a batch row costs more than the decoded row alone"
+        );
+        let within = |budget| drain_batch_limit_within(&options, &column, budget);
+        assert_eq!(
+            within(Some(row_bytes * TEST_BATCH_ROWS + row_bytes / 2)).rows,
+            TEST_BATCH_ROWS
+        );
+        assert_eq!(within(Some(1)).rows, 1, "at least one row");
+        assert_eq!(within(None).rows, u64::MAX, "no budget, no row limit");
+        assert_eq!(
+            within(Some(row_bytes)).heap_reader_row_bytes,
+            None,
+            "a table without storage reads nothing onto the heap"
+        );
+
+        let heap = DrainBatchLimit {
+            superfiles: 64,
+            rows: TEST_BATCH_ROWS,
+            heap_reader_row_bytes: Some(row_bytes),
+        };
+        let mut entry = (*fp_entry(1)).clone();
+        entry.n_docs = 5;
+        assert_eq!(
+            heap.source_rows(&entry),
+            5,
+            "a file of unknown size costs its rows"
+        );
+        entry.subsection_offsets = Some(SubsectionOffsets {
+            total_size: 10 * row_bytes,
+            vec: None,
+            fts: None,
+            vec_open_ranges: Vec::new(),
+            fts_open_ranges: Vec::new(),
+            open_blob: Vec::new(),
+        });
+        assert_eq!(
+            heap.source_rows(&entry),
+            15,
+            "and its file's bytes as rows on the heap"
+        );
+        assert_eq!(
+            DrainBatchLimit::superfiles(64).source_rows(&entry),
+            5,
+            "a mapped file costs its rows"
+        );
+    }
+
+    /// Recalibration decodes as many cells at once as the pool is wide when
+    /// that fits the room, fewer when not, and refuses only when one cell at
+    /// a time does not fit; a superfile opened whole sets a floor.
+    #[test]
+    fn recalibration_chunk_narrows_to_the_room() {
+        let first: &[(u32, u32)] = &[(0, 100), (1, 300), (2, 200), (3, 50)];
+        let second: &[(u32, u32)] = &[(4, 250)];
+        let cells = [first, second];
+        // Widths 4, 3, 2, 1 hold at most 650, 600, 400, 300 rows at once.
+        assert_eq!(
+            recalibration_chunk_cells(&cells, 4, 1, 0, None),
+            Some((4, 650)),
+            "a measure-only budget takes the pool's width"
+        );
+        assert_eq!(
+            recalibration_chunk_cells(&cells, 4, 1, 0, Some(650)),
+            Some((4, 650))
+        );
+        assert_eq!(
+            recalibration_chunk_cells(&cells, 4, 1, 0, Some(599)),
+            Some((2, 400))
+        );
+        assert_eq!(
+            recalibration_chunk_cells(&cells, 4, 1, 0, Some(399)),
+            Some((1, 300))
+        );
+        assert_eq!(
+            recalibration_chunk_cells(&cells, 4, 1, 0, Some(299)),
+            None,
+            "the largest cell alone does not fit"
+        );
+        assert_eq!(
+            recalibration_chunk_cells(&cells, 4, 2, 1_000, Some(1_000)),
+            Some((2, 1_000)),
+            "a superfile opened whole is held whatever the chunk"
+        );
+        assert_eq!(
+            recalibration_chunk_cells(&cells, 4, 1, 1_001, Some(1_000)),
+            None
+        );
     }
 
     /// A drain interrupted after its checkpoint was recorded under one

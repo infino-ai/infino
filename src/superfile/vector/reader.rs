@@ -2939,38 +2939,36 @@ impl VectorReader {
     }
 
     /// [`Self::materialized_cell_rows_range_at`] fetching only the bytes the
-    /// rows need, whatever the source: the cell's cluster index, the stored
-    /// blocks of the fine clusters the range falls in, and the stable ids of
-    /// its rows. A pass over a cell of millions of rows then holds one
-    /// piece's bytes at a time, cold or warm.
+    /// rows need, whatever the source: the slot's shared bytes
+    /// ([`Self::cell_slot_shared_async`]), then the piece's own
+    /// ([`Self::cell_piece_bytes_async`]). A pass reading many pieces of one
+    /// slot fetches the shared bytes once instead.
+    #[cfg(test)]
     pub(crate) async fn materialized_cell_rows_range_async_at(
         &self,
         col_idx: usize,
         rows: std::ops::Range<usize>,
     ) -> Result<Vec<MaterializedIvfRow>, BuildError> {
-        let col = self.columns.get(col_idx).ok_or_else(|| {
-            BuildError::VectorSchemaMismatch(format!("cell column index {col_idx} out of range"))
-        })?;
-        if !col.rerank_codec.is_ivf_mergeable() {
-            return Err(BuildError::VectorRerankCodecUnimplemented {
-                column: col.name.clone(),
-                codec: col.rerank_codec.name(),
-            });
-        }
-        let fetch = |range: std::ops::Range<usize>| async move {
-            self.source
-                .range_async(range.clone())
-                .await
-                .map_err(|source| BuildError::RangeFetch {
-                    what: format!(
-                        "cell rows: bytes {}..{} of column {:?}",
-                        range.start, range.end, col.name
-                    ),
-                    source,
-                })
-        };
+        let shared = self.cell_slot_shared_async(col_idx).await?;
+        let piece = self
+            .cell_piece_bytes_async(col_idx, &shared, rows.clone())
+            .await?;
+        self.decode_cell_piece(col_idx, &shared, piece, rows)
+    }
+
+    /// The bytes every piece of one cell column slot reads, fetched once:
+    /// its quantizer scale and offset, its fine-cluster index, and its whole
+    /// stable-id array. The ids are fetched whole because a piece's rows,
+    /// taken in stored order (fine cluster by fine cluster), have local ids
+    /// spread over the whole slot: fetching each piece's ids on its own
+    /// would read about the whole array for every piece.
+    pub(crate) async fn cell_slot_shared_async(
+        &self,
+        col_idx: usize,
+    ) -> Result<CellSlotShared, BuildError> {
+        let col = self.cell_column(col_idx)?;
         let dim = col.dim;
-        let so_block_bytes = (col.n_cent as usize) * dim * 4;
+        let so_block_bytes = (col.n_cent as usize) * dim * size_of::<f32>();
         let (scale, offset) = match &col.sq8_meta {
             Some(Sq8ColumnMeta::Eager { scale, offset, .. }) => (scale.clone(), offset.clone()),
             Some(Sq8ColumnMeta::Lazy {
@@ -2979,12 +2977,12 @@ impl VectorReader {
                 ..
             }) => (
                 parse_f32_le_vec(
-                    fetch(*scale_abs_off..*scale_abs_off + so_block_bytes)
+                    self.fetch_cell_range(col, *scale_abs_off..*scale_abs_off + so_block_bytes)
                         .await?
                         .as_ref(),
                 ),
                 parse_f32_le_vec(
-                    fetch(*offset_abs_off..*offset_abs_off + so_block_bytes)
+                    self.fetch_cell_range(col, *offset_abs_off..*offset_abs_off + so_block_bytes)
                         .await?
                         .as_ref(),
                 ),
@@ -2992,30 +2990,63 @@ impl VectorReader {
             _ => return Err(BuildError::VectorReadError),
         };
         let base = col.subsection_range.start;
+        let index_len = col.n_cent as usize * CLUSTER_IDX_ENTRY_BYTES;
+        let index = self
+            .fetch_cell_range(
+                col,
+                base + col.cluster_idx_off..base + col.cluster_idx_off + index_len,
+            )
+            .await?;
+        let stable_ids = match col.stable_ids_off {
+            Some(stable_off) => {
+                let len = col.n_docs as usize * format::vec::STABLE_ID_BYTES;
+                Some((
+                    stable_off,
+                    self.fetch_cell_range(col, base + stable_off..base + stable_off + len)
+                        .await?,
+                ))
+            }
+            None => None,
+        };
+        Ok(CellSlotShared {
+            scale,
+            offset,
+            index,
+            stable_ids,
+        })
+    }
+
+    /// The bytes of the rows at positions `rows` of one cell column slot
+    /// beyond its `shared` bytes, for [`Self::decode_cell_piece`] to decode
+    /// (on a CPU pool, say). Each fine cluster's block holds its rows' codes,
+    /// then their doc ids, then their stored rows: the piece fetches only its
+    /// own rows of each of the three, never a whole cluster (a cell of
+    /// near-identical vectors can keep millions of rows in one).
+    pub(crate) async fn cell_piece_bytes_async(
+        &self,
+        col_idx: usize,
+        shared: &CellSlotShared,
+        rows: std::ops::Range<usize>,
+    ) -> Result<CellPieceBytes, BuildError> {
+        let col = self.cell_column(col_idx)?;
+        let base = col.subsection_range.start;
         let n_cent = col.n_cent as usize;
         let n_docs = col.n_docs as usize;
         let rows = rows.start.min(n_docs)..rows.end.min(n_docs);
-        let index_len = n_cent * CLUSTER_IDX_ENTRY_BYTES;
-        let index =
-            fetch(base + col.cluster_idx_off..base + col.cluster_idx_off + index_len).await?;
         let entry = |c: usize, field: usize| -> Result<usize, BuildError> {
             let at = c * CLUSTER_IDX_ENTRY_BYTES + field;
-            let bytes: [u8; 4] = index
+            let bytes: [u8; 4] = shared
+                .index
                 .get(at..at + 4)
                 .and_then(|s| s.try_into().ok())
                 .ok_or(BuildError::VectorReadError)?;
             Ok(u32::from_le_bytes(bytes) as usize)
         };
-        // Each fine cluster's block holds its rows' codes, then their doc
-        // ids, then their stored rows: the piece fetches only its own rows of
-        // each of the three, never a whole cluster (a cell of near-identical
-        // vectors can keep millions of rows in one).
         let code_bytes = col.quant.code_bytes();
         let id_bytes = format::vec::DOC_ID_BYTES;
-        let per_vec = col.rerank_codec.per_vector_bytes(dim);
+        let per_vec = col.rerank_codec.per_vector_bytes(col.dim);
         let stride = col.per_cluster_doc_stride();
         let mut wanted: Vec<std::ops::Range<usize>> = Vec::new();
-        let mut doc_ids: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
         let mut first = 0usize;
         for c in 0..n_cent {
             if first >= rows.end {
@@ -3034,43 +3065,74 @@ impl VectorReader {
             wanted.push(block + mine.start * code_bytes..block + mine.end * code_bytes);
             wanted.push(ids_at + mine.start * id_bytes..ids_at + mine.end * id_bytes);
             wanted.push(full_at + mine.start * per_vec..full_at + mine.end * per_vec);
-            doc_ids.push((ids_at, mine));
         }
-        let mut windows = vec![(col.cluster_idx_off, index.clone())];
+        let mut windows = Vec::new();
         for range in coalesce_ranges(wanted) {
-            let bytes = fetch(base + range.start..base + range.end).await?;
+            let bytes = self
+                .fetch_cell_range(col, base + range.start..base + range.end)
+                .await?;
             windows.push((range.start, bytes));
         }
-        // The stable ids of the piece's rows, by their local ids.
-        if let Some(stable_off) = col.stable_ids_off {
-            let held = SubsectionWindows(windows);
-            let mut wanted = Vec::new();
-            for (ids_at, mine) in &doc_ids {
-                for i in mine.clone() {
-                    let at = ids_at + i * id_bytes;
-                    let bytes: [u8; 4] = held
-                        .at(at..at + 4)
-                        .and_then(|s| s.try_into().ok())
-                        .ok_or(BuildError::VectorReadError)?;
-                    let id = u32::from_le_bytes(bytes) as usize;
-                    let from = stable_off + id * format::vec::STABLE_ID_BYTES;
-                    wanted.push(from..from + format::vec::STABLE_ID_BYTES);
-                }
-            }
-            let SubsectionWindows(mut windows_back) = held;
-            for range in coalesce_ranges(wanted) {
-                let bytes = fetch(base + range.start..base + range.end).await?;
-                windows_back.push((range.start, bytes));
-            }
-            windows = windows_back;
+        Ok(CellPieceBytes(windows))
+    }
+
+    /// Decode the rows at positions `rows` of one cell column slot from its
+    /// `shared` bytes and the `piece` fetched for those rows
+    /// ([`Self::cell_piece_bytes_async`]).
+    pub(crate) fn decode_cell_piece(
+        &self,
+        col_idx: usize,
+        shared: &CellSlotShared,
+        piece: CellPieceBytes,
+        rows: std::ops::Range<usize>,
+    ) -> Result<Vec<MaterializedIvfRow>, BuildError> {
+        let col = self.cell_column(col_idx)?;
+        let mut windows = vec![(col.cluster_idx_off, shared.index.clone())];
+        if let Some((stable_off, ids)) = &shared.stable_ids {
+            windows.push((*stable_off, ids.clone()));
         }
+        windows.extend(piece.0);
         Self::parse_materialized_index_rows_in(
             col,
             &SubsectionWindows(windows),
-            &scale,
-            &offset,
+            &shared.scale,
+            &shared.offset,
             rows,
         )
+    }
+
+    /// The cell column at `col_idx`, refused when its codec cannot be
+    /// materialized for an IVF merge.
+    fn cell_column(&self, col_idx: usize) -> Result<&ColumnReader, BuildError> {
+        let col = self.columns.get(col_idx).ok_or_else(|| {
+            BuildError::VectorSchemaMismatch(format!("cell column index {col_idx} out of range"))
+        })?;
+        if !col.rerank_codec.is_ivf_mergeable() {
+            return Err(BuildError::VectorRerankCodecUnimplemented {
+                column: col.name.clone(),
+                codec: col.rerank_codec.name(),
+            });
+        }
+        Ok(col)
+    }
+
+    /// Bytes `range` of this superfile, for reading `col`'s rows; a failed
+    /// fetch keeps its storage error under a typed build error.
+    async fn fetch_cell_range(
+        &self,
+        col: &ColumnReader,
+        range: std::ops::Range<usize>,
+    ) -> Result<Bytes, BuildError> {
+        self.source
+            .range_async(range.clone())
+            .await
+            .map_err(|source| BuildError::RangeFetch {
+                what: format!(
+                    "cell rows: bytes {}..{} of column {:?}",
+                    range.start, range.end, col.name
+                ),
+                source,
+            })
     }
 
     /// Async materialize of one cell column slot (v1 single column or one
@@ -7063,6 +7125,22 @@ impl SubsectionBytes for [u8] {
     }
 }
 
+/// What every piece of one cell column slot reads, fetched once per pass
+/// over the slot ([`VectorReader::cell_slot_shared_async`]).
+pub(crate) struct CellSlotShared {
+    scale: Vec<f32>,
+    offset: Vec<f32>,
+    /// The slot's fine-cluster index.
+    index: Bytes,
+    /// The slot's whole stable-id array, at its subsection-relative offset.
+    stable_ids: Option<(usize, Bytes)>,
+}
+
+/// The bytes one piece of a cell column slot needs beyond the slot's
+/// shared bytes, each at its subsection-relative offset
+/// ([`VectorReader::cell_piece_bytes_async`]).
+pub(crate) struct CellPieceBytes(Vec<(usize, Bytes)>);
+
 /// Pieces of a subsection, each at its subsection-relative offset.
 struct SubsectionWindows(Vec<(usize, Bytes)>);
 
@@ -9797,12 +9875,15 @@ mod tests {
         /// overlap in wall-clock instead of completing in the
         /// trivial sync slice path inside `range`.
         async_latency_us: AtomicU64,
+        /// Bytes every `range()` invocation returned.
+        async_bytes: StdArc<AtomicU64>,
     }
 
     impl CountingLazyByteSource {
         fn new(bytes: Bytes) -> Self {
             Self {
                 bytes,
+                async_bytes: StdArc::new(AtomicU64::new(0)),
                 async_calls: StdArc::new(AtomicU64::new(0)),
                 sync_calls: StdArc::new(AtomicU64::new(0)),
                 sync_disabled: AtomicBool::new(false),
@@ -9818,6 +9899,10 @@ mod tests {
 
         fn sync_counter(&self) -> StdArc<AtomicU64> {
             StdArc::clone(&self.sync_calls)
+        }
+
+        fn async_bytes_counter(&self) -> StdArc<AtomicU64> {
+            StdArc::clone(&self.async_bytes)
         }
 
         fn disable_sync(&self) {
@@ -9900,6 +9985,7 @@ mod tests {
                 });
             }
             let s = start as usize;
+            self.async_bytes.fetch_add(len, AtomicOrdering::Relaxed);
             Ok(self.bytes.slice(s..s + len as usize))
         }
 
@@ -10699,6 +10785,209 @@ mod tests {
             r#"[{{"column":"v","dim":{dim},"n_cent":{n_cent},"rot_seed":41,"metric":"{metric_str}"}}]"#,
         );
         (blob, json, all)
+    }
+
+    /// Rows of the large cell in the piece-read tests: enough for its rows to
+    /// spread over many fine clusters.
+    const PIECE_CELL_ROWS: usize = 20_000;
+    /// Fine clusters of the large cell in the piece-read tests.
+    const PIECE_CELL_FINE_CLUSTERS: usize = 16;
+    /// Rows of the small second cell packed beside the large one.
+    const PIECE_OTHER_CELL_ROWS: usize = 300;
+    /// Dimension of the piece-read tests' vectors.
+    const PIECE_DIM: usize = 16;
+    /// Rows per piece in the byte-count test: the large cell in ten pieces.
+    const PIECE_ROWS: usize = PIECE_CELL_ROWS / 10;
+    /// A row's stable id is its cell times this plus its index.
+    const PIECE_CELL_ID_STRIDE: i128 = 1_000_000;
+    /// Knuth's multiplicative hash constant, to spread rows' codes.
+    const PIECE_CODE_HASH: usize = 2_654_435_761;
+    /// Distinct bit shifts of a row's hash across its components.
+    const PIECE_CODE_SHIFTS: usize = 24;
+    /// Rows of a piece that does not divide the cell, in the parity test.
+    const PIECE_ODD_ROWS: usize = 1_237;
+    /// Most a pass over a cell in pieces may fetch, as a multiple of the
+    /// cell's bytes: coalesced fetches read through small gaps.
+    const PIECE_PASS_SLACK: u64 = 2;
+
+    /// A packed multi-cell blob whose slot 0 holds a cell of
+    /// [`PIECE_CELL_ROWS`] rows over [`PIECE_CELL_FINE_CLUSTERS`] fine
+    /// clusters (so stored order, cluster by cluster, scatters the rows'
+    /// local ids over the whole slot) and slot 1 a small cell; with its
+    /// columns json.
+    fn piece_read_blob() -> (Bytes, String) {
+        use crate::superfile::vector::{
+            builder::{build_merged_subsection_from_materialized, finish_multi_cell_blob},
+            cell_posting::EncodedCellRow,
+        };
+
+        let dim = PIECE_DIM;
+        let make_rows = |cell: u32, n: usize| -> Vec<MaterializedIvfRow> {
+            let scale: StdArc<[f32]> = StdArc::from(vec![1.0f32; dim]);
+            let offset: StdArc<[f32]> = StdArc::from(vec![0.0f32; dim]);
+            (0..n)
+                .map(|i| {
+                    let local = i as u32;
+                    let stable_id = i128::from(cell) * PIECE_CELL_ID_STRIDE + i128::from(local);
+                    // Each row's codes hash its index, so rows fall into
+                    // every fine cluster in no order of their ids.
+                    let codes: Vec<u8> = (0..dim)
+                        .map(|d| {
+                            ((i.wrapping_mul(PIECE_CODE_HASH) >> (d % PIECE_CODE_SHIFTS)) & 0xff)
+                                as u8
+                        })
+                        .collect();
+                    MaterializedIvfRow {
+                        local_doc_id: local,
+                        stable_id,
+                        cluster: 0,
+                        rabitq_code: vec![(i % 251) as u8; dim.div_ceil(8)],
+                        encoded: EncodedCellRow {
+                            stable_id,
+                            rerank_codec: RerankCodec::Sq8Residual,
+                            scale: StdArc::clone(&scale),
+                            offset: StdArc::clone(&offset),
+                            codes,
+                            residuals: vec![(i % 7) as u8; dim],
+                            norm_sq: Some(1.0),
+                        },
+                    }
+                })
+                .collect()
+        };
+        let cfg = || VectorConfig {
+            column: "emb".into(),
+            dim,
+            rot_seed: 1,
+            metric: Metric::L2Sq,
+            rerank_codec: RerankCodec::Sq8Residual,
+            provided_centroids: None,
+        };
+        let large = build_merged_subsection_from_materialized(
+            cfg(),
+            PIECE_CELL_FINE_CLUSTERS,
+            make_rows(3, PIECE_CELL_ROWS),
+        )
+        .expect("large cell");
+        let small = build_merged_subsection_from_materialized(
+            cfg(),
+            2,
+            make_rows(9, PIECE_OTHER_CELL_ROWS),
+        )
+        .expect("small cell");
+        let blob = Bytes::from(finish_multi_cell_blob(&[(3, large), (9, small)]).expect("pack"));
+        let json = format!(
+            r#"[{{"column":"emb","dim":{dim},"n_cent":{PIECE_CELL_FINE_CLUSTERS},"rot_seed":1,"metric":"l2sq"}}]"#
+        );
+        (blob, json)
+    }
+
+    /// What one decoded row is made of, to compare rows decoded two ways.
+    fn row_parts(row: &MaterializedIvfRow) -> (u32, i128, u32, Vec<u8>, Vec<u8>, Vec<u8>) {
+        (
+            row.local_doc_id,
+            row.stable_id,
+            row.cluster,
+            row.rabitq_code.clone(),
+            row.encoded.codes.clone(),
+            row.encoded.residuals.clone(),
+        )
+    }
+
+    /// A cell slot read in pieces over a source that only serves async
+    /// ranges (as object storage does) decodes the same rows, in the same
+    /// order, as the whole slot read from resident bytes: for pieces of one
+    /// row, of a size that does not divide the slot, and of the whole slot.
+    #[tokio::test]
+    async fn cell_rows_read_in_pieces_match_the_whole_slot() {
+        let (blob, json) = piece_read_blob();
+        let eager = VectorReader::open(blob.clone(), &json).expect("open eager");
+        let counting = StdArc::new(CountingLazyByteSource::new(blob));
+        counting.disable_sync();
+        let lazy = VectorReader::open_lazy(
+            StdArc::clone(&counting) as StdArc<dyn LazyByteSource>,
+            &json,
+            OpenOptions::for_object_store(),
+        )
+        .await
+        .expect("open lazy");
+        for slot in 0..2 {
+            let whole: Vec<_> = eager
+                .materialized_cell_rows_at(slot)
+                .expect("whole slot")
+                .iter()
+                .map(row_parts)
+                .collect();
+            for piece in [1usize, PIECE_ODD_ROWS, usize::MAX] {
+                let piece = piece.min(whole.len());
+                let mut read = Vec::with_capacity(whole.len());
+                let mut at = 0;
+                while at < whole.len() {
+                    let end = (at + piece).min(whole.len());
+                    read.extend(
+                        lazy.materialized_cell_rows_range_async_at(slot, at..end)
+                            .await
+                            .expect("piece")
+                            .iter()
+                            .map(row_parts),
+                    );
+                    at = end;
+                }
+                assert_eq!(read.len(), whole.len(), "slot {slot}, pieces of {piece}");
+                assert!(
+                    read == whole,
+                    "slot {slot} read in pieces of {piece} decodes other rows than the whole slot"
+                );
+            }
+        }
+    }
+
+    /// A pass over a cell slot in pieces fetches each of its rows' bytes
+    /// once, plus the slot's shared bytes once: about the slot's size, not
+    /// the slot's stable-id array again for every piece (a piece's rows, in
+    /// stored order, have local ids spread over the whole slot).
+    #[tokio::test]
+    async fn a_pass_over_a_cell_in_pieces_fetches_about_the_cell_once() {
+        let (blob, json) = piece_read_blob();
+        let counting = StdArc::new(CountingLazyByteSource::new(blob));
+        counting.disable_sync();
+        let lazy = VectorReader::open_lazy(
+            StdArc::clone(&counting) as StdArc<dyn LazyByteSource>,
+            &json,
+            OpenOptions::for_object_store(),
+        )
+        .await
+        .expect("open lazy");
+        let fetched = counting.async_bytes_counter();
+        let slot_bytes = lazy.columns[0].subsection_range.len() as u64;
+        let before = fetched.load(AtomicOrdering::Relaxed);
+        let shared = lazy.cell_slot_shared_async(0).await.expect("shared");
+        let mut rows = 0;
+        let mut at = 0;
+        while at < PIECE_CELL_ROWS {
+            let end = (at + PIECE_ROWS).min(PIECE_CELL_ROWS);
+            let piece = lazy
+                .cell_piece_bytes_async(0, &shared, at..end)
+                .await
+                .expect("piece bytes");
+            rows += lazy
+                .decode_cell_piece(0, &shared, piece, at..end)
+                .expect("decode")
+                .len();
+            at = end;
+        }
+        let pass_bytes = fetched.load(AtomicOrdering::Relaxed) - before;
+        eprintln!(
+            "[piece-read] rows={rows} pieces={} slot_bytes={slot_bytes} pass_bytes={pass_bytes}",
+            PIECE_CELL_ROWS.div_ceil(PIECE_ROWS)
+        );
+        assert_eq!(rows, PIECE_CELL_ROWS);
+        // Each byte once, plus the gaps a coalesced fetch reads through.
+        assert!(
+            pass_bytes <= PIECE_PASS_SLACK * slot_bytes,
+            "a pass over the cell fetched {pass_bytes} bytes, over {PIECE_PASS_SLACK}x the \
+             slot's {slot_bytes}"
+        );
     }
 
     #[tokio::test]

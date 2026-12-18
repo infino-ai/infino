@@ -613,6 +613,14 @@ impl ConnectionMemoryBudget {
         self.used.load(Ordering::Relaxed)
     }
 
+    /// Bytes a reservation may still take before the budget passes `percent`
+    /// of its limit, as [`Self::try_reserve_within_share`] judges it, or
+    /// `None` for a measure-only budget.
+    pub(crate) fn share_room(&self, percent: usize) -> Option<usize> {
+        self.limit
+            .map(|limit| (limit.saturating_mul(percent) / 100).saturating_sub(self.used()))
+    }
+
     /// Bytes still free under the ceiling, or `None` for a measure-only budget.
     pub(crate) fn remaining(&self) -> Option<usize> {
         self.limit.map(|limit| limit.saturating_sub(self.used()))
