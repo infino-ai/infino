@@ -513,7 +513,8 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "scan_shape",
         Metadata("what a scan reads off the footer, derived from it alone"),
     ),
-    c("SuperfileReader", "heap_counted", NotACache),
+    c("SuperfileReader", "footer_counted", NotACache),
+    c("SuperfileReader", "footer_counted_indexed", NotACache),
     c("SuperfileReader", "scan_footer_heap_counted", NotACache),
     c(
         "SuperfileReader",

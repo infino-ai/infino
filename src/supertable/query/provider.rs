@@ -655,10 +655,11 @@ async fn open_indexed(
     Ok((reader, tier, indexed))
 }
 
-/// Count what `entry`'s cached reader keeps decoded against its cache's budget, each part once: the
-/// parsed footer, and the scan footer when the reader keeps its own copy, whichever statement first
-/// derives it. A scan footer made for one statement alone goes with it, so it is not counted.
-/// `parsed_bytes` sizes the parsed footer, and is asked only when this call counts it.
+/// Count what `entry`'s cached reader keeps decoded against its cache's budget: the parsed footer,
+/// topped up to its indexed size when a landing counted it without the page index, and the scan
+/// footer once when the reader keeps its own copy, whichever statement first derives it. A scan
+/// footer made for one statement alone goes with it, so it is not counted. `parsed_bytes` sizes
+/// the parsed footer, and is asked only until a count measured it with its page index.
 fn charge_footer(
     disk_cache: Option<&Arc<DiskCacheStore>>,
     entry: &SuperfileEntry,
@@ -669,9 +670,13 @@ fn charge_footer(
     let Some(cache) = disk_cache else { return };
     // The scan shape the reader keeps beside them (a few fields and a name per column) is left out,
     // so this undercounts it.
-    // Once per reader: a warm statement pays a load per file, not a cache lookup.
-    if reader.first_heap_count() {
-        cache.charge_heap(&entry.uri, reader, parsed_bytes());
+    // Until a count measured the footer with its page index (a landing counts it without): a
+    // warm statement then pays a load per file, not a cache lookup.
+    if !reader.footer_counted_indexed() {
+        let grown = reader.footer_charge(parsed_bytes(), true);
+        if grown > 0 {
+            cache.charge_heap(&entry.uri, reader, grown);
+        }
     }
     if !entry.scalar_stats.is_unavailable()
         && reader.keeps_scan_footer(footer)
@@ -8123,8 +8128,8 @@ pub(crate) mod tests {
             reader_cache::disk::{
                 HeapBudget,
                 test_support::{
-                    PROMOTE_TIMEOUT, RecordingStorage, cache_buffered, lazy_entries,
-                    reclaimable_lazy_entries,
+                    PROMOTE_TIMEOUT, RecordingStorage, cache_buffered, hold_every_fill_slot,
+                    lazy_entries, reclaimable_lazy_entries,
                 },
             },
             schema::change::{FieldPatch, SchemaPatch},
@@ -13642,6 +13647,41 @@ pub(crate) mod tests {
         assert_eq!(budget.charged(), footers, "counted at the scan");
     }
 
+    /// A file a landing counted before any scan, without its page index, is topped up to its
+    /// indexed footer by its first scan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_counted_at_landing_is_topped_up_by_its_first_scan() {
+        // Three files mapped whole and counted as a landing counts them, footer only, then one
+        // scan, which loads their page index.
+        // This test pins that the page index a scan adds after a landing's count is counted, as
+        // the first scan of a file no landing counted counts it.
+        let budget = HeapBudget::with_budget(None);
+        let (_storage, _cache_dir, cache, table, storage) = table_charged_to(budget);
+        let reader = table.reader().expect("reader");
+        let mut files = Vec::new();
+        for entry in &reader.manifest().superfiles {
+            let file = cache
+                .reader_synchronous_with_storage(
+                    &entry.uri,
+                    &entry.storage_path(),
+                    Arc::clone(&storage),
+                )
+                .await
+                .expect("load whole");
+            cache.count_footer(&entry.uri, &file);
+            files.push(file);
+        }
+        let landed: u64 = files.iter().map(|file| file.footer_heap_bytes()).sum();
+        assert_eq!(budget.charged(), landed, "counted at landing, footer only");
+        let _done = scan_all(statement_over(&table, &reader)).await;
+        let indexed: u64 = files
+            .iter()
+            .map(|file| file.parquet_metadata().memory_size() as u64)
+            .sum();
+        assert!(indexed > landed, "the scan loaded the page index");
+        assert_eq!(budget.charged(), indexed, "topped up at the scan");
+    }
+
     /// A file held whole in memory, found resident by its first scan, is counted then: it can leave.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_file_held_whole_in_memory_is_counted_at_its_first_scan() {
@@ -13890,9 +13930,12 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_filtered_statement_without_statistics_lets_its_files_go_when_it_ends() {
         // The NaN table opened without statistics behind a budget of one byte, short of memory,
-        // and one statement whose filter makes its scan read them first.
+        // and one statement whose filter makes its scan read them first. Its downloads wait until
+        // it ends, so no landing runs a pass of its own before.
         //  - after it runs, its files are still cached and counted;
-        //  - when it ends, every file goes and the count is back at zero, not past it.
+        //  - when it ends, every file goes but those still downloading;
+        //  - those land counted and their own pass lets them go: the count is back at zero, not
+        //    past it.
         // This test pins that the statement's own provider starts the pass at its end.
         let dir = TempDir::new().expect("tempdir");
         drop(nan_table(&dir));
@@ -13901,6 +13944,7 @@ pub(crate) mod tests {
         let budget = HeapBudget::with_budget(Some(1));
         let (_cache_dir, cache, table) =
             opened_charged_to(nan_options(storage).without_statistics(), budget);
+        let downloads = hold_every_fill_slot(&cache).await;
         let reader = table.reader().expect("reader");
         assert!(!reader.manifest().statistics_loaded());
         let ctx = statement_over(&table, &reader);
@@ -13924,6 +13968,7 @@ pub(crate) mod tests {
             0,
             "its end lets go of every file it can"
         );
+        drop(downloads);
         cache
             .wait_until_fills_settled(PROMOTE_TIMEOUT)
             .await

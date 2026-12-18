@@ -29,7 +29,7 @@ use std::{
     str,
     sync::{
         Arc, OnceLock, PoisonError, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -280,8 +280,12 @@ pub struct SuperfileReader {
     /// What a table scan reads off this file's footer on every statement, worked out by the first
     /// scan that asks ([`Self::scan_shape`]) and kept while the reader stays cached.
     scan_shape: OnceLock<Arc<ScanShape>>,
-    /// Whether a cache has counted what this reader keeps decoded ([`Self::first_heap_count`]).
-    heap_counted: AtomicBool,
+    /// The footer bytes a cache has counted for this reader: the most any count measured
+    /// ([`Self::footer_charge`]).
+    footer_counted: AtomicU64,
+    /// Whether that count measured the footer with its page index, after which a scan, which
+    /// measures that, asks no more.
+    footer_counted_indexed: AtomicBool,
     /// Whether a cache has counted the scan footer this reader keeps
     /// ([`Self::first_scan_footer_heap_count`]).
     scan_footer_heap_counted: AtomicBool,
@@ -1038,7 +1042,8 @@ impl SuperfileReader {
             page_index_loaded: OnceCell::new(),
             scan_footer: OnceLock::new(),
             scan_shape: OnceLock::new(),
-            heap_counted: AtomicBool::new(false),
+            footer_counted: AtomicU64::new(0),
+            footer_counted_indexed: AtomicBool::new(false),
             scan_footer_heap_counted: AtomicBool::new(false),
             source: Some(source),
             schema,
@@ -1077,7 +1082,34 @@ impl SuperfileReader {
     pub fn open_with(bytes: Bytes, opts: OpenOptions) -> Result<Self, ReadError> {
         // 1. Read all KV metadata via the footer module.
         let kv_map = footer::read_kv_metadata(&bytes)?;
+        Self::open_resident(bytes, kv_map, opts, |bytes| {
+            ArrowReaderMetadata::load(bytes, ArrowReaderOptions::new())
+                .map_err(|e| ReadError::Footer(footer::FooterError::Parquet(e)))
+        })
+    }
 
+    /// [`Self::open_with`] over `bytes` whose footer `parquet` another reader of the same file
+    /// already decoded (see [`Self::parquet_metadata`]): the footer is shared, not parsed again,
+    /// and neither is its page index when that one loaded it. The tail of `bytes` is still
+    /// checked, so a copy with a damaged footer is refused.
+    pub(crate) fn open_with_footer(
+        bytes: Bytes,
+        parquet: Arc<ParquetMetaData>,
+        opts: OpenOptions,
+    ) -> Result<Self, ReadError> {
+        footer::footer_range(&bytes).map_err(ReadError::Footer)?;
+        let kv_map = footer::extract_kv_map(&parquet).map_err(ReadError::Footer)?;
+        Self::open_resident(bytes, kv_map, opts, |_| resolve_arrow(parquet))
+    }
+
+    /// The eager open after its key-value metadata is read; `parse_footer` gives the parsed footer
+    /// once the keys check out.
+    fn open_resident(
+        bytes: Bytes,
+        kv_map: footer::KvMap,
+        opts: OpenOptions,
+        parse_footer: impl FnOnce(&Bytes) -> Result<ArrowReaderMetadata, ReadError>,
+    ) -> Result<Self, ReadError> {
         // 2. Validate required keys + format version.
         for k in kv::REQUIRED {
             if !kv_map.contains_key(*k) {
@@ -1124,8 +1156,7 @@ impl SuperfileReader {
         //    on first use instead, from these same resident bytes, so the
         //    paths that need it see identical metadata and pay no I/O for
         //    it either way.
-        let arrow_meta = ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new())
-            .map_err(|e| ReadError::Footer(footer::FooterError::Parquet(e)))?;
+        let arrow_meta = parse_footer(&bytes)?;
         let schema = arrow_meta.schema().clone();
 
         // 4. If FTS keys present, slice + open FtsReader.
@@ -1198,7 +1229,8 @@ impl SuperfileReader {
             page_index_loaded: OnceCell::new(),
             scan_footer: OnceLock::new(),
             scan_shape: OnceLock::new(),
-            heap_counted: AtomicBool::new(false),
+            footer_counted: AtomicU64::new(0),
+            footer_counted_indexed: AtomicBool::new(false),
             scan_footer_heap_counted: AtomicBool::new(false),
             source: None,
             schema,
@@ -1337,7 +1369,8 @@ impl SuperfileReader {
             page_index_loaded,
             scan_footer: self.scan_footer.clone(),
             scan_shape: self.scan_shape.clone(),
-            heap_counted: AtomicBool::new(false),
+            footer_counted: AtomicU64::new(0),
+            footer_counted_indexed: AtomicBool::new(false),
             scan_footer_heap_counted: AtomicBool::new(false),
             source: self.source.clone(),
             schema: Arc::clone(&self.schema),
@@ -1515,15 +1548,31 @@ impl SuperfileReader {
         Ok(kept)
     }
 
-    /// True for the first caller only: the one that should count what this reader keeps decoded
-    /// against a cache's budget. Later callers pay one load.
-    pub(crate) fn first_heap_count(&self) -> bool {
-        !self.heap_counted.load(Ordering::Acquire)
-            && !self.heap_counted.swap(true, Ordering::AcqRel)
+    /// What its parsed footer holds on the heap, measured as a scan measures it
+    /// (`ScanShape::footer_bytes`), so either counts the same file the same. The Arrow schema is
+    /// counted on neither: a fraction of the footer on a wide table.
+    pub(crate) fn footer_heap_bytes(&self) -> u64 {
+        self.footer.load().parquet().memory_size() as u64
     }
 
-    /// [`Self::first_heap_count`] for the scan footer this reader keeps, which a later statement
-    /// may derive after the first one counted the parsed footer.
+    /// The bytes more to count for this reader's footer, measured now at `bytes`: what it grew by
+    /// since the most any count measured, so a page index loaded after a first count is counted
+    /// too. `indexed` says the footer measured holds its page index.
+    pub(crate) fn footer_charge(&self, bytes: u64, indexed: bool) -> u64 {
+        if indexed {
+            self.footer_counted_indexed.store(true, Ordering::Release);
+        }
+        bytes.saturating_sub(self.footer_counted.fetch_max(bytes, Ordering::AcqRel))
+    }
+
+    /// Whether a count measured this reader's footer with its page index: a scan, which measures
+    /// that, then pays this one load per file.
+    pub(crate) fn footer_counted_indexed(&self) -> bool {
+        self.footer_counted_indexed.load(Ordering::Acquire)
+    }
+
+    /// True for the first caller only, for the scan footer this reader keeps, which a later
+    /// statement may derive after the first one counted the parsed footer.
     pub(crate) fn first_scan_footer_heap_count(&self) -> bool {
         !self.scan_footer_heap_counted.load(Ordering::Acquire)
             && !self.scan_footer_heap_counted.swap(true, Ordering::AcqRel)

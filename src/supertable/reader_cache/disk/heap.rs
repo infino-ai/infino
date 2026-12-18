@@ -873,8 +873,9 @@ impl HeapBudget {
     }
 
     /// [`Self::release_over_budget`] for a scan that just opened a file while its earlier files
-    /// leave use as their streams end. It walks only once [`MID_STATEMENT_STEP_DIVISOR`] of the
-    /// budget more is counted since the last walk.
+    /// leave use as their streams end, or a download that just landed and counted its file. It
+    /// walks only once [`MID_STATEMENT_STEP_DIVISOR`] of the budget more is counted since the last
+    /// walk.
     pub(crate) fn release_over_budget_if_due(&self) {
         let Some(budget) = self.budget() else { return };
         if self.sql_bytes() < self.next_walk.load(Ordering::Acquire) {
@@ -1131,6 +1132,16 @@ impl DiskCacheStore {
             .heap
             .get_or_init(|| self.heap_budget().reserve(0))
             .add(bytes);
+    }
+
+    /// Count `reader`'s footer as it stands now, with or without its page index, if it grew since
+    /// its last count: a scan that loads the page index after counts what that adds.
+    pub(crate) fn count_footer(&self, uri: &SuperfileUri, reader: &Arc<SuperfileReader>) {
+        let indexed = reader.loaded_parquet_metadata_with_page_index().is_some();
+        let grown = reader.footer_charge(reader.footer_heap_bytes(), indexed);
+        if grown > 0 {
+            self.charge_heap(uri, reader, grown);
+        }
     }
 }
 
