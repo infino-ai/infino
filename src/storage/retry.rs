@@ -418,6 +418,14 @@ const BODY_IDLE: Duration = Duration::from_secs(5);
 /// from the store keeps its budget.
 const REISSUE_WITHIN: Duration = Duration::from_secs(60);
 
+/// How long a read whose body keeps stalling (headers come, then no frame for [`BODY_IDLE`]) may
+/// go without keeping a byte it lacked before it fails: the window [`RETRY_TIMEOUT`] gives a
+/// request `object_store` retries itself. Past [`MAX_TRANSIENT_RETRIES`] stalls in a row a read is
+/// asked for again only within it. The count alone ended such a read after about 45 s, so a host
+/// whose reads all stall for a minute failed every read in flight, and a maintenance job lost the
+/// hours of work before it to one of them.
+const STALL_WITHIN: Duration = RETRY_TIMEOUT;
+
 /// Most second requests for reads' headers out at once across the process. Each holds its permit
 /// until it or its read's first request answers. One as stuck as its first holds it until
 /// `object_store`'s own retries end one of them: usually the first request's retry after the
@@ -551,31 +559,38 @@ impl<'a> Response<'a> {
 }
 
 /// When a read that stopped short may be asked for again: at most [`MAX_TRANSIENT_RETRIES`] times
-/// in a row without the read keeping bytes it lacked, and only within [`REISSUE_WITHIN`] of the
+/// in a row without the read keeping bytes it lacked, or, for a body that stalled, more often
+/// within [`STALL_WITHIN`] of the last bytes it kept; and only within [`REISSUE_WITHIN`] of the
 /// last time it heard from the store. A range read keeps the bytes each request brings, so a big
 /// one on a link that stalls now and then is bounded by its bytes, not by the count; a whole read
 /// starts over on every request and keeps none, so its count never starts again.
 struct Reissue {
     since: time::Instant,
     attempt: u32,
+    /// When the read last kept bytes it lacked, or started.
+    kept: time::Instant,
 }
 
 impl Reissue {
     fn new() -> Self {
+        let now = time::Instant::now();
         Self {
-            since: time::Instant::now(),
+            since: now,
             attempt: 0,
+            kept: now,
         }
     }
 
     /// Which re-issue comes next (from 0) and the backoff to sleep before it, or `None` once the
-    /// read may not be asked for again.
-    fn next(&mut self) -> Option<(u32, Duration)> {
-        if self.attempt >= MAX_TRANSIENT_RETRIES || self.since.elapsed() >= REISSUE_WITHIN {
+    /// read may not be asked for again. `stalled` says the last response's body stalled.
+    fn next(&mut self, stalled: bool) -> Option<(u32, Duration)> {
+        let counted_out = self.attempt >= MAX_TRANSIENT_RETRIES
+            && !(stalled && self.kept.elapsed() < STALL_WITHIN);
+        if counted_out || self.since.elapsed() >= REISSUE_WITHIN {
             return None;
         }
         let attempt = self.attempt;
-        self.attempt += 1;
+        self.attempt = self.attempt.saturating_add(1);
         Some((attempt, backoff(attempt)))
     }
 
@@ -584,9 +599,10 @@ impl Reissue {
         self.since = time::Instant::now();
     }
 
-    /// The read kept bytes it lacked: the count starts again.
+    /// The read kept bytes it lacked: the count and the stall window start again.
     fn advanced(&mut self) {
         self.attempt = 0;
+        self.kept = time::Instant::now();
     }
 }
 
@@ -804,7 +820,7 @@ async fn again(
         Stop::Failed(e) if !is_retryable(&e) => return Err(e),
         stop => stop,
     };
-    let Some((attempt, wait)) = reissue.next() else {
+    let Some((attempt, wait)) = reissue.next(matches!(stop, Stop::Idle)) else {
         return Err(match stop {
             Stop::Failed(e) => e,
             Stop::Idle => transient(uri, format!("no response bytes for {BODY_IDLE:?}")),
@@ -1677,6 +1693,13 @@ mod tests {
     /// Virtual time a test read may take before it is taken for looping: far past any read here.
     const TEST_READ_BOUND: Duration = Duration::from_secs(3600);
 
+    /// What one read of a body that never sends a frame costs: the GETs it makes and the virtual
+    /// time it takes before the read fails. Each GET is answered with headers, then stalls for
+    /// `BODY_IDLE`; the read asks again, past `MAX_TRANSIENT_RETRIES`, until `STALL_WITHIN` passes
+    /// without a byte. A change to either number is a change in a stalled read's cost.
+    const DEAD_BODY_GETS: usize = 47;
+    const DEAD_BODY_TIME: Duration = Duration::from_millis(302_150);
+
     type Body = BoxStream<'static, Result<Bytes, StorageError>>;
 
     /// `OBJECT`'s bytes in `range`.
@@ -2121,11 +2144,14 @@ mod tests {
         );
     }
 
-    /// A body stalled on every request ends the read with a transient error that names the stall.
+    /// A body stalled on every request ends the read with a transient error that names the stall,
+    /// once `STALL_WITHIN` has passed without a byte: past the count, not at it. One such read
+    /// costs [`DEAD_BODY_GETS`] GETs over [`DEAD_BODY_TIME`].
     #[tokio::test(start_paused = true)]
     async fn a_stall_on_every_request_ends_in_a_transient_error() {
         let hedges = UsageMeter::new();
         let opens = Opens::new();
+        let started = time::Instant::now();
         let r = read(0..3, &hedges, |range| {
             opens.note(&range);
             async move { Ok(response(range, stalling(vec![]))) }
@@ -2134,7 +2160,43 @@ mod tests {
         let e = r.expect_err("stalled every time");
         assert!(matches!(e, StorageError::TransientExhausted { .. }));
         assert!(e.to_string().contains("no response bytes"), "{e}");
-        assert_eq!(opens.count(), 1 + MAX_TRANSIENT_RETRIES as usize);
+        assert!(
+            opens.count() > 1 + MAX_TRANSIENT_RETRIES as usize,
+            "{}",
+            opens.count()
+        );
+        assert_eq!(opens.count(), DEAD_BODY_GETS);
+        assert!(started.elapsed() >= STALL_WITHIN, "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < STALL_WITHIN + BODY_IDLE + backoff(MAX_TRANSIENT_RETRIES),
+            "it stops at the first stall past the window: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(started.elapsed(), DEAD_BODY_TIME);
+    }
+
+    /// A read whose body stalls more times in a row than the count, while the store keeps
+    /// answering, is still asked for again within `STALL_WITHIN`, and gathers its bytes once the
+    /// body moves: a minute of stalls does not end it.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_outlasts_a_burst_of_stalls_past_the_count() {
+        let hedges = UsageMeter::new();
+        let opens = Opens::new();
+        let stalls = 2 * MAX_TRANSIENT_RETRIES as usize;
+        let r = read(0..5, &hedges, |range| {
+            let stalled = opens.note(&range) < stalls;
+            async move {
+                Ok(if stalled {
+                    response(range, stalling(vec![]))
+                } else {
+                    whole(range)
+                })
+            }
+        })
+        .await
+        .expect("the body moves again");
+        assert_eq!(&r[..], b"abcde");
+        assert_eq!(opens.count(), stalls + 1);
     }
 
     /// Headers that have not arrived after `STUCK_AFTER` get a second request, which answers.
