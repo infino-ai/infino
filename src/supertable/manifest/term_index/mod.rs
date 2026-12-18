@@ -50,7 +50,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
 };
@@ -402,6 +402,11 @@ impl TermIndexError {
     /// meets any other failure keeps the reference and waits.
     pub(crate) fn calls_for_rebuild(&self) -> bool {
         self.as_permanent().is_some()
+    }
+
+    /// Whether the object is gone from storage.
+    pub(crate) fn is_not_found(&self) -> bool {
+        matches!(self, Self::Storage(StorageError::NotFound { .. }))
     }
 
     /// Whether the artifact is in a layout this engine no longer reads.
@@ -3211,6 +3216,22 @@ pub(crate) struct TermIndex {
     /// Requests each batched lookup has in flight at most; see
     /// [`SLICE_REQUESTS_AT_ONCE`].
     requests_at_once: usize,
+    /// The first object of this index a read found gone from storage. Objects
+    /// are content-addressed and never rewritten, so one gone stays gone: the
+    /// index cannot answer for what it routes through that object, and the
+    /// manifest stops handing it out (see `ManifestPartLoader::term_index`).
+    missing: Arc<OnceLock<String>>,
+}
+
+/// `result`, with the object a `NotFound` in it names kept in `missing`.
+fn note_missing<T>(
+    missing: &OnceLock<String>,
+    result: Result<T, TermIndexError>,
+) -> Result<T, TermIndexError> {
+    if let Err(TermIndexError::Storage(StorageError::NotFound { uri })) = &result {
+        let _ = missing.set(uri.clone());
+    }
+    result
 }
 
 /// The first tick a use of a [`Resident`] entry takes. Entries taken in
@@ -3427,7 +3448,13 @@ impl TermIndex {
             promote,
             fetch_budget_bytes: SLICE_FETCH_BUDGET_BYTES,
             requests_at_once: SLICE_REQUESTS_AT_ONCE,
+            missing: Arc::default(),
         }
+    }
+
+    /// The first object of this index a read found gone from storage.
+    pub(crate) fn missing_object(&self) -> Option<&str> {
+        self.missing.get().map(String::as_str)
     }
 
     /// Whether a slice of length `len` is small enough to read whole in one
@@ -4467,7 +4494,8 @@ impl TermIndex {
                 return Ok(Bytes::from(bytes));
             }
         }
-        Ok(self.storage.get_range(&slice_uri(hash), range).await?)
+        let read = self.storage.get_range(&slice_uri(hash), range).await;
+        note_missing(&self.missing, read.map_err(TermIndexError::from))
     }
 
     /// Reads bytes `range` of slice `hash` and returns `decode` of them, run
@@ -4575,9 +4603,9 @@ impl TermIndex {
                 let reading = SharedRead::join(&self.tier_chunks, *hash, disk_reads);
                 let read = reading.cell().get_or_try_init(fetch).await.cloned();
                 drop(reading);
-                read?
+                note_missing(&self.missing, read)?
             }
-            false => fetch().await?,
+            false => note_missing(&self.missing, fetch().await)?,
         };
         let (kept, evicted) = self
             .tier_chunks
@@ -4903,11 +4931,13 @@ impl TermIndex {
                 let end = chunks[last].offset.checked_add(chunks[last].len);
                 let storage = Arc::clone(&self.storage);
                 let cache = Arc::clone(&self.tier_chunks);
+                let missing = Arc::clone(&self.missing);
                 let object = *object;
                 let keys: Vec<(ContentHash, u64)> =
                     refs.iter().map(|(_, c)| (object, c.offset)).collect();
                 task::spawn(async move {
-                    let read = read_span(storage, &uri, start, end, refs).await;
+                    let read =
+                        note_missing(&missing, read_span(storage, &uri, start, end, refs).await);
                     let mut cache = cache.lock().expect("tier chunk cache lock");
                     for key in &keys {
                         cache.in_flight.remove(key);
@@ -4986,10 +5016,11 @@ impl TermIndex {
         let end = ahead
             .last()
             .map_or(level.offset, |last| last.offset + last.len);
-        let bytes = self
+        let read = self
             .storage
             .get_range(&tier_uri(object), level.offset..end)
-            .await?;
+            .await;
+        let bytes = note_missing(&self.missing, read.map_err(TermIndexError::from))?;
         // A read shorter than the level asked for fails it. One that ends in a
         // level read ahead keeps the levels that arrived whole: the rest are
         // read, and fail, only when a query reaches them.
@@ -15849,24 +15880,56 @@ mod tests {
         assert!(!optimize_writes_term_index(&st, &faults));
     }
 
-    /// A slice the root names that is gone fails the read.
+    /// A slice the root names that is gone is read around: the index only
+    /// narrows which superfiles a read opens, so reads answer as a table
+    /// without one does, with the rows they had before the slice went. At
+    /// most the read that finds it gone fails; every read after it works,
+    /// and optimize rebuilds the index.
     #[test]
-    fn a_missing_slice_fails_the_read() {
+    fn a_missing_slice_is_read_around_until_optimize_rebuilds_it() {
         let (dir, storage, st, _) = optimized_fragmented_table();
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         let (_, root) = live_and_covered(&st, &storage, &rt);
+        let reader = st.reader().expect("reader");
+        let count = reader.count("title", "alpha", BoolMode::Or).expect("count");
+        let rows = reader
+            .token_match("title", "alpha", BoolMode::Or)
+            .expect("token match")
+            .len();
+        assert!(count > 0);
+        drop(reader);
         drop(st);
         for slice in root.layers.iter().flat_map(|s| s.slices.iter()) {
             fs::remove_file(dir.path().join(slice_uri(&slice.content_hash))).expect("remove slice");
         }
         let st = Supertable::open(fresh_options(&storage)).expect("open");
         let reader = st.reader().expect("reader");
-        let e = InfinoError::from(
+        // The read that finds a slice gone may fail; the open may have found it first.
+        let _ = reader.token_match("title", "alpha", BoolMode::Or);
+        assert_eq!(
             reader
                 .token_match("title", "alpha", BoolMode::Or)
-                .expect_err("the read fails"),
+                .expect("the next read works")
+                .len(),
+            rows
         );
-        assert!(matches!(e, InfinoError::Backend(_)), "{e}");
+        assert_eq!(
+            reader.count("title", "alpha", BoolMode::Or).expect("count"),
+            count
+        );
+        drop(reader);
+
+        maintenance_only_optimize(&st);
+        let reader = st.reader().expect("reader");
+        assert!(
+            st.block_on_query(reader.manifest().term_index())
+                .expect("the rebuilt index loads")
+                .is_some()
+        );
+        assert_eq!(
+            reader.count("title", "alpha", BoolMode::Or).expect("count"),
+            count
+        );
     }
 
     /// A commit on a table whose root is in an old layout succeeds: the

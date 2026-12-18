@@ -20,6 +20,10 @@
 //!                        skip keys the latest manifest names ──► DELETE the rest
 //! ```
 //!
+//! From the pointer re-read to the last DELETE the sweep holds the handle's fence, so no commit on
+//! the handle publishes a manifest naming a key between the keep-set and the delete, and a commit
+//! that found a key stored before it went writes it again (see [`fence`](super::fence)).
+//!
 //! An upload whose commit has not landed is in no committed manifest, so no commit can have
 //! recorded it, and this sweep cannot delete it. Objects no commit ever published (a failed or
 //! crashed commit, keys lost with a process that died during the grace) are orphans for
@@ -41,7 +45,10 @@ use crate::{
     supertable::{
         ManifestSnapshot,
         error::GcError,
-        gc::{delete_objects, list_refs, refresh_to_committed, term_index_slices},
+        gc::{
+            delete_objects, forget_seen_term_index_objects, list_refs, refresh_to_committed,
+            term_index_slices,
+        },
         handle::SupertableInner,
         manifest::{ManifestLoadError, SuperfileEntry, commit::manifest_uri, list::RoutingRef},
         wal::persistence::WalStore,
@@ -137,6 +144,7 @@ pub(in crate::supertable) async fn reclaim(
     superseded: Superseded,
 ) -> Result<ReclaimReport, GcError> {
     let storage = inner.options.storage.clone().ok_or(GcError::NoStorage)?;
+    let sweeping = inner.reclaim_fence.sweep().await;
     if let Err(error) = refresh_to_committed(inner).await {
         // A purge took the objects this sweep exists to delete, so there is
         // nothing left to do and nothing worth reporting. The keys are let go
@@ -165,6 +173,8 @@ pub(in crate::supertable) async fn reclaim(
         orphaned_slices(storage.as_ref(), &term_index_roots, latest.term_index_ref()).await,
     );
 
+    let swept: HashSet<String> = targets.iter().cloned().collect();
+    forget_seen_term_index_objects(inner, &swept);
     delete_objects(inner, &storage, targets, |key, result| match result {
         Ok(()) => report.deleted += 1,
         Err(error) => {
@@ -173,6 +183,7 @@ pub(in crate::supertable) async fn reclaim(
         }
     })
     .await;
+    sweeping.deleted(swept);
 
     debug!(
         deleted = report.deleted,
@@ -317,6 +328,7 @@ mod tests {
         future::Future,
         ops::Range,
         path::Path,
+        pin::{Pin, pin},
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         thread,
         time::{Duration, SystemTime},
@@ -326,7 +338,7 @@ mod tests {
     use bytes::Bytes;
     use object_store::MultipartUpload;
     use tempfile::{TempDir, tempdir};
-    use tokio::{runtime::Builder, sync::Notify};
+    use tokio::{runtime::Builder, sync::Notify, time::timeout};
 
     use super::*;
     use crate::{
@@ -334,12 +346,15 @@ mod tests {
         storage::{LocalFsStorageProvider, ObjectMeta, StorageError, StorageProvider},
         supertable::{
             Supertable,
+            error::{BuildError, CommitError},
             gc::term_index_slices,
             manifest::{
                 commit::POINTER_PATH, list::RoutingRef, part::ContentHash,
                 term_index::STORAGE_PREFIX as TERM_INDEX_STORAGE_PREFIX,
             },
-            writer::{CommitListMetadata, persist_commit_async},
+            writer::{
+                CommitListMetadata, persist_commit_async, put_content_addressed, stamp_with_retries,
+            },
         },
         test_helpers::{build_title_batch, default_supertable_options},
     };
@@ -349,6 +364,9 @@ mod tests {
 
     /// Superfiles in the compaction fixture: enough small ones for the planner to merge them.
     const COMPACTION_INPUTS: usize = 10;
+
+    /// How long a test lets a fenced sweep run before taking it as waiting for the fence.
+    const FENCE_WAIT: Duration = Duration::from_millis(500);
 
     /// Local storage wrapped so a test can see and steer what the sweep does: it counts LISTs,
     /// can hold the next pointer swap until released (a commit stalled between its upload and its
@@ -503,10 +521,11 @@ mod tests {
     }
 
     /// A commit stalled between its upload and its pointer swap. One commit is stuck between
-    /// uploading its superfile and swapping the pointer, long enough that its upload is older than any grace, while the
-    /// previous commit's deferred sweep runs. A listing sweep takes the upload for garbage; this
-    /// sweep deletes only what committed manifests dropped, so the upload survives and the stuck
-    /// commit lands on a file that is still there.
+    /// uploading its superfile and swapping the pointer, long enough that its upload is older than
+    /// any grace, while the previous commit's deferred sweep runs. A listing sweep takes the upload
+    /// for garbage; this sweep deletes only what committed manifests dropped, and waits for the
+    /// swap besides (see `ReclaimFence`), so the upload survives and the stuck commit lands on a
+    /// file that is still there.
     #[test]
     fn a_commit_stuck_before_its_pointer_swap_keeps_its_upload() {
         let dir = tempdir().expect("tempdir");
@@ -538,13 +557,15 @@ mod tests {
                 .find(|key| !committed.contains(key))
                 .expect("the stuck commit uploaded its superfile");
             backdate(&dir, &upload);
-            let report = reclaim(st.inner(), previous_commit).await;
+            let mut sweep = pin!(reclaim(st.inner(), previous_commit));
+            let swept_while_stuck = timeout(FENCE_WAIT, &mut sweep).await.is_ok();
             // Released before any assertion, so a failure cannot leave the commit stuck.
             let survived = exists(&dir, &upload);
             storage.swap_released.notify_one();
-            let report = report.expect("reclaim");
+            let report = sweep.await.expect("reclaim");
+            assert!(!swept_while_stuck, "the sweep waits for the pointer swap");
             assert!(
-                survived,
+                survived && exists(&dir, &upload),
                 "the stuck commit's upload was deleted: {report:?}"
             );
             report
@@ -851,5 +872,178 @@ mod tests {
                 "{key} outlived the sweep but the latest root does not name it"
             );
         }
+    }
+
+    /// A table whose term-index root an optimize replaced, as `an_optimize_..._live_slices` builds
+    /// it, with the root it replaced and what the optimize dropped, not yet swept. The replaced
+    /// root names slices the new one does not, which is what the sweep deletes.
+    fn replaced_term_index(storage: &Arc<Hooked>) -> (Arc<Supertable>, RoutingRef, Superseded) {
+        let st = Arc::new(table(storage));
+        for i in 0..COMPACTION_INPUTS {
+            commit_title(&st, &format!("token{i} marker"));
+        }
+        st.inner().take_superseded();
+        let replaced = st
+            .inner()
+            .manifest
+            .load_full()
+            .term_index_ref()
+            .expect("the table has a term index")
+            .clone();
+        st.optimize(&OptimizeOptions::compact(CompactionSettings {
+            target_superfile_size_mb: 1,
+            min_fill_percent: 1,
+            ..CompactionSettings::default()
+        }))
+        .expect("optimize");
+        let superseded = st.inner().take_superseded();
+        let latest = st.inner().manifest.load_full();
+        let latest_root = latest.term_index_ref().expect("a rebuilt index").clone();
+        assert_ne!(
+            latest_root.uri, replaced.uri,
+            "the optimize replaced the root"
+        );
+        let kept: HashSet<String> = block_on(term_index_slices(storage.as_ref(), &latest_root))
+            .expect("latest slices")
+            .into_iter()
+            .collect();
+        let dropped = block_on(term_index_slices(storage.as_ref(), &replaced))
+            .expect("replaced slices")
+            .into_iter()
+            .filter(|slice| !kept.contains(slice))
+            .count();
+        assert!(
+            dropped > 0,
+            "the replaced root names slices the new one does not"
+        );
+        (st, replaced, superseded)
+    }
+
+    /// Publish a successor that names `root` again, through `inner`'s stamp path, after
+    /// `before_publish` runs. The root is put first, as a rebuild that cut the same bytes puts
+    /// it: it is stored, so the put writes nothing.
+    async fn republish_root(
+        inner: &SupertableInner,
+        root: &RoutingRef,
+        before_publish: impl Fn() -> BoxedWait,
+    ) -> Result<(), BuildError> {
+        let storage = inner.options.storage.clone().expect("storage");
+        stamp_with_retries(inner, &storage, "republished root", |old| {
+            let (storage, wait) = (Arc::clone(&storage), before_publish());
+            async move {
+                let (bytes, _) = storage.get(&root.uri).await.map_err(CommitError::from)?;
+                let stored = put_content_addressed(storage.as_ref(), |_| root.uri.clone(), bytes)
+                    .await
+                    .map_err(CommitError::from)?;
+                assert_eq!(stored.content_hash, root.content_hash);
+                wait.await;
+                Ok(Some(old.with_term_index(root.clone(), false)))
+            }
+        })
+        .await
+    }
+
+    /// What a republish waits on before it returns its manifest.
+    type BoxedWait = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// Whether the root the latest manifest names, and every slice and tier object it names, are
+    /// stored: whether reads through the manifest can use its term index.
+    fn latest_term_index_is_whole(st: &Supertable, storage: &Arc<Hooked>, dir: &TempDir) -> bool {
+        let latest = st.inner().manifest.load_full();
+        let Some(root) = latest.term_index_ref() else {
+            return true;
+        };
+        exists(dir, &root.uri)
+            && block_on(term_index_slices(storage.as_ref(), root))
+                .expect("the root loads")
+                .iter()
+                .all(|object| exists(dir, object))
+    }
+
+    /// A rebuild that cuts a term-index root an optimize replaced publishes it again while the
+    /// optimize's sweep runs, its swap held up. The sweep waits for the swap and then keeps the
+    /// root and its slices, which the manifest it publishes names: without the fence, the sweep
+    /// read the manifest before it and deleted them, and every read through the index failed.
+    #[test]
+    fn a_root_published_again_while_the_sweep_runs_keeps_its_slices() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let (st, replaced, superseded) = replaced_term_index(&storage);
+
+        storage.stall_next_swap.store(true, Ordering::Relaxed);
+        let publisher = Arc::clone(&st);
+        let root = replaced.clone();
+        let republish = thread::spawn(move || {
+            publisher.block_on_query(republish_root(publisher.inner(), &root, || {
+                Box::pin(async {})
+            }))
+        });
+        let (swept_while_stuck, report) = block_on(async {
+            storage.swap_reached.notified().await;
+            let mut sweep = pin!(reclaim(st.inner(), superseded));
+            let swept_while_stuck = timeout(FENCE_WAIT, &mut sweep).await.is_ok();
+            storage.swap_released.notify_one();
+            (swept_while_stuck, sweep.await.expect("reclaim"))
+        });
+        republish
+            .join()
+            .expect("republish thread")
+            .expect("republished");
+
+        assert!(!swept_while_stuck, "the sweep waits for the pointer swap");
+        let latest = st.inner().manifest.load_full();
+        assert_eq!(latest.term_index_ref(), Some(&replaced));
+        assert!(
+            latest_term_index_is_whole(&st, &storage, &dir),
+            "the published root names objects the sweep deleted: {report:?}"
+        );
+    }
+
+    /// A rebuild finds a replaced root and its slices still stored, so writes none of them, and the
+    /// optimize's sweep deletes them before the rebuild publishes. The publish finds them gone and
+    /// gives the attempt up rather than name them; whatever the table publishes after it is
+    /// readable. Without the ticket, the manifest named a root that was gone.
+    #[test]
+    fn a_publish_that_found_objects_stored_before_a_sweep_deleted_them_does_not_name_them() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let (st, replaced, superseded) = replaced_term_index(&storage);
+
+        let put_done = Arc::new(Notify::new());
+        let sweep_done = Arc::new(Notify::new());
+        let first = Arc::new(AtomicBool::new(true));
+        let republished = block_on(async {
+            let republish = republish_root(st.inner(), &replaced, || {
+                let (put_done, sweep_done) = (Arc::clone(&put_done), Arc::clone(&sweep_done));
+                let first = first.swap(false, Ordering::SeqCst);
+                Box::pin(async move {
+                    if first {
+                        put_done.notify_one();
+                        sweep_done.notified().await;
+                    }
+                })
+            });
+            let sweep = async {
+                put_done.notified().await;
+                let report = reclaim(st.inner(), superseded).await.expect("reclaim");
+                assert!(
+                    report.deleted > 0,
+                    "the sweep deleted the replaced root's objects"
+                );
+                assert!(!exists(&dir, &replaced.uri), "the replaced root is gone");
+                sweep_done.notify_one();
+            };
+            let (republished, ()) = tokio::join!(republish, sweep);
+            republished
+        });
+
+        let latest = st.inner().manifest.load_full();
+        if republished.is_ok() {
+            assert_eq!(latest.term_index_ref(), Some(&replaced));
+        }
+        assert!(
+            latest_term_index_is_whole(&st, &storage, &dir),
+            "the latest manifest names a term-index object that is gone ({republished:?})"
+        );
     }
 }

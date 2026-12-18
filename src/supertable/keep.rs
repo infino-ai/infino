@@ -153,6 +153,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableInner", "last_pointer_check", NotACache),
     c("SupertableInner", "last_pointer_etag", NotACache),
     c("SupertableInner", "superseded", NotACache),
+    c("SupertableInner", "reclaim_fence", NotACache),
     c(
         "SupertableInner",
         "live_superfiles",
@@ -466,6 +467,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     ),
     c("TermIndex", "fetch_budget_bytes", NotACache),
     c("TermIndex", "requests_at_once", NotACache),
+    c("TermIndex", "missing", NotACache),
     c(
         "TierChunks",
         "resident",

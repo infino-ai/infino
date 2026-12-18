@@ -4,7 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future, iter,
-    sync::Arc,
+    sync::{Arc, PoisonError},
     time::{Duration, SystemTime},
 };
 
@@ -12,6 +12,7 @@ use futures::{StreamExt, future::try_join_all, stream};
 use tokio::task::spawn_blocking;
 use tracing::{debug, error, info, warn};
 
+pub(in crate::supertable) mod fence;
 pub(in crate::supertable) mod superseded;
 
 use crate::{
@@ -238,6 +239,22 @@ async fn delete_objects(
             future::ready(())
         })
         .await;
+}
+
+/// Forget which term-index objects this handle has found stored, once a sweep deletes any:
+/// maintenance trusts that record over asking storage again (see `check_objects`), and a root
+/// naming a deleted object must be found out and rebuilt rather than folded over.
+fn forget_seen_term_index_objects(inner: &SupertableInner, keys: &HashSet<String>) {
+    if keys
+        .iter()
+        .any(|key| key.starts_with(TERM_INDEX_STORAGE_PREFIX))
+    {
+        inner
+            .term_index_objects_seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
 }
 
 /// Drop the cached copies of the objects about to be deleted. A sweep's keys mix every kind of
@@ -546,6 +563,9 @@ pub(super) async fn gc_storage_sweep_for_inner(
     //
     // The same re-read vets the absent superfiles, which is why they alone can trigger it: the HEADs
     // above already ran, so only a key the newer manifest still references is loss.
+    // From the re-read of the pointer to the last delete, no publish on this handle swaps the
+    // pointer: one would name an object this sweep is about to delete (see `fence`).
+    let sweeping = inner.reclaim_fence.sweep().await;
     let mut checked_manifest_id = live_manifest_id;
     if !candidates.is_empty() || !absent.is_empty() {
         refresh_to_committed(inner).await?;
@@ -581,6 +601,8 @@ pub(super) async fn gc_storage_sweep_for_inner(
             key
         })
         .collect();
+    let swept: HashSet<String> = keys.iter().cloned().collect();
+    forget_seen_term_index_objects(inner, &swept);
     delete_objects(inner, &storage, keys, |key, result| match result {
         Ok(()) => {
             let (size, last_modified) = listed[&key];
@@ -604,6 +626,7 @@ pub(super) async fn gc_storage_sweep_for_inner(
         }
     })
     .await;
+    sweeping.deleted(swept);
 
     // A routine sweep stays at `debug`. One that deleted a young superfile (only possible with a
     // gap shorter than a commit can take) or failed a delete is the one worth reading.

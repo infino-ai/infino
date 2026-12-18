@@ -186,6 +186,7 @@ use crate::{
         CommitError as SupertableCommitError, ManifestLoadError,
         build::{fanout_shards, fanout_shards_metered, fanout_within_memory},
         error::{BuildError, ManifestError, QueryError},
+        gc::fence::PublishTicket,
         handle::{
             GLOBAL_VECTOR_KMEANS_ITERS, GLOBAL_VECTOR_KMEANS_SEED, Supertable, SupertableInner,
             hidden_vector_cell_count, user_vector_cell_count,
@@ -15163,6 +15164,8 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
     // compaction slot this pass already holds; concurrent drains bump
     // counts, never the grid.
     let max_retries = inner.options.max_commit_retries.max(1);
+    // Before the first attempt writes anything its manifest names; see `ReclaimFence`.
+    let ticket = inner.reclaim_fence.ticket();
     for attempt in 0..max_retries {
         let manifest = inner.manifest.load_full();
         let (clusters, fresh_routing) = match manifest.get_partition_strategy() {
@@ -15276,6 +15279,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             None,
             None,
             None,
+            Some(&ticket),
         )
         .await
         {
@@ -15901,6 +15905,8 @@ where
     Fut: std::future::Future<Output = Result<Option<ManifestSnapshot>, BuildError>>,
 {
     let max_attempts = budget.max_attempts.max(1);
+    // Before the first attempt builds anything its manifest names; see `ReclaimFence`.
+    let ticket = inner.reclaim_fence.ticket();
     let mut next_id_floor: u64 = 0;
     let mut lost_races: u32 = 0;
     let mut reloads: u32 = 0;
@@ -15925,8 +15931,12 @@ where
         };
         let attempted_id = new_manifest.get_manifest_id();
         match get_current_manifest_etag(storage, Arc::clone(&old)).await {
-            Ok(prev_etag) => match new_manifest
-                .write(storage.as_ref(), prev_etag.as_deref(), &[])
+            Ok(prev_etag) => match ticket
+                .publish(
+                    storage.as_ref(),
+                    &new_manifest,
+                    new_manifest.write(storage.as_ref(), prev_etag.as_deref(), &[]),
+                )
                 .await
             {
                 Ok(()) => {
@@ -17194,6 +17204,8 @@ async fn persist_commit_with_layer_async(
         let max_attempts = MAX_COMMIT_ATTEMPTS.max(max_retries);
         let mut stalled: u32 = 0;
         let mut seen_at_last_loss = inner.manifest.load().get_manifest_id();
+        // Before the first attempt writes anything its manifest names; see `ReclaimFence`.
+        let ticket = inner.reclaim_fence.ticket();
         for lost in 0..max_attempts {
             let old = inner.manifest.load_full();
             // A prior attempt found its id occupied by a crash-orphaned
@@ -17259,6 +17271,7 @@ async fn persist_commit_with_layer_async(
                 reserved_layers.as_deref_mut(),
                 None,
                 None,
+                Some(&ticket),
             )
             .await
             {
@@ -17760,6 +17773,9 @@ pub(crate) async fn try_commit_attempt(
     mut rebuilt_parts: Option<&mut RebuiltParts>,
     // Checked immediately before the pointer PUT; see [`CommitFence`].
     fence: Option<&mut dyn CommitFence>,
+    // Taken by the caller before its first attempt wrote anything; the publish is checked
+    // against the handle's sweeps through it (see `ReclaimFence`).
+    ticket: Option<&PublishTicket<'_>>,
 ) -> Result<ManifestSnapshot, SupertableCommitError> {
     // 1. Write each new superfile's bytes to storage in parallel.
     write_superfile_list(
@@ -17999,18 +18015,30 @@ pub(crate) async fn try_commit_attempt(
         .flat_map(|ep| ep.objects())
         .chain(stored_rollups)
         .collect();
-    // Whatever this commit's safety rests on has to still hold here. What is left after it is the
-    // manifest parts and list and then the pointer PUT — small writes, not the uploads above.
-    if let Some(fence) = fence {
-        fence.check().await.inspect_err(|e| {
-            if matches!(e, SupertableCommitError::InputsChanged { .. }) {
-                record("lost", "seal");
-            }
-        })?;
+    let write = async {
+        // Whatever this commit's safety rests on has to still hold here. What is left after it is
+        // the manifest parts and list and then the pointer PUT — small writes, not the uploads
+        // above. Checked inside the publish, so a sweep the publish waited for does not come
+        // between the check and the swap.
+        if let Some(fence) = fence {
+            fence.check().await.inspect_err(|e| {
+                if matches!(e, SupertableCommitError::InputsChanged { .. }) {
+                    record("lost", "seal");
+                }
+            })?;
+        }
+        new_manifest
+            .write(storage.as_ref(), prev_etag.as_deref(), &encoded_parts)
+            .await
+    };
+    match ticket {
+        Some(ticket) => {
+            ticket
+                .publish(storage.as_ref(), &new_manifest, write)
+                .await?
+        }
+        None => write.await?,
     }
-    new_manifest
-        .write(storage.as_ref(), prev_etag.as_deref(), &encoded_parts)
-        .await?;
     // Silence the unused-import warning when no path uses
     // `PartId` / `part_mod` directly (helpers consume them
     // from inside `build_part_and_entry`).
@@ -18182,6 +18210,8 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
         return Ok(Vec::new());
     };
     let max_retries = inner.options.max_commit_retries.max(1);
+    // Before any part this publish names is written; see `ReclaimFence`.
+    let ticket = inner.reclaim_fence.ticket();
     let mut next_id_floor: u64 = 0;
     for attempt in 0..max_retries {
         let old = inner.manifest.load_full();
@@ -18210,8 +18240,12 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
                 return Err(e);
             }
         };
-        match new_manifest
-            .write(storage.as_ref(), prev_etag.as_deref(), &[])
+        match ticket
+            .publish(
+                storage.as_ref(),
+                &new_manifest,
+                new_manifest.write(storage.as_ref(), prev_etag.as_deref(), &[]),
+            )
             .await
         {
             Ok(()) => {
@@ -29122,6 +29156,7 @@ mod lost_write_span_tests {
                 None,
                 None,
                 fence,
+                None,
             )
             .instrument(attempt_span()),
         );

@@ -69,7 +69,7 @@ use crate::{
     },
     supertable::{
         ManifestLoadError, SuperfileUri, SupertableStats,
-        gc::superseded::Superseded,
+        gc::{fence::ReclaimFence, superseded::Superseded},
         manifest::commit::{PointerProbe, probe_pointer, read_pointer},
         optimize::compact::RetiredScratch,
         options::Consistency,
@@ -534,6 +534,10 @@ pub(super) struct SupertableInner {
     /// Keys this handle's commits dropped since its last deferred sweep was scheduled. Every
     /// pointer-swapping commit adds to it (`note_superseded`); scheduling a sweep takes it all.
     pub(super) superseded: Mutex<Superseded>,
+    /// Keeps this handle's sweeps from deleting an object one of its publishes names: a sweep
+    /// holds it from reading the latest manifest to its last delete, a publish from its check to
+    /// its pointer swap.
+    pub(super) reclaim_fence: ReclaimFence,
     /// The superfiles of the manifest with this id, kept for the disk cache's eviction so it is
     /// built once per manifest and not per eviction (`live_superfiles`).
     live_superfiles: Mutex<Option<(u64, Arc<FxHashSet<SuperfileUri>>)>>,
@@ -2856,6 +2860,7 @@ async fn build_handle(
         last_pointer_check: Mutex::new(None),
         last_pointer_etag: Mutex::new(None),
         superseded: Mutex::default(),
+        reclaim_fence: ReclaimFence::default(),
         live_superfiles: Mutex::default(),
         pointer_vanished: OnceLock::new(),
         unowned_hits_warned: OnceLock::new(),

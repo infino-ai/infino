@@ -1516,6 +1516,8 @@ impl Supertable {
         // Parts rebuilt for the batch's removals, reused by any retry.
         let mut rebuilt_parts = RebuiltParts::default();
         let started = Instant::now();
+        // Before the first attempt writes anything its manifest names; see `ReclaimFence`.
+        let ticket = inner.reclaim_fence.ticket();
 
         // Ends through the arms below: a commit, an error, or a lost race
         // with neither attempts nor time left.
@@ -1654,6 +1656,7 @@ impl Supertable {
                 Some(&mut reserved_run),
                 Some(&mut rebuilt_parts),
                 Some(&mut fence),
+                Some(&ticket),
             )
             .instrument(detail_span!(
                 "compaction_commit_attempt",
