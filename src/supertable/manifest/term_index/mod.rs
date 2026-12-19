@@ -977,7 +977,10 @@ impl RootToWrite {
     /// Write the root; idempotent by content hash. Once written it is also
     /// kept in `disk_cache`, when one is attached: the next commit, and
     /// the queries that read this root, find it there instead of fetching
-    /// back what this process just wrote.
+    /// back what this process just wrote. The cache is filled on a task of
+    /// its own, which this does not wait for: a commit's pointer swap waits
+    /// for this write, and the fill is local-disk work the swap does not
+    /// need. A read that comes before the fill lands fetches the root.
     pub(crate) async fn write(
         self,
         storage: &dyn StorageProvider,
@@ -989,7 +992,8 @@ impl RootToWrite {
             crate::supertable::writer::put_content_addressed(storage, |_| uri, bytes.clone())
                 .await?;
         if let Some(cache) = disk_cache {
-            cache.put(reference.content_hash, bytes).await;
+            let cache = Arc::clone(cache);
+            tokio::spawn(async move { cache.put(reference.content_hash, bytes).await });
         }
         Ok(written)
     }
