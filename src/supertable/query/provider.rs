@@ -2932,6 +2932,8 @@ impl SupertableProvider {
     /// and its values share, with no column read. A row in no group (a NULL, or a
     /// value the statistics do not list) has its keys read and is counted by
     /// them, as is every row of a superfile with no `keyword` postings for a key.
+    /// Where the term index counts every document of a superfile under one of a key's values,
+    /// the value with the most is not read: its rows are the selection's no other value holds.
     /// Groups no row holds are left out.
     pub(crate) async fn group_counts(
         &self,
@@ -2975,11 +2977,26 @@ impl SupertableProvider {
                 );
                 async move {
                     let reader = provider.plan_reader(&plan, &entry).await?;
+                    // Where every document of the file holds one of a key's listed values, the
+                    // value with the most documents is the selection's rows no other value
+                    // holds: its postings, often the most of the file's, are not read.
+                    let complemented = complemented_values(
+                        &keys,
+                        &key_locations,
+                        entry.superfile_id,
+                        reader.n_docs(),
+                    );
+                    let skipped = |column: &str, term: &str| {
+                        keys.iter().zip(&complemented).any(|((key, values), skip)| {
+                            key == column && skip.is_some_and(|at| values[at] == term)
+                        })
+                    };
                     let keys_beside = plan.may_select(entry.superfile_id).then(|| {
-                        memos_from_plan_locations(
+                        memos_from_plan_locations_except(
                             reader.as_ref(),
                             &key_locations,
                             entry.superfile_id,
+                            &skipped,
                         )
                     });
                     let selecting = provider.selection_in(
@@ -3002,10 +3019,11 @@ impl SupertableProvider {
                     let key_memos = match key_memos {
                         Some(memos) => memos,
                         None => {
-                            memos_from_plan_locations(
+                            memos_from_plan_locations_except(
                                 reader.as_ref(),
                                 &key_locations,
                                 entry.superfile_id,
+                                &skipped,
                             )
                             .await
                         }
@@ -3020,7 +3038,7 @@ impl SupertableProvider {
                         checked,
                     } = selected;
                     let (mut counts, ungrouped) = match provider
-                        .key_value_rows(&reader, &keys, &key_memos, space)
+                        .key_value_rows(&reader, &keys, &key_memos, space, &complemented)
                         .await?
                     {
                         Some(value_rows) => {
@@ -3031,8 +3049,13 @@ impl SupertableProvider {
                                 .sum::<u64>()
                                 + proven.len();
                             let keys = Arc::clone(&keys);
+                            let complemented = complemented.clone();
                             let grouping = move || {
-                                timed_section(|| group_by_postings(&keys, proven, &value_rows))
+                                timed_section(|| {
+                                    let mut value_rows = value_rows;
+                                    fill_complements(&mut value_rows, &complemented, &proven);
+                                    group_by_postings(&keys, proven, &value_rows)
+                                })
                             };
                             // Intersecting many values' documents with the selection's is CPU,
                             // so a large grouping runs on the reader pool.
@@ -3434,21 +3457,25 @@ impl SupertableProvider {
     /// postings, in the order of `keys` and of each key's values. `None` when a
     /// key's column has no `keyword` postings there: its rows are read instead.
     /// A key whose column the superfile does not hold has no rows for any value.
+    /// The value `complemented` names for a key is not read: its slot is left empty, for
+    /// [`fill_complements`].
     async fn key_value_rows(
         &self,
         reader: &Arc<SuperfileReader>,
         keys: &[(String, Vec<String>)],
         memos: &TermMemos,
         space: SetSpace,
+        complemented: &[Option<usize>],
     ) -> DfResult<Option<Vec<Vec<RoaringBitmap>>>> {
         let dict = QueryDict::with_budget(&self.manifest.options.connection_memory_budget);
         let mut out = Vec::with_capacity(keys.len());
-        for (key, values) in keys {
+        for ((key, values), skip) in keys.iter().zip(complemented) {
             let Some(file_column) = reader.fts_label(self.manifest.field_id(key), key) else {
                 out.push(vec![RoaringBitmap::new(); values.len()]);
                 continue;
             };
-            let needles: Vec<&str> = values.iter().map(String::as_str).collect();
+            let read_at: Vec<usize> = (0..values.len()).filter(|&at| Some(at) != *skip).collect();
+            let needles: Vec<&str> = read_at.iter().map(|&at| values[at].as_str()).collect();
             let read = reader
                 .term_rows(
                     file_column,
@@ -3461,9 +3488,13 @@ impl SupertableProvider {
                 )
                 .await;
             match read {
-                Ok((rows, work)) if rows.len() == values.len() => {
+                Ok((rows, work)) if rows.len() == needles.len() => {
                     add_kernel_cpu_ns(work.kernel_cpu_ns);
-                    out.push(rows.into_iter().map(|rows| rows.proven).collect());
+                    let mut value_rows = vec![RoaringBitmap::new(); values.len()];
+                    for (at, rows) in read_at.into_iter().zip(rows) {
+                        value_rows[at] = rows.proven;
+                    }
+                    out.push(value_rows);
                 }
                 Ok(_) => {
                     return Err(DataFusionError::Internal(
@@ -5351,6 +5382,59 @@ fn group_by_postings(
         *counts.entry(group).or_default() += shared.len();
     }
     (counts, rows - grouped)
+}
+
+/// For each of `keys`, the value whose postings `superfile` need not read, by its place in the
+/// key's values: the one with the most documents, where the term index counts every one of the
+/// file's `n_docs` documents under one of the key's values. A `keyword` document holds one value
+/// at most, so the counts then say each holds exactly one of them, and that value's documents
+/// among any set are those no other value holds ([`fill_complements`]). `None` for a key the
+/// index does not describe there, or whose values leave a document out (a NULL, a value the
+/// statistics do not list).
+fn complemented_values(
+    keys: &[(String, Vec<String>)],
+    locations: &PlanLocations,
+    superfile: Uuid,
+    n_docs: u64,
+) -> Vec<Option<usize>> {
+    keys.iter()
+        .map(|(key, values)| {
+            let held = locations.get(key)?.held(superfile)?;
+            let dfs = values
+                .iter()
+                .map(|value| held.df(value))
+                .collect::<Option<Vec<u64>>>()?;
+            let covered = dfs.iter().try_fold(0u64, |sum, &df| sum.checked_add(df))?;
+            if n_docs == 0 || covered != n_docs {
+                return None;
+            }
+            dfs.iter()
+                .enumerate()
+                .max_by_key(|&(_, &df)| df)
+                .map(|(at, _)| at)
+        })
+        .collect()
+}
+
+/// Fill each key's value `complemented` names (see [`complemented_values`]) with the documents of
+/// `selected` no other value of the key holds: the selection's documents of that value.
+fn fill_complements(
+    value_rows: &mut [Vec<RoaringBitmap>],
+    complemented: &[Option<usize>],
+    selected: &RoaringBitmap,
+) {
+    for (values, skip) in value_rows.iter_mut().zip(complemented) {
+        let Some(at) = *skip else {
+            continue;
+        };
+        let mut rest = selected.clone();
+        for (other, rows) in values.iter().enumerate() {
+            if other != at {
+                rest -= rows;
+            }
+        }
+        values[at] = rest;
+    }
 }
 
 /// Bill `ns` of kernel CPU to the statement's stats, if it collects any: a kernel run on the
