@@ -44,6 +44,10 @@ impl Supertable {
         )
     )]
     pub fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
+        // A table frozen by a merge keeps its superfiles as the merge listed them.
+        if self.inner().manifest.load().is_frozen() {
+            return Ok(());
+        }
         // The edge columns are checked against the schema first: a wrong
         // spec is the caller's error, and it fails here with nothing
         // committed rather than after the compaction below.
