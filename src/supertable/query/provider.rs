@@ -176,7 +176,7 @@ use crate::{
                 columnless_rows_exec::ColumnlessRowsExec,
                 common::{
                     BoundPredicate, PushedPredicate, hit_output_schema, take_file_columns,
-                    unqualified,
+                    try_join_tasks, unqualified,
                 },
                 metered_exec::MeteredExec,
             },
@@ -1397,7 +1397,7 @@ impl SupertableProvider {
     /// A clone sharing this provider's snapshot and caches, with its own
     /// object-store registry key so the clone's scan registration cannot
     /// collide with the parent's.
-    fn sibling(&self) -> Self {
+    pub(crate) fn sibling(&self) -> Self {
         Self {
             schema: Arc::clone(&self.schema),
             manifest: Arc::clone(&self.manifest),
@@ -2942,8 +2942,7 @@ impl SupertableProvider {
         let (plan, key_locations) = self
             .exact_plan_locating(filters, "a grouped count", keys.to_vec())
             .await?;
-        let key_locations = &key_locations;
-        let key_names: Vec<&str> = keys.iter().map(|(key, _)| key.as_str()).collect();
+        let key_names: Vec<String> = keys.iter().map(|(key, _)| key.clone()).collect();
         let key_schema = Arc::new(
             self.schema.project(
                 &key_names
@@ -2953,21 +2952,38 @@ impl SupertableProvider {
             )?,
         );
         let in_flight = self.manifest.options.superfiles_in_flight;
-        let per_file = try_join_bounded(
-            plan.survivors.iter().cloned().map(|entry| {
-                let (plan, key_locations, key_names, key_schema) =
-                    (&plan, &key_locations, &key_names, &key_schema);
+        // Each file on a task of its own (see [`try_join_tasks`]), so the files' decodes and
+        // groupings run side by side; what the tasks share is owned.
+        let provider = Arc::new(self.sibling());
+        let (plan, key_locations) = (Arc::new(plan), Arc::new(key_locations));
+        let (keys, key_names) = (Arc::new(keys.to_vec()), Arc::new(key_names));
+        let survivors = plan.survivors.clone();
+        let per_file = try_join_tasks(
+            survivors.into_iter().map(|entry| {
+                let (provider, plan, key_locations, keys, key_names, key_schema) = (
+                    Arc::clone(&provider),
+                    Arc::clone(&plan),
+                    Arc::clone(&key_locations),
+                    Arc::clone(&keys),
+                    Arc::clone(&key_names),
+                    Arc::clone(&key_schema),
+                );
                 async move {
-                    let reader = self.plan_reader(plan, &entry).await?;
+                    let reader = provider.plan_reader(&plan, &entry).await?;
                     let keys_beside = plan.may_select(entry.superfile_id).then(|| {
                         memos_from_plan_locations(
                             reader.as_ref(),
-                            key_locations,
+                            &key_locations,
                             entry.superfile_id,
                         )
                     });
-                    let selecting =
-                        self.selection_in(plan, &entry, Arc::clone(&reader), batch_size, false);
+                    let selecting = provider.selection_in(
+                        &plan,
+                        &entry,
+                        Arc::clone(&reader),
+                        batch_size,
+                        false,
+                    );
                     let ((reader, selected), key_memos) = match keys_beside {
                         Some(keys) => {
                             let (selection, memos) = join(selecting, keys).await;
@@ -2984,7 +3000,7 @@ impl SupertableProvider {
                         None => {
                             memos_from_plan_locations(
                                 reader.as_ref(),
-                                key_locations,
+                                &key_locations,
                                 entry.superfile_id,
                             )
                             .await
@@ -2995,12 +3011,12 @@ impl SupertableProvider {
                     // value's postings hold (a NULL, a value the statistics do not list), have
                     // their keys read.
                     let mut grouped = RoaringBitmap::new();
-                    if let Some(value_rows) = self
-                        .key_value_rows(&reader, keys, &key_memos, selected.space)
+                    if let Some(value_rows) = provider
+                        .key_value_rows(&reader, &keys, &key_memos, selected.space)
                         .await?
                     {
                         group_by_postings(
-                            keys,
+                            &keys,
                             &selected.proven,
                             &value_rows,
                             &mut counts,
@@ -3020,12 +3036,13 @@ impl SupertableProvider {
                     };
                     let rest = ungrouped | &selected.checked;
                     if !rest.is_empty() {
+                        let names: Vec<&str> = key_names.iter().map(String::as_str).collect();
                         let batch = take_file_columns(
-                            &self.manifest,
+                            &provider.manifest,
                             &reader,
                             rest.iter().collect(),
-                            key_names,
-                            key_schema,
+                            &names,
+                            &key_schema,
                             &None,
                         )
                         .await?;
@@ -3238,7 +3255,7 @@ impl SupertableProvider {
         }
         let (plan, _) = self.exact_plan_over(check, survivors, Vec::new()).await?;
         let per_file = self
-            .counts_by_file(&plan, batch_size, &HashSet::new(), &NoRowsWork)
+            .counts_by_file(plan, batch_size, HashSet::new(), Arc::new(NoRowsWork))
             .await?;
         Ok(per_file.into_iter().map(|file| file.count).sum())
     }
@@ -3319,54 +3336,66 @@ impl SupertableProvider {
     /// ([`RowsWork::beside`]) and then on the selection's live rows ([`RowsWork::finish`]). Each
     /// file is pruned and opened once, its work runs within its own task, `superfiles_in_flight`
     /// files at a time, and only what `finish` makes of a file is kept, not its rows.
-    pub(crate) async fn exact_counts_by_file<W: RowsWork>(
+    pub(crate) async fn exact_counts_by_file<W: RowsWork + Send + 'static>(
         &self,
         filters: &[Expr],
         batch_size: usize,
-        in_rows: &HashSet<Uuid>,
-        work: &W,
+        in_rows: HashSet<Uuid>,
+        work: Arc<W>,
     ) -> DfResult<Vec<FileCount<W::Out>>> {
         let plan = self.exact_plan(filters, "a count").await?;
-        self.counts_by_file(&plan, batch_size, in_rows, work).await
+        self.counts_by_file(plan, batch_size, in_rows, work).await
     }
 
-    /// [`Self::exact_counts_by_file`] over `plan`'s files.
-    async fn counts_by_file<W: RowsWork>(
+    /// [`Self::exact_counts_by_file`] over `plan`'s files, each file's work on a task of its own
+    /// (see [`try_join_tasks`]), so the files' decodes run side by side.
+    async fn counts_by_file<W: RowsWork + Send + 'static>(
         &self,
-        plan: &ExactPlan,
+        plan: ExactPlan,
         batch_size: usize,
-        in_rows: &HashSet<Uuid>,
-        work: &W,
+        in_rows: HashSet<Uuid>,
+        work: Arc<W>,
     ) -> DfResult<Vec<FileCount<W::Out>>> {
         let in_flight = self.manifest.options.superfiles_in_flight;
-        try_join_bounded(
-            plan.survivors.iter().cloned().map(|entry| async move {
-                let rows_wanted = in_rows.contains(&entry.superfile_id);
-                let reader = self.plan_reader(plan, &entry).await?;
-                if !rows_wanted {
-                    let (_, selected) = self
-                        .selection_in(plan, &entry, reader, batch_size, false)
+        let provider = Arc::new(self.sibling());
+        let (plan, in_rows) = (Arc::new(plan), Arc::new(in_rows));
+        let survivors = plan.survivors.clone();
+        try_join_tasks(
+            survivors.into_iter().map(|entry| {
+                let (provider, plan, in_rows, work) = (
+                    Arc::clone(&provider),
+                    Arc::clone(&plan),
+                    Arc::clone(&in_rows),
+                    Arc::clone(&work),
+                );
+                async move {
+                    let rows_wanted = in_rows.contains(&entry.superfile_id);
+                    let reader = provider.plan_reader(&plan, &entry).await?;
+                    if !rows_wanted {
+                        let (_, selected) = provider
+                            .selection_in(&plan, &entry, reader, batch_size, false)
+                            .await?;
+                        return Ok::<_, DataFusionError>(FileCount {
+                            superfile: entry.superfile_id,
+                            count: selected.len(),
+                            out: None,
+                        });
+                    }
+                    let (selection, beside) = tokio::try_join!(
+                        provider.selection_in(&plan, &entry, Arc::clone(&reader), batch_size, true),
+                        work.beside(&entry, &reader),
+                    )?;
+                    let (reader, selected) = selection;
+                    let count = selected.len();
+                    let out = work
+                        .finish(&entry, &reader, selected.into_rows(), beside)
                         .await?;
-                    return Ok::<_, DataFusionError>(FileCount {
+                    Ok(FileCount {
                         superfile: entry.superfile_id,
-                        count: selected.len(),
-                        out: None,
-                    });
+                        count,
+                        out: Some(out),
+                    })
                 }
-                let (selection, beside) = tokio::try_join!(
-                    self.selection_in(plan, &entry, Arc::clone(&reader), batch_size, true),
-                    work.beside(&entry, &reader),
-                )?;
-                let (reader, selected) = selection;
-                let count = selected.len();
-                let out = work
-                    .finish(&entry, &reader, selected.into_rows(), beside)
-                    .await?;
-                Ok(FileCount {
-                    superfile: entry.superfile_id,
-                    count,
-                    out: Some(out),
-                })
             }),
             in_flight,
         )

@@ -228,14 +228,25 @@ pub(crate) struct TimeBuckets {
     table: SupertableProvider,
     /// Each counted superfile's bucket.
     buckets: HashMap<Uuid, i64>,
+    /// How each counted superfile whose rows span buckets is split, shared with the count's
+    /// tasks.
+    split: Arc<BucketSplit>,
+    /// The `WHERE`'s conjuncts, every one answered exactly by the scan.
+    filters: Vec<Expr>,
+    schema: SchemaRef,
+}
+
+/// The split of each spanning file a count by time bucket keeps ([`RowsWork`]): its bucket rows
+/// read beside its selection, then its rows counted by bucket.
+#[derive(Debug)]
+struct BucketSplit {
+    /// The table the spanning files' values are read from, when they have no range index.
+    table: SupertableProvider,
     /// Each counted superfile whose rows span buckets.
     spanned: HashMap<Uuid, Spanned>,
     /// The truncated column: its name, id and type.
     column: (String, FieldId, DataType),
     truncation: Truncation,
-    /// The `WHERE`'s conjuncts, every one answered exactly by the scan.
-    filters: Vec<Expr>,
-    schema: SchemaRef,
 }
 
 impl TimeBuckets {
@@ -255,19 +266,23 @@ impl TimeBuckets {
             Field::new(TIME_BUCKET, bucket_type, false),
             Field::new(TIME_BUCKET_COUNT, DataType::Int64, false),
         ]));
-        Self {
-            table,
-            buckets,
+        let split = Arc::new(BucketSplit {
+            table: table.sibling(),
             spanned,
             column,
             truncation,
+        });
+        Self {
+            table,
+            buckets,
+            split,
             filters,
             schema,
         }
     }
 }
 
-impl TimeBuckets {
+impl BucketSplit {
     /// The range index's rows of each of `spanned`'s buckets but the rest, the bucket whose rows
     /// the index spends the most bytes on (the earliest of a tie), so the costliest is the one not
     /// read: from `reader`, its directory read, then every other bucket read at once, with nothing
@@ -319,7 +334,6 @@ impl TimeBuckets {
     /// file without the column's range index has its rows' values read instead.
     async fn split(
         &self,
-        table: &SupertableProvider,
         reader: &Arc<SuperfileReader>,
         rows: &RoaringBitmap,
         spanned: &Spanned,
@@ -329,9 +343,7 @@ impl TimeBuckets {
             return Ok(Vec::new());
         }
         let Some((rest, in_buckets)) = in_buckets else {
-            return self
-                .split_by_values(table, reader, rows, &self.column.0)
-                .await;
+            return self.split_by_values(reader, rows).await;
         };
         let mut counts: Vec<u64> = in_buckets
             .iter()
@@ -347,11 +359,10 @@ impl TimeBuckets {
     /// [`Self::split`] by `rows`' values of the column `name`, read from the file.
     async fn split_by_values(
         &self,
-        table: &SupertableProvider,
         reader: &Arc<SuperfileReader>,
         rows: &RoaringBitmap,
-        name: &str,
     ) -> DfResult<Vec<(i64, u64)>> {
+        let (table, name) = (&self.table, self.column.0.as_str());
         let column_schema = Arc::new(table.schema().project(&[table.schema().index_of(name)?])?);
         let batch = take_file_columns(
             table.manifest().as_ref(),
@@ -380,13 +391,7 @@ impl TimeBuckets {
     }
 }
 
-/// The split of each spanning file a count by time bucket keeps ([`RowsWork`]): its bucket rows
-/// read beside its selection, then its rows counted by bucket.
-struct BucketSplit<'a> {
-    buckets: &'a TimeBuckets,
-}
-
-impl RowsWork for BucketSplit<'_> {
+impl RowsWork for BucketSplit {
     type Beside = BucketRows;
     type Out = Vec<(i64, u64)>;
 
@@ -395,8 +400,8 @@ impl RowsWork for BucketSplit<'_> {
         entry: &Arc<SuperfileEntry>,
         reader: &Arc<SuperfileReader>,
     ) -> DfResult<BucketRows> {
-        match self.buckets.spanned.get(&entry.superfile_id) {
-            Some(spanned) => self.buckets.bucket_rows(reader, spanned).await,
+        match self.spanned.get(&entry.superfile_id) {
+            Some(spanned) => self.bucket_rows(reader, spanned).await,
             None => Ok(None),
         }
     }
@@ -409,15 +414,12 @@ impl RowsWork for BucketSplit<'_> {
         beside: BucketRows,
     ) -> DfResult<Vec<(i64, u64)>> {
         let spanned = self
-            .buckets
             .spanned
             .get(&entry.superfile_id)
             .ok_or_else(|| {
                 DataFusionError::Internal("a split file does not span buckets".into())
             })?;
-        self.buckets
-            .split(&self.buckets.table, reader, &rows, spanned, beside)
-            .await
+        self.split(reader, &rows, spanned, beside).await
     }
 }
 
@@ -441,7 +443,7 @@ impl TableProvider for TimeBuckets {
         // Each superfile's deleted rows as the first read found them, for the
         // whole count.
         let table = self.table.reading_tombstones_once();
-        let spanning: HashSet<Uuid> = self.spanned.keys().copied().collect();
+        let spanning: HashSet<Uuid> = self.split.spanned.keys().copied().collect();
         // Each spanning file is split within the count's own task for it: its bucket rows read
         // beside its selection, on the same reader, then its rows split, so the files are pruned
         // and opened once and only each file's counts are kept.
@@ -449,8 +451,8 @@ impl TableProvider for TimeBuckets {
             .exact_counts_by_file(
                 &self.filters,
                 state.config().batch_size(),
-                &spanning,
-                &BucketSplit { buckets: self },
+                spanning,
+                Arc::clone(&self.split),
             )
             .await?;
         let mut totals: HashMap<i64, u64> = HashMap::new();
@@ -473,7 +475,7 @@ impl TableProvider for TimeBuckets {
         let (starts, counts): (Vec<i64>, Vec<u64>) = totals.into_iter().unzip();
         let starts: ArrayRef = Arc::new(Int64Array::from(starts));
         let starts = cast(
-            &cast(&starts, &self.truncation.data_type)?,
+            &cast(&starts, &self.split.truncation.data_type)?,
             self.schema.field(0).data_type(),
         )?;
         let counts = counts
