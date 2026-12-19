@@ -86,7 +86,7 @@ use datafusion::{
     },
     functions_aggregate::{count::count_all, expr_fn::count},
     logical_expr::{
-        Expr, ExprFunctionExt, LogicalPlan, LogicalTableSource, TableScan, lit,
+        Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, LogicalTableSource, TableScan, lit,
         simplify::SimplifyContext, utils::split_conjunction,
     },
     optimizer::simplify_expressions::ExprSimplifier,
@@ -1035,7 +1035,7 @@ impl SupertableReader {
         if predicates.is_empty() {
             return Ok(Vec::new());
         }
-        let (_, simplifier) = self.scan_simplifier()?;
+        let (_, simplifier) = self.scan_simplifier(predicates)?;
         // A predicate already one interval on a range-indexed column counts
         // as it is: simplifying it, a pass of the optimizer's rules each,
         // would cost a histogram of thousands of buckets more than counting.
@@ -1088,7 +1088,7 @@ impl SupertableReader {
     /// superfile's range that it does not hold, still count as possible.
     pub(crate) fn may_match(&self, predicate: &Expr) -> Result<bool, QueryError> {
         let _foreground = ForegroundQueryGuard::enter();
-        let (schema, simplifier) = self.scan_simplifier()?;
+        let (schema, simplifier) = self.scan_simplifier(std::slice::from_ref(predicate))?;
         let predicate = simplifier
             .coerce(predicate.clone(), &schema)
             .and_then(|coerced| simplifier.simplify(coerced))
@@ -1101,13 +1101,24 @@ impl SupertableReader {
         Ok(!survivors.is_empty())
     }
 
-    /// The scan's schema, and a simplifier over it: what [`Self::count_where`]
-    /// and [`Self::may_match`] simplify a predicate against, as a
-    /// statement's `WHERE` is.
-    fn scan_simplifier(&self) -> Result<(Arc<DFSchema>, ExprSimplifier), QueryError> {
+    /// The scan's schema over the columns `predicates` read, and a
+    /// simplifier over it: what [`Self::count_where`] and
+    /// [`Self::may_match`] simplify a predicate against, as a statement's
+    /// `WHERE` is. Only the columns a predicate names decide its types and
+    /// nullability, and a schema of every column, built for each call, cost
+    /// a wide table more than the count.
+    fn scan_simplifier(
+        &self,
+        predicates: &[Expr],
+    ) -> Result<(Arc<DFSchema>, ExprSimplifier), QueryError> {
+        let scan = Arc::clone(self.sql_schemas().scan());
+        let read = scan_columns_read(&scan, predicates);
         let schema = Arc::new(
-            DFSchema::try_from(self.sql_schemas().scan().as_ref().clone())
-                .map_err(QueryError::DataFusion)?,
+            DFSchema::try_from(
+                scan.project(&read)
+                    .map_err(|e| QueryError::DataFusion(e.into()))?,
+            )
+            .map_err(QueryError::DataFusion)?,
         );
         let simplifier = ExprSimplifier::new(
             SimplifyContext::builder()
@@ -1127,10 +1138,25 @@ impl SupertableReader {
         let ctx = self.sql_session_context()?;
         let op_stats = op_stats::current();
         let collector = op_stats.clone();
+        // A subquery may read this table's columns from inside it, where
+        // the columns a predicate names are not seen: its scan keeps them all.
+        let read: Option<Vec<Expr>> = (!filter.iter().chain(&aggregates).any(holds_subquery))
+            .then(|| filter.iter().chain(&aggregates).cloned().collect());
         let drive = async move {
+            // The scan is planned over the columns the counts read: every
+            // optimizer pass rebuilds the plan's schemas, and over every
+            // column of a wide table that rebuilding cost more than the count.
             let df = ctx
-                .table(TABLE_NAME)
+                .table_provider(TABLE_NAME)
                 .await
+                .and_then(|provider| {
+                    let projection = read
+                        .as_deref()
+                        .map(|read| scan_columns_read(&provider.schema(), read));
+                    LogicalPlanBuilder::scan(TABLE_NAME, provider_as_source(provider), projection)?
+                        .build()
+                })
+                .map(|plan| DataFrame::new(ctx.state(), plan))
                 .and_then(|table| match filter {
                     Some(filter) => table.filter(filter),
                     None => Ok(table),
@@ -1528,6 +1554,24 @@ impl Supertable {
 /// its `i`-th predicate; a hosted table's statement names them the same way.
 fn count_where_name(i: usize) -> String {
     format!("count_{i}")
+}
+
+/// The indices, in `schema`, of the columns `exprs` name, in the schema's
+/// order. A name `schema` does not hold is left out, for planning against
+/// the narrowed schema to report as it would against the whole one.
+fn scan_columns_read(schema: &Schema, exprs: &[Expr]) -> Vec<usize> {
+    let names: HashSet<&str> = exprs
+        .iter()
+        .flat_map(Expr::column_refs)
+        .map(|column| column.name.as_str())
+        .collect();
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| names.contains(field.name().as_str()))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// Whether `expr` reads another relation: an `IN`, `EXISTS` or scalar
