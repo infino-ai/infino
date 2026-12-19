@@ -1035,7 +1035,7 @@ impl SupertableReader {
         if predicates.is_empty() {
             return Ok(Vec::new());
         }
-        let (_, simplifier) = self.scan_simplifier(predicates)?;
+        let (schema, simplifier) = self.scan_simplifier(predicates)?;
         // A predicate already one interval on a range-indexed column counts
         // as it is: simplifying it, a pass of the optimizer's rules each,
         // would cost a histogram of thousands of buckets more than counting.
@@ -1051,6 +1051,17 @@ impl SupertableReader {
         if let Some(counts) = self.count_where_from_index(&provider, &predicates)? {
             return Ok(counts);
         }
+        // A predicate the table's statistics rule out on every superfile, as
+        // its scan would before reading a file ([`Self::may_match`]), holds
+        // no live row: it counts 0 with no statement planned. One condition
+        // counted over many tables holds no row of most of them.
+        let ruled_out: Vec<bool> = predicates
+            .iter()
+            .map(|predicate| self.statistics_rule_out(&provider, &schema, &simplifier, predicate))
+            .collect::<Result<_, _>>()?;
+        if ruled_out.iter().all(|&out| out) {
+            return Ok(vec![0; predicates.len()]);
+        }
         // A FILTER clause cannot hold a subquery: a predicate that reads
         // another relation is counted under its own WHERE. So is one with a
         // `text_match`, which the scan answers from the postings under a
@@ -1063,7 +1074,11 @@ impl SupertableReader {
         {
             return predicates
                 .into_iter()
-                .map(|predicate| {
+                .zip(ruled_out)
+                .map(|(predicate, ruled_out)| {
+                    if ruled_out {
+                        return Ok(0);
+                    }
                     let counted = count_where_exprs([lit(true)]).map_err(QueryError::DataFusion)?;
                     let batches = self.count_where_aggregate(Some(predicate), counted)?;
                     Ok(count_where_row(&batches, 1)?[0])
@@ -1093,12 +1108,48 @@ impl SupertableReader {
             .coerce(predicate.clone(), &schema)
             .and_then(|coerced| simplifier.simplify(coerced))
             .map_err(|e| QueryError::InvalidQuery(format!("may_match: {e}")))?;
-        let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
         let provider = op_stats::suppressed(|| self.sql_provider());
+        self.statistics_keep_any(&provider, &predicate)
+    }
+
+    /// Whether some superfile survives the prune of `predicate`, coerced
+    /// and simplified: [`Self::may_match`]'s answer.
+    fn statistics_keep_any(
+        &self,
+        provider: &SupertableProvider,
+        predicate: &Expr,
+    ) -> Result<bool, QueryError> {
+        let filters: Vec<Expr> = split_conjunction(predicate).into_iter().cloned().collect();
         let survivors = self
             .block_on(provider.select_survivors(&filters))
             .map_err(QueryError::DataFusion)?;
         Ok(!survivors.is_empty())
+    }
+
+    /// Whether the table's statistics prove that no live row holds
+    /// `predicate`, as [`Self::may_match`] answers `false`. A predicate that
+    /// reads another relation or the token index, or that does not coerce to
+    /// the scan's types, is not ruled out here: its statement counts it, and
+    /// reports what it cannot plan.
+    fn statistics_rule_out(
+        &self,
+        provider: &SupertableProvider,
+        schema: &DFSchema,
+        simplifier: &ExprSimplifier,
+        predicate: &Expr,
+    ) -> Result<bool, QueryError> {
+        if holds_subquery(predicate)
+            || crate::supertable::query::text_match::holds_text_match(predicate)
+        {
+            return Ok(false);
+        }
+        let Ok(predicate) = simplifier
+            .coerce(predicate.clone(), schema)
+            .and_then(|coerced| simplifier.simplify(coerced))
+        else {
+            return Ok(false);
+        };
+        Ok(!self.statistics_keep_any(provider, &predicate)?)
     }
 
     /// The scan's schema over the columns `predicates` read, and a
