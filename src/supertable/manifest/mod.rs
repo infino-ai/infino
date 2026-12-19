@@ -1693,15 +1693,15 @@ impl ManifestSnapshot {
         let Some(list_to_write) = self.list.as_ref() else {
             return beside.await;
         };
-        // Step 1+2: parallel write of (list, parts). `parts_to_write` is
+        // Step 1+2: parallel write of (list, parts, beside). `parts_to_write` is
         // every object the touched parts publish, by key: the parts, their
         // routing siblings, their summaries sections and rollups
         // (`EncodedPart::objects`), and the rollups objects untouched parts'
         // inline rollups moved to (`Self::store_inline_rollups`).
         //
-        // Both futures are independent — the list's references to
-        // each part's URI are content-addressable from the
-        // in-memory bytes before any I/O, so there's no
+        // The three are independent: the list's references to each
+        // part's URI, and to `beside`'s root, are content-addressable
+        // from the in-memory bytes before any I/O, so there's no
         // happens-before edge between them.
         let list_fut = write_manifest(storage, list_to_write);
         let part_futs = parts_to_write
@@ -1719,6 +1719,10 @@ impl ManifestSnapshot {
                 record("lost", "list");
             }
         })?;
+        // A list that landed beside a failed part or root stays behind,
+        // unpublished: its id is reused by every writer, so deleting it could
+        // delete a peer's published list. The next commit at this id loses
+        // one try to it and steps past it (`orphaned_id_floor`); gc reclaims it.
         for part_result in part_results {
             part_result.map_err(translate_contention)?;
         }
@@ -11334,6 +11338,23 @@ mod tests {
         let distinct: HashSet<&String> = keys.iter().collect();
         assert_eq!(distinct.len(), keys.len(), "each object PUT once: {keys:?}");
         assert!(keys.contains(&entry.uri));
+    }
+
+    /// A part with vector summaries encodes a slimmer routing form, so its
+    /// sibling is an object of its own: the commit PUTs both.
+    #[tokio::test]
+    async fn a_part_whose_sibling_differs_writes_both() {
+        let (entry, encoded_part) =
+            rebuild_part_and_entry(vec![], vec![make_summary_entry(10)], None, false)
+                .expect("rebuild");
+        let routing = entry.routing.expect("sibling stamped");
+        assert_ne!(routing.uri, entry.uri, "vector summaries: two encodings");
+        let keys: Vec<String> = encoded_part.objects().into_iter().map(|(k, _)| k).collect();
+        assert!(keys.contains(&entry.uri), "the part is written: {keys:?}");
+        assert!(
+            keys.contains(&routing.uri),
+            "the sibling is written: {keys:?}"
+        );
     }
 
     /// [`rebuild_part_and_entry`] stamps the routing sibling on USER

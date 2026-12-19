@@ -14,9 +14,9 @@
 //!     `If-None-Match: *` / `O_EXCL` on LocalFS).
 //!   - `manifest-parts/part-<content-hash>.avro.zst` — immutable,
 //!     content-addressed. Two writers that produce identical
-//!     bytes target the same URI; the second's `put_atomic`
-//!     surfaces `PreconditionFailed`, which is benign and
-//!     swallowed by [`write_manifest_part`].
+//!     bytes target the same URI; the second's `put_content`
+//!     finds it held, which is success for
+//!     [`write_manifest_part`].
 //!
 //! - [`PointerFile`] in-memory shape + text wire format.
 //!
@@ -356,11 +356,10 @@ pub struct ManifestWriteResult {
 }
 
 /// Encode + write one manifest part. Content-addressed:
-/// `put_atomic` lands the bytes if the target doesn't exist;
-/// if it already exists (another writer raced to the same
-/// content), [`StorageError::PreconditionFailed`] is **swallowed**
-/// — the bytes are bit-identical to what's already there, so
-/// the commit can proceed.
+/// `put_content` lands the bytes if the target doesn't exist; if
+/// another writer raced to the same content and holds the key, the
+/// bytes are bit-identical to what's already there, so the commit
+/// can proceed.
 pub async fn write_manifest_part(
     storage: &dyn StorageProvider,
     part: &ManifestPart,
@@ -412,7 +411,8 @@ pub(crate) async fn write_object_bytes(
     uri: &str,
     bytes: Bytes,
 ) -> Result<(), CommitError> {
-    Ok(storage.put_content(uri, bytes).await?)
+    storage.put_content(uri, bytes).await?;
+    Ok(())
 }
 
 /// Encode + write a manifest list. Conditional-create

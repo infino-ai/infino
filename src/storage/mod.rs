@@ -434,6 +434,16 @@ pub mod io_counters {
     }
 }
 
+/// What [`StorageProvider::put_content`] found at its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentPut {
+    /// The object is stored by this call's PUT.
+    Created,
+    /// The store refused the PUT as already held. Not proof the object is
+    /// there: S3 also answers a conflict during the upload this way.
+    Held,
+}
+
 /// Storage backend abstraction.
 ///
 /// Implementations wrap `object_store` crate types (or fakes
@@ -551,9 +561,10 @@ pub trait StorageProvider: Send + Sync + fmt::Debug {
     /// `bytes`, so an object already there holds the same bytes, and finding
     /// one is success. Unlike [`put_atomic`](Self::put_atomic), a provider
     /// spends no request finding out whose write it was.
-    async fn put_content(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
+    async fn put_content(&self, uri: &str, bytes: Bytes) -> Result<ContentPut, StorageError> {
         match self.put_atomic(uri, bytes).await {
-            Ok(_) | Err(StorageError::PreconditionFailed { .. }) => Ok(()),
+            Ok(_) => Ok(ContentPut::Created),
+            Err(StorageError::PreconditionFailed { .. }) => Ok(ContentPut::Held),
             Err(e) => Err(e),
         }
     }
@@ -818,7 +829,11 @@ impl StorageProvider for PrefixedStorageProvider {
         self.inner.put_atomic(&self.prefixed(uri), bytes).await
     }
 
-    async fn put_content(&self, uri: &str, bytes: bytes::Bytes) -> Result<(), StorageError> {
+    async fn put_content(
+        &self,
+        uri: &str,
+        bytes: bytes::Bytes,
+    ) -> Result<ContentPut, StorageError> {
         self.inner.put_content(&self.prefixed(uri), bytes).await
     }
 

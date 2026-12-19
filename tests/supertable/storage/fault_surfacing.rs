@@ -429,6 +429,15 @@ fn commit_surfaces_term_index_root_put_fault_without_publishing() {
         pointer_after, pointer_before,
         "the pointer still names the first commit"
     );
+
+    // The list went up beside the failed root and stays, unpublished: the
+    // retry loses one try to it, steps past it and lands at id 3.
+    assert!(
+        dir.path().join(manifest_uri(2)).exists(),
+        "the list written beside the failed root is left unpublished"
+    );
+    w.commit().expect("retry after the fault clears");
+    assert_eq!(st.manifest_id(), 3);
 }
 
 /// The staged-superfile check rides in `commit_staged`'s publish uploads,
