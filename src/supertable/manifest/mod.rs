@@ -7770,7 +7770,6 @@ mod tests {
     };
 
     use super::{section_gate::Gate, *};
-    use crate::supertable::manifest::commit::write_pointer;
     use crate::{
         IndexSpec, connect,
         runtime_metrics::{io::UsageMeter, rss::purge_allocator},
@@ -7779,7 +7778,7 @@ mod tests {
         supertable::{
             Supertable,
             manifest::{
-                commit::{PartWriteResult, write_manifest_part, write_part_bytes},
+                commit::{PartWriteResult, write_manifest_part, write_part_bytes, write_pointer},
                 list::{CellRoutingParams, Manifest, PartitionStrategy},
                 rollups::MANIFEST_ROLLUPS_DIR,
                 summaries::{

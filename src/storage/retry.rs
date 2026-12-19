@@ -3174,4 +3174,25 @@ mod tests {
             "no re-issue once the HEAD answers"
         );
     }
+
+    /// A content create that fails before reaching the store finds the key
+    /// free and is re-issued.
+    #[tokio::test(start_paused = true)]
+    async fn a_content_addressed_create_lost_before_landing_is_reissued() {
+        let (puts, heads) = (Cell::new(0u32), Cell::new(0u32));
+        let created = create_content(
+            || {
+                let issue = puts.get();
+                puts.set(issue + 1);
+                async move { if issue == 0 { Err(transient()) } else { Ok(()) } }
+            },
+            || {
+                heads.set(heads.get() + 1);
+                async { Err(not_found()) }
+            },
+        )
+        .await;
+        assert!(created.expect("created on the second issue"));
+        assert_eq!((puts.get(), heads.get()), (2, 1), "one re-issue, one HEAD");
+    }
 }
