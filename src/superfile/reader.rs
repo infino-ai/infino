@@ -2578,6 +2578,14 @@ impl SuperfileReader {
             .map_err(ReadError::Malformed)
     }
 
+    /// Tell the source this reader reads through that it is about to decode rows (see
+    /// [`LazyByteSource::decoding_rows`]). A reader of resident bytes has nothing to download.
+    pub(crate) fn decoding_rows(&self) {
+        if let Some(source) = &self.source {
+            source.decoding_rows();
+        }
+    }
+
     /// A [`LazyByteSource`] over the **entire** superfile, regardless of
     /// how the reader was opened. The single byte-access handle the
     /// SQL/DataFusion path reads through -- callers never branch on

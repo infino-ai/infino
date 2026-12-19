@@ -157,7 +157,7 @@ use super::disk::{
 use crate::test_helpers::stall::{Stall, StallGuard};
 use crate::{
     runtime_bridge::shared_io_runtime,
-    storage::{StorageError, stuck_after},
+    storage::{StorageError, StorageProvider, stuck_after},
     superfile::{CacheBlocks, CacheRoom, LazyByteSource, LazyByteSourceError},
     supertable::manifest::SuperfileUri,
 };
@@ -283,6 +283,21 @@ struct BlockFile {
     mmap: OnceLock<Option<Arc<Mmap>>>,
 }
 
+/// A statement that arms files to download when a reader first decodes their rows (see
+/// [`BlockCachedSource::download_on_row_read`]), held by the statement while it runs. The files
+/// hold it weakly: once the statement ends, its arms start nothing, so a later statement that
+/// reads by ranges alone never downloads a file for it.
+#[derive(Default)]
+pub(crate) struct ArmingStatement;
+
+/// What a file's download when a reader first decodes its rows needs, held while the source is
+/// armed (see [`BlockCachedSource::download_on_row_read`]).
+struct RowReadDownload {
+    storage_key: String,
+    storage: Option<Arc<dyn StorageProvider>>,
+    statement: Weak<ArmingStatement>,
+}
+
 /// Block-caching wrapper around a network-backed [`LazyByteSource`].
 /// See the module docs for semantics.
 pub(crate) struct BlockCachedSource {
@@ -331,6 +346,9 @@ pub(crate) struct BlockCachedSource {
     /// across await. Dropping a fetch under it is fine: the GET's task, and
     /// with it the [`Claim`] that takes this lock, ends on the I/O runtime.
     runs: Mutex<BTreeMap<u32, MemoryRun>>,
+    /// What the file's download needs while it is armed to download when a reader first decodes
+    /// its rows, taken by the decode that starts it.
+    row_read_download: Mutex<Option<RowReadDownload>>,
     /// Source of [`MemoryRun::id`].
     next_run_id: AtomicU64,
     /// Set when blocks are marked filled after the last index write, or when a
@@ -842,6 +860,7 @@ impl BlockCachedSource {
             filled_bytes: Arc::new(AtomicU64::new(0)),
             me: me.clone(),
             runs: Mutex::new(BTreeMap::new()),
+            row_read_download: Mutex::new(None),
             next_run_id: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
             flushing: AtomicBool::new(false),
@@ -2501,6 +2520,20 @@ impl LazyByteSource for BlockCachedSource {
         })
     }
 
+    fn decoding_rows(&self) {
+        let download = self
+            .row_read_download
+            .lock()
+            .expect("row read download mutex poisoned")
+            .take();
+        if let Some(download) = download
+            && download.statement.strong_count() > 0
+            && let Some(store) = self.store.upgrade()
+        {
+            store.warm(&self.uri, &download.storage_key, download.storage.as_ref());
+        }
+    }
+
     fn cache_room_ahead(&self, bytes: u64) -> Option<CacheRoom> {
         match self.store.upgrade() {
             Some(store) => Some(Box::new(store.try_reserve_ahead(bytes)?)),
@@ -2510,6 +2543,28 @@ impl LazyByteSource for BlockCachedSource {
 }
 
 impl BlockCachedSource {
+    /// Arm this file, for `statement`, to download whole when a reader first decodes its rows,
+    /// by whatever path (see [`LazyByteSource::decoding_rows`]), while `statement` runs. A
+    /// planning open, which reads its footer, page indexes or index regions, never starts it. The last statement to arm the
+    /// file holds the arm. Lives with this source, so with the cache entry: a file evicted and
+    /// opened again is armed again by the open, if at all.
+    pub(crate) fn download_on_row_read(
+        &self,
+        storage_key: &str,
+        storage: Option<&Arc<dyn StorageProvider>>,
+        statement: &Arc<ArmingStatement>,
+    ) {
+        let download = RowReadDownload {
+            storage_key: storage_key.to_owned(),
+            storage: storage.cloned(),
+            statement: Arc::downgrade(statement),
+        };
+        *self
+            .row_read_download
+            .lock()
+            .expect("row read download mutex poisoned") = Some(download);
+    }
+
     async fn read(
         &self,
         start: u64,
