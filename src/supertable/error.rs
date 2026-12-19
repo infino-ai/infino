@@ -473,6 +473,12 @@ pub enum CommitError {
     /// the table's.
     #[error("the table gained its vector cell grid under this commit")]
     GridMoved,
+
+    /// A sweep on this handle deleted an object the commit names, after the commit wrote it or
+    /// found it stored. Nothing is published; the next attempt writes it again. Kept apart from a
+    /// lost race so a log can tell a sweep from writers starving each other.
+    #[error("a sweep deleted {uri}, which this commit names; nothing was published")]
+    SweptObject { uri: String },
 }
 
 impl CommitError {
@@ -500,11 +506,13 @@ impl CommitError {
     /// both shapes are classified together.
     pub(crate) fn is_conflict(&self) -> bool {
         match self {
-            // All three are a race lost to another writer with nothing published.
+            // A race lost with nothing published: to another writer, or to a sweep, after which
+            // the next attempt writes the swept object again.
             CommitError::WriteContentionExhausted
             | CommitError::InputsChanged { .. }
             | CommitError::SchemaMoved { .. }
-            | CommitError::GridMoved => true,
+            | CommitError::GridMoved
+            | CommitError::SweptObject { .. } => true,
             CommitError::Storage(e) => e.is_conflict(),
             CommitError::Build(b) => b.is_conflict(),
             _ => false,

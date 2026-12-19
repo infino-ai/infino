@@ -219,6 +219,7 @@ fn hydrate_with_budget(
                     ..CommitListMetadata::empty()
                 },
                 None,
+                None,
             ),
             &inner.query_runtime(),
         )?;
