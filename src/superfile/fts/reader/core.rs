@@ -2598,7 +2598,10 @@ impl FtsReader {
     /// `terms` pairs are `(positions_offset, positions_length)` from
     /// the terms' metadata; zero-length entries (inline terms) yield
     /// empty buffers without touching the source.
-    async fn fetch_term_positions(&self, terms: &[(u64, u32)]) -> Result<Vec<Bytes>, FtsError> {
+    pub(super) async fn fetch_term_positions(
+        &self,
+        terms: &[(u64, u32)],
+    ) -> Result<Vec<Bytes>, FtsError> {
         if terms.iter().all(|&(_, len)| len == 0) {
             return Ok(vec![Bytes::new(); terms.len()]);
         }
