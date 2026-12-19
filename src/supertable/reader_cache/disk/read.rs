@@ -269,6 +269,20 @@ impl DiskCacheStore {
         }
     }
 
+    /// Start `uri`'s background download if it is cached lazily and has none, as a
+    /// [`ReadIntent::Warm`] read of it does: for a scan that opened the file for its metadata
+    /// alone and now reads its data.
+    pub(crate) fn warm(
+        self: &Arc<Self>,
+        uri: &SuperfileUri,
+        storage_key: &str,
+        storage: Option<&Arc<dyn StorageProvider>>,
+    ) {
+        if let Some(entry) = self.open_lazy_reader(uri) {
+            self.maybe_spawn_background_fill(uri, storage_key, &entry, storage);
+        }
+    }
+
     /// Every hit is served through here: bump the entry's LRU time and, for [`ReadIntent::Warm`],
     /// start the file's background download if it has none.
     fn serve(

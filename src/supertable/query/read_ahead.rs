@@ -331,6 +331,7 @@ impl ScanReadAhead {
             batches: Vec::new(),
             columns: BTreeSet::new(),
             file,
+            first_read: None,
         }
     }
 
@@ -712,6 +713,9 @@ fn download_bytes(clusters: &[Vec<Range<u64>>], blocks: CacheBlocks) -> u64 {
     reached.min(windows)
 }
 
+/// What a scan does on its first read of a file that fetches bytes not local yet.
+pub(crate) type FirstRead = Box<dyn FnOnce() + Send + Sync>;
+
 /// The [`AsyncFileReader`] for one superfile in one scan partition. It serves
 /// the scan's byte ranges, downloads the next row groups while the scan reads
 /// in order, and returns the footer parsed at open. See the module docs.
@@ -720,6 +724,8 @@ pub(crate) struct ReadAhead {
     /// The file as DataFusion handed it over: path, access plan, byte range.
     file: PartitionedFile,
     meta: Arc<ParquetMetaData>,
+    /// Run on the first read that fetches bytes not local yet, then dropped.
+    first_read: Option<FirstRead>,
     /// Built on the first read that finds bytes not local yet.
     order: Option<Order>,
     state: State,
@@ -758,6 +764,12 @@ impl AsyncFileReader for ReadAhead {
 }
 
 impl ReadAhead {
+    /// This reader running `first_read` on its first read of bytes not local yet.
+    pub(crate) fn on_first_read(mut self, first_read: FirstRead) -> Self {
+        self.first_read = Some(first_read);
+        self
+    }
+
     fn location(&self) -> &ObjPath {
         &self.file.object_meta.location
     }
@@ -766,7 +778,16 @@ impl ReadAhead {
     /// group, else downloaded now. If this read entered the next planned row
     /// group and took most of each column, it starts the next batch.
     async fn read(&mut self, ranges: Vec<Range<u64>>) -> ParquetResult<Vec<Bytes>> {
-        let entered = self.advance(&ranges);
+        // Whether every range is local, asked once and only by the hook or a reader not planned yet.
+        let local =
+            (self.first_read.is_some() || self.unplanned()).then(|| self.all_local(&ranges));
+        // A read served from local bytes fetches nothing, so it leaves the hook armed.
+        if local == Some(false)
+            && let Some(first_read) = self.first_read.take()
+        {
+            first_read();
+        }
+        let entered = self.advance(&ranges, local);
         if let Some(order) = &self.order {
             for range in &ranges {
                 if let Some(column) = order
@@ -798,10 +819,23 @@ impl ReadAhead {
         Ok(bytes)
     }
 
-    /// Move the state on for a read of `ranges` (see [`State`]). Returns the
-    /// row group it enters: the next planned one, or the one it jumped to when
-    /// it left the order, so a batch holding it can still serve it.
-    fn advance(&mut self, ranges: &[Range<u64>]) -> Option<usize> {
+    /// Whether every byte of `ranges` is local, so reading them fetches nothing.
+    fn all_local(&self, ranges: &[Range<u64>]) -> bool {
+        ranges
+            .iter()
+            .all(|r| self.scan.store.is_local(self.location(), r))
+    }
+
+    /// Whether [`Self::advance`] asks if a read is local: the reader has read but planned nothing.
+    fn unplanned(&self) -> bool {
+        matches!(self.state, State::Unplanned(Some(_))) && self.order.is_none()
+    }
+
+    /// Move the state on for a read of `ranges` (see [`State`]), `local` saying whether every
+    /// range is local when [`Self::unplanned`]. Returns the row group it enters: the next planned
+    /// one, or the one it jumped to when it left the order, so a batch holding it can still serve
+    /// it.
+    fn advance(&mut self, ranges: &[Range<u64>], local: Option<bool>) -> Option<usize> {
         let offset = ranges.first()?.start;
         let (state, entered) = match self.state {
             State::Off => return None,
@@ -809,12 +843,7 @@ impl ReadAhead {
             // Nothing is planned while every read is local: a warm file never
             // pays for planning, and a file cached only at the front starts
             // reading ahead at its first cold row group.
-            State::Unplanned(Some(_))
-                if self.order.is_none()
-                    && ranges
-                        .iter()
-                        .all(|r| self.scan.store.is_local(self.location(), r)) =>
-            {
+            State::Unplanned(Some(_)) if self.order.is_none() && local == Some(true) => {
                 (State::Unplanned(Some(offset)), None)
             }
             State::Unplanned(Some(at)) => {

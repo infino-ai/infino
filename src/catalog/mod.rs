@@ -3085,6 +3085,7 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     mod keep_metadata;
+    mod scan_downloads;
 
     use std::{
         collections::{BTreeMap, BTreeSet, HashSet},
