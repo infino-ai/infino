@@ -19,7 +19,7 @@ use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream::BoxStream};
 use object_store::{
     Attribute, Attributes, BackoffConfig, Error as ObjError, GetOptions, GetResult,
-    ObjectMeta as StoreMeta, PutMode, PutOptions, RetryConfig,
+    ObjectMeta as StoreMeta, PutMode, PutMultipartOptions, PutOptions, RetryConfig,
 };
 use tokio::{sync::Semaphore, time};
 use tracing::warn;
@@ -28,7 +28,7 @@ use uuid::Uuid;
 use super::StorageError;
 use crate::{runtime_metrics::io::UsageMeter, utils::trace::record};
 
-/// The user-metadata key a create-only PUT stamps with its [`CreateId`]
+/// The user-metadata key a create-only PUT or a multipart upload stamps with its [`CreateId`]
 /// (`x-amz-meta-`, `x-goog-meta-` or `x-ms-meta-` on the wire). Lowercase
 /// letters only: Azure takes only identifier-shaped metadata names (no
 /// `-`), and some proxies drop header names that carry `_`.
@@ -139,8 +139,9 @@ const MAX_TRANSIENT_RETRIES: u32 = 8;
 /// the create is re-issued without its answer. A HEAD is a safe request, so
 /// the store client retries its timeouts for up to [`RETRY_TIMEOUT`]; without
 /// this bound a stalled store would make each re-issue wait out that window
-/// first. A healthy HEAD answers in well under a second.
-const SETTLE_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// first. A healthy HEAD answers in well under a second. The Azure provider
+/// bounds the HEAD that settles a refused multipart commit the same way.
+pub(crate) const SETTLE_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Retry budget applied to a store builder via `.with_retry(...)`.
 pub(crate) fn config() -> RetryConfig {
@@ -218,34 +219,47 @@ where
     }
 }
 
-/// The id one create-only PUT stamps on its object, the same on every issue
-/// of it, so a later HEAD can tell that call's own landed write from
-/// anyone else's object at the key.
+/// The id one create-only PUT or one multipart upload stamps on its object, the same on every
+/// issue of it, so a later HEAD can tell that call's own landed write from anyone else's object at
+/// the key.
 pub(crate) struct CreateId(String);
 
 impl CreateId {
-    /// A fresh id for one `put_atomic` call.
+    /// A fresh id for one `put_atomic` call or one multipart upload.
     pub(crate) fn new() -> Self {
         Self(Uuid::new_v4().to_string())
     }
 
-    /// Options for one issue of the create: create-only, with this id in the
-    /// object's user metadata.
-    pub(crate) fn put_options(&self) -> PutOptions {
+    /// The object's user metadata, carrying this id.
+    fn attributes(&self) -> Attributes {
         let mut attributes = Attributes::new();
         attributes.insert(
             Attribute::Metadata(CREATE_ID_KEY.into()),
             self.0.clone().into(),
         );
+        attributes
+    }
+
+    /// Options for one issue of the create: create-only, with this id in the
+    /// object's user metadata.
+    pub(crate) fn put_options(&self) -> PutOptions {
         PutOptions {
             mode: PutMode::Create,
-            attributes,
+            attributes: self.attributes(),
+            ..Default::default()
+        }
+    }
+
+    /// Options for one multipart upload: this id in the object's user metadata.
+    pub(crate) fn multipart_options(&self) -> PutMultipartOptions {
+        PutMultipartOptions {
+            attributes: self.attributes(),
             ..Default::default()
         }
     }
 
     /// Whether an object's `attributes` (a HEAD's) carry this id.
-    fn stamped_on(&self, attributes: &Attributes) -> bool {
+    pub(crate) fn stamped_on(&self, attributes: &Attributes) -> bool {
         attributes
             .get(&Attribute::Metadata(CREATE_ID_KEY.into()))
             .is_some_and(|id| id.as_ref() == self.0)
