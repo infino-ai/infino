@@ -908,6 +908,32 @@ impl SupertableReader {
         }
     }
 
+    /// The first `k` live rows `predicate` keeps in `column`'s order, ties by `_id` ascending and
+    /// rows without a value last: what `SELECT … WHERE predicate ORDER BY column, _id LIMIT k`
+    /// answers, walked from the column's range index over the files the scan would keep, with no
+    /// statement planned. `None`, and the statement reads the page, when the walk cannot answer
+    /// ([`Self::sorted_hits_for_scan`]) or the predicate is one only a statement checks
+    /// ([`Self::walkable_predicate`]).
+    pub(crate) fn sorted_where_hits(
+        &self,
+        column: &str,
+        predicate: &Expr,
+        descending: bool,
+        k: usize,
+    ) -> Result<Option<Vec<SuperfileHit>>, QueryError> {
+        let _foreground = ForegroundQueryGuard::enter();
+        let Some(predicate) = self.walkable_predicate(predicate)? else {
+            return Ok(None);
+        };
+        let k = k.min(usize::try_from(self.rows_held()).unwrap_or(usize::MAX));
+        let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
+        self.block_on(async {
+            let files = self.files_kept(&filters).await?;
+            self.sorted_hits_for_scan(column, &filters, descending, false, k, &files)
+                .await
+        })
+    }
+
     /// Sync [`Self::sorted_hits_async`] through the sync→async bridge.
     pub(crate) fn sorted_hits(
         &self,
@@ -945,13 +971,7 @@ impl Supertable {
         // within what the table holds, whatever `k` the caller passed.
         let k = k.min(usize::try_from(reader.rows_held()).unwrap_or(usize::MAX));
         let batches = match reader.sorted_hits(column, descending, k).map_err(context)? {
-            Some(hits) => vec![
-                self.block_on_query(
-                    resolve_hits_named(&reader, &hits, projection)
-                        .instrument(detail_span!("search.resolve", hits = hits.len())),
-                )
-                .map_err(context)?,
-            ],
+            Some(hits) => self.hit_rows(&reader, &hits, projection).map_err(context)?,
             None => reader
                 .run_sql(&sorted_statement(
                     SQL_TABLE,
@@ -965,6 +985,54 @@ impl Supertable {
         };
         close_out.finish_batches(&batches);
         Ok(batches)
+    }
+
+    /// `hits` resolved to Arrow rows in their order, with `projection`'s
+    /// columns.
+    fn hit_rows(
+        &self,
+        reader: &SupertableReader,
+        hits: &[SuperfileHit],
+        projection: Option<&[&str]>,
+    ) -> Result<Vec<RecordBatch>, QueryError> {
+        Ok(vec![
+            self.block_on_query(
+                resolve_hits_named(reader, hits, projection)
+                    .instrument(detail_span!("search.resolve", hits = hits.len())),
+            )?,
+        ])
+    }
+
+    /// The first `k` live rows `predicate` keeps by `column`, a
+    /// range-indexed column, in [`Supertable::sorted_search`]'s order: what
+    /// `SELECT … WHERE predicate ORDER BY column, _id LIMIT k` answers, read
+    /// from the column's range index without planning a statement.
+    /// `projection` follows [`Supertable::bm25_search`]'s rules. `None` when
+    /// the walk cannot answer (no range index on `column`, or a predicate it
+    /// cannot check), and the statement reads the page.
+    pub fn sorted_search_where(
+        &self,
+        column: &str,
+        predicate: &Expr,
+        descending: bool,
+        k: usize,
+        projection: Option<&[&str]>,
+    ) -> Result<Option<Vec<RecordBatch>>, InfinoError> {
+        debug!(column, descending, k, "sorted_search_where");
+        let close_out = self.close_out();
+        let reader = self.reader()?;
+        let context =
+            |e: QueryError| InfinoError::from(e).with_context("sorted_search_where", None);
+        reader.check_projection(projection).map_err(context)?;
+        let Some(hits) = reader
+            .sorted_where_hits(column, predicate, descending, k)
+            .map_err(context)?
+        else {
+            return Ok(None);
+        };
+        let batches = self.hit_rows(&reader, &hits, projection).map_err(context)?;
+        close_out.finish_batches(&batches);
+        Ok(Some(batches))
     }
 
     /// The first `k` live rows `predicate` keeps, in the order `SELECT …
@@ -986,13 +1054,7 @@ impl Supertable {
         let Some(hits) = reader.rows_where_hits(predicate, k).map_err(context)? else {
             return Ok(None);
         };
-        let batches = vec![
-            self.block_on_query(
-                resolve_hits_named(&reader, &hits, projection)
-                    .instrument(detail_span!("search.resolve", hits = hits.len())),
-            )
-            .map_err(context)?,
-        ];
+        let batches = self.hit_rows(&reader, &hits, projection).map_err(context)?;
         close_out.finish_batches(&batches);
         Ok(Some(batches))
     }
@@ -1249,6 +1311,61 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sorted_search_where_answers_as_the_filtered_sql_page() {
+        // The public call, over the files the statistics keep, before and after optimize.
+        //  - A filter on another column than the sort, which prunes files, and one mixing both,
+        //    each page matching the SQL sort row for row, deleted rows left out.
+        //  - A column with no range index leaves the page to the statement.
+        // This test pins the walk's page to the statement's over a pruned file list.
+        let dir = TempDir::new().expect("tempdir");
+        let st = table(&dir);
+        let filters: [(Expr, &str); 3] = [
+            (col("seq").lt(lit(ROWS_PER_FILE)), "seq < 3000"),
+            (
+                col("seq")
+                    .gt_eq(lit(ROWS_PER_FILE))
+                    .and(col("key").lt(lit(20_i64))),
+                "seq >= 3000 AND key < 20",
+            ),
+            (lit(true), "true"),
+        ];
+        for pass in ["appended", "optimized"] {
+            if pass == "optimized" {
+                st.optimize(&OptimizeOptions::default()).expect("optimize");
+            }
+            let reader = st.reader().expect("reader");
+            for (filter, sql) in &filters {
+                for &(descending, k) in ASKS {
+                    let got = st
+                        .sorted_search_where(
+                            "key",
+                            filter,
+                            descending,
+                            k,
+                            Some(&["_id", "seq", "key"]),
+                        )
+                        .expect("sorted_search_where")
+                        .unwrap_or_else(|| panic!("{pass}: {sql}: the index answers"));
+                    let direction = if descending { "DESC" } else { "ASC" };
+                    let want = reader
+                        .query_sql(&format!(
+                            "SELECT _id, seq, key FROM supertable WHERE {sql} ORDER BY key {direction} NULLS LAST, _id ASC LIMIT {k}"
+                        ))
+                        .expect("sql");
+                    let what = format!("{pass}: {sql}, descending {descending}, k {k}");
+                    assert_eq!(ids(&got), ids(&want), "{what}");
+                    assert_eq!(ints(&got, "seq"), ints(&want, "seq"), "{what}");
+                    assert_eq!(ints(&got, "key"), ints(&want, "key"), "{what}");
+                }
+            }
+            let unindexed = st
+                .sorted_search_where("seq", &lit(true), false, 10, None)
+                .expect("sorted_search_where");
+            assert!(unindexed.is_none(), "{pass}: no range index on seq");
         }
     }
 

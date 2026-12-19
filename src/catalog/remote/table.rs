@@ -506,6 +506,18 @@ impl Table for RemoteTable {
         Ok(None)
     }
 
+    /// The wire has no range index walk: the caller's statement reads the page.
+    fn sorted_search_where(
+        &self,
+        _column: &str,
+        _predicate: &Expr,
+        _descending: bool,
+        _k: usize,
+        _projection: Option<&[&str]>,
+    ) -> Result<Option<Vec<RecordBatch>>, InfinoError> {
+        Ok(None)
+    }
+
     /// The wire has no predicate-count call, so the counts travel as SQL
     /// aggregates ([`count_where_statements`]) and the hosted side answers
     /// them.

@@ -1129,6 +1129,34 @@ impl SupertableReader {
         Ok(!survivors.is_empty())
     }
 
+    /// `predicate` coerced to the scan's types and simplified, as a
+    /// statement reads it, for a walk that checks it outside one. `None`
+    /// when it holds a subquery or a `text_match`, which only a statement
+    /// runs, or does not coerce.
+    pub(crate) fn walkable_predicate(&self, predicate: &Expr) -> Result<Option<Expr>, QueryError> {
+        if holds_subquery(predicate) || holds_text_match(predicate) {
+            return Ok(None);
+        }
+        let (schema, simplifier) = self.scan_simplifier(slice::from_ref(predicate))?;
+        Ok(simplifier
+            .coerce(predicate.clone(), &schema)
+            .and_then(|coerced| simplifier.simplify(coerced))
+            .ok())
+    }
+
+    /// The superfiles a scan under `filters` keeps, in the order it lists
+    /// them: pruned as [`Self::may_match`] prunes them.
+    pub(crate) async fn files_kept(
+        &self,
+        filters: &[Expr],
+    ) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
+        let provider = op_stats::suppressed(|| self.sql_provider());
+        provider
+            .select_survivors(filters)
+            .await
+            .map_err(QueryError::DataFusion)
+    }
+
     /// The first `k` live rows `predicate` keeps, as `SELECT … WHERE
     /// predicate LIMIT k` reads them with no `ORDER BY`: the files its scan
     /// keeps, in the order the scan lists them, each in row order (the order
@@ -1148,14 +1176,7 @@ impl SupertableReader {
         k: usize,
     ) -> Result<Option<Vec<SuperfileHit>>, QueryError> {
         let _foreground = ForegroundQueryGuard::enter();
-        if holds_subquery(predicate) || holds_text_match(predicate) {
-            return Ok(None);
-        }
-        let (schema, simplifier) = self.scan_simplifier(slice::from_ref(predicate))?;
-        let Ok(predicate) = simplifier
-            .coerce(predicate.clone(), &schema)
-            .and_then(|coerced| simplifier.simplify(coerced))
-        else {
+        let Some(predicate) = self.walkable_predicate(predicate)? else {
             return Ok(None);
         };
         let every_row = matches!(
@@ -1170,13 +1191,9 @@ impl SupertableReader {
         {
             return Ok(Some(Vec::new()));
         }
-        let provider = op_stats::suppressed(|| self.sql_provider());
         let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
         self.block_on(async {
-            let survivors = provider
-                .select_survivors(&filters)
-                .await
-                .map_err(QueryError::DataFusion)?;
+            let survivors = self.files_kept(&filters).await?;
             // The leading files whose rows fit the walk; a page those leave
             // short is the statement's.
             let mut walked = 0usize;
