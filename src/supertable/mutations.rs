@@ -277,6 +277,11 @@ impl MutationError {
         }
     }
 
+    /// True when a merge froze the table before the mutation could land.
+    pub(crate) fn is_table_frozen(&self) -> bool {
+        matches!(self, MutationError::TombstonePhase(e) if e.is_table_frozen())
+    }
+
     /// True when the backend refused the credentials in use.
     pub(crate) fn is_permission_denied(&self) -> bool {
         match self {
@@ -408,6 +413,14 @@ impl CommitError {
         match self {
             CommitError::AppendFlush(b) => b.is_permission_denied(),
             CommitError::PartialCommit { cause, .. } => cause.is_permission_denied(),
+        }
+    }
+
+    /// True when a merge froze the table: its appends, updates and deletes are refused.
+    pub(crate) fn is_table_frozen(&self) -> bool {
+        match self {
+            CommitError::AppendFlush(b) => matches!(b, BuildError::TableFrozen),
+            CommitError::PartialCommit { cause, .. } => cause.is_table_frozen(),
         }
     }
 }

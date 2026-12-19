@@ -21,14 +21,15 @@ use serde_json::Value;
 
 use crate::{
     Bm25FieldsOptions, Bm25SearchOptions, BoolMode, FieldClause, GcError, GcReport,
-    IdempotencyToken, InfinoError, MutationStats, OptimizeError, OptimizeOptions, ReindexError,
-    ReindexOptions, TokenStatus, VectorFilter,
+    IdempotencyToken, InfinoError, MergeReport, MutationStats, OptimizeError, OptimizeOptions,
+    ReindexError, ReindexOptions, TokenStatus, VectorFilter,
     catalog::ensure_expr_within_connective_cap,
     superfile::VectorSearchOptions,
     supertable::{
         Supertable as SupertableHandle,
         companion::check_purpose,
         hydrate::hydrate_from_reader,
+        merge::merge_tables,
         reindex::{PlannedRepair, ReindexReport, StalenessReport},
         schema::{TableSchema, change::SchemaPatch},
         writer::StagedAppend,
@@ -168,6 +169,11 @@ pub(crate) trait Table: Send + Sync {
         patch: &SchemaPatch,
         expected: Option<u32>,
     ) -> Result<TableSchema, InfinoError>;
+
+    /// The local engine table behind this handle; `None` for a hosted table.
+    fn local_engine(&self) -> Option<&SupertableHandle> {
+        None
+    }
 
     /// Test-only: expose the concrete handle behind the trait object so tests
     /// can reach engine internals (`options`, `stats`, `reader`, …) through the
@@ -419,6 +425,9 @@ impl Table for SupertableHandle {
         expected: Option<u32>,
     ) -> Result<TableSchema, InfinoError> {
         Ok((*SupertableHandle::apply_schema(self, patch, expected)?).clone())
+    }
+    fn local_engine(&self) -> Option<&SupertableHandle> {
+        Some(self)
     }
     #[cfg(any(test, feature = "test-helpers"))]
     fn as_any(&self) -> &dyn Any {
@@ -1207,6 +1216,23 @@ impl Supertable {
         expected: Option<u32>,
     ) -> Result<TableSchema, InfinoError> {
         self.inner.apply_schema(patch, expected)
+    }
+
+    /// Moves every row of `sources` into this table, copying their files into its storage and
+    /// committing them with their index; safe to run again after a failure. Drop the sources after.
+    /// Errors for a hosted table or source.
+    pub fn merge_tables(&self, sources: &[&Supertable]) -> Result<MergeReport, InfinoError> {
+        let sources = sources
+            .iter()
+            .map(|s| s.local_engine())
+            .collect::<Result<Vec<_>, _>>()?;
+        merge_tables(self.local_engine()?, &sources)
+    }
+
+    fn local_engine(&self) -> Result<&SupertableHandle, InfinoError> {
+        self.inner
+            .local_engine()
+            .ok_or_else(|| InfinoError::Unsupported("merge_tables needs local tables".into()))
     }
 
     /// Test-only: the underlying local engine handle. Panics for a hosted
