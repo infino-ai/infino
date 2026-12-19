@@ -4153,56 +4153,67 @@ impl SupertableProvider {
         // the selection's reads then.
         let ordered_by_index = self.selection_order_range(check, hint);
         let capped = ordered_by_index.is_none();
-        let entries = survivors.clone();
         let locations = self
             .located_terms(check.whole_terms(), &check.phrase_terms(), &survivors)
             .await?;
         let in_flight = self.manifest.options.superfiles_in_flight;
         let selected_rows = &atomic::AtomicU64::new(0);
-        let selected = try_join_bounded(
-            survivors.into_iter().map(|entry| {
-                let locations = &locations;
-                async move {
-                    if capped
-                        && selected_rows.load(atomic::Ordering::Acquire) > SELECTED_TOP_K_MAX_ROWS
-                    {
-                        return Ok::<_, DataFusionError>(None);
-                    }
-                    #[cfg(test)]
-                    walk_probe::exact_read(entry.superfile_id);
-                    let reader = self.scan_reader(&entry).await?;
-                    let tombstones = self.deleted_rows(entry.superfile_id, now)?;
-                    let memos = exact_memos(
-                        reader.as_ref(),
-                        locations,
-                        entry.superfile_id,
-                        check,
-                        pushdown_rows(reader.n_docs()),
-                    )
-                    .await;
-                    let (rows, _) = self
-                        .exact_rows(
-                            &reader,
-                            &entry,
+        // The files in waves by the sort's best key (see `waves_by_best_key`): once the files read
+        // select `k` live rows, every file left lies past the k-th key, and none is read.
+        let mut entries = Vec::with_capacity(survivors.len());
+        let mut selected = Vec::with_capacity(survivors.len());
+        for wave in waves_by_best_key(&self.manifest, survivors, hint) {
+            if selected_rows.load(atomic::Ordering::Acquire) >= hint.k as u64 {
+                break;
+            }
+            entries.extend(wave.iter().cloned());
+            let read = try_join_bounded(
+                wave.into_iter().map(|entry| {
+                    let locations = &locations;
+                    async move {
+                        if capped
+                            && selected_rows.load(atomic::Ordering::Acquire)
+                                > SELECTED_TOP_K_MAX_ROWS
+                        {
+                            return Ok::<_, DataFusionError>(None);
+                        }
+                        #[cfg(test)]
+                        walk_probe::exact_read(entry.superfile_id);
+                        let reader = self.scan_reader(&entry).await?;
+                        let tombstones = self.deleted_rows(entry.superfile_id, now)?;
+                        let memos = exact_memos(
+                            reader.as_ref(),
+                            locations,
+                            entry.superfile_id,
                             check,
-                            &memos,
-                            None,
                             pushdown_rows(reader.n_docs()),
-                            &tombstones,
-                            batch_size,
-                            None,
-                            SetSpace::Rows,
                         )
-                        .await?;
-                    let mut rows = rows.into_rows();
-                    rows -= tombstones.as_ref();
-                    selected_rows.fetch_add(rows.len(), atomic::Ordering::AcqRel);
-                    Ok(Some((entry.superfile_id, reader, rows)))
-                }
-            }),
-            in_flight,
-        )
-        .await?;
+                        .await;
+                        let (rows, _) = self
+                            .exact_rows(
+                                &reader,
+                                &entry,
+                                check,
+                                &memos,
+                                None,
+                                pushdown_rows(reader.n_docs()),
+                                &tombstones,
+                                batch_size,
+                                None,
+                                SetSpace::Rows,
+                            )
+                            .await?;
+                        let mut rows = rows.into_rows();
+                        rows -= tombstones.as_ref();
+                        selected_rows.fetch_add(rows.len(), atomic::Ordering::AcqRel);
+                        Ok(Some((entry.superfile_id, reader, rows)))
+                    }
+                }),
+                in_flight,
+            )
+            .await?;
+            selected.extend(read);
+        }
         let read: HashMap<Uuid, RoaringBitmap> = selected
             .iter()
             .flatten()
@@ -5181,6 +5192,82 @@ fn negated_inner(filter: &Expr) -> Option<Expr> {
         }
         _ => None,
     }
+}
+
+/// `survivors` in waves for a top-k by `hint` over a selection: in the order of the best key each
+/// file's statistics allow (its highest for a descending sort, its lowest for an ascending one), a
+/// wave ending where the next file's best key lies strictly past every key of the files before
+/// it. Once the waves read select `k` live rows, the k-th key is no worse than every key of those
+/// files, so no later file holds a row of the answer, nor one tied with its last row. A table
+/// clustered on the key, as a log is in time, has a file or two in its first wave.
+///
+/// One wave of every file when any survivor's statistics of the column are missing, or show a
+/// NULL, which no bound orders.
+fn waves_by_best_key(
+    manifest: &ManifestSnapshot,
+    survivors: Vec<Arc<SuperfileEntry>>,
+    hint: &TopKHint,
+) -> Vec<Vec<Arc<SuperfileEntry>>> {
+    let bounds: Option<Vec<(ScalarValue, ScalarValue)>> =
+        manifest.field_id(&hint.column).and_then(|field| {
+            survivors
+                .iter()
+                .map(|entry| {
+                    let stats = entry.scalar_stats.column(field)?;
+                    (stats.null_count() == Some(0)).then(|| stats.min_max_values())?
+                })
+                .collect()
+        });
+    let Some(bounds) = bounds else {
+        return vec![survivors];
+    };
+    // Each file with its best and worst key in the sort's order: best first.
+    let mut files: Vec<(Arc<SuperfileEntry>, ScalarValue, ScalarValue)> = survivors
+        .into_iter()
+        .zip(bounds)
+        .map(|(entry, (min, max))| match hint.descending {
+            true => (entry, max, min),
+            false => (entry, min, max),
+        })
+        .collect();
+    // Whether `a` comes strictly before `b` in the sort's order; `None` when they do not compare.
+    let before = |a: &ScalarValue, b: &ScalarValue| {
+        a.partial_cmp(b).map(|order| match hint.descending {
+            true => order.is_gt(),
+            false => order.is_lt(),
+        })
+    };
+    let mut comparable = true;
+    files.sort_by(|(_, a, _), (_, b, _)| match (before(a, b), before(b, a)) {
+        (Some(true), _) => cmp::Ordering::Less,
+        (_, Some(true)) => cmp::Ordering::Greater,
+        (Some(false), Some(false)) => cmp::Ordering::Equal,
+        _ => {
+            comparable = false;
+            cmp::Ordering::Equal
+        }
+    });
+    if !comparable {
+        return vec![files.into_iter().map(|(entry, _, _)| entry).collect()];
+    }
+    let mut waves: Vec<Vec<Arc<SuperfileEntry>>> = Vec::new();
+    // The worst key of every file in the waves so far.
+    let mut worst: Option<ScalarValue> = None;
+    for (entry, best, file_worst) in files {
+        let starts_wave = match &worst {
+            None => true,
+            Some(worst) => before(worst, &best) == Some(true),
+        };
+        match (starts_wave, waves.last_mut()) {
+            (false, Some(wave)) => wave.push(entry),
+            _ => waves.push(vec![entry]),
+        }
+        worst = match worst {
+            Some(worst) if before(&file_worst, &worst) != Some(true) => Some(worst),
+            _ => Some(file_worst),
+        };
+    }
+    waves
 }
 
 /// Most live rows a top-k scan's selection may hold for the scan to read their sort column

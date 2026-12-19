@@ -306,6 +306,7 @@ mod tests {
         common::tree_node::{TreeNode, TreeNodeRecursion},
         logical_expr::{Expr, LogicalPlan},
         prelude::{col, lit},
+        scalar::ScalarValue,
     };
     use roaring::RoaringBitmap;
     use tempfile::TempDir;
@@ -1572,8 +1573,9 @@ mod tests {
     const BIG_ROWS: i64 = SELECTED_TOP_K_MAX_ROWS as i64 / 2;
 
     /// A table of BIG_FILES files of BIG_ROWS rows, `big` in every row's `msg`, and the sort column
-    /// `seq` (range indexed, the row's position across files) of `seq_type`.
-    fn big_table(dir: &TempDir, seq_type: DataType) -> Supertable {
+    /// `seq` (range indexed) of `seq_type`: the row's position across the files in turn, or with
+    /// `interleaved` across the rows in turn, so every file spans nearly every `seq`.
+    fn big_table(dir: &TempDir, seq_type: DataType, interleaved: bool) -> Supertable {
         let schema = Arc::new(Schema::new(vec![
             Field::new("seq", seq_type.clone(), false),
             Field::new("msg", DataType::LargeUtf8, false),
@@ -1587,7 +1589,10 @@ mod tests {
                 .with_range_indexes(&["seq".to_string()]);
         let st = Supertable::create(options).expect("create");
         for file in 0..BIG_FILES {
-            let seqs: Vec<i64> = (file * BIG_ROWS..(file + 1) * BIG_ROWS).collect();
+            let seqs: Vec<i64> = match interleaved {
+                false => (file * BIG_ROWS..(file + 1) * BIG_ROWS).collect(),
+                true => (0..BIG_ROWS).map(|row| row * BIG_FILES + file).collect(),
+            };
             let msgs: Vec<String> = seqs.iter().map(|s| format!("big w{s}")).collect();
             let seq_array = cast(&Int64Array::from(seqs), &seq_type).expect("seq");
             let batch = RecordBatch::try_new(
@@ -1629,12 +1634,15 @@ mod tests {
         // big_table over an Int64 `seq`; the walk made to fail, so the selection is tried, and it
         // selects past the cap.
         //  - the page is the sort's: the last three `seq` values;
-        //  - the watched files' exact rows are read once, by the selection, the one holding the
-        //    page included: the scan does not check the rows it was handed again;
+        //  - the first file, whose `seq` values all lie past the last file's, is never read: the
+        //    last file alone selects the page;
+        //  - the file holding the page is read once, by the selection: the scan does not check
+        //    the rows it was handed again;
         //  - the scan is handed three rows, the page's.
-        // This test pins the order from the range index for a selection of any size.
+        // This test pins the order from the range index for a selection of any size, and the
+        // files the selection reads in the order of their keys.
         let dir = TempDir::new().expect("tempdir");
-        let st = big_table(&dir, DataType::Int64);
+        let st = big_table(&dir, DataType::Int64, false);
         let reader = st.reader().expect("reader");
         let superfiles = &reader.manifest().superfiles;
         let (superfile, holding) = (
@@ -1655,8 +1663,8 @@ mod tests {
         assert_eq!(walk_probe::walks(superfile), 1, "the walk was tried");
         assert_eq!(
             walk_probe::exact_reads(superfile),
-            1,
-            "read once, by the selection"
+            0,
+            "past the page by its statistics, never read"
         );
         assert_eq!(
             walk_probe::rows_handed(superfile),
@@ -1674,14 +1682,15 @@ mod tests {
     /// left to the scan, which takes the rows the selection read rather than reading them again.
     #[test]
     fn a_selection_past_the_cap_over_a_float_hands_its_rows_to_the_scan() {
-        // big_table over a Float64 `seq`; the walk made to fail, so the selection is tried, and
-        // it selects past the cap.
+        // big_table over a Float64 `seq`, interleaved, so every file may hold the page and the
+        // selection reads them all; the walk made to fail, so the selection is tried, and it
+        // selects past the cap.
         //  - the page is the sort's: the last three `seq` values;
         //  - the watched file's exact rows are read once, by the selection, and the scan takes
         //    them.
         // This test pins the selection's rows handed to the scan.
         let dir = TempDir::new().expect("tempdir");
-        let st = big_table(&dir, DataType::Float64);
+        let st = big_table(&dir, DataType::Float64, true);
         let reader = st.reader().expect("reader");
         let superfile = reader.manifest().superfiles[0].superfile_id;
         walk_probe::watch(superfile);
@@ -1700,6 +1709,150 @@ mod tests {
             1,
             "read once, by the selection"
         );
+    }
+
+    /// Files in the key-ordered waves test, and rows in each.
+    const WAVE_FILES: i64 = 3;
+    const WAVE_ROWS: i64 = 1_000;
+    /// Limits of the waves test's sorts: within one file, and across two.
+    const WAVE_LIMITS: [usize; 2] = [10, 1_500];
+
+    /// A selection reads files in the order of the best key their statistics allow, and stops
+    /// once the files read hold the page: a file whose keys all lie past the page's is never read.
+    #[test]
+    fn a_selection_reads_files_in_the_order_of_their_keys() {
+        // WAVE_FILES files of WAVE_ROWS rows, `big` in every row, `seq` (range indexed) rising
+        // across the files, each file starting on the last `seq` of the one before, a tie across
+        // files.
+        //  - each sort, both ways, with a limit within a file and across two, the walk made to
+        //    fail so the selection orders it, returns what the same sort over `seq + 0` returns,
+        //    `_id` after the key;
+        //  - a descending sort within the last file never reads the first, and an ascending one
+        //    within the first never reads the last: their keys all lie past the page's.
+        // This test pins the waves to the sort's answer, ties across files included, and to the
+        // files they leave unread.
+        let dir = TempDir::new().expect("tempdir");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("msg", DataType::LargeUtf8, false),
+        ]));
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let options =
+            SupertableOptions::new(Arc::clone(&schema), vec![FtsConfig::new("msg")], vec![])
+                .expect("options")
+                .with_storage(storage)
+                .with_range_indexes(&["seq".to_string()]);
+        let st = Supertable::create(options).expect("create");
+        for file in 0..WAVE_FILES {
+            let first = file * (WAVE_ROWS - 1);
+            let seqs: Vec<i64> = (first..first + WAVE_ROWS).collect();
+            let msgs: Vec<String> = (0..WAVE_ROWS)
+                .map(|row| format!("big f{file} r{row}"))
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(seqs)),
+                    Arc::new(LargeStringArray::from(
+                        msgs.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            let mut writer = st.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        }
+        let reader = st.reader().expect("reader");
+        // The files by their lowest `seq`, from their statistics: the manifest need not list them
+        // in the order they were written.
+        let field = reader.manifest().field_id("seq").expect("seq field");
+        let mut by_seq: Vec<(ScalarValue, Uuid)> = reader
+            .manifest()
+            .superfiles
+            .iter()
+            .map(|entry| {
+                let (min, _) = entry
+                    .scalar_stats
+                    .column(field)
+                    .and_then(|stats| stats.min_max_values())
+                    .expect("seq statistics");
+                (min, entry.superfile_id)
+            })
+            .collect();
+        by_seq.sort_by(|(a, _), (b, _)| a.partial_cmp(b).expect("comparable"));
+        let (first, last) = (by_seq[0].1, by_seq[by_seq.len() - 1].1);
+        for (_, superfile) in &by_seq {
+            walk_probe::watch(*superfile);
+        }
+        let rows = |sql: &str| -> Vec<(i64, String)> {
+            reader
+                .query_sql(sql)
+                .expect("sql")
+                .iter()
+                .flat_map(|b| {
+                    let seq = cast(b.column(0), &DataType::Int64).expect("seq");
+                    let seq = seq
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("seq")
+                        .clone();
+                    (0..b.num_rows())
+                        .map(|i| {
+                            (
+                                seq.value(i),
+                                array_value_to_string(b.column(1), i).expect("_id"),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        for descending in [true, false] {
+            for limit in WAVE_LIMITS {
+                let direction = if descending { "DESC" } else { "ASC" };
+                let sql = |key: &str| {
+                    format!(
+                        "SELECT seq, _id FROM supertable WHERE text_match(msg, 'big') \
+                         ORDER BY {key} {direction} NULLS LAST, _id ASC LIMIT {limit}"
+                    )
+                };
+                let want = rows(&sql("seq + 0"));
+                assert_eq!(want.len(), limit, "guard: {}", sql("seq"));
+                let (first_reads, last_reads) = (
+                    walk_probe::exact_reads(first),
+                    walk_probe::exact_reads(last),
+                );
+                walk_probe::fail_next_walk(first, QueryError::internal("injected"));
+                assert_eq!(rows(&sql("seq")), want, "{}", sql("seq"));
+                let (past, read) = match descending {
+                    true => (first, last),
+                    false => (last, first),
+                };
+                if limit == WAVE_LIMITS[0] {
+                    let before = |file| {
+                        if file == first {
+                            first_reads
+                        } else {
+                            last_reads
+                        }
+                    };
+                    assert_eq!(
+                        walk_probe::exact_reads(past),
+                        before(past),
+                        "{}: the file past the page is not read",
+                        sql("seq")
+                    );
+                    assert_eq!(
+                        walk_probe::exact_reads(read),
+                        before(read) + 1,
+                        "{}: the file holding the page is read",
+                        sql("seq")
+                    );
+                }
+            }
+        }
     }
 
     /// Files in the index-ordered selection test, and rows in each: together past the cap on
