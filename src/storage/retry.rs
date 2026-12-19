@@ -279,6 +279,65 @@ pub(crate) fn head_options() -> GetOptions {
     }
 }
 
+/// What a transient create failure's settle step decides.
+enum CreateStep<T> {
+    /// The failure is answered: return this value.
+    Done(T),
+    /// The key is still free, or its holder is unknown: re-issue the create.
+    Retry,
+}
+
+/// How a create attempt ended.
+enum CreateOutcome<T> {
+    /// The create succeeded, or its settle step answered the failure.
+    Done(T),
+    /// The create lost a race; the caller settles the precondition.
+    Precondition(StorageError),
+}
+
+/// The retry skeleton shared by the create-only PUTs.
+///
+/// `create` performs one create-only PUT. On a transient failure the helper
+/// runs `head` under [`SETTLE_HEAD_TIMEOUT`] and passes its answer to
+/// `settle`, which decides whether the failure is answered or the create is
+/// re-issued. A `PreconditionFailed` is returned to the caller, which settles
+/// it: one needs a readback, the other is success for a content-addressed
+/// key. `settle` returns `Err` to stop with that error.
+async fn retry_create<T, A, C, CFut, H, HFut, S>(
+    mut create: C,
+    mut head: H,
+    mut settle: S,
+) -> Result<CreateOutcome<T>, StorageError>
+where
+    C: FnMut() -> CFut,
+    CFut: Future<Output = Result<T, StorageError>>,
+    H: FnMut() -> HFut,
+    HFut: Future<Output = Result<A, StorageError>>,
+    S: FnMut(Result<A, StorageError>) -> Result<CreateStep<T>, StorageError>,
+{
+    let mut attempt = 0u32;
+    loop {
+        match create().await {
+            Ok(value) => return Ok(CreateOutcome::Done(value)),
+            Err(lost @ StorageError::PreconditionFailed { .. }) => {
+                return Ok(CreateOutcome::Precondition(lost));
+            }
+            Err(e) if is_retryable(&e) && attempt < MAX_TRANSIENT_RETRIES => {
+                if let Ok(answer) = time::timeout(SETTLE_HEAD_TIMEOUT, head()).await {
+                    match settle(answer)? {
+                        CreateStep::Done(value) => return Ok(CreateOutcome::Done(value)),
+                        CreateStep::Retry => {}
+                    }
+                }
+                warn!(attempt, error = %e, "transient object-store error; re-issuing");
+                time::sleep(backoff(attempt)).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Run a create-only PUT through the app-level transient budget, and settle
 /// a `PreconditionFailed` by whose object holds the key.
 ///
@@ -307,7 +366,7 @@ pub(crate) fn head_options() -> GetOptions {
 pub(crate) async fn create_with_reissue<C, CFut, H, HFut>(
     uri: &str,
     id: &CreateId,
-    mut create: C,
+    create: C,
     mut head: H,
 ) -> Result<Option<String>, StorageError>
 where
@@ -316,27 +375,15 @@ where
     H: FnMut() -> HFut,
     HFut: Future<Output = Result<(Attributes, Option<String>), StorageError>>,
 {
-    let mut attempt = 0u32;
-    let lost = loop {
-        match create().await {
-            Ok(token) => return Ok(token),
-            Err(lost @ StorageError::PreconditionFailed { .. }) => break lost,
-            Err(e) if is_retryable(&e) && attempt < MAX_TRANSIENT_RETRIES => {
-                if let Ok(answer) = time::timeout(SETTLE_HEAD_TIMEOUT, head()).await {
-                    match id.settle(answer) {
-                        Holder::Ours(token) => return Ok(token),
-                        Holder::Other => {
-                            return Err(StorageError::PreconditionFailed { uri: uri.into() });
-                        }
-                        Holder::Unknown(_) => {}
-                    }
-                }
-                warn!(attempt, error = %e, "transient object-store error; re-issuing");
-                time::sleep(backoff(attempt)).await;
-                attempt += 1;
-            }
-            Err(e) => return Err(e),
-        }
+    let settled = retry_create(create, &mut head, |answer| match id.settle(answer) {
+        Holder::Ours(token) => Ok(CreateStep::Done(token)),
+        Holder::Other => Err(StorageError::PreconditionFailed { uri: uri.into() }),
+        Holder::Unknown(_) => Ok(CreateStep::Retry),
+    })
+    .await?;
+    let lost = match settled {
+        CreateOutcome::Done(token) => return Ok(token),
+        CreateOutcome::Precondition(lost) => lost,
     };
     match id.settle(with_reissue(&mut head).await) {
         Holder::Ours(token) => Ok(token),
@@ -347,6 +394,46 @@ where
             warn!(uri, error = %e, "could not read back a failed create; reporting the precondition");
             Err(lost)
         }
+    }
+}
+
+/// Run a create-only PUT of content-addressed bytes through the app-level
+/// transient budget: `true` when this call created the object, `false`
+/// when one was already there.
+///
+/// The key is derived from the bytes, so an object already under it holds
+/// the same bytes whoever wrote it. A `PreconditionFailed` is therefore
+/// success and needs no HEAD to tell this call's write from a peer's (as
+/// [`create_with_reissue`] must for a minted key), and a re-issue is safe
+/// for the same reason. A transient failure is still settled by a bounded
+/// HEAD before it is re-issued, for the store that refuses a create against
+/// a held key by closing the connection: there the key being held is the
+/// answer.
+///
+/// `create` performs one create-only PUT, `exists` one HEAD answering
+/// whether the key is held. Both are already translated to `StorageError`.
+pub(crate) async fn create_content<C, CFut, H, HFut>(
+    mut create: C,
+    mut exists: H,
+) -> Result<bool, StorageError>
+where
+    C: FnMut() -> CFut,
+    CFut: Future<Output = Result<(), StorageError>>,
+    H: FnMut() -> HFut,
+    HFut: Future<Output = Result<(), StorageError>>,
+{
+    let create_once = || {
+        let creating = create();
+        async move { creating.await.map(|()| true) }
+    };
+    let settled = retry_create(create_once, &mut exists, |answer| match answer {
+        Ok(()) => Ok(CreateStep::Done(false)),
+        Err(_) => Ok(CreateStep::Retry),
+    })
+    .await?;
+    match settled {
+        CreateOutcome::Done(created) => Ok(created),
+        CreateOutcome::Precondition(_) => Ok(false),
     }
 }
 
@@ -3065,5 +3152,91 @@ mod tests {
         many.push(served(&(2..5)));
         assert!(many.rest.capacity() >= 5);
         assert_eq!(&many.into_bytes()[..], b"abcde");
+    }
+
+    /// Create [`BYTES`] at `path` as a content-addressed write, counting the
+    /// creates and HEADs; with `drops_on_held_key` the store refuses a create
+    /// against a held key by dropping the connection.
+    async fn create_content_at(
+        store: &InMemory,
+        path: &ObjPath,
+        drops_on_held_key: bool,
+        puts: &Cell<u32>,
+        heads: &Cell<u32>,
+    ) -> Result<bool, StorageError> {
+        create_content(
+            || {
+                puts.set(puts.get() + 1);
+                async move {
+                    if drops_on_held_key && store.head(path).await.is_ok() {
+                        return Err(transient());
+                    }
+                    store
+                        .put_opts(path, PutPayload::from_static(BYTES), PutMode::Create.into())
+                        .await
+                        .map(drop)
+                        .map_err(translate)
+                }
+            },
+            || {
+                heads.set(heads.get() + 1);
+                async move { store.head(path).await.map(drop).map_err(translate) }
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_content_addressed_create_takes_a_held_key_without_a_head() {
+        let store = InMemory::new();
+        let path = ObjPath::from(CREATE_URI);
+        let (puts, heads) = (Cell::new(0), Cell::new(0));
+        let created = create_content_at(&store, &path, false, &puts, &heads).await;
+        assert!(created.expect("free key"), "a free key is created");
+        let again = create_content_at(&store, &path, false, &puts, &heads).await;
+        assert!(
+            !again.expect("held key"),
+            "a held key is success, not a create"
+        );
+        assert_eq!((puts.get(), heads.get()), (2, 0), "one PUT each, no HEAD");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_content_addressed_create_dropped_on_a_held_key_is_settled_by_one_head() {
+        let store = InMemory::new();
+        let path = ObjPath::from(CREATE_URI);
+        store
+            .put(&path, PutPayload::from_static(BYTES))
+            .await
+            .expect("seed");
+        let (puts, heads) = (Cell::new(0), Cell::new(0));
+        let created = create_content_at(&store, &path, true, &puts, &heads).await;
+        assert!(!created.expect("held key"), "the held key answers");
+        assert_eq!(
+            (puts.get(), heads.get()),
+            (1, 1),
+            "no re-issue once the HEAD answers"
+        );
+    }
+
+    /// A content create that fails before reaching the store finds the key
+    /// free and is re-issued.
+    #[tokio::test(start_paused = true)]
+    async fn a_content_addressed_create_lost_before_landing_is_reissued() {
+        let (puts, heads) = (Cell::new(0u32), Cell::new(0u32));
+        let created = create_content(
+            || {
+                let issue = puts.get();
+                puts.set(issue + 1);
+                async move { if issue == 0 { Err(transient()) } else { Ok(()) } }
+            },
+            || {
+                heads.set(heads.get() + 1);
+                async { Err(not_found()) }
+            },
+        )
+        .await;
+        assert!(created.expect("created on the second issue"));
+        assert_eq!((puts.get(), heads.get()), (2, 1), "one re-issue, one HEAD");
     }
 }

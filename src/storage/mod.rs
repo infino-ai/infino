@@ -547,6 +547,17 @@ pub trait StorageProvider: Send + Sync + fmt::Debug {
     /// absent" on the subsequent [`put_if_match`].
     async fn put_atomic(&self, uri: &str, bytes: Bytes) -> Result<Option<String>, StorageError>;
 
+    /// Create-only write of content-addressed bytes: `uri` is derived from
+    /// `bytes`, so an object already there holds the same bytes, and finding
+    /// one is success. Unlike [`put_atomic`](Self::put_atomic), a provider
+    /// spends no request finding out whose write it was.
+    async fn put_content(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
+        match self.put_atomic(uri, bytes).await {
+            Ok(_) | Err(StorageError::PreconditionFailed { .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Unconditional write — replaces the object if it is already there.
     ///
     /// For bytes whose key is derived rather than freshly minted, so a
@@ -805,6 +816,10 @@ impl StorageProvider for PrefixedStorageProvider {
         bytes: bytes::Bytes,
     ) -> Result<Option<String>, StorageError> {
         self.inner.put_atomic(&self.prefixed(uri), bytes).await
+    }
+
+    async fn put_content(&self, uri: &str, bytes: bytes::Bytes) -> Result<(), StorageError> {
+        self.inner.put_content(&self.prefixed(uri), bytes).await
     }
 
     async fn put_overwrite(&self, uri: &str, bytes: bytes::Bytes) -> Result<(), StorageError> {

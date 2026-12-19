@@ -316,7 +316,13 @@ impl EncodedPart {
             part_uri(&ContentHash::of(&self.encoded)),
             self.encoded.clone(),
         )];
-        if let Some(routing) = &self.routing_encoded {
+        // A part with no vector summaries encodes the same bytes in both
+        // forms, so the sibling is the part's own object: PUT once.
+        if let Some(routing) = self
+            .routing_encoded
+            .as_ref()
+            .filter(|r| **r != self.encoded)
+        {
             out.push((part_uri(&ContentHash::of(routing)), routing.clone()));
         }
         if let Some((bytes, hash)) = &self.summaries {
@@ -365,14 +371,9 @@ pub async fn write_manifest_part(
     let size_compressed = compressed.len() as u64;
     let size_uncompressed = frame_content_size(&compressed, size_compressed);
 
-    match storage.put_atomic(&uri, Bytes::from(compressed)).await {
-        Ok(_) => {}
-        // Content-addressed: same hash → same bytes. Already
-        // there is benign — another writer wrote the same
-        // content. Treat as success.
-        Err(StorageError::PreconditionFailed { .. }) => {}
-        Err(e) => return Err(e.into()),
-    }
+    // Content-addressed: same hash → same bytes, so an object already
+    // there (another writer wrote the same content) is success.
+    storage.put_content(&uri, Bytes::from(compressed)).await?;
 
     Ok(PartWriteResult {
         part_id: part.part_id,
@@ -411,10 +412,7 @@ pub(crate) async fn write_object_bytes(
     uri: &str,
     bytes: Bytes,
 ) -> Result<(), CommitError> {
-    match storage.put_atomic(uri, bytes).await {
-        Ok(_) | Err(StorageError::PreconditionFailed { .. }) => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    Ok(storage.put_content(uri, bytes).await?)
 }
 
 /// Encode + write a manifest list. Conditional-create
@@ -457,7 +455,9 @@ pub async fn write_manifest(
 /// On `PreconditionFailed`, surfaces
 /// `CommitError::WriteContentionExhausted` so callers can map
 /// it to the OCC retry loop or to a "first commit lost a
-/// race" message.
+/// race" message. A conditional write that finds no pointer
+/// surfaces `CommitError::PointerVanished`, the same signal the
+/// read path gives for a table purged under this handle.
 pub async fn write_pointer(
     storage: &dyn StorageProvider,
     pointer: &PointerFile,
@@ -474,6 +474,9 @@ pub async fn write_pointer(
     };
     match result {
         Ok(_) => Ok(()),
+        Err(StorageError::NotFound { .. }) if expected_prev_etag.is_some() => {
+            Err(CommitError::PointerVanished)
+        }
         Err(StorageError::PreconditionFailed { .. }) => Err(CommitError::WriteContentionExhausted),
         Err(e) => Err(e.into()),
     }
@@ -853,6 +856,38 @@ mod tests {
         assert!(
             matches!(err, CommitError::WriteContentionExhausted),
             "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_pointer_after_a_deleted_pointer_reports_pointer_vanished() {
+        // A commit reads the pointer for its etag, then the table is purged
+        // before its conditional pointer PUT. The missing object must be
+        // the same typed signal as the read path, not a raw storage error.
+        let (_dir, storage) = local_storage();
+        let p = sample_pointer();
+        write_pointer(storage.as_ref(), &p, None)
+            .await
+            .expect("first commit's pointer");
+        let etag = read_pointer(storage.as_ref())
+            .await
+            .expect("read")
+            .expect("pointer")
+            .1
+            .etag
+            .expect("localfs reports etags");
+
+        storage.delete(POINTER_PATH).await.expect("delete pointer");
+
+        let mut next = p;
+        next.manifest_id += 1;
+        next.manifest_uri = "manifest/manifest-000008.json".into();
+        let err = write_pointer(storage.as_ref(), &next, Some(&etag))
+            .await
+            .expect_err("a conditional write over a deleted pointer must fail");
+        assert!(
+            matches!(err, CommitError::PointerVanished),
+            "expected PointerVanished, got {err:?}"
         );
     }
 

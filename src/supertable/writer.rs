@@ -4491,11 +4491,19 @@ impl SupertableWriter {
                 stale.built_against
             )));
         }
-        check_staged_superfiles_exist(storage, &staged, &self.inner.query_runtime())?;
         let mut batch = SuperfilePublishBatch::default();
         for one in &staged {
             batch.absorb(one.batch.landed_copy());
         }
+        // Set when the check refuses: the publish then stops before its
+        // pointer swap, so these appends did not land.
+        let refused = Arc::new(AtomicBool::new(false));
+        batch.uploads.push(check_staged_superfiles_exist(
+            storage,
+            &staged,
+            &self.inner.query_runtime(),
+            Arc::clone(&refused),
+        ));
         let list_metadata = CommitListMetadata {
             expected_schema_id: Some(current),
             idempotency_token: self.idempotency_token.clone(),
@@ -4503,15 +4511,18 @@ impl SupertableWriter {
         };
         let output_stats = self.op_stats.as_ref().map(|_| commit_output_stats(&batch));
         claim.publishing();
-        let published = self.publish_appended(batch, list_metadata).map_err(
-            |error| match error {
+        let published = self.publish_appended(batch, list_metadata).map_err(|error| {
+            if refused.load(Ordering::Acquire) {
+                claim.not_published();
+            }
+            match error {
                 BuildError::SchemaMoved { expected, current } => BuildError::Unsupported(format!(
                     "the table's schema moved from {expected} to {current} while the staged \
                      appends were committed; stage their rows again"
                 )),
                 error => error,
-            },
-        )?;
+            }
+        })?;
         claim.keep();
         if let Some(stats) = self.op_stats.as_ref().filter(|_| published) {
             for one in &staged {
@@ -6514,6 +6525,11 @@ impl<'a> StagedClaim<'a> {
         self.publishing = true;
     }
 
+    /// The publish failed before its pointer swap: the appends did not land.
+    fn not_published(&mut self) {
+        self.publishing = false;
+    }
+
     /// The commit landed: the appends are committed.
     fn keep(mut self) {
         for one in self.held.drain(..) {
@@ -6556,51 +6572,55 @@ fn check_stageable(inner: &SupertableInner) -> Result<&Arc<dyn StorageProvider>,
     Ok(storage)
 }
 
-/// Refuse `staged` unless every superfile it would list is in `storage`: one
-/// that waited past a `gc` sweep's safety gap had its superfiles deleted as
-/// orphans, and published would list superfiles no read can open. Best
+/// Check that every superfile `staged` would list is in `storage`, on
+/// `runtime`, as one more of the publish's uploads: one that waited past a
+/// `gc` sweep's safety gap had its superfiles deleted as orphans, and
+/// published would list superfiles no read can open. The publish waits for
+/// it before the pointer swap, as for any upload, while the commit's other
+/// pieces are built and written beside it; a refusal sets `refused`. Best
 /// effort: the check is not atomic with the publish, so a sweep that runs
-/// between them still deletes a superfile the commit then lists. Committing
-/// well within the safety gap is what keeps them.
+/// between them still deletes a superfile the commit then lists. Committing well within the safety gap
+/// is what keeps them.
 fn check_staged_superfiles_exist(
     storage: &Arc<dyn StorageProvider>,
     staged: &[&StagedAppend],
     runtime: &Runtime,
-) -> Result<(), BuildError> {
+    refused: Arc<AtomicBool>,
+) -> SuperfileUpload {
     let keys: Vec<String> = staged
         .iter()
         .flat_map(|one| one.batch.new_entries.iter())
         .map(|entry| entry.storage_path())
         .collect();
-    let heads = keys.into_iter().map(|key| {
-        let storage = Arc::clone(storage);
-        async move {
-            storage
-                .head(&key)
-                .await
-                .map(drop)
-                .map_err(|error| (key, error))
-        }
-    });
-    let missing = bridge_on_runtime(
-        async {
-            stream::iter(heads)
-                .buffer_unordered(commit_write_concurrency().get())
-                .filter_map(|head| async move { head.err() })
-                .collect::<Vec<_>>()
-                .await
-        },
-        runtime,
-    );
-    let Some((key, error)) = missing.into_iter().next() else {
-        return Ok(());
-    };
-    Err(match error {
-        StorageError::NotFound { .. } => BuildError::Unsupported(format!(
-            "staged superfile {key} is not in this table's storage: the batch waited past a \
-             garbage-collection sweep that reclaimed it; stage its rows again"
-        )),
-        error => SupertableCommitError::from(error).into(),
+    let storage = Arc::clone(storage);
+    runtime.spawn(async move {
+        let heads = keys.into_iter().map(|key| {
+            let storage = Arc::clone(&storage);
+            async move {
+                storage
+                    .head(&key)
+                    .await
+                    .map(drop)
+                    .map_err(|error| (key, error))
+            }
+        });
+        let missing = stream::iter(heads)
+            .buffer_unordered(commit_write_concurrency().get())
+            .filter_map(|head| async move { head.err() })
+            .collect::<Vec<_>>()
+            .await;
+        let Some((key, error)) = missing.into_iter().next() else {
+            return Ok(());
+        };
+        refused.store(true, Ordering::Release);
+        Err(match error {
+            StorageError::NotFound { .. } => BuildError::Unsupported(format!(
+                "staged superfile {key} is not in this table's storage: the batch waited past a \
+                 garbage-collection sweep that reclaimed it; stage its rows again"
+            ))
+            .into(),
+            error => SupertableCommitError::from(error),
+        })
     })
 }
 
@@ -17769,102 +17789,8 @@ pub(crate) async fn try_commit_attempt(
     // Checked immediately before the pointer PUT; see [`CommitFence`].
     fence: Option<&mut dyn CommitFence>,
 ) -> Result<ManifestSnapshot, SupertableCommitError> {
-    // 1. Write each new superfile's bytes to storage in parallel.
-    write_superfile_list(
-        &storage,
-        &opts,
-        pending_storage_writes,
-        pending_storage_replaces,
-    )
-    .await?;
-
-    // 2. update the manifest for the commit.
-    let (mut new_manifest, parts_to_write) = async {
-        match birth_versions {
-            NewEntryBirthVersions::StampCommit => {
-                current_manifest
-                    .update(new_entries, entries_to_remove)
-                    .await
-            }
-            NewEntryBirthVersions::Preserve => {
-                current_manifest
-                    .update_preserving_birth_versions(
-                        new_entries,
-                        entries_to_remove,
-                        rebuilt_parts.as_deref_mut(),
-                    )
-                    .await
-            }
-        }
-    }
-    .instrument(detail_span!(
-        "manifest.update",
-        added = new_entries.len(),
-        removed = entries_to_remove.len(),
-    ))
-    .await?;
-
-    // 2a. Name any already-written sidecar in this same successor; a later
-    //     manifest would leave its tombstones unreadable in between.
-    new_manifest.register_tombstone_sidecar(sidecar_to_register);
-
-    // 2b. Hidden VectorCell membership lives in the slow-state blob.
-    //     `update` clears the ref; restamp it onto this same successor
-    //     before the list/pointer CAS so a crash cannot leave durable
-    //     membership with a missing slow-state ref (S17).
-    //
-    //     Keyed on the successor's LOCKED partition strategy — the same
-    //     signal `update` used to route membership into the blob instead
-    //     of manifest parts — never on the handle's options. A hidden
-    //     handle built at table `create` has no user manifest to
-    //     bootstrap a grid from, so its options carry no VectorCell
-    //     strategy for the whole life of the process; gating on options
-    //     let a membership commit (e.g. a cell split) clear the ref
-    //     without restamping it, publishing a manifest whose membership
-    //     is durably EMPTY for every consumer — zero hits from every
-    //     cell, and no recovery path, because parts were never written
-    //     and the entries' only address was the cleared ref.
-    if matches!(
-        new_manifest.partition_strategy(),
-        Some(PartitionStrategy::VectorCell { .. })
-    ) {
-        let entries = new_manifest.get_all_superfiles();
-        if !entries.is_empty() {
-            // Carried-forward entries are stripped; the PREVIOUS manifest
-            // still holds the section ref `update` cleared — compose the
-            // new generation's section from it plus this commit's fresh
-            // (fp32-resident) entries.
-            let previous_section =
-                previous_centroid_section(&opts, storage.as_ref(), current_manifest.as_ref()).await;
-            let published = slow_vector_state::write_state(
-                storage.as_ref(),
-                opts.metadata_disk_cache.as_ref(),
-                entries,
-                previous_section.as_deref(),
-            )
-            .await
-            .map_err(|e| {
-                SupertableCommitError::ManifestError(ManifestError::ManifestLoadError(
-                    ManifestLoadError::SlowStateHydration(e.to_string()),
-                ))
-            })?;
-            // Membership-commit path: the graph ref is left as `update`
-            // carried it forward (the settle's `stamp_slow_vector_state` pass
-            // keys on the doc-id population to reuse or rebuild it); the
-            // membership commit itself never touches it.
-            new_manifest = new_manifest.with_slow_vector_state_ref(
-                published.uri,
-                published.content_hash,
-                published.centroids,
-            );
-        }
-    }
-
-    // 2c. Rollups an earlier list left inline past the cap move into objects
-    //     of their own, written in step 4 with the parts, before the list.
-    let stored_rollups = new_manifest.store_inline_rollups()?;
-
-    // 3. Read the prior pointer's etag for the CAS. Every storage-backed
+    // 3. Read the prior pointer's etag for the CAS, while steps 1 and 2
+    //    run: neither needs the other. Every storage-backed
     //    table has a pointer by now — `create` publishes one before any
     //    writer runs — so an absent pointer is not an initial commit but a
     //    table dropped and purged under this handle, and the read refuses
@@ -17875,17 +17801,123 @@ pub(crate) async fn try_commit_attempt(
         match current_manifest.term_index_ref() {
             Some(reference) if !term_contributions.is_empty() => Some((
                 reference,
-                term_index::load_root(storage.as_ref(), reference)
-                    .instrument(detail_span!("term_index.load_root"))
-                    .await,
+                term_index::load_root_through(
+                    storage.as_ref(),
+                    opts.metadata_disk_cache.as_ref(),
+                    reference,
+                )
+                .instrument(detail_span!("term_index.load_root"))
+                .await,
             )),
             _ => None,
         }
     };
-    let (prev_etag, prior_root) = tokio::join!(
-        get_current_manifest_etag(&storage, Arc::clone(&current_manifest)),
-        prior_root
-    );
+    let reads = async {
+        tokio::join!(
+            get_current_manifest_etag(&storage, Arc::clone(&current_manifest)),
+            prior_root
+        )
+    };
+    let steps = async {
+        // 1. Write each new superfile's bytes to storage in parallel.
+        write_superfile_list(
+            &storage,
+            &opts,
+            pending_storage_writes,
+            pending_storage_replaces,
+        )
+        .await?;
+
+        // 2. update the manifest for the commit.
+        let (mut new_manifest, parts_to_write) = async {
+            match birth_versions {
+                NewEntryBirthVersions::StampCommit => {
+                    current_manifest
+                        .update(new_entries, entries_to_remove)
+                        .await
+                }
+                NewEntryBirthVersions::Preserve => {
+                    current_manifest
+                        .update_preserving_birth_versions(
+                            new_entries,
+                            entries_to_remove,
+                            rebuilt_parts.as_deref_mut(),
+                        )
+                        .await
+                }
+            }
+        }
+        .instrument(detail_span!(
+            "manifest.update",
+            added = new_entries.len(),
+            removed = entries_to_remove.len(),
+        ))
+        .await?;
+
+        // 2a. Name any already-written sidecar in this same successor; a later
+        //     manifest would leave its tombstones unreadable in between.
+        new_manifest.register_tombstone_sidecar(sidecar_to_register);
+
+        // 2b. Hidden VectorCell membership lives in the slow-state blob.
+        //     `update` clears the ref; restamp it onto this same successor
+        //     before the list/pointer CAS so a crash cannot leave durable
+        //     membership with a missing slow-state ref (S17).
+        //
+        //     Keyed on the successor's LOCKED partition strategy — the same
+        //     signal `update` used to route membership into the blob instead
+        //     of manifest parts — never on the handle's options. A hidden
+        //     handle built at table `create` has no user manifest to
+        //     bootstrap a grid from, so its options carry no VectorCell
+        //     strategy for the whole life of the process; gating on options
+        //     let a membership commit (e.g. a cell split) clear the ref
+        //     without restamping it, publishing a manifest whose membership
+        //     is durably EMPTY for every consumer — zero hits from every
+        //     cell, and no recovery path, because parts were never written
+        //     and the entries' only address was the cleared ref.
+        if matches!(
+            new_manifest.partition_strategy(),
+            Some(PartitionStrategy::VectorCell { .. })
+        ) {
+            let entries = new_manifest.get_all_superfiles();
+            if !entries.is_empty() {
+                // Carried-forward entries are stripped; the PREVIOUS manifest
+                // still holds the section ref `update` cleared — compose the
+                // new generation's section from it plus this commit's fresh
+                // (fp32-resident) entries.
+                let previous_section =
+                    previous_centroid_section(&opts, storage.as_ref(), current_manifest.as_ref())
+                        .await;
+                let published = slow_vector_state::write_state(
+                    storage.as_ref(),
+                    opts.metadata_disk_cache.as_ref(),
+                    entries,
+                    previous_section.as_deref(),
+                )
+                .await
+                .map_err(|e| {
+                    SupertableCommitError::ManifestError(ManifestError::ManifestLoadError(
+                        ManifestLoadError::SlowStateHydration(e.to_string()),
+                    ))
+                })?;
+                // Membership-commit path: the graph ref is left as `update`
+                // carried it forward (the settle's `stamp_slow_vector_state` pass
+                // keys on the doc-id population to reuse or rebuild it); the
+                // membership commit itself never touches it.
+                new_manifest = new_manifest.with_slow_vector_state_ref(
+                    published.uri,
+                    published.content_hash,
+                    published.centroids,
+                );
+            }
+        }
+
+        // 2c. Rollups an earlier list left inline past the cap move into objects
+        //     of their own, written in step 4 with the parts, before the list.
+        let stored_rollups = new_manifest.store_inline_rollups()?;
+        Ok::<_, SupertableCommitError>((new_manifest, parts_to_write, stored_rollups))
+    };
+    let (steps, (prev_etag, prior_root)) = tokio::join!(steps, reads);
+    let (mut new_manifest, parts_to_write, stored_rollups) = steps?;
     let prev_etag = prev_etag.inspect_err(|e| {
         if matches!(e, SupertableCommitError::WriteContentionExhausted) {
             record("lost", "pointer_check");
@@ -17924,6 +17956,9 @@ pub(crate) async fn try_commit_attempt(
     // The prior root: loaded, absent (no index yet, or gone for good), or
     // unreadable for now.
     let mut unreadable_prior: Option<RoutingRef> = None;
+    // The root this commit's term-index delta publishes, written beside
+    // the manifest list in step 4.
+    let mut root_to_write = None;
     let prior = match prior_root {
         Some((_, Ok(root))) => Some(root),
         Some((reference, Err(e))) if e.calls_for_rebuild() => {
@@ -17958,10 +17993,10 @@ pub(crate) async fn try_commit_attempt(
         let store = &storage;
         // A fold the root calls for is CPU work, merged on the reader pool.
         let pool = Some(&*current_manifest.options.reader_pool);
-        let reference = async move {
+        let prepared = async move {
             match reserved_layers {
                 Some(reserved) => {
-                    term_index::append_reserved_run(
+                    term_index::prepare_reserved_run(
                         store,
                         prior,
                         term_contributions,
@@ -17972,7 +18007,7 @@ pub(crate) async fn try_commit_attempt(
                     .await
                 }
                 None => {
-                    term_index::append_delta(store, prior, term_contributions, &policy, pool).await
+                    term_index::prepare_delta(store, prior, term_contributions, &policy, pool).await
                 }
             }
         }
@@ -17987,7 +18022,8 @@ pub(crate) async fn try_commit_attempt(
             TermIndexError::Storage(source) => SupertableCommitError::Storage(source),
             other => BuildError::Store(other.to_string()).into(),
         })?;
-        new_manifest = new_manifest.with_term_index_ref(reference, complete);
+        new_manifest = new_manifest.with_term_index_ref(prepared.reference().clone(), complete);
+        root_to_write = Some(prepared);
     } else if !every_new_covered
         && current_manifest.term_index_complete()
         && let Some(reference) = current_manifest.term_index_ref()
@@ -18016,8 +18052,28 @@ pub(crate) async fn try_commit_attempt(
             }
         })?;
     }
+    // The new root goes up beside the list that names it: its slices are
+    // written, and the pointer swap that publishes both waits for both.
+    let root_write = async {
+        match root_to_write {
+            Some(root) => root
+                .write(storage.as_ref(), opts.metadata_disk_cache.as_ref())
+                .await
+                .map(drop)
+                .map_err(|e| match e {
+                    TermIndexError::Storage(source) => SupertableCommitError::Storage(source),
+                    other => BuildError::Store(other.to_string()).into(),
+                }),
+            None => Ok(()),
+        }
+    };
     new_manifest
-        .write(storage.as_ref(), prev_etag.as_deref(), &encoded_parts)
+        .write_beside(
+            storage.as_ref(),
+            prev_etag.as_deref(),
+            &encoded_parts,
+            root_write,
+        )
         .await?;
     // Silence the unused-import warning when no path uses
     // `PartId` / `part_mod` directly (helpers consume them
@@ -18295,10 +18351,9 @@ async fn put_new_hedged(
     bytes: Bytes,
 ) -> Result<(), StorageError> {
     hedged(bytes.len() as u64, None, || {
-        storage.put_atomic(uri, bytes.clone())
+        storage.put_content(uri, bytes.clone())
     })
     .await
-    .map(drop)
 }
 
 /// Persist `bytes` under the name `uri_for` derives from their content

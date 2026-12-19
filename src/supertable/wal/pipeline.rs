@@ -944,7 +944,9 @@ fn decode_ipc_batch(
 //    hit → outcome flips to `NotFound`.
 // 2. **CAS-PUT the tombstone sidecar** under
 //    `superfiles/<superfile_id>.tombstones`: GET (etag), union
-//    the new doc-id bit, PUT with `If-Match`. Loops on CAS-loss.
+//    the new doc-id bit, PUT with `If-Match`. Loops on CAS-loss. A
+//    superfile the manifest has never stamped is first written
+//    create-only with no GET, and read only if that write is refused.
 //    A fresh (non-stale) seal means a compactor is mid-flight; the
 //    writer must re-read the manifest and re-resolve against the
 //    merged target. A stale seal (compactor crashed before
@@ -1997,7 +1999,20 @@ async fn tombstone_rounds(
             if let Some(cache) = unpublished {
                 cache.landing(wal_cur.wal_id.0, superfile_id, &doc_ids);
             }
-            match cas_tombstone_bits(wal_store, superfile_id, &doc_ids, stale_seal_timeout).await? {
+            let unstamped = inner
+                .manifest
+                .load()
+                .get_tombstone_seqs()
+                .is_some_and(|seqs| !seqs.contains_key(&superfile_id));
+            match cas_tombstone_bits(
+                wal_store,
+                superfile_id,
+                &doc_ids,
+                stale_seal_timeout,
+                unstamped,
+            )
+            .await?
+            {
                 SidecarCasOutcome::Landed => {
                     landed_any = true;
                     for (_, idx) in hits {
@@ -2124,25 +2139,33 @@ async fn finish_retired(
         OpKind::Delete => touched,
         OpKind::Update => update_stamps_owed(inner, &doc, &touched, landed_now),
     };
-    if !owed.is_empty() {
-        let stamped = stamp_tombstone_seqs(inner, &owed)
+    let stamped = match owed.is_empty() {
+        true => Vec::new(),
+        false => stamp_tombstone_seqs(inner, &owed)
             .await
-            .map_err(|e| TombstonePhaseError::ManifestStamp(Box::new(e)))?;
-        capture_stamped(inner, &stamped).await;
-    }
+            .map_err(|e| TombstonePhaseError::ManifestStamp(Box::new(e)))?,
+    };
 
-    if let Some(hidden) = inner.vector_index_table.as_ref() {
-        let retired: Vec<i128> = doc.target_ids.iter().map(|id| id.0).collect();
-        let budget = hidden_deleted_record_budget(inner, &doc);
-        record_hidden_deleted_ids(hidden.inner(), &retired, budget)
-            .await
-            .map_err(|e| TombstonePhaseError::HiddenDeletedRecord(Box::new(e)))?;
-    }
+    // The sidecars are read for the stamped seqs beside the steps that
+    // finish the WAL: the capture only fills the cache, and the mutations of
+    // a handle run one at a time, so no write of these sidecars comes before
+    // it is done.
+    let finish = async {
+        if let Some(hidden) = inner.vector_index_table.as_ref() {
+            let retired: Vec<i128> = doc.target_ids.iter().map(|id| id.0).collect();
+            let budget = hidden_deleted_record_budget(inner, &doc);
+            record_hidden_deleted_ids(hidden.inner(), &retired, budget)
+                .await
+                .map_err(|e| TombstonePhaseError::HiddenDeletedRecord(Box::new(e)))?;
+        }
 
-    doc.state = WalState::Complete;
-    renew_lease(&mut doc, lease_span, Utc::now());
-    etag = wal_store.update_with_etag(doc.wal_id, &etag, &doc).await?;
-    Ok((doc, etag))
+        doc.state = WalState::Complete;
+        renew_lease(&mut doc, lease_span, Utc::now());
+        etag = wal_store.update_with_etag(doc.wal_id, &etag, &doc).await?;
+        Ok::<_, TombstonePhaseError>((doc, etag))
+    };
+    let ((), finished) = tokio::join!(capture_stamped(inner, &stamped), finish);
+    finished
 }
 
 /// Finish the part of a delete its fence cut off that landed, writing no
@@ -2298,17 +2321,27 @@ enum SidecarCasOutcome {
 /// (its compactor crashed before unsealing) is treated as no seal at
 /// all: we proceed to land the bits and clear it, same as
 /// `tombstones_admin::seal`'s own steal-if-stale behavior.
+///
+/// `unstamped` says the manifest has never stamped tombstones for the
+/// superfile, which then usually has no sidecar yet: the first attempt
+/// writes one create-only without reading first. A sidecar that is there
+/// after all (bits a mutation landed and has not stamped yet, or a seal)
+/// refuses that write, and the next attempt reads it as any other does.
 async fn cas_tombstone_bits(
     wal_store: &WalStore,
     superfile_id: Uuid,
     doc_ids: &[u32],
     stale_seal_timeout: Duration,
+    unstamped: bool,
 ) -> Result<SidecarCasOutcome, TombstonePhaseError> {
-    for _attempt in 0..MAX_CAS_RETRIES {
+    for attempt in 0..MAX_CAS_RETRIES {
         // Read the current sidecar (None ↔ no tombstones yet).
-        let (existing, etag_opt) = match wal_store.get_tombstones(superfile_id).await? {
-            Some((sc, etag)) => (Some(sc), Some(etag)),
-            None => (None, None),
+        let (existing, etag_opt) = match attempt == 0 && unstamped {
+            true => (None, None),
+            false => match wal_store.get_tombstones(superfile_id).await? {
+                Some((sc, etag)) => (Some(sc), Some(etag)),
+                None => (None, None),
+            },
         };
 
         // Sealed → bail out to the outer resolve loop, but only while
@@ -4494,6 +4527,133 @@ mod tests {
         }
     }
 
+    /// A wal store over local storage wrapped to count the reads a test arms.
+    fn counted_wal_store() -> (TempDir, Arc<FaultStorage>, WalStore) {
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let faults = FaultStorage::wrap(local);
+        let ws = WalStore::new(Arc::clone(&faults) as Arc<dyn StorageProvider>);
+        (dir, faults, ws)
+    }
+
+    /// A superfile the manifest has never stamped has its first sidecar
+    /// written create-only, with no read before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unstamped_superfiles_first_sidecar_is_written_without_a_read() {
+        let (_dir, faults, ws) = counted_wal_store();
+        let sf_id = Uuid::new_v4();
+        faults.fail(FaultOp::Get, ".tombstones", usize::MAX);
+        let landed = cas_tombstone_bits(
+            &ws,
+            sf_id,
+            &[3],
+            tombstones_admin::writer_steal_timeout(),
+            true,
+        )
+        .await
+        .expect("a write that reads nothing meets no fault");
+        assert!(matches!(landed, SidecarCasOutcome::Landed));
+        assert_eq!(faults.fired(), 0, "sidecar reads");
+        faults.clear();
+        assert_eq!(
+            read_sidecar_bitmap(&ws, sf_id)
+                .await
+                .iter()
+                .collect::<Vec<_>>(),
+            [3]
+        );
+    }
+
+    /// A sidecar an unstamped superfile has after all (bits a mutation
+    /// landed and has not stamped yet) refuses the create-only write; the
+    /// next attempt reads it and adds to its bits rather than replacing them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unstamped_superfiles_sidecar_that_is_there_keeps_its_bits() {
+        let (_dir, _faults, ws) = counted_wal_store();
+        let sf_id = Uuid::new_v4();
+        cas_tombstone_bits(
+            &ws,
+            sf_id,
+            &[1],
+            tombstones_admin::writer_steal_timeout(),
+            false,
+        )
+        .await
+        .expect("earlier bits");
+        let landed = cas_tombstone_bits(
+            &ws,
+            sf_id,
+            &[2],
+            tombstones_admin::writer_steal_timeout(),
+            true,
+        )
+        .await
+        .expect("bits on a sidecar that is there");
+        assert!(matches!(landed, SidecarCasOutcome::Landed));
+        assert_eq!(
+            read_sidecar_bitmap(&ws, sf_id)
+                .await
+                .iter()
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+    }
+
+    /// Run a delete's tombstone phase against a superfile whose manifest
+    /// entry is stamped or not, and count the create-only PUTs it makes.
+    async fn tombstone_phase_create_only_puts(stamped: bool) -> usize {
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let faults = FaultStorage::wrap(local);
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let (st, ws, sf, first, _last) =
+            published_superfile_fixture_on(Arc::clone(&storage), &["a", "b"], 9_000).await;
+        if stamped {
+            let sidecar = TombstonesSidecar {
+                seal: None,
+                bitmap: RoaringBitmap::new(),
+            };
+            ws.put_tombstones(sf, None, &sidecar)
+                .await
+                .expect("seed sidecar");
+            stamp_tombstone_seqs(st.inner(), &[sf])
+                .await
+                .expect("stamp");
+        }
+        let stamped_now = st
+            .inner()
+            .manifest
+            .load()
+            .get_tombstone_seqs()
+            .is_some_and(|seqs| seqs.contains_key(&sf));
+        assert_eq!(stamped_now, stamped, "fixture stamp state");
+
+        let (wal, etag) = create_delete_wal(&ws, 201, &[first]).await;
+        let before = faults.create_only_puts();
+        run_tombstone_phase(&st, &ws, &wal, &etag)
+            .await
+            .expect("finish");
+        faults.create_only_puts() - before
+    }
+
+    /// The caller-side stamp check: a stamped superfile's existing sidecar
+    /// is updated by etag, and only an unstamped one starts create-only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tombstone_phase_creates_sidecars_only_for_unstamped_superfiles() {
+        assert_eq!(
+            tombstone_phase_create_only_puts(false).await,
+            1,
+            "an unstamped superfile's first sidecar PUT is create-only"
+        );
+        assert_eq!(
+            tombstone_phase_create_only_puts(true).await,
+            0,
+            "a stamped superfile's sidecar PUT carries the etag it read"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tombstone_phase_marks_single_resolved_target_as_tombstoned() {
         let (_dir, st, ws, sf_id, id_min, _id_max) =
@@ -4609,6 +4769,7 @@ mod tests {
             sf_id,
             &[first_doc_id],
             tombstones_admin::writer_steal_timeout(),
+            false,
         )
         .await
         .expect("sidecar write");
@@ -4704,6 +4865,7 @@ mod tests {
             sf_id,
             &[first_doc_id],
             tombstones_admin::writer_steal_timeout(),
+            false,
         )
         .await
         .expect("sidecar write");

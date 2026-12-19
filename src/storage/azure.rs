@@ -590,6 +590,36 @@ impl StorageProvider for AzureStorageProvider {
         out
     }
 
+    async fn put_content(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
+        let path = self.path(uri)?;
+        let n = bytes.len() as u64;
+        let created = retry::create_content(
+            || {
+                let bytes = bytes.clone();
+                async {
+                    self.store
+                        .put_opts(&path, PutPayload::from_bytes(bytes), PutMode::Create.into())
+                        .await
+                        .map(drop)
+                        .map_err(|e| translate(uri, e))
+                }
+            },
+            || async {
+                self.store
+                    .get_opts(&path, retry::head_options())
+                    .await
+                    .map_err(|e| translate(uri, e))?;
+                self.meter.record_head();
+                Ok(())
+            },
+        )
+        .await?;
+        if created {
+            self.meter.record_put(n);
+        }
+        Ok(())
+    }
+
     async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
         let path = self.path(uri)?;
         let n = bytes.len() as u64;
