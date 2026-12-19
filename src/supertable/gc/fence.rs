@@ -232,6 +232,7 @@ async fn swept_object(
         })?;
     let named: Vec<String> = objects
         .into_iter()
+        .filter(|uri| !written.contains(uri.as_str()))
         .filter(|uri| was_deleted(uri.as_str()))
         .collect();
     first_absent(storage, named).await
@@ -372,6 +373,63 @@ mod tests {
         assert!(
             matches!(refused, Err(CommitError::WriteContentionExhausted)),
             "a missing object the write does not upload is still a lost race"
+        );
+    }
+
+    /// A term-index slice this publish's own write uploads may be absent when the check runs: the
+    /// write puts it back. A slice the write does not upload is still a lost race.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_skips_the_term_index_objects_its_own_write_uploads() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
+        let mut writer = st.writer().expect("writer");
+        writer
+            .append(&build_title_batch(&["alpha"]))
+            .expect("append");
+        writer.commit().expect("commit");
+
+        let manifest = st.inner().manifest.load_full();
+        let root = manifest
+            .term_index_ref()
+            .expect("the commit published a term index")
+            .clone();
+        let slice_uri = term_index_slices(storage.as_ref(), &root)
+            .await
+            .expect("slices")
+            .into_iter()
+            .next()
+            .expect("a term-index slice");
+        storage.head(&slice_uri).await.expect("slice is stored");
+        storage.delete(&slice_uri).await.expect("delete slice");
+
+        // A sweep deleted the slice after this ticket was taken.
+        let fence = ReclaimFence::default();
+        let ticket = fence.ticket();
+        fence.sweep().await.deleted(keys(&[slice_uri.as_str()]));
+
+        let written = [(slice_uri.clone(), Bytes::from_static(b"rewritten slice"))];
+        let published = ticket
+            .publish(storage.as_ref(), &manifest, &written, async {
+                Ok::<_, CommitError>("published")
+            })
+            .await;
+        assert_eq!(
+            published.expect("the write puts the slice back"),
+            "published"
+        );
+
+        let refused = ticket
+            .publish(storage.as_ref(), &manifest, &[], async {
+                Ok::<_, CommitError>("published")
+            })
+            .await;
+        assert!(
+            matches!(refused, Err(CommitError::WriteContentionExhausted)),
+            "a missing slice the write does not upload is still a lost race"
         );
     }
 }
