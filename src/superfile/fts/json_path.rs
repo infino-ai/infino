@@ -226,6 +226,18 @@ pub(crate) fn is_path_term(term: &str) -> bool {
     term.starts_with(SEPARATOR)
 }
 
+/// The kind of a dictionary term: `None` for a bare word, `Some(None)` for
+/// the unindexed marker (or bytes no path term has), and `Some(Some(kind))`
+/// for a path term of that kind.
+pub(crate) fn path_term_kind(term: &[u8]) -> Option<Option<char>> {
+    let rest = term.strip_prefix(&[SEPARATOR as u8])?;
+    let end = rest.iter().position(|&b| b == SEPARATOR as u8);
+    Some(match end {
+        Some(end) if end > 0 => rest.get(end + 1).map(|&b| char::from(b)),
+        _ => None,
+    })
+}
+
 /// One step of a path, as the JSON functions take it: an object key or an
 /// array position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

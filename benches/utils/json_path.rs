@@ -1,21 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
-//! What indexing a JSON column by path costs and buys: the same open-ended
-//! JSON documents in a column with no index, under `standard`, and under
-//! `json_path`.
+//! What indexing a JSON column by path costs and buys, against promoting
+//! the paths to columns: the same documents in a JSON column with no index,
+//! under `standard`, under `json_path`, and whole under `standard` beside
+//! every leaf path as its own typed column.
 //!
-//! - **build**: each table appended and optimized to settled; the wall time
-//!   and the bytes it holds on disk. The `standard` table's index is the
-//!   bare words a `json_path` index also holds, so the difference between
-//!   the two is what the path terms cost.
-//! - **queries**: each JSON predicate the `json_path` index answers, as a
-//!   count on the unindexed table (the JSON function reads every row) and on
-//!   the `json_path` table (the index picks the rows the function reads).
-//!   Warm is the median of repeated runs on one connection after an untimed
-//!   one; cold is the median of first runs, each on a fresh connection (no
-//!   reader cache; the files are local, so the operating system may still
-//!   hold their pages). Both tables must return the same count.
+//! The arms (`INFINO_BENCH_JSON_ARMS`, a comma list; all by default):
+//! - `none`, `standard`, `json_path`: one `LargeUtf8` column of JSON text,
+//!   with no index, a `standard` index, or a `json_path` index. The
+//!   `standard` table's index is the bare words a `json_path` index also
+//!   holds, so the difference between the two is what the path terms cost.
+//! - `promoted`, `promoted_text`: the JSON column under `standard`, and the
+//!   documents flattened by the engine's own mapper (`rows_to_batch`, what a
+//!   loader uses), each path a column of the type its values take, the
+//!   table's schema growing from the batches as a loader's does.
+//!   `promoted_text` also asks a `standard` index of each string column
+//!   whose values are text (they average at least [`TEXT_MIN_WORDS`]
+//!   words), not labels or ids. Past the table's field cap the cap is
+//!   raised to the engine's most and the run says so.
+//!
+//! Measured per arm:
+//! - **write**: the wall time of the appends and, apart, of the optimize to
+//!   settled (the generation of the text, and for a promoted arm the
+//!   mapping to Arrow, timed apart and not counted); the peak resident
+//!   memory the write added; the columns the table ends with.
+//! - **size**: the bytes on disk right after the build, and after a garbage
+//!   collection with no safety gap (which leaves what the current version
+//!   reads) by section: data pages, the full-text dictionary and postings,
+//!   the rest of the full-text blob, the rest of each superfile (footer,
+//!   page indexes, `_id` pages), the table-level term index, and the rest
+//!   (manifests and the per-superfile summaries such as the term blooms);
+//!   and the full-text bytes by kind of term.
+//! - **queries**: each predicate as the JSON functions spell it, on the
+//!   `none` table (the function reads every row) and the `json_path` table
+//!   (the index picks the rows it reads), and as a promoted table spells it
+//!   natively, on both promoted arms; plus a range and an average on a
+//!   common and a rare numeric path. Warm is the median of repeated runs on
+//!   one connection after an untimed one; cold is the median of first
+//!   runs, each on a fresh connection (no reader cache; the files are
+//!   local, so the operating system may still hold their pages). Every arm
+//!   must return the same answer.
 //!
 //! The documents are synthetic and open-ended: [`SECTIONS`] objects of
 //! [`FIELDS`] leaves each, a document holding 10 to 200 leaves (uniformly)
@@ -25,27 +50,37 @@
 //!
 //! Invoked as `cargo bench -- json-path`. `INFINO_BENCH_JSON_DOCS` sets the
 //! document count, `INFINO_DIAG_QUERY_ITERS` the warm runs and
-//! `INFINO_DIAG_COLD_ITERS` the cold ones.
+//! `INFINO_DIAG_COLD_ITERS` the cold ones; `INFINO_BENCH_JSON_SIZE_ONLY=1`
+//! builds and measures the tables without timing the queries.
 
 use std::{
     collections::BTreeMap,
+    env,
     fmt::Write as _,
     fs,
     hint::black_box,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use arrow_array::{Int64Array, LargeStringArray, RecordBatch};
+use arrow_array::{Array, Float64Array, Int64Array, LargeStringArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
-use infino::{Connection, FtsField, IndexSpec, OptimizeOptions, connect};
+use bytes::Bytes;
+use infino::{
+    Connection, FtsField, IndexSpec, OptimizeOptions, SchemaError, SchemaPatch, TableSchema,
+    connect, rows_to_batch,
+    superfile::{fts::reader::TERM_KIND_LABELS, reader::SuperfileReader},
+    supertable::schema::{INDEX_META_KEY, MAX_MAX_FIELDS},
+};
+use serde_json::Value;
 use tempfile::TempDir;
 
 use crate::{
     diag_common::{env_usize, percentile},
     markdown::{fmt_count, fmt_time},
     report::{Better, Block, Cell, Report, Section, metric, text},
+    rss::{PeakSampler, current_rss_bytes, purge_allocator},
 };
 
 /// Documents indexed; override with `INFINO_BENCH_JSON_DOCS`.
@@ -60,13 +95,25 @@ const DEFAULT_COLD_ITERS: usize = 5;
 const TABLE: &str = "docs";
 /// The JSON column.
 const COLUMN: &str = "doc";
+/// The index a `promoted_text` table asks of each text column it adds, as
+/// the schema document spells one.
+const STANDARD_INDEX_JSON: &str = r#"{"kind":"fts","analyzer":"standard"}"#;
+/// Words (whitespace-separated runs) a string column's values average, at
+/// least, for `promoted_text` to index it as text.
+const TEXT_MIN_WORDS: f64 = 3.0;
+/// Fewest words of a text leaf.
+const TEXT_LEAF_MIN_WORDS: u64 = 3;
+/// Most words of a text leaf.
+const TEXT_LEAF_MAX_WORDS: u64 = 8;
 /// Documents per append during the build.
 const APPEND_DOCS: usize = 50_000;
 /// Median.
 const P50: usize = 50;
 const NS_PER_SEC: f64 = 1e9;
-/// Bytes per MiB, for the stored-size column.
+/// Bytes per MiB, for the size columns.
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
+/// Decimal places an average is compared and shown to.
+const AVG_DECIMALS: usize = 6;
 /// Seed of the document generator, so every build indexes the same text.
 const SEED: u64 = 0x2545_F491_4F6C_DD1D;
 /// Top-level objects a document draws from.
@@ -82,8 +129,9 @@ const MAX_LEAVES: u64 = 200;
 const INT_BOUND: u64 = 1_000;
 /// Exclusive bound of the number in an e-mail leaf.
 const USER_BOUND: u64 = 100_000;
-/// Every how many fields an integer leaf, a boolean leaf and an e-mail leaf
-/// fall; the rest hold two words.
+/// Every how many fields each kind of leaf falls: an integer, a two-word
+/// label, a text of [`TEXT_LEAF_MIN_WORDS`] to [`TEXT_LEAF_MAX_WORDS`]
+/// words, an e-mail id, a boolean.
 const FIELD_KINDS: u64 = 5;
 /// Most elements in the `items` array.
 const MAX_ITEMS: u64 = 4;
@@ -99,70 +147,152 @@ const WORDS: [&str; 32] = [
     "active", "churned", "trial",
 ];
 
-/// The timed predicates, by label; `{c}` is the column.
-const PREDICATES: [(&str, &str); 9] = [
-    (
-        "json_contains, common path",
-        "json_contains({c}, 's0', 'f1')",
-    ),
-    (
-        "json_contains, rare path",
-        "json_contains({c}, 's150', 'f31')",
-    ),
-    (
-        "json_contains, array element",
-        "json_contains({c}, 'items', 0, 'sku')",
-    ),
-    (
-        "json_get_str =, common path",
-        "json_get_str({c}, 's0', 'f1') = 'renewal invoice'",
-    ),
-    (
-        "json_get_str =, rare path",
-        "json_get_str({c}, 's150', 'f31') = 'renewal invoice'",
-    ),
-    (
-        "json_get_str IN (3)",
-        "json_get_str({c}, 's1', 'f2') IN ('alpha bravo', 'trial active', 'zulu kilo')",
-    ),
-    (
-        "json_get_str LIKE prefix",
-        "json_get_str({c}, 's0', 'f3') LIKE 'user_123%'",
-    ),
-    (
-        "text_match on a path, one word",
-        "text_match(json_get_str({c}, 's2', 'f1'), 'renewal')",
-    ),
-    (
-        "text_match on a path, two words",
-        "text_match(json_get_str({c}, 's2', 'f1'), 'renewal churned', 'and')",
-    ),
+/// One timed query: a single-value `SELECT` as the JSON functions spell it
+/// (`{c}` is the JSON column) and as a promoted table spells it.
+struct Query {
+    label: &'static str,
+    json: &'static str,
+    promoted: &'static str,
+}
+
+/// The timed queries; `{t}` is the table.
+const QUERIES: [Query; 13] = [
+    Query {
+        label: "presence, common path",
+        json: "SELECT count(*) FROM {t} WHERE json_contains({c}, 's0', 'f1')",
+        promoted: r#"SELECT count(*) FROM {t} WHERE "s0.f1" IS NOT NULL"#,
+    },
+    Query {
+        label: "presence, rare path",
+        json: "SELECT count(*) FROM {t} WHERE json_contains({c}, 's150', 'f31')",
+        promoted: r#"SELECT count(*) FROM {t} WHERE "s150.f31" IS NOT NULL"#,
+    },
+    Query {
+        label: "presence, array element",
+        json: "SELECT count(*) FROM {t} WHERE json_contains({c}, 'items', 0, 'sku')",
+        promoted: r#"SELECT count(*) FROM {t} WHERE "items.sku" IS NOT NULL"#,
+    },
+    Query {
+        label: "string =, common path",
+        json: "SELECT count(*) FROM {t} WHERE json_get_str({c}, 's0', 'f1') = 'renewal invoice'",
+        promoted: r#"SELECT count(*) FROM {t} WHERE "s0.f1" = 'renewal invoice'"#,
+    },
+    Query {
+        label: "string =, rare path",
+        json: "SELECT count(*) FROM {t} WHERE json_get_str({c}, 's150', 'f31') = 'renewal invoice'",
+        promoted: r#"SELECT count(*) FROM {t} WHERE "s150.f31" = 'renewal invoice'"#,
+    },
+    Query {
+        label: "string IN (3)",
+        json: "SELECT count(*) FROM {t} WHERE json_get_str({c}, 's1', 'f1') \
+               IN ('alpha bravo', 'trial active', 'zulu kilo')",
+        promoted: r#"SELECT count(*) FROM {t} WHERE "s1.f1" IN ('alpha bravo', 'trial active', 'zulu kilo')"#,
+    },
+    Query {
+        label: "string LIKE prefix",
+        json: "SELECT count(*) FROM {t} WHERE json_get_str({c}, 's0', 'f3') LIKE 'user_123%'",
+        promoted: r#"SELECT count(*) FROM {t} WHERE "s0.f3" LIKE 'user_123%'"#,
+    },
+    Query {
+        label: "word in a text path, one word",
+        json: "SELECT count(*) FROM {t} WHERE text_match(json_get_str({c}, 's0', 'f2'), 'renewal')",
+        promoted: r#"SELECT count(*) FROM {t} WHERE text_match("s0.f2", 'renewal')"#,
+    },
+    Query {
+        label: "words in a text path, two words",
+        json: "SELECT count(*) FROM {t} WHERE \
+               text_match(json_get_str({c}, 's0', 'f2'), 'renewal churned', 'and')",
+        promoted: r#"SELECT count(*) FROM {t} WHERE text_match("s0.f2", 'renewal churned', 'and')"#,
+    },
+    Query {
+        label: "integer range, common path",
+        json: "SELECT count(*) FROM {t} WHERE json_get_int({c}, 's0', 'f0') > 900",
+        promoted: r#"SELECT count(*) FROM {t} WHERE "s0.f0" > 900"#,
+    },
+    Query {
+        label: "integer range, rare path",
+        json: "SELECT count(*) FROM {t} WHERE json_get_int({c}, 's150', 'f30') > 900",
+        promoted: r#"SELECT count(*) FROM {t} WHERE "s150.f30" > 900"#,
+    },
+    Query {
+        label: "average, common path",
+        json: "SELECT avg(json_get_int({c}, 's0', 'f0')) FROM {t}",
+        promoted: r#"SELECT avg("s0.f0") FROM {t}"#,
+    },
+    Query {
+        label: "average, rare path",
+        json: "SELECT avg(json_get_int({c}, 's150', 'f30')) FROM {t}",
+        promoted: r#"SELECT avg("s150.f30") FROM {t}"#,
+    },
 ];
 
-/// How the JSON column is indexed in one table.
-#[derive(Clone, Copy)]
-enum Index {
+/// How one table holds the documents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arm {
     None,
     Standard,
     JsonPath,
+    Promoted,
+    PromotedText,
 }
 
-impl Index {
+/// Every arm, in the order they are built and reported.
+const ARMS: [Arm; 5] = [
+    Arm::None,
+    Arm::Standard,
+    Arm::JsonPath,
+    Arm::Promoted,
+    Arm::PromotedText,
+];
+
+impl Arm {
     fn label(self) -> &'static str {
         match self {
-            Index::None => "none",
-            Index::Standard => "standard",
-            Index::JsonPath => "json_path",
+            Arm::None => "none",
+            Arm::Standard => "standard",
+            Arm::JsonPath => "json_path",
+            Arm::Promoted => "promoted",
+            Arm::PromotedText => "promoted_text",
         }
     }
 
-    fn spec(self) -> IndexSpec {
-        match self {
-            Index::None => IndexSpec::new(),
-            Index::Standard => IndexSpec::new().fts(COLUMN),
-            Index::JsonPath => IndexSpec::new().fts(FtsField::new(COLUMN).analyzer("json_path")),
-        }
+    fn promoted(self) -> bool {
+        matches!(self, Arm::Promoted | Arm::PromotedText)
     }
+
+    /// The schema and indexes the table is created with: the JSON column,
+    /// to which a promoted arm's batches add the paths.
+    fn create(self) -> (Arc<Schema>, IndexSpec) {
+        let schema = Schema::new(vec![Field::new(COLUMN, DataType::LargeUtf8, false)]);
+        let spec = match self {
+            Arm::None => IndexSpec::new(),
+            Arm::JsonPath => IndexSpec::new().fts(FtsField::new(COLUMN).analyzer("json_path")),
+            Arm::Standard | Arm::Promoted | Arm::PromotedText => IndexSpec::new().fts(COLUMN),
+        };
+        (Arc::new(schema), spec)
+    }
+
+    /// The SQL of `query` on this arm, or `None` for the `standard` arm,
+    /// which is measured for size only.
+    fn sql(self, query: &Query) -> Option<String> {
+        let template = match self {
+            Arm::Standard => return None,
+            Arm::None | Arm::JsonPath => query.json,
+            Arm::Promoted | Arm::PromotedText => query.promoted,
+        };
+        Some(template.replace("{t}", TABLE).replace("{c}", COLUMN))
+    }
+}
+
+/// The arms `INFINO_BENCH_JSON_ARMS` names, or every arm.
+fn selected_arms() -> Vec<Arm> {
+    let Ok(names) = env::var("INFINO_BENCH_JSON_ARMS") else {
+        return ARMS.to_vec();
+    };
+    let names: Vec<&str> = names.split(',').map(str::trim).collect();
+    ARMS.into_iter()
+        .filter(|arm| names.contains(&arm.label()))
+        .collect()
 }
 
 /// A small xorshift generator: deterministic, no dependency.
@@ -200,6 +330,18 @@ impl Docs {
                 let _ = write!(out, "{}", self.below(INT_BOUND));
             }
             4 => out.push_str(if self.below(2) == 0 { "true" } else { "false" }),
+            2 => {
+                let words =
+                    TEXT_LEAF_MIN_WORDS + self.below(TEXT_LEAF_MAX_WORDS - TEXT_LEAF_MIN_WORDS + 1);
+                out.push('"');
+                for i in 0..words {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    out.push_str(self.word());
+                }
+                out.push('"');
+            }
             3 => {
                 let _ = write!(out, "\"user_{}@example.com\"", self.below(USER_BOUND));
             }
@@ -269,11 +411,133 @@ fn dir_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
+/// The file name ending of a superfile.
+const SUPERFILE_SUFFIX: &str = ".sf.parquet";
+/// The directory the table-level term index is written under.
+const TERM_INDEX_DIR: &str = "term-index";
+
+/// A collected table's bytes by section.
+#[derive(Default)]
+struct Sections {
+    data_pages: u64,
+    dictionary: u64,
+    postings: u64,
+    fts_other: u64,
+    superfile_other: u64,
+    term_index: u64,
+    other: u64,
+    /// The full-text bytes by kind of term ([`TERM_KIND_LABELS`]).
+    kinds: Vec<KindBytes>,
+}
+
+/// One kind of term's full-text bytes, summed over a table's superfiles.
+#[derive(Default)]
+struct KindBytes {
+    label: &'static str,
+    terms: u64,
+    postings: u64,
+    key_bytes: u64,
+    postings_bytes: u64,
+}
+
+impl Sections {
+    fn total(&self) -> u64 {
+        self.data_pages
+            + self.dictionary
+            + self.postings
+            + self.fts_other
+            + self.superfile_other
+            + self.term_index
+            + self.other
+    }
+}
+
+/// Every file under `dir`.
+fn files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .flat_map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => files(&entry.path()),
+            Ok(_) => vec![entry.path()],
+            Err(_) => Vec::new(),
+        })
+        .collect()
+}
+
+/// `dir`'s bytes by section: each superfile through its size report, the
+/// term index by its directory, and the rest as other.
+fn sections(dir: &Path) -> Sections {
+    let mut out = Sections {
+        kinds: TERM_KIND_LABELS
+            .iter()
+            .map(|&label| KindBytes {
+                label,
+                ..KindBytes::default()
+            })
+            .collect(),
+        ..Sections::default()
+    };
+    for path in files(dir) {
+        let len = fs::metadata(&path).map_or(0, |m| m.len());
+        let name = path.to_string_lossy();
+        if name.ends_with(SUPERFILE_SUFFIX) {
+            let bytes = Bytes::from(fs::read(&path).expect("read superfile"));
+            let report = SuperfileReader::open(bytes)
+                .expect("open superfile")
+                .size_breakdown()
+                .expect("size report")
+                .expect("a resident superfile");
+            out.data_pages += report.row_group_bytes;
+            out.superfile_other += report.total_bytes - report.row_group_bytes - report.fts_bytes;
+            if let Some(fts) = &report.fts {
+                out.dictionary += fts.dict_bytes;
+                out.postings += fts.postings_region_bytes + fts.positions_region_bytes;
+                out.fts_other += report.fts_bytes
+                    - fts.dict_bytes
+                    - fts.postings_region_bytes
+                    - fts.positions_region_bytes;
+                for column in &fts.columns {
+                    for (sum, kind) in out.kinds.iter_mut().zip(&column.kinds) {
+                        sum.terms += kind.terms;
+                        sum.postings += kind.postings;
+                        sum.key_bytes += kind.key_bytes;
+                        sum.postings_bytes += kind.postings_region_bytes();
+                    }
+                }
+            }
+        } else if path.components().any(|c| c.as_os_str() == TERM_INDEX_DIR) {
+            out.term_index += len;
+        } else {
+            out.other += len;
+        }
+    }
+    out
+}
+
 /// A built table; its directory lives as long as it does.
 struct Built {
+    arm: Arm,
     dir: TempDir,
-    elapsed: Duration,
+    /// Wall time of the appends, the text's generation and mapping apart.
+    append: Duration,
+    /// Wall time of the optimize to settled.
+    optimize: Duration,
+    /// Wall time of mapping the documents to Arrow (a promoted arm's
+    /// loader-side work).
+    flatten: Duration,
+    /// Peak resident memory the write added, in bytes.
+    peak_memory: u64,
+    /// Columns the table ends with.
+    columns: usize,
+    /// What the field cap did, when it refused a batch.
+    cap_note: Option<String>,
+    /// Bytes on disk right after the build.
     bytes: u64,
+    /// The bytes by section after a garbage collection.
+    sections: Sections,
 }
 
 impl Built {
@@ -282,92 +546,206 @@ impl Built {
     }
 }
 
-/// Build a table of `n_docs` documents with the JSON column under `index`:
-/// the wall time to settled and the bytes it holds.
-fn build(index: Index, n_docs: usize) -> Built {
+/// Mean words (whitespace-separated runs) of `column`'s non-null values, or
+/// `None` for a column that holds no text.
+fn mean_words(column: &dyn Array) -> Option<f64> {
+    let strings = column.as_any().downcast_ref::<LargeStringArray>()?;
+    let (words, values) = strings
+        .iter()
+        .flatten()
+        .fold((0usize, 0usize), |(words, values), s| {
+            (words + s.split_whitespace().count(), values + 1)
+        });
+    (values > 0).then(|| words as f64 / values as f64)
+}
+
+/// `mapped` (a promoted batch) with the JSON column `docs` beside it, and
+/// under `promoted_text` a `standard` index asked of each text column the
+/// table does not have yet.
+fn promoted_batch(
+    arm: Arm,
+    mapped: RecordBatch,
+    docs: &[String],
+    table: &TableSchema,
+) -> RecordBatch {
+    let mut fields = Vec::with_capacity(mapped.num_columns() + 1);
+    let mut columns = Vec::with_capacity(mapped.num_columns() + 1);
+    for (field, column) in mapped.schema().fields().iter().zip(mapped.columns()) {
+        if field.name() == COLUMN {
+            continue;
+        }
+        let mut field = field.as_ref().clone();
+        let is_text = mean_words(column.as_ref()).is_some_and(|words| words >= TEXT_MIN_WORDS);
+        if arm == Arm::PromotedText && is_text && table.id_of(field.name()).is_none() {
+            let mut metadata = field.metadata().clone();
+            metadata.insert(INDEX_META_KEY.to_owned(), STANDARD_INDEX_JSON.to_owned());
+            field = field.with_metadata(metadata);
+        }
+        fields.push(field);
+        columns.push(Arc::clone(column));
+    }
+    fields.push(Field::new(COLUMN, DataType::LargeUtf8, false));
+    columns.push(Arc::new(LargeStringArray::from_iter_values(
+        docs.iter().map(String::as_str),
+    )));
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("promoted batch")
+}
+
+/// Map `docs` to a promoted batch under the table's schema, raising the
+/// field cap to the engine's most if it refuses them, and noting that in
+/// `cap_note`.
+fn map_promoted(
+    arm: Arm,
+    conn: &Connection,
+    docs: &[String],
+    cap_note: &mut Option<String>,
+) -> RecordBatch {
+    let rows: Vec<Value> = docs
+        .iter()
+        .map(|doc| serde_json::from_str(doc).expect("a generated document parses"))
+        .collect();
+    let mut schema = conn.schema(TABLE).expect("schema");
+    let mapped = match rows_to_batch(&rows, &schema) {
+        Ok(mapped) => mapped,
+        Err(SchemaError::FieldCapExceeded {
+            cap,
+            current,
+            fields,
+        }) => {
+            let note = format!(
+                "the field cap of {cap} refused a batch adding {} columns to {current}; \
+                 raised to {MAX_MAX_FIELDS}",
+                fields.len()
+            );
+            eprintln!("[json-path] {}: {note}", arm.label());
+            *cap_note = Some(note);
+            let patch = SchemaPatch::from(&schema).with_max_fields(MAX_MAX_FIELDS);
+            schema = conn
+                .apply_schema(TABLE, &patch, None)
+                .expect("raise the field cap");
+            rows_to_batch(&rows, &schema).expect("map under the raised cap")
+        }
+        Err(e) => panic!("{}: mapping the documents: {e}", arm.label()),
+    };
+    promoted_batch(arm, mapped, docs, &schema)
+}
+
+/// Build `arm`'s table of `n_docs` documents: the write's wall times and
+/// memory, its columns, and the bytes it holds.
+fn build(arm: Arm, n_docs: usize) -> Built {
     let dir = TempDir::new().expect("table dir");
     let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        COLUMN,
-        DataType::LargeUtf8,
-        false,
-    )]));
-    let mut docs = Docs(SEED);
-    let mut generated = Duration::ZERO;
-    let started = Instant::now();
+    let (schema, spec) = arm.create();
     let table = conn
-        .create_table(TABLE, Arc::clone(&schema), index.spec())
+        .create_table(TABLE, Arc::clone(&schema), spec)
         .expect("create table");
+    let mut docs = Docs(SEED);
+    let mut append = Duration::ZERO;
+    let mut flatten = Duration::ZERO;
+    let mut cap_note = None;
+    purge_allocator();
+    let base_memory = current_rss_bytes().unwrap_or(0);
+    let sampler = PeakSampler::start_default();
     let mut left = n_docs;
     while left > 0 {
         let n = left.min(APPEND_DOCS);
         left -= n;
-        let generating = Instant::now();
-        let column = LargeStringArray::from_iter_values((0..n).map(|_| docs.doc()));
-        generated += generating.elapsed();
-        let batch =
-            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(column)]).expect("batch");
+        let chunk: Vec<String> = (0..n).map(|_| docs.doc()).collect();
+        let batch = if arm.promoted() {
+            let mapping = Instant::now();
+            let batch = map_promoted(arm, &conn, &chunk, &mut cap_note);
+            flatten += mapping.elapsed();
+            batch
+        } else {
+            let column = LargeStringArray::from_iter_values(chunk.iter().map(String::as_str));
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(column)]).expect("batch")
+        };
+        let appending = Instant::now();
         table.append(&batch, None).expect("append");
+        append += appending.elapsed();
     }
+    let optimizing = Instant::now();
     table
         .optimize(&OptimizeOptions::default())
         .expect("optimize");
-    let elapsed = started.elapsed() - generated;
+    let optimize = optimizing.elapsed();
+    let peak_memory = sampler.stop().saturating_sub(base_memory);
+    let columns = conn.schema(TABLE).expect("schema").fields().len();
     let bytes = dir_bytes(dir.path());
+    table.gc(Duration::ZERO).expect("gc");
+    let sections = sections(dir.path());
     Built {
+        arm,
         dir,
-        elapsed,
+        append,
+        optimize,
+        flatten,
+        peak_memory,
+        columns,
+        cap_note,
         bytes,
+        sections,
     }
 }
 
-/// The count `predicate` selects on `conn`'s table.
-fn count(conn: &Connection, predicate: &str) -> i64 {
-    let sql = format!(
-        "SELECT count(*) FROM {TABLE} WHERE {}",
-        predicate.replace("{c}", COLUMN)
-    );
-    let batches = conn
-        .query_sql(&sql)
-        .unwrap_or_else(|e| panic!("{sql}: {e}"));
-    batches[0]
-        .column(0)
+/// The one value `sql` returns on `conn`: a count, or an average to
+/// [`AVG_DECIMALS`] places.
+fn answer(conn: &Connection, sql: &str) -> String {
+    let batches = conn.query_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let column = batches
+        .iter()
+        .find(|b| b.num_rows() > 0)
+        .unwrap_or_else(|| panic!("{sql}: no row"))
+        .column(0);
+    if column.is_null(0) {
+        return "null".to_owned();
+    }
+    if let Some(counts) = column.as_any().downcast_ref::<Int64Array>() {
+        return counts.value(0).to_string();
+    }
+    let averages = column
         .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("a count")
-        .value(0)
+        .downcast_ref::<Float64Array>()
+        .unwrap_or_else(|| panic!("{sql}: a count or an average"));
+    format!("{:.*}", AVG_DECIMALS, averages.value(0))
 }
 
-/// One predicate's latencies (ns) on one table, and the count it returned.
+/// One query's latencies (ns) on one table, and its answer.
 struct Timed {
     warm: f64,
     cold: f64,
-    rows: i64,
+    answer: String,
 }
 
-/// Time `predicate` on `built`: warm on one connection, cold on fresh ones.
-fn time_predicate(built: &Built, predicate: &str, warm_iters: usize, cold_iters: usize) -> Timed {
+/// Time `sql` on `built`: warm on one connection, cold on fresh ones.
+fn time_query(built: &Built, sql: &str, warm_iters: usize, cold_iters: usize) -> Timed {
     let mut cold = Vec::with_capacity(cold_iters);
-    let mut rows = 0;
+    let mut first = String::new();
     for _ in 0..cold_iters {
         let conn = built.connect();
         let started = Instant::now();
-        rows = black_box(count(&conn, predicate));
+        first = black_box(answer(&conn, sql));
         cold.push(started.elapsed());
     }
     let conn = built.connect();
-    count(&conn, predicate);
+    answer(&conn, sql);
     let mut warm = Vec::with_capacity(warm_iters);
     for _ in 0..warm_iters {
         let started = Instant::now();
-        black_box(count(&conn, predicate));
+        black_box(answer(&conn, sql));
         warm.push(started.elapsed());
     }
     Timed {
         warm: percentile(&mut warm, P50).as_secs_f64() * NS_PER_SEC,
         cold: percentile(&mut cold, P50).as_secs_f64() * NS_PER_SEC,
-        rows,
+        answer: first,
     }
+}
+
+/// `bytes` as a MiB cell.
+fn mib_cell(bytes: u64) -> Cell {
+    let m = bytes as f64 / BYTES_PER_MIB;
+    metric(m, format!("{m:.1} MiB"), Better::Lower)
 }
 
 /// Run the diagnostic.
@@ -375,6 +753,7 @@ pub fn run() {
     let n_docs = env_usize("INFINO_BENCH_JSON_DOCS", DEFAULT_DOCS).max(1);
     let warm_iters = env_usize("INFINO_DIAG_QUERY_ITERS", DEFAULT_QUERY_ITERS).max(1);
     let cold_iters = env_usize("INFINO_DIAG_COLD_ITERS", DEFAULT_COLD_ITERS).max(1);
+    let arms = selected_arms();
     let mut sample = Docs(SEED);
     let sampled: Vec<String> = (0..APPEND_DOCS.min(n_docs)).map(|_| sample.doc()).collect();
     let avg_bytes = sampled.iter().map(String::len).sum::<usize>() / sampled.len();
@@ -383,95 +762,195 @@ pub fn run() {
         fmt_count(n_docs)
     );
 
-    let mut build_rows: Vec<Vec<Cell>> = Vec::new();
+    let mut write_rows: Vec<Vec<Cell>> = Vec::new();
+    let mut section_rows: Vec<Vec<Cell>> = Vec::new();
+    let mut kind_rows: Vec<Vec<Cell>> = Vec::new();
     let mut built = Vec::new();
-    for index in [Index::None, Index::Standard, Index::JsonPath] {
-        let table = build(index, n_docs);
-        let build_ns = table.elapsed.as_secs_f64() * NS_PER_SEC;
-        let stored_mib = table.bytes as f64 / BYTES_PER_MIB;
-        let docs_per_s = n_docs as f64 / table.elapsed.as_secs_f64();
+    for arm in arms {
+        let table = build(arm, n_docs);
+        let write = table.append + table.optimize;
+        let docs_per_s = n_docs as f64 / write.as_secs_f64();
+        let s = &table.sections;
         eprintln!(
-            "[json-path] {}: build {} ({docs_per_s:.0} docs/s), stored {stored_mib:.1} MiB",
-            index.label(),
-            fmt_time(build_ns)
+            "[json-path] {}: {} columns, append {}, optimize {}, {docs_per_s:.0} docs/s, \
+             mapping {}, peak write memory {:.0} MiB, {:.1} MiB on disk, {:.1} MiB collected: \
+             data pages {:.1}, superfile metadata {:.1}, dictionary {:.1}, postings {:.1}, \
+             other full-text {:.1}, term index {:.1}, rest {:.1}",
+            arm.label(),
+            table.columns,
+            fmt_time(table.append.as_secs_f64() * NS_PER_SEC),
+            fmt_time(table.optimize.as_secs_f64() * NS_PER_SEC),
+            fmt_time(table.flatten.as_secs_f64() * NS_PER_SEC),
+            table.peak_memory as f64 / BYTES_PER_MIB,
+            table.bytes as f64 / BYTES_PER_MIB,
+            s.total() as f64 / BYTES_PER_MIB,
+            s.data_pages as f64 / BYTES_PER_MIB,
+            s.superfile_other as f64 / BYTES_PER_MIB,
+            s.dictionary as f64 / BYTES_PER_MIB,
+            s.postings as f64 / BYTES_PER_MIB,
+            s.fts_other as f64 / BYTES_PER_MIB,
+            s.term_index as f64 / BYTES_PER_MIB,
+            s.other as f64 / BYTES_PER_MIB,
         );
-        build_rows.push(vec![
-            text(index.label()),
-            metric(build_ns, fmt_time(build_ns), Better::Lower),
+        write_rows.push(vec![
+            text(arm.label()),
+            text(fmt_count(table.columns)),
+            metric(
+                table.append.as_secs_f64() * NS_PER_SEC,
+                fmt_time(table.append.as_secs_f64() * NS_PER_SEC),
+                Better::Lower,
+            ),
+            metric(
+                table.optimize.as_secs_f64() * NS_PER_SEC,
+                fmt_time(table.optimize.as_secs_f64() * NS_PER_SEC),
+                Better::Lower,
+            ),
             metric(docs_per_s, format!("{docs_per_s:.0}"), Better::Higher),
-            metric(stored_mib, format!("{stored_mib:.1} MiB"), Better::Lower),
+            text(fmt_time(table.flatten.as_secs_f64() * NS_PER_SEC)),
+            mib_cell(table.peak_memory),
+            text(table.cap_note.clone().unwrap_or_else(|| "-".to_owned())),
         ]);
-        built.push((index, table));
+        section_rows.push(vec![
+            text(arm.label()),
+            mib_cell(table.bytes),
+            mib_cell(s.total()),
+            mib_cell(s.data_pages),
+            mib_cell(s.superfile_other),
+            mib_cell(s.dictionary),
+            mib_cell(s.postings),
+            mib_cell(s.fts_other),
+            mib_cell(s.term_index),
+            mib_cell(s.other),
+        ]);
+        for kind in s.kinds.iter().filter(|k| k.terms > 0) {
+            eprintln!(
+                "[json-path] {}: {}: {} terms, {} postings, key {:.1} MiB, postings {:.1} MiB",
+                arm.label(),
+                kind.label,
+                fmt_count(kind.terms as usize),
+                fmt_count(kind.postings as usize),
+                kind.key_bytes as f64 / BYTES_PER_MIB,
+                kind.postings_bytes as f64 / BYTES_PER_MIB,
+            );
+            kind_rows.push(vec![
+                text(arm.label()),
+                text(kind.label),
+                text(fmt_count(kind.terms as usize)),
+                text(fmt_count(kind.postings as usize)),
+                mib_cell(kind.key_bytes),
+                mib_cell(kind.postings_bytes),
+            ]);
+        }
+        built.push(table);
     }
-    // The standard table is the base: the json_path table answers the
-    // predicates; the unindexed one is what they cost without an index.
-    let [(_, plain), _, (_, indexed)] = &built[..] else {
-        unreachable!("three tables were built");
-    };
 
+    let size_only = env::var("INFINO_BENCH_JSON_SIZE_ONLY").is_ok_and(|v| v == "1");
+    let queries: &[Query] = if size_only { &[] } else { &QUERIES };
     let mut query_rows: Vec<Vec<Cell>> = Vec::new();
-    for (label, predicate) in PREDICATES {
-        let scan = time_predicate(plain, predicate, warm_iters, cold_iters);
-        let index = time_predicate(indexed, predicate, warm_iters, cold_iters);
-        assert_eq!(
-            scan.rows, index.rows,
-            "{label}: the index changed the answer"
-        );
-        eprintln!(
-            "[json-path] {label}: {} rows, scan warm {} cold {}, index warm {} cold {}",
-            fmt_count(scan.rows as usize),
-            fmt_time(scan.warm),
-            fmt_time(scan.cold),
-            fmt_time(index.warm),
-            fmt_time(index.cold)
-        );
-        query_rows.push(vec![
-            text(label),
-            text(fmt_count(scan.rows as usize)),
-            metric(scan.warm, fmt_time(scan.warm), Better::Lower),
-            metric(index.warm, fmt_time(index.warm), Better::Lower),
-            metric(scan.cold, fmt_time(scan.cold), Better::Lower),
-            metric(index.cold, fmt_time(index.cold), Better::Lower),
-        ]);
+    for query in queries {
+        let mut expected: Option<String> = None;
+        for table in &built {
+            let Some(sql) = table.arm.sql(query) else {
+                continue;
+            };
+            let timed = time_query(table, &sql, warm_iters, cold_iters);
+            let want = expected.get_or_insert_with(|| timed.answer.clone());
+            assert_eq!(
+                &timed.answer,
+                want,
+                "{}: {} answers differently",
+                query.label,
+                table.arm.label()
+            );
+            eprintln!(
+                "[json-path] {}: {}: {}, warm {}, cold {}",
+                query.label,
+                table.arm.label(),
+                timed.answer,
+                fmt_time(timed.warm),
+                fmt_time(timed.cold)
+            );
+            query_rows.push(vec![
+                text(query.label),
+                text(table.arm.label()),
+                text(timed.answer),
+                metric(timed.warm, fmt_time(timed.warm), Better::Lower),
+                metric(timed.cold, fmt_time(timed.cold), Better::Lower),
+            ]);
+        }
     }
 
     let mut report = Report::load("json-path");
     report.emit(&Section {
         anchor: "bench/diagnostic/json-path".into(),
-        title: "A JSON column indexed by path".into(),
+        title: "A JSON column indexed by path, and promoted to columns".into(),
         note: format!(
             "{} synthetic open-ended JSON documents (about {avg_bytes} bytes, 10 to 200 \
              leaves each, over {} leaf paths of which a few are common and most rare), \
-             appended in {}-document batches and optimized. Stored is the table's bytes \
-             on disk; the standard index is the bare words a json_path index also holds. \
-             Queries are counts: scan is the JSON function over the unindexed table, index \
-             the same predicate on the json_path table. Warm: median of {warm_iters} runs \
-             after one untimed run. Cold: median of {cold_iters} first runs, each on a \
-             fresh connection (local files).",
+             appended in {}-document batches and optimized. Write time is the appends and \
+             the optimize; mapping is a promoted arm's conversion of the documents to \
+             Arrow, not counted in it. Peak write memory is the resident memory the write \
+             added. Sizes are on disk right after the build, then by section after a \
+             garbage collection with no safety gap. Queries: none and json_path run the \
+             JSON functions, the promoted arms the same predicate on their columns; every \
+             arm returned the same answer. Warm: median of {warm_iters} runs after one \
+             untimed run. Cold: median of {cold_iters} first runs, each on a fresh \
+             connection (local files).",
             fmt_count(n_docs),
             fmt_count((SECTIONS * FIELDS) as usize),
             fmt_count(APPEND_DOCS)
         ),
         blocks: vec![
             Block {
-                subtitle: "Build and size".into(),
+                subtitle: "Write".into(),
                 headers: vec![
-                    "Index".into(),
-                    "Build".into(),
+                    "Arm".into(),
+                    "Columns".into(),
+                    "Append".into(),
+                    "Optimize".into(),
                     "Docs/s".into(),
-                    "Stored".into(),
+                    "Mapping".into(),
+                    "Peak write memory".into(),
+                    "Field cap".into(),
                 ],
-                rows: build_rows,
+                rows: write_rows,
             },
             Block {
-                subtitle: "Predicates".into(),
+                subtitle: "Size".into(),
                 headers: vec![
-                    "Predicate".into(),
-                    "Rows".into(),
-                    "Scan warm".into(),
-                    "Index warm".into(),
-                    "Scan cold".into(),
-                    "Index cold".into(),
+                    "Arm".into(),
+                    "On disk".into(),
+                    "Collected".into(),
+                    "Data pages".into(),
+                    "Superfile metadata".into(),
+                    "Dictionary".into(),
+                    "Postings".into(),
+                    "Other full-text".into(),
+                    "Term index".into(),
+                    "Rest".into(),
+                ],
+                rows: section_rows,
+            },
+            Block {
+                subtitle: "Full-text bytes by kind of term (summed over superfiles)".into(),
+                headers: vec![
+                    "Arm".into(),
+                    "Kind".into(),
+                    "Terms".into(),
+                    "Postings".into(),
+                    "Key bytes".into(),
+                    "Postings bytes".into(),
+                ],
+                rows: kind_rows,
+            },
+            Block {
+                subtitle: "Queries".into(),
+                headers: vec![
+                    "Query".into(),
+                    "Arm".into(),
+                    "Answer".into(),
+                    "Warm".into(),
+                    "Cold".into(),
                 ],
                 rows: query_rows,
             },
