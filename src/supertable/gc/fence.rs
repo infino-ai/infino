@@ -332,7 +332,7 @@ mod tests {
     /// A publish naming a term-index root that a sweep outside this handle deleted lands, as it
     /// would without the fence, though this handle's sweep since its ticket deleted a term-index
     /// object; reads answer around the gone root.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_root_deleted_outside_this_handle_does_not_stop_a_publish() {
         let dir = tempdir().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
