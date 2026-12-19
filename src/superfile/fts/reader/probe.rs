@@ -406,7 +406,7 @@ impl ProbedBlock {
 /// The occurrences of a phrase in one document: the first member's
 /// positions from which every member sits at its offset. `runs` are the
 /// members' ascending positions there.
-fn phrase_occurrences(runs: &[&[u32]], offsets: &[u32]) -> u32 {
+pub(super) fn phrase_occurrences(runs: &[&[u32]], offsets: &[u32]) -> u32 {
     let Some(first) = runs.first() else {
         return 0;
     };

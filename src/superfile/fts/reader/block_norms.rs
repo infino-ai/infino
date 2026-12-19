@@ -20,6 +20,12 @@
 //! match in a span that reaches the floor by its score at the shortest
 //! length its frequencies allow.
 //!
+//! An exact phrase of a few distinct words reads its norms the same way
+//! over its words' spans: it occurs in a document no more often than its
+//! rarest word there, so each span is bounded by its weakest word's block,
+//! and the floor is taken from the phrase's own occurrences in the best
+//! spans, counted from its words' whole positions.
+//!
 //! Its own `impl FtsReader` block, split from the reader `core`.
 
 use std::ops::Range;
@@ -38,7 +44,8 @@ use super::{
     },
     cursor::TermMeta,
     metadata::{ColumnNorms, StoredNorms, build_lut},
-    probe::PROBE_WHOLE_TERM_MAX_BYTES,
+    phrase::distinct_members,
+    probe::{PROBE_WHOLE_TERM_MAX_BYTES, phrase_occurrences},
     search::{FetchedTermMemo, FetchedTermSlot, decode_term_block, seed_blocks_for},
 };
 use crate::{
@@ -49,7 +56,9 @@ use crate::{
         format::fts::COARSE_BLOCK_MAX_SPAN,
         fts::{
             bm25,
+            positions::GroupIndex,
             posting::{BLOCK_LEN, SUB_BLOCK_LEN, block_lanes},
+            tokenize::Phrase,
         },
     },
 };
@@ -84,6 +93,11 @@ const BLOCK_POSTINGS_WHOLE_MAX_BYTES: usize = if cfg!(test) {
 /// each span of doc ids is bounded by one block of every term, and more
 /// terms split the ids into more, shorter spans for less pruning.
 pub(crate) const BLOCK_TERMS_MAX: usize = 4;
+
+/// Most documents holding every word of a phrase whose occurrences are
+/// counted to take a floor: a phrase far rarer than its words may need many
+/// spans for one, and past this the walk's own counting costs no more.
+const PHRASE_SEED_MAX_MATCHES: usize = 1 << 14;
 
 /// The work label of the CPU steps on the reader pool.
 const BLOCK_NORMS_TASK: &str = "block norms";
@@ -278,15 +292,198 @@ struct Span {
     bound: f32,
 }
 
+/// A long-form term of a query scored by block as its postings are read:
+/// its bytes, header, table idf and bound decoder.
+type HeldParts = (Bytes, TermMeta, f32, BoundDecoder);
+
 /// A document of a span that is a match, and its frequency in each term,
 /// zero where it is absent.
 type SpanMatch = (u32, [u32; BLOCK_TERMS_MAX]);
 
+/// One exact phrase scored by block: its distinct words are the query's
+/// [`HeldTerm`]s, in order of first appearance.
+struct PhraseShape {
+    /// The phrase's weight: its words' table idfs summed over its query
+    /// positions in query order, a repeated word once per position, as the
+    /// phrase walk sums them.
+    weight: f32,
+    /// Each query position's word.
+    member_at: Vec<usize>,
+    /// Each query position's offset from the first.
+    offsets: Vec<u32>,
+    /// Each word's whole position groups, when read: without them no
+    /// occurrence can be counted, so no floor is taken.
+    positions: Option<Vec<Bytes>>,
+}
+
+impl PhraseShape {
+    /// The occurrences of the phrase in each of `matches`, documents of
+    /// `span` holding every word of `terms`: those where it occurs, with
+    /// its own count in place of each word's frequency. `None` when the
+    /// positions were not read.
+    fn occurring(
+        &self,
+        terms: &[HeldTerm],
+        span: &Span,
+        matches: Vec<SpanMatch>,
+        wide_blocks: bool,
+    ) -> Result<Option<Vec<SpanMatch>>, FtsError> {
+        let Some(positions) = &self.positions else {
+            return Ok(None);
+        };
+        let docs: Vec<u32> = matches.iter().map(|&(doc, _)| doc).collect();
+        let per_word = terms
+            .iter()
+            .zip(positions)
+            .zip(&span.blocks)
+            .map(|((term, positions), &block)| {
+                let block = block.ok_or_else(|| malformed("a phrase word with no block"))?;
+                block_doc_positions(term, block, positions, wide_blocks, &docs)
+            })
+            .collect::<Result<Vec<_>, FtsError>>()?;
+        let mut out = Vec::new();
+        for (at, &doc) in docs.iter().enumerate() {
+            let runs: Vec<&[u32]> = self
+                .member_at
+                .iter()
+                .map(|&m| per_word[m][at].as_slice())
+                .collect();
+            let tf = phrase_occurrences(&runs, &self.offsets);
+            if tf > 0 {
+                let mut tfs = [0; BLOCK_TERMS_MAX];
+                tfs[..terms.len()].fill(tf);
+                out.push((doc, tfs));
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+/// The positions of each of `docs` (ascending, every one in block `block`
+/// of `term`) in `term`, from its whole position groups `positions`.
+fn block_doc_positions(
+    term: &HeldTerm,
+    block: usize,
+    positions: &[u8],
+    wide_blocks: bool,
+    docs: &[u32],
+) -> Result<Vec<Vec<u32>>, FtsError> {
+    let (mut ids, mut tfs) = ([0u32; BLOCK_LEN], [0u32; BLOCK_LEN]);
+    let range = term.meta.block_range_in_term(&term.bytes, block, None);
+    let n = decode_term_block(
+        &term.meta,
+        &term.bytes,
+        block,
+        range,
+        wide_blocks,
+        &mut ids,
+        &mut tfs,
+    );
+    let mut group = GroupIndex::default();
+    let mut at = term.meta.positions_block_offset(&term.bytes, block) as usize;
+    group
+        .locate(positions, &mut at, &tfs[..n])
+        .ok_or_else(|| malformed("position group"))?;
+    docs.iter()
+        .map(|doc| {
+            let pair = ids[..n]
+                .binary_search(doc)
+                .map_err(|_| malformed("a phrase match outside its word's block"))?;
+            let mut run = Vec::with_capacity(tfs[pair] as usize);
+            group
+                .run_positions(positions, pair, tfs[pair], &mut run)
+                .ok_or_else(|| malformed("position run"))?;
+            Ok(run)
+        })
+        .collect()
+}
+
+/// A malformed-read error naming `what`.
+fn malformed(what: &str) -> FtsError {
+    FtsError::Read(ReadError::Malformed(format!(
+        "{what} in a term read by block"
+    )))
+}
+
+/// What a query of several terms scored by block matches, and how a match
+/// scores.
+enum SpanQuery {
+    /// Bare terms, every one required or any one.
+    Terms(TermsJoin),
+    /// One exact phrase of the terms: a match holds every one.
+    Phrase(PhraseShape),
+}
+
+impl SpanQuery {
+    /// How the terms combine in a match.
+    fn join(&self) -> TermsJoin {
+        match self {
+            Self::Terms(join) => *join,
+            Self::Phrase(_) => TermsJoin::All,
+        }
+    }
+
+    /// The bound of every document under `blocks`, the block of each of
+    /// `terms` over it where any. For bare terms, the sum of those blocks'
+    /// bounds: a document's score is the sum of its terms', each under its
+    /// block's. For a phrase, its weight times the least of its words'
+    /// bounds each over its own weight: a phrase occurs in a document no
+    /// more often than any of its words, and its score rises with its count
+    /// as a word's does with its frequency, at the same length.
+    fn bound(&self, terms: &[HeldTerm], blocks: &[Option<usize>]) -> f32 {
+        let held = terms
+            .iter()
+            .zip(blocks)
+            .filter_map(|(term, block)| block.map(|i| (term, term.bounds[i])));
+        match self {
+            Self::Terms(_) => held.fold(0.0f32, |sum, (_, bound)| sum + bound),
+            Self::Phrase(phrase) => {
+                let least = held.fold(f32::INFINITY, |least, (term, bound)| {
+                    least.min(bound / term.weight)
+                });
+                phrase.weight * least
+            }
+        }
+    }
+
+    /// The score of a match of frequencies `tfs` in `terms` at length norm
+    /// `norm`. For bare terms, each term's summed as the kernel weights it.
+    /// For a phrase, its score at the least of its words' frequencies: its
+    /// own count once counted (see [`PhraseShape::occurring`]), and no less
+    /// than it before.
+    fn score(&self, tfs: &[u32; BLOCK_TERMS_MAX], terms: &[HeldTerm], norm: f32) -> f32 {
+        match self {
+            Self::Terms(_) => match_score(tfs, terms, norm),
+            Self::Phrase(phrase) => match tfs[..terms.len()].iter().copied().min() {
+                Some(tf) if tf > 0 => bm25::score_with_dl_norm_k1(phrase.weight, tf, norm),
+                _ => 0.0,
+            },
+        }
+    }
+
+    /// `matches`, those of `span`, with the frequencies their exact scores
+    /// take, to seed a floor: a phrase's counted at its words' positions,
+    /// and the documents it does not occur in left out. `None` for a phrase
+    /// whose positions were not read.
+    fn seeds_of(
+        &self,
+        terms: &[HeldTerm],
+        span: &Span,
+        matches: Vec<SpanMatch>,
+        wide_blocks: bool,
+    ) -> Result<Option<Vec<SpanMatch>>, FtsError> {
+        match self {
+            Self::Terms(_) => Ok(Some(matches)),
+            Self::Phrase(phrase) => phrase.occurring(terms, span, matches, wide_blocks),
+        }
+    }
+}
+
 /// The spans of `terms` (at most [`BLOCK_TERMS_MAX`]) that can hold a
-/// match under `join`, ascending: the doc ids split at every block
-/// boundary of every term. Under [`TermsJoin::All`] a span some term has no
+/// match of `query`, ascending: the doc ids split at every block boundary
+/// of every term. Where every term is required, a span some term has no
 /// block over holds no match and is left out.
-fn spans(terms: &[HeldTerm], join: TermsJoin) -> Vec<Span> {
+fn spans(terms: &[HeldTerm], query: &SpanQuery) -> Vec<Span> {
     let mut cuts: Vec<u32> = terms.iter().flat_map(|t| t.edges.iter().copied()).collect();
     cuts.sort_unstable();
     cuts.dedup();
@@ -295,18 +492,16 @@ fn spans(terms: &[HeldTerm], join: TermsJoin) -> Vec<Span> {
     for pair in cuts.windows(2) {
         let docs = pair[0]..pair[1];
         let mut blocks = [None; BLOCK_TERMS_MAX];
-        let mut bound = 0.0f32;
         for (t, term) in terms.iter().enumerate() {
             while at[t] < term.bounds.len() && term.edges[at[t] + 1] <= docs.start {
                 at[t] += 1;
             }
             if at[t] < term.bounds.len() {
                 blocks[t] = Some(at[t]);
-                bound += term.bounds[at[t]];
             }
         }
         let held = blocks.iter().filter(|b| b.is_some()).count();
-        let can_match = match join {
+        let can_match = match query.join() {
             TermsJoin::All => held == terms.len(),
             TermsJoin::Any => held > 0,
         };
@@ -314,7 +509,7 @@ fn spans(terms: &[HeldTerm], join: TermsJoin) -> Vec<Span> {
             out.push(Span {
                 docs,
                 blocks,
-                bound,
+                bound: query.bound(terms, &blocks),
             });
         }
     }
@@ -375,26 +570,45 @@ struct SpanPlan {
     spans: Vec<Span>,
     /// Whether each span is a seed.
     seeded: Vec<bool>,
-    /// The seeds' matches, ascending by doc.
+    /// The seeds' matches, ascending by doc, with the frequencies their
+    /// exact scores take.
     seeds: Vec<SpanMatch>,
 }
 
 impl SpanPlan {
-    /// The spans of `terms` under `join` and, when they hold at least
+    /// The spans of `terms` under `query` and, when they hold at least
     /// `want` matches, the highest-bound ones until they hold `want` and
-    /// number at least what the single-term walk seeds a top `k` with.
-    fn new(terms: &[HeldTerm], join: TermsJoin, wide_blocks: bool, k: usize, want: usize) -> Self {
-        let spans = spans(terms, join);
+    /// number at least what the single-term walk seeds a top `k` with. A
+    /// phrase whose positions were not read, or which occurs in fewer than
+    /// `want` of the first [`PHRASE_SEED_MAX_MATCHES`] documents holding
+    /// all its words, has no seeds.
+    fn new(
+        terms: &[HeldTerm],
+        query: &SpanQuery,
+        wide_blocks: bool,
+        k: usize,
+        want: usize,
+    ) -> Result<Self, FtsError> {
+        let spans = spans(terms, query);
         let mut order: Vec<usize> = (0..spans.len()).collect();
         order.sort_unstable_by(|&a, &b| spans[b].bound.total_cmp(&spans[a].bound));
         let min_spans = seed_blocks_for(k);
         let mut seeded = vec![false; spans.len()];
         let mut seeds = Vec::new();
+        let mut counted = 0usize;
         for (taken, i) in order.into_iter().enumerate() {
             if seeds.len() >= want && taken >= min_spans {
                 break;
             }
-            seeds.extend(span_matches(terms, &spans[i], join, wide_blocks));
+            if matches!(query, SpanQuery::Phrase(_)) && counted > PHRASE_SEED_MAX_MATCHES {
+                break;
+            }
+            let matches = span_matches(terms, &spans[i], query.join(), wide_blocks);
+            counted += matches.len();
+            let Some(matches) = query.seeds_of(terms, &spans[i], matches, wide_blocks)? else {
+                break;
+            };
+            seeds.extend(matches);
             seeded[i] = true;
         }
         if seeds.len() < want {
@@ -402,11 +616,11 @@ impl SpanPlan {
             seeds.clear();
         }
         seeds.sort_unstable_by_key(|&(doc, _)| doc);
-        Self {
+        Ok(Self {
             spans,
             seeded,
             seeds,
-        }
+        })
     }
 
     /// The matches of every span other than the seeds whose bound reaches
@@ -414,12 +628,13 @@ impl SpanPlan {
     /// frequencies allow (norms from `lut`), reaches it too, ascending by
     /// doc. Each bound is widened by [`CANDIDATE_BOUND_SLACK`]: the kernel
     /// adds a document's terms in its own order, which may round a step
-    /// above either sum. A bound equal to the floor is kept, as a document
-    /// tied with it must be scored at its own length.
+    /// above either sum, and a phrase's words' bounds are each divided by
+    /// its weight. A bound equal to the floor is kept, as a document tied
+    /// with it must be scored at its own length.
     fn reaching(
         &self,
         terms: &[HeldTerm],
-        join: TermsJoin,
+        query: &SpanQuery,
         wide_blocks: bool,
         lut: &[f32; 256],
         floor: f32,
@@ -429,29 +644,31 @@ impl SpanPlan {
             .iter()
             .zip(&self.seeded)
             .filter(|&(span, &seeded)| !seeded && reaches(span.bound))
-            .flat_map(|(span, _)| span_matches(terms, span, join, wide_blocks))
+            .flat_map(|(span, _)| span_matches(terms, span, query.join(), wide_blocks))
             .filter(|(_, tfs)| {
                 let norm = shortest_norm(&tfs[..terms.len()], lut);
-                reaches(match_score(tfs, terms, norm))
+                reaches(query.score(tfs, terms, norm))
             })
             .map(|(doc, _)| doc)
             .collect()
     }
 }
 
-/// The exact score of each of `matches` at `buckets`, their buckets in the
-/// same order, over `terms` weighted as the kernel weights them.
+/// The exact score of each of `matches` under `query` at `buckets`, their
+/// buckets in the same order, over `terms` weighted as the kernel weights
+/// them.
 fn match_scores(
     matches: &[SpanMatch],
     buckets: &[(u32, u8)],
     terms: &[HeldTerm],
+    query: &SpanQuery,
     inputs: &BlockInputs<'_>,
 ) -> Vec<f32> {
     let lut = build_lut(inputs.avgdl, inputs.params);
     matches
         .iter()
         .zip(buckets)
-        .map(|((_, tfs), &(_, bucket))| match_score(tfs, terms, lut[usize::from(bucket)]))
+        .map(|((_, tfs), &(_, bucket))| query.score(tfs, terms, lut[usize::from(bucket)]))
         .collect()
 }
 
@@ -786,18 +1003,136 @@ impl FtsReader {
         let Some(inputs) = column_inputs.filter(|_| !held.is_empty()) else {
             return Ok(None);
         };
+        self.span_norms(inputs, held, SpanQuery::Terms(join), k, want, floor, pool)
+            .await
+    }
+
+    /// [`Self::terms_block_norms`] for a query of one exact `phrase` of
+    /// `column` (`k` hits) and nothing else, its distinct words at most
+    /// [`BLOCK_TERMS_MAX`].
+    ///
+    /// The phrase occurs in a document only where every word does, and no
+    /// more often than the word it holds fewest of: each span every word
+    /// has a block over is bounded by the phrase's weight times the least
+    /// of its words' block bounds each over its own weight, and each of its
+    /// documents holding every word by the phrase's score at the least of
+    /// their frequencies and the shortest length they allow. The phrase's
+    /// occurrences in the documents of the highest-bound spans are counted
+    /// from its words' whole positions, read as the phrase walk reads them,
+    /// and scored exactly as it scores them, for a floor as for terms. The
+    /// positions are read only where the table keeps them for the walk,
+    /// which then finds them read; elsewhere only `floor` prunes.
+    ///
+    /// `None` wherever [`Self::terms_block_norms`] would be for its words
+    /// joined as required, for a phrase with a slop, one word or more than
+    /// [`BLOCK_TERMS_MAX`] distinct ones, and on a column without
+    /// positions: the caller then scores with the column's own norms.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn phrase_block_norms(
+        &self,
+        column: &str,
+        phrase: &Phrase<String>,
+        idf: &GlobalTermIdf,
+        scoring: &ScoringView<'_>,
+        k: usize,
+        deleted: u64,
+        floor: f32,
+        prefetched: &FetchedTermMemo,
+        pool: Option<&ThreadPool>,
+    ) -> Result<Option<ColumnNorms>, FtsError> {
+        let (words, member_at) = distinct_members(phrase);
+        if phrase.slop != 0 || words.len() < 2 || words.len() > BLOCK_TERMS_MAX {
+            return Ok(None);
+        }
+        let Some(want) = wanted(k, deleted) else {
+            return Ok(None);
+        };
+        let mut held = Vec::with_capacity(words.len());
+        let mut column_inputs = None;
+        for &word in &words {
+            let Some(inputs) = self.block_inputs(column, word, idf, scoring)? else {
+                return Ok(None);
+            };
+            let Some(Some(FetchedTermSlot::Pfor {
+                bytes,
+                short: false,
+                ..
+            })) = prefetched.lookup(word)
+            else {
+                return Ok(None);
+            };
+            if !inputs.col.positions || inputs.idf_weight <= 0.0 {
+                return Ok(None);
+            }
+            let meta = TermMeta::parse(&bytes, 0, true)?;
+            let decoder = inputs.decoder(meta.df);
+            held.push((bytes, meta, inputs.idf_weight, decoder));
+            column_inputs = Some(inputs);
+        }
+        let Some(inputs) = column_inputs else {
+            return Ok(None);
+        };
+        let weight = member_at.iter().fold(0.0f32, |sum, &m| sum + held[m].2);
+        let runs: Vec<(u64, u32)> = held
+            .iter()
+            .map(|(_, meta, ..)| (meta.positions_offset, meta.positions_length))
+            .collect();
+        let shape = PhraseShape {
+            weight,
+            member_at,
+            offsets: phrase.offsets().to_vec(),
+            positions: self.positions_kept_for_walk(&runs).await?,
+        };
+        self.span_norms(inputs, held, SpanQuery::Phrase(shape), k, want, floor, pool)
+            .await
+    }
+
+    /// The whole positions of the terms whose runs are `runs`
+    /// (`(positions_offset, positions_length)` pairs, as their headers
+    /// record them), read as the phrase walk reads them, when the table
+    /// keeps every one: the walk then finds them read. `None` where it would
+    /// keep one not, as the walk would read it again.
+    async fn positions_kept_for_walk(
+        &self,
+        runs: &[(u64, u32)],
+    ) -> Result<Option<Vec<Bytes>>, FtsError> {
+        let kept = self
+            .kept_ranges
+            .get()
+            .is_some_and(|kept| runs.iter().all(|&(_, len)| kept.would_keep(len as usize)));
+        match kept {
+            true => self.fetch_term_positions(runs).await.map(Some),
+            false => Ok(None),
+        }
+    }
+
+    /// The norms of a query of the long-form `held` terms of the column
+    /// `inputs` describes, matched and scored as `query` says, built as
+    /// [`Self::terms_block_norms`] describes.
+    #[allow(clippy::too_many_arguments)]
+    async fn span_norms(
+        &self,
+        inputs: BlockInputs<'_>,
+        held: Vec<HeldParts>,
+        query: SpanQuery,
+        k: usize,
+        want: usize,
+        floor: f32,
+        pool: Option<&ThreadPool>,
+    ) -> Result<Option<ColumnNorms>, FtsError> {
         let col = inputs.col;
         let wide_blocks = self.wide_blocks();
-        let (plan, held) = run_on_pool_unless_blocking(pool, BLOCK_NORMS_TASK, move || {
+        let (plan, held, query) = run_on_pool_unless_blocking(pool, BLOCK_NORMS_TASK, move || {
             let held: Vec<HeldTerm> = held
                 .into_iter()
                 .map(|(bytes, meta, weight, decoder)| HeldTerm::new(bytes, meta, weight, &decoder))
                 .collect();
-            let plan = SpanPlan::new(&held, join, wide_blocks, k, want);
-            (plan, held)
+            let plan = SpanPlan::new(&held, &query, wide_blocks, k, want);
+            (plan, held, query)
         })
         .await
         .map_err(|_| FtsError::TaskDropped(BLOCK_NORMS_TASK))?;
+        let plan = plan?;
 
         let mut floor = floor;
         let mut seed_pairs = Vec::new();
@@ -815,7 +1150,7 @@ impl FtsReader {
             else {
                 return Ok(None);
             };
-            let scores = match_scores(&plan.seeds, &pairs, &held, &inputs);
+            let scores = match_scores(&plan.seeds, &pairs, &held, &query, &inputs);
             let Some(kth) = kth_best(scores, want) else {
                 return Ok(None);
             };
@@ -827,7 +1162,7 @@ impl FtsReader {
         }
         let lut = build_lut(inputs.avgdl, inputs.params);
         let rest = run_on_pool_unless_blocking(pool, BLOCK_NORMS_TASK, move || {
-            plan.reaching(&held, join, wide_blocks, &lut, floor)
+            plan.reaching(&held, &query, wide_blocks, &lut, floor)
         })
         .await
         .map_err(|_| FtsError::TaskDropped(BLOCK_NORMS_TASK))?;
@@ -1075,6 +1410,7 @@ fn wanted(k: usize, deleted: u64) -> Option<usize> {
 mod tests {
     use std::{
         ops::Range,
+        slice::from_ref,
         sync::{
             Arc, OnceLock,
             atomic::{AtomicU64, Ordering},
@@ -1083,19 +1419,24 @@ mod tests {
 
     use async_trait::async_trait;
     use roaring::RoaringBitmap;
+    use uuid::Uuid;
 
     use super::{
         super::{
             core::{CandidateNorms, ClauseLists, QueryIdf},
+            kept_ranges::{KeptRanges, KeptRangesHandle},
             metadata::OpenOptions,
             test_util::{AsyncOnlySource, xorshift},
         },
         *,
     };
-    use crate::superfile::{
-        LazyByteSource, LazyByteSourceError,
-        fts::builder::FtsBuilder,
-        id_space::{Admitted, FtsDocId},
+    use crate::{
+        superfile::{
+            LazyByteSource, LazyByteSourceError,
+            fts::builder::FtsBuilder,
+            id_space::{Admitted, FtsDocId},
+        },
+        supertable::manifest::SuperfileUri,
     };
 
     /// Documents in [`block_corpus`].
@@ -1763,6 +2104,334 @@ mod tests {
                 ruled_out,
                 "deleted {deleted}, floor {given}, crc {crc}"
             );
+        }
+    }
+
+    /// Documents in [`phrase_corpus`].
+    const PHRASE_CORPUS_DOCS: u32 = 400_000;
+    /// Outside the clusters, one document in about this many holds the
+    /// phrase's words, at random.
+    const PHRASE_WORDS_EVERY: u64 = 2;
+    /// One document in about this many of those holds them as the phrase;
+    /// the rest hold them apart.
+    const PHRASE_ADJACENT_EVERY: u64 = 3;
+    /// Outside the clusters, the longer phrase's first word is in about one
+    /// document in this many.
+    const FAILED_EVERY: u64 = 4;
+    /// In one cluster in this many, and no other, every occurrence of the
+    /// shorter phrase follows the longer one's first word, so the longer
+    /// phrase repeats there as the shorter one does.
+    const FAILED_CLUSTER_STRIDE: u32 = 4;
+    /// The table idfs of the phrases' words.
+    const PLACE_IDF: f32 = 0.9;
+    const ORDER_IDF: f32 = 0.8;
+    const FAILED_IDF: f32 = 2.5;
+    /// The phrases scored by block: two words, and three.
+    const PHRASES: [&[&str]; 2] = [&["place", "order"], &["failed", "place", "order"]];
+    /// The prefix searched, and the words it expands to with their table
+    /// idfs: in every document of every other cluster, repeated, and one in
+    /// about [`CHARGE_EVERY`] of the rest.
+    const CHARGE_PREFIX: &[u8] = b"charg";
+    const CHARGE_WORDS: [(&str, f32); 3] = [("charge", 1.4), ("charged", 1.6), ("charges", 1.9)];
+    const CHARGE_EVERY: u64 = 2;
+    /// Room the kept ranges of a reader that keeps them have: every term's
+    /// postings and positions.
+    const KEPT_ROOM_BYTES: usize = 1 << 30;
+
+    /// A positional `body` corpus in which clusters of short documents (as
+    /// in [`block_corpus`]) hold the phrase "place order" repeated, every
+    /// occurrence after "failed" in some clusters, and half the rest hold "place" and
+    /// "order" among many other words, as the phrase in a third of those
+    /// and apart in the others. One of the `charg` words is in every
+    /// document of every other cluster, repeated, and in half the rest.
+    fn phrase_corpus() -> (Bytes, &'static str) {
+        const FILLER: [&str; 4] = ["red", "green", "blue", "gray"];
+        let mut next = xorshift(0x5eed_9a5e);
+        let mut b = FtsBuilder::new();
+        b.register_column("body".into(), true).expect("register");
+        for doc in 0..PHRASE_CORPUS_DOCS {
+            let mut words: Vec<&str> = Vec::new();
+            let charge = CHARGE_WORDS[(next() % 3) as usize].0;
+            match doc % STRONG_EVERY < STRONG_RUN {
+                true => {
+                    let failed_cluster = doc % (STRONG_EVERY * FAILED_CLUSTER_STRIDE) < STRONG_RUN;
+                    for _ in 0..1 + next() % 3 {
+                        if failed_cluster {
+                            words.push("failed");
+                        }
+                        words.extend(["place", "order"]);
+                    }
+                    words.extend((0..next() % 3).map(|_| FILLER[(next() % 4) as usize]));
+                    if doc % (STRONG_EVERY * OFTEN_CLUSTER_STRIDE) < STRONG_RUN {
+                        words.extend(vec![charge; 1 + (next() % 2) as usize]);
+                    }
+                }
+                false => {
+                    let filler = 20 + next() % 20;
+                    words.extend((0..filler).map(|_| FILLER[(next() % 4) as usize]));
+                    if next().is_multiple_of(FAILED_EVERY) {
+                        words.push("failed");
+                    }
+                    if next().is_multiple_of(PHRASE_WORDS_EVERY) {
+                        match next().is_multiple_of(PHRASE_ADJACENT_EVERY) {
+                            true => words.extend(["place", "order"]),
+                            false => words.extend(["order", "red", "place"]),
+                        }
+                    }
+                    if next().is_multiple_of(CHARGE_EVERY) {
+                        words.push(charge);
+                    }
+                }
+            }
+            b.add_doc(0, doc, &words.join(" ")).expect("add doc");
+        }
+        (
+            Bytes::from(b.finish().expect("finish")),
+            r#"[{"name":"body","tokenizer":"standard","k1":1.2,"b":0.75,"positions":true}]"#,
+        )
+    }
+
+    /// The table idfs of [`phrase_corpus`]'s scored words.
+    fn phrase_corpus_idf() -> GlobalTermIdf {
+        [
+            ("place", PLACE_IDF),
+            ("order", ORDER_IDF),
+            ("failed", FAILED_IDF),
+        ]
+        .into_iter()
+        .chain(CHARGE_WORDS)
+        .map(|(t, w)| (t.to_string(), w))
+        .collect()
+    }
+
+    /// The deletes pass's deleted documents of [`phrase_corpus`], and the
+    /// live rest: as [`corpus_deletes`] picks them.
+    fn phrase_corpus_deletes() -> (RoaringBitmap, RoaringBitmap) {
+        let (mut deleted, mut live) = corpus_deletes();
+        deleted.remove_range(PHRASE_CORPUS_DOCS..);
+        live.remove_range(PHRASE_CORPUS_DOCS..);
+        (deleted, live)
+    }
+
+    /// [`metered_reader`] keeping what it reads of postings and positions,
+    /// as a table's reader does.
+    async fn kept_reader(blob: &Bytes, json: &str) -> (FtsReader, Arc<MeteredSource>) {
+        let (r, src) = metered_reader(blob, json).await;
+        let kept = Arc::new(KeptRanges::new(KEPT_ROOM_BYTES));
+        r.keep_ranges_in(KeptRangesHandle::new(
+            kept,
+            SuperfileUri(Uuid::from_u128(1)),
+        ));
+        (r, src)
+    }
+
+    /// The top `k` of the lone `phrase` on `r` at `floor` among `allow`.
+    async fn ranked_phrase(
+        r: &FtsReader,
+        phrase: &Phrase<String>,
+        idf: &GlobalTermIdf,
+        k: usize,
+        floor: f32,
+        allow: Option<&RoaringBitmap>,
+    ) -> Vec<(FtsDocId, f32)> {
+        let lists = ClauseLists {
+            should_phrases: from_ref(phrase),
+            idf: QueryIdf::Table(idf),
+            allow: allow.map(|set| Admitted::BlobIds(Arc::new(set.clone()))),
+            ..ClauseLists::default()
+        };
+        let prep = r
+            .prepare_clauses("body", lists, k, floor)
+            .await
+            .expect("prepare");
+        r.run_prepared_in_blob_ids(prep).expect("run")
+    }
+
+    /// `r`'s norms for `phrase` scored by block, its words' postings
+    /// fetched first.
+    async fn phrase_norms(
+        r: &FtsReader,
+        phrase: &Phrase<String>,
+        idf: &GlobalTermIdf,
+        k: usize,
+        deleted: u64,
+        floor: f32,
+    ) -> Option<ColumnNorms> {
+        let words: Vec<&str> = phrase.iter().map(String::as_str).collect();
+        let memo = r.fetch_scored_terms("body", &words).await.expect("memo");
+        r.phrase_block_norms(
+            "body",
+            phrase,
+            idf,
+            &no_view(),
+            k,
+            deleted,
+            floor,
+            &memo,
+            None,
+        )
+        .await
+        .expect("block norms")
+    }
+
+    /// Scores of an exact phrase of two words, and of three, through block
+    /// norms, with no floor given or a floor given, with and without deleted
+    /// rows, equal the whole length array's for every `k` — the hits, their
+    /// scores and which of a tie are kept — while reading a small part of
+    /// the bucket array and never the array itself. Past the phrase's
+    /// matches only a floor gives anything to prune by: with none, nothing
+    /// is read and they step aside. A reader that does not keep the words'
+    /// positions for the walk takes no floor of its own, so it steps aside
+    /// with none given and prunes by one given.
+    #[tokio::test]
+    async fn phrase_block_norms_rank_as_the_whole_length_array_does() {
+        let (blob, json) = phrase_corpus();
+        let eager = FtsReader::open(blob.clone(), json).expect("open");
+        let idf = phrase_corpus_idf();
+        let (deleted, live) = phrase_corpus_deletes();
+        let unbounded = f32::NEG_INFINITY;
+        for words in PHRASES {
+            let phrase = Phrase::adjacent(words.iter().map(|w| w.to_string()).collect());
+            let every = PHRASE_CORPUS_DOCS as usize;
+            let matches = ranked_phrase(&eager, &phrase, &idf, every, unbounded, None).await;
+            let past = matches.len() + 1;
+            for (deletes, allow) in [(0, None), (deleted.len(), Some(&live))] {
+                for k in KS.into_iter().chain([past]) {
+                    let all = ranked_phrase(&eager, &phrase, &idf, k, unbounded, allow).await;
+                    let floors = match k == past {
+                        true => vec![all[MID_FLOOR_RANK].1],
+                        false => {
+                            assert_eq!(all.len(), k, "{words:?} fills the top {k}");
+                            vec![unbounded, all[k - 1].1 * 0.5]
+                        }
+                    };
+                    for given in floors {
+                        let at = format!("{words:?}, k {k}, deletes {deletes}, floor {given}");
+                        let whole = ranked_phrase(&eager, &phrase, &idf, k, given, allow).await;
+                        let (lazy, src) = kept_reader(&blob, json).await;
+                        let norms = phrase_norms(&lazy, &phrase, &idf, k, deletes, given)
+                            .await
+                            .unwrap_or_else(|| panic!("{at}: built by block"));
+                        let view = with_norms(&lazy, &norms);
+                        let by_block = ranked_phrase(&view, &phrase, &idf, k, given, allow).await;
+                        assert_eq!(by_block, whole, "{at}");
+                        assert!(
+                            !lazy.columns[0].norms_loaded(),
+                            "{at}: the array was never read"
+                        );
+                        let array = lazy.columns[0].bucket_bytes().expect("buckets").len() as u64;
+                        let read = src.bytes.load(Ordering::Relaxed);
+                        assert!(
+                            read * READ_AT_MOST_SHARE < array,
+                            "{at}: read {read} of {array} bucket bytes"
+                        );
+                    }
+                }
+            }
+            let (lazy, src) = kept_reader(&blob, json).await;
+            let none = phrase_norms(&lazy, &phrase, &idf, past, 0, unbounded).await;
+            assert!(none.is_none(), "{words:?}: too few matches to take a floor");
+            assert_eq!(src.bytes.load(Ordering::Relaxed), 0, "nothing read");
+        }
+
+        let phrase = Phrase::adjacent(PHRASES[0].iter().map(|w| w.to_string()).collect());
+        let k = KS[1];
+        let all = ranked_phrase(&eager, &phrase, &idf, k, unbounded, None).await;
+        let (lazy, src) = metered_reader(&blob, json).await;
+        let none = phrase_norms(&lazy, &phrase, &idf, k, 0, unbounded).await;
+        assert!(none.is_none(), "no positions kept, so no floor of its own");
+        assert_eq!(src.bytes.load(Ordering::Relaxed), 0, "nothing read");
+        let given = all[k - 1].1;
+        let whole = ranked_phrase(&eager, &phrase, &idf, k, given, None).await;
+        let norms = phrase_norms(&lazy, &phrase, &idf, k, 0, given)
+            .await
+            .expect("a floor given to prune by");
+        let view = with_norms(&lazy, &norms);
+        assert_eq!(
+            ranked_phrase(&view, &phrase, &idf, k, given, None).await,
+            whole
+        );
+
+        // A phrase with a slop is not scored by block.
+        let sloppy = phrase.clone().with_slop(1);
+        let (lazy, src) = kept_reader(&blob, json).await;
+        let none = phrase_norms(&lazy, &sloppy, &idf, k, 0, unbounded).await;
+        assert!(none.is_none(), "a sloppy phrase steps aside");
+        assert_eq!(src.bytes.load(Ordering::Relaxed), 0, "nothing read");
+    }
+
+    /// A prefix's few expansions, searched ranked as any one of them, score
+    /// through block norms as through the whole length array for every `k`,
+    /// with no floor given or one given, with and without deleted rows,
+    /// while reading a small part of the bucket array and never the array.
+    #[tokio::test]
+    async fn a_prefix_expansion_block_norms_rank_as_the_whole_length_array_does() {
+        let (blob, json) = phrase_corpus();
+        let eager = FtsReader::open(blob.clone(), json).expect("open");
+        let idf = phrase_corpus_idf();
+        let (deleted, live) = phrase_corpus_deletes();
+        let expanded: Vec<String> = eager
+            .terms_with_prefix("body", CHARGE_PREFIX, None)
+            .await
+            .expect("expand")
+            .into_iter()
+            .map(|term| String::from_utf8(term).expect("utf-8"))
+            .collect();
+        let want: Vec<&str> = CHARGE_WORDS.iter().map(|&(word, _)| word).collect();
+        assert_eq!(expanded, want);
+        let terms: Vec<&str> = expanded.iter().map(String::as_str).collect();
+        let join = TermsJoin::Any;
+        for (deletes, allow) in [(0, None), (deleted.len(), Some(&live))] {
+            for k in KS {
+                let all = ranked_terms(
+                    &eager,
+                    &terms,
+                    join,
+                    &idf,
+                    k,
+                    f32::NEG_INFINITY,
+                    allow,
+                    None,
+                )
+                .await;
+                assert_eq!(all.len(), k, "the expansion fills the top {k}");
+                for given in [f32::NEG_INFINITY, all[k - 1].1 * 0.5] {
+                    let at = format!("k {k}, deletes {deletes}, floor {given}");
+                    let whole =
+                        ranked_terms(&eager, &terms, join, &idf, k, given, allow, None).await;
+                    let (lazy, src) = metered_reader(&blob, json).await;
+                    let memo = lazy.fetch_scored_terms("body", &terms).await.expect("memo");
+                    let norms = lazy
+                        .terms_block_norms(
+                            "body",
+                            &terms,
+                            join,
+                            &idf,
+                            &no_view(),
+                            k,
+                            deletes,
+                            given,
+                            &memo,
+                            None,
+                        )
+                        .await
+                        .expect("block norms")
+                        .unwrap_or_else(|| panic!("{at}: built by block"));
+                    let view = with_norms(&lazy, &norms);
+                    let by_block = ranked_terms(&view, &terms, join, &idf, k, given, allow, None);
+                    assert_eq!(by_block.await, whole, "{at}");
+                    assert!(
+                        !lazy.columns[0].norms_loaded(),
+                        "{at}: the array was never read"
+                    );
+                    let array = lazy.columns[0].bucket_bytes().expect("buckets").len() as u64;
+                    let read = src.bytes.load(Ordering::Relaxed);
+                    assert!(
+                        read * READ_AT_MOST_SHARE < array,
+                        "{at}: read {read} of {array} bucket bytes"
+                    );
+                }
+            }
         }
     }
 }
