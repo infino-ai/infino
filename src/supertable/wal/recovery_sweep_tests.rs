@@ -29,7 +29,7 @@ use crate::{
         query::exec::common::test_support::sql_row_count,
         reader_cache::{ColdFetchMode, DiskCacheConfig, DiskCacheStore},
         wal::{
-            WalStore,
+            WalStore, WalStoreError,
             state_doc::{
                 Lease, OpKind, RowId, SCHEMA_VERSION, SealRecord, SupertableHandleId,
                 TombstoneEntry, TombstoneOutcome, WalId, WalState, WalStateDoc, WalToken,
@@ -1383,10 +1383,17 @@ async fn a_superseded_update_finishes_the_attempt_that_published() {
         "one version of the updated row"
     );
     assert_eq!(updated_rows(&second), 1);
+    // A finished plan is removed after its update returns, so one listed
+    // here may be gone by the time it is read.
     let ws = WalStore::new(Arc::clone(&storage));
     for wal_id in ws.list_wal_ids().await.expect("list") {
-        let (doc, _) = ws.read(wal_id).await.expect("read wal");
-        assert_eq!(doc.state, WalState::Complete, "every plan is settled");
+        match ws.read(wal_id).await {
+            Ok((doc, _)) => {
+                assert_eq!(doc.state, WalState::Complete, "every plan is settled")
+            }
+            Err(WalStoreError::NotFound { .. }) => {}
+            Err(e) => panic!("read wal: {e}"),
+        }
     }
 }
 
