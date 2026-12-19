@@ -436,6 +436,7 @@ impl StorageProvider for AzureStorageProvider {
         let out = retry::read_body(
             uri,
             retry::Hedging::reads(&self.meter, &self.read_latency),
+            None,
             || async {
                 let result = self.store.get(&path).await.map_err(|e| translate(uri, e))?;
                 Ok(retry::Response::new(result, move |e| translate(uri, e)))
@@ -470,6 +471,7 @@ impl StorageProvider for AzureStorageProvider {
         let out = retry::read_whole(
             uri,
             retry::Hedging::reads(&self.meter, &self.read_latency),
+            None,
             || async {
                 let options = GetOptions {
                     if_none_match: Some(etag.to_string()),
