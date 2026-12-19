@@ -7773,7 +7773,7 @@ mod tests {
         supertable::{
             Supertable,
             manifest::{
-                commit::{PartWriteResult, write_manifest_part, write_part_bytes, write_pointer},
+                commit::{PartWriteResult, write_manifest_part, write_part_bytes},
                 list::{CellRoutingParams, Manifest, PartitionStrategy},
                 rollups::MANIFEST_ROLLUPS_DIR,
                 summaries::{
