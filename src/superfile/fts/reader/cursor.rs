@@ -109,8 +109,7 @@ impl TermMeta {
         }
         // The coarse block-max table: `ceil(num_blocks / span)` slots at
         // the tail of the term region, so the blocks end where it begins.
-        let coarse_size =
-            meta.num_blocks.div_ceil(format::fts::COARSE_BLOCK_MAX_SPAN) * coarse_slot::BYTES;
+        let coarse_size = Self::coarse_len(meta.num_blocks);
         if coarse_size > postings_length {
             return Err(FtsError::Read(ReadError::Malformed(
                 "coarse block-max table larger than the term region".into(),
@@ -212,6 +211,26 @@ impl TermMeta {
             false => TERM_META_SIZE,
         };
         term_meta_size + num_blocks * skip_entry::bytes(positional)
+    }
+
+    /// Bytes a long term's coarse block-max table takes at its tail, for
+    /// `num_blocks` blocks.
+    pub(super) fn coarse_len(num_blocks: usize) -> usize {
+        num_blocks.div_ceil(format::fts::COARSE_BLOCK_MAX_SPAN) * coarse_slot::BYTES
+    }
+
+    /// Each block's term-relative start, and where the last one ends: the
+    /// blocks follow the skip table back to back. `head` holds the header
+    /// and skip table.
+    pub(super) fn block_offsets(&self, head: &[u8], positional: bool) -> Vec<usize> {
+        let mut offsets = Vec::with_capacity(self.num_blocks + 1);
+        let mut at = Self::head_len(self.num_blocks, positional);
+        for i in 0..self.num_blocks {
+            offsets.push(at);
+            at += self.block_len(head, i);
+        }
+        offsets.push(at);
+        offsets
     }
 
     /// The metadata a short-form term implies: it has no header to

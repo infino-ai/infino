@@ -32,6 +32,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use futures::future::try_join_all;
 use rayon::ThreadPool;
 use rustc_hash::FxHashMap;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
@@ -817,7 +818,7 @@ pub(crate) const FEW_NORMS_MAX_DOCS: usize = SHORT_MAX_DF;
 
 /// Documents whose buckets lie at most this many bytes apart are read
 /// together: one storage page.
-const FEW_NORMS_GAP_BYTES: usize = 4096;
+pub(super) const FEW_NORMS_GAP_BYTES: usize = 4096;
 
 /// Most postings [`FtsReader::candidate_norms`] decodes in one superfile:
 /// all of a query's terms, or a lone phrase's rarest word. Past this the
@@ -934,35 +935,103 @@ fn candidate_docs(
     Some(docs)
 }
 
-/// The reads of the bucket array at `buckets` that cover `docs` (sorted,
-/// distinct), documents at most `gap` bytes apart read together; `None`
-/// when that takes more than `max_ranges` reads. A document past the array
-/// is malformed.
-fn bucket_reads(
+/// The one-byte reads of the bucket array at `buckets` holding the buckets
+/// of `docs` (sorted, distinct). A document past the array is malformed.
+fn doc_bucket_reads(
     col: &ColumnMeta,
     buckets: &Range<usize>,
     docs: &[u32],
+) -> Result<Vec<Range<usize>>, FtsError> {
+    docs.iter()
+        .map(|&doc| {
+            let at = buckets.start + doc as usize;
+            match at < buckets.end {
+                true => Ok(at..at + 1),
+                false => Err(FtsError::Read(ReadError::Malformed(format!(
+                    "doc {doc} past the bucket array of column '{}'",
+                    col.name
+                )))),
+            }
+        })
+        .collect()
+}
+
+/// `reads` (ascending, disjoint) with those at most `gap` bytes apart read
+/// together; `None` when that takes more than `max_ranges` reads.
+fn joined_reads(
+    reads: &[Range<usize>],
     gap: usize,
     max_ranges: usize,
-) -> Result<Option<Vec<Range<usize>>>, FtsError> {
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    for &doc in docs {
-        let at = buckets.start + doc as usize;
-        if at >= buckets.end {
-            return Err(FtsError::Read(ReadError::Malformed(format!(
-                "doc {doc} past the bucket array of column '{}'",
-                col.name
-            ))));
+) -> Option<Vec<Range<usize>>> {
+    let mut joined: Vec<Range<usize>> = Vec::new();
+    for read in reads {
+        match joined.last_mut() {
+            Some(r) if read.start < r.end + gap => r.end = r.end.max(read.end),
+            _ => joined.push(read.clone()),
         }
-        match ranges.last_mut() {
-            Some(r) if at < r.end + gap => r.end = at + 1,
-            _ => ranges.push(at..at + 1),
-        }
-        if ranges.len() > max_ranges {
-            return Ok(None);
+        if joined.len() > max_ranges {
+            return None;
         }
     }
-    Ok(Some(ranges))
+    Some(joined)
+}
+
+/// [`joined_reads`] joining reads further apart, the gap doubling from
+/// `gap`, until `reads` take at most `max_ranges`; `None` when those reads
+/// then span more than `max_bytes`.
+pub(super) fn joined_reads_within(
+    reads: &[Range<usize>],
+    gap: usize,
+    max_ranges: usize,
+    max_bytes: usize,
+) -> Option<Vec<Range<usize>>> {
+    let span = match (reads.first(), reads.last()) {
+        (Some(first), Some(last)) => last.end - first.start,
+        _ => 0,
+    };
+    let mut gap = gap.max(1);
+    let joined = loop {
+        if let Some(joined) = joined_reads(reads, gap, max_ranges) {
+            break joined;
+        }
+        // At a gap as long as the reads span they all join one, so only
+        // `max_ranges` of zero gets here.
+        if gap >= span {
+            return None;
+        }
+        gap = gap.saturating_mul(2);
+    };
+    (joined.iter().map(Range::len).sum::<usize>() <= max_bytes).then_some(joined)
+}
+
+/// The bucket of each of `docs` (sorted, distinct) from `fetched`, the
+/// bytes of `ranges` of the array at `buckets`, which cover them in order.
+/// A document no range covers is malformed.
+pub(super) fn buckets_in(
+    buckets: &Range<usize>,
+    docs: &[u32],
+    ranges: &[Range<usize>],
+    fetched: &[Bytes],
+) -> Result<Vec<(u32, u8)>, FtsError> {
+    let mut pairs = Vec::with_capacity(docs.len());
+    let mut r = 0;
+    for &doc in docs {
+        let at = buckets.start + doc as usize;
+        while r < ranges.len() && at >= ranges[r].end {
+            r += 1;
+        }
+        match ranges.get(r) {
+            Some(range) if at >= range.start => {
+                pairs.push((doc, fetched[r][at - range.start]));
+            }
+            _ => {
+                return Err(FtsError::Read(ReadError::Malformed(format!(
+                    "doc {doc} outside the buckets read"
+                ))));
+            }
+        }
+    }
+    Ok(pairs)
 }
 
 impl FtsReader {
@@ -2176,16 +2245,17 @@ impl FtsReader {
         docs: &[u32],
         max_ranges: usize,
     ) -> Result<Option<Vec<(u32, u8)>>, FtsError> {
-        let Some(ranges) = bucket_reads(col, &buckets, docs, FEW_NORMS_GAP_BYTES, max_ranges)?
-        else {
+        let reads = doc_bucket_reads(col, &buckets, docs)?;
+        let Some(ranges) = joined_reads(&reads, FEW_NORMS_GAP_BYTES, max_ranges) else {
             return Ok(None);
         };
-        self.fetch_buckets(&buckets, docs, &ranges).await.map(Some)
+        let fetched = self.fetch_bucket_ranges(&ranges).await?;
+        buckets_in(&buckets, docs, &ranges, &fetched).map(Some)
     }
 
-    /// [`Self::read_buckets`] joining reads further apart, the gap doubling
-    /// from a page, until `docs` take at most `max_ranges` reads; `None` when
-    /// those reads then span more than `max_bytes`.
+    /// [`Self::read_buckets`] joining reads further apart (see
+    /// [`joined_reads_within`]); `None` when they would take more than
+    /// `max_ranges` reads or span more than `max_bytes`.
     pub(super) async fn read_buckets_within(
         &self,
         col: &ColumnMeta,
@@ -2194,50 +2264,26 @@ impl FtsReader {
         max_ranges: usize,
         max_bytes: usize,
     ) -> Result<Option<Vec<(u32, u8)>>, FtsError> {
-        let mut gap = FEW_NORMS_GAP_BYTES;
-        let ranges = loop {
-            if let Some(ranges) = bucket_reads(col, &buckets, docs, gap, max_ranges)? {
-                break ranges;
-            }
-            // At a gap as long as the array every document joins one read, so
-            // only `max_ranges` of zero gets here.
-            if gap >= buckets.len() {
-                return Ok(None);
-            }
-            gap = gap.saturating_mul(2);
-        };
-        if ranges.iter().map(Range::len).sum::<usize>() > max_bytes {
+        let reads = doc_bucket_reads(col, &buckets, docs)?;
+        let Some(ranges) = joined_reads_within(&reads, FEW_NORMS_GAP_BYTES, max_ranges, max_bytes)
+        else {
             return Ok(None);
-        }
-        self.fetch_buckets(&buckets, docs, &ranges).await.map(Some)
+        };
+        let fetched = self.fetch_bucket_ranges(&ranges).await?;
+        buckets_in(&buckets, docs, &ranges, &fetched).map(Some)
     }
 
-    /// The bucket of each of `docs` (sorted, distinct), from `ranges` of the
-    /// array at `buckets`, which cover them in order.
-    async fn fetch_buckets(
+    /// `ranges` of the blob's bucket arrays, each its own request.
+    pub(super) async fn fetch_bucket_ranges(
         &self,
-        buckets: &Range<usize>,
-        docs: &[u32],
         ranges: &[Range<usize>],
-    ) -> Result<Vec<(u32, u8)>, FtsError> {
-        let fetched = futures::future::try_join_all(
-            ranges.iter().map(|r| self.source.range_async(r.clone())),
-        )
-        .await
-        .map_err(|e| FtsError::RangeFetch {
-            what: LENGTH_ARRAY,
-            source: e,
-        })?;
-        let mut pairs = Vec::with_capacity(docs.len());
-        let mut r = 0;
-        for &doc in docs {
-            let at = buckets.start + doc as usize;
-            while at >= ranges[r].end {
-                r += 1;
-            }
-            pairs.push((doc, fetched[r][at - ranges[r].start]));
-        }
-        Ok(pairs)
+    ) -> Result<Vec<Bytes>, FtsError> {
+        try_join_all(ranges.iter().map(|r| self.source.range_async(r.clone())))
+            .await
+            .map_err(|e| FtsError::RangeFetch {
+                what: LENGTH_ARRAY,
+                source: e,
+            })
     }
 
     /// Norms over this column's buckets in which each of `pairs` (`(doc,
