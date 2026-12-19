@@ -4600,6 +4600,60 @@ mod tests {
         );
     }
 
+    /// Run a delete's tombstone phase against a superfile whose manifest
+    /// entry is stamped or not, and count the create-only PUTs it makes.
+    async fn tombstone_phase_create_only_puts(stamped: bool) -> usize {
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let faults = FaultStorage::wrap(local);
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let (st, ws, sf, first, _last) =
+            published_superfile_fixture_on(Arc::clone(&storage), &["a", "b"], 9_000).await;
+        if stamped {
+            let sidecar = TombstonesSidecar {
+                seal: None,
+                bitmap: RoaringBitmap::new(),
+            };
+            ws.put_tombstones(sf, None, &sidecar)
+                .await
+                .expect("seed sidecar");
+            stamp_tombstone_seqs(st.inner(), &[sf])
+                .await
+                .expect("stamp");
+        }
+        let stamped_now = st
+            .inner()
+            .manifest
+            .load()
+            .get_tombstone_seqs()
+            .is_some_and(|seqs| seqs.contains_key(&sf));
+        assert_eq!(stamped_now, stamped, "fixture stamp state");
+
+        let (wal, etag) = create_delete_wal(&ws, 201, &[first]).await;
+        let before = faults.create_only_puts();
+        run_tombstone_phase(&st, &ws, &wal, &etag)
+            .await
+            .expect("finish");
+        faults.create_only_puts() - before
+    }
+
+    /// The caller-side stamp check: a stamped superfile's existing sidecar
+    /// is updated by etag, and only an unstamped one starts create-only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tombstone_phase_creates_sidecars_only_for_unstamped_superfiles() {
+        assert_eq!(
+            tombstone_phase_create_only_puts(false).await,
+            1,
+            "an unstamped superfile's first sidecar PUT is create-only"
+        );
+        assert_eq!(
+            tombstone_phase_create_only_puts(true).await,
+            0,
+            "a stamped superfile's sidecar PUT carries the etag it read"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tombstone_phase_marks_single_resolved_target_as_tombstoned() {
         let (_dir, st, ws, sf_id, id_min, _id_max) =
