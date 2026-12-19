@@ -47,9 +47,9 @@ impl Positions {
 
 /// Where each name in `wanted` sits in `have`, `None` where `have` lacks it: the first of a name,
 /// as [`arrow_schema::Schema::index_of`] finds it. A batch mostly carries a table's columns in the
-/// table's own order, which costs one compare per column and holds nothing. Otherwise the wanted
-/// names are indexed and `have` is walked once, so a query asking for three columns of a wide
-/// table holds three entries, not one per column of the table.
+/// table's own order, which costs one compare per column and holds nothing. Otherwise the names of
+/// the shorter list are indexed, so a query asking for three columns of a wide table, or a sparse
+/// append of three columns into one, indexes three names, not one per column of the table.
 ///
 /// When `have` is `wanted` exactly, name `i` is at `i` even if a name repeats, where a scan would
 /// find the first: callers pass schemas, which never name a column twice.
@@ -62,34 +62,30 @@ pub(crate) fn positions_by_name<'a, 'b>(
     }
     // Positions are kept as u32: no schema reaches 4 billion columns.
     debug_assert!(u32::try_from(have.len()).is_ok());
-    let mut slot: FxHashMap<&str, usize> = FxHashMap::default();
-    slot.reserve(wanted.len());
-    for (i, name) in wanted.clone().enumerate() {
-        slot.entry(name).or_insert(i);
-    }
-    let mut at_of = vec![None; wanted.len()];
-    let mut missing = slot.len();
-    for (j, name) in (0u32..).zip(have) {
-        if missing == 0 {
-            break;
+    // Per indexed name, where `have` first holds it.
+    let mut at: FxHashMap<&str, Option<u32>> = FxHashMap::default();
+    if have.len() < wanted.len() {
+        at.reserve(have.len());
+        for (j, name) in (0u32..).zip(have) {
+            at.entry(name).or_insert(Some(j));
         }
-        if let Some(&i) = slot.get(name)
-            && at_of[i].is_none()
-        {
-            at_of[i] = Some(j);
-            missing -= 1;
-        }
-    }
-    // A name wanted twice is where its first mention found it.
-    if slot.len() < at_of.len() {
-        for (i, name) in wanted.enumerate() {
-            let first = slot[name];
-            if first != i {
-                at_of[i] = at_of[first];
+    } else {
+        at.reserve(wanted.len());
+        at.extend(wanted.clone().map(|name| (name, None)));
+        let mut missing = at.len();
+        for (j, name) in (0u32..).zip(have) {
+            if missing == 0 {
+                break;
+            }
+            if let Some(slot) = at.get_mut(name)
+                && slot.is_none()
+            {
+                *slot = Some(j);
+                missing -= 1;
             }
         }
     }
-    Positions::Mapped(at_of)
+    Positions::Mapped(wanted.map(|name| at.get(name).copied().flatten()).collect())
 }
 
 #[cfg(test)]
@@ -97,12 +93,12 @@ mod tests {
     use super::*;
 
     /// Every shape one list of names takes against another (in order, reordered, some missing,
-    /// some extra, a name twice on either side, a few of many, none): each name is found where a
-    /// scan finds it first.
+    /// some extra, a name twice on either side, a few of many, many of a few, none): each name is
+    /// found where a scan finds it first.
     #[test]
     fn positions_by_name_finds_each_name_where_a_scan_finds_it_first() {
         let table = ["a", "b", "c", "d"];
-        let cases: [(&[&str], Vec<&str>); 9] = [
+        let cases: [(&[&str], Vec<&str>); 12] = [
             (&table, vec!["a", "b", "c", "d"]),
             (&table, vec!["d", "c", "b", "a"]),
             (&table, vec!["b", "d"]),
@@ -112,6 +108,10 @@ mod tests {
             (&["c", "a", "c"], vec!["a", "b", "c", "d"]),
             (&["d", "x"], vec!["a", "b", "c", "d"]),
             (&[], vec!["a", "b"]),
+            // `have` the shorter, a name twice on each side.
+            (&["b", "x", "a", "b", "d", "a"], vec!["d", "a", "d", "b"]),
+            (&["c", "a", "c", "d", "e"], vec!["c", "c", "a"]),
+            (&["a"], vec![]),
         ];
         for (wanted, have) in cases {
             let scan: Vec<Option<usize>> = wanted

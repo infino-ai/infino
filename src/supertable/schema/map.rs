@@ -144,7 +144,9 @@ impl FileSchemaMap {
     }
 
     /// Where the table column named `name` is in the file; `None` for a
-    /// name the table does not have.
+    /// name the table does not have. Scans the columns: for the stored
+    /// columns of many names, [`Self::stored_columns`] matches them all in
+    /// one pass.
     pub fn resolve(&self, name: &str) -> Option<&Resolution> {
         self.columns.iter().find(|r| r.name == name)
     }
