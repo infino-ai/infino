@@ -133,7 +133,7 @@ use crate::{
                 Bm25SearchOptions, CANDIDATE_MAX_CELLS, CANDIDATE_MAX_POSTINGS, CandidateNorms,
                 ClauseLists, ColumnLengthStats, ColumnNorms, FEW_NORMS_MAX_DOCS, FetchedTermMemo,
                 GlobalTermIdf, LiveFloor, OR_WINDOW_MIN_TERMS, OrCursorSet, POOL_MIN_POSTING_MASS,
-                PreparedClauses, QueryDict, QueryIdf, ScoringView,
+                PreparedClauses, QueryDict, QueryIdf, ScoringView, TermsJoin,
             },
             tokenize::{KEYWORD_TOKENIZER, Phrase},
         },
@@ -2718,6 +2718,8 @@ impl SupertableReader {
         // later slice's candidates are among them. An un-ranged unit builds
         // its own and drops them once scored.
         let candidate_cells = SharedCandidateNorms::default();
+        // And the norms a query of a few terms reads by block, likewise.
+        let block_cells = SharedCandidateNorms::default();
         // Ranged kernels are multi-millisecond SYNC scans; run them as a
         // rayon wave on the reader pool, bridged with a oneshot, per the
         // concurrency contract. Inline on tokio workers they block the
@@ -2784,6 +2786,7 @@ impl SupertableReader {
             let shared = Arc::clone(&shared);
             let cursor_sets = Arc::clone(&cursor_sets);
             let candidate_cells = Arc::clone(&candidate_cells);
+            let block_cells = Arc::clone(&block_cells);
             let reader_pool = Arc::clone(&reader_pool);
             let tombstones = tombstones.clone();
             let deny_by_superfile = Arc::clone(&deny_by_superfile);
@@ -2904,7 +2907,7 @@ impl SupertableReader {
                     r.fts().is_some_and(|fts| {
                         fts.may_score_by_block(
                             &column_arc,
-                            term,
+                            &[term.as_str()],
                             &global_idf,
                             &scoring,
                             k,
@@ -2914,6 +2917,58 @@ impl SupertableReader {
                         )
                     })
                 });
+                // A query of a few distinct bare terms, every one required or any one, with
+                // nothing negated and no phrase, reads the buckets of only the spans of doc ids
+                // that can reach the floor (see `terms_block_norms`) once its postings are in,
+                // where a lone term would: the same floor, the same reasons to step aside.
+                let terms_join = match (must_arc.len(), should_arc.len()) {
+                    (0, 2..) => Some(TermsJoin::Any),
+                    (2.., 0) => Some(TermsJoin::All),
+                    _ => None,
+                };
+                let terms_by_block: Option<(Vec<&str>, TermsJoin, u64)> = terms_join
+                    .filter(|_| {
+                        neg_arc.is_empty()
+                            && must_ph_arc.is_empty()
+                            && should_ph_arc.is_empty()
+                            && neg_ph_arc.is_empty()
+                            && bare_counts.iter().all(|&(_, count)| count == 1)
+                            && !candidate_cheap
+                            && !exact_count
+                            && score_tolerance <= 0.0
+                            && allow.is_none()
+                            && check.is_none()
+                    })
+                    .zip(deleted)
+                    .map(|(join, deleted)| {
+                        let terms = must_arc.iter().chain(should_arc.iter());
+                        (terms.map(String::as_str).collect::<Vec<_>>(), join, deleted)
+                    })
+                    .filter(|(terms, join, deleted)| {
+                        // The most matches the index's counts allow: the rarest term's
+                        // documents when every term is required, all of them when any is.
+                        let matches = index_locations.held(suid).and_then(|held| {
+                            let dfs = terms.iter().map(|term| held.df(term));
+                            match join {
+                                TermsJoin::All => {
+                                    dfs.collect::<Option<Vec<u64>>>()?.into_iter().min()
+                                }
+                                TermsJoin::Any => dfs.sum(),
+                            }
+                        });
+                        r.fts().is_some_and(|fts| {
+                            fts.may_score_by_block(
+                                &column_arc,
+                                terms,
+                                &global_idf,
+                                &scoring,
+                                k,
+                                *deleted,
+                                matches,
+                                shared.floor(),
+                            )
+                        })
+                    });
                 // This superfile's open-wave fetches (global stats): the
                 // cursor builds below serve the scored terms from the memo
                 // instead of re-reading what the df wave already fetched.
@@ -2980,6 +3035,7 @@ impl SupertableReader {
                         if !few_postings
                             && !candidate_cheap
                             && block_terms.is_none()
+                            && terms_by_block.is_none()
                             && let Some(fts) = r.fts()
                             && let Err(error) = fts.prewarm_scoring(&column_arc).await
                         {
@@ -3076,6 +3132,42 @@ impl SupertableReader {
                             None
                         })
                         .map(Arc::new)
+                    }
+                    (_, candidates, ..) => candidates,
+                };
+                // A query of a few terms scored by block builds its norms now that its
+                // postings are in. Its slices share them, as they share candidate norms.
+                let candidates = match (r.fts(), candidates, &terms_by_block, memo.as_deref()) {
+                    (Some(fts), None, Some((terms, join, deleted)), Some(memo))
+                        if r.parquet_bytes().is_none() =>
+                    {
+                        let build = || async {
+                            fts.terms_block_norms(
+                                &column_arc,
+                                terms,
+                                *join,
+                                &global_idf,
+                                &scoring,
+                                k,
+                                *deleted,
+                                shared.floor(),
+                                memo,
+                                Some(&reader_pool),
+                            )
+                            .await
+                            .unwrap_or_else(|error| {
+                                debug!(%error, "block norms unreadable; scoring reads the column's");
+                                None
+                            })
+                            .map(Arc::new)
+                        };
+                        match range.is_some() {
+                            true => cell_for(&block_cells, suid)
+                                .get_or_init(build)
+                                .await
+                                .clone(),
+                            false => build().await,
+                        }
                     }
                     (_, candidates, ..) => candidates,
                 };

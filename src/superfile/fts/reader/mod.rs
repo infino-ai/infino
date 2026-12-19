@@ -33,6 +33,7 @@ pub(crate) mod work_counts;
 
 pub use core::*;
 
+pub(crate) use block_norms::TermsJoin;
 #[cfg(test)]
 pub(crate) use count::TermIndexFact;
 #[cfg(any(test, feature = "test-helpers"))]

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
-//! Norms, and postings, for one bare common term read only for the blocks
-//! whose documents can reach the floor, instead of the column's whole
-//! length array and the term's whole posting list.
+//! Norms, and postings, for one bare common term (norms alone for a few)
+//! read only for the blocks whose documents can reach the floor, instead
+//! of the column's whole length array and the term's whole posting list.
 //!
 //! A common term over a large superfile has far fewer postings than the
 //! file has documents, and a ranked search scores only the blocks whose
@@ -13,6 +13,12 @@
 //! known from its header alone. A file with no floor yet takes one of its
 //! own: the k-th best exact score among its highest-bound blocks, which are
 //! documents of the table and so a lower bound on the table's k-th best.
+//!
+//! A query of a few bare terms, every one required or any one, reads its
+//! norms the same way: the doc ids split at every block boundary of every
+//! term are each bounded by the sum of the blocks over them, and each
+//! match in a span that reaches the floor by its score at the shortest
+//! length its frequencies allow.
 //!
 //! Its own `impl FtsReader` block, split from the reader `core`.
 
@@ -27,8 +33,8 @@ use super::{
     ColumnMeta,
     bounds::BoundDecoder,
     core::{
-        CANDIDATE_MAX_RANGES, FEW_NORMS_GAP_BYTES, FtsReader, GlobalTermIdf, ScoringView,
-        buckets_in, joined_reads_within,
+        CANDIDATE_BOUND_SLACK, CANDIDATE_MAX_RANGES, FEW_NORMS_GAP_BYTES, FtsReader, GlobalTermIdf,
+        ScoringView, buckets_in, joined_reads_within, shortest_norm,
     },
     cursor::TermMeta,
     metadata::{ColumnNorms, StoredNorms, build_lut},
@@ -73,6 +79,11 @@ const BLOCK_POSTINGS_WHOLE_MAX_BYTES: usize = if cfg!(test) {
 } else {
     PROBE_WHOLE_TERM_MAX_BYTES
 };
+
+/// Most terms a ranked query may have for its norms to be read by block:
+/// each span of doc ids is bounded by one block of every term, and more
+/// terms split the ids into more, shorter spans for less pruning.
+pub(crate) const BLOCK_TERMS_MAX: usize = 4;
 
 /// The work label of the CPU steps on the reader pool.
 const BLOCK_NORMS_TASK: &str = "block norms";
@@ -192,18 +203,267 @@ fn kth_score(
     want: usize,
 ) -> Option<f32> {
     let lut = build_lut(inputs.avgdl, inputs.params);
-    let mut scores: Vec<f32> = docs
+    let scores: Vec<f32> = docs
         .iter()
         .zip(buckets)
         .map(|(&(_, tf), &(_, bucket))| {
             bm25::score_with_dl_norm_k1(inputs.idf_weight, tf, lut[usize::from(bucket)])
         })
         .collect();
+    kth_best(scores, want)
+}
+
+/// The `want`-th best of `scores`; `None` when there are fewer.
+fn kth_best(mut scores: Vec<f32>, want: usize) -> Option<f32> {
     if want == 0 || scores.len() < want {
         return None;
     }
     let (_, &mut kth, _) = scores.select_nth_unstable_by(want - 1, |a, b| b.total_cmp(a));
     Some(kth)
+}
+
+/// How the terms of a query scored by block combine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TermsJoin {
+    /// A match holds every term: an AND of required terms.
+    All,
+    /// A match holds any term: an OR of optional ones.
+    Any,
+}
+
+/// One long-form term of a query of several scored by block: its whole
+/// postings, its weight and its blocks bounded at the query's scoring.
+struct HeldTerm {
+    bytes: Bytes,
+    meta: TermMeta,
+    /// The term's table idf, which its scores are weighted with.
+    weight: f32,
+    /// Each block's upper bound, as the walk decodes it.
+    bounds: Vec<f32>,
+    /// The doc id each block's documents start at, the first's at zero,
+    /// and one past the last block's last document: block `i` holds
+    /// documents of `edges[i]..edges[i + 1]` only.
+    edges: Vec<u32>,
+}
+
+impl HeldTerm {
+    /// The term `meta` describes in `bytes`, bounded with `decoder`.
+    fn new(bytes: Bytes, meta: TermMeta, weight: f32, decoder: &BoundDecoder) -> Self {
+        let mut bounds = Vec::with_capacity(meta.num_blocks);
+        let mut edges = Vec::with_capacity(meta.num_blocks + 1);
+        edges.push(0);
+        for i in 0..meta.num_blocks {
+            let (last, slot) = meta.skip_entry(&bytes, i);
+            bounds.push(decoder.bound(slot));
+            edges.push(last.saturating_add(1));
+        }
+        Self {
+            bytes,
+            meta,
+            weight,
+            bounds,
+            edges,
+        }
+    }
+}
+
+/// A run of doc ids no block boundary of any term falls inside, so each
+/// term has at most one block over it, and the sum of those blocks' bounds
+/// bounds the score of every document in it.
+struct Span {
+    docs: Range<u32>,
+    /// The block of each term over the span, in the query's term order.
+    blocks: [Option<usize>; BLOCK_TERMS_MAX],
+    /// The sum of those blocks' bounds.
+    bound: f32,
+}
+
+/// A document of a span that is a match, and its frequency in each term,
+/// zero where it is absent.
+type SpanMatch = (u32, [u32; BLOCK_TERMS_MAX]);
+
+/// The spans of `terms` (at most [`BLOCK_TERMS_MAX`]) that can hold a
+/// match under `join`, ascending: the doc ids split at every block
+/// boundary of every term. Under [`TermsJoin::All`] a span some term has no
+/// block over holds no match and is left out.
+fn spans(terms: &[HeldTerm], join: TermsJoin) -> Vec<Span> {
+    let mut cuts: Vec<u32> = terms.iter().flat_map(|t| t.edges.iter().copied()).collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut at = [0usize; BLOCK_TERMS_MAX];
+    let mut out = Vec::with_capacity(cuts.len());
+    for pair in cuts.windows(2) {
+        let docs = pair[0]..pair[1];
+        let mut blocks = [None; BLOCK_TERMS_MAX];
+        let mut bound = 0.0f32;
+        for (t, term) in terms.iter().enumerate() {
+            while at[t] < term.bounds.len() && term.edges[at[t] + 1] <= docs.start {
+                at[t] += 1;
+            }
+            if at[t] < term.bounds.len() {
+                blocks[t] = Some(at[t]);
+                bound += term.bounds[at[t]];
+            }
+        }
+        let held = blocks.iter().filter(|b| b.is_some()).count();
+        let can_match = match join {
+            TermsJoin::All => held == terms.len(),
+            TermsJoin::Any => held > 0,
+        };
+        if can_match {
+            out.push(Span {
+                docs,
+                blocks,
+                bound,
+            });
+        }
+    }
+    out
+}
+
+/// The matches under `join` among the documents of `span` of `terms`,
+/// ascending by doc, decoded from the blocks over it.
+fn span_matches(
+    terms: &[HeldTerm],
+    span: &Span,
+    join: TermsJoin,
+    wide_blocks: bool,
+) -> Vec<SpanMatch> {
+    let mut postings: Vec<(u32, usize, u32)> = Vec::new();
+    for (t, term) in terms.iter().enumerate() {
+        let Some(i) = span.blocks[t] else {
+            continue;
+        };
+        let docs = decode_blocks(&term.bytes, &term.meta, wide_blocks, &[i]);
+        postings.extend(
+            docs.into_iter()
+                .filter(|(doc, _)| span.docs.contains(doc))
+                .map(|(doc, tf)| (doc, t, tf)),
+        );
+    }
+    postings.sort_unstable();
+    let mut out: Vec<SpanMatch> = Vec::new();
+    let mut held: Vec<usize> = Vec::new();
+    for (doc, t, tf) in postings {
+        match out.last_mut() {
+            Some((last, tfs)) if *last == doc => {
+                tfs[t] = tf;
+                *held.last_mut().expect("one count per match") += 1;
+            }
+            _ => {
+                let mut tfs = [0; BLOCK_TERMS_MAX];
+                tfs[t] = tf;
+                out.push((doc, tfs));
+                held.push(1);
+            }
+        }
+    }
+    match join {
+        TermsJoin::All => out
+            .into_iter()
+            .zip(held)
+            .filter(|&(_, held)| held == terms.len())
+            .map(|(m, _)| m)
+            .collect(),
+        TermsJoin::Any => out,
+    }
+}
+
+/// The spans of a query of several terms and the matches of its highest
+/// bound ones, chosen to seed a floor.
+struct SpanPlan {
+    spans: Vec<Span>,
+    /// Whether each span is a seed.
+    seeded: Vec<bool>,
+    /// The seeds' matches, ascending by doc.
+    seeds: Vec<SpanMatch>,
+}
+
+impl SpanPlan {
+    /// The spans of `terms` under `join` and, when they hold at least
+    /// `want` matches, the highest-bound ones until they hold `want` and
+    /// number at least what the single-term walk seeds a top `k` with.
+    fn new(terms: &[HeldTerm], join: TermsJoin, wide_blocks: bool, k: usize, want: usize) -> Self {
+        let spans = spans(terms, join);
+        let mut order: Vec<usize> = (0..spans.len()).collect();
+        order.sort_unstable_by(|&a, &b| spans[b].bound.total_cmp(&spans[a].bound));
+        let min_spans = seed_blocks_for(k);
+        let mut seeded = vec![false; spans.len()];
+        let mut seeds = Vec::new();
+        for (taken, i) in order.into_iter().enumerate() {
+            if seeds.len() >= want && taken >= min_spans {
+                break;
+            }
+            seeds.extend(span_matches(terms, &spans[i], join, wide_blocks));
+            seeded[i] = true;
+        }
+        if seeds.len() < want {
+            seeded.fill(false);
+            seeds.clear();
+        }
+        seeds.sort_unstable_by_key(|&(doc, _)| doc);
+        Self {
+            spans,
+            seeded,
+            seeds,
+        }
+    }
+
+    /// The matches of every span other than the seeds whose bound reaches
+    /// `floor`, and whose own score, bounded at the shortest length its
+    /// frequencies allow (norms from `lut`), reaches it too, ascending by
+    /// doc. Each bound is widened by [`CANDIDATE_BOUND_SLACK`]: the kernel
+    /// adds a document's terms in its own order, which may round a step
+    /// above either sum. A bound equal to the floor is kept, as a document
+    /// tied with it must be scored at its own length.
+    fn reaching(
+        &self,
+        terms: &[HeldTerm],
+        join: TermsJoin,
+        wide_blocks: bool,
+        lut: &[f32; 256],
+        floor: f32,
+    ) -> Vec<u32> {
+        let reaches = |bound: f32| bound * CANDIDATE_BOUND_SLACK >= floor;
+        self.spans
+            .iter()
+            .zip(&self.seeded)
+            .filter(|&(span, &seeded)| !seeded && reaches(span.bound))
+            .flat_map(|(span, _)| span_matches(terms, span, join, wide_blocks))
+            .filter(|(_, tfs)| {
+                let norm = shortest_norm(&tfs[..terms.len()], lut);
+                reaches(match_score(tfs, terms, norm))
+            })
+            .map(|(doc, _)| doc)
+            .collect()
+    }
+}
+
+/// The exact score of each of `matches` at `buckets`, their buckets in the
+/// same order, over `terms` weighted as the kernel weights them.
+fn match_scores(
+    matches: &[SpanMatch],
+    buckets: &[(u32, u8)],
+    terms: &[HeldTerm],
+    inputs: &BlockInputs<'_>,
+) -> Vec<f32> {
+    let lut = build_lut(inputs.avgdl, inputs.params);
+    matches
+        .iter()
+        .zip(buckets)
+        .map(|((_, tfs), &(_, bucket))| match_score(tfs, terms, lut[usize::from(bucket)]))
+        .collect()
+}
+
+/// The score of a match of frequencies `tfs` in `terms` at length norm
+/// `norm`, each term weighted as the kernel weights it.
+fn match_score(tfs: &[u32; BLOCK_TERMS_MAX], terms: &[HeldTerm], norm: f32) -> f32 {
+    terms
+        .iter()
+        .zip(tfs)
+        .filter(|&(_, &tf)| tf > 0)
+        .map(|(term, &tf)| bm25::score_with_dl_norm_k1(term.weight, tf, norm))
+        .sum()
 }
 
 /// A long-form term being read in part: a buffer as long as the term,
@@ -313,30 +573,37 @@ impl FtsReader {
         }))
     }
 
-    /// Whether the one bare `term` of `column` (`k` hits) may be scored by
-    /// block (see [`Self::block_norms`]) as far as can be told before its
-    /// postings are read: the column and the query allow it, and a term of
-    /// `df` postings here (as an index records them, when known) under the
-    /// `k + deleted` hits the file must rank has a finite `floor` to prune
-    /// by. Where this is false, block norms would step aside once the
-    /// postings are in, and the whole array may as well be read beside them.
+    /// Whether the bare `terms` of `column` (`k` hits) may be scored by
+    /// block (see [`Self::block_norms`] for one, [`Self::terms_block_norms`]
+    /// for several) as far as can be told before their postings are read:
+    /// the column and the query allow it for every term, there are at most
+    /// [`BLOCK_TERMS_MAX`], and a query of at most `matches` matches here
+    /// (as an index records the terms, when known) under the `k + deleted`
+    /// hits the file must rank has a finite `floor` to prune by. Where this
+    /// is false, block norms would step aside once the postings are in, and
+    /// the whole array may as well be read beside them.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn may_score_by_block(
         &self,
         column: &str,
-        term: &str,
+        terms: &[&str],
         idf: &GlobalTermIdf,
         scoring: &ScoringView<'_>,
         k: usize,
         deleted: u64,
-        df: Option<u64>,
+        matches: Option<u64>,
         floor: f32,
     ) -> bool {
         let Some(want) = wanted(k, deleted) else {
             return false;
         };
-        let too_few = df.is_some_and(|df| df < want as u64 && !floor.is_finite());
-        !too_few && matches!(self.block_inputs(column, term, idf, scoring), Ok(Some(_)))
+        let too_few = matches.is_some_and(|m| m < want as u64 && !floor.is_finite());
+        !too_few
+            && !terms.is_empty()
+            && terms.len() <= BLOCK_TERMS_MAX
+            && terms
+                .iter()
+                .all(|term| matches!(self.block_inputs(column, term, idf, scoring), Ok(Some(_))))
     }
 
     /// Norms for one query of the one bare `term` in `column` (`k` hits)
@@ -433,6 +700,134 @@ impl FtsReader {
                 .into_iter()
                 .map(|(doc, _)| doc)
                 .collect::<Vec<u32>>()
+        })
+        .await
+        .map_err(|_| FtsError::TaskDropped(BLOCK_NORMS_TASK))?;
+        let Some(rest_pairs) = self
+            .read_buckets_within(
+                col,
+                inputs.buckets.clone(),
+                &rest,
+                CANDIDATE_MAX_RANGES,
+                inputs.max_bucket_bytes(),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(self.longest_but(col, inputs.stored, seed_pairs.into_iter().chain(rest_pairs)))
+    }
+
+    /// [`Self::block_norms`] for a query of several distinct bare `terms`
+    /// of `column` (`k` hits), every one required or any one, as `join`
+    /// says, with nothing negated and no phrase.
+    ///
+    /// The doc ids are split at every block boundary of every term, so
+    /// each span lies under at most one block of each term, and the sum of
+    /// those blocks' bounds bounds every document of the span: a document's
+    /// score is the sum of its terms' scores, each under its block's bound.
+    /// Under [`TermsJoin::All`] a span some term has no block over holds no
+    /// match. With at least `k + deleted` matches here, the matches of the
+    /// highest-bound spans are scored exactly as the kernel scores them,
+    /// and their `k + deleted`-th best score is a floor, as for one term;
+    /// the floor is the larger of that and `floor`. Every other span whose
+    /// bound reaches it has the buckets read of its matches whose score at
+    /// the shortest length their frequencies allow reaches it too. Any
+    /// other document scores below the floor at its own length and lower
+    /// still at the longest, so it is in no answer either way.
+    ///
+    /// `None` wherever [`Self::block_norms`] would be for any term, for one
+    /// term, a repeated one or more than [`BLOCK_TERMS_MAX`], for a term
+    /// short-form or unread in `prefetched`, and for a required term absent
+    /// here: the caller then scores with the column's own norms. The
+    /// postings are read whole, as the kernel's cursors read them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn terms_block_norms(
+        &self,
+        column: &str,
+        terms: &[&str],
+        join: TermsJoin,
+        idf: &GlobalTermIdf,
+        scoring: &ScoringView<'_>,
+        k: usize,
+        deleted: u64,
+        floor: f32,
+        prefetched: &FetchedTermMemo,
+        pool: Option<&ThreadPool>,
+    ) -> Result<Option<ColumnNorms>, FtsError> {
+        let repeated = (1..terms.len()).any(|i| terms[..i].contains(&terms[i]));
+        if terms.len() < 2 || terms.len() > BLOCK_TERMS_MAX || repeated {
+            return Ok(None);
+        }
+        let Some(want) = wanted(k, deleted) else {
+            return Ok(None);
+        };
+        let mut held = Vec::with_capacity(terms.len());
+        let mut column_inputs = None;
+        for &term in terms {
+            let Some(inputs) = self.block_inputs(column, term, idf, scoring)? else {
+                return Ok(None);
+            };
+            match prefetched.lookup(term) {
+                Some(Some(FetchedTermSlot::Pfor {
+                    bytes,
+                    short: false,
+                    ..
+                })) => {
+                    let meta = TermMeta::parse(&bytes, 0, inputs.col.positions)?;
+                    let decoder = inputs.decoder(meta.df);
+                    held.push((bytes, meta, inputs.idf_weight, decoder));
+                }
+                Some(None) if join == TermsJoin::Any => {}
+                _ => return Ok(None),
+            }
+            column_inputs = Some(inputs);
+        }
+        let Some(inputs) = column_inputs.filter(|_| !held.is_empty()) else {
+            return Ok(None);
+        };
+        let col = inputs.col;
+        let wide_blocks = self.wide_blocks();
+        let (plan, held) = run_on_pool_unless_blocking(pool, BLOCK_NORMS_TASK, move || {
+            let held: Vec<HeldTerm> = held
+                .into_iter()
+                .map(|(bytes, meta, weight, decoder)| HeldTerm::new(bytes, meta, weight, &decoder))
+                .collect();
+            let plan = SpanPlan::new(&held, join, wide_blocks, k, want);
+            (plan, held)
+        })
+        .await
+        .map_err(|_| FtsError::TaskDropped(BLOCK_NORMS_TASK))?;
+
+        let mut floor = floor;
+        let mut seed_pairs = Vec::new();
+        if !plan.seeds.is_empty() {
+            let docs: Vec<u32> = plan.seeds.iter().map(|&(doc, _)| doc).collect();
+            let Some(pairs) = self
+                .read_buckets_within(
+                    col,
+                    inputs.buckets.clone(),
+                    &docs,
+                    CANDIDATE_MAX_RANGES,
+                    inputs.max_bucket_bytes(),
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            let scores = match_scores(&plan.seeds, &pairs, &held, &inputs);
+            let Some(kth) = kth_best(scores, want) else {
+                return Ok(None);
+            };
+            floor = floor.max(kth);
+            seed_pairs = pairs;
+        }
+        if !floor.is_finite() {
+            return Ok(None);
+        }
+        let lut = build_lut(inputs.avgdl, inputs.params);
+        let rest = run_on_pool_unless_blocking(pool, BLOCK_NORMS_TASK, move || {
+            plan.reaching(&held, join, wide_blocks, &lut, floor)
         })
         .await
         .map_err(|_| FtsError::TaskDropped(BLOCK_NORMS_TASK))?;
@@ -744,6 +1139,9 @@ mod tests {
     /// What reading `often` by block may read of its postings, as a
     /// divisor of their length: far less than the whole.
     const POSTINGS_READ_AT_MOST_SHARE: u64 = 4;
+    /// The queries of several terms scored by block: two common terms, and
+    /// those with the rarer `mid`, which few documents hold all of.
+    const TERM_QUERIES: [&[&str]; 2] = [&["common", "often"], &["common", "often", "mid"]];
 
     /// A positionless `body` corpus in which `common` is in every
     /// document, at tf 1 in a long document except in clusters of short
@@ -880,9 +1278,29 @@ mod tests {
         allow: Option<&RoaringBitmap>,
         prefetched: Option<&FetchedTermMemo>,
     ) -> Vec<(FtsDocId, f32)> {
-        let terms = [term];
+        ranked_terms(r, &[term], TermsJoin::Any, idf, k, floor, allow, prefetched).await
+    }
+
+    /// The top `k` of `terms` joined by `join` on `r` at `floor` among
+    /// `allow`, their postings from `prefetched` where given.
+    #[allow(clippy::too_many_arguments)]
+    async fn ranked_terms(
+        r: &FtsReader,
+        terms: &[&str],
+        join: TermsJoin,
+        idf: &GlobalTermIdf,
+        k: usize,
+        floor: f32,
+        allow: Option<&RoaringBitmap>,
+        prefetched: Option<&FetchedTermMemo>,
+    ) -> Vec<(FtsDocId, f32)> {
+        let (musts, shoulds): (&[&str], &[&str]) = match join {
+            TermsJoin::All => (terms, &[]),
+            TermsJoin::Any => (&[], terms),
+        };
         let lists = ClauseLists {
-            shoulds: &terms,
+            musts,
+            shoulds,
             idf: QueryIdf::Table(idf),
             allow: allow.map(|set| Admitted::BlobIds(Arc::new(set.clone()))),
             prefetched,
@@ -1051,6 +1469,139 @@ mod tests {
         assert_eq!(ranked(&view, "mid", &idf, k, floor, None).await, whole);
     }
 
+    /// Scores of several common terms through block norms, every one
+    /// required or any one, two and three of them, with no floor given or
+    /// a floor given, with and without deleted rows, equal the whole length
+    /// array's for every `k` — the hits, their scores and which of a tie are
+    /// kept — while reading a small part of the bucket array and never the
+    /// array itself. Past the matches of the terms only a floor gives
+    /// anything to prune by: with none, nothing is read and they step aside,
+    /// as one term or a repeated one does.
+    #[tokio::test]
+    async fn terms_block_norms_rank_as_the_whole_length_array_does() {
+        let (blob, json) = block_corpus();
+        let eager = FtsReader::open(blob.clone(), json).expect("open");
+        let idf = corpus_idf();
+        let (deleted, live) = corpus_deletes();
+        let unbounded = f32::NEG_INFINITY;
+        for terms in TERM_QUERIES {
+            for join in [TermsJoin::All, TermsJoin::Any] {
+                // Only every term of the rarer query is few enough to rank them all.
+                let past = match (join, terms.contains(&"mid")) {
+                    (TermsJoin::All, true) => {
+                        let all = MID_DOCS as usize;
+                        let matches =
+                            ranked_terms(&eager, terms, join, &idf, all, unbounded, None, None);
+                        Some(matches.await.len() + 1)
+                    }
+                    _ => None,
+                };
+                for (deletes, allow) in [(0, None), (deleted.len(), Some(&live))] {
+                    for k in KS.into_iter().chain(past) {
+                        let all =
+                            ranked_terms(&eager, terms, join, &idf, k, unbounded, allow, None)
+                                .await;
+                        let floors = match Some(k) == past {
+                            true => vec![all[MID_FLOOR_RANK].1],
+                            false => {
+                                assert_eq!(all.len(), k, "{terms:?} {join:?} fill the top {k}");
+                                vec![unbounded, all[k - 1].1 * 0.5]
+                            }
+                        };
+                        for given in floors {
+                            let at = format!(
+                                "{terms:?} {join:?}, k {k}, deletes {deletes}, floor {given}"
+                            );
+                            let whole =
+                                ranked_terms(&eager, terms, join, &idf, k, given, allow, None)
+                                    .await;
+                            let (lazy, src) = metered_reader(&blob, json).await;
+                            let memo = lazy.fetch_scored_terms("body", terms).await.expect("memo");
+                            let norms = lazy
+                                .terms_block_norms(
+                                    "body",
+                                    terms,
+                                    join,
+                                    &idf,
+                                    &no_view(),
+                                    k,
+                                    deletes,
+                                    given,
+                                    &memo,
+                                    None,
+                                )
+                                .await
+                                .expect("block norms")
+                                .unwrap_or_else(|| panic!("{at}: built by block"));
+                            let view = with_norms(&lazy, &norms);
+                            let by_block =
+                                ranked_terms(&view, terms, join, &idf, k, given, allow, None);
+                            assert_eq!(by_block.await, whole, "{at}");
+                            assert!(
+                                !lazy.columns[0].norms_loaded(),
+                                "{at}: the array was never read"
+                            );
+                            let array =
+                                lazy.columns[0].bucket_bytes().expect("buckets").len() as u64;
+                            let read = src.bytes.load(Ordering::Relaxed);
+                            assert!(
+                                read * READ_AT_MOST_SHARE < array,
+                                "{at}: read {read} of {array} bucket bytes"
+                            );
+                        }
+                    }
+                }
+                let Some(k) = past else {
+                    continue;
+                };
+                let (lazy, src) = metered_reader(&blob, json).await;
+                let memo = lazy.fetch_scored_terms("body", terms).await.expect("memo");
+                let none = lazy
+                    .terms_block_norms(
+                        "body",
+                        terms,
+                        join,
+                        &idf,
+                        &no_view(),
+                        k,
+                        0,
+                        unbounded,
+                        &memo,
+                        None,
+                    )
+                    .await
+                    .expect("block norms");
+                assert!(none.is_none(), "no floor and too few matches to take one");
+                assert_eq!(src.bytes.load(Ordering::Relaxed), 0, "nothing read");
+            }
+        }
+
+        let (lazy, src) = metered_reader(&blob, json).await;
+        let memo = lazy
+            .fetch_scored_terms("body", &["common", "often"])
+            .await
+            .expect("memo");
+        for terms in [&["common"][..], &["common", "common"]] {
+            let none = lazy
+                .terms_block_norms(
+                    "body",
+                    terms,
+                    TermsJoin::Any,
+                    &idf,
+                    &no_view(),
+                    KS[1],
+                    0,
+                    unbounded,
+                    &memo,
+                    None,
+                )
+                .await
+                .expect("block norms");
+            assert!(none.is_none(), "{terms:?} is not several distinct terms");
+        }
+        assert_eq!(src.bytes.load(Ordering::Relaxed), 0, "nothing read");
+    }
+
     /// A lone common term read by block — its postings only for the blocks
     /// that can reach the floor, with their norms — ranks as the whole term
     /// and the whole length array do for every `k`, one past the term's
@@ -1177,7 +1728,7 @@ mod tests {
             let (lazy, _) = metered_reader_checking(&blob, json, crc).await;
             let ahead = lazy.may_score_by_block(
                 "body",
-                "often",
+                &["often"],
                 idf,
                 &no_view(),
                 k,
