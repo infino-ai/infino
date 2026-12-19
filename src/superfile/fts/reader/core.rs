@@ -849,7 +849,7 @@ pub(super) const CANDIDATE_MAX_RANGES: usize = 64;
 
 /// A candidate's bound is a sum of a few terms added in another order than
 /// the kernel adds them: widened so a rounding never drops a tie.
-const CANDIDATE_BOUND_SLACK: f32 = 1.0 + 1e-4;
+pub(super) const CANDIDATE_BOUND_SLACK: f32 = 1.0 + 1e-4;
 
 /// The documents of `cursors` (a query's held terms) whose score, bounded
 /// at the shortest length each can have, reaches `floor`, sorted; `None`
@@ -912,13 +912,7 @@ fn candidate_docs(
     let mut docs: Vec<u32> = tfs
         .iter()
         .filter_map(|(&doc, tf)| {
-            // A document holds at least the query's occurrences, and its
-            // length is scored capped as the writer stores it.
-            let tokens = tf
-                .iter()
-                .fold(0u32, |sum, &t| sum.saturating_add(t))
-                .clamp(1, DOC_LENGTH_STORED_MAX);
-            let norm = lut[usize::from(bm25::quantize_len(tokens))];
+            let norm = shortest_norm(tf, lut);
             let mut bound = 0.0f32;
             for (t, &w) in weights.iter().enumerate() {
                 if w > 0.0 && tf[t] > 0 {
@@ -939,6 +933,18 @@ fn candidate_docs(
     }
     docs.sort_unstable();
     Some(docs)
+}
+
+/// The length norm in `lut` of the shortest document holding `tfs`, a
+/// document's frequencies in a query's terms: a document holds at least
+/// the query's occurrences, and its length is scored capped as the writer
+/// stores it. No document holding them scores higher at its own length.
+pub(super) fn shortest_norm(tfs: &[u32], lut: &[f32; 256]) -> f32 {
+    let tokens = tfs
+        .iter()
+        .fold(0u32, |sum, &t| sum.saturating_add(t))
+        .clamp(1, DOC_LENGTH_STORED_MAX);
+    lut[usize::from(bm25::quantize_len(tokens))]
 }
 
 /// The one-byte reads of the bucket array at `buckets` holding the buckets
