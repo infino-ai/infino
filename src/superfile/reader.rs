@@ -1274,7 +1274,8 @@ impl SuperfileReader {
     /// it), the scan's own copy when it is a separate parse, and what reads
     /// have loaded since open: the FTS doc-id map, norms and block tables,
     /// the scored view's decode tables, the vector columns' parsed quantizer
-    /// and norms, and the range directory. Grows as reads load more, so a
+    /// and norms, the range directory, and the id sidecar's directory and
+    /// block bounds. Grows as reads load more, so a
     /// holder that keeps the reader watches its loads ([`Self::watch_loads`])
     /// and weighs it again as each lands.
     ///
@@ -1334,6 +1335,15 @@ impl SuperfileReader {
                 .get()
                 .map_or(0, |directory| directory.held_bytes())
             + self.id_directory.get().map_or(0, Bytes::len)
+            + self.id_blocks_bytes()
+    }
+
+    /// Heap bytes of the id sidecar's block bounds and orders, once read
+    /// ([`Self::id_blocks`]).
+    fn id_blocks_bytes(&self) -> usize {
+        self.id_blocks.get().map_or(0, |blocks| {
+            blocks.bounds.len() * (size_of::<(i128, i128)>() + 2 * size_of::<u32>())
+        })
     }
 
     /// Call `listener` after each read that loads something this reader
@@ -1421,9 +1431,12 @@ impl SuperfileReader {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map_or(0, |(_, view)| view.held_bytes().max(1));
-        let id_blocks = self.id_blocks.get().map_or(0, |blocks| {
-            blocks.bounds.len().max(1) * size_of::<(i128, i128)>()
-        });
+        // A cache holding anything counts as a byte at least.
+        let id_blocks = if self.id_blocks.get().is_some() {
+            self.id_blocks_bytes().max(1)
+        } else {
+            0
+        };
         scored
             + id_blocks
             + self.fts.as_ref().map_or(0, FtsReader::query_data_bytes)
@@ -2087,7 +2100,9 @@ impl SuperfileReader {
         if !loc.packed || self.id_sidecar_broken.load(Ordering::Relaxed) {
             return None;
         }
-        self.id_blocks
+        let mut read_here = false;
+        let blocks = self
+            .id_blocks
             .get_or_try_init(|| async {
                 let sidecar = match self.resident_id_sidecar() {
                     Some(sidecar) => sidecar,
@@ -2102,7 +2117,10 @@ impl SuperfileReader {
                         })
                     });
                 match bounds {
-                    Ok(bounds) => Ok(Arc::new(IdBlocks::new(bounds))),
+                    Ok(bounds) => {
+                        read_here = true;
+                        Ok(Arc::new(IdBlocks::new(bounds)))
+                    }
                     Err(what) => {
                         self.mark_id_sidecar_broken();
                         Err(ReadError::MalformedKv(what))
@@ -2111,7 +2129,12 @@ impl SuperfileReader {
             })
             .await
             .ok()
-            .cloned()
+            .cloned();
+        // Reported once the cell holds the bounds, so the listener weighs them.
+        if read_here {
+            self.loads.loaded();
+        }
+        blocks
     }
 
     /// Record that this superfile's sidecar does not decode, so later reads
