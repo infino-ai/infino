@@ -4712,7 +4712,7 @@ async fn fill_rollups(
         let entry = &mut list.parts[at];
         match result {
             Ok(rollups) => {
-                entry.scalar_stats_agg = rollups;
+                entry.scalar_stats_agg = Arc::new(rollups);
                 entry.rollups = RollupsAt::Stored(reference);
             }
             Err(error) if error.is_permission_denied() => return Err(error),
@@ -15584,6 +15584,83 @@ mod tests {
             commit_titles(&st, &[&format!("title {i}")]);
         }
         (dir, st)
+    }
+
+    /// A commit carries each part it leaves alone into the next list by
+    /// sharing that part's rollups, not copying them, gives the part it
+    /// writes rollups of its own that cover the new superfile, and the list it
+    /// then holds encodes to the same bytes as the one a fresh open reads back.
+    #[test]
+    fn a_commit_shares_untouched_parts_rollups_and_encodes_the_list_it_stored() {
+        let (dir, st) = multi_part_table();
+        let before = st.inner().manifest.load_full();
+        commit_titles(&st, &["one more title"]);
+        let after = st.inner().manifest.load_full();
+        let written: Vec<&ManifestPartEntry> = after
+            .get_all_list_entries()
+            .iter()
+            .filter(|new| {
+                !before
+                    .get_all_list_entries()
+                    .iter()
+                    .any(|old| old.part_id == new.part_id)
+            })
+            .collect();
+        assert_eq!(written.len(), 1, "the commit writes one part");
+        let written = written[0];
+        assert!(
+            !before
+                .get_all_list_entries()
+                .iter()
+                .any(|old| Arc::ptr_eq(&old.scalar_stats_agg, &written.scalar_stats_agg)),
+            "the written part's rollups are its own"
+        );
+        assert_eq!(
+            written.birth_version_range().map(|(_, newest)| newest),
+            Some(st.manifest_id()),
+            "the written part's rollups cover the new superfile"
+        );
+        let kept: Vec<(&ManifestPartEntry, &ManifestPartEntry)> = before
+            .get_all_list_entries()
+            .iter()
+            .filter_map(|old| {
+                let new = after
+                    .get_all_list_entries()
+                    .iter()
+                    .find(|new| new.part_id == old.part_id)?;
+                Some((old, new))
+            })
+            .collect();
+        assert!(kept.len() > 1, "the commit leaves older parts alone");
+        for (old, new) in &kept {
+            assert!(!old.scalar_stats_agg.is_empty(), "the part records rollups");
+            assert!(
+                Arc::ptr_eq(&old.scalar_stats_agg, &new.scalar_stats_agg),
+                "part {:?}: rollups shared, not copied",
+                old.part_id
+            );
+        }
+
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let reopened = Supertable::open(
+            default_supertable_options()
+                .with_target_superfiles_per_part(SUPERFILES_PER_PART)
+                .with_storage(storage),
+        )
+        .expect("open");
+        let held = list::encode(after.list.as_ref().expect("a stored list")).expect("encode");
+        let stored = list::encode(
+            reopened
+                .inner()
+                .manifest
+                .load()
+                .list
+                .as_ref()
+                .expect("a stored list"),
+        )
+        .expect("encode");
+        assert_eq!(held, stored, "the held list encodes as the stored one");
     }
 
     fn ids(manifest: &ManifestSnapshot) -> HashSet<Uuid> {
