@@ -2892,14 +2892,21 @@ impl SupertableWriter {
         let owner = self.inner.handle_id;
         let drive_op_stats = self.op_stats.clone();
         let drive = async move {
-            wal_store
-                .put_arrow(wal_id, ipc_bytes.clone())
-                .await
-                .map_err(MutationError::WalStore)?;
-            let etag = wal_store
-                .create(&wal_doc)
-                .await
-                .map_err(MutationError::WalStore)?;
+            // The replacement rows and the state doc are written side by
+            // side: nothing lands or publishes until both are down, and
+            // recovery drops a doc whose rows are missing.
+            let (stored, created) = tokio::join!(
+                wal_store.put_arrow(wal_id, ipc_bytes.clone()),
+                wal_store.create(&wal_doc)
+            );
+            let etag = match (stored, created) {
+                (Ok(()), Ok(etag)) => etag,
+                (Err(cause), Ok(_)) => {
+                    let _ = pipeline::drop_unpublished_wal(&wal_store, wal_id).await;
+                    return Err(MutationError::WalStore(cause));
+                }
+                (_, Err(cause)) => return Err(MutationError::WalStore(cause)),
+            };
             // The old rows' tombstone bits land first, unstamped; the append
             // then publishes the replacement and the stamps in one commit, so
             // no read sees a row and its replacement together. An update
