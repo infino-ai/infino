@@ -475,6 +475,7 @@ async fn settle_fenced_off(
     let published = doc.op_kind == OpKind::Update
         && (doc.state == WalState::Appended
             || pipeline::update_rows_landed(inner, &inner.manifest.load_full(), &doc)
+                .await
                 .map_err(|_| SweepStep::CasLost)?);
     if published {
         let (doc, etag) = match lease::take_over(
