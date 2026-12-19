@@ -360,7 +360,7 @@ impl SupertableInner {
 mod tests {
     use std::{
         fmt,
-        fs::{File, FileTimes, read_dir},
+        fs::{File, FileTimes, create_dir_all, read_dir, write},
         future::Future,
         ops::Range,
         path::Path,
@@ -377,7 +377,11 @@ mod tests {
     use bytes::Bytes;
     use object_store::MultipartUpload;
     use tempfile::{TempDir, tempdir};
-    use tokio::{runtime::Builder, sync::Notify, time::timeout};
+    use tokio::{
+        runtime::Builder,
+        sync::{Notify, oneshot},
+        time::timeout,
+    };
 
     use super::*;
     use crate::{
@@ -386,9 +390,11 @@ mod tests {
         supertable::{
             Supertable,
             error::{BuildError, CommitError},
-            gc::term_index_slices,
+            gc::{gc_storage_sweep_for_inner, term_index_slices},
             manifest::{
-                commit::POINTER_PATH, list::RoutingRef, part::ContentHash,
+                commit::{MANIFEST_PARTS_DIR, POINTER_PATH},
+                list::RoutingRef,
+                part::ContentHash,
                 term_index::STORAGE_PREFIX as TERM_INDEX_STORAGE_PREFIX,
             },
             writer::{
@@ -407,9 +413,14 @@ mod tests {
     /// How long a test lets a fenced sweep run before taking it as waiting for the fence.
     const FENCE_WAIT: Duration = Duration::from_millis(500);
 
+    /// Orphan objects planted under `manifest-parts` so a listing sweep deletes more than one
+    /// `RECLAIM_GATE_BATCH` and therefore runs a second batch.
+    const FILLER_OBJECTS: usize = RECLAIM_GATE_BATCH + 64;
+
     /// Local storage wrapped so a test can see and steer what the sweep does: it counts LISTs,
     /// can hold the next pointer swap until released (a commit stalled between its upload and its
-    /// pointer swap), and can fail pointer reads.
+    /// pointer swap), can fail pointer reads, and can run a hook once a sweep has finished a
+    /// chosen number of deletes.
     struct Hooked {
         inner: Arc<dyn StorageProvider>,
         lists: AtomicUsize,
@@ -417,6 +428,8 @@ mod tests {
         swap_reached: Notify,
         swap_released: Notify,
         fail_pointer_reads: AtomicBool,
+        deletes: AtomicUsize,
+        delete_hook: Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>>,
     }
 
     // `StorageProvider: Debug`; the wrapper is its inner provider.
@@ -435,7 +448,17 @@ mod tests {
                 swap_reached: Notify::new(),
                 swap_released: Notify::new(),
                 fail_pointer_reads: AtomicBool::new(false),
+                deletes: AtomicUsize::new(0),
+                delete_hook: Mutex::new(None),
             })
+        }
+
+        /// Run `hook` on a plain thread once `after` deletes have completed, before the delete
+        /// that reaches the count returns. The count starts here, so only the sweep under test
+        /// triggers it.
+        fn run_after_deletes(&self, after: usize, hook: Box<dyn FnOnce() + Send>) {
+            self.deletes.store(0, Ordering::Relaxed);
+            *self.delete_hook.lock().expect("delete hook slot") = Some((after, hook));
         }
 
         fn pointer_read(&self, uri: &str) -> Result<(), StorageError> {
@@ -504,7 +527,24 @@ mod tests {
         }
 
         async fn delete(&self, uri: &str) -> Result<(), StorageError> {
-            self.inner.delete(uri).await
+            let result = self.inner.delete(uri).await;
+            let deleted = self.deletes.fetch_add(1, Ordering::Relaxed) + 1;
+            let hook = {
+                let mut slot = self.delete_hook.lock().expect("delete hook slot");
+                match slot.as_ref() {
+                    Some((after, _)) if *after == deleted => slot.take().map(|(_, hook)| hook),
+                    _ => None,
+                }
+            };
+            if let Some(hook) = hook {
+                let (done, finished) = oneshot::channel();
+                thread::spawn(move || {
+                    hook();
+                    let _ = done.send(());
+                });
+                finished.await.expect("delete hook thread");
+            }
+            result
         }
 
         async fn list_with_prefix_metadata(
@@ -1048,6 +1088,71 @@ mod tests {
         assert!(
             latest_term_index_is_whole(&st, &storage, &dir),
             "the published root names objects the sweep deleted: {report:?}"
+        );
+    }
+
+    /// A commit that lands after the listing sweep's first batch is picked up by the next batch's
+    /// re-check, so the replaced term-index root it publishes is kept with its slices. The filler
+    /// objects make the sweep run two batches; without the re-check the second batch deletes the
+    /// root and its slices, and every read through the new manifest fails.
+    #[test]
+    fn a_commit_landing_between_batches_keeps_the_objects_it_names() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let (st, replaced, _superseded) = replaced_term_index(&storage);
+        let replaced_slices =
+            block_on(term_index_slices(storage.as_ref(), &replaced)).expect("replaced root slices");
+        backdate(&dir, &replaced.uri);
+        for object in &replaced_slices {
+            backdate(&dir, object);
+        }
+
+        // The sweep lists `manifest-parts` before the term-index prefix, so these fill the first
+        // batch and leave the root and its slices for the next one.
+        let filler_dir = dir.path().join(MANIFEST_PARTS_DIR);
+        create_dir_all(&filler_dir).expect("filler dir");
+        for i in 0..FILLER_OBJECTS {
+            let key = format!("{MANIFEST_PARTS_DIR}/filler-{i:04}");
+            write(dir.path().join(&key), b"orphan").expect("plant filler");
+            backdate(&dir, &key);
+        }
+
+        let publisher = Arc::new(
+            Supertable::open(
+                default_supertable_options()
+                    .with_storage(Arc::clone(&storage) as Arc<dyn StorageProvider>),
+            )
+            .expect("open publisher"),
+        );
+        let hook_publisher = Arc::clone(&publisher);
+        let hook_root = replaced.clone();
+        storage.run_after_deletes(
+            RECLAIM_GATE_BATCH,
+            Box::new(move || {
+                hook_publisher
+                    .block_on_query(republish_root(hook_publisher.inner(), &hook_root, || {
+                        Box::pin(async {})
+                    }))
+                    .expect("republish the replaced root");
+            }),
+        );
+
+        let report =
+            block_on(gc_storage_sweep_for_inner(st.inner(), Duration::ZERO)).expect("sweep");
+
+        assert!(
+            report.objects_deleted > RECLAIM_GATE_BATCH as u64,
+            "the sweep ran more than one batch: {report:?}"
+        );
+        let latest = st.inner().manifest.load_full();
+        assert_eq!(
+            latest.term_index_ref(),
+            Some(&replaced),
+            "the commit landed mid-sweep"
+        );
+        assert!(
+            latest_term_index_is_whole(&st, &storage, &dir),
+            "the batch after the publish deleted an object its manifest names: {report:?}"
         );
     }
 
