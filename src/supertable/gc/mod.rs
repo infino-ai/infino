@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::{self, Future},
     iter,
-    sync::{Arc, PoisonError},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -234,14 +234,25 @@ async fn term_index_slices(
     Ok(term_index::object_uris(&loaded).collect())
 }
 
-/// Delete `keys`, each one's cached local copy first, at most [`RECLAIM_CONCURRENCY`] in
-/// flight. `on_result` sees every key's outcome as it arrives. Both sweeps delete through here.
+/// Delete `keys`, the batch `sweeping` holds the fence for, each one's cached local copy first, at
+/// most [`RECLAIM_CONCURRENCY`] in flight. `on_result` sees every key's outcome as it arrives. Both
+/// sweeps delete through here. The batch is recorded before any delete, for every publish whose
+/// ticket is taken before the fence is let go, and the fence is let go only once the deletes are
+/// over or the sweep is cancelled part way.
 async fn delete_objects(
     inner: &SupertableInner,
     storage: &Arc<dyn StorageProvider>,
+    mut sweeping: Sweeping<'_>,
     keys: Vec<String>,
     mut on_result: impl FnMut(String, Result<(), StorageError>),
 ) {
+    let swept: Arc<HashSet<String>> = Arc::new(keys.iter().cloned().collect());
+    sweeping.deleting(Arc::clone(&swept));
+    let _batch = DeletingBatch {
+        inner,
+        keys: swept,
+        _sweeping: sweeping,
+    };
     erase_cached_copies(inner, &keys).await;
     stream::iter(keys)
         .map(|key| {
@@ -259,19 +270,22 @@ async fn delete_objects(
         .await;
 }
 
-/// Forget which term-index objects this handle has found stored, once a sweep deletes any:
-/// maintenance trusts that record over asking storage again (see `check_objects`), and a root
-/// naming a deleted object must be found out and rebuilt rather than folded over.
-fn forget_seen_term_index_objects(inner: &SupertableInner, keys: &HashSet<String>) {
-    if keys
-        .iter()
-        .any(|key| key.starts_with(TERM_INDEX_STORAGE_PREFIX))
-    {
-        inner
-            .term_index_objects_seen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+/// A batch of a sweep while its deletes run. Dropped, whether they finished or the sweep was
+/// cancelled part way, it forgets what this handle found stored of them, then lets the fence go.
+struct DeletingBatch<'i, 's> {
+    inner: &'i SupertableInner,
+    keys: Arc<HashSet<String>>,
+    _sweeping: Sweeping<'s>,
+}
+
+impl Drop for DeletingBatch<'_, '_> {
+    fn drop(&mut self) {
+        // Maintenance trusts the record of term-index objects found stored over asking storage
+        // again (see `check_objects`), and a root naming one the batch took must be found out and
+        // rebuilt rather than folded over. Only the batch's are forgotten, the rest stay trusted.
+        // After the deletes, so a record made while they ran goes with them; before the fence,
+        // which drops after this.
+        term_index::forget_seen_objects(&self.inner.term_index_objects_seen, self.keys.iter());
     }
 }
 
@@ -926,7 +940,11 @@ pub(super) async fn gc_storage_sweep_for_inner(
 
     // A commit may also land between two batches of deletes: what is left is checked against
     // each manifest that lands, outside the fence, before the batch it falls in is deleted. Under
-    // the fence a batch reads only the pointer (see `BatchFence`).
+    // the fence a batch reads only the pointer (see `BatchFence`). A batch holds the fence until
+    // its slowest DELETE returns: a commit on the handle waits at most that one wave, and a sweep
+    // takes one wave per `RECLAIM_GATE_BATCH` objects, each as long as its slowest delete. That is
+    // slower than one stream over every object, which keeps `RECLAIM_CONCURRENCY` deletes in flight
+    // throughout.
     let mut fence = BatchFence::new(inner, Some(checked_manifest_id));
     let mut young_superfiles_deleted = 0u64;
     let now = SystemTime::now();
@@ -970,35 +988,36 @@ pub(super) async fn gc_storage_sweep_for_inner(
         }
         checked_manifest_id = fence.checked().unwrap_or(checked_manifest_id);
         let keys: Vec<String> = listed.keys().cloned().collect();
-        let swept: HashSet<String> = keys.iter().cloned().collect();
         let manifest_id = checked_manifest_id;
-        delete_objects(inner, &storage, keys, |key, result| match result {
-            Ok(()) => {
-                let (size, last_modified) = listed[&key];
-                report.objects_deleted += 1;
-                report.bytes_freed += size;
-                let age = now.duration_since(last_modified).unwrap_or_default();
-                if age < YOUNG_SUPERFILE_DELETE_AGE && key.ends_with(SUPERFILE_KEY_SUFFIX) {
-                    young_superfiles_deleted += 1;
-                    info!(
-                        object = %key,
-                        bytes = size,
-                        age_secs = age.as_secs(),
-                        manifest_id,
-                        "gc: deleted a young superfile unreferenced by the committed manifest"
-                    );
+        delete_objects(
+            inner,
+            &storage,
+            sweeping,
+            keys,
+            |key, result| match result {
+                Ok(()) => {
+                    let (size, last_modified) = listed[&key];
+                    report.objects_deleted += 1;
+                    report.bytes_freed += size;
+                    let age = now.duration_since(last_modified).unwrap_or_default();
+                    if age < YOUNG_SUPERFILE_DELETE_AGE && key.ends_with(SUPERFILE_KEY_SUFFIX) {
+                        young_superfiles_deleted += 1;
+                        info!(
+                            object = %key,
+                            bytes = size,
+                            age_secs = age.as_secs(),
+                            manifest_id,
+                            "gc: deleted a young superfile unreferenced by the committed manifest"
+                        );
+                    }
                 }
-            }
-            Err(e) => {
-                warn!(object = %key, error = %e, "gc: failed to delete orphan object");
-                report.delete_errors += 1;
-            }
-        })
+                Err(e) => {
+                    warn!(object = %key, error = %e, "gc: failed to delete orphan object");
+                    report.delete_errors += 1;
+                }
+            },
+        )
         .await;
-        // After the deletes, so a record of objects found stored made while they ran is dropped
-        // with them.
-        forget_seen_term_index_objects(inner, &swept);
-        sweeping.deleted(swept);
     }
 
     // A routine sweep stays at `debug`. One that deleted a young superfile (only possible with a
@@ -1116,6 +1135,7 @@ async fn absent_superfiles(
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
+    use bytes::Bytes;
     use tempfile::tempdir;
     use tracing::Level;
     use uuid::Uuid;
@@ -1126,6 +1146,8 @@ mod tests {
         superfile::vector::hnsw::{Hnsw, HnswParams, Sq16Scorer},
         supertable::{
             SupertableOptions,
+            error::CommitError,
+            gc::fence::{PublishTicket, ReclaimFence},
             manifest::{
                 ManifestSnapshot, ScalarStats, SuperfileEntry, SuperfileUri,
                 list::{
@@ -1598,6 +1620,110 @@ mod tests {
                 .expect("missing")
                 .is_empty()
         );
+    }
+
+    /// A swept graph base that the base manifest's head names too gives the attempt up once per
+    /// batch that deleted it: the caller puts it back, and a later batch that deletes it again is
+    /// checked again. One nobody puts back lands on the next attempt, as without the fence. Over a
+    /// base manifest naming no head, every attempt is given up. A base head that is gone, swept
+    /// with its graph by a sweep that did not see the base, is taken to name the graph base: given
+    /// up once, then it lands. Taking it to name nothing gave up every attempt.
+    #[test]
+    fn a_swept_object_the_base_names_gives_up_one_attempt_per_batch() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st = table_with_superfiles(&storage, &["alpha"]);
+        let graph_base_hash = ContentHash::of(b"graph base");
+        let graph_base = slow_vector_state::storage_path(&graph_base_hash);
+        let (base_head, new_head) = st.block_on_query(async {
+            (
+                write_router_head(storage.as_ref(), graph_base_hash, ContentHash::of(b"old")).await,
+                write_router_head(storage.as_ref(), graph_base_hash, ContentHash::of(b"new")).await,
+            )
+        });
+        let without_head = st.inner().manifest.load_full();
+        let with_head = |head: &RoutingRef| {
+            let state = ContentHash::of(b"state");
+            let centroids = ContentHash::of(b"centroids");
+            without_head.with_slow_vector_state(
+                slow_vector_state::storage_path(&state),
+                state,
+                RoutingRef {
+                    uri: slow_vector_state::storage_path(&centroids),
+                    content_hash: centroids,
+                },
+                None,
+                Some(head.clone()),
+            )
+        };
+        let (base, manifest) = (with_head(&base_head), with_head(&new_head));
+        let fence = Arc::new(ReclaimFence::default());
+        let publish = |ticket: &PublishTicket, base: &ManifestSnapshot| {
+            st.block_on_query(
+                ticket.publish(storage.as_ref(), base, &manifest, &[], async {
+                    Ok::<_, CommitError>(())
+                }),
+            )
+        };
+        let refused = |result: Result<(), CommitError>, why: &str| {
+            assert!(
+                matches!(&result, Err(CommitError::SweptObject { uri }) if *uri == graph_base),
+                "{why}: {result:?}"
+            );
+        };
+        // A batch of a sweep deletes the graph base, stored or not.
+        let sweep = || {
+            st.block_on_query(async {
+                let mut sweeping = fence.sweep().await;
+                sweeping.deleting(Arc::new(HashSet::from([graph_base.clone()])));
+                if storage.head(&graph_base).await.is_ok() {
+                    storage.delete(&graph_base).await.expect("delete");
+                }
+            })
+        };
+        let put_back = || {
+            st.block_on_query(storage.put_overwrite(&graph_base, Bytes::from_static(b"base")))
+                .expect("put the graph base back")
+        };
+
+        let ticket = fence.ticket();
+        sweep();
+        refused(
+            publish(&ticket, &base),
+            "the first batch gives the attempt up",
+        );
+        put_back();
+        sweep();
+        refused(
+            publish(&ticket, &base),
+            "a later batch deleted what was put back",
+        );
+        put_back();
+        publish(&ticket, &base).expect("what was put back is stored");
+
+        let ticket = fence.ticket();
+        sweep();
+        refused(
+            publish(&ticket, &base),
+            "the batch gives the attempt up once",
+        );
+        publish(&ticket, &base).expect("nobody puts it back: it lands as without the fence");
+
+        let ticket = fence.ticket();
+        sweep();
+        refused(publish(&ticket, &without_head), "the base names no head");
+        refused(publish(&ticket, &without_head), "still a lost race");
+
+        st.block_on_query(storage.delete(&base_head.uri))
+            .expect("sweep the base's head");
+        let ticket = fence.ticket();
+        sweep();
+        refused(
+            publish(&ticket, &base),
+            "the base's head is gone: given up once",
+        );
+        publish(&ticket, &base).expect("then it lands as without the fence");
     }
 
     /// A referenced centroid-router section is live and survives a sweep. The

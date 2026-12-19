@@ -15326,7 +15326,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             None,
             None,
             None,
-            Some(&ticket),
+            Some((&ticket, &manifest)),
         )
         .await
         {
@@ -16002,6 +16002,7 @@ where
             Ok(prev_etag) => match ticket
                 .publish(
                     storage.as_ref(),
+                    &old,
                     &new_manifest,
                     &[],
                     new_manifest.write(storage.as_ref(), prev_etag.as_deref(), &[]),
@@ -17379,7 +17380,7 @@ async fn persist_commit_with_layer_async(
                 reserved_layers.as_deref_mut(),
                 None,
                 None,
-                Some(&ticket),
+                Some((&ticket, &committed)),
             )
             .await
             {
@@ -17899,8 +17900,10 @@ pub(crate) async fn try_commit_attempt(
     // Checked immediately before the pointer PUT; see [`CommitFence`].
     fence: Option<&mut dyn CommitFence>,
     // Taken by the caller before its first attempt wrote anything; the publish is checked
-    // against the handle's sweeps through it (see `ReclaimFence`).
-    ticket: Option<&PublishTicket>,
+    // against the handle's sweeps through it (see `ReclaimFence`). With it, the manifest
+    // `current_manifest` was built from, before the caller's stamps: the stamps can name this
+    // commit's own objects (a drain's new graph), which the check must not take as published.
+    ticket: Option<(&PublishTicket, &ManifestSnapshot)>,
 ) -> Result<ManifestSnapshot, SupertableCommitError> {
     // 3. Read the prior pointer's etag for the CAS, while step 1 runs:
     //    neither needs the other. Every storage-backed
@@ -18240,14 +18243,14 @@ pub(crate) async fn try_commit_attempt(
     match ticket {
         // The root is this publish's own upload, absent by design until it
         // runs: the slices it names are checked from these bytes, not storage.
-        Some(ticket) => {
+        Some((ticket, committed)) => {
             let written: Vec<(String, Bytes)> = encoded_parts
                 .iter()
                 .cloned()
                 .chain(root_to_write.as_ref().map(RootToWrite::object))
                 .collect();
             ticket
-                .publish(storage.as_ref(), &new_manifest, &written, write)
+                .publish(storage.as_ref(), committed, &new_manifest, &written, write)
                 .await?
         }
         None => write.await?,
@@ -18472,6 +18475,7 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
         match ticket
             .publish(
                 storage.as_ref(),
+                &old,
                 &new_manifest,
                 &[],
                 new_manifest.write(storage.as_ref(), prev_etag.as_deref(), &[]),
@@ -23426,10 +23430,22 @@ mod tests {
 
     /// Storage that runs a hook, once armed, before the next PUT under the vector-state prefix:
     /// in a vector-state stamp, that is after the stamp took its ticket and before it builds the
-    /// router again.
+    /// router again. A hook armed in `after_put` runs once the PUT of its object has stored it,
+    /// matched by its key's end: the hidden table writes under a prefix of its own.
     struct StatePutHook {
         inner: Arc<dyn StorageProvider>,
         hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        after_put: Mutex<Option<(String, Box<dyn FnOnce() + Send>)>>,
+    }
+
+    /// Run `hook` on its own thread, as a sweep on another task would, and wait for it.
+    async fn run_apart(hook: Box<dyn FnOnce() + Send>) {
+        let (done, finished) = oneshot::channel();
+        thread::spawn(move || {
+            hook();
+            let _ = done.send(());
+        });
+        finished.await.expect("hook thread");
     }
 
     // `StorageProvider: Debug`; the wrapper is its inner provider.
@@ -23470,14 +23486,18 @@ mod tests {
                 false => None,
             };
             if let Some(hook) = hook {
-                let (done, finished) = oneshot::channel();
-                thread::spawn(move || {
-                    hook();
-                    let _ = done.send(());
-                });
-                finished.await.expect("hook thread");
+                run_apart(hook).await;
             }
-            self.inner.put_atomic(uri, bytes).await
+            let stored = self.inner.put_atomic(uri, bytes).await?;
+            let after = self
+                .after_put
+                .lock()
+                .expect("after-put slot")
+                .take_if(|(object, _)| uri.ends_with(object.as_str()));
+            if let Some((_, hook)) = after {
+                run_apart(hook).await;
+            }
+            Ok(stored)
         }
         async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
             self.inner.put_overwrite(uri, bytes).await
@@ -23517,6 +23537,7 @@ mod tests {
                 "::a_router_head_swept_mid_stamp_is_stored_again"
             ),
             RouterObject::Head,
+            false,
         )
         .await;
     }
@@ -23532,14 +23553,37 @@ mod tests {
                 "::a_router_base_swept_mid_stamp_is_stored_again"
             ),
             RouterObject::Base,
+            false,
+        )
+        .await;
+    }
+
+    /// As for the head above, and a later batch of the sweep deletes the head again once the
+    /// retry has put it back. The first refusal does not pass the head over for the rest of the
+    /// stamp: the later batch is checked like the first, and gives the retry up too. Passing it
+    /// over published a router whose head was gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_router_head_swept_again_once_put_back_is_stored_again() {
+        router_object_swept_mid_stamp_is_stored_again(
+            concat!(
+                module_path!(),
+                "::a_router_head_swept_again_once_put_back_is_stored_again"
+            ),
+            RouterObject::Head,
+            true,
         )
         .await;
     }
 
     /// Stamp a hidden table's router, publish a manifest without it, and stamp again while a
-    /// sweep deletes `swept` of the stored graph; the stamp must publish the same head with its
-    /// base stored. Runs in its own process, whose config builds the router for any table.
-    async fn router_object_swept_mid_stamp_is_stored_again(test: &str, swept: RouterObject) {
+    /// sweep deletes `swept` of the stored graph, and, with `again`, deletes it once more after
+    /// the stamp puts it back; the stamp must publish the same head with its base stored. Runs in
+    /// its own process, whose config builds the router for any table.
+    async fn router_object_swept_mid_stamp_is_stored_again(
+        test: &str,
+        swept: RouterObject,
+        again: bool,
+    ) {
         let config_home = TempDir::new().expect("config home");
         let config_dir = config_home.path().join("infino");
         fs::create_dir_all(&config_dir).expect("config dir");
@@ -23560,6 +23604,7 @@ mod tests {
         let hooked = Arc::new(StatePutHook {
             inner: Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider")),
             hook: Mutex::new(None),
+            after_put: Mutex::new(None),
         });
         let options = options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
             .with_storage(Arc::clone(&hooked) as Arc<dyn StorageProvider>)
@@ -23628,23 +23673,35 @@ mod tests {
             RouterObject::Head => head.uri.clone(),
             RouterObject::Base => base.clone(),
         };
-        let (fence, sweep_storage) = (
-            Arc::clone(&hidden.inner().reclaim_fence),
-            Arc::clone(&storage),
-        );
+        let sweep = {
+            let (fence, sweep_storage, victim) = (
+                Arc::clone(&hidden.inner().reclaim_fence),
+                Arc::clone(&storage),
+                victim.clone(),
+            );
+            move || {
+                Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(async move {
+                        let mut sweeping = fence.sweep().await;
+                        sweeping.deleting(Arc::new(HashSet::from([victim.clone()])));
+                        sweep_storage
+                            .delete(&victim)
+                            .await
+                            .expect("sweep the router object");
+                    });
+            }
+        };
+        let after_put = Arc::clone(&hooked);
+        let sweep_again = sweep.clone();
         *hooked.hook.lock().expect("hook slot") = Some(Box::new(move || {
-            Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("runtime")
-                .block_on(async move {
-                    let sweeping = fence.sweep().await;
-                    sweep_storage
-                        .delete(&victim)
-                        .await
-                        .expect("sweep the router object");
-                    sweeping.deleted(HashSet::from([victim]));
-                });
+            sweep();
+            if again {
+                *after_put.after_put.lock().expect("after-put slot") =
+                    Some((victim, Box::new(sweep_again)));
+            }
         }));
 
         stamp_slow_vector_state(hidden.inner(), true, None)
@@ -23654,6 +23711,10 @@ mod tests {
         assert!(
             hooked.hook.lock().expect("hook slot").is_none(),
             "the sweep ran during the stamp"
+        );
+        assert!(
+            hooked.after_put.lock().expect("after-put slot").is_none(),
+            "the second batch ran once the stamp put the object back"
         );
         assert_eq!(
             hidden
@@ -23668,6 +23729,66 @@ mod tests {
             storage.head(object).await.unwrap_or_else(|error| {
                 panic!("{object} the published router names is gone: {error}")
             });
+        }
+    }
+
+    /// A drain stamps its new graph onto the base its attempt builds on. A sweep that deleted
+    /// that graph after the ticket gives every attempt up until the graph is written again: the
+    /// graph is the commit's own, not one the manifest it replaces had published, so the stamp
+    /// does not make it inherited. Checked against the stamped manifest, the second attempt
+    /// passed it over and landed naming the swept graph.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_attempt_naming_a_swept_graph_it_stamps_itself_is_given_up() {
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let st =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
+        let mut writer = st.writer().expect("writer");
+        writer
+            .append(&build_title_batch(&["first"]))
+            .expect("append");
+        writer.commit().expect("commit");
+        let committed = st.inner().manifest.load_full();
+        let graph_hash = part_mod::ContentHash::of(b"the graph a drain built");
+        let graph = RoutingRef {
+            uri: slow_vector_state::storage_path(&graph_hash),
+            content_hash: graph_hash,
+        };
+        let stamped = Arc::new(committed.with_slow_vector_state_graphs(Some(graph.clone())));
+        let fence = Arc::clone(&st.inner().reclaim_fence);
+        let ticket = fence.ticket();
+        // Never written, so absent: as the sweep leaves it.
+        fence
+            .sweep()
+            .await
+            .deleting(Arc::new(HashSet::from([graph.uri.clone()])));
+
+        for attempt in ["first", "second"] {
+            let result = try_commit_attempt(
+                Arc::clone(&storage),
+                Arc::clone(&st.inner().options),
+                Arc::clone(&stamped),
+                &[],
+                &[],
+                NewEntryBirthVersions::StampCommit,
+                None,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &[],
+                None,
+                None,
+                None,
+                Some((&ticket, &committed)),
+            )
+            .await;
+
+            assert!(
+                matches!(&result, Err(SupertableCommitError::SweptObject { uri }) if *uri == graph.uri),
+                "the {attempt} attempt names a graph swept after its ticket: {:?}",
+                result.map(|manifest| manifest.get_manifest_id())
+            );
         }
     }
 

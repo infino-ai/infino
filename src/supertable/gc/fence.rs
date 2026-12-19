@@ -17,14 +17,15 @@
 //! Every read through that manifest then fails on X, and so does every write that reads first.
 //!
 //! So a sweep holds the gate exclusively for one batch at a time, from reading the latest manifest
-//! until that batch's last delete, and records what the batch deleted; a publish holds the gate
-//! shared from its check to its pointer swap. A publish that lands between batches is picked up by
-//! the next batch's re-read, so the first order cannot happen: the sweep reads a manifest at least
-//! as new as any publish before it. For the second, a publish carries a ticket taken before its
-//! first upload. Before swapping the pointer it asks storage for each object it names that a sweep
-//! since the ticket deleted. One that is not there gives the attempt up
-//! ([`CommitError::SweptObject`]), with nothing published, and the retry writes again what it
-//! had kept from the attempt before instead of naming it as stored.
+//! until that batch's last delete, and records what the batch deletes before it deletes any of it;
+//! a publish holds the gate shared from its check to its pointer swap. A publish that lands between
+//! batches is picked up by the next batch's re-read, so the first order cannot happen: the sweep
+//! reads a manifest at least as new as any publish before it. For the second, a publish carries a
+//! ticket taken before its first upload. Before swapping the pointer it asks storage for each
+//! object it names that a sweep since the ticket deleted. One that is not there gives the attempt
+//! up ([`CommitError::SweptObject`]), with nothing published, and the retry writes again what it
+//! had kept from the attempt before instead of naming it as stored. One the manifest it replaces
+//! names too is given up for once per batch that deleted it (see [`PublishTicket::publish`]).
 //!
 //! The fence holds within one handle. A sweep run by another handle or process on the same table
 //! is not fenced; a read that finds a term-index object gone answers without the index until
@@ -34,7 +35,10 @@
 use std::{
     collections::{BTreeMap, HashSet, VecDeque, btree_map::Entry},
     future::Future,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use bytes::Bytes;
@@ -48,9 +52,12 @@ use crate::{
         ManifestSnapshot,
         error::{BuildError, CommitError, GcError},
         gc::{centroid_graph_heads, centroid_graph_objects, list_refs},
-        manifest::term_index::{
-            self, LAYER_FETCH_CONCURRENCY, Root, STORAGE_PREFIX as TERM_INDEX_STORAGE_PREFIX,
-            TermIndexError,
+        manifest::{
+            list::RoutingRef,
+            term_index::{
+                self, LAYER_FETCH_CONCURRENCY, Root, STORAGE_PREFIX as TERM_INDEX_STORAGE_PREFIX,
+                TermIndexError,
+            },
         },
         slow_vector_state::STORAGE_PREFIX as SLOW_VECTOR_STATE_STORAGE_PREFIX,
     },
@@ -67,9 +74,13 @@ pub(in crate::supertable) struct ReclaimFence {
 
 #[derive(Default)]
 struct SweepLog {
-    /// Sweeps that deleted anything so far. A ticket is a reading of it.
+    /// Batches that recorded a delete and have ended, finished or cancelled. A ticket is a reading
+    /// of it.
     sweeps: u64,
-    /// What each sweep deleted, by its number in `sweeps`, kept while an open ticket predates it.
+    /// What each batch deletes, by the number in `sweeps` it ends as, kept while the batch runs
+    /// and while an open ticket predates it. So the oldest open ticket bounds it: a publish held
+    /// open across a long fold keeps every batch swept meanwhile, up to `RECLAIM_GATE_BATCH` keys
+    /// each, and its check looks each object it names up in them.
     deleted: VecDeque<(u64, Arc<HashSet<String>>)>,
     /// Open tickets, by the reading each was taken at.
     open: BTreeMap<u64, usize>,
@@ -100,6 +111,7 @@ impl ReclaimFence {
     pub(in crate::supertable) async fn sweep(&self) -> Sweeping<'_> {
         Sweeping {
             fence: self,
+            recorded: false,
             _gate: self.gate.write().await,
         }
     }
@@ -119,6 +131,7 @@ impl ReclaimFence {
         PublishTicket {
             fence: Arc::clone(self),
             at,
+            inherited_through: AtomicU64::new(0),
         }
     }
 }
@@ -127,35 +140,52 @@ impl ReclaimFence {
 /// dropped.
 pub(in crate::supertable) struct Sweeping<'a> {
     fence: &'a ReclaimFence,
+    /// Whether the batch recorded a delete, so that dropping it ends a sweep.
+    recorded: bool,
     _gate: RwLockWriteGuard<'a, ()>,
 }
 
 impl Sweeping<'_> {
-    /// Record that this batch deleted `keys`, for the publishes whose tickets predate it, and let
-    /// the fence go. Record every key the batch tried to delete: a publish asks storage about
-    /// each, so one still there costs a request and nothing more.
-    pub(in crate::supertable) fn deleted(self, keys: HashSet<String>) {
+    /// Record that this batch deletes `keys`, for every publish whose ticket is taken before the
+    /// batch is dropped. Record them before the deletes: a batch dropped part way through them,
+    /// its sweep cancelled, has still told those publishes, and a key whose delete failed costs a
+    /// publish a request to storage and nothing more.
+    pub(in crate::supertable) fn deleting(&mut self, keys: Arc<HashSet<String>>) {
         if keys.is_empty() {
             return;
         }
         let mut log = self.fence.log();
-        log.sweeps += 1;
-        // A ticket taken from here on reads the new count, and its publish uploads after these
-        // deletes; only a ticket open now can have found one of them stored before it went.
-        if !log.open.is_empty() {
-            let sweep = log.sweeps;
-            log.deleted.push_back((sweep, Arc::new(keys)));
-        }
+        // Numbered as the sweep this batch ends: a ticket taken while its deletes run reads the
+        // count before it, and so sees them.
+        let sweep = log.sweeps + 1;
+        log.deleted.push_back((sweep, keys));
+        self.recorded = true;
     }
 
     /// Let the fence go without recording a delete, for a sweep that found nothing it may delete.
     pub(in crate::supertable) fn release(self) {}
 }
 
+impl Drop for Sweeping<'_> {
+    /// End the sweep while the gate is still held: a ticket taken from here on reads the new count,
+    /// and its publish can find stored only what the batch left. A batch cancelled mid-delete is
+    /// the exception: a DELETE it had already sent can still land after the gate goes.
+    fn drop(&mut self) {
+        if self.recorded {
+            let mut log = self.fence.log();
+            log.sweeps += 1;
+            log.prune();
+        }
+    }
+}
+
 /// A publish's place against the sweeps on its handle; see [`ReclaimFence::ticket`].
 pub(crate) struct PublishTicket {
     fence: Arc<ReclaimFence>,
     at: u64,
+    /// The newest batch an attempt was given up for, over an object the base names too; none
+    /// while zero. One refusal per deleting batch: the caller's put-back is checked again.
+    inherited_through: AtomicU64,
 }
 
 impl Drop for PublishTicket {
@@ -184,93 +214,159 @@ impl PublishTicket {
     /// Run `publish`, the writes that end in the pointer swap, unless `manifest` names an object
     /// a sweep deleted since this ticket was taken and storage does not hold now. `written` is
     /// every URI the write itself uploads: those are absent by design until it runs, so only the
-    /// objects it does not write are checked. A missing one gives the attempt up
+    /// objects it does not write are checked. A missing object gives the attempt up
     /// ([`CommitError::SweptObject`]) with nothing published; the caller writes again what it kept
-    /// from this attempt before it retries.
+    /// from this attempt before it retries. One that `base`, the manifest the swap replaces, names
+    /// too is given up for once per batch that deleted it: the retry puts back what the caller
+    /// kept, and an object it cannot put back (one another handle published) then lands as it
+    /// would without the fence, instead of giving up every attempt. So a retry can land naming an
+    /// object a batch of this handle's sweep deleted, only when the base names it and the caller
+    /// cannot put it back: that takes another handle's publish, since a sweep here deletes only
+    /// what the live manifest does not name.
     pub(in crate::supertable) async fn publish<T>(
         &self,
         storage: &dyn StorageProvider,
+        base: &ManifestSnapshot,
         manifest: &ManifestSnapshot,
         written: &[(String, Bytes)],
         publish: impl Future<Output = Result<T, CommitError>>,
     ) -> Result<T, CommitError> {
         let _gate = self.fence.gate.read().await;
         let deleted = self.deleted_since();
+        let through = self.inherited_through.load(Ordering::Relaxed);
         if !deleted.is_empty()
-            && let Some(uri) = swept_object(storage, manifest, &deleted, written).await?
+            && let Some(gone) =
+                swept_object(storage, base, manifest, &deleted, through, written).await?
         {
+            if gone.inherited
+                && let Some(newest) = deleted.iter().map(|(sweep, _)| *sweep).max()
+            {
+                self.inherited_through.fetch_max(newest, Ordering::Relaxed);
+            }
             info!(
-                object = %uri,
+                object = %gone.uri,
                 "a sweep on this handle deleted an object this publish names; writing it again"
             );
-            return Err(CommitError::SweptObject { uri });
+            return Err(CommitError::SweptObject { uri: gone.uri });
         }
         publish.await
     }
 
-    /// What the sweeps since this ticket deleted.
-    fn deleted_since(&self) -> Vec<Arc<HashSet<String>>> {
+    /// What the batches that ended, or are deleting, since this ticket was taken delete, by the
+    /// number each ends as.
+    pub(super) fn deleted_since(&self) -> Vec<(u64, Arc<HashSet<String>>)> {
         self.fence
             .log()
             .deleted
             .iter()
             .filter(|(sweep, _)| *sweep > self.at)
-            .map(|(_, keys)| Arc::clone(keys))
+            .map(|(sweep, keys)| (*sweep, Arc::clone(keys)))
             .collect()
     }
 }
 
-/// The first object `manifest` names that a set in `deleted` holds and storage does not. The
-/// term-index root's slices and tier objects are read off the root only when a sweep deleted a
-/// term-index object: from `written` when the publish writes the root itself, else from storage.
+/// A swept object a publish names and storage does not hold, and whether its base names it too.
+struct Gone {
+    uri: String,
+    inherited: bool,
+}
+
+/// The first object `manifest` names that a batch in `deleted` holds and storage does not. One the
+/// base names too is passed over when every batch that deleted it is at most `through` (see
+/// [`PublishTicket::publish`]). Graph heads, and the term-index root with its slices and tier
+/// objects, are read only when a sweep deleted an object of their kind; one the base names too
+/// is not read when no batch after `through` deleted an object of its kind. The root is read from
+/// `written` when the publish writes it itself, else from storage. What the base names is read
+/// only when a named object may be passed over, or one is gone.
 async fn swept_object(
     storage: &dyn StorageProvider,
+    base: &ManifestSnapshot,
     manifest: &ManifestSnapshot,
-    deleted: &[Arc<HashSet<String>>],
+    deleted: &[(u64, Arc<HashSet<String>>)],
+    through: u64,
     written: &[(String, Bytes)],
-) -> Result<Option<String>, CommitError> {
-    let was_deleted = |uri: &str| deleted.iter().any(|keys| keys.contains(uri));
+) -> Result<Option<Gone>, CommitError> {
+    // One set over every batch: a ticket held through a long sweep sees thousands, and the check
+    // asks about each object the manifest names.
+    let all: HashSet<&str> = deleted
+        .iter()
+        .flat_map(|(_, keys)| keys.iter().map(String::as_str))
+        .collect();
+    // The batches after the newest one an attempt was already given up for, whose objects are
+    // never passed over. Batches number from one, so with none given up for these are all.
+    let newer = || {
+        deleted
+            .iter()
+            .filter(move |(sweep, _)| *sweep > through)
+            .map(|(_, keys)| keys)
+    };
     let uploads: HashSet<&str> = written.iter().map(|(uri, _)| uri.as_str()).collect();
-    let named: Vec<String> = list_refs(manifest)
-        .filter(|uri| !uploads.contains(*uri))
-        .filter(|uri| was_deleted(uri))
+    // Deleted by a sweep, and not put back by this publish's own write.
+    let swept = |uri: &str| all.contains(uri) && !uploads.contains(uri);
+    let inheritable = |uri: &str| !newer().any(|keys| keys.contains(uri));
+    let fresh_kind = |prefix: &str| {
+        newer()
+            .flat_map(|keys| keys.iter())
+            .any(|key| key.starts_with(prefix))
+    };
+
+    let named = list_refs(manifest)
+        .filter(|uri| swept(uri))
         .map(str::to_owned)
         .collect();
-    if let Some(gone) = first_absent(storage, named).await? {
-        return Ok(Some(gone));
+    let gone = first_gone(storage, named, inheritable, || async {
+        Ok(list_refs(base).map(str::to_owned).collect())
+    })
+    .await?;
+    if gone.is_some() {
+        return Ok(gone);
     }
+
     // A graph head names its base and steps, which a sweep deletes like any other object once no
     // manifest names the head. Found stored, the head alone would pass the check above.
-    if deleted
+    if all
         .iter()
-        .flat_map(|keys| keys.iter())
         .any(|key| key.starts_with(SLOW_VECTOR_STATE_STORAGE_PREFIX))
     {
-        let mut named = Vec::new();
-        for head in centroid_graph_heads(manifest) {
-            let objects =
-                centroid_graph_objects(storage, head)
-                    .await
-                    .map_err(|error| match error {
-                        GcError::Storage(error) => CommitError::Storage(error),
-                        error => CommitError::Build(BuildError::Store(error.to_string())),
-                    })?;
-            named.extend(
-                objects
-                    .into_iter()
-                    .filter(|uri| !uploads.contains(uri.as_str()))
-                    .filter(|uri| was_deleted(uri.as_str())),
-            );
-        }
-        if let Some(gone) = first_absent(storage, named).await? {
-            return Ok(Some(gone));
+        let base_heads = centroid_graph_heads(base);
+        let pass_base_heads = !fresh_kind(SLOW_VECTOR_STATE_STORAGE_PREFIX);
+        let heads: Vec<&RoutingRef> = centroid_graph_heads(manifest)
+            .into_iter()
+            .filter(|head| {
+                !pass_base_heads || !base_heads.iter().any(|base_head| base_head.uri == head.uri)
+            })
+            .collect();
+        let named = graph_objects(storage, &heads)
+            .await?
+            .into_iter()
+            .filter(|uri| swept(uri))
+            .collect();
+        let gone = first_gone(storage, named, inheritable, || async {
+            // A gone head names nothing to a sweep, so ask for each first: one that is gone
+            // leaves the base naming every object (see `Named::All`).
+            for head in &base_heads {
+                storage.head(&head.uri).await?;
+            }
+            graph_objects(storage, &base_heads).await
+        })
+        .await?;
+        if gone.is_some() {
+            return Ok(gone);
         }
     }
-    let swept_term_index = deleted
+
+    if !all
         .iter()
-        .flat_map(|keys| keys.iter())
-        .any(|key| key.starts_with(TERM_INDEX_STORAGE_PREFIX));
-    let Some(reference) = manifest.term_index_ref().filter(|_| swept_term_index) else {
+        .any(|key| key.starts_with(TERM_INDEX_STORAGE_PREFIX))
+    {
+        return Ok(None);
+    }
+    let base_root = base.term_index_ref();
+    let pass_base_root = !fresh_kind(TERM_INDEX_STORAGE_PREFIX);
+    // A root the base names too was published, with every object it names, before this attempt.
+    let Some(reference) = manifest.term_index_ref().filter(|reference| {
+        !pass_base_root || base_root.is_none_or(|base| base.uri != reference.uri)
+    }) else {
         return Ok(None);
     };
     let root = match written_root(reference.uri.as_str(), written) {
@@ -290,14 +386,133 @@ async fn swept_object(
             );
             return Ok(None);
         }
-        Err(TermIndexError::Storage(error)) => return Err(CommitError::Storage(error)),
-        Err(error) => return Err(CommitError::Build(BuildError::Store(error.to_string()))),
+        Err(error) => return Err(commit_error(error)),
     };
-    let named: Vec<String> = term_index::object_uris(&root)
-        .filter(|uri| !uploads.contains(uri.as_str()))
-        .filter(|uri| was_deleted(uri.as_str()))
+    let named = term_index::object_uris(&root)
+        .filter(|uri| swept(uri))
         .collect();
-    first_absent(storage, named).await
+    first_gone(storage, named, inheritable, || async {
+        let Some(base_root) = base_root else {
+            return Ok(HashSet::new());
+        };
+        let root = term_index::load_root(storage, base_root)
+            .await
+            .map_err(commit_error)?;
+        Ok(term_index::object_uris(&root).collect())
+    })
+    .await
+}
+
+/// The first of `named` storage does not hold, passing over the `inheritable` ones the base
+/// names too. What the base names is read only when one is inheritable or one is gone.
+async fn first_gone<F, Fut>(
+    storage: &dyn StorageProvider,
+    mut named: Vec<String>,
+    inheritable: impl Fn(&str) -> bool,
+    base_names: F,
+) -> Result<Option<Gone>, CommitError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<HashSet<String>, CommitError>>,
+{
+    if named.is_empty() {
+        return Ok(None);
+    }
+    let mut base = BaseNames {
+        read: Some(base_names),
+        names: Named::These(HashSet::new()),
+    };
+    if named.iter().any(|uri| inheritable(uri)) {
+        let base = base.get().await;
+        named.retain(|uri| !(inheritable(uri) && base.contains(uri)));
+    }
+    let Some(uri) = first_absent(storage, named).await? else {
+        return Ok(None);
+    };
+    Ok(Some(Gone {
+        inherited: base.get().await.contains(&uri),
+        uri,
+    }))
+}
+
+/// What the base manifest names, read on first need and at most once.
+struct BaseNames<F> {
+    read: Option<F>,
+    names: Named,
+}
+
+/// The objects a base manifest names.
+enum Named {
+    These(HashSet<String>),
+    /// The record of them is gone: deleted, with what it named, by a sweep that did not see the
+    /// base (another handle published it). A swept object a publish names is then taken as
+    /// inherited from it, as the publish built on a copy read before the sweep.
+    All,
+}
+
+impl Named {
+    fn contains(&self, uri: &str) -> bool {
+        match self {
+            Named::These(names) => names.contains(uri),
+            Named::All => true,
+        }
+    }
+}
+
+impl<F, Fut> BaseNames<F>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<HashSet<String>, CommitError>>,
+{
+    /// A base that cannot be read for another reason names nothing: every swept object is then
+    /// checked, and none gone is inherited.
+    async fn get(&mut self) -> &Named {
+        if let Some(read) = self.read.take() {
+            self.names = match read().await {
+                Ok(names) => Named::These(names),
+                Err(CommitError::Storage(StorageError::NotFound { uri })) => {
+                    warn!(
+                        object = %uri,
+                        "what the base manifest names is gone; taking each swept object this publish names as inherited"
+                    );
+                    Named::All
+                }
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "could not read what the base manifest names; checking every swept object this publish names"
+                    );
+                    Named::These(HashSet::new())
+                }
+            };
+        }
+        &self.names
+    }
+}
+
+/// A term-index load error as a commit error, keeping a storage error's kind.
+fn commit_error(error: TermIndexError) -> CommitError {
+    match error {
+        TermIndexError::Storage(error) => CommitError::Storage(error),
+        error => CommitError::Build(BuildError::Store(error.to_string())),
+    }
+}
+
+/// The base and steps of every graph in `heads`.
+async fn graph_objects(
+    storage: &dyn StorageProvider,
+    heads: &[&RoutingRef],
+) -> Result<HashSet<String>, CommitError> {
+    let mut objects = HashSet::new();
+    for head in heads {
+        objects.extend(centroid_graph_objects(storage, head).await.map_err(
+            |error| match error {
+                GcError::Storage(error) => CommitError::Storage(error),
+                error => CommitError::Build(BuildError::Store(error.to_string())),
+            },
+        )?);
+    }
+    Ok(objects)
 }
 
 /// The bytes of the root at `uri`, when the publish writes it itself.
@@ -364,8 +579,24 @@ mod tests {
         ticket
             .deleted_since()
             .iter()
-            .flat_map(|keys| keys.iter().cloned())
+            .flat_map(|(_, keys)| keys.iter().cloned())
             .collect()
+    }
+
+    /// A ticket taken while a batch is still deleting sees that batch: its publish may have found
+    /// one of the batch's objects stored before the delete reached it. One taken once the batch is
+    /// dropped does not.
+    #[tokio::test]
+    async fn a_ticket_taken_while_a_batch_deletes_sees_it() {
+        let fence = Arc::new(ReclaimFence::default());
+        let mut sweeping = fence.sweep().await;
+        sweeping.deleting(Arc::new(keys(&["x"])));
+        let during = fence.ticket();
+        drop(sweeping);
+        let after = fence.ticket();
+
+        assert_eq!(swept(&during), keys(&["x"]));
+        assert!(swept(&after).is_empty());
     }
 
     /// A ticket sees what the sweeps after it deleted and nothing from before it, and a sweep is
@@ -373,11 +604,11 @@ mod tests {
     #[tokio::test]
     async fn a_ticket_sees_the_sweeps_after_it_and_the_log_forgets_them_with_it() {
         let fence = Arc::new(ReclaimFence::default());
-        fence.sweep().await.deleted(keys(&["before"]));
+        fence.sweep().await.deleting(Arc::new(keys(&["before"])));
         let early = fence.ticket();
-        fence.sweep().await.deleted(keys(&["a"]));
+        fence.sweep().await.deleting(Arc::new(keys(&["a"])));
         let late = fence.ticket();
-        fence.sweep().await.deleted(keys(&["b"]));
+        fence.sweep().await.deleting(Arc::new(keys(&["b"])));
 
         assert_eq!(swept(&early), keys(&["a", "b"]));
         assert_eq!(swept(&late), keys(&["b"]));
@@ -400,6 +631,8 @@ mod tests {
         let st =
             Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
                 .expect("create");
+        // The manifest a publish of the commit's would replace: it names none of its objects.
+        let base = st.inner().manifest.load_full();
         let mut writer = st.writer().expect("writer");
         writer
             .append(&build_title_batch(&["alpha"]))
@@ -423,10 +656,13 @@ mod tests {
         storage.delete(&root.uri).await.expect("delete root");
         let fence = Arc::new(ReclaimFence::default());
         let ticket = fence.ticket();
-        fence.sweep().await.deleted(keys(&[slice_uri.as_str()]));
+        fence
+            .sweep()
+            .await
+            .deleting(Arc::new(keys(&[slice_uri.as_str()])));
 
         let published = ticket
-            .publish(storage.as_ref(), &manifest, &[], async {
+            .publish(storage.as_ref(), &base, &manifest, &[], async {
                 Ok::<_, CommitError>("published")
             })
             .await;
@@ -439,7 +675,7 @@ mod tests {
     #[tokio::test]
     async fn a_sweep_no_ticket_predates_is_not_kept() {
         let fence = Arc::new(ReclaimFence::default());
-        fence.sweep().await.deleted(keys(&["gone"]));
+        fence.sweep().await.deleting(Arc::new(keys(&["gone"])));
         assert!(fence.log().deleted.is_empty());
         let tickets: Vec<_> = (0..TICKETS).map(|_| fence.ticket()).collect();
         assert!(tickets.iter().all(|ticket| swept(ticket).is_empty()));
@@ -455,6 +691,8 @@ mod tests {
         let st =
             Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
                 .expect("create");
+        // The manifest a publish of the commit's would replace: it names none of its objects.
+        let base = st.inner().manifest.load_full();
         let mut writer = st.writer().expect("writer");
         writer
             .append(&build_title_batch(&["alpha"]))
@@ -474,11 +712,14 @@ mod tests {
         // A sweep deleted the part after this ticket was taken.
         let fence = Arc::new(ReclaimFence::default());
         let ticket = fence.ticket();
-        fence.sweep().await.deleted(keys(&[part_uri.as_str()]));
+        fence
+            .sweep()
+            .await
+            .deleting(Arc::new(keys(&[part_uri.as_str()])));
 
         let written = [(part_uri.clone(), Bytes::from_static(b"rewritten part"))];
         let published = ticket
-            .publish(storage.as_ref(), &manifest, &written, async {
+            .publish(storage.as_ref(), &base, &manifest, &written, async {
                 Ok::<_, CommitError>("published")
             })
             .await;
@@ -488,7 +729,7 @@ mod tests {
         );
 
         let refused = ticket
-            .publish(storage.as_ref(), &manifest, &[], async {
+            .publish(storage.as_ref(), &base, &manifest, &[], async {
                 Ok::<_, CommitError>("published")
             })
             .await;
@@ -508,6 +749,8 @@ mod tests {
         let st =
             Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
                 .expect("create");
+        // The manifest a publish of the commit's would replace: it names none of its objects.
+        let base = st.inner().manifest.load_full();
         let mut writer = st.writer().expect("writer");
         writer
             .append(&build_title_batch(&["alpha"]))
@@ -531,11 +774,14 @@ mod tests {
         // A sweep deleted the slice after this ticket was taken.
         let fence = Arc::new(ReclaimFence::default());
         let ticket = fence.ticket();
-        fence.sweep().await.deleted(keys(&[slice_uri.as_str()]));
+        fence
+            .sweep()
+            .await
+            .deleting(Arc::new(keys(&[slice_uri.as_str()])));
 
         let written = [(slice_uri.clone(), Bytes::from_static(b"rewritten slice"))];
         let published = ticket
-            .publish(storage.as_ref(), &manifest, &written, async {
+            .publish(storage.as_ref(), &base, &manifest, &written, async {
                 Ok::<_, CommitError>("published")
             })
             .await;
@@ -545,7 +791,7 @@ mod tests {
         );
 
         let refused = ticket
-            .publish(storage.as_ref(), &manifest, &[], async {
+            .publish(storage.as_ref(), &base, &manifest, &[], async {
                 Ok::<_, CommitError>("published")
             })
             .await;
@@ -566,6 +812,8 @@ mod tests {
         let st =
             Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
                 .expect("create");
+        // The manifest a publish of the commit's would replace: it names none of its objects.
+        let base = st.inner().manifest.load_full();
         let mut writer = st.writer().expect("writer");
         writer
             .append(&build_title_batch(&["alpha"]))
@@ -582,11 +830,14 @@ mod tests {
 
         let fence = Arc::new(ReclaimFence::default());
         let ticket = fence.ticket();
-        fence.sweep().await.deleted(keys(&[root.uri.as_str()]));
+        fence
+            .sweep()
+            .await
+            .deleting(Arc::new(keys(&[root.uri.as_str()])));
 
         let written = [(root.uri.clone(), bytes)];
         let published = ticket
-            .publish(storage.as_ref(), &manifest, &written, async {
+            .publish(storage.as_ref(), &base, &manifest, &written, async {
                 Ok::<_, CommitError>("published")
             })
             .await;
@@ -610,13 +861,13 @@ mod tests {
         let fence = Arc::new(ReclaimFence::default());
         let (slow_ticket, quick_ticket) = (fence.ticket(), fence.ticket());
         let (quick_done, slow_released) = oneshot::channel::<()>();
-        let slow = slow_ticket.publish(storage.as_ref(), &manifest, &[], async {
+        let slow = slow_ticket.publish(storage.as_ref(), &manifest, &manifest, &[], async {
             slow_released.await.expect("the quick publish ends");
             Ok::<_, CommitError>("slow")
         });
         let quick = async {
             let published = quick_ticket
-                .publish(storage.as_ref(), &manifest, &[], async {
+                .publish(storage.as_ref(), &manifest, &manifest, &[], async {
                     Ok::<_, CommitError>("quick")
                 })
                 .await;
@@ -679,7 +930,7 @@ mod tests {
                         .build()
                         .expect("sweep runtime")
                         .block_on(async {
-                            let sweeping = fence.sweep().await;
+                            let mut sweeping = fence.sweep().await;
                             let written: HashSet<String> = local
                                 .list_with_prefix(TERM_INDEX_STORAGE_PREFIX)
                                 .await
@@ -687,11 +938,12 @@ mod tests {
                                 .into_iter()
                                 .filter(|key| !before.contains(key))
                                 .collect();
+                            sweeping.deleting(Arc::new(written.clone()));
                             for key in &written {
                                 local.delete(key).await.expect("delete");
                             }
-                            sweeping.deleted(written.clone());
                             *swept.lock().expect("swept") = written;
+                            drop(sweeping);
                         });
                 })
                 .join()

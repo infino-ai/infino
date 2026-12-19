@@ -47,10 +47,7 @@ use crate::{
     supertable::{
         ManifestSnapshot,
         error::GcError,
-        gc::{
-            Batch, BatchFence, RECLAIM_GATE_BATCH, delete_objects, forget_seen_term_index_objects,
-            list_refs, term_index_slices,
-        },
+        gc::{Batch, BatchFence, RECLAIM_GATE_BATCH, delete_objects, list_refs, term_index_slices},
         handle::SupertableInner,
         manifest::{ManifestLoadError, SuperfileEntry, commit::manifest_uri, list::RoutingRef},
         wal::persistence::WalStore,
@@ -228,8 +225,7 @@ pub(in crate::supertable) async fn reclaim(
             sweeping.release();
             break;
         }
-        let swept: HashSet<String> = batch.iter().cloned().collect();
-        delete_objects(inner, &storage, batch, |key, result| match result {
+        delete_objects(inner, &storage, sweeping, batch, |key, result| match result {
             Ok(()) => report.deleted += 1,
             Err(error) => {
                 report.failed += 1;
@@ -237,10 +233,6 @@ pub(in crate::supertable) async fn reclaim(
             }
         })
         .await;
-        // After the deletes, so a record of objects found stored made while they ran is dropped
-        // with them.
-        forget_seen_term_index_objects(inner, &swept);
-        sweeping.deleted(swept);
     }
 
     let latest = inner.manifest.load_full();
@@ -396,9 +388,10 @@ impl SupertableInner {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashMap,
         fmt,
         fs::{File, FileTimes, create_dir_all, read, read_dir, write},
-        future::Future,
+        future::{Future, pending},
         iter,
         ops::Range,
         path::Path,
@@ -417,6 +410,7 @@ mod tests {
     use tempfile::{TempDir, tempdir};
     use tokio::{
         runtime::Builder,
+        select,
         sync::{Notify, oneshot},
         time::timeout,
     };
@@ -437,7 +431,7 @@ mod tests {
                 commit::{MANIFEST_PARTS_DIR, POINTER_PATH, PointerFile},
                 list::RoutingRef,
                 part::ContentHash,
-                term_index::STORAGE_PREFIX as TERM_INDEX_STORAGE_PREFIX,
+                term_index::{STORAGE_PREFIX as TERM_INDEX_STORAGE_PREFIX, slice_uri, tier_uri},
             },
             writer::{
                 CommitListMetadata, Swept, persist_commit_async, put_content_addressed,
@@ -463,8 +457,9 @@ mod tests {
     /// Local storage wrapped so a test can see and steer what the sweep does: it counts LISTs,
     /// can hold the next pointer swap until released (a commit stalled between its upload and its
     /// pointer swap), can fail pointer reads, can run a hook once a sweep has finished a chosen
-    /// number of deletes or before each pointer read it makes holding a fence, and can record what
-    /// is read while a sweep holds a fence.
+    /// number of deletes or before each pointer read it makes holding a fence, can hold every
+    /// delete past a chosen number, and records what is read, all of it and what a sweep reads
+    /// while it holds a fence.
     struct Hooked {
         inner: Arc<dyn StorageProvider>,
         lists: AtomicUsize,
@@ -476,9 +471,17 @@ mod tests {
         delete_hook: Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>>,
         lose_swap_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         after_lost_swap_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Deletes begun since [`Self::stall_deletes_after`] armed the stall.
+        delete_calls: AtomicUsize,
+        /// How many deletes run before the rest are held for good; `usize::MAX` holds none.
+        deletes_let_through: AtomicUsize,
+        /// Woken once the last delete let through has returned.
+        let_through_deleted: Notify,
         /// The fence whose sweeps [`Self::read_under_fence`] records reads under, once armed.
         watched_fence: Mutex<Option<Arc<ReclaimFence>>>,
         read_under_fence: Mutex<Vec<String>>,
+        /// Every object read and prefix listed, by URI, in order.
+        reads: Mutex<Vec<String>>,
         /// Run before each pointer read made while a sweep holds `.0`; see
         /// [`Self::run_before_fenced_pointer_reads`].
         fenced_read_hook: Mutex<Option<(Arc<ReclaimFence>, Arc<dyn Fn() + Send + Sync>)>>,
@@ -507,8 +510,12 @@ mod tests {
                 delete_hook: Mutex::new(None),
                 lose_swap_hook: Mutex::new(None),
                 after_lost_swap_hook: Mutex::new(None),
+                delete_calls: AtomicUsize::new(0),
+                deletes_let_through: AtomicUsize::new(usize::MAX),
+                let_through_deleted: Notify::new(),
                 watched_fence: Mutex::new(None),
                 read_under_fence: Mutex::new(Vec::new()),
+                reads: Mutex::new(Vec::new()),
                 fenced_read_hook: Mutex::new(None),
                 in_fenced_read_hook: AtomicBool::new(false),
             })
@@ -521,7 +528,14 @@ mod tests {
             *self.watched_fence.lock().expect("watched fence") = Some(fence);
         }
 
+        /// How many times `uri` was read so far.
+        fn reads_of(&self, uri: &str) -> usize {
+            let reads = self.reads.lock().expect("reads");
+            reads.iter().filter(|read| *read == uri).count()
+        }
+
         fn read(&self, uri: &str) {
+            self.reads.lock().expect("reads").push(uri.to_owned());
             let swept = self
                 .watched_fence
                 .lock()
@@ -579,6 +593,13 @@ mod tests {
         fn run_after_deletes(&self, after: usize, hook: Box<dyn FnOnce() + Send>) {
             self.deletes.store(0, Ordering::Relaxed);
             *self.delete_hook.lock().expect("delete hook slot") = Some((after, hook));
+        }
+
+        /// From now on, let `through` deletes run and hold every later one until its future is
+        /// dropped, waking [`Self::let_through_deleted`] once the last let through returns.
+        fn stall_deletes_after(&self, through: usize) {
+            self.delete_calls.store(0, Ordering::SeqCst);
+            self.deletes_let_through.store(through, Ordering::SeqCst);
         }
 
         fn pointer_read(&self, uri: &str) -> Result<(), StorageError> {
@@ -685,7 +706,15 @@ mod tests {
                 .lock()
                 .expect("fenced read hook slot")
                 .take();
+            let call = self.delete_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let let_through = self.deletes_let_through.load(Ordering::SeqCst);
+            if call > let_through {
+                pending::<()>().await;
+            }
             let result = self.inner.delete(uri).await;
+            if call == let_through {
+                self.let_through_deleted.notify_one();
+            }
             let deleted = self.deletes.fetch_add(1, Ordering::Relaxed) + 1;
             let hook = {
                 let mut slot = self.delete_hook.lock().expect("delete hook slot");
@@ -1406,6 +1435,222 @@ mod tests {
         );
     }
 
+    /// A sweep dropped while its batch deletes, as a cancelled `gc` is, has already recorded the
+    /// batch: a publish whose ticket predates it sees every object the batch deleted. Recorded
+    /// only once the deletes returned, the batch went with the dropped sweep, and that publish
+    /// could name an object it took. The drop also forgets the batch's term-index objects from
+    /// those the handle found stored, which maintenance trusts over asking storage, and keeps the
+    /// rest.
+    #[test]
+    fn a_sweep_dropped_mid_batch_has_recorded_what_it_deleted() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let (st, _replaced, _publisher) = raced_sweep_fixture(&dir, &storage);
+        let ticket = st.inner().reclaim_fence.ticket();
+        let stored = || -> HashSet<String> {
+            block_on(storage.list_with_prefix(""))
+                .expect("list")
+                .into_iter()
+                .collect()
+        };
+        let before = stored();
+        // Every slice and tier object stored is recorded as found stored, beside one no sweep
+        // deletes.
+        let found: HashMap<String, ContentHash> = before
+            .iter()
+            .filter(|uri| uri.starts_with(TERM_INDEX_STORAGE_PREFIX))
+            .map(|uri| {
+                let bytes = read(dir.path().join(uri)).expect("read a term-index object");
+                (uri.clone(), ContentHash::of(&bytes))
+            })
+            .filter(|(uri, hash)| slice_uri(hash) == *uri || tier_uri(hash) == *uri)
+            .collect();
+        let kept = ContentHash::of(b"found stored, and no sweep deletes it");
+        st.inner()
+            .term_index_objects_seen
+            .lock()
+            .expect("seen")
+            .extend(found.values().copied().chain([kept]));
+        storage.stall_deletes_after(1);
+
+        let dropped = block_on(async {
+            select! {
+                biased;
+                () = storage.let_through_deleted.notified() => true,
+                _ = gc_storage_sweep_for_inner(st.inner(), Duration::ZERO) => false,
+            }
+        });
+
+        assert!(
+            dropped,
+            "the sweep was dropped while its batch was deleting"
+        );
+        let deleted: HashSet<String> = before.difference(&stored()).cloned().collect();
+        assert!(
+            !deleted.is_empty(),
+            "a delete ran before the sweep was dropped"
+        );
+        let seen_by_ticket: HashSet<String> = ticket
+            .deleted_since()
+            .iter()
+            .flat_map(|(_, keys)| keys.iter().cloned())
+            .collect();
+        assert!(
+            deleted.is_subset(&seen_by_ticket),
+            "deleted {deleted:?}, but a ticket open before the sweep sees {seen_by_ticket:?}"
+        );
+        let seen = st
+            .inner()
+            .term_index_objects_seen
+            .lock()
+            .expect("seen")
+            .clone();
+        let batch_objects: Vec<&ContentHash> = seen_by_ticket
+            .iter()
+            .filter_map(|uri| found.get(uri))
+            .collect();
+        assert!(
+            !batch_objects.is_empty(),
+            "the batch held slices or tier objects"
+        );
+        assert!(
+            batch_objects.iter().all(|hash| !seen.contains(*hash)),
+            "the dropped sweep forgot the batch's term-index objects found stored"
+        );
+        assert!(
+            seen.contains(&kept),
+            "an object no sweep deleted is still trusted"
+        );
+    }
+
+    /// An object this handle's sweep deleted that another handle's commit names again is
+    /// inherited by every commit built on that one: this handle's commit, retrying after a lost
+    /// swap onto the other's, is given up once and then lands, as it would without the fence,
+    /// rather than being given up on each retry until it fails.
+    #[test]
+    fn a_commit_on_a_manifest_naming_an_object_this_handle_swept_lands() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let st = Arc::new(table(&storage));
+        commit_title(&st, "alpha");
+        let other = Supertable::open(
+            default_supertable_options()
+                .with_storage(Arc::clone(&storage) as Arc<dyn StorageProvider>),
+        )
+        .expect("open the other handle");
+        let root = st
+            .inner()
+            .manifest
+            .load_full()
+            .term_index_ref()
+            .expect("the commit published a term index")
+            .clone();
+        let slice = block_on(term_index_slices(storage.as_ref(), &root))
+            .expect("slices")
+            .into_iter()
+            .next()
+            .expect("a term-index slice");
+
+        let (sweeper, fence, hook_slice) = (
+            Arc::clone(&storage),
+            Arc::clone(&st.inner().reclaim_fence),
+            slice.clone(),
+        );
+        storage.run_after_a_lost_swap(Box::new(move || {
+            block_on(async {
+                let mut sweeping = fence.sweep().await;
+                sweeping.deleting(Arc::new(HashSet::from([hook_slice.clone()])));
+                sweeper.delete(&hook_slice).await.expect("sweep the slice");
+            });
+            commit_title(&other, "bravo");
+        }));
+        commit_title(&st, "charlie");
+
+        let latest = st.inner().manifest.load_full();
+        assert_eq!(
+            latest.get_all_superfiles().len(),
+            3,
+            "this handle's commit landed on the other's"
+        );
+        let named = block_on(term_index_slices(
+            storage.as_ref(),
+            latest.term_index_ref().expect("a term index"),
+        ))
+        .expect("slices");
+        assert!(
+            named.contains(&slice) && !exists(&dir, &slice),
+            "the commit named the swept slice it inherited"
+        );
+    }
+
+    /// The check before a publish reads the base's term-index root only to decide on a swept
+    /// object the new root names: whether it is one the base names too, which gives the attempt
+    /// up once and then lands. A root kept from the base is read like a new one until then.
+    #[test]
+    fn a_publish_reads_the_base_root_only_for_a_swept_object_the_new_root_names() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let st = table(&storage);
+        commit_title(&st, "alpha");
+        let base = st.inner().manifest.load_full();
+        commit_title(&st, "bravo");
+        let manifest = st.inner().manifest.load_full();
+        let base_root = base.term_index_ref().expect("the base's root").clone();
+        let root = manifest.term_index_ref().expect("the new root").clone();
+        assert_ne!(base_root.uri, root.uri, "the commit wrote a new root");
+        let base_slices: HashSet<String> =
+            block_on(term_index_slices(storage.as_ref(), &base_root))
+                .expect("the base's slices")
+                .into_iter()
+                .collect();
+        let kept = block_on(term_index_slices(storage.as_ref(), &root))
+            .expect("slices")
+            .into_iter()
+            .find(|slice| base_slices.contains(slice))
+            .expect("the new root keeps a slice of the base's");
+        let fence = Arc::new(ReclaimFence::default());
+        let ticket = fence.ticket();
+        let publish = |base: &ManifestSnapshot| {
+            block_on(
+                ticket.publish(storage.as_ref(), base, &manifest, &[], async {
+                    Ok::<_, CommitError>(())
+                }),
+            )
+        };
+
+        let unnamed = format!("{TERM_INDEX_STORAGE_PREFIX}unnamed");
+        block_on(fence.sweep()).deleting(Arc::new(HashSet::from([unnamed])));
+        let (root_reads, base_root_reads) = (
+            storage.reads_of(&root.uri),
+            storage.reads_of(&base_root.uri),
+        );
+        publish(manifest.as_ref()).expect("the base's root kept whole");
+        assert_eq!(
+            storage.reads_of(&root.uri),
+            root_reads + 1,
+            "a root the base names is read like a new one"
+        );
+        publish(base.as_ref()).expect("a root naming no swept object");
+        assert_eq!(
+            storage.reads_of(&base_root.uri),
+            base_root_reads,
+            "the base's root is not read for a root that names no swept object"
+        );
+
+        block_on(fence.sweep()).deleting(Arc::new(HashSet::from([kept.clone()])));
+        block_on(storage.delete(&kept)).expect("sweep the kept slice");
+        assert!(
+            matches!(publish(base.as_ref()), Err(CommitError::SweptObject { ref uri }) if *uri == kept),
+            "a swept slice the base's root names gives the attempt up once"
+        );
+        publish(base.as_ref()).expect("then it lands as without the fence");
+        assert_eq!(
+            storage.reads_of(&base_root.uri),
+            base_root_reads + 2,
+            "the base's root is read once per attempt that names the swept slice"
+        );
+    }
+
     /// A pointer naming a lower id than the one the sweep checked is a table dropped and created
     /// again, its ids counted from the start: the handle refreshes only forward, so a check would
     /// keep running against the dropped table's manifest. The sweep stops instead; sending the
@@ -1614,7 +1859,7 @@ mod tests {
         storage.run_after_a_lost_swap(Box::new(move || {
             hook_swept.store(true, Ordering::SeqCst);
             block_on(async {
-                let sweeping = fence.sweep().await;
+                let mut sweeping = fence.sweep().await;
                 let layer: HashSet<String> = sweeper
                     .list_with_prefix(TERM_INDEX_STORAGE_PREFIX)
                     .await
@@ -1623,10 +1868,10 @@ mod tests {
                     .filter(|key| !before.contains(key))
                     .collect();
                 assert!(!layer.is_empty(), "the commit wrote its layer");
+                sweeping.deleting(Arc::new(layer.clone()));
                 for key in &layer {
                     sweeper.delete(key).await.expect("delete a layer object");
                 }
-                sweeping.deleted(layer);
             });
         }));
         commit(&st, "bravo");

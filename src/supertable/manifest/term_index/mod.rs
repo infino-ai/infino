@@ -536,14 +536,34 @@ impl GoneObjects {
     /// Drop from `seen` the objects a read found gone, so the check that
     /// trusts `seen` asks storage about them again (see [`check_objects`]).
     pub(crate) fn forget_seen(&self, seen: &Mutex<HashSet<ContentHash>>) {
-        let set = self.set();
-        if set.is_empty() {
-            return;
-        }
-        seen.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|hash| !set.contains(&slice_uri(hash)) && !set.contains(&tier_uri(hash)));
+        forget_seen_objects(seen, self.set().iter());
     }
+}
+
+/// Drop from `seen` the slices and tier objects among `uris`, so the check that trusts `seen`
+/// asks storage about them again (see [`check_objects`]). The rest of `seen` stays trusted.
+pub(crate) fn forget_seen_objects<'a>(
+    seen: &Mutex<HashSet<ContentHash>>,
+    uris: impl IntoIterator<Item = &'a String>,
+) {
+    let hashes: HashSet<ContentHash> = uris
+        .into_iter()
+        .filter_map(|uri| object_hash(uri))
+        .collect();
+    if hashes.is_empty() {
+        return;
+    }
+    seen.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|hash| !hashes.contains(hash));
+}
+
+/// The content hash a slice or tier object's URI names, or `None` for any other URI.
+fn object_hash(uri: &str) -> Option<ContentHash> {
+    let (stem, _extension) = uri.rsplit_once('.')?;
+    let (_kind, hex) = stem.rsplit_once('-')?;
+    let hash = ContentHash::from_hex(hex)?;
+    (slice_uri(&hash) == uri || tier_uri(&hash) == uri).then_some(hash)
 }
 
 /// Storage URIs of every slice and tier object `root` names.
@@ -8337,7 +8357,7 @@ mod tests {
                 tokio::runtime::Runtime::new()
                     .expect("runtime")
                     .block_on(async {
-                        let sweeping = fence.sweep().await;
+                        let mut sweeping = fence.sweep().await;
                         let unnamed: HashSet<String> = local
                             .list_with_prefix(STORAGE_PREFIX)
                             .await
@@ -8345,10 +8365,10 @@ mod tests {
                             .into_iter()
                             .filter(|key| !live.contains(key))
                             .collect();
+                        sweeping.deleting(Arc::new(unnamed.clone()));
                         for key in &unnamed {
                             local.delete(key).await.expect("delete an unnamed object");
                         }
-                        sweeping.deleted(unnamed.clone());
                         unnamed
                     })
             })
@@ -8418,17 +8438,17 @@ mod tests {
                 tokio::runtime::Runtime::new()
                     .expect("runtime")
                     .block_on(async {
-                        let sweeping = fence.sweep().await;
+                        let mut sweeping = fence.sweep().await;
                         let unnamed: HashSet<String> = local
                             .list_with_prefix(STORAGE_PREFIX)
                             .await
                             .expect("list")
                             .into_iter()
                             .collect();
+                        sweeping.deleting(Arc::new(unnamed.clone()));
                         for key in &unnamed {
                             local.delete(key).await.expect("delete an unnamed object");
                         }
-                        sweeping.deleted(unnamed.clone());
                         unnamed
                     })
             })
