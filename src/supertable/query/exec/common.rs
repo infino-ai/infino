@@ -78,18 +78,23 @@ use parquet::{
 };
 use rayon::{ThreadPool, prelude::*};
 use roaring::RoaringBitmap;
-use tokio::{sync::Semaphore, task::JoinError, time::sleep};
+use tokio::{
+    sync::Semaphore,
+    task::JoinError,
+    time::{self, sleep},
+};
 use tracing::{Instrument, Span, warn};
 
 use crate::{
     error::{capped_column_list, closest_name},
     memory::{
         ConnectionMemoryBudget, LONGEST_REST, ROOM_WAIT, StatementMemory,
-        a_running_statement_accounts_for, collect_unless_stopped, hand_back_freed, kept_covers,
-        metered, over_process_limit, process_limit, process_limit_exceeded, process_over_limit,
-        process_over_limit_after_hand_back, release_could_cover, release_kept,
+        a_running_statement_accounts_for, collect_unless_stopped, hand_back_freed,
+        hand_back_freed_everywhere, handed_back_since, kept_covers, metered, over_process_limit,
+        over_process_limit_while_draining, process_limit, process_limit_exceeded,
+        process_over_limit, process_over_limit_after_hand_back, release_could_cover, release_kept,
         stop::{current as current_stop, stopping},
-        stopped_lately, tolerance,
+        stopped_lately, stopped_statements_hold, tolerance,
     },
     runtime_bridge::{run_on_pool, run_on_pool_unless_blocking},
     runtime_metrics::{
@@ -397,6 +402,16 @@ const ROOM_DIVISOR: u64 = 10;
 /// since.
 const FUTILE_ROOM_BACKOFF: Duration = Duration::from_millis(100);
 
+/// How long it waits at most while statements stopped earlier still hold more than the process is
+/// over by. Their work ends only where each task next waits, so the more partitions and the busier
+/// the runtime, the longer that takes: a union of 50 aggregates on 16 cores takes most of a second.
+const DRAIN_WAIT: Duration = Duration::from_secs(10);
+
+/// How long that wait goes on without what the stopped statements hold falling: their work ends
+/// task by task, so a drain that stops falling has a task stuck in a long poll, and a statement
+/// waiting longer would only hold what it holds (an update or delete holds its table's writer).
+const DRAIN_STALL: Duration = ROOM_WAIT;
+
 /// While memory is given back for a running statement, the process may grow by [`tolerance`] over
 /// this before the statement is refused. Counted from where the process is, not from the limit: a
 /// statement just stopped can leave it well past the limit without anything growing.
@@ -434,12 +449,19 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
     let limit = process_limit();
     if let Some(limit) = limit
         && process_over_limit(limit).is_some()
-        && let Some(anon) = still_over_after_waiting(|kept, longest_rest| {
-            still_over_after_making_room(limit, kept, longest_rest)
-        })
+        && let Some(anon) = still_over_after_waiting(
+            limit,
+            stopped_statements_hold,
+            handed_back_since,
+            |kept, longest_rest| still_over_after_making_room(limit, kept, longest_rest),
+        )
         .await
     {
-        return Err(over_process_limit(anon, limit));
+        return Err(over_process_limit_while_draining(
+            anon,
+            limit,
+            stopped_statements_hold(),
+        ));
     }
     let running = NoteIfStopped(StatementMemory::start());
     let unfinished = running.0.stop().clone().drop_guard();
@@ -559,22 +581,45 @@ impl Drop for NoteIfStopped {
     }
 }
 
-/// `make_room`'s reading of the process, tried again for up to [`ROOM_WAIT`]. Only for a statement
-/// not yet started, which holds no memory while it waits. Only the first try may let go of what is
-/// kept: the later ones wait for stopped statements to let theirs go. The last one takes no more
-/// rest after a slow hand-back, so the statement is not refused for memory freed since that one.
+/// `make_room`'s reading of the process, tried again for up to [`ROOM_WAIT`], or for up to
+/// [`DRAIN_WAIT`] while what stopped statements still hold (`draining`) covers how far the process
+/// is over `limit` and has fallen in the last [`DRAIN_STALL`]. Only for a statement not yet
+/// started, which holds no memory while it waits, so it never waits on itself. Only the first try
+/// may let go of what is kept: the later ones wait for stopped statements to let theirs go.
+///
+/// Whether a try is the last is known before it runs, from the reading before it. The last takes
+/// no more rest after a slow hand-back, so the statement is not refused for memory freed since
+/// that one, unless a hand-back started (`handed_back_since`) after this statement's first try
+/// ended: that one, its own or another statement's, gave back what was freed while it waited.
+/// Statements waiting together so share one more hand-back, not one each. The tries before it
+/// rest, however long the drain lasts.
 async fn still_over_after_waiting<F: Future<Output = Option<u64>>>(
+    limit: u64,
+    draining: impl Fn() -> u64,
+    handed_back_since: impl Fn(Instant) -> bool,
     mut try_room: impl FnMut(Kept, Duration) -> F,
 ) -> Option<u64> {
-    let give_up = Instant::now() + ROOM_WAIT;
-    let mut kept = Kept::MayGoUnlessHeld;
+    let started = time::Instant::now();
+    let (mut lowest, mut fell) = (draining(), started);
+    let (mut kept, mut waiting_since, mut over) = (Kept::MayGoUnlessHeld, None, None);
     loop {
-        let last = Instant::now() >= give_up;
-        let longest_rest = if last { Duration::ZERO } else { LONGEST_REST };
-        let over = try_room(mem::replace(&mut kept, Kept::Stays), longest_rest).await?;
-        if last {
-            return Some(over);
+        let now = draining();
+        if now < lowest {
+            (lowest, fell) = (now, time::Instant::now());
         }
+        let waited = started.elapsed();
+        let drains = waited < DRAIN_WAIT
+            && fell.elapsed() < DRAIN_STALL
+            && over.is_some_and(|anon: u64| now >= anon.saturating_sub(limit));
+        let last = waited >= ROOM_WAIT && !drains;
+        let rests = !last || waiting_since.is_some_and(&handed_back_since);
+        let longest_rest = if rests { LONGEST_REST } else { Duration::ZERO };
+        let anon = try_room(mem::replace(&mut kept, Kept::Stays), longest_rest).await?;
+        if last {
+            return Some(anon);
+        }
+        waiting_since.get_or_insert_with(Instant::now);
+        over = Some(anon);
         sleep(FUTILE_ROOM_BACKOFF).await;
     }
 }
@@ -623,7 +668,7 @@ impl Kept {
 /// the process's memory if it is still over, and how long its purges took. Letting kept memory go takes
 /// a second purge, to see how far the process shrank: on glibc each can take 200 ms on a heap of 5 GB.
 fn make_room(limit: u64, kept: Kept) -> (Option<u64>, Duration) {
-    let mut purging = hand_back_freed();
+    let mut purging = hand_back_freed_everywhere();
     let Some(anon) = process_over_limit(limit) else {
         return (None, purging);
     };
@@ -3217,7 +3262,7 @@ mod tests {
         execution::memory_pool::MemoryConsumer,
         prelude::{col, lit},
     };
-    use futures::future::{pending, ready};
+    use futures::future::{join_all, pending, ready};
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory, path::Path as ObjPath};
     use parquet::{
         arrow::{ArrowSchemaConverter, ArrowWriter},
@@ -3233,6 +3278,8 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    use crate::runtime_bridge::{asking_for_collects_alone, collects_asked};
     use crate::{
         memory::HandBack,
         runtime_bridge::shared_io_runtime,
@@ -5711,10 +5758,15 @@ mod tests {
     #[tokio::test]
     async fn a_wait_for_room_lets_kept_memory_go_on_its_first_try_only() {
         let tries = Mutex::new(Vec::new());
-        let over = still_over_after_waiting(|kept, _| {
-            tries.lock().expect("tries").push(kept);
-            ready(Some(OVER))
-        })
+        let over = still_over_after_waiting(
+            0,
+            || 0,
+            |_| false,
+            |kept, _| {
+                tries.lock().expect("tries").push(kept);
+                ready(Some(OVER))
+            },
+        )
         .await;
         assert_eq!(over, Some(OVER), "still over once the wait is up");
         let tries = tries.into_inner().expect("tries");
@@ -5727,23 +5779,201 @@ mod tests {
     }
 
     /// However slow the first hand-back was, a waiting statement gets another before it is refused:
-    /// memory may have been freed since.
+    /// memory may have been freed since. Unless a hand-back started after its first try: that one
+    /// gave it back.
     #[tokio::test]
     async fn a_wait_for_room_ends_with_a_hand_back_however_slow_the_last() {
+        for (handed_back, want) in [(false, 2), (true, 1)] {
+            let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false);
+            let purges = Arc::new(AtomicUsize::new(0));
+            let over = still_over_after_waiting(
+                0,
+                || 0,
+                |_| handed_back,
+                |_, longest_rest| {
+                    let purges = Arc::clone(&purges);
+                    let purge = move || {
+                        purges.fetch_add(1, Ordering::Relaxed);
+                        sleep(SLOW_PURGE);
+                        (Some(OVER), SLOW_PURGE)
+                    };
+                    hand_back.over_after(|| Some(OVER), longest_rest, |_| false, purge)
+                },
+            )
+            .await;
+            assert_eq!(over, Some(OVER));
+            assert_eq!(
+                purges.load(Ordering::Relaxed),
+                want,
+                "handed back since its first try: {handed_back}"
+            );
+        }
+    }
+
+    /// While stopped statements drain past [`ROOM_WAIT`], a waiting statement's tries keep the rest
+    /// after a slow hand-back that did not help: the allocator is purged about once a rest, not on
+    /// every try. The drain ending lets memory go, which ends the rest in the hand-back itself.
+    #[tokio::test]
+    async fn a_wait_on_a_drain_keeps_the_rest_between_hand_backs() {
+        /// What each purge reports it took, so the rest after one is [`LONGEST_REST`].
+        const PURGE_TOOK: Duration = Duration::from_millis(200);
+        let drain_for = ROOM_WAIT * 2;
         let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false);
-        let purges = Arc::new(AtomicUsize::new(0));
-        let over = still_over_after_waiting(|_, longest_rest| {
-            let purges = Arc::clone(&purges);
-            let purge = move || {
-                purges.fetch_add(1, Ordering::Relaxed);
-                sleep(SLOW_PURGE);
-                (Some(OVER), SLOW_PURGE)
+        let purged = Arc::new(Mutex::new(Vec::new()));
+        let started = Instant::now();
+        // Covers the excess and falls on every try while the drain lasts, then is gone.
+        let draining = || match drain_for.saturating_sub(started.elapsed()) {
+            Duration::ZERO => 0,
+            left => OVER.saturating_add(u64::try_from(left.as_millis()).unwrap_or(u64::MAX)),
+        };
+        let handed_back_since = |then| {
+            purged
+                .lock()
+                .expect("purged")
+                .last()
+                .is_some_and(|&at| at > then)
+        };
+        let over =
+            still_over_after_waiting(OVER, draining, handed_back_since, |_, longest_rest| {
+                let purged = Arc::clone(&purged);
+                let purge = move || {
+                    purged.lock().expect("purged").push(Instant::now());
+                    (Some(OVER * 2), PURGE_TOOK)
+                };
+                hand_back.over_after(|| Some(OVER * 2), longest_rest, |_| false, purge)
+            })
+            .await;
+        assert_eq!(over, Some(OVER * 2), "refused once the drain is gone");
+        let purged = purged.lock().expect("purged").clone();
+        let waited = started.elapsed();
+        let most = waited.as_millis() / LONGEST_REST.as_millis() + 2;
+        assert!(
+            purged.len() as u128 <= most,
+            "{} purges in {waited:?}, at most {most}: {purged:?}",
+            purged.len()
+        );
+    }
+
+    /// Statements that wait for room together share the hand-back before each is refused: one that
+    /// started after a statement's first try counts for it, so their last tries do not purge one
+    /// after another.
+    #[tokio::test]
+    async fn statements_waiting_together_keep_the_rest_between_hand_backs() {
+        /// A purge of a heap of several gigabytes on glibc.
+        const PURGE: Duration = Duration::from_millis(200);
+        /// Waiting statements, and how far apart they start: far enough that each one's last try
+        /// comes after the previous one's purge and the hand-back's own wait after it, so only
+        /// the rest can hold it off.
+        const STATEMENTS: u32 = 12;
+        const APART: Duration = PURGE
+            .saturating_add(FUTILE_ROOM_BACKOFF)
+            .saturating_add(Duration::from_millis(50));
+        /// How long after the first purge ends the purges are counted.
+        const WINDOW: Duration = Duration::from_secs(3);
+        let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false);
+        let purged = Arc::new(Mutex::new(Vec::new()));
+        let handed_back_since = |then| {
+            purged
+                .lock()
+                .expect("purged")
+                .iter()
+                .any(|&(at, _): &(Instant, Instant)| at > then)
+        };
+        let waits = (0..STATEMENTS).map(|nth| {
+            let (hand_back, handed_back_since, purged) = (&hand_back, &handed_back_since, &purged);
+            async move {
+                time::sleep(APART * nth).await;
+                still_over_after_waiting(
+                    0,
+                    || 0,
+                    handed_back_since,
+                    |_, longest_rest| {
+                        let purged = Arc::clone(purged);
+                        let purge = move || {
+                            let started = Instant::now();
+                            sleep(PURGE);
+                            purged
+                                .lock()
+                                .expect("purged")
+                                .push((started, Instant::now()));
+                            (Some(OVER), PURGE)
+                        };
+                        hand_back.over_after(|| Some(OVER), longest_rest, |_| false, purge)
+                    },
+                )
+                .await
+            }
+        });
+        let refused = join_all(waits).await;
+        assert!(
+            refused.iter().all(|over| *over == Some(OVER)),
+            "{refused:?}"
+        );
+        let purged = purged.lock().expect("purged").clone();
+        let (_, first_ended) = purged[0];
+        let in_window = purged
+            .iter()
+            .filter(|&&(started, _)| started > first_ended && started <= first_ended + WINDOW)
+            .count() as u128;
+        // Each purge holds off the next for the rest after it.
+        let most = WINDOW.as_millis() / (LONGEST_REST + PURGE).as_millis() + 1;
+        assert!(
+            in_window <= most,
+            "{in_window} purges in the {WINDOW:?} after the first, at most {most}"
+        );
+    }
+
+    /// A statement that finds the process over its limit waits past [`ROOM_WAIT`] while what
+    /// statements stopped earlier still hold covers the excess and keeps falling, is served once
+    /// they let it go, and is refused at [`DRAIN_WAIT`] if they never do. With less on its way back,
+    /// or a drain that stops falling, it waits [`ROOM_WAIT`] only.
+    #[tokio::test(start_paused = true)]
+    async fn a_statement_waits_while_stopped_statements_still_hold_the_excess() {
+        const LIMIT: u64 = 1 << 30;
+        let gone_after = ROOM_WAIT * 3;
+        // What stopped statements hold: `excess` plus a byte per millisecond left of `falls_for`,
+        // so it falls on every try while that lasts.
+        let wait = |excess: u64, falls_for: Duration, gone_after: Duration| async move {
+            let started = time::Instant::now();
+            let draining = || {
+                let left = falls_for.saturating_sub(started.elapsed());
+                excess.saturating_add(u64::try_from(left.as_millis()).unwrap_or(u64::MAX))
             };
-            hand_back.over_after(|| Some(OVER), longest_rest, |_| false, purge)
-        })
-        .await;
-        assert_eq!(over, Some(OVER));
-        assert_eq!(purges.load(Ordering::Relaxed), 2);
+            let over = still_over_after_waiting(
+                LIMIT,
+                draining,
+                |_| false,
+                |_, _| ready((started.elapsed() < gone_after).then_some(LIMIT + OVER)),
+            )
+            .await;
+            (over, started.elapsed())
+        };
+
+        let (over, waited) = wait(OVER, DRAIN_WAIT, gone_after).await;
+        assert_eq!(over, None, "served once the stopped statements let go");
+        assert!(waited >= gone_after, "waited for them: {waited:?}");
+
+        let (over, waited) = wait(OVER - 1, Duration::ZERO, gone_after).await;
+        assert_eq!(
+            over,
+            Some(LIMIT + OVER),
+            "less than the excess on its way back"
+        );
+        assert!(waited < ROOM_WAIT + FUTILE_ROOM_BACKOFF * 2, "{waited:?}");
+
+        let (over, waited) = wait(OVER, Duration::ZERO, gone_after).await;
+        assert_eq!(over, Some(LIMIT + OVER), "the drain does not fall");
+        assert!(
+            waited < DRAIN_STALL + FUTILE_ROOM_BACKOFF * 2,
+            "gave up on a drain that stopped: {waited:?}"
+        );
+
+        let (over, waited) = wait(OVER, DRAIN_WAIT * 2, Duration::MAX).await;
+        assert_eq!(over, Some(LIMIT + OVER), "they never let go");
+        assert!(
+            waited >= DRAIN_WAIT && waited < DRAIN_WAIT + FUTILE_ROOM_BACKOFF * 2,
+            "{waited:?}"
+        );
     }
 
     /// A cache keeping more than any process can be over by, counting what it is asked to let go.
@@ -5775,6 +6005,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn kept_memory_stays_while_a_running_statement_holds_the_excess() {
+        #[cfg(all(not(miri), feature = "mimalloc"))]
+        let _asking = asking_for_collects_alone();
         let cache = Arc::new(CountedRelease {
             kept: AtomicUsize::new(usize::MAX / 2),
             releases: AtomicUsize::new(0),
@@ -5805,6 +6037,21 @@ mod tests {
             cache.releases.load(Ordering::Relaxed),
             1,
             "a running statement makes room for itself"
+        );
+    }
+
+    /// Making room asks every query worker to collect, not just the calling thread: the allocator
+    /// keeps what a worker freed on that worker's own heap until the worker collects.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    #[test]
+    fn making_room_asks_the_query_workers_to_collect() {
+        let _asking = asking_for_collects_alone();
+        shared_io_runtime();
+        let asked = collects_asked();
+        make_room(u64::MAX, Kept::Stays);
+        assert!(
+            collects_asked() > asked,
+            "making room asked the query workers to collect"
         );
     }
 }
