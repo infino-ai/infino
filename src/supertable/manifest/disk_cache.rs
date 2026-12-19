@@ -435,8 +435,10 @@ impl MetadataDiskCache {
         // When it cannot, the object is not cached, as when this cache's own
         // budget is full.
         if !self.charge_shortfall().await {
-            // Reserved here and never charged there.
-            self.current_bytes.fetch_sub(size, Ordering::Release);
+            // Reserved here and never charged there. A write running beside
+            // this one may have charged a shortfall that counted these bytes;
+            // giving them back releases that excess too.
+            self.give_back(size);
             return false;
         }
         spawn_blocking(move || self.write_reserved(hash, &bytes))
@@ -465,7 +467,11 @@ impl MetadataDiskCache {
     }
 
     /// What the table's disk budget should be charged now: what this cache
-    /// holds beyond the room of the objects it keeps whole.
+    /// holds beyond the room of the objects it keeps whole. The room is a
+    /// byte count, not a set of objects: while a kept-whole object is not
+    /// fully cached, other metadata objects may use the rest of its room
+    /// uncharged. The table's disk use stays bounded by its budget plus the
+    /// room either way.
     fn charge_due(&self) -> u64 {
         self.current_bytes
             .load(Ordering::Acquire)
