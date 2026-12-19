@@ -2728,6 +2728,7 @@ impl SupertableReader {
         // queue — measured at 1M post-compact as one ~6 ms-starved slice
         // per query gating a 9.6 ms wall over ~6 ms of actual work.
         let reader_pool = Arc::clone(&manifest.options.reader_pool);
+        let block_scoring_min_rows = manifest.options.block_scoring_min_rows;
 
         // One shared fan-out (`query::dispatch::fanout`) — the same
         // orchestrator the vector path uses. It warms the tombstone
@@ -2899,24 +2900,25 @@ impl SupertableReader {
                     && score_tolerance <= 0.0
                     && range.is_none()
                     && allow.is_none()
-                    && check.is_none())
-                .then(|| must_arc.iter().chain(should_arc.iter()).next())
-                .flatten()
-                .zip(deleted)
-                .filter(|&(term, deleted)| {
-                    r.fts().is_some_and(|fts| {
-                        fts.may_score_by_block(
-                            &column_arc,
-                            &[term.as_str()],
-                            &global_idf,
-                            &scoring,
-                            k,
-                            deleted,
-                            index_locations.held(suid).and_then(|held| held.df(term)),
-                            shared.floor(),
-                        )
-                    })
-                });
+                    && check.is_none()
+                    && r.n_docs() >= block_scoring_min_rows)
+                    .then(|| must_arc.iter().chain(should_arc.iter()).next())
+                    .flatten()
+                    .zip(deleted)
+                    .filter(|&(term, deleted)| {
+                        r.fts().is_some_and(|fts| {
+                            fts.may_score_by_block(
+                                &column_arc,
+                                &[term.as_str()],
+                                &global_idf,
+                                &scoring,
+                                k,
+                                deleted,
+                                index_locations.held(suid).and_then(|held| held.df(term)),
+                                shared.floor(),
+                            )
+                        })
+                    });
                 // A query of a few distinct bare terms, every one required or any one, with
                 // nothing negated and no phrase, reads the buckets of only the spans of doc ids
                 // that can reach the floor (see `terms_block_norms`) once its postings are in,
@@ -2938,6 +2940,7 @@ impl SupertableReader {
                             && score_tolerance <= 0.0
                             && allow.is_none()
                             && check.is_none()
+                            && r.n_docs() >= block_scoring_min_rows
                     })
                     .zip(deleted)
                     .map(|(join, deleted)| {
@@ -7679,7 +7682,10 @@ mod tests {
         w.append(&build_batch(0, &refs)).expect("append");
         w.commit().expect("commit");
         for k in BY_BLOCK_KS {
-            let stored = Supertable::open(eager_options(&storage)).expect("open");
+            // A fixture's files are far below the rows block scoring pays at.
+            let mut options = eager_options(&storage);
+            options.block_scoring_min_rows = 0;
+            let stored = Supertable::open(options).expect("open");
             let got = top_k_scored(&stored, "alpha", k);
             let want = top_k_scored(&memory, "alpha", k);
             let scores = |hits: &[(String, f32)]| hits.iter().map(|h| h.1).collect::<Vec<_>>();
