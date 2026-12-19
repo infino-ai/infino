@@ -869,6 +869,18 @@ The splits below a block took 2–4% of the compaction's time and left the index
 | group_by_category | 1.04 s | 876.90 ms |
 <!-- END: bench/sql/supertable/cold -->
 
+### SQL partition sizing
+
+`ROWS_PER_PARTITION` in `src/catalog/mod.rs` comes from aggregate queries over tables of five columns, measured on a 16-core host with aggregates over all rows and over a time range:
+
+| Rows | Fastest partitions |
+| ---: | ---: |
+| 100,000 | 1 |
+| 1,000,000 | 8 |
+| 4,000,000 | 16 |
+
+On the 100,000-row table, sixteen partitions took 2.0–3.1 ms and one took 1.6–2.2 ms.
+
 <!-- BEGIN: bench/fts/superfile/quality-coverage -->
 ### Superfile FTS — posting form of every quality-battery term (1M docs, realistic corpus)
 

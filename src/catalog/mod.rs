@@ -1433,8 +1433,10 @@ impl Connection {
         // kept plan names the catalog tables to register, and what the parse
         // found about them (see `StatementPlans`).
         let kept = self.inner.statement_plans.get(sql);
-        let (statement, refs, tables) = match &kept {
-            Some((tables, _)) => (None, Vec::new(), tables.clone()),
+        // Whether the statement calls a table function: a kept plan never
+        // does (see `StatementPlans`).
+        let (statement, refs, tables, calls_functions) = match &kept {
+            Some((tables, _)) => (None, Vec::new(), tables.clone(), false),
             None => {
                 let statement = read_only_statement(&state, sql)
                     .map_err(|e| e.with_context("query_sql", None))?;
@@ -1477,7 +1479,8 @@ impl Connection {
                         named_columns(&statement, normalize).map(Arc::new)
                     },
                 };
-                (Some(statement), refs, tables)
+                let calls_functions = !calls.is_empty();
+                (Some(statement), refs, tables, calls_functions)
             }
         };
 
@@ -1539,6 +1542,24 @@ impl Connection {
                 self.open_and_register_all(&ctx, &names, cancel, registration)
                     .map_err(|e| e.with_context("query_sql", None))?,
             );
+        }
+
+        // A statement over small tables plans on fewer partitions (see
+        // [`partitions_for_rows`]), counted from the tables registered above.
+        // Only when those are all it reads: a search or graph function finds
+        // its table when it is called, and an introspection statement reads
+        // no table rows.
+        if !calls_functions && !tables.declared_types && !handles.is_empty() {
+            let rows: u64 = handles.iter().map(SupertableHandle::committed_rows).sum();
+            let state = ctx.state_ref();
+            let mut session = state.write();
+            let config = session.config();
+            let partitions = partitions_for_rows(rows, config.target_partitions());
+            session
+                .config_mut()
+                .options_mut()
+                .execution
+                .target_partitions = partitions;
         }
 
         // Search TVFs resolve their leading table-name argument through
@@ -2453,6 +2474,20 @@ fn describes_table(statement: &DFStatement) -> bool {
 
 /// Schema name DataFusion exposes its introspection views under.
 const INFORMATION_SCHEMA: &str = "information_schema";
+
+/// The rows a statement's plan gives each partition: below this many per
+/// partition, splitting a scan further costs more in repartitioning and
+/// per-partition operators than the rows it spreads. The value was measured;
+/// see `benches/README.md`.
+const ROWS_PER_PARTITION: u64 = 131_072;
+
+/// The partitions a statement whose tables hold `rows` rows is planned on:
+/// one per [`ROWS_PER_PARTITION`] rows, at least one, and never more than
+/// the session's `configured` count.
+fn partitions_for_rows(rows: u64, configured: usize) -> usize {
+    let wanted = usize::try_from(rows.div_ceil(ROWS_PER_PARTITION)).unwrap_or(usize::MAX);
+    wanted.clamp(1, configured.max(1))
+}
 
 /// The relations `statement` only ever calls as table functions: named with
 /// arguments (`FROM bm25_search('t', ...)`) and nowhere without them. A name
@@ -15279,6 +15314,160 @@ mod tests {
                     ids[at + 1]
                 );
             }
+        }
+    }
+
+    /// Rows in the small table of the partition tests: well under one partition's.
+    const SMALL_TABLE_ROWS: usize = 100;
+    /// Distinct titles in the partition tests' table: the groups the aggregate returns.
+    const PARTITION_TEST_TITLES: usize = 10;
+
+    #[test]
+    fn partitions_for_rows_gives_each_partition_its_rows() {
+        let configured = 16;
+        // An empty table, or one of a partition's rows or fewer, plans on one.
+        assert_eq!(partitions_for_rows(0, configured), 1);
+        assert_eq!(partitions_for_rows(42, configured), 1);
+        assert_eq!(partitions_for_rows(100_000, configured), 1);
+        assert_eq!(partitions_for_rows(ROWS_PER_PARTITION, configured), 1);
+        // One row more is a second partition.
+        assert_eq!(partitions_for_rows(ROWS_PER_PARTITION + 1, configured), 2);
+        assert_eq!(partitions_for_rows(1_000_000, configured), 8);
+        // Never more than the session's own count.
+        assert_eq!(partitions_for_rows(4_000_000, configured), configured);
+        assert_eq!(partitions_for_rows(u64::MAX, configured), configured);
+        // A session of one partition, or none, still plans on one.
+        assert_eq!(partitions_for_rows(1_000_000, 1), 1);
+        assert_eq!(partitions_for_rows(1_000_000, 0), 1);
+    }
+
+    /// The physical half of a statement's `EXPLAIN` output, where a plan's
+    /// partition count shows.
+    fn physical_plan(conn: &Connection, sql: &str) -> String {
+        let explain = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+        let text = pretty_format_batches(&explain)
+            .expect("format explain")
+            .to_string();
+        text[text.find("physical_plan").expect("physical plan row")..].to_owned()
+    }
+
+    /// The target partition count the connection's own session was built with.
+    /// An `EXPLAIN` must have built that session first.
+    fn connection_target_partitions(conn: &Connection) -> usize {
+        conn.inner
+            .sql_session_template
+            .built()
+            .expect("the EXPLAIN built the connection's session")
+            .config()
+            .target_partitions()
+    }
+
+    #[test]
+    fn a_statement_over_a_small_table_plans_on_one_partition_until_it_grows() {
+        let conn = connect("memory://").expect("connect");
+        let t = conn
+            .create_table("t", schema_id_title(), IndexSpec::new())
+            .expect("create t");
+        let titles: Vec<String> = (0..SMALL_TABLE_ROWS)
+            .map(|i| format!("title {}", i % PARTITION_TEST_TITLES))
+            .collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        t.append(&build_title_batch(&refs), None).expect("append");
+
+        // An ordinary aggregate, so the plan shows the session's partition count:
+        // the covered-aggregate rewrite answers COUNT(*) from manifest
+        // statistics on a one-partition synthetic scan, which never splits.
+        let sql = "SELECT title, COUNT(DISTINCT title) AS n FROM t GROUP BY title ORDER BY title";
+        let counts = |conn: &Connection| -> usize {
+            conn.query_sql(sql)
+                .expect("aggregate")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum()
+        };
+
+        // Twice: the second run plans from the statement's kept plan.
+        for run in 0..2 {
+            let plan = physical_plan(&conn, sql);
+            assert!(
+                !plan.contains("RepartitionExec"),
+                "run {run}: a {SMALL_TABLE_ROWS}-row table is split across partitions:\n{plan}"
+            );
+            assert_eq!(
+                counts(&conn),
+                PARTITION_TEST_TITLES,
+                "run {run}: one group per title"
+            );
+        }
+
+        // Grown past a partition's rows, the same statement is split again.
+        // This assertion needs a connection whose session starts with more
+        // than one target partition, as on a multi-core host. On a one-core
+        // host it starts with one, so there is nothing to split and only the
+        // row-count assertion below applies.
+        let configured = connection_target_partitions(&conn);
+        let grown_rows = usize::try_from(ROWS_PER_PARTITION).expect("fits") + 1;
+        let grown: Vec<String> = (0..grown_rows)
+            .map(|i| format!("title {}", i % PARTITION_TEST_TITLES))
+            .collect();
+        let refs: Vec<&str> = grown.iter().map(String::as_str).collect();
+        t.append(&build_title_batch(&refs), None).expect("append");
+        if configured > 1 {
+            let plan = physical_plan(&conn, sql);
+            assert!(
+                plan.contains("RepartitionExec"),
+                "a table past {ROWS_PER_PARTITION} rows is not split:\n{plan}"
+            );
+        }
+        assert_eq!(
+            counts(&conn),
+            PARTITION_TEST_TITLES,
+            "one group per title after the append"
+        );
+    }
+
+    #[test]
+    fn a_statement_calling_a_table_function_keeps_the_sessions_partitions() {
+        let conn = connect("memory://").expect("connect");
+        let docs = conn
+            .create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("create docs");
+        let small = conn
+            .create_table("small", schema_id_title(), IndexSpec::new())
+            .expect("create small");
+        let titles: Vec<String> = (0..SMALL_TABLE_ROWS)
+            .map(|i| format!("title {}", i % PARTITION_TEST_TITLES))
+            .collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        for table in [&docs, &small] {
+            table
+                .append(&build_title_batch(&refs), None)
+                .expect("append");
+        }
+
+        // Read by name, the two small tables are planned on one partition.
+        let plain = "SELECT small.title FROM small JOIN docs ON docs.title = small.title";
+        let plan = physical_plan(&conn, plain);
+        assert!(
+            !plan.contains("RepartitionExec"),
+            "two {SMALL_TABLE_ROWS}-row tables read by name are split:\n{plan}"
+        );
+
+        // A search function finds its table when it is called, so the small
+        // table beside it does not bound the statement's partitions. Without
+        // the `!calls_functions` guard this join is planned on one partition
+        // too, as the plain join above is.
+        let configured = connection_target_partitions(&conn);
+        let searched = "SELECT hits.title \
+                        FROM bm25_search('docs', 'title', 'title 1', 10) AS hits \
+                        JOIN small ON small.title = hits.title";
+        let plan = physical_plan(&conn, searched);
+        if configured > 1 {
+            assert!(
+                plan.contains("RepartitionExec"),
+                "a search beside a {SMALL_TABLE_ROWS}-row table is planned on \
+                 that table's partitions:\n{plan}"
+            );
         }
     }
 
