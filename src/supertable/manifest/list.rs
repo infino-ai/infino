@@ -793,7 +793,8 @@ pub struct ManifestPartEntry {
     /// "always-keep" by the list-level pruner. Shared, not copied: a part's
     /// rollups never change, and every commit carries each untouched part's
     /// entry forward into the next list, which on a wide table would copy
-    /// one min/max per column per part.
+    /// one min/max per column per part. Replace the map, never edit it:
+    /// `Arc::make_mut` on a shared map copies it, and brings that copy back.
     pub scalar_stats_agg: Arc<HashMap<FieldId, ScalarStatsAgg>>,
     /// Where those rollups live: inline in the list, or in an object of
     /// their own that the loader reads into `scalar_stats_agg`

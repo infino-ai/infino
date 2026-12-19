@@ -15532,14 +15532,39 @@ mod tests {
     }
 
     /// A commit carries each part it leaves alone into the next list by
-    /// sharing that part's rollups, not copying them, and the list it then
-    /// holds encodes to the same bytes as the one a fresh open reads back.
+    /// sharing that part's rollups, not copying them, gives the part it
+    /// writes rollups of its own that cover the new superfile, and the list it
+    /// then holds encodes to the same bytes as the one a fresh open reads back.
     #[test]
     fn a_commit_shares_untouched_parts_rollups_and_encodes_the_list_it_stored() {
         let (dir, st) = multi_part_table();
         let before = st.inner().manifest.load_full();
         commit_titles(&st, &["one more title"]);
         let after = st.inner().manifest.load_full();
+        let written: Vec<&ManifestPartEntry> = after
+            .get_all_list_entries()
+            .iter()
+            .filter(|new| {
+                !before
+                    .get_all_list_entries()
+                    .iter()
+                    .any(|old| old.part_id == new.part_id)
+            })
+            .collect();
+        assert_eq!(written.len(), 1, "the commit writes one part");
+        let written = written[0];
+        assert!(
+            !before
+                .get_all_list_entries()
+                .iter()
+                .any(|old| Arc::ptr_eq(&old.scalar_stats_agg, &written.scalar_stats_agg)),
+            "the written part's rollups are its own"
+        );
+        assert_eq!(
+            written.birth_version_range().map(|(_, newest)| newest),
+            Some(st.manifest_id()),
+            "the written part's rollups cover the new superfile"
+        );
         let kept: Vec<(&ManifestPartEntry, &ManifestPartEntry)> = before
             .get_all_list_entries()
             .iter()
