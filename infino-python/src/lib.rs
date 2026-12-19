@@ -416,8 +416,13 @@ impl IndexSpec {
     /// `"split_by_non_alpha"`, for log text, which splits at every ASCII
     /// character outside `[A-Za-z0-9]`, underscore included, and lowercases
     /// ASCII letters, as ClickHouse's `splitByNonAlpha` does, so
-    /// `send_email` holds `email`. `keyword`, `pattern` and
-    /// `split_by_non_alpha` take no stopwords or stemmer.
+    /// `send_email` holds `email`; or `"json_path"`, for a column of JSON
+    /// documents, which indexes every node under its path so that
+    /// `json_contains`, `json_get_str(...) = / IN / LIKE 'prefix%'` and
+    /// `text_match(json_get_str(...), ...)` read only the rows it names, and
+    /// also holds the `standard` words of the whole text. `keyword`,
+    /// `pattern`, `split_by_non_alpha` and `json_path` take no stopwords or
+    /// stemmer.
     /// `stored=False` makes the column index-only: searchable, but the
     /// raw text is never kept in the table, so it cannot be selected,
     /// projected, or filtered on (append/update batches still carry it).

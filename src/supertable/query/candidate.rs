@@ -161,6 +161,7 @@ use crate::{
         manifest::{SuperfileEntry, SuperfileUri},
         query::{
             fts::{IndexedSuperfile, PlanLocations, memos_for_plan},
+            json_index::{JsonColumns, json_leaf},
             prune::PruneLeaf,
             text_match::{TextMatchCall, TextMatchMode, TextQuery, text_match_call},
             word_distance::word_within_call,
@@ -1616,6 +1617,15 @@ fn lower(
     cols: &IndexedColumns<'_, '_>,
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
 ) -> CandidatePlan {
+    // A JSON function on a `json_path` column is looked up in its index.
+    let json = JsonColumns {
+        fts: cols.fts,
+        resolve,
+        field_id: cols.field_id,
+    };
+    if let Some(lookup) = json_leaf(expr, &json) {
+        return lookup;
+    }
     match expr {
         Expr::BinaryExpr(be) => match be.op {
             Operator::And => and_combine(vec![
@@ -2910,6 +2920,33 @@ fn like_fragments(pattern: &str) -> Option<LikePattern> {
         });
     }
     Some(LikePattern { fragments, any_one })
+}
+
+/// A `LIKE` pattern read as one literal prefix, as Arrow's kernel reads it:
+/// the literal, unescaped, and whether a trailing `%` (or a run of them)
+/// leaves it open; a pattern with no wildcard is the literal alone. `None`
+/// for any other pattern (a wildcard before the end, a `_`), an escape other
+/// than `\`, and a trailing `\`.
+pub(crate) fn like_prefix(pattern: &str, escape_char: Option<char>) -> Option<(String, bool)> {
+    if escape_char.is_some_and(|c| c != LIKE_ESCAPE) {
+        return None;
+    }
+    let LikePattern {
+        mut fragments,
+        any_one,
+    } = like_fragments(pattern)?;
+    if any_one || fragments.len() > 1 {
+        return None;
+    }
+    match fragments.pop() {
+        None => Some((String::new(), !pattern.is_empty())),
+        Some(Fragment {
+            text,
+            at_start: true,
+            at_end,
+        }) => Some((text, !at_end)),
+        Some(_) => None,
+    }
 }
 
 /// Whether a column's analysis is plain `standard`, the only one whose

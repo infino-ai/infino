@@ -23,6 +23,8 @@ use super::{
     search::FetchedTermMemo,
     work::MatchWork,
 };
+#[cfg(any(test, feature = "test-helpers"))]
+use crate::superfile::fts::json_path::{ColumnPaths, dictionary_paths};
 use crate::{
     memory::{ConnectionMemoryBudget, OverBudget, Reservation},
     runtime_bridge::run_on_pool,
@@ -34,6 +36,7 @@ use crate::{
         fts::{
             fuzzy_term::{FuzzyTerm, FuzzyWalker},
             fuzzy_word::FuzzyWord,
+            json_path::{UNINDEXED_TERM, exists_term},
             posting::BLOCK_LEN,
             tokenize::{Phrase, SPLIT_BY_NON_ALPHA_TOKENIZER, STANDARD_TOKENIZER, is_cut_length},
             word_pattern::WordPattern,
@@ -593,6 +596,42 @@ impl FtsReader {
         })
         .await
         .map_err(|_| FtsError::TaskDropped("prefix expansion"))?
+    }
+
+    test_visible! {
+        /// The paths a `json_path` column holds in this superfile, each with
+        /// the rows holding it, complete (see [`ColumnPaths`]). One walk of
+        /// the term dictionary that reads a term per path and seeks past the
+        /// rest, then one batched read of each presence term's document
+        /// frequency; no posting is decoded. The dictionary fetch stays on the
+        /// calling runtime and the walk runs on `pool`, as in
+        /// [`Self::expand_terms`]. Empty when `column` is not FTS-indexed here.
+        #[cfg(any(test, feature = "test-helpers"))]
+        async fn json_paths(
+            &self,
+            column: &str,
+            pool: Option<&ThreadPool>,
+        ) -> Result<ColumnPaths, FtsError> {
+            if !self.has_column(column) {
+                return Ok(ColumnPaths::default());
+            }
+            let dict_bytes = self.dict_bytes_async().await?;
+            let owned = column.to_owned();
+            let paths = run_on_pool(pool, "json path listing", move || {
+                FtsReader::open_dict(&dict_bytes).map(|dict| dictionary_paths(&dict, &owned))
+            })
+            .await
+            .map_err(|_| FtsError::TaskDropped("json path listing"))??;
+            let mut terms: Vec<String> = paths.iter().map(|path| exists_term(path)).collect();
+            terms.push(UNINDEXED_TERM.to_owned());
+            let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+            let (mut rows, _) = self.term_dfs(column, &terms).await?;
+            let unindexed_rows = rows.pop().unwrap_or(0);
+            Ok(ColumnPaths {
+                paths: paths.into_iter().zip(rows).collect(),
+                unindexed_rows,
+            })
+        }
     }
 
     /// Every indexed term of `column` within `fuzzy`'s edits of its target,
@@ -1552,6 +1591,7 @@ mod tests {
             fts::{
                 bm25::Bm25Params,
                 builder::{FtsBuilder, SIDE_DICTIONARY_MAX_BYTES},
+                json_path::{JsonPathTokenizer, MAX_TERM_BYTES, PathStep, encode_path},
                 tokenize::{MAX_TOKEN_CHARS, SplitByNonAlphaTokenizer},
             },
             lazy_source::{LazyByteSource, LazyByteSourceError},
@@ -1677,6 +1717,47 @@ mod tests {
 
     fn owned(terms: &[&str]) -> Option<Vec<String>> {
         Some(terms.iter().map(|t| (*t).to_owned()).collect())
+    }
+
+    #[test]
+    fn a_json_column_lists_its_paths_with_their_rows() {
+        let long_key = "k".repeat(MAX_TERM_BYTES);
+        let docs = [
+            r#"{"user":{"name":"ann"},"tags":["a","b"]}"#.to_owned(),
+            r#"{"user":{"name":"bob","age":3}}"#.to_owned(),
+            r#"{"tags":[]}"#.to_owned(),
+            format!(r#"{{"{long_key}":1,"user":null}}"#),
+        ];
+        let mut b = FtsBuilder::new();
+        b.register_column_with_tokenizer(
+            "body".into(),
+            false,
+            Arc::new(JsonPathTokenizer),
+            Bm25Params::STANDARD,
+        )
+        .expect("register column");
+        for (row, doc) in docs.iter().enumerate() {
+            b.add_doc(0, row as u32, doc).expect("add doc");
+        }
+        let blob = Bytes::from(b.finish().expect("finish"));
+        let json = r#"[{"name":"body","tokenizer":"json_path","k1":1.2,"b":0.75}]"#;
+        let r = FtsReader::open(blob, json).expect("open");
+        let rt = Runtime::new().expect("runtime");
+        let listed = rt.block_on(r.json_paths("body", None)).expect("paths");
+        let key = PathStep::Key;
+        let mut want = vec![
+            (encode_path(&[key("tags")]), 2),
+            (encode_path(&[key("tags"), PathStep::Element]), 1),
+            (encode_path(&[key("user")]), 3),
+            (encode_path(&[key("user"), key("age")]), 1),
+            (encode_path(&[key("user"), key("name")]), 2),
+        ];
+        want.sort();
+        assert_eq!(listed.paths, want);
+        // The over-long key is the one path the index could not hold.
+        assert_eq!(listed.unindexed_rows, 1);
+        let missing = rt.block_on(r.json_paths("nope", None)).expect("paths");
+        assert_eq!(missing, ColumnPaths::default());
     }
 
     #[test]

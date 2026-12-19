@@ -188,6 +188,7 @@ use crate::{
                 memos_from_plan_locations, memos_from_plan_locations_except, plan_locations_for,
             },
             group_counts::GroupCounts,
+            json_index::json_prune_leaves,
             nan_bounds::{float_columns, without_nan_blind_bounds},
             prune::{PruneLeaf, select_superfiles_with},
             range_counts::{RangeBucket, RangeCounts},
@@ -8241,6 +8242,8 @@ impl PruneLowering<'_> {
         // `LIKE` on an FTS column: a term bloom for the pattern's complete
         // tokens and a lex-range check for a prefix token.
         leaves.extend(like_prune_leaves(filters, self.fts_cols, self.resolve));
+        // A JSON function on a `json_path` column: the blooms of its terms.
+        leaves.extend(json_prune_leaves(filters, self.fts_cols, self.resolve));
         leaves.extend(exprs_to_null_leaves(filters, self.schema));
         for filter in filters {
             self.collect_or_leaves(filter, &mut leaves);
