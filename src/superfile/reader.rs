@@ -3605,6 +3605,7 @@ impl SuperfileReader {
     /// For each of `terms`, the rows of `column` that hold the term as one
     /// of their tokens under `analyzer`, from the postings alone: every row
     /// proven, none doubtful. Delegates to [`FtsReader::term_rows`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn term_rows(
         &self,
         column: &str,
@@ -3613,12 +3614,13 @@ impl SuperfileReader {
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
         space: SetSpace,
+        pool: Option<&ThreadPool>,
     ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts
-            .term_rows(column, analyzer, terms, prefetched, dict, space)
+            .term_rows(column, analyzer, terms, prefetched, dict, space, pool)
             .await?)
     }
 
