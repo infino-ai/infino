@@ -27,7 +27,8 @@
 //!
 //! The fence holds within one handle. A sweep run by another handle or process on the same table
 //! is not fenced; a read that finds a term-index object gone answers without the index until
-//! maintenance rebuilds it (see `ManifestSnapshot::term_index`).
+//! maintenance rebuilds it (see `ManifestSnapshot::term_index`). A publish naming a term-index root
+//! such a sweep deleted lands as it would without the fence, for the same reads to answer around.
 
 use std::{
     collections::{BTreeMap, HashSet, VecDeque, btree_map::Entry},
@@ -38,7 +39,7 @@ use std::{
 use bytes::Bytes;
 use futures::{StreamExt, stream};
 use tokio::sync::{RwLock, RwLockWriteGuard};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{
     storage::{StorageError, StorageProvider},
@@ -223,6 +224,21 @@ async fn swept_object(
     let Some(root) = manifest.term_index_ref().filter(|_| swept_term_index) else {
         return Ok(None);
     };
+    // A root this handle's sweeps deleted is a lost race, found above with the list's other
+    // objects. One gone otherwise went to a sweep the fence does not hold (another handle or
+    // process): the publish lands, as it would without the fence, and reads answer without the
+    // index until maintenance rebuilds it (see the module docs).
+    match storage.head(&root.uri).await {
+        Ok(_) => {}
+        Err(StorageError::NotFound { .. }) => {
+            warn!(
+                root = %root.uri,
+                "the term-index root this publish names is gone, deleted outside this handle's sweeps"
+            );
+            return Ok(None);
+        }
+        Err(error) => return Err(CommitError::Storage(error)),
+    }
     let objects = term_index_slices(storage, root)
         .await
         .map_err(|error| match error {
@@ -313,6 +329,53 @@ mod tests {
     }
 
     /// A sweep with no ticket open records nothing, and a ticket taken after it sees nothing.
+    /// A publish naming a term-index root that a sweep outside this handle deleted lands, as it
+    /// would without the fence, though this handle's sweep since its ticket deleted a term-index
+    /// object; reads answer around the gone root.
+    #[tokio::test]
+    async fn a_root_deleted_outside_this_handle_does_not_stop_a_publish() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
+        let mut writer = st.writer().expect("writer");
+        writer
+            .append(&build_title_batch(&["alpha"]))
+            .expect("append");
+        writer.commit().expect("commit");
+
+        let manifest = st.inner().manifest.load_full();
+        let root = manifest
+            .term_index_ref()
+            .expect("the commit published a term index")
+            .clone();
+        let slice_uri = term_index_slices(storage.as_ref(), &root)
+            .await
+            .expect("slices")
+            .into_iter()
+            .next()
+            .expect("a term-index slice");
+        assert!(slice_uri.starts_with(TERM_INDEX_STORAGE_PREFIX));
+        // Another process's sweep deleted the root; this handle's sweep deleted a slice, which
+        // is still stored.
+        storage.delete(&root.uri).await.expect("delete root");
+        let fence = ReclaimFence::default();
+        let ticket = fence.ticket();
+        fence.sweep().await.deleted(keys(&[slice_uri.as_str()]));
+
+        let published = ticket
+            .publish(storage.as_ref(), &manifest, &[], async {
+                Ok::<_, CommitError>("published")
+            })
+            .await;
+        assert_eq!(
+            published.expect("a root gone outside this handle does not stop the publish"),
+            "published"
+        );
+    }
+
     #[tokio::test]
     async fn a_sweep_no_ticket_predates_is_not_kept() {
         let fence = ReclaimFence::default();
