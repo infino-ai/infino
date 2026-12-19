@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Infino Authors
+
+//! The JSON functions on a `json_path` column, answered from its index.
+//!
+//! A column indexed by `json_path` holds, beside its `standard` words, a term
+//! for every node's path and what the node holds (see
+//! `superfile::fts::json_path`). The scan lowers these `WHERE` shapes on such
+//! a column to lookups of those terms:
+//!
+//! | predicate | rows looked up |
+//! | --- | --- |
+//! | `json_contains(col, k1, k2, ...)` | the path exists |
+//! | `json_get_str(col, k...) = 'v'`, `IN ('v1', ...)` | a string at the path with the value's head |
+//! | `json_get_str(col, k...) LIKE 'p%'` | strings at the path starting with `p` (a dictionary prefix scan) |
+//! | `text_match(json_get_str(col, k...), 'q' [, mode])` | the query's words in a string at the path |
+//!
+//! Each path argument must be a string literal (a key) or a non-negative
+//! integer literal (an array position, looked up as any element). Every
+//! lookup is `term OR unindexed`, the marker of a document the index left
+//! partly unread, so the rows looked up hold every row the predicate does.
+//! The scan reports these filters `Inexact`, so the function itself still
+//! runs above the scan on the rows looked up, and a query returns exactly
+//! the rows it returns without the index.
+
+use std::{collections::HashSet, sync::Arc};
+
+use datafusion::{
+    logical_expr::{
+        Expr, Operator,
+        expr::{InList, Like, ScalarFunction},
+        utils::split_conjunction,
+    },
+    scalar::ScalarValue,
+};
+
+use crate::{
+    superfile::fts::{
+        analysis::Analyzer,
+        json_path::{
+            JSON_PATH_TOKENIZER, PathStep, PrefixLookup, UNINDEXED_TERM, encode_path, exists_term,
+            string_prefix, string_term, word_term,
+        },
+        tokenize::Tokenizer,
+    },
+    supertable::{
+        query::{
+            candidate::{CandidatePlan, LikeToken, like_prefix},
+            prune::PruneLeaf,
+            text_match::{TextMatchMode, text_match_parts},
+        },
+        schema::FieldId,
+    },
+};
+
+/// SQL name of the function that tests a path for presence.
+const JSON_CONTAINS_UDF: &str = "json_contains";
+
+/// SQL name of the function that reads a string at a path.
+const JSON_GET_STR_UDF: &str = "json_get_str";
+
+/// What the lowering asks of the table: which columns have a full-text
+/// index, the tokenizer each is indexed by, and a column's table field id.
+pub(crate) struct JsonColumns<'a, 'b> {
+    pub(crate) fts: &'a HashSet<&'b str>,
+    pub(crate) resolve: &'a dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+    pub(crate) field_id: &'a dyn Fn(&str) -> Option<FieldId>,
+}
+
+/// A JSON function's column and path, read off its arguments.
+struct JsonPathRef<'e> {
+    column: &'e str,
+    path: String,
+}
+
+impl JsonColumns<'_, '_> {
+    /// `expr` as a call of `name` on a `json_path` column with a literal
+    /// path of one or more steps; `None` for any other expression.
+    fn call<'e>(&self, expr: &'e Expr, name: &str) -> Option<JsonPathRef<'e>> {
+        let Expr::ScalarFunction(ScalarFunction { func, args }) = expr else {
+            return None;
+        };
+        if func.name() != name {
+            return None;
+        }
+        let (Expr::Column(column), steps) = args.split_first()? else {
+            return None;
+        };
+        if steps.is_empty() || !self.fts.contains(column.name.as_str()) {
+            return None;
+        }
+        if (self.resolve)(&column.name)?.name() != JSON_PATH_TOKENIZER {
+            return None;
+        }
+        let steps = steps
+            .iter()
+            .map(path_step)
+            .collect::<Option<Vec<PathStep<'_>>>>()?;
+        Some(JsonPathRef {
+            column: &column.name,
+            path: encode_path(&steps),
+        })
+    }
+
+    /// Rows of `column` holding any of `terms`, or a document the index left
+    /// partly unread.
+    fn any_of(&self, column: &str, mut terms: Vec<String>) -> CandidatePlan {
+        terms.push(UNINDEXED_TERM.to_owned());
+        terms.sort_unstable();
+        terms.dedup();
+        CandidatePlan::TermsAny {
+            column: column.to_owned(),
+            field: (self.field_id)(column),
+            terms,
+        }
+    }
+
+    /// Rows of `column` holding `term`, or a document the index left partly
+    /// unread.
+    fn holding(&self, column: &str, term: String) -> CandidatePlan {
+        self.any_of(column, vec![term])
+    }
+}
+
+/// One path argument as the JSON functions read it: a string is a key, a
+/// non-negative integer an array position. `None` for anything else (a
+/// null, a negative or other-typed number, an expression), which the
+/// function itself answers.
+fn path_step(arg: &Expr) -> Option<PathStep<'_>> {
+    match arg {
+        Expr::Literal(
+            ScalarValue::Utf8(Some(key))
+            | ScalarValue::LargeUtf8(Some(key))
+            | ScalarValue::Utf8View(Some(key)),
+            _,
+        ) => Some(PathStep::Key(key)),
+        Expr::Literal(ScalarValue::Int64(Some(i)), _) if *i >= 0 => Some(PathStep::Element),
+        Expr::Literal(ScalarValue::UInt64(Some(_)), _) => Some(PathStep::Element),
+        _ => None,
+    }
+}
+
+/// A non-null string literal's text.
+fn string_literal(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Literal(
+            ScalarValue::Utf8(Some(s))
+            | ScalarValue::LargeUtf8(Some(s))
+            | ScalarValue::Utf8View(Some(s)),
+            _,
+        ) => Some(s),
+        _ => None,
+    }
+}
+
+/// `expr` lowered to a lookup on a `json_path` column's index, or `None`
+/// when it is none of the shapes in the module docs.
+pub(crate) fn json_leaf(expr: &Expr, cols: &JsonColumns<'_, '_>) -> Option<CandidatePlan> {
+    match expr {
+        Expr::ScalarFunction(_) => {
+            if let Some(call) = cols.call(expr, JSON_CONTAINS_UDF) {
+                return Some(cols.holding(call.column, exists_term(&call.path)));
+            }
+            text_match_leaf(expr, cols)
+        }
+        Expr::BinaryExpr(be) if be.op == Operator::Eq => {
+            let (call, value) = match (be.left.as_ref(), be.right.as_ref()) {
+                (call, Expr::Literal(..)) => (call, be.right.as_ref()),
+                (Expr::Literal(..), call) => (call, be.left.as_ref()),
+                _ => return None,
+            };
+            let call = cols.call(call, JSON_GET_STR_UDF)?;
+            let value = string_literal(value)?;
+            Some(cols.holding(call.column, string_term(&call.path, value)))
+        }
+        Expr::InList(InList {
+            expr,
+            list,
+            negated: false,
+        }) => {
+            let call = cols.call(expr, JSON_GET_STR_UDF)?;
+            let terms = list
+                .iter()
+                .map(|item| string_literal(item).map(|v| string_term(&call.path, v)))
+                .collect::<Option<Vec<String>>>()?;
+            Some(cols.any_of(call.column, terms))
+        }
+        Expr::Like(like) => like_leaf(like, cols),
+        _ => None,
+    }
+}
+
+/// `json_get_str(col, k...) LIKE 'p%'`: a case-sensitive pattern that is
+/// one literal and a single trailing `%`, or a literal alone (an equality).
+fn like_leaf(like: &Like, cols: &JsonColumns<'_, '_>) -> Option<CandidatePlan> {
+    let Like {
+        negated,
+        expr,
+        pattern,
+        escape_char,
+        case_insensitive,
+    } = like;
+    if *negated || *case_insensitive {
+        return None;
+    }
+    let call = cols.call(expr, JSON_GET_STR_UDF)?;
+    let (literal, open) = like_prefix(string_literal(pattern)?, *escape_char)?;
+    if !open {
+        return Some(cols.holding(call.column, string_term(&call.path, &literal)));
+    }
+    if literal.is_empty() {
+        // Every string at the path: its presence bounds them.
+        return Some(cols.holding(call.column, exists_term(&call.path)));
+    }
+    let strings = match string_prefix(&call.path, &literal) {
+        PrefixLookup::Exact(term) => return Some(cols.holding(call.column, term)),
+        PrefixLookup::Prefix(head) => CandidatePlan::TermsLike {
+            column: call.column.to_owned(),
+            field: (cols.field_id)(call.column),
+            tokens: vec![LikeToken {
+                text: head,
+                open_left: false,
+                open_right: true,
+            }],
+            fold: false,
+        },
+    };
+    Some(CandidatePlan::Or(vec![
+        strings,
+        cols.any_of(call.column, Vec::new()),
+    ]))
+}
+
+/// `text_match(json_get_str(col, k...), 'query' [, mode])`: the query's
+/// words, each in a string at the path. A phrase is looked up by its words;
+/// a query with a fuzzy word is not lowered.
+fn text_match_leaf(expr: &Expr, cols: &JsonColumns<'_, '_>) -> Option<CandidatePlan> {
+    let (subject, query, mode, analyzer) = text_match_parts(expr)?;
+    // The words are indexed as `standard` splits them, the analyzer the
+    // call splits by on any subject but a bound column.
+    if analyzer != Analyzer::Standard || !query.fuzzies.is_empty() {
+        return None;
+    }
+    let call = cols.call(subject, JSON_GET_STR_UDF)?;
+    let word = |w: &String| word_term(&call.path, w);
+    let atoms: Vec<Vec<String>> = query
+        .words
+        .iter()
+        .map(|w| vec![word(w)])
+        .chain(
+            query
+                .phrases
+                .iter()
+                .map(|phrase| phrase.terms.iter().map(word).collect()),
+        )
+        .collect();
+    if atoms.is_empty() {
+        return None;
+    }
+    let all_of = |terms: Vec<String>| {
+        CandidatePlan::And(
+            terms
+                .into_iter()
+                .map(|term| cols.holding(call.column, term))
+                .collect(),
+        )
+    };
+    Some(match mode {
+        TextMatchMode::All => all_of(atoms.into_iter().flatten().collect()),
+        TextMatchMode::Any if atoms.iter().all(|atom| atom.len() == 1) => {
+            cols.any_of(call.column, atoms.into_iter().flatten().collect())
+        }
+        TextMatchMode::Any => CandidatePlan::Or(atoms.into_iter().map(all_of).collect()),
+    })
+}
+
+/// The manifest prune leaves of every JSON lookup among the conjuncts of
+/// `filters`: the term blooms of the terms each looks up (and the lex range
+/// of a value prefix), so a superfile that cannot hold a match is skipped
+/// before it is opened. An `OR` is lowered by the caller, branch by branch.
+pub(crate) fn json_prune_leaves(
+    filters: &[Expr],
+    fts: &HashSet<&str>,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> Vec<PruneLeaf> {
+    let cols = JsonColumns {
+        fts,
+        resolve,
+        field_id: &|_| None,
+    };
+    filters
+        .iter()
+        .flat_map(split_conjunction)
+        .filter_map(|conjunct| json_leaf(conjunct, &cols))
+        .flat_map(|lookup| lookup.survival_leaves())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::slice;
+
+    use datafusion::{
+        logical_expr::{ScalarUDF, col, lit},
+        prelude::Expr,
+    };
+    use datafusion_functions_json::udfs::{json_contains_udf, json_get_str_udf};
+
+    use super::*;
+    use crate::{
+        superfile::fts::{json_path::JsonPathTokenizer, tokenize::StandardTokenizer},
+        supertable::query::text_match::TextMatchFunc,
+    };
+
+    /// The `json_path` column.
+    const DOC: &str = "doc";
+
+    /// A `standard` column.
+    const TEXT: &str = "text";
+
+    /// The lookup `expr` lowers to on a table with [`DOC`] and [`TEXT`].
+    fn lower(expr: &Expr) -> Option<CandidatePlan> {
+        let fts = HashSet::from([DOC, TEXT]);
+        let resolve = |column: &str| -> Option<Arc<dyn Tokenizer>> {
+            match column {
+                DOC => Some(Arc::new(JsonPathTokenizer)),
+                TEXT => Some(Arc::new(StandardTokenizer)),
+                _ => None,
+            }
+        };
+        json_leaf(
+            expr,
+            &JsonColumns {
+                fts: &fts,
+                resolve: &resolve,
+                field_id: &|_| None,
+            },
+        )
+    }
+
+    /// `json_get_str(column, 'user', 'name')`.
+    fn name_of(column: &str) -> Expr {
+        json_get_str_udf().call(vec![col(column), lit("user"), lit("name")])
+    }
+
+    /// The encoded path `.user.name`.
+    fn name_path() -> String {
+        encode_path(&[PathStep::Key("user"), PathStep::Key("name")])
+    }
+
+    /// Rows of [`DOC`] holding any of `terms` or the unindexed marker.
+    fn any(terms: &[String]) -> CandidatePlan {
+        let mut terms = terms.to_vec();
+        terms.push(UNINDEXED_TERM.to_owned());
+        terms.sort_unstable();
+        CandidatePlan::TermsAny {
+            column: DOC.to_owned(),
+            field: None,
+            terms,
+        }
+    }
+
+    /// `text_match(subject, query, mode)`.
+    fn text_match(subject: Expr, query: &str, mode: &str) -> Expr {
+        ScalarUDF::from(TextMatchFunc::new()).call(vec![subject, lit(query), lit(mode)])
+    }
+
+    #[test]
+    fn presence_is_the_path_or_the_marker() {
+        let contains = json_contains_udf().call(vec![col(DOC), lit("tags"), lit(2_i64)]);
+        let path = encode_path(&[PathStep::Key("tags"), PathStep::Element]);
+        assert_eq!(lower(&contains), Some(any(&[exists_term(&path)])));
+    }
+
+    #[test]
+    fn an_equality_and_a_list_look_up_the_value() {
+        let gold = string_term(&name_path(), "gold");
+        let silver = string_term(&name_path(), "silver");
+        assert_eq!(
+            lower(&name_of(DOC).eq(lit("gold"))),
+            Some(any(slice::from_ref(&gold)))
+        );
+        assert_eq!(
+            lower(&lit("gold").eq(name_of(DOC))),
+            Some(any(slice::from_ref(&gold)))
+        );
+        assert_eq!(
+            lower(&name_of(DOC).in_list(vec![lit("silver"), lit("gold")], false)),
+            Some(any(&[gold, silver]))
+        );
+    }
+
+    #[test]
+    fn a_prefix_walks_the_values_under_the_path() {
+        let path = name_path();
+        let PrefixLookup::Prefix(head) = string_prefix(&path, "al") else {
+            panic!("a short prefix is a prefix lookup");
+        };
+        assert_eq!(
+            lower(&name_of(DOC).like(lit("al%"))),
+            Some(CandidatePlan::Or(vec![
+                CandidatePlan::TermsLike {
+                    column: DOC.to_owned(),
+                    field: None,
+                    tokens: vec![LikeToken {
+                        text: head,
+                        open_left: false,
+                        open_right: true,
+                    }],
+                    fold: false,
+                },
+                any(&[]),
+            ]))
+        );
+        assert_eq!(
+            lower(&name_of(DOC).like(lit("alice"))),
+            Some(any(&[string_term(&path, "alice")]))
+        );
+        assert_eq!(
+            lower(&name_of(DOC).like(lit("%"))),
+            Some(any(&[exists_term(&path)]))
+        );
+    }
+
+    #[test]
+    fn a_word_search_looks_up_each_word_under_the_path() {
+        let path = name_path();
+        let alice = word_term(&path, "alice");
+        let smith = word_term(&path, "smith");
+        assert_eq!(
+            lower(&text_match(name_of(DOC), "alice smith", "or")),
+            Some(any(&[alice.clone(), smith.clone()]))
+        );
+        assert_eq!(
+            lower(&text_match(name_of(DOC), "Alice smith", "and")),
+            Some(CandidatePlan::And(vec![any(&[alice]), any(&[smith])]))
+        );
+    }
+
+    #[test]
+    fn other_shapes_are_left_to_the_function() {
+        let not_lowered = [
+            // A column with another analyzer.
+            name_of(TEXT).eq(lit("gold")),
+            // A path step that is not a literal, or is a negative position.
+            json_get_str_udf()
+                .call(vec![col(DOC), col(TEXT)])
+                .eq(lit("gold")),
+            json_contains_udf().call(vec![col(DOC), lit(-1_i64)]),
+            // No path at all: the document's root.
+            json_contains_udf().call(vec![col(DOC)]),
+            // Patterns that are not a head, or fold case, or are negated.
+            name_of(DOC).like(lit("%al")),
+            name_of(DOC).like(lit("a_c%")),
+            name_of(DOC).ilike(lit("al%")),
+            name_of(DOC).not_like(lit("al%")),
+            name_of(DOC).in_list(vec![lit("gold")], true),
+            // A comparison with a non-string, and a fuzzy word.
+            name_of(DOC).eq(lit(1_i64)),
+            text_match(name_of(DOC), "alise~1", "or"),
+        ];
+        for expr in not_lowered {
+            assert_eq!(lower(&expr), None, "{expr}");
+        }
+    }
+
+    #[test]
+    fn a_lookup_asks_the_blooms_of_its_terms() {
+        let fts = HashSet::from([DOC]);
+        let resolve = |_: &str| -> Option<Arc<dyn Tokenizer>> { Some(Arc::new(JsonPathTokenizer)) };
+        let presence = json_contains_udf().call(vec![col(DOC), lit("tier")]);
+        let leaves = json_prune_leaves(&[presence.and(col("n").gt(lit(1_i64)))], &fts, &resolve);
+        assert!(!leaves.is_empty());
+        assert!(json_prune_leaves(&[col("n").gt(lit(1_i64))], &fts, &resolve).is_empty());
+    }
+}

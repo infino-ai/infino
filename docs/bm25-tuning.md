@@ -321,8 +321,8 @@ token, because stopword lists are written in surface forms (`are`,
 ### Base tokenizer
 
 Set a column's base with `FtsField::analyzer` (`analyzer=` in the
-bindings): `standard` (the default), `keyword`, `pattern` or
-`split_by_non_alpha`.
+bindings): `standard` (the default), `keyword`, `pattern`,
+`split_by_non_alpha` or `json_path`.
 `create_table` refuses any other name. See
 [`src/superfile/fts/tokenize.rs`](../src/superfile/fts/tokenize.rs).
 
@@ -433,6 +433,51 @@ the term `email`. On a `split_by_non_alpha` column:
   release that adds `split_by_non_alpha` refuses a table with such a
   column, with an error that names the column and the analyzer.
 
+`json_path` is for a column whose values are JSON documents with
+open-ended keys: event attributes, tool results, maps keyed by id. It
+indexes every key alike, however many distinct keys the column holds, so a
+filter on any key reads only the rows that hold it. On a `json_path`
+column:
+
+- **Every node is indexed under its path.** For each node of a document
+  (each key's value and each array element, at any depth) the index holds
+  that the path exists, the value a string, number, boolean or null holds
+  there, and the `standard` words of a string. A path is its keys one by
+  one, so a key that itself holds a dot (`service.name`) is one key, as the
+  JSON functions read it. Array elements are indexed under one step for
+  any position.
+- **The JSON functions read the index.** `json_contains(col, 'a', 'b')`,
+  `json_get_str(col, 'a', 'b') = 'v'` and `IN (...)`,
+  `json_get_str(col, 'a', 'b') LIKE 'prefix%'`, and
+  `text_match(json_get_str(col, 'a', 'b'), 'words')` take the rows the
+  index names, skip superfiles whose term blooms rule the term out, and
+  are still checked on those rows, so they return exactly the rows they
+  return without the index. Each path argument must be a string or a
+  non-negative integer literal. Other shapes (`NOT`, `ILIKE`, a pattern
+  with a wildcard other than one trailing `%`, the typed `json_get_*`
+  comparisons) read every row, as before.
+- **It is also a `standard` column.** It holds the words `standard` gives
+  the whole text, at the same positions, and counts only those words in a
+  document's length. So `bm25_search`, phrases and `token_match` find the
+  rows, with the same scores, a `standard` index on the column gives.
+  `LIKE` and `ILIKE` on the column itself are not narrowed by its index.
+- **A document is bounded.** Up to 10,000 nodes and 64 levels deep are
+  indexed, and a string's value term holds its first 256 bytes. A longer
+  or deeper document, or one whose text stops parsing part way, is read
+  from its text by the JSON functions, so no row is missed. A value that
+  is not a JSON object or array holds no path.
+- **No stopwords or stemmer**, refused as for the other analyzers.
+- **Older engines cannot open the table.** An engine older than the
+  release that adds `json_path` refuses a table with such a column, with
+  an error that names the column and the analyzer.
+
+```sql
+-- attrs indexed with FtsField::new("attrs").analyzer("json_path")
+SELECT count(*) FROM events
+WHERE json_get_str(attrs, 'account', 'tier') = 'enterprise'
+  AND json_get_str(attrs, 'user', 'email') LIKE 'ops@%';
+```
+
 ```rust
 use infino::{FtsField, IndexSpec};
 
@@ -440,7 +485,8 @@ let spec = IndexSpec::new()
     .fts("message")
     .fts(FtsField::new("host").analyzer("keyword"))
     .fts(FtsField::new("url").analyzer("pattern"))
-    .fts(FtsField::new("log").analyzer("split_by_non_alpha"));
+    .fts(FtsField::new("log").analyzer("split_by_non_alpha"))
+    .fts(FtsField::new("attrs").analyzer("json_path"));
 ```
 
 ```python
@@ -450,6 +496,7 @@ spec = (
     .fts("host", analyzer="keyword")
     .fts("url", analyzer="pattern")
     .fts("log", analyzer="split_by_non_alpha")
+    .fts("attrs", analyzer="json_path")
 )
 ```
 
@@ -458,7 +505,8 @@ const spec = new IndexSpec()
   .fts("message")
   .fts("host", { analyzer: "keyword" })
   .fts("url", { analyzer: "pattern" })
-  .fts("log", { analyzer: "split_by_non_alpha" });
+  .fts("log", { analyzer: "split_by_non_alpha" })
+  .fts("attrs", { analyzer: "json_path" });
 ```
 
 Two `standard` details that surprise people:
