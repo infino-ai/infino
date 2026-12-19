@@ -41,8 +41,13 @@ use crate::{
 };
 
 /// Most bytes one table's kept readers hold, by
-/// [`SuperfileReader::held_bytes`].
-pub(super) const KEPT_LAZY_MAX_BYTES: usize = 256 << 20;
+/// [`SuperfileReader::held_bytes`]. A reader stripped to what describes its
+/// file (footer, page index, dictionary and id directories) holds a few
+/// megabytes at a large file's scale: a gigabyte keeps that much for a few
+/// hundred files, so a table of that many reads none of it again between
+/// queries. What queries load past it goes first, and the connection's memory
+/// budget still reclaims the readers under pressure.
+pub(super) const KEPT_LAZY_MAX_BYTES: usize = 1 << 30;
 
 /// One table's kept lazy readers.
 pub(super) struct KeptLazyReaders {
