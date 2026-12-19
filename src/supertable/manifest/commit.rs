@@ -455,7 +455,9 @@ pub async fn write_manifest(
 /// On `PreconditionFailed`, surfaces
 /// `CommitError::WriteContentionExhausted` so callers can map
 /// it to the OCC retry loop or to a "first commit lost a
-/// race" message.
+/// race" message. A conditional write that finds no pointer
+/// surfaces `CommitError::PointerVanished`, the same signal the
+/// read path gives for a table purged under this handle.
 pub async fn write_pointer(
     storage: &dyn StorageProvider,
     pointer: &PointerFile,
@@ -472,6 +474,9 @@ pub async fn write_pointer(
     };
     match result {
         Ok(_) => Ok(()),
+        Err(StorageError::NotFound { .. }) if expected_prev_etag.is_some() => {
+            Err(CommitError::PointerVanished)
+        }
         Err(StorageError::PreconditionFailed { .. }) => Err(CommitError::WriteContentionExhausted),
         Err(e) => Err(e.into()),
     }
@@ -851,6 +856,38 @@ mod tests {
         assert!(
             matches!(err, CommitError::WriteContentionExhausted),
             "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_pointer_after_a_deleted_pointer_reports_pointer_vanished() {
+        // A commit reads the pointer for its etag, then the table is purged
+        // before its conditional pointer PUT. The missing object must be
+        // the same typed signal as the read path, not a raw storage error.
+        let (_dir, storage) = local_storage();
+        let p = sample_pointer();
+        write_pointer(storage.as_ref(), &p, None)
+            .await
+            .expect("first commit's pointer");
+        let etag = read_pointer(storage.as_ref())
+            .await
+            .expect("read")
+            .expect("pointer")
+            .1
+            .etag
+            .expect("localfs reports etags");
+
+        storage.delete(POINTER_PATH).await.expect("delete pointer");
+
+        let mut next = p;
+        next.manifest_id += 1;
+        next.manifest_uri = "manifest/manifest-000008.json".into();
+        let err = write_pointer(storage.as_ref(), &next, Some(&etag))
+            .await
+            .expect_err("a conditional write over a deleted pointer must fail");
+        assert!(
+            matches!(err, CommitError::PointerVanished),
+            "expected PointerVanished, got {err:?}"
         );
     }
 
