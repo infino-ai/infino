@@ -1890,7 +1890,10 @@ async fn resolve_columns(
 /// The map from a file's own column names to the table's, when the file
 /// was written under different ones (before a rename); `None` when the
 /// file's columns are the table's and reads need no translation.
-fn file_adapter(manifest: &ManifestSnapshot, rd: &SuperfileReader) -> Option<FileSchemaMap> {
+pub(crate) fn file_adapter(
+    manifest: &ManifestSnapshot,
+    rd: &SuperfileReader,
+) -> Option<FileSchemaMap> {
     let map = FileSchemaMap::new(
         &manifest.table_schema(),
         &manifest.options.id_column,
