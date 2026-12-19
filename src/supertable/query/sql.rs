@@ -56,7 +56,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    mem,
+    mem, slice,
     sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
     time::Instant,
 };
@@ -103,13 +103,15 @@ use crate::{
     supertable::{
         error::QueryError,
         handle::{Supertable, SupertableReader},
-        manifest::ManifestSnapshot,
+        manifest::{ManifestSnapshot, SuperfileEntry},
         query::{
+            SuperfileHit,
             covered_agg::{
                 CoveredAggregateRewrite, LiveTermCounts, is_keyword_column, lone_not_null_column,
                 non_null_count, prepare_aggregate_inputs, term_count_inputs,
                 term_counts_worth_reading, value_counts_from_statistics,
             },
+            dispatch::{self, tag_hits, tombstone_deny_set},
             exec::{
                 common::{collect_plan_metered, run_within_process_limit},
                 fields_exec::register_bm25_fields,
@@ -123,7 +125,8 @@ use crate::{
             range_counts::RangeBucket,
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
-            text_match::{BindTextMatch, register_text_match},
+            sorted::MAX_WALKED_ROWS,
+            text_match::{BindTextMatch, holds_text_match, register_text_match},
             word_distance::WordDistanceRewrite,
         },
         reader_cache::disk::ForegroundQueryGuard,
@@ -1124,6 +1127,111 @@ impl SupertableReader {
             .block_on(provider.select_survivors(&filters))
             .map_err(QueryError::DataFusion)?;
         Ok(!survivors.is_empty())
+    }
+
+    /// The first `k` live rows `predicate` keeps, as `SELECT … WHERE
+    /// predicate LIMIT k` reads them with no `ORDER BY`: the files its scan
+    /// keeps, in the order the scan lists them, each in row order (the order
+    /// `ScanOrderUnderLimit` holds such a scan to). No
+    /// statement is planned: the superfiles are pruned as
+    /// [`Self::may_match`] prunes them, and `predicate` is checked on the
+    /// columns it names of their live rows alone.
+    ///
+    /// `None`, and the statement reads the page, when the walk cannot
+    /// answer: a predicate holding a subquery or a `text_match`, one that
+    /// does not coerce to the scan's types or cannot run outside a
+    /// statement, or kept files holding more than [`MAX_WALKED_ROWS`] rows
+    /// before the page is full.
+    pub(crate) fn rows_where_hits(
+        &self,
+        predicate: &Expr,
+        k: usize,
+    ) -> Result<Option<Vec<SuperfileHit>>, QueryError> {
+        let _foreground = ForegroundQueryGuard::enter();
+        if holds_subquery(predicate) || holds_text_match(predicate) {
+            return Ok(None);
+        }
+        let (schema, simplifier) = self.scan_simplifier(slice::from_ref(predicate))?;
+        let Ok(predicate) = simplifier
+            .coerce(predicate.clone(), &schema)
+            .and_then(|coerced| simplifier.simplify(coerced))
+        else {
+            return Ok(None);
+        };
+        let every_row = matches!(
+            predicate,
+            Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+        );
+        if k == 0
+            || matches!(
+                predicate,
+                Expr::Literal(ScalarValue::Boolean(Some(false)), _)
+            )
+        {
+            return Ok(Some(Vec::new()));
+        }
+        let provider = op_stats::suppressed(|| self.sql_provider());
+        let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
+        self.block_on(async {
+            let survivors = provider
+                .select_survivors(&filters)
+                .await
+                .map_err(QueryError::DataFusion)?;
+            // The leading files whose rows fit the walk; a page those leave
+            // short is the statement's.
+            let mut walked = 0usize;
+            let mut units = Vec::with_capacity(survivors.len());
+            for entry in &survivors {
+                walked = walked.saturating_add(usize::try_from(entry.n_docs).unwrap_or(usize::MAX));
+                if walked > MAX_WALKED_ROWS {
+                    break;
+                }
+                units.push((Arc::clone(entry), ()));
+            }
+            let every_file = units.len() == survivors.len();
+            let hits: Vec<SuperfileHit> = dispatch::fanout_with(
+                self,
+                units,
+                true,
+                self.open_intent(),
+                |_reader,
+                 entry: Arc<SuperfileEntry>,
+                 tombstones: Option<Arc<SidecarCache>>,
+                 now: Instant,
+                 ()| async move {
+                    let deleted = match &tombstones {
+                        Some(cache) => tombstone_deny_set(cache, entry.superfile_id, now)?,
+                        None => None,
+                    };
+                    let rows = u32::try_from(entry.n_docs).map_err(QueryError::internal)?;
+                    let live: Vec<(u32, f32)> = (0..rows)
+                        .filter(|row| {
+                            deleted
+                                .as_ref()
+                                .is_none_or(|deleted| !deleted.contains(*row))
+                        })
+                        .map(|row| (row, 0.0))
+                        .collect();
+                    Ok::<_, QueryError>(tag_hits(&entry, live))
+                },
+            )
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
+            let kept: Vec<SuperfileHit> = match every_row || hits.is_empty() {
+                true => hits,
+                false => match self.kept_by(&hits, &predicate).await? {
+                    Some(kept) => hits
+                        .iter()
+                        .zip(kept)
+                        .filter_map(|(hit, kept)| kept.then_some(*hit))
+                        .collect(),
+                    None => return Ok(None),
+                },
+            };
+            Ok((kept.len() >= k || every_file).then(|| kept.into_iter().take(k).collect()))
+        })
     }
 
     /// Whether the table's statistics prove that no live row holds

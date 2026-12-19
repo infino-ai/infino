@@ -658,7 +658,7 @@ impl SupertableReader {
     /// refused.
     ///  - `None` when it cannot run outside a statement (a subquery, a statement-only function).
     ///  - `None` when it names a column the table does not store.
-    async fn kept_by(
+    pub(crate) async fn kept_by(
         &self,
         hits: &[SuperfileHit],
         condition: &Expr,
@@ -965,6 +965,36 @@ impl Supertable {
         };
         close_out.finish_batches(&batches);
         Ok(batches)
+    }
+
+    /// The first `k` live rows `predicate` keeps, in the order `SELECT …
+    /// WHERE predicate LIMIT k` reads them with no `ORDER BY`, without
+    /// planning a statement (see [`SupertableReader::rows_where_hits`]).
+    /// `projection` follows [`Supertable::bm25_search`]'s rules. `None` when
+    /// the walk cannot answer, and the statement reads the page.
+    pub fn rows_where(
+        &self,
+        predicate: &Expr,
+        k: usize,
+        projection: Option<&[&str]>,
+    ) -> Result<Option<Vec<RecordBatch>>, InfinoError> {
+        debug!(k, "rows_where");
+        let close_out = self.close_out();
+        let reader = self.reader()?;
+        let context = |e: QueryError| InfinoError::from(e).with_context("rows_where", None);
+        reader.check_projection(projection).map_err(context)?;
+        let Some(hits) = reader.rows_where_hits(predicate, k).map_err(context)? else {
+            return Ok(None);
+        };
+        let batches = vec![
+            self.block_on_query(
+                resolve_hits_named(&reader, &hits, projection)
+                    .instrument(detail_span!("search.resolve", hits = hits.len())),
+            )
+            .map_err(context)?,
+        ];
+        close_out.finish_batches(&batches);
+        Ok(Some(batches))
     }
 }
 
@@ -2098,6 +2128,46 @@ mod tests {
                 assert_eq!(from_index, with_values, "{pass}: {descending} {k}");
             }
         }
+    }
+
+    /// Rows of a `key` the fixture's first superfile holds fewer of than this,
+    /// so a page of them needs the later superfiles, past the rows a walk reads.
+    const PAST_THE_FIRST_FILE: usize = 1000;
+
+    /// `rows_where` returns the rows `SELECT … WHERE … LIMIT k` returns with
+    /// no `ORDER BY`, in the same order and without the deleted ones, and
+    /// leaves to the statement a page it would have to walk past
+    /// [`MAX_WALKED_ROWS`] rows to fill.
+    #[test]
+    fn rows_where_answers_as_the_unordered_sql_page() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = table(&dir);
+        let reader = st.reader().expect("reader");
+        let pages: [(Expr, &str, usize); 3] = [
+            (col("key").eq(lit(7_i64)), "key = 7", 10),
+            (lit(true), "true", 5),
+            (col("seq").lt(lit(0_i64)), "seq < 0", 10),
+        ];
+        for (filter, sql, k) in pages {
+            let got = st
+                .rows_where(&filter, k, Some(&["_id", "seq"]))
+                .expect("rows_where")
+                .unwrap_or_else(|| panic!("{sql}: answered"));
+            let want = reader
+                .query_sql(&format!(
+                    "SELECT _id, seq FROM supertable WHERE {sql} LIMIT {k}"
+                ))
+                .expect("sql");
+            assert_eq!(ids(&got), ids(&want), "{sql}");
+            assert_eq!(ints(&got, "seq"), ints(&want, "seq"), "{sql}");
+        }
+        let past = st
+            .rows_where(&col("key").eq(lit(7_i64)), PAST_THE_FIRST_FILE, None)
+            .expect("rows_where");
+        assert!(
+            past.is_none(),
+            "a page past the walked rows is the statement's"
+        );
     }
 
     /// With no projection the rows are `_id` and a `score` of `0.0`, on the

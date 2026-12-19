@@ -129,6 +129,12 @@ pub(crate) trait Table: Send + Sync {
     fn count(&self, column: &str, query: &str, mode: BoolMode) -> Result<u64, InfinoError>;
     fn count_where(&self, predicates: &[Expr]) -> Result<Vec<u64>, InfinoError>;
     fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError>;
+    fn rows_where(
+        &self,
+        predicate: &Expr,
+        k: usize,
+        projection: Option<&[&str]>,
+    ) -> Result<Option<Vec<RecordBatch>>, InfinoError>;
     fn value_counts(&self, column: &str) -> Result<RecordBatch, InfinoError>;
     fn tokenize(&self, column: &str, text: &str) -> Result<Vec<String>, InfinoError>;
     fn vector_search(
@@ -339,6 +345,17 @@ impl Table for SupertableHandle {
     }
     fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError> {
         query_ended(self, SupertableHandle::may_match(self, predicate))
+    }
+    fn rows_where(
+        &self,
+        predicate: &Expr,
+        k: usize,
+        projection: Option<&[&str]>,
+    ) -> Result<Option<Vec<RecordBatch>>, InfinoError> {
+        query_ended(
+            self,
+            SupertableHandle::rows_where(self, predicate, k, projection),
+        )
     }
     fn value_counts(&self, column: &str) -> Result<RecordBatch, InfinoError> {
         query_ended(self, SupertableHandle::value_counts(self, column))
@@ -894,6 +911,45 @@ impl Supertable {
     pub fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError> {
         ensure_expr_within_connective_cap(predicate)?;
         self.inner.may_match(predicate)
+    }
+
+    /// The first `k` live rows `predicate` keeps, as `SELECT … WHERE
+    /// predicate LIMIT k` with no `ORDER BY` reads them: the table's files in
+    /// order, each in row order. Read with no query planned, from the files
+    /// the table's statistics keep and the columns `predicate` names of their
+    /// rows; `projection` follows [`Self::sorted_search`]'s rules.
+    ///
+    /// `None` when that read cannot answer and the statement should: a
+    /// predicate holding a subquery or a full-text match, one that cannot be
+    /// checked outside a statement, or files holding more rows than a short
+    /// walk reads before the page is full.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use infino::arrow_array::{Int64Array, RecordBatch};
+    /// # use infino::arrow_schema::{DataType, Field, Schema};
+    /// # use infino::{connect, IndexSpec};
+    /// # use datafusion::prelude::{col, lit};
+    /// # let db = connect("memory://")?;
+    /// # let schema = Arc::new(Schema::new(vec![Field::new("price", DataType::Int64, false)]));
+    /// let orders = db.create_table("orders", schema.clone(), IndexSpec::new())?;
+    /// # let prices = Int64Array::from(vec![5, 50, 500]);
+    /// # orders.append(&RecordBatch::try_new(schema, vec![Arc::new(prices)])?, None)?;
+    /// let page = orders
+    ///     .rows_where(&col("price").gt(lit(10_i64)), 1, Some(&["price"]))?
+    ///     .expect("a small table is walked");
+    /// let prices = page[0].column(0).as_any().downcast_ref::<Int64Array>().expect("price");
+    /// assert_eq!(prices.values(), &[50]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn rows_where(
+        &self,
+        predicate: &Expr,
+        k: usize,
+        projection: Option<&[&str]>,
+    ) -> Result<Option<Vec<RecordBatch>>, InfinoError> {
+        ensure_expr_within_connective_cap(predicate)?;
+        self.inner.rows_where(predicate, k, projection)
     }
 
     /// `column`'s rows grouped by value: the rows of
