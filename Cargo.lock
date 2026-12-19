@@ -2417,6 +2417,7 @@ dependencies = [
  "hdrhistogram",
  "httpdate",
  "infino-bench-utils",
+ "jiter",
  "libc",
  "libmimalloc-sys",
  "memmap2",

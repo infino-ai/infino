@@ -1,0 +1,1051 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Infino Authors
+
+//! The `json_path` analyzer: a text column that holds JSON documents,
+//! indexed by path.
+//!
+//! ## What a document is indexed as
+//!
+//! Two sets of terms, in two namespaces that cannot meet:
+//!
+//!   - **Bare words**: every token the `standard` analyzer emits for the
+//!     document's text, at the positions `standard` gives them. A column-wide
+//!     search (`token_match`, `bm25_search`, a phrase) on a `json_path`
+//!     column therefore finds the rows a `standard` index on the same text
+//!     finds.
+//!   - **Path terms**: for every node below the root, the node's path and
+//!     what it holds. Each starts with [`SEPARATOR`], a control character no
+//!     `standard` token holds, so no bare word is ever a path term.
+//!
+//! A path term is [`SEPARATOR`], the encoded path, [`SEPARATOR`] again, one
+//! kind character and the kind's payload:
+//!
+//! | kind | payload | emitted for |
+//! | --- | --- | --- |
+//! | [`KIND_EXISTS`] | none | every node: object, array, string, number, boolean, null |
+//! | [`KIND_STRING`] | the string's [head](string_head) | each string |
+//! | [`KIND_INT`] / [`KIND_FLOAT`] | canonical number text | each number |
+//! | [`KIND_BOOL`] | `true` / `false` | each boolean |
+//! | [`KIND_NULL`] | none | each null |
+//! | [`KIND_WORD`] | one `standard` token of the string | each string |
+//!
+//! ## Paths
+//!
+//! A path is the keys and array steps from the root, encoded one step at a
+//! time, because a JSON key may itself hold a dot (`service.name` is one
+//! key) and the JSON functions name keys one by one. A key is `.` followed by
+//! the key with `\`, `.`, `[`, `]` and [`SEPARATOR`] escaped by a backslash
+//! ([`push_key`]); an array step is `[]`, every element of an array under the
+//! same step. The bracket is where an element's ordinal can go later without
+//! changing these terms.
+//!
+//! The encoding is injective: an unescaped `.` or `[` always starts a step,
+//! and an escape is always two characters. And an encoded path never holds
+//! [`SEPARATOR`], so the separator after it ends it: no key or value can
+//! forge another path's term, and a value prefix `a` under `.x` (the terms
+//! starting `SEP .x SEP s a`) cannot run on into `.x.y`, whose terms hold `.`
+//! where that separator stands.
+//!
+//! ## Bounds, and the documents they leave out
+//!
+//! A document's first [`MAX_NODES`] nodes are indexed in full. Every node
+//! after them keeps its presence term, so its path is still listed and still
+//! found by `json_contains`, but not its value terms. A node nested past
+//! [`MAX_DEPTH`] keeps its presence and nothing below it is read, and a term
+//! longer than [`MAX_TERM_BYTES`] is not written. Each node left without its
+//! terms this way, and a document whose object or array stops parsing part
+//! way, emits [`UNINDEXED_TERM`] once: its frequency in a document counts the
+//! document's unindexed nodes, and its document frequency in a superfile the
+//! documents that have any. (A document that is not an object or an array
+//! has no path a JSON function can step into, and gets no path term at all.)
+//! Every lookup the SQL scan makes on the column is `term OR UNINDEXED_TERM`,
+//! so such a document is always a candidate and the function filter above
+//! the scan reads it from its text: a slower row, never a missed one.
+//!
+//! ## Listing the paths
+//!
+//! Every path a superfile holds has a presence term, and a path's terms sort
+//! together (they share `SEP path SEP`, and [`SEPARATOR`] sorts below every
+//! character a path continues with), so the paths of a superfile are a walk
+//! of its dictionary from [`SEPARATOR`] that reads one term per path and
+//! seeks past the rest of the path's terms ([`dictionary_paths`]). The
+//! presence term's document frequency is the number of rows holding the
+//! path, and the marker's the number of rows the index left partly unread
+//! ([`ColumnPaths`]). The table-level term index holds the same terms, with
+//! the superfiles and row counts of each.
+//!
+//! The document is read with `jiter`, the parser the JSON functions read it
+//! with, so a string is indexed as exactly the value `json_get_str` returns.
+//! Where that function stops at the first of two equal keys, both are
+//! indexed: the index only has to hold every row the function can match.
+
+use std::{any::Any, borrow::Cow, str::from_utf8};
+
+use jiter::{Jiter, JiterError, Peek};
+
+use super::tokenize::{KEYWORD_TERM_MAX_BYTES, ParsedQuery, StandardTokenizer, Tokenizer};
+#[cfg(any(test, feature = "test-helpers"))]
+use crate::utils::terms::{TermBlocks, make_key};
+
+/// Name of the `json_path` tokenizer.
+pub const JSON_PATH_TOKENIZER: &str = "json_path";
+
+/// Opens every path term and ends its path. A control character: no
+/// `standard` token holds one, so no bare word is ever a path term, and a key
+/// holding it is escaped.
+pub(crate) const SEPARATOR: char = '\u{1f}';
+
+/// Marks a document some of whose nodes are not indexed (see the module
+/// docs). Starts with two separators: every path term has an encoded path,
+/// which starts with `.` or `[`, after its first.
+pub(crate) const UNINDEXED_TERM: &str = "\u{1f}\u{1f}unindexed";
+
+/// The node exists.
+pub(crate) const KIND_EXISTS: char = 'e';
+/// A string, as its [head](string_head).
+pub(crate) const KIND_STRING: char = 's';
+/// An integer, in decimal.
+pub(crate) const KIND_INT: char = 'i';
+/// A number with a fraction or an exponent, in Rust's shortest round-trip
+/// form.
+pub(crate) const KIND_FLOAT: char = 'f';
+/// A boolean.
+pub(crate) const KIND_BOOL: char = 'b';
+/// A null.
+pub(crate) const KIND_NULL: char = 'z';
+/// One `standard` token of a string.
+pub(crate) const KIND_WORD: char = 'w';
+
+/// The longest string, in bytes, indexed whole. A longer string is indexed
+/// by its first bytes up to this many, cut at a character boundary: what an
+/// equality on a long literal and a long prefix look up (see
+/// [`string_head`]).
+pub(crate) const STRING_HEAD_BYTES: usize = 256;
+
+/// Most nodes of one document indexed: every key's value and every array
+/// element counts, so the path terms of a document are bounded however its
+/// nodes nest.
+pub(crate) const MAX_NODES: usize = 10_000;
+
+/// Deepest nesting indexed: the root's children are at depth 1.
+pub(crate) const MAX_DEPTH: usize = 64;
+
+/// Longest path term, the longest term any column takes.
+pub(crate) const MAX_TERM_BYTES: usize = KEYWORD_TERM_MAX_BYTES;
+
+/// Positions left between a document's last bare word and its first path
+/// term, so a phrase never spans from one into the other.
+const PATH_POSITION_GAP: u64 = 1;
+
+/// [`SEPARATOR`] as the one byte it encodes to.
+#[cfg(any(test, feature = "test-helpers"))]
+const SEPARATOR_BYTE: u8 = 0x1F;
+
+/// A byte no UTF-8 text holds: a key ending in it sorts after every term
+/// that shares the rest of it, so a dictionary walk resumed from it skips
+/// them all.
+#[cfg(any(test, feature = "test-helpers"))]
+const PAST_EVERY_TERM: u8 = 0xFF;
+
+/// Indexes a text column of JSON documents by path; see the module docs.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct JsonPathTokenizer;
+
+impl JsonPathTokenizer {
+    /// Every term of `text` with its position: the bare words first, at
+    /// their `standard` positions, then the path terms after them.
+    pub fn tokenize_each_inline_positioned<F: FnMut(&str, u64)>(&self, text: &str, mut f: F) {
+        let mut position = 0u64;
+        StandardTokenizer.tokenize_each_inline(text, |token| {
+            f(token, position);
+            position += 1;
+        });
+        position += PATH_POSITION_GAP;
+        path_terms(text, |term| {
+            f(term, position);
+            position += 1;
+        });
+    }
+}
+
+impl Tokenizer for JsonPathTokenizer {
+    fn name(&self) -> &'static str {
+        JSON_PATH_TOKENIZER
+    }
+
+    /// The query side: the bare words of `text`, as `standard` gives them.
+    /// Every caller of this method analyzes a query or a literal to look
+    /// up, never a document to index, and a query is looked up among the
+    /// bare words (see [`Self::tokenize_each_query`]). A document is indexed
+    /// through [`Self::tokenize_each`] and its positioned sibling.
+    fn tokenize<'a>(&'a self, text: &'a str) -> Box<dyn Iterator<Item = String> + 'a> {
+        StandardTokenizer.tokenize(text)
+    }
+
+    fn tokenize_each(&self, text: &str, f: &mut dyn FnMut(&str)) {
+        self.tokenize_each_inline_positioned(text, |t, _| f(t));
+    }
+
+    fn tokenize_each_positioned(&self, text: &str, f: &mut dyn FnMut(&str, u64)) {
+        self.tokenize_each_inline_positioned(text, f);
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    /// A search on the column is a search of its bare words, split as
+    /// `standard` splits them. Path terms are looked up by the SQL scan's
+    /// JSON predicates, never by a search's query text.
+    fn tokenize_each_query<'q>(&self, text: &'q str, f: &mut dyn FnMut(Cow<'q, str>)) {
+        StandardTokenizer.tokenize_each_query(text, f);
+    }
+
+    fn tokenize_each_query_positioned<'q>(
+        &self,
+        text: &'q str,
+        f: &mut dyn FnMut(Cow<'q, str>, u64),
+    ) {
+        StandardTokenizer.tokenize_each_query_positioned(text, f);
+    }
+
+    fn parse<'q>(&self, query: &'q str) -> ParsedQuery<'q> {
+        StandardTokenizer.parse(query)
+    }
+
+    fn parse_unquoted_segment<'q>(&self, segment: &'q str, parsed: &mut ParsedQuery<'q>) {
+        StandardTokenizer.parse_unquoted_segment(segment, parsed);
+    }
+}
+
+/// Whether `term` is a path term rather than a bare word. A document's
+/// length, which BM25 normalizes by, counts only its bare words, so a column
+/// indexed by `json_path` ranks a column-wide search exactly as `standard`.
+#[inline]
+pub(crate) fn is_path_term(term: &str) -> bool {
+    term.starts_with(SEPARATOR)
+}
+
+/// One step of a path, as the JSON functions take it: an object key or an
+/// array position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathStep<'a> {
+    Key(&'a str),
+    /// Any element of an array: the index keeps no ordinal, so every
+    /// position reads the same step.
+    Element,
+}
+
+/// Append `key` to `path` as one object step.
+fn push_key(path: &mut String, key: &str) {
+    path.push('.');
+    for c in key.chars() {
+        match c {
+            '\\' | '.' | '[' | ']' => {
+                path.push('\\');
+                path.push(c);
+            }
+            SEPARATOR => path.push_str("\\u"),
+            c => path.push(c),
+        }
+    }
+}
+
+/// Append one array step to `path`.
+fn push_element(path: &mut String) {
+    path.push_str("[]");
+}
+
+/// The encoded path of `steps`, as the index spells it.
+pub(crate) fn encode_path(steps: &[PathStep<'_>]) -> String {
+    let mut path = String::new();
+    for step in steps {
+        match step {
+            PathStep::Key(key) => push_key(&mut path, key),
+            PathStep::Element => push_element(&mut path),
+        }
+    }
+    path
+}
+
+/// The steps of an encoded path, a key as `Some` and an array step as
+/// `None`; `None` for text [`encode_path`] does not write.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn decode_path(path: &str) -> Option<Vec<Option<String>>> {
+    let mut steps = Vec::new();
+    let mut chars = path.chars();
+    let mut next = chars.next();
+    while let Some(c) = next {
+        match c {
+            '[' => {
+                (chars.next()? == ']').then_some(())?;
+                steps.push(None);
+                next = chars.next();
+            }
+            '.' => {
+                let mut key = String::new();
+                next = loop {
+                    match chars.next() {
+                        Some('\\') => match chars.next()? {
+                            'u' => key.push(SEPARATOR),
+                            c @ ('\\' | '.' | '[' | ']') => key.push(c),
+                            _ => return None,
+                        },
+                        Some(SEPARATOR | ']') => return None,
+                        Some(c @ ('.' | '[')) => break Some(c),
+                        Some(c) => key.push(c),
+                        None => break None,
+                    }
+                };
+                steps.push(Some(key));
+            }
+            _ => return None,
+        }
+    }
+    Some(steps)
+}
+
+/// The paths of one `json_path` column in one superfile.
+#[cfg(any(test, feature = "test-helpers"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColumnPaths {
+    /// Each distinct path (as [`encode_path`] spells it, [`decode_path`]
+    /// reads it back) with the number of rows holding it, in lex order of
+    /// the encoding.
+    pub paths: Vec<(String, u64)>,
+    /// Rows the index left partly unread (see [`UNINDEXED_TERM`]): a path
+    /// of theirs too long to index is missing from `paths`.
+    pub unindexed_rows: u64,
+}
+
+/// Every distinct path `column` holds in the term dictionary `dict`, in lex
+/// order: one dictionary step per path, then a seek past its other terms.
+#[cfg(any(test, feature = "test-helpers"))]
+pub(crate) fn dictionary_paths(dict: &TermBlocks<'_>, column: &str) -> Vec<String> {
+    let mut prefix = make_key(column, "");
+    prefix.push(SEPARATOR_BYTE);
+    let mut from = prefix.clone();
+    let mut paths = Vec::new();
+    loop {
+        let mut key = None;
+        dict.for_each_from(&prefix, &from, |k, _| {
+            key = Some(k.to_vec());
+            false
+        });
+        let Some(key) = key else {
+            return paths;
+        };
+        let term = &key[prefix.len()..];
+        let Some(end) = term.iter().position(|&b| b == SEPARATOR_BYTE) else {
+            return paths;
+        };
+        let path = &term[..end];
+        // The empty path is the marker's: the root is not a path.
+        if let Ok(path) = from_utf8(path)
+            && !path.is_empty()
+        {
+            paths.push(path.to_owned());
+        }
+        from.truncate(prefix.len());
+        from.extend_from_slice(path);
+        from.extend_from_slice(&[SEPARATOR_BYTE, PAST_EVERY_TERM]);
+    }
+}
+
+/// The start of every term of kind `kind` under `path`: the term with an
+/// empty payload.
+fn term_head(path: &str, kind: char) -> String {
+    let mut term = String::with_capacity(path.len() + 3);
+    term.push(SEPARATOR);
+    term.push_str(path);
+    term.push(SEPARATOR);
+    term.push(kind);
+    term
+}
+
+/// The term that says a node exists at `path`.
+pub(crate) fn exists_term(path: &str) -> String {
+    term_head(path, KIND_EXISTS)
+}
+
+/// `value` as a string term holds it: whole up to [`STRING_HEAD_BYTES`],
+/// otherwise its longest prefix of at most that many bytes that ends on a
+/// character boundary.
+///
+/// Two strings with the same head share a term, so a term reads as "a
+/// string with this head", which the function filter above the scan narrows
+/// to the value. A string starts with a prefix `p` exactly when its head
+/// starts with `p`, for `p` up to [`STRING_HEAD_BYTES`]; a longer `p` it
+/// starts with has the same head as the string.
+pub(crate) fn string_head(value: &str) -> &str {
+    if value.len() <= STRING_HEAD_BYTES {
+        return value;
+    }
+    let mut end = STRING_HEAD_BYTES;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+/// The term of the string `value` at `path`.
+pub(crate) fn string_term(path: &str, value: &str) -> String {
+    let mut term = term_head(path, KIND_STRING);
+    term.push_str(string_head(value));
+    term
+}
+
+/// How the strings at a path that start with a prefix are found in the
+/// dictionary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PrefixLookup {
+    /// Every term that starts with this.
+    Prefix(String),
+    /// This one term: the prefix is longer than a head, so every string
+    /// starting with it has the prefix's own head.
+    Exact(String),
+}
+
+/// The lookup for strings at `path` that start with `prefix`.
+pub(crate) fn string_prefix(path: &str, prefix: &str) -> PrefixLookup {
+    if prefix.len() <= STRING_HEAD_BYTES {
+        let mut head = term_head(path, KIND_STRING);
+        head.push_str(prefix);
+        PrefixLookup::Prefix(head)
+    } else {
+        PrefixLookup::Exact(string_term(path, prefix))
+    }
+}
+
+/// The term of the `standard` token `word` of a string at `path`.
+pub(crate) fn word_term(path: &str, word: &str) -> String {
+    let mut term = term_head(path, KIND_WORD);
+    term.push_str(word);
+    term
+}
+
+/// One node of a document, as [`flatten`] reads it: what it holds, typed
+/// as JSON types it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum JsonNode<'a> {
+    /// An object; its members follow as nodes of their own.
+    Object,
+    /// An array; its elements follow as nodes of their own.
+    Array,
+    /// A string, unescaped.
+    String(&'a str),
+    /// A number, as written (see [`canonical_number`]).
+    Number(&'a [u8]),
+    Bool(bool),
+    Null,
+}
+
+/// What [`flatten`] reports, node by node.
+///
+/// The walk is the one pass every per-path structure is built from: the
+/// path terms here, and anything later that keeps values per path.
+pub(crate) trait FlattenVisitor {
+    /// The `ordinal`-th node of the document (counted from 1, in document
+    /// order), at the encoded `path`.
+    fn node(&mut self, path: &str, node: JsonNode<'_>, ordinal: usize);
+
+    /// A node at `path` nested past [`MAX_DEPTH`]: the walk does not enter
+    /// it, so neither it nor anything below it is reported as a node.
+    fn too_deep(&mut self, path: &str);
+
+    /// The text stops parsing part way through an object or array: the
+    /// nodes before the break were reported, and none after it.
+    fn broken(&mut self);
+}
+
+/// Walk every node below the root of `text`, in document order, reporting
+/// each to `visitor` with its path. A root that is not an object or an
+/// array, or not JSON at all, holds no path the JSON functions can step
+/// into, and reports nothing.
+pub(crate) fn flatten<V: FlattenVisitor>(text: &str, visitor: &mut V) {
+    let mut jiter = Jiter::new(text.as_bytes());
+    let Ok(root) = jiter.peek() else {
+        return;
+    };
+    if root != Peek::Object && root != Peek::Array {
+        return;
+    }
+    let mut walk = Walk {
+        path: String::new(),
+        nodes: 0,
+        visitor,
+    };
+    if walk.children(&mut jiter, root, 0).is_err() {
+        walk.visitor.broken();
+    }
+}
+
+/// The text stopped parsing.
+#[derive(Debug)]
+struct Broken;
+
+impl From<JiterError> for Broken {
+    fn from(_: JiterError) -> Self {
+        Broken
+    }
+}
+
+/// The state of one document's walk: the path of the node being read and
+/// the nodes read so far.
+struct Walk<'v, V> {
+    path: String,
+    nodes: usize,
+    visitor: &'v mut V,
+}
+
+impl<V: FlattenVisitor> Walk<'_, V> {
+    /// Read the children of the object or array `peek` starts, at `depth`.
+    fn children(&mut self, jiter: &mut Jiter<'_>, peek: Peek, depth: usize) -> Result<(), Broken> {
+        let base = self.path.len();
+        if peek == Peek::Object {
+            let mut key = jiter.known_object()?;
+            while let Some(k) = key {
+                push_key(&mut self.path, k);
+                let child = jiter.peek()?;
+                self.node(jiter, child, depth + 1)?;
+                self.path.truncate(base);
+                key = jiter.next_key()?;
+            }
+        } else {
+            let mut item = jiter.known_array()?;
+            while let Some(child) = item {
+                push_element(&mut self.path);
+                self.node(jiter, child, depth + 1)?;
+                self.path.truncate(base);
+                item = jiter.array_step()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the node `peek` starts, at `self.path` and `depth`, and all
+    /// below it.
+    fn node(&mut self, jiter: &mut Jiter<'_>, peek: Peek, depth: usize) -> Result<(), Broken> {
+        if depth > MAX_DEPTH {
+            self.visitor.too_deep(&self.path);
+            jiter.known_skip(peek)?;
+            return Ok(());
+        }
+        self.nodes += 1;
+        let ordinal = self.nodes;
+        match peek {
+            Peek::Object => {
+                self.visitor.node(&self.path, JsonNode::Object, ordinal);
+                self.children(jiter, peek, depth)
+            }
+            Peek::Array => {
+                self.visitor.node(&self.path, JsonNode::Array, ordinal);
+                self.children(jiter, peek, depth)
+            }
+            Peek::String => {
+                let value = jiter.known_str()?;
+                self.visitor
+                    .node(&self.path, JsonNode::String(value), ordinal);
+                Ok(())
+            }
+            Peek::True | Peek::False => {
+                let value = jiter.known_bool(peek)?;
+                self.visitor
+                    .node(&self.path, JsonNode::Bool(value), ordinal);
+                Ok(())
+            }
+            Peek::Null => {
+                jiter.known_null()?;
+                self.visitor.node(&self.path, JsonNode::Null, ordinal);
+                Ok(())
+            }
+            _ if peek.is_num() => {
+                let raw = jiter.known_number_bytes(peek)?;
+                self.visitor
+                    .node(&self.path, JsonNode::Number(raw), ordinal);
+                Ok(())
+            }
+            _ => Err(Broken),
+        }
+    }
+}
+
+/// Call `f` with every path term of `text` (see the module docs).
+pub(crate) fn path_terms<F: FnMut(&str)>(text: &str, f: F) {
+    let mut emitter = TermEmitter {
+        term: String::new(),
+        emit: f,
+    };
+    flatten(text, &mut emitter);
+}
+
+/// Turns the walk's nodes into path terms, built in one reused buffer.
+struct TermEmitter<F> {
+    term: String,
+    emit: F,
+}
+
+impl<F: FnMut(&str)> TermEmitter<F> {
+    /// Emit the term of kind `kind` and `payload` at `path`. A term longer
+    /// than any term may be is not emitted; `false` then.
+    fn term(&mut self, path: &str, kind: char, payload: &str) -> bool {
+        self.term.clear();
+        self.term.push(SEPARATOR);
+        self.term.push_str(path);
+        self.term.push(SEPARATOR);
+        self.term.push(kind);
+        self.term.push_str(payload);
+        if self.term.len() > MAX_TERM_BYTES {
+            return false;
+        }
+        (self.emit)(&self.term);
+        true
+    }
+
+    /// Count one node whose value is not indexed.
+    fn unindexed(&mut self) {
+        (self.emit)(UNINDEXED_TERM);
+    }
+
+    /// Emit the value terms of `node` at `path`; `false` when one of them is
+    /// too long to emit.
+    fn value(&mut self, path: &str, node: JsonNode<'_>) -> bool {
+        match node {
+            JsonNode::Object | JsonNode::Array => true,
+            JsonNode::String(value) => {
+                let mut whole = self.term(path, KIND_STRING, string_head(value));
+                StandardTokenizer.tokenize_each_inline(value, |word| {
+                    whole &= self.term(path, KIND_WORD, word);
+                });
+                whole
+            }
+            JsonNode::Number(raw) => match canonical_number(raw) {
+                Some((kind, text)) => self.term(path, kind, &text),
+                None => false,
+            },
+            JsonNode::Bool(value) => {
+                self.term(path, KIND_BOOL, if value { "true" } else { "false" })
+            }
+            JsonNode::Null => self.term(path, KIND_NULL, ""),
+        }
+    }
+}
+
+impl<F: FnMut(&str)> FlattenVisitor for TermEmitter<F> {
+    fn node(&mut self, path: &str, node: JsonNode<'_>, ordinal: usize) {
+        let exists = self.term(path, KIND_EXISTS, "");
+        // Past the node bound a node keeps its presence, so its path stays
+        // listed and looked up, and is counted as unindexed for its value.
+        let valued = ordinal <= MAX_NODES && self.value(path, node);
+        if !exists || !valued {
+            self.unindexed();
+        }
+    }
+
+    fn too_deep(&mut self, path: &str) {
+        self.term(path, KIND_EXISTS, "");
+        self.unindexed();
+    }
+
+    fn broken(&mut self) {
+        self.unindexed();
+    }
+}
+
+/// A JSON number's kind and canonical text: an integer in decimal, without
+/// a sign on zero; a number with a fraction or an exponent as the shortest
+/// text that reads back as the same `f64`. `None` for text that is not a
+/// number.
+pub(crate) fn canonical_number(raw: &[u8]) -> Option<(char, String)> {
+    let text = from_utf8(raw).ok()?;
+    if text.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+        let value: f64 = text.parse().ok()?;
+        return Some((KIND_FLOAT, format!("{value:?}")));
+    }
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // JSON writes no leading zero, but strip any so equal integers share a
+    // term however they are spelled.
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some((KIND_INT, "0".to_owned()));
+    }
+    let mut out = String::with_capacity(digits.len() + 1);
+    if negative {
+        out.push('-');
+    }
+    out.push_str(digits);
+    Some((KIND_INT, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::utils::terms::{TermDictBuilder, value::DictEntry};
+
+    /// Separator as a one-character string, for building expected terms.
+    const SEP: &str = "\u{1f}";
+
+    /// Nodes of a flat object holding one more than [`MAX_NODES`] keys.
+    const OVER_CAP_KEYS: usize = MAX_NODES + 1;
+
+    /// The path terms of `doc`, in emission order.
+    fn paths(doc: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        path_terms(doc, |t| out.push(t.to_owned()));
+        out
+    }
+
+    /// The path terms of `doc`, as a set.
+    fn path_set(doc: &str) -> BTreeSet<String> {
+        paths(doc).into_iter().collect()
+    }
+
+    /// A term spelled out: separator, path, separator, kind, payload.
+    fn term(path: &str, kind: char, payload: &str) -> String {
+        format!("{SEP}{path}{SEP}{kind}{payload}")
+    }
+
+    /// Every term `doc` is indexed under, with positions.
+    fn all_terms(doc: &str) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        JsonPathTokenizer.tokenize_each_positioned(doc, &mut |t, p| out.push((t.to_owned(), p)));
+        out
+    }
+
+    #[test]
+    fn a_document_is_indexed_by_path_and_value() {
+        let got = path_set(
+            r#"{"account":{"tier":"Gold plus","seats":12,"ratio":0.5,"trial":false,"note":null},"tags":["a","b"]}"#,
+        );
+        let want: BTreeSet<String> = [
+            term(".account", KIND_EXISTS, ""),
+            term(".account.tier", KIND_EXISTS, ""),
+            term(".account.tier", KIND_STRING, "Gold plus"),
+            term(".account.tier", KIND_WORD, "gold"),
+            term(".account.tier", KIND_WORD, "plus"),
+            term(".account.seats", KIND_EXISTS, ""),
+            term(".account.seats", KIND_INT, "12"),
+            term(".account.ratio", KIND_EXISTS, ""),
+            term(".account.ratio", KIND_FLOAT, "0.5"),
+            term(".account.trial", KIND_EXISTS, ""),
+            term(".account.trial", KIND_BOOL, "false"),
+            term(".account.note", KIND_EXISTS, ""),
+            term(".account.note", KIND_NULL, ""),
+            term(".tags", KIND_EXISTS, ""),
+            term(".tags[]", KIND_EXISTS, ""),
+            term(".tags[]", KIND_STRING, "a"),
+            term(".tags[]", KIND_WORD, "a"),
+            term(".tags[]", KIND_STRING, "b"),
+            term(".tags[]", KIND_WORD, "b"),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn bare_words_are_the_standard_tokens_at_their_positions() {
+        let doc = r#"{"Title":"Renewal due","n":3}"#;
+        let mut standard = Vec::new();
+        StandardTokenizer
+            .tokenize_each_positioned(doc, &mut |t, p| standard.push((t.to_owned(), p)));
+        let terms = all_terms(doc);
+        let bare: Vec<(String, u64)> = terms
+            .iter()
+            .filter(|(t, _)| !is_path_term(t))
+            .cloned()
+            .collect();
+        assert_eq!(bare, standard);
+        // Every path term comes after every bare word, past a gap, so no
+        // phrase of bare words reaches one.
+        let last_bare = standard.last().map(|(_, p)| *p).expect("words");
+        let first_path = terms
+            .iter()
+            .find(|(t, _)| is_path_term(t))
+            .map(|(_, p)| *p)
+            .expect("path terms");
+        assert!(first_path > last_bare + 1, "{first_path} vs {last_bare}");
+        // The query side is `standard`'s.
+        let query: Vec<String> = JsonPathTokenizer.tokenize("Renewal DUE").collect();
+        assert_eq!(query, vec!["renewal", "due"]);
+    }
+
+    #[test]
+    fn keys_that_look_like_paths_cannot_forge_one() {
+        // Each document holds the string `v` under a path that, spelled as a
+        // dotted string, reads the same: they must all differ here.
+        let docs = [
+            r#"{"a":{"b":"v"}}"#,
+            r#"{"a.b":"v"}"#,
+            r#"{"a":{"b":{"":"v"}}}"#,
+            r#"{"a\\":{"b":"v"}}"#,
+            r#"{"a[]":"v"}"#,
+            r#"{"a":["v"]}"#,
+            r#"{"":{"a":{"b":"v"}}}"#,
+            r#"{"a\u001fsv":"v"}"#,
+            r#"{"a/b":"v"}"#,
+        ];
+        let string_terms: Vec<String> = docs
+            .iter()
+            .map(|doc| {
+                let strings: Vec<String> = paths(doc)
+                    .into_iter()
+                    .filter(|t| t.ends_with(&format!("{SEP}{KIND_STRING}v")))
+                    .collect();
+                assert_eq!(strings.len(), 1, "{doc}: {strings:?}");
+                strings.into_iter().next().expect("one")
+            })
+            .collect();
+        let distinct: BTreeSet<&String> = string_terms.iter().collect();
+        assert_eq!(distinct.len(), docs.len(), "{string_terms:?}");
+        assert_eq!(
+            string_terms[1],
+            term(r".a\.b", KIND_STRING, "v"),
+            "a dot in a key is escaped"
+        );
+        assert_eq!(string_terms[8], term(".a/b", KIND_STRING, "v"));
+        assert_eq!(string_terms[7], term(r".a\usv", KIND_STRING, "v"));
+        // Each term holds exactly two separators: the one opening it and
+        // the one ending its path.
+        for t in &string_terms {
+            assert_eq!(t.matches(SEPARATOR).count(), 2, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn the_path_encoding_matches_the_document_walk() {
+        let doc = r#"{"a.b":{"":[{"c]":"v"}]}}"#;
+        let path = encode_path(&[
+            PathStep::Key("a.b"),
+            PathStep::Key(""),
+            PathStep::Element,
+            PathStep::Key("c]"),
+        ]);
+        assert_eq!(path, r".a\.b.[].c\]");
+        assert!(path_set(doc).contains(&string_term(&path, "v")));
+        assert!(path_set(doc).contains(&exists_term(&path)));
+    }
+
+    #[test]
+    fn a_value_holding_the_separator_stays_in_its_path() {
+        let doc = r#"{"x":"a\u001f.y\u001fsb"}"#;
+        let set = path_set(doc);
+        assert!(set.contains(&string_term(".x", "a\u{1f}.y\u{1f}sb")));
+        // The prefix of strings under `.x` never reaches a path under it.
+        let PrefixLookup::Prefix(prefix) = string_prefix(".x", "a") else {
+            panic!("short prefix");
+        };
+        let under_y = term(".x.y", KIND_STRING, "a");
+        assert!(!under_y.starts_with(&prefix));
+        assert!(!exists_term(".x.y").starts_with(&prefix));
+    }
+
+    #[test]
+    fn a_long_string_is_indexed_by_its_head() {
+        let long = format!("{}é tail", "x".repeat(STRING_HEAD_BYTES - 1));
+        assert!(long.len() > STRING_HEAD_BYTES);
+        // `é` is two bytes and straddles the cap, so the head stops before it.
+        let head = string_head(&long);
+        assert_eq!(head, "x".repeat(STRING_HEAD_BYTES - 1));
+        let doc = format!(r#"{{"k":"{long}"}}"#);
+        assert!(path_set(&doc).contains(&string_term(".k", &long)));
+        assert_eq!(string_term(".k", &long), term(".k", KIND_STRING, head));
+        // A prefix longer than a head is the head of the strings it starts.
+        assert_eq!(
+            string_prefix(".k", &long),
+            PrefixLookup::Exact(string_term(".k", &long))
+        );
+        let exact_cap = "y".repeat(STRING_HEAD_BYTES);
+        assert_eq!(string_head(&exact_cap), exact_cap);
+    }
+
+    #[test]
+    fn numbers_take_one_canonical_spelling() {
+        assert_eq!(canonical_number(b"12"), Some((KIND_INT, "12".to_owned())));
+        assert_eq!(canonical_number(b"-0"), Some((KIND_INT, "0".to_owned())));
+        assert_eq!(canonical_number(b"-12"), Some((KIND_INT, "-12".to_owned())));
+        assert_eq!(
+            canonical_number(b"123456789012345678901234567890"),
+            Some((KIND_INT, "123456789012345678901234567890".to_owned()))
+        );
+        assert_eq!(
+            canonical_number(b"5.0"),
+            Some((KIND_FLOAT, "5.0".to_owned()))
+        );
+        assert_eq!(
+            canonical_number(b"5e0"),
+            Some((KIND_FLOAT, "5.0".to_owned()))
+        );
+        assert_eq!(
+            canonical_number(b"1E300"),
+            Some((KIND_FLOAT, "1e300".to_owned()))
+        );
+        assert_eq!(
+            canonical_number(b"0.1"),
+            Some((KIND_FLOAT, "0.1".to_owned()))
+        );
+        assert_eq!(canonical_number(b"x"), None);
+    }
+
+    #[test]
+    fn a_document_past_a_bound_is_marked() {
+        let wide: String = format!(
+            "{{{}}}",
+            (0..OVER_CAP_KEYS)
+                .map(|i| format!(r#""k{i}":{i}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let terms = paths(&wide);
+        // Past the bound a node keeps its presence and loses its value, and
+        // is counted once as unindexed.
+        let last = format!(".k{MAX_NODES}");
+        assert!(terms.contains(&exists_term(".k0")));
+        assert!(terms.contains(&format!("{SEP}.k0{SEP}{KIND_INT}0")));
+        assert!(terms.contains(&exists_term(&last)));
+        assert!(!terms.contains(&format!("{SEP}{last}{SEP}{KIND_INT}{MAX_NODES}")));
+        assert_eq!(terms.iter().filter(|t| *t == UNINDEXED_TERM).count(), 1);
+
+        let deep = format!(
+            "{}1{}",
+            "[".repeat(MAX_DEPTH + 1),
+            "]".repeat(MAX_DEPTH + 1)
+        );
+        let deep_terms = paths(&deep);
+        assert_eq!(deep_terms.last().map(String::as_str), Some(UNINDEXED_TERM));
+        // The node past the bound keeps its presence.
+        assert!(deep_terms.contains(&exists_term(&"[]".repeat(MAX_DEPTH + 1))));
+        let at_bound = format!("{}1{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        assert!(!paths(&at_bound).contains(&UNINDEXED_TERM.to_owned()));
+
+        let long_key = format!(r#"{{"{}":1}}"#, "k".repeat(MAX_TERM_BYTES));
+        assert_eq!(paths(&long_key), vec![UNINDEXED_TERM.to_owned()]);
+    }
+
+    #[test]
+    fn broken_and_non_object_documents() {
+        // Part way through an object: what was read is kept, and the
+        // document is marked, since a lazy reader may still find a key.
+        let broken = paths(r#"{"a":"x","b":"#);
+        assert!(broken.contains(&string_term(".a", "x")));
+        assert_eq!(broken.last().map(String::as_str), Some(UNINDEXED_TERM));
+        // A root that is not a container has no path to step into.
+        for doc in ["not json", "\"a string\"", "12", "true", "null", "", "   "] {
+            assert!(paths(doc).is_empty(), "{doc:?}");
+        }
+        // A root array is indexed from its elements.
+        assert!(path_set(r#"[{"a":1}]"#).contains(&exists_term("[].a")));
+        // Duplicate keys: both values are indexed.
+        let dup = path_set(r#"{"a":"x","a":"y"}"#);
+        assert!(dup.contains(&string_term(".a", "x")));
+        assert!(dup.contains(&string_term(".a", "y")));
+        // Escapes are decoded as the JSON functions decode them.
+        assert!(path_set(r#"{"k\u00e9":"caf\u00e9"}"#).contains(&string_term(".ké", "café")));
+    }
+
+    #[test]
+    fn unicode_keys_and_values() {
+        let set = path_set(r#"{"日本":{"ключ":"Ünïcode wörd 🎉"}}"#);
+        assert!(set.contains(&string_term(".日本.ключ", "Ünïcode wörd 🎉")));
+        assert!(set.contains(&word_term(".日本.ключ", "ünïcode")));
+        assert!(set.contains(&word_term(".日本.ключ", "wörd")));
+    }
+
+    /// The path steps a generated path names: a key, or an array step.
+    #[test]
+    fn a_dictionary_lists_each_path_once() {
+        let docs = [
+            r#"{"a":{"b":1,"c":"x y"},"tags":["p",{"name":"q"}]}"#,
+            r#"{"a":{"b":true},"a.b":null,"k\u001fz":"v"}"#,
+            r#"{"z":"#,
+        ];
+        let mut terms = BTreeSet::new();
+        for doc in docs {
+            path_terms(doc, |t| {
+                terms.insert(t.to_owned());
+            });
+            StandardTokenizer.tokenize_each_inline(doc, |t| {
+                terms.insert(t.to_owned());
+            });
+        }
+        let mut dict = TermDictBuilder::new();
+        for column in ["doc", "other"] {
+            for term in &terms {
+                dict.insert(
+                    &make_key(column, term),
+                    DictEntry::Inline { doc_id: 0, tf: 1 },
+                );
+            }
+        }
+        let bytes = dict.finish();
+        let dict = TermBlocks::open(&bytes).expect("open");
+        let paths = dictionary_paths(&dict, "doc");
+        let mut want: Vec<String> = [
+            vec![Some("a")],
+            vec![Some("a"), Some("b")],
+            vec![Some("a"), Some("c")],
+            vec![Some("a.b")],
+            vec![Some("tags")],
+            vec![Some("tags"), None],
+            vec![Some("tags"), None, Some("name")],
+            vec![Some("k\u{1f}z")],
+        ]
+        .iter()
+        .map(|v| {
+            let v: Vec<Option<String>> = v.iter().map(|s| s.map(str::to_owned)).collect();
+            encode_path(&steps(&v))
+        })
+        .collect();
+        want.sort();
+        assert_eq!(paths, want);
+        assert!(dictionary_paths(&dict, "missing").is_empty());
+    }
+
+    #[test]
+    fn a_decoded_path_rejects_what_no_encoding_writes() {
+        for bad in ["a", ".a[", ".a[x]", ".a]", ".a\\x", ".a\u{1f}"] {
+            assert_eq!(decode_path(bad), None, "{bad:?}");
+        }
+        assert_eq!(decode_path(""), Some(Vec::new()));
+        assert_eq!(decode_path("."), Some(vec![Some(String::new())]));
+    }
+
+    fn steps(v: &[Option<String>]) -> Vec<PathStep<'_>> {
+        v.iter()
+            .map(|s| s.as_deref().map_or(PathStep::Element, PathStep::Key))
+            .collect()
+    }
+
+    proptest! {
+        /// No `standard` token is a path term, so the two namespaces never
+        /// meet whatever the text.
+        #[test]
+        fn no_standard_token_is_a_path_term(text in "\\PC{0,64}|[\\x00-\\x7f]{0,64}") {
+            StandardTokenizer.tokenize_each_inline(&text, |t| {
+                assert!(!is_path_term(t), "{t:?} from {text:?}");
+            });
+        }
+
+        /// Two distinct key paths never share an encoded path.
+        #[test]
+        fn distinct_paths_encode_distinctly(
+            a in proptest::collection::vec(proptest::option::of("[a.\\[\\]\\\\\u{1f}]{0,4}"), 1..4),
+            b in proptest::collection::vec(proptest::option::of("[a.\\[\\]\\\\\u{1f}]{0,4}"), 1..4),
+        ) {
+            let (sa, sb) = (steps(&a), steps(&b));
+            prop_assert_eq!(sa == sb, encode_path(&sa) == encode_path(&sb));
+            prop_assert!(!encode_path(&sa).contains(SEPARATOR));
+            prop_assert_eq!(decode_path(&encode_path(&sa)), Some(a));
+        }
+    }
+}

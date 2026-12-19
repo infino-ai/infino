@@ -127,6 +127,7 @@ use crate::{
         fts::{
             analysis::ChainTokenizer,
             bm25,
+            json_path::{JsonPathTokenizer, is_path_term},
             positions::{TermRuns, encode_group_runs, encode_run, skip_run},
             posting::{BLOCK_LEN, Block, EncodedBlock, block_lanes, encode_block_with},
             reader::{ColumnLengthStats, TopKEntry, finish_head, select_head},
@@ -2539,6 +2540,12 @@ impl FtsBuilder {
             .as_ref()
             .as_any()
             .downcast_ref::<SplitByNonAlphaTokenizer>();
+        // `json_path` emits path terms beside its bare words, and a document's
+        // length counts only the bare words (see `is_path_term`).
+        let json_tok = tokenizer
+            .as_ref()
+            .as_any()
+            .downcast_ref::<JsonPathTokenizer>();
         let positional = self.columns[col_idx].positions;
         let lane_mode = self.lane_mode;
         let mut tokens_in_doc: u64 = 0;
@@ -2590,6 +2597,13 @@ impl FtsBuilder {
                     pattern.tokenize_each_inline(text, &mut on_token);
                 } else if let Some(split) = split_tok {
                     split.tokenize_each_inline(text, &mut on_token);
+                } else if let Some(json) = json_tok {
+                    let mut path_terms: u64 = 0;
+                    json.tokenize_each_inline_positioned(text, |tok, _| {
+                        path_terms += u64::from(is_path_term(tok));
+                        on_token(tok);
+                    });
+                    tokens_in_doc -= path_terms;
                 } else {
                     tokenizer.tokenize_each(text, &mut on_token);
                 }
@@ -2685,6 +2699,14 @@ impl FtsBuilder {
                     split.tokenize_each_inline(text, |tok| {
                         record(tok, tokens_in_doc);
                         tokens_in_doc += 1;
+                    });
+                } else if let Some(json) = json_tok {
+                    // Its bare words sit at their `standard` positions and
+                    // its path terms after them; only the bare words count
+                    // toward the length, so the column scores as `standard`.
+                    json.tokenize_each_inline_positioned(text, |tok, position| {
+                        record(tok, position);
+                        tokens_in_doc += u64::from(!is_path_term(tok));
                     });
                 } else {
                     // A custom tokenizer reports its own gap-inclusive

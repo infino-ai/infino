@@ -2181,6 +2181,7 @@ dependencies = [
  "figment",
  "fs4",
  "futures",
+ "jiter",
  "libc",
  "memmap2",
  "memory-stats",
