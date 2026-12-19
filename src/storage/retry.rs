@@ -19,14 +19,15 @@ use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream::BoxStream};
 use object_store::{
     Attribute, Attributes, BackoffConfig, Error as ObjError, GetOptions, GetResult,
-    ObjectMeta as StoreMeta, PutMode, PutOptions, RetryConfig,
+    ObjectMeta as StoreMeta, ObjectStore, PutMode, PutOptions, PutPayload, RetryConfig,
+    path::Path as ObjPath,
 };
 use tokio::{sync::Semaphore, time};
 use tracing::warn;
 use uuid::Uuid;
 
 use super::StorageError;
-use crate::{runtime_metrics::io::UsageMeter, utils::trace::record};
+use crate::{runtime_metrics::io::UsageMeter, storage::ContentPut, utils::trace::record};
 
 /// The user-metadata key a create-only PUT stamps with its [`CreateId`]
 /// (`x-amz-meta-`, `x-goog-meta-` or `x-ms-meta-` on the wire). Lowercase
@@ -348,6 +349,89 @@ where
             Err(lost)
         }
     }
+}
+
+/// Run a create-only PUT of content-addressed bytes through the app-level
+/// transient budget: [`ContentPut::Created`] when this call's PUT stored
+/// the object, [`ContentPut::Held`] when the store refused it as held.
+///
+/// The key is derived from the bytes, so an object already under it holds
+/// the same bytes whoever wrote it. A `PreconditionFailed` is therefore
+/// success and needs no HEAD to tell this call's write from a peer's (as
+/// [`create_with_reissue`] must for a minted key), and a re-issue is safe
+/// for the same reason. A transient failure is still settled by a bounded
+/// HEAD before it is re-issued, for the store that refuses a create against
+/// a held key by closing the connection: there the key being held is the
+/// answer, as [`ContentPut::Held`]. That also covers this call's own PUT
+/// landing with its answer lost: without a create id the two look the same,
+/// so such a PUT goes unmetered rather than every refused one metered.
+///
+/// `create` performs one create-only PUT, `exists` one HEAD answering
+/// whether the key is held. Both are already translated to `StorageError`.
+async fn create_content<C, CFut, H, HFut>(
+    mut create: C,
+    mut exists: H,
+) -> Result<ContentPut, StorageError>
+where
+    C: FnMut() -> CFut,
+    CFut: Future<Output = Result<(), StorageError>>,
+    H: FnMut() -> HFut,
+    HFut: Future<Output = Result<(), StorageError>>,
+{
+    let mut attempt = 0u32;
+    loop {
+        match create().await {
+            Ok(()) => return Ok(ContentPut::Created),
+            Err(StorageError::PreconditionFailed { .. }) => return Ok(ContentPut::Held),
+            Err(e) if is_retryable(&e) && attempt < MAX_TRANSIENT_RETRIES => {
+                if let Ok(Ok(())) = time::timeout(SETTLE_HEAD_TIMEOUT, exists()).await {
+                    return Ok(ContentPut::Held);
+                }
+                warn!(attempt, error = %e, "transient object-store error; re-issuing");
+                time::sleep(backoff(attempt)).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// [`create_content`] on `store` with a create-only PUT and a HEAD, metered
+/// on `meter`: the content-addressed write every object-store provider
+/// shares. `translate` maps the store's errors as the provider does.
+pub(crate) async fn put_content(
+    store: &dyn ObjectStore,
+    path: &ObjPath,
+    bytes: Bytes,
+    meter: &UsageMeter,
+    translate: impl Fn(ObjError) -> StorageError,
+) -> Result<ContentPut, StorageError> {
+    let n = bytes.len() as u64;
+    let put = create_content(
+        || {
+            let bytes = bytes.clone();
+            async {
+                store
+                    .put_opts(path, PutPayload::from_bytes(bytes), PutMode::Create.into())
+                    .await
+                    .map(drop)
+                    .map_err(&translate)
+            }
+        },
+        || async {
+            store
+                .get_opts(path, head_options())
+                .await
+                .map_err(&translate)?;
+            meter.record_head();
+            Ok(())
+        },
+    )
+    .await?;
+    if put == ContentPut::Created {
+        meter.record_put(n);
+    }
+    Ok(put)
 }
 
 /// Run a DELETE through the app-level transient budget.
@@ -3065,5 +3149,95 @@ mod tests {
         many.push(served(&(2..5)));
         assert!(many.rest.capacity() >= 5);
         assert_eq!(&many.into_bytes()[..], b"abcde");
+    }
+
+    /// Create [`BYTES`] at `path` as a content-addressed write, counting the
+    /// creates and HEADs; with `drops_on_held_key` the store refuses a create
+    /// against a held key by dropping the connection.
+    async fn create_content_at(
+        store: &InMemory,
+        path: &ObjPath,
+        drops_on_held_key: bool,
+        puts: &Cell<u32>,
+        heads: &Cell<u32>,
+    ) -> Result<ContentPut, StorageError> {
+        create_content(
+            || {
+                puts.set(puts.get() + 1);
+                async move {
+                    if drops_on_held_key && store.head(path).await.is_ok() {
+                        return Err(transient());
+                    }
+                    store
+                        .put_opts(path, PutPayload::from_static(BYTES), PutMode::Create.into())
+                        .await
+                        .map(drop)
+                        .map_err(translate)
+                }
+            },
+            || {
+                heads.set(heads.get() + 1);
+                async move { store.head(path).await.map(drop).map_err(translate) }
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_content_addressed_create_takes_a_held_key_without_a_head() {
+        let store = InMemory::new();
+        let path = ObjPath::from(CREATE_URI);
+        let (puts, heads) = (Cell::new(0), Cell::new(0));
+        let created = create_content_at(&store, &path, false, &puts, &heads).await;
+        assert_eq!(created.expect("free key"), ContentPut::Created);
+        let again = create_content_at(&store, &path, false, &puts, &heads).await;
+        assert_eq!(
+            again.expect("held key"),
+            ContentPut::Held,
+            "a held key is success, not a create"
+        );
+        assert_eq!((puts.get(), heads.get()), (2, 0), "one PUT each, no HEAD");
+    }
+
+    /// The providers' shared write meters a PUT only when it created the
+    /// object, and spends no HEAD on a held key.
+    #[tokio::test]
+    async fn a_provider_content_put_meters_only_a_create() {
+        let store = InMemory::new();
+        let path = ObjPath::from(CREATE_URI);
+        let meter = UsageMeter::new();
+        let bytes = Bytes::from_static(BYTES);
+        let first = put_content(&store, &path, bytes.clone(), &meter, translate).await;
+        assert_eq!(first.expect("free key"), ContentPut::Created);
+        let again = put_content(&store, &path, bytes, &meter, translate).await;
+        assert_eq!(again.expect("held key"), ContentPut::Held);
+        let usage = meter.snapshot();
+        assert_eq!(
+            (usage.put_count, usage.put_bytes, usage.head_count),
+            (1, BYTES.len() as u64, 0),
+            "one metered PUT, for the create"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_content_addressed_create_dropped_on_a_held_key_is_settled_by_one_head() {
+        let store = InMemory::new();
+        let path = ObjPath::from(CREATE_URI);
+        store
+            .put(&path, PutPayload::from_static(BYTES))
+            .await
+            .expect("seed");
+        let (puts, heads) = (Cell::new(0), Cell::new(0));
+        let created = create_content_at(&store, &path, true, &puts, &heads).await;
+        assert_eq!(
+            created.expect("held key"),
+            ContentPut::Held,
+            "the held key answers"
+        );
+        assert_eq!(
+            (puts.get(), heads.get()),
+            (1, 1),
+            "no re-issue once the HEAD answers"
+        );
     }
 }

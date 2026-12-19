@@ -116,6 +116,7 @@ use crate::{
         optimize::compact::MERGE_MEMORY_RESERVE_PERCENT,
         query::prune::PruneLeaf,
         schema::FieldId,
+        writer,
     },
     utils::{disk::disk_space, trace::detail_span},
 };
@@ -951,12 +952,7 @@ async fn put_content_addressed(
     kind: &str,
     bytes: Vec<u8>,
 ) -> Result<RoutingRef, TermIndexError> {
-    Ok(crate::supertable::writer::put_content_addressed(
-        storage,
-        |hash| object_uri(kind, hash),
-        bytes.into(),
-    )
-    .await?)
+    Ok(writer::put_content_addressed(storage, |hash| object_uri(kind, hash), bytes.into()).await?)
 }
 
 /// Persist the root; idempotent by content hash. Call after every slice it
@@ -970,7 +966,53 @@ pub(crate) async fn write_root(
     storage: &dyn StorageProvider,
     root: &Root,
 ) -> Result<RoutingRef, TermIndexError> {
-    put_content_addressed(storage, "root", root.encode()).await
+    RootToWrite::new(root).write(storage).await
+}
+
+/// A root encoded but not yet written, with the reference it is written
+/// under. Every object it names is already written, so it can be written
+/// at the same time as anything else that must land before the pointer
+/// swap: a commit writes it beside its manifest list.
+pub(crate) struct RootToWrite {
+    reference: RoutingRef,
+    bytes: Bytes,
+}
+
+impl RootToWrite {
+    fn new(root: &Root) -> Self {
+        let bytes = Bytes::from(root.encode());
+        let content_hash = ContentHash::of(&bytes);
+        Self {
+            reference: RoutingRef {
+                uri: object_uri("root", &content_hash),
+                content_hash,
+            },
+            bytes,
+        }
+    }
+
+    /// The reference a manifest records for this root.
+    pub(crate) fn reference(&self) -> &RoutingRef {
+        &self.reference
+    }
+
+    /// Write the root; idempotent by content hash.
+    pub(crate) async fn write(
+        &self,
+        storage: &dyn StorageProvider,
+    ) -> Result<RoutingRef, TermIndexError> {
+        Ok(writer::put_content_at(storage, self.reference.clone(), self.bytes.clone()).await?)
+    }
+
+    /// Keep the root in `disk_cache` once a manifest naming it is published:
+    /// the next commit, and the queries that read this root, find it there
+    /// instead of fetching back what this process just wrote. Not before, so
+    /// a commit that loses its swap does not cache a root nothing reads.
+    pub(crate) async fn keep_in(self, disk_cache: &Arc<MetadataDiskCache>) {
+        disk_cache
+            .put(self.reference.content_hash, self.bytes)
+            .await;
+    }
 }
 
 /// Persist every slice of a build; idempotent by content hash.
@@ -1284,14 +1326,9 @@ pub(crate) async fn write_built(
     write_root(storage.as_ref(), &built.root).await
 }
 
-/// Publish this commit's superfiles as a delta layer appended to `prior`
-/// (the root the current manifest references, or none): write the new
-/// slices, then a new root naming the prior layers plus this one, and
-/// return the root's reference for the manifest CAS. Ordinals continue
-/// from the prior root's superfile count, so earlier postings keep their
-/// meaning. Content-addressed throughout: a retry after a lost CAS
-/// re-derives the same slice hashes and re-PUTs them as no-ops. A fold the
-/// root's layers call for merges on `pool` ([`fold_tail`]).
+/// [`prepare_delta`] with its root written, for a test that publishes a
+/// layer on its own.
+#[cfg(test)]
 pub(crate) async fn append_delta(
     storage: &Arc<dyn StorageProvider>,
     prior: Option<Root>,
@@ -1299,11 +1336,33 @@ pub(crate) async fn append_delta(
     policy: &BuildPolicy,
     pool: Option<&ThreadPool>,
 ) -> Result<RoutingRef, TermIndexError> {
+    prepare_delta(storage, prior, contributions, policy, pool)
+        .await?
+        .write(storage.as_ref())
+        .await
+}
+
+/// Prepare this commit's superfiles as a delta layer appended to `prior`
+/// (the root the current manifest references, or none): write the new
+/// slices and fold a new root naming the prior layers plus this one, but
+/// do not write it. A commit writes the root beside its manifest list, both
+/// before the pointer swap that publishes them. Ordinals continue from the
+/// prior root's superfile count, so earlier postings keep their meaning.
+/// Content-addressed throughout: a retry after a lost CAS re-derives the
+/// same slice hashes and re-PUTs them as no-ops. A fold the root's layers
+/// call for merges on `pool` ([`fold_tail`]).
+pub(crate) async fn prepare_delta(
+    storage: &Arc<dyn StorageProvider>,
+    prior: Option<Root>,
+    contributions: &[Contribution],
+    policy: &BuildPolicy,
+    pool: Option<&ThreadPool>,
+) -> Result<RootToWrite, TermIndexError> {
     let prior = prior.unwrap_or_default();
     let named = prior.layers.len();
     let built = build_onto(prior, contributions, policy)?;
     write_tiers_and_slices(storage, built.tiers, built.slices).await?;
-    publish_root(storage, built.root, named, policy, pool).await
+    Ok(fold_for_publish(storage, built.root, named, policy, pool).await)
 }
 
 /// A delta layer built and written once, numbered from the length of the
@@ -1367,7 +1426,7 @@ pub(crate) async fn reserve_layer(
     })
 }
 
-/// [`append_delta`] for a commit that may retry: the layer is built once,
+/// A delta layer ([`prepare_delta`]) for a commit that may retry: the layer is built once,
 /// numbered from `prior`'s length, and kept in `reserved`. A call at that
 /// length appends it, writing only the root unless the root's layers make a
 /// run [`fold_tail`] merges, on `pool`. When `prior`'s list has grown since,
@@ -1418,6 +1477,22 @@ pub(crate) async fn append_reserved_run(
     run: &mut [ReservedSegment],
     pool: Option<&ThreadPool>,
 ) -> Result<RoutingRef, TermIndexError> {
+    prepare_reserved_run(storage, prior, contributions, policy, run, pool)
+        .await?
+        .write(storage.as_ref())
+        .await
+}
+
+/// [`append_reserved_run`] up to the root: the layer's objects are written
+/// and the root is folded, but not written, as for [`prepare_delta`].
+pub(crate) async fn prepare_reserved_run(
+    storage: &Arc<dyn StorageProvider>,
+    prior: Option<Root>,
+    contributions: &[Contribution],
+    policy: &BuildPolicy,
+    run: &mut [ReservedSegment],
+    pool: Option<&ThreadPool>,
+) -> Result<RootToWrite, TermIndexError> {
     let mut root = prior.unwrap_or_default();
     let named = root.layers.len();
     let mut rest = contributions;
@@ -1460,7 +1535,7 @@ pub(crate) async fn append_reserved_run(
             "a publish carries contributions no segment claims".into(),
         ));
     }
-    publish_root(storage, root, named, policy, pool).await
+    Ok(fold_for_publish(storage, root, named, policy, pool).await)
 }
 
 /// Delete the spilled copies among `objects`; a resident object has none.
@@ -1473,20 +1548,20 @@ fn remove_spilled(objects: &[(ContentHash, BuiltBytes)]) {
     }
 }
 
-/// Fold `root`'s layers where they have piled up, then write it and
-/// return its reference. What every delta writer ends with. A fold is only
+/// Fold `root`'s layers where they have piled up, and encode it for the
+/// write that publishes it. What every delta writer ends with. A fold is only
 /// an optimisation, so one that fails is logged and the root published as
 /// far as the folds before it took it, every layer still in it: the
 /// commit it is part of never fails on its account.
 /// The first `named` of `root`'s layers are the ones the root it replaces
 /// named; the rest were written by this publish (see [`fold_tail`]).
-async fn publish_root(
+async fn fold_for_publish(
     storage: &Arc<dyn StorageProvider>,
     mut root: Root,
     named: usize,
     policy: &BuildPolicy,
     pool: Option<&ThreadPool>,
-) -> Result<RoutingRef, TermIndexError> {
+) -> RootToWrite {
     // A commit's policy knows its superfiles' scoring by id, not by
     // ordinal — the ordinals are this root's; the fold's merge keys the
     // tiers it rewrites by ordinal, so the table is laid out by the root
@@ -1512,7 +1587,7 @@ async fn publish_root(
     if let Err(error) = fold_tail(storage, &mut root, named, &fold_policy, pool).await {
         warn!(%error, "term index: folding layers at commit failed; publishing the root unfolded");
     }
-    write_root(storage.as_ref(), &root).await
+    RootToWrite::new(&root)
 }
 
 /// Merge each run of layers [`next_fold`] picks into one, the merge on
@@ -2653,7 +2728,7 @@ async fn list_objects(
 ///
 /// Those deltas name superfiles only by ordinals at or past `prior`'s
 /// length. The checks below cannot see posting ordinals; it holds because
-/// the delta writers, `append_delta` and `append_reserved`, number from at
+/// the delta writers, `prepare_delta` and `append_reserved`, number from at
 /// or past the length of the root they extend. A new root writer must keep
 /// it.
 pub(crate) fn layers_since<'a>(prior: &Root, current: &'a Root) -> Option<&'a [Layer]> {
@@ -3177,7 +3252,17 @@ pub(crate) async fn load_root(
     storage: &dyn StorageProvider,
     reference: &RoutingRef,
 ) -> Result<Root, TermIndexError> {
-    let bytes = fetch_verified(storage, None, &reference.uri, &reference.content_hash).await?;
+    load_root_through(storage, None, reference).await
+}
+
+/// [`load_root`] through the manifest disk cache, when one is attached.
+pub(crate) async fn load_root_through(
+    storage: &dyn StorageProvider,
+    disk_cache: Option<&Arc<MetadataDiskCache>>,
+    reference: &RoutingRef,
+) -> Result<Root, TermIndexError> {
+    let bytes =
+        fetch_verified(storage, disk_cache, &reference.uri, &reference.content_hash).await?;
     Root::decode(&bytes)
 }
 

@@ -1633,11 +1633,28 @@ impl ManifestSnapshot {
     }
 
     /// Commit a new manifest version.
+    pub async fn write(
+        &self,
+        storage: &dyn StorageProvider,
+        expected_prev_etag: Option<&str>,
+        parts_to_write: &[(String, Bytes)],
+    ) -> Result<(), CommitError> {
+        self.write_beside(
+            storage,
+            expected_prev_etag,
+            parts_to_write,
+            future::ready(Ok(())),
+        )
+        .await
+    }
+
+    /// Commit a new manifest version, with `beside` (another write the list
+    /// names) run alongside the list and parts, before the pointer swap.
     ///
     /// Orchestrates the four-step sequence:
     ///
-    /// 1. **In parallel** — write each new manifest part + write
-    ///    the new manifest list. Independent of each other; the
+    /// 1. **In parallel** — write each new manifest part, the new
+    ///    manifest list and `beside`. Independent of each other; the
     ///    list references parts by URI (= blake3 of bytes,
     ///    computed before any I/O). Issued via
     ///    [`futures::future::join_all`].
@@ -1666,24 +1683,25 @@ impl ManifestSnapshot {
             )
         )
     )]
-    pub async fn write(
+    pub(crate) async fn write_beside(
         &self,
         storage: &dyn StorageProvider,
         expected_prev_etag: Option<&str>,
         parts_to_write: &[(String, Bytes)],
+        beside: impl Future<Output = Result<(), CommitError>>,
     ) -> Result<(), CommitError> {
         let Some(list_to_write) = self.list.as_ref() else {
-            return Ok(());
+            return beside.await;
         };
-        // Step 1+2: parallel write of (list, parts). `parts_to_write` is
+        // Step 1+2: parallel write of (list, parts, beside). `parts_to_write` is
         // every object the touched parts publish, by key: the parts, their
         // routing siblings, their summaries sections and rollups
         // (`EncodedPart::objects`), and the rollups objects untouched parts'
         // inline rollups moved to (`Self::store_inline_rollups`).
         //
-        // Both futures are independent — the list's references to
-        // each part's URI are content-addressable from the
-        // in-memory bytes before any I/O, so there's no
+        // The three are independent: the list's references to each
+        // part's URI, and to `beside`'s root, are content-addressable
+        // from the in-memory bytes before any I/O, so there's no
         // happens-before edge between them.
         let list_fut = write_manifest(storage, list_to_write);
         let part_futs = parts_to_write
@@ -1691,7 +1709,7 @@ impl ManifestSnapshot {
             .map(|(uri, encoded)| write_object_bytes(storage, uri, encoded.clone()));
         let part_join = future::join_all(part_futs);
 
-        let (list_res, part_results) = tokio::join!(list_fut, part_join);
+        let (list_res, part_results, beside_res) = tokio::join!(list_fut, part_join, beside);
         // Translate `Storage(PreconditionFailed)` from sub-writes
         // into `WriteContentionExhausted` so callers (and the
         // writer's OCC retry loop) can match on one variant
@@ -1701,9 +1719,14 @@ impl ManifestSnapshot {
                 record("lost", "list");
             }
         })?;
+        // A list that landed beside a failed part or root stays behind,
+        // unpublished: its id is reused by every writer, so deleting it could
+        // delete a peer's published list. The next commit at this id loses
+        // one try to it and steps past it (`orphaned_id_floor`); gc reclaims it.
         for part_result in part_results {
             part_result.map_err(translate_contention)?;
         }
+        beside_res?;
 
         // Step 3: build pointer.
         let pointer = PointerFile {
@@ -11299,6 +11322,38 @@ mod tests {
             shape(&fallback),
             vec![(true, false), (true, false)],
             "knob-on without a routing ref must fall back to the full part"
+        );
+    }
+
+    /// A user part with no vector summaries encodes the same bytes in both
+    /// wire forms, so its routing sibling is the part's own object: the
+    /// commit PUTs it once, not twice under one key.
+    #[tokio::test]
+    async fn a_part_whose_sibling_is_its_own_bytes_is_written_once() {
+        let (entry, encoded_part) =
+            rebuild_part_and_entry(vec![], vec![make_new_entry(10)], None, false).expect("rebuild");
+        let routing = entry.routing.expect("sibling stamped");
+        assert_eq!(routing.uri, entry.uri, "no vector summaries: one encoding");
+        let keys: Vec<String> = encoded_part.objects().into_iter().map(|(k, _)| k).collect();
+        let distinct: HashSet<&String> = keys.iter().collect();
+        assert_eq!(distinct.len(), keys.len(), "each object PUT once: {keys:?}");
+        assert!(keys.contains(&entry.uri));
+    }
+
+    /// A part with vector summaries encodes a slimmer routing form, so its
+    /// sibling is an object of its own: the commit PUTs both.
+    #[tokio::test]
+    async fn a_part_whose_sibling_differs_writes_both() {
+        let (entry, encoded_part) =
+            rebuild_part_and_entry(vec![], vec![make_summary_entry(10)], None, false)
+                .expect("rebuild");
+        let routing = entry.routing.expect("sibling stamped");
+        assert_ne!(routing.uri, entry.uri, "vector summaries: two encodings");
+        let keys: Vec<String> = encoded_part.objects().into_iter().map(|(k, _)| k).collect();
+        assert!(keys.contains(&entry.uri), "the part is written: {keys:?}");
+        assert!(
+            keys.contains(&routing.uri),
+            "the sibling is written: {keys:?}"
         );
     }
 

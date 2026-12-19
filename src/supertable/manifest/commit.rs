@@ -14,9 +14,9 @@
 //!     `If-None-Match: *` / `O_EXCL` on LocalFS).
 //!   - `manifest-parts/part-<content-hash>.avro.zst` — immutable,
 //!     content-addressed. Two writers that produce identical
-//!     bytes target the same URI; the second's `put_atomic`
-//!     surfaces `PreconditionFailed`, which is benign and
-//!     swallowed by [`write_manifest_part`].
+//!     bytes target the same URI; the second's `put_content`
+//!     finds it held, which is success for
+//!     [`write_manifest_part`].
 //!
 //! - [`PointerFile`] in-memory shape + text wire format.
 //!
@@ -316,7 +316,13 @@ impl EncodedPart {
             part_uri(&ContentHash::of(&self.encoded)),
             self.encoded.clone(),
         )];
-        if let Some(routing) = &self.routing_encoded {
+        // A part with no vector summaries encodes the same bytes in both
+        // forms, so the sibling is the part's own object: PUT once.
+        if let Some(routing) = self
+            .routing_encoded
+            .as_ref()
+            .filter(|r| **r != self.encoded)
+        {
             out.push((part_uri(&ContentHash::of(routing)), routing.clone()));
         }
         if let Some((bytes, hash)) = &self.summaries {
@@ -350,11 +356,10 @@ pub struct ManifestWriteResult {
 }
 
 /// Encode + write one manifest part. Content-addressed:
-/// `put_atomic` lands the bytes if the target doesn't exist;
-/// if it already exists (another writer raced to the same
-/// content), [`StorageError::PreconditionFailed`] is **swallowed**
-/// — the bytes are bit-identical to what's already there, so
-/// the commit can proceed.
+/// `put_content` lands the bytes if the target doesn't exist; if
+/// another writer raced to the same content and holds the key, the
+/// bytes are bit-identical to what's already there, so the commit
+/// can proceed.
 pub async fn write_manifest_part(
     storage: &dyn StorageProvider,
     part: &ManifestPart,
@@ -365,14 +370,9 @@ pub async fn write_manifest_part(
     let size_compressed = compressed.len() as u64;
     let size_uncompressed = frame_content_size(&compressed, size_compressed);
 
-    match storage.put_atomic(&uri, Bytes::from(compressed)).await {
-        Ok(_) => {}
-        // Content-addressed: same hash → same bytes. Already
-        // there is benign — another writer wrote the same
-        // content. Treat as success.
-        Err(StorageError::PreconditionFailed { .. }) => {}
-        Err(e) => return Err(e.into()),
-    }
+    // Content-addressed: same hash → same bytes, so an object already
+    // there (another writer wrote the same content) is success.
+    storage.put_content(&uri, Bytes::from(compressed)).await?;
 
     Ok(PartWriteResult {
         part_id: part.part_id,
@@ -411,10 +411,8 @@ pub(crate) async fn write_object_bytes(
     uri: &str,
     bytes: Bytes,
 ) -> Result<(), CommitError> {
-    match storage.put_atomic(uri, bytes).await {
-        Ok(_) | Err(StorageError::PreconditionFailed { .. }) => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    storage.put_content(uri, bytes).await?;
+    Ok(())
 }
 
 /// Encode + write a manifest list. Conditional-create
