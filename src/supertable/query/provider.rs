@@ -188,7 +188,7 @@ use crate::{
             nan_bounds::{float_columns, without_nan_blind_bounds},
             prune::{PruneLeaf, select_superfiles},
             range_counts::{RangeBucket, RangeCounts},
-            read_ahead::{ReadAhead, ScanReadAhead},
+            read_ahead::{FirstRead, ReadAhead, ScanReadAhead},
             schema_adapter::TableExprAdapterFactory,
             skip::{ColumnTypeGuard, ScalarOp, ScalarPredicate},
             sorted::by_key_then_id,
@@ -872,9 +872,12 @@ pub(crate) struct SupertableProvider {
     store: Arc<dyn SuperfileReaderCache>,
     /// Optional disk cache (storage-backed supertables).
     disk_cache: Option<Arc<DiskCacheStore>>,
-    /// How scans open superfiles through the disk cache: toward whole local
-    /// copies only when the cache can hold the table (see
-    /// [`SupertableReader::open_intent`]).
+    /// How the statement reads superfiles through the disk cache: toward whole local copies only
+    /// when the cache can hold the table (see [`SupertableReader::open_intent`]). A file planning
+    /// opens for its footer alone is opened as a [`ReadIntent::Stream`] read whatever this is, so
+    /// a file whose metadata answers the statement is never downloaded; a `Warm` statement
+    /// downloads it once it reads the file's rows (see `warming_cache`). Opens that read a file's
+    /// rows or postings use this.
     open_intent: ReadIntent,
     /// Per-superfile soft-delete (tombstone) overlay. `None` for
     /// in-memory tables with no WAL/mutation surface. When present,
@@ -1841,6 +1844,8 @@ impl SupertableProvider {
                         op_stats,
                     )
                     .await?;
+                    // These reads skip the scan's read-ahead, so start the download here.
+                    self.warm_read(&entry);
                     let columns = taken
                         .columns()
                         .iter()
@@ -4371,7 +4376,6 @@ impl SupertableProvider {
             .clone();
         let store = Arc::clone(&self.store);
         let disk_cache = self.disk_cache.clone();
-        let open_intent = self.open_intent;
         let storage = self.manifest.options.storage.clone();
         let scan_store = Arc::clone(&self.scan_store);
         let scan_footers = Arc::clone(&self.scan_footers);
@@ -4395,7 +4399,7 @@ impl SupertableProvider {
                 storage.as_ref(),
                 &entry.uri,
                 &entry.storage_path(),
-                open_intent,
+                ReadIntent::Stream,
             );
             if let Some((reader, tier)) = &resident
                 && let Some(parquet_meta) = reader.loaded_parquet_metadata_with_page_index()
@@ -4435,7 +4439,7 @@ impl SupertableProvider {
                             disk_cache.as_ref(),
                             storage.as_ref(),
                             &entry,
-                            open_intent,
+                            ReadIntent::Stream,
                             resident,
                         )
                         .await?;
@@ -4468,6 +4472,25 @@ impl SupertableProvider {
                 .join_unwind()
                 .await
                 .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
+        }
+    }
+
+    /// The disk cache, if this statement reads toward whole local copies of the files it reads.
+    fn warming_cache(&self) -> Option<&Arc<DiskCacheStore>> {
+        self.disk_cache
+            .as_ref()
+            .filter(|_| self.open_intent == ReadIntent::Warm)
+    }
+
+    /// Start `entry`'s download if this statement reads toward whole local copies: for a read of
+    /// its rows outside the scan, which has no first-read hook.
+    fn warm_read(&self, entry: &SuperfileEntry) {
+        if let Some(disk_cache) = self.warming_cache() {
+            disk_cache.warm(
+                &entry.uri,
+                &entry.storage_path(),
+                self.manifest.options.storage.as_ref(),
+            );
         }
     }
 
@@ -4583,7 +4606,6 @@ impl SupertableProvider {
     ) -> impl Future<Output = DfResult<PreparedScanFile>> + Send + 'static {
         let store = Arc::clone(&self.store);
         let disk_cache = self.disk_cache.clone();
-        let open_intent = self.open_intent;
         let storage = self.manifest.options.storage.clone();
         let statistics = self.manifest.statistics_loaded();
         let stop = current_stop();
@@ -4594,7 +4616,7 @@ impl SupertableProvider {
                 storage.as_ref(),
                 &entry.uri,
                 &entry.storage_path(),
-                open_intent,
+                ReadIntent::Stream,
             );
             let describe = |reader, tier, parquet_meta| {
                 describe_scan_file(
@@ -4633,7 +4655,7 @@ impl SupertableProvider {
                         disk_cache.as_ref(),
                         storage.as_ref(),
                         &entry,
-                        open_intent,
+                        ReadIntent::Stream,
                         resident,
                     )
                     .await
@@ -6717,6 +6739,7 @@ impl TableProvider for SupertableProvider {
         // reader parsed at open — never re-read per query.
         let mut files: Vec<PartitionedFile> = Vec::with_capacity(all_survivors.len());
         let mut deferred_files: HashMap<ObjPath, Arc<SuperfileEntry>> = HashMap::new();
+        let mut prepared_files: HashMap<ObjPath, Arc<SuperfileEntry>> = HashMap::new();
         let mut planned = superfiles.iter();
         for (entry, scan_opens) in all_survivors.iter().zip(&scan_opens) {
             // A file the scan opens is handed whole, sized from the manifest, with the row
@@ -6744,6 +6767,7 @@ impl TableProvider for SupertableProvider {
                     "a scan lost track of a file planning opened".into(),
                 ));
             };
+            prepared_files.insert(seg.prepared.path.clone(), Arc::clone(entry));
             let access_plan = if seg.candidates.is_some() || !seg.tombstones.is_empty() {
                 build_access_plan(
                     seg.prepared.shape.row_counts.as_ref(),
@@ -6818,10 +6842,20 @@ impl TableProvider for SupertableProvider {
         // first file, so the provider's prepared files are never empty when some are deferred.
         let deferred =
             (!deferred_files.is_empty()).then(|| Arc::new(self.deferred_opens(deferred_files)));
+        // Planning opened its files for their footers alone; a Warm scan downloads each once it
+        // fetches bytes of it that are not local.
+        let warm = self.warming_cache().map(|disk_cache| {
+            Arc::new(WarmOnRead {
+                disk_cache: Arc::clone(disk_cache),
+                storage: self.manifest.options.storage.clone(),
+                files: prepared_files,
+            })
+        });
         source = source.with_parquet_file_reader_factory(Arc::new(ScanReaderFactory {
             read_ahead: Arc::clone(&read_ahead),
             footers: Arc::clone(&self.scan_footers),
             deferred,
+            warm,
         }));
 
         // ManifestSnapshot-derived statistics for the scan node. Exact only
@@ -7102,6 +7136,29 @@ struct ScanReaderFactory {
     footers: Arc<ScanFooters>,
     /// The files this scan opens when it reaches them, if planning left it any.
     deferred: Option<Arc<DeferredOpens>>,
+    /// The files planning opened that a `Warm` statement downloads once the scan fetches them.
+    warm: Option<Arc<WarmOnRead>>,
+}
+
+/// The files planning opened for their footers alone, which a `Warm` statement's scan downloads
+/// whole once it reads their data (see `SupertableProvider::open_intent`).
+struct WarmOnRead {
+    disk_cache: Arc<DiskCacheStore>,
+    storage: Option<Arc<dyn StorageProvider>>,
+    /// The files, by the path each was handed to DataFusion under.
+    files: HashMap<ObjPath, Arc<SuperfileEntry>>,
+}
+
+impl WarmOnRead {
+    /// What the scan's first fetch from `path` does: start the file's download.
+    fn first_read(self: &Arc<Self>, path: &ObjPath) -> Option<FirstRead> {
+        let entry = Arc::clone(self.files.get(path)?);
+        let warm = Arc::clone(self);
+        Some(Box::new(move || {
+            warm.disk_cache
+                .warm(&entry.uri, &entry.storage_path(), warm.storage.as_ref());
+        }))
+    }
 }
 
 impl fmt::Debug for ScanReaderFactory {
@@ -7136,14 +7193,30 @@ impl ParquetFileReaderFactory for ScanReaderFactory {
             .footers
             .get(location)
             .map(|footer| Arc::clone(&footer.meta));
+        let first_read = self
+            .warm
+            .as_ref()
+            .and_then(|warm| warm.first_read(location));
         Ok(match footer {
-            Some(meta) => Box::new(self.read_ahead.reader(partitioned_file, meta)),
+            Some(meta) => {
+                let reader = self.read_ahead.reader(partitioned_file, meta);
+                Box::new(match first_read {
+                    Some(first_read) => reader.on_first_read(first_read),
+                    None => reader,
+                })
+            }
             // No footer from open: read it like DataFusion's own reader does.
-            // Without it there's no plan, so no read-ahead.
-            None => Box::new(
-                self.read_ahead
-                    .plain_reader(&partitioned_file, metadata_size_hint),
-            ),
+            // Without it there's no plan, so no read-ahead, and every read
+            // goes to storage: start the download now.
+            None => {
+                if let Some(first_read) = first_read {
+                    first_read();
+                }
+                Box::new(
+                    self.read_ahead
+                        .plain_reader(&partitioned_file, metadata_size_hint),
+                )
+            }
         })
     }
 }
@@ -10771,6 +10844,7 @@ pub(crate) mod tests {
             read_ahead: Arc::clone(&read_ahead_state),
             footers,
             deferred: None,
+            warm: None,
         };
         let mut parquet = ParquetSource::new(Arc::clone(&schema))
             .with_parquet_file_reader_factory(Arc::new(factory));
@@ -11394,6 +11468,7 @@ pub(crate) mod tests {
             )),
             footers: Arc::new(DashMap::new()),
             deferred: None,
+            warm: None,
         };
         let file = PartitionedFile::new("t/missing.parquet", FOOTERLESS_FILE_BYTES);
         assert!(
@@ -11416,6 +11491,7 @@ pub(crate) mod tests {
             )),
             footers: Arc::new(DashMap::new()),
             deferred: None,
+            warm: None,
         };
         let dbg = format!("{factory:?}");
         assert!(
@@ -13713,7 +13789,8 @@ pub(crate) mod tests {
         //  - the scan opens the second and third, the second with the row selection planning made
         //    from its row group sizes;
         //  - the answer leaves out the deleted row;
-        //  - planning's open of the second file for its row group sizes starts no download of it.
+        //  - no file is downloaded: planning's opens start none, and the scan reads only bytes
+        //    they fetched.
         // This test pins that deletes hold no file in planning: on a table where most files have
         // some, planning would hold every footer, past what the process has.
         let storage_dir = TempDir::new().expect("tempdir");
@@ -13759,8 +13836,8 @@ pub(crate) mod tests {
             .expect("downloads settle");
         assert_eq!(
             lazy_entries(&cache),
-            MIXED_DELETE_FILES - 1,
-            "only the file planning held was downloaded"
+            MIXED_DELETE_FILES,
+            "no file was downloaded"
         );
     }
 
@@ -14139,10 +14216,10 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_file_the_scan_opens_starts_no_download() {
         // Three files, a planning share of nothing, memory to spare, a plain scan.
-        //  - planning opens the first file, which starts its download;
+        //  - planning opens the first file for its footer, which starts no download;
         //  - the scan opens the other two, which start none;
-        //  - once the statement ends (a download waits while a statement holds its file), the
-        //    first file lands and the other two stay unfetched.
+        //  - the scan reads only bytes the opens fetched, so once the statement ends no file
+        //    has been downloaded.
         // This test pins the scan's opens to a stream that leaves nothing on disk.
         let budget = HeapBudget::with_budget(Some(NO_PLANNING_SHARE_BUDGET));
         let (_storage, _cache_dir, cache, table, _) = table_charged_to(budget);
@@ -14158,9 +14235,65 @@ pub(crate) mod tests {
             .expect("downloads settle");
         assert_eq!(
             lazy_entries(&cache),
-            BUDGET_TEST_FILES - 1,
-            "only the file planning opened was downloaded"
+            BUDGET_TEST_FILES,
+            "no file was downloaded"
         );
+    }
+
+    /// A file the scan finds no footer for reads every byte from storage, so on a `Warm` statement
+    /// its reader starts the file's download at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_without_a_cached_footer_downloads_on_a_warm_scan() {
+        // Three files, each opened for its footer alone, which starts no download.
+        // Then a scan that finds none of their footers cached makes each a plain reader.
+        // Once the statement ends, every file has been downloaded.
+        let (_storage, _cache_dir, cache, table, storage) =
+            table_charged_to(HeapBudget::with_budget(None));
+        let provider = provider_of(&table);
+        let mut files = HashMap::new();
+        for (file, entry) in provider.manifest().superfiles.iter().enumerate() {
+            provider
+                .prepared_scan_file(Arc::clone(entry))
+                .await
+                .expect("prepare");
+            files.insert(
+                ObjPath::from(format!("t/{file}.parquet")),
+                Arc::clone(entry),
+            );
+        }
+        assert_eq!(
+            lazy_entries(&cache),
+            BUDGET_TEST_FILES,
+            "opens download nothing"
+        );
+        let paths: Vec<ObjPath> = files.keys().cloned().collect();
+        let factory = ScanReaderFactory {
+            read_ahead: Arc::new(ScanReadAhead::new(
+                Arc::new(SuperfileObjectStore::new()),
+                ConnectionMemoryBudget::measured(),
+                Arc::new(Schema::empty()),
+            )),
+            footers: Arc::new(DashMap::new()),
+            deferred: None,
+            warm: Some(Arc::new(WarmOnRead {
+                disk_cache: Arc::clone(&cache),
+                storage: Some(storage),
+                files,
+            })),
+        };
+        for path in paths {
+            let file = PartitionedFile::new(path.to_string(), FOOTERLESS_FILE_BYTES);
+            factory
+                .create_reader(0, file, None, &ExecutionPlanMetricsSet::new())
+                .expect("reader");
+        }
+        drop(factory);
+        drop(provider);
+        cache
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("downloads settle");
+        assert_eq!(lazy_entries(&cache), 0, "every file was downloaded");
     }
 
     /// A file already on disk whole counts toward the share as any other does: the cache lets its
