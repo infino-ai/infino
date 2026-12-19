@@ -67,6 +67,10 @@ pub enum FaultKind {
     /// it to check that the condition survives every wrapper it passes
     /// through instead of arriving as a generic fault.
     PermissionDenied,
+    /// [`StorageError::NotFound`] — the object is not there. What a reader
+    /// of a key a sweep deleted sees, so a check that a staged object is
+    /// still in storage can be driven down its missing-object path.
+    NotFound,
     /// The call lands, but its response is lost and the caller gets what a
     /// re-issue of the same call returns. This is what a storage client's
     /// own retry sees after a write that succeeded but answered with a 500
@@ -280,6 +284,9 @@ impl FaultStorage {
                         uri: uri.to_string(),
                     }),
                     FaultKind::PermissionDenied => Err(StorageError::PermissionDenied {
+                        uri: uri.to_string(),
+                    }),
+                    FaultKind::NotFound => Err(StorageError::NotFound {
                         uri: uri.to_string(),
                     }),
                 };

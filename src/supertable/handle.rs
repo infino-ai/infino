@@ -250,11 +250,11 @@ impl Supertable {
     /// vector index.
     fn own_query_data_held(&self) -> Vec<(&'static str, usize)> {
         let inner = &self.inner;
-        let (tiers, whole, runs) = inner
+        let (tiers, whole, walks, runs) = inner
             .manifest
             .load()
             .part_loader()
-            .map_or((0, 0, 0), |loader| loader.query_data_held());
+            .map_or((0, 0, 0, 0), |loader| loader.query_data_held());
         let held = |cache: bool| usize::from(cache);
         vec![
             (
@@ -328,6 +328,7 @@ impl Supertable {
             ("TermIndex::runs", runs),
             ("TierChunks::resident", tiers),
             ("TierChunks::slices", whole),
+            ("TierChunks::prefix_walks", walks),
         ]
     }
 
@@ -417,6 +418,16 @@ pub(super) struct SupertableInner {
     /// writes. Cross-process coordination happens at the sidecar-seal
     /// level.
     pub(super) compaction_outstanding: AtomicBool,
+    /// Probe-law recalibrations the memory budget refused (each warned): the
+    /// stamped laws stayed. Counted so a test or a caller can tell a refused
+    /// pass from one that found nothing to change.
+    pub(super) recalibrations_refused: AtomicU64,
+    /// A probe-law recalibration was refused since the laws were last
+    /// measured, so the next optimize runs one even when nothing else asks
+    /// for it (a refused pass after a split would otherwise leave the laws on
+    /// the coarser grid until the table grew). Held in memory only: a
+    /// restart forgets it, and then the usual triggers decide.
+    pub(super) recalibration_owed: AtomicBool,
     /// What opening one superfile for a ranked query costs on this table,
     /// in nanoseconds of query wall time: a running average over the
     /// ceiling-ordered fan-outs, each contributing its wall divided by
@@ -1760,6 +1771,12 @@ impl Supertable {
         self.block_on_query(super::graph_index::stamp_adjacency(self, spec))
     }
 
+    /// Probe-law recalibrations of this table the memory budget refused.
+    #[cfg(test)]
+    pub(crate) fn recalibrations_refused(&self) -> u64 {
+        self.inner.recalibrations_refused.load(Ordering::Relaxed)
+    }
+
     /// Route undrained user superfiles into the hidden per-cell index. Not part
     /// of the public API — [`Supertable::optimize`] calls this before compact;
     /// tests and benches may invoke it directly via
@@ -2819,6 +2836,8 @@ async fn build_handle(
         writer_slot: WriterSlot::default(),
         append_queue: AppendQueue::default(),
         compaction_outstanding: AtomicBool::new(false),
+        recalibrations_refused: AtomicU64::new(0),
+        recalibration_owed: AtomicBool::new(false),
         open_cost_ns: AtomicU64::new(0),
         tier_entry_cost_ns: AtomicU64::new(0),
         tier_policy: crate::supertable::query::tier::TierPolicy::new(),
@@ -3569,6 +3588,7 @@ mod tests {
     use super::*;
     use crate::{
         config::{CrcVerification, OptimizeOptions},
+        memory::ConnectionMemoryBudget,
         storage::{LocalFsStorageProvider, ObjectMeta, StorageError, StorageProvider},
         superfile::{
             builder::{FtsConfig, VectorConfig},
@@ -3593,7 +3613,8 @@ mod tests {
             schema::{FieldId, LegacyNames},
             slow_vector_state::{self, PendingDrainState},
             writer::{
-                DRAIN_CHECKPOINT_SCHEMA, REPACK_CHECKPOINT_SCHEMA, split_overflow_cell,
+                CommitListMetadata, DRAIN_CHECKPOINT_SCHEMA, REPACK_CHECKPOINT_SCHEMA,
+                persist_commit_async, scan_cell_parents, split_overflow_cell,
                 stamp_slow_vector_state,
             },
         },
@@ -6912,6 +6933,231 @@ mod tests {
         );
     }
 
+    /// A cell split streamed (`stream_split_cell`: its rows read a piece at a
+    /// time, its children planned from a sample and filled from spills), as
+    /// one whose whole split the memory budget refuses is, lands like the
+    /// whole-cell repack: both populated cells split, every row in exactly
+    /// one child, no child past its share of the cell, one packed shard, one
+    /// commit, parents superseded and the upload pin cleared.
+    #[test]
+    fn a_streamed_split_lands_children_as_the_whole_cell_split_does() {
+        use std::sync::Arc;
+
+        use arrow_array::{Array, FixedSizeListArray, Float32Array, LargeStringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        use crate::{
+            superfile::{
+                builder::{FtsConfig, VectorConfig},
+                vector::{distance::Metric, rerank_codec::RerankCodec},
+            },
+            supertable::{
+                manifest::list::PartitionStrategy,
+                opann::cell_split_doc_cap,
+                slow_vector_state,
+                writer::{scan_cell_parents, split_repack_bulk},
+            },
+        };
+
+        let dim = 16usize;
+        let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new(
+                "emb",
+                DataType::FixedSizeList(item_field.clone(), dim as i32),
+                false,
+            ),
+        ]));
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("pool"),
+        );
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let options = SupertableOptions::new(
+            schema.clone(),
+            vec![FtsConfig::new("title")],
+            vec![VectorConfig {
+                column: "emb".into(),
+                dim,
+                rot_seed: 7,
+                metric: Metric::Cosine,
+                rerank_codec: RerankCodec::Sq8Residual,
+                provided_centroids: None,
+            }],
+        )
+        .expect("valid options")
+        .with_storage(Arc::clone(&storage))
+        .with_writer_pool(pool);
+        let st = Supertable::create(options).expect("create");
+
+        const N: usize = 16;
+        let titles = LargeStringArray::from((0..N).map(|i| format!("doc-{i}")).collect::<Vec<_>>());
+        let mut flat = vec![0.0f32; N * dim];
+        for r in 0..N {
+            flat[r * dim + usize::from(r >= N / 2)] = 1.0;
+        }
+        let fsl = FixedSizeListArray::new(
+            item_field.clone(),
+            dim as i32,
+            Arc::new(Float32Array::from(flat)),
+            None,
+        );
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(titles) as Arc<dyn Array>,
+                Arc::new(fsl) as Arc<dyn Array>,
+            ],
+        )
+        .expect("batch");
+        let mut w = st.writer().expect("writer");
+        w.append(&batch).expect("append");
+        w.commit().expect("commit");
+        st.drain_vectors_to_cells_sync().expect("drain to cells");
+
+        let hidden = st
+            .reader()
+            .expect("reader")
+            .vector_index_table()
+            .expect("hidden index")
+            .clone();
+        let manifest_before = Arc::clone(hidden.reader().expect("reader").manifest());
+        let n_cent_before = match manifest_before.get_partition_strategy() {
+            PartitionStrategy::VectorCell { clusters, .. } => clusters.n_cent,
+            other => panic!("hidden must be VectorCell after drain, got {other:?}"),
+        };
+        let manifest_id_before = manifest_before.manifest_id;
+        let superfiles_before = manifest_before.superfiles.len();
+
+        let inner = hidden.inner().clone();
+        let (scan_counts, parents_by_cell) = hidden
+            .block_on_query(scan_cell_parents(&inner, &manifest_before, None))
+            .expect("cell index scan");
+        let mut candidates: Vec<(u32, u64)> = scan_counts
+            .iter()
+            .filter(|&(_, &n)| n > 0)
+            .map(|(&cell, &n)| (cell, n))
+            .collect();
+        candidates.sort_unstable();
+        assert!(
+            candidates.len() >= 2,
+            "two directions must drain into two cells, got {scan_counts:?}"
+        );
+
+        inner
+            .options
+            .streams_cell_splits
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let outcome = hidden
+            .block_on_query(split_repack_bulk(
+                &inner,
+                &manifest_before,
+                candidates.clone(),
+                0.0,
+                &parents_by_cell,
+            ))
+            .expect("bulk repack");
+
+        let mut appended_total = 0u32;
+        for (cell, result) in &outcome.per_cell {
+            let children = result
+                .as_ref()
+                .unwrap_or_else(|| panic!("cell {cell} must split, not no-op"));
+            assert!(children.len() >= 2, "a split has at least two children");
+            assert_eq!(children[0].0, *cell, "child 0 reuses the parent id");
+            appended_total += children.len() as u32 - 1;
+            let child_sum: u64 = children.iter().map(|(_, n)| *n).sum();
+            let expected = candidates
+                .iter()
+                .find(|(c, _)| c == cell)
+                .map(|(_, n)| *n)
+                .unwrap_or(0);
+            assert_eq!(
+                child_sum, expected,
+                "children of cell {cell} conserve its physical postings"
+            );
+            // The streamed split caps each child as the whole split does: the
+            // live rows over the cap-derived child count it starts from, not
+            // over the (possibly raised) final count.
+            let start_k = expected.div_ceil(cell_split_doc_cap().max(1)).max(2);
+            let room = expected.div_ceil(start_k);
+            assert!(
+                children.iter().all(|(_, n)| *n <= room),
+                "no child of cell {cell} holds past the split's room {room}: {children:?}"
+            );
+        }
+
+        let reader = hidden.reader().expect("reader");
+        let manifest = reader.manifest();
+        // Membership publishes ONCE; the single shard's slow-CAS upload pin
+        // is its own etag-CAS list+pointer stamp (the drain's per-shard
+        // checkpoint behavior), so the id advances by shards + 1.
+        assert_eq!(
+            manifest.manifest_id,
+            manifest_id_before + 2,
+            "one pin stamp (single shard) + ONE membership commit"
+        );
+        assert_eq!(
+            manifest.superfiles.len(),
+            superfiles_before + 1,
+            "every child lands in ONE packed shard superfile (shard_count 1) — write-once output"
+        );
+        match manifest.get_partition_strategy() {
+            PartitionStrategy::VectorCell { clusters, .. } => {
+                assert_eq!(
+                    clusters.n_cent,
+                    n_cent_before + appended_total,
+                    "grid grows by every split's appended children"
+                );
+            }
+            other => panic!("still VectorCell, got {other:?}"),
+        }
+        let superseded = manifest
+            .get_superseded_cells()
+            .expect("persisted list carries a superseded map");
+        for (cell, _) in &candidates {
+            let parent_superseded = manifest.superfiles.iter().any(|e| {
+                superseded
+                    .get(&e.superfile_id)
+                    .is_some_and(|cells| cells.contains(cell))
+            });
+            assert!(
+                parent_superseded,
+                "cell {cell}'s parent survives with the cell marked superseded"
+            );
+        }
+        // The publish's own slow-state restamp carries no pending state:
+        // the upload pin is cleared atomically with the commit. The blob
+        // URI is relative to the HIDDEN table's prefixed provider, so load
+        // through it — not the user-root provider.
+        let (uri, hash) = manifest
+            .slow_vector_state_blob()
+            .expect("hidden manifest carries a slow-state ref");
+        let hidden_storage = inner
+            .options
+            .storage
+            .clone()
+            .expect("hidden table has storage");
+        let state = hidden
+            .block_on_query(slow_vector_state::load_full_state(
+                hidden_storage.as_ref(),
+                None,
+                uri,
+                &hash,
+                &LegacyNames::none(),
+            ))
+            .expect("slow state loads");
+        assert!(
+            state.pending_drain.is_none(),
+            "the repack's upload pin is cleared by the publish"
+        );
+    }
+
     /// Storage wrapper for split failure-path tests: delegates to LocalFS
     /// but fails superfile-data PUTs once armed, so a split's upload phase
     /// errors after its pin stamp has landed.
@@ -8200,6 +8446,556 @@ mod tests {
             !stamped,
             "an all-zero width law must not trigger calibration"
         );
+    }
+
+    /// The width law planted by [`plant_stale_width_law`]: wider than any
+    /// small test table needs, so a recalibration that runs replaces it.
+    const STALE_WIDTH: u32 = 33;
+
+    /// The width law `hidden` stamps.
+    fn width_law(hidden: &Supertable) -> [u32; 4] {
+        match hidden
+            .reader()
+            .expect("hidden reader")
+            .manifest()
+            .get_partition_strategy()
+        {
+            PartitionStrategy::VectorCell { routing, .. } => routing.width_for_k,
+            other => panic!("hidden index must be VectorCell, got {other:?}"),
+        }
+    }
+
+    /// Stamp [`STALE_WIDTH`] as `hidden`'s width law, so a recalibration
+    /// that runs has a change to stamp.
+    fn plant_stale_width_law(hidden: &Supertable) {
+        let PartitionStrategy::VectorCell {
+            clusters,
+            column,
+            routing: mut planted,
+        } = hidden
+            .reader()
+            .expect("hidden reader")
+            .manifest()
+            .get_partition_strategy()
+        else {
+            panic!("hidden index must be VectorCell");
+        };
+        planted.width_for_k = [STALE_WIDTH; 4];
+        // As if the laws were just measured over every row, so growth does
+        // not ask for a recalibration.
+        planted.last_recal_rows = hidden
+            .reader()
+            .expect("hidden reader")
+            .manifest()
+            .n_docs_total();
+        let list_metadata = CommitListMetadata {
+            partition_strategy: Some(PartitionStrategy::VectorCell {
+                column,
+                clusters,
+                routing: planted,
+            }),
+            ..CommitListMetadata::empty()
+        };
+        let planted_manifest = hidden
+            .block_on_query(persist_commit_async(
+                hidden.inner(),
+                hidden
+                    .inner()
+                    .options
+                    .storage
+                    .clone()
+                    .expect("hidden table has storage"),
+                Vec::new(),
+                &[],
+                Vec::new(),
+                Vec::new(),
+                list_metadata,
+                Vec::new(),
+            ))
+            .expect("plant stale law");
+        hidden.inner().manifest.store(planted_manifest);
+        assert_eq!(width_law(hidden), [STALE_WIDTH; 4]);
+    }
+
+    /// A recalibration whose decoded rows the connection budget cannot hold
+    /// does not run: it stamps nothing and the stamped law stays as it was.
+    /// Once the budget has room, the same pass stamps.
+    #[test]
+    fn recalibration_the_budget_refuses_keeps_the_stamped_law() {
+        use crate::supertable::writer::recalibrate_probe_laws;
+
+        /// Rows of the one cell.
+        const N: usize = 48;
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let budget = ConnectionMemoryBudget::with_limit(HIDDEN_TEST_BUDGET);
+        let (_st, hidden) = drained_axis_table(storage, Arc::clone(&budget), &[vec![0; N]]);
+        plant_stale_width_law(&hidden);
+        assert!(
+            Arc::ptr_eq(&budget, &hidden.inner().options.connection_memory_budget),
+            "the hidden index draws on its table's budget"
+        );
+
+        let held = budget
+            .try_reserve(budget.remaining().expect("a bounded budget") - HIDDEN_TEST_LEFT_FREE)
+            .expect("hold all but a few bytes");
+        let stamped = hidden
+            .block_on_query(recalibrate_probe_laws(hidden.inner()))
+            .expect("a refused recalibration is not an error");
+        assert!(!stamped, "a refused pass stamps nothing");
+        assert_eq!(
+            width_law(&hidden),
+            [STALE_WIDTH; 4],
+            "the stamped law stays"
+        );
+        assert_eq!(hidden.recalibrations_refused(), 1, "the refusal is counted");
+
+        drop(held);
+        let stamped = hidden
+            .block_on_query(recalibrate_probe_laws(hidden.inner()))
+            .expect("recalibrate with room");
+        assert!(stamped, "with room, the pass stamps");
+        assert_eq!(
+            hidden.recalibrations_refused(),
+            1,
+            "a pass that runs is not"
+        );
+        assert!(
+            width_law(&hidden)[0] < STALE_WIDTH,
+            "the measured width replaces the stale one, got {:?}",
+            width_law(&hidden)
+        );
+    }
+
+    /// A recalibration the budget refused is owed: the next optimize runs one
+    /// even when nothing else asks for it, and stamps; while none is owed and
+    /// nothing changed, an optimize leaves the laws alone.
+    #[test]
+    fn a_refused_recalibration_reruns_on_the_next_optimize() {
+        use crate::supertable::writer::recalibrate_probe_laws;
+
+        /// Rows of the one cell.
+        const N: usize = 48;
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let budget = ConnectionMemoryBudget::with_limit(HIDDEN_TEST_BUDGET);
+        let (st, hidden) = drained_axis_table(storage, Arc::clone(&budget), &[vec![0; N]]);
+        plant_stale_width_law(&hidden);
+
+        st.optimize(&OptimizeOptions::default()).expect("optimize");
+        assert_eq!(
+            width_law(&hidden),
+            [STALE_WIDTH; 4],
+            "with nothing changed and nothing owed, the laws stay"
+        );
+
+        let held = budget
+            .try_reserve(budget.remaining().expect("a bounded budget") - HIDDEN_TEST_LEFT_FREE)
+            .expect("hold all but a few bytes");
+        let stamped = hidden
+            .block_on_query(recalibrate_probe_laws(hidden.inner()))
+            .expect("a refused recalibration is not an error");
+        drop(held);
+        assert!(!stamped, "refused");
+        assert_eq!(width_law(&hidden), [STALE_WIDTH; 4]);
+
+        st.optimize(&OptimizeOptions::default()).expect("optimize");
+        assert!(
+            width_law(&hidden)[0] < STALE_WIDTH,
+            "the owed recalibration ran and stamped, got {:?}",
+            width_law(&hidden)
+        );
+        assert_eq!(hidden.recalibrations_refused(), 1);
+    }
+
+    /// Dimension of the hidden-index split and recalibration tests' vectors.
+    const HIDDEN_TEST_DIM: usize = 16;
+    /// Bytes a budget-refusal test leaves free: less than one decoded row.
+    const HIDDEN_TEST_LEFT_FREE: usize = 64;
+    /// Limit of the budget the hidden-index tests draw on.
+    const HIDDEN_TEST_BUDGET: u64 = 1 << 30;
+
+    /// A table over `storage` with an `emb` column of [`HIDDEN_TEST_DIM`] and
+    /// a one-thread writer pool, drawing on `budget`, whose `commits` (each
+    /// the axis every one of its rows points along) are appended and drained
+    /// one commit at a time; with its hidden vector-index table.
+    fn drained_axis_table(
+        storage: Arc<dyn StorageProvider>,
+        budget: Arc<ConnectionMemoryBudget>,
+        commits: &[Vec<usize>],
+    ) -> (Supertable, Arc<Supertable>) {
+        let dim = HIDDEN_TEST_DIM;
+        let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new(
+                "emb",
+                DataType::FixedSizeList(item_field.clone(), dim as i32),
+                false,
+            ),
+        ]));
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("pool"),
+        );
+        let mut options = SupertableOptions::new(
+            schema.clone(),
+            vec![FtsConfig::new("title")],
+            vec![VectorConfig {
+                column: "emb".into(),
+                dim,
+                rot_seed: 7,
+                metric: Metric::Cosine,
+                rerank_codec: RerankCodec::Sq8Residual,
+                provided_centroids: None,
+            }],
+        )
+        .expect("valid options")
+        .with_storage(storage)
+        .with_writer_pool(pool);
+        options.connection_memory_budget = budget;
+        let st = Supertable::create(options).expect("create");
+        let mut next = 0usize;
+        for axes in commits {
+            let titles = LargeStringArray::from(
+                (next..next + axes.len())
+                    .map(|i| format!("doc-{i}"))
+                    .collect::<Vec<_>>(),
+            );
+            next += axes.len();
+            let mut flat = vec![0.0f32; axes.len() * dim];
+            for (row, &axis) in axes.iter().enumerate() {
+                flat[row * dim + axis] = 1.0;
+            }
+            let fsl = FixedSizeListArray::new(
+                item_field.clone(),
+                dim as i32,
+                Arc::new(Float32Array::from(flat)),
+                None,
+            );
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(titles) as Arc<dyn Array>,
+                    Arc::new(fsl) as Arc<dyn Array>,
+                ],
+            )
+            .expect("batch");
+            let mut w = st.writer().expect("writer");
+            w.append(&batch).expect("append");
+            w.commit().expect("commit");
+            drop(w);
+            st.drain_vectors_to_cells_sync().expect("drain to cells");
+        }
+        let hidden = st
+            .reader()
+            .expect("reader")
+            .vector_index_table()
+            .expect("hidden index")
+            .clone();
+        (st, hidden)
+    }
+
+    /// The populated cells of `hidden`, with their rows, and the superfiles
+    /// holding each.
+    fn hidden_cells(
+        hidden: &Supertable,
+    ) -> (Vec<(u32, u64)>, HashMap<u32, Vec<Arc<SuperfileEntry>>>) {
+        let manifest = Arc::clone(hidden.reader().expect("reader").manifest());
+        let (counts, parents) = hidden
+            .block_on_query(scan_cell_parents(hidden.inner(), &manifest, None))
+            .expect("cell index scan");
+        let mut cells: Vec<(u32, u64)> = counts.into_iter().filter(|&(_, n)| n > 0).collect();
+        cells.sort_unstable();
+        (cells, parents)
+    }
+
+    /// A cell whose rows sit in two parents, read over storage that maps no
+    /// file (as object storage does), is split streamed: each parent read a
+    /// few rows at a time through ranged reads, its sample replacing rows as
+    /// a large cell's does, every row landing in one child within the
+    /// split's room, and every parent superseded.
+    #[test]
+    fn a_streamed_split_reads_two_parents_in_pieces_from_object_storage() {
+        use crate::supertable::{opann::cell_split_doc_cap, writer::split_repack_bulk};
+
+        /// Rows per axis in each of the two commits.
+        const PER_AXIS: usize = 12;
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let storage: Arc<dyn StorageProvider> = FaultStorage::wrap(local);
+        assert!(storage.local_path("").is_none(), "no file is mapped");
+        let commit: Vec<usize> = (0..2 * PER_AXIS)
+            .map(|row| usize::from(row >= PER_AXIS))
+            .collect();
+        let (_st, hidden) = drained_axis_table(
+            storage,
+            ConnectionMemoryBudget::with_limit(HIDDEN_TEST_BUDGET),
+            &[commit.clone(), commit],
+        );
+        let (cells, parents_by_cell) = hidden_cells(&hidden);
+        assert!(cells.len() >= 2, "two axes drain into two cells: {cells:?}");
+        for (cell, rows) in &cells {
+            assert!(
+                parents_by_cell[cell].len() >= 2,
+                "cell {cell} sits in two drained superfiles"
+            );
+            assert_eq!(*rows, 2 * PER_AXIS as u64);
+        }
+        let manifest_before = Arc::clone(hidden.reader().expect("reader").manifest());
+        hidden
+            .inner()
+            .options
+            .streams_cell_splits
+            .store(true, Ordering::Relaxed);
+        let outcome = hidden
+            .block_on_query(split_repack_bulk(
+                hidden.inner(),
+                &manifest_before,
+                cells.clone(),
+                0.0,
+                &parents_by_cell,
+            ))
+            .expect("bulk repack");
+        assert!(outcome.deferred.is_empty(), "nothing is deferred");
+        for (cell, result) in &outcome.per_cell {
+            let children = result
+                .as_ref()
+                .unwrap_or_else(|| panic!("cell {cell} must split"));
+            let rows = cells.iter().find(|(c, _)| c == cell).map_or(0, |(_, n)| *n);
+            assert_eq!(
+                children.iter().map(|(_, n)| *n).sum::<u64>(),
+                rows,
+                "cell {cell}'s children hold every row once"
+            );
+            let room = rows.div_ceil(rows.div_ceil(cell_split_doc_cap().max(1)).max(2));
+            assert!(
+                children.iter().all(|(_, n)| *n <= room),
+                "cell {cell}: a child past the room {room}: {children:?}"
+            );
+        }
+        let manifest = Arc::clone(hidden.reader().expect("reader").manifest());
+        let superseded = manifest
+            .get_superseded_cells()
+            .expect("the split superseded its parents");
+        for (cell, _) in &cells {
+            for parent in &parents_by_cell[cell] {
+                assert!(
+                    superseded
+                        .get(&parent.superfile_id)
+                        .is_some_and(|cells| cells.contains(cell)),
+                    "parent {} of cell {cell} is superseded",
+                    parent.superfile_id
+                );
+            }
+        }
+    }
+
+    /// A streamed split for which not even two children can have their spill
+    /// files open is not run, and reads nothing: the cell is left whole and
+    /// deferred, not an error.
+    #[test]
+    fn a_streamed_split_with_too_many_children_for_its_files_is_deferred() {
+        use crate::supertable::writer::split_repack_bulk;
+
+        /// Rows of each of the two cells.
+        const PER_AXIS: usize = 12;
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let commit: Vec<usize> = (0..2 * PER_AXIS)
+            .map(|row| usize::from(row >= PER_AXIS))
+            .collect();
+        let (_st, hidden) = drained_axis_table(
+            storage,
+            ConnectionMemoryBudget::with_limit(HIDDEN_TEST_BUDGET),
+            &[commit],
+        );
+        let (cells, parents_by_cell) = hidden_cells(&hidden);
+        let manifest_before = Arc::clone(hidden.reader().expect("reader").manifest());
+        hidden
+            .inner()
+            .options
+            .streams_cell_splits
+            .store(true, Ordering::Relaxed);
+        // Room for one child's two files: any split has at least two.
+        hidden
+            .inner()
+            .options
+            .streamed_split_max_open_files
+            .store(2, Ordering::Relaxed);
+        let outcome = hidden
+            .block_on_query(split_repack_bulk(
+                hidden.inner(),
+                &manifest_before,
+                cells.clone(),
+                0.0,
+                &parents_by_cell,
+            ))
+            .expect("a split left whole is not an error");
+        let mut deferred = outcome.deferred.clone();
+        deferred.sort_unstable();
+        assert_eq!(
+            deferred,
+            cells.iter().map(|&(cell, _)| cell).collect::<Vec<_>>(),
+            "every cell is deferred"
+        );
+        assert_eq!(
+            hidden.reader().expect("reader").manifest().manifest_id,
+            manifest_before.manifest_id,
+            "nothing is committed"
+        );
+    }
+
+    /// A cell whose split the budget refuses even streamed is left whole and
+    /// deferred (no verdict), not split unreserved.
+    #[test]
+    fn a_cell_the_budget_refuses_even_streamed_is_deferred() {
+        use crate::supertable::writer::split_repack_bulk;
+
+        /// Rows of the one cell.
+        const ROWS: usize = 40;
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let budget = ConnectionMemoryBudget::with_limit(HIDDEN_TEST_BUDGET);
+        let (_st, hidden) = drained_axis_table(storage, Arc::clone(&budget), &[vec![0; ROWS]]);
+        let (cells, parents_by_cell) = hidden_cells(&hidden);
+        let manifest_before = Arc::clone(hidden.reader().expect("reader").manifest());
+        let held = budget
+            .try_reserve(budget.remaining().expect("a bounded budget") - HIDDEN_TEST_LEFT_FREE)
+            .expect("hold all but a few bytes");
+        let outcome = hidden
+            .block_on_query(split_repack_bulk(
+                hidden.inner(),
+                &manifest_before,
+                cells.clone(),
+                0.0,
+                &parents_by_cell,
+            ))
+            .expect("a refused split is not an error");
+        drop(held);
+        let mut deferred = outcome.deferred.clone();
+        deferred.sort_unstable();
+        assert_eq!(
+            deferred,
+            cells.iter().map(|&(cell, _)| cell).collect::<Vec<_>>(),
+            "every cell is deferred"
+        );
+        assert!(
+            outcome.per_cell.iter().all(|(_, result)| result.is_none()),
+            "nothing is split"
+        );
+        assert_eq!(
+            hidden.reader().expect("reader").manifest().manifest_id,
+            manifest_before.manifest_id,
+            "nothing is committed"
+        );
+    }
+
+    /// With the modality trigger on (the default), a cell under the cap is
+    /// checked for splitting and, kept whole, gets a verdict so the next
+    /// optimize skips it. A cell the budget refuses is left undecided: no
+    /// verdict, so the next optimize checks it again; with room it is
+    /// checked (its rows are one vector, so it is kept whole) and gets one.
+    #[test]
+    fn a_cell_the_budget_refuses_gets_no_split_verdict() {
+        use crate::supertable::{opann::cell_split_modality_d, writer::split_overflow_cells};
+
+        assert!(
+            cell_split_modality_d() > 0.0,
+            "the default config splits by modality"
+        );
+        let rows = usize::try_from(MODALITY_MIN_CELL_DOCS).expect("small") * 2;
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let budget = ConnectionMemoryBudget::with_limit(HIDDEN_TEST_BUDGET);
+        let (_st, hidden) = drained_axis_table(storage, Arc::clone(&budget), &[vec![0; rows]]);
+        let (cells, _) = hidden_cells(&hidden);
+        assert_eq!(cells.len(), 1, "one vector drains into one cell: {cells:?}");
+        let cell = cells[0].0;
+        let verdict = || {
+            hidden
+                .reader()
+                .expect("reader")
+                .manifest()
+                .get_split_checks()
+                .is_some_and(|checks| checks.contains_key(&cell))
+        };
+        assert!(!verdict(), "no verdict before a check");
+
+        let held = budget
+            .try_reserve(budget.remaining().expect("a bounded budget") - HIDDEN_TEST_LEFT_FREE)
+            .expect("hold all but a few bytes");
+        hidden
+            .block_on_query(split_overflow_cells(Arc::clone(hidden.inner())))
+            .expect("a refused split pass is not an error");
+        assert!(!verdict(), "a cell the budget refused gets no verdict");
+        drop(held);
+
+        hidden
+            .block_on_query(split_overflow_cells(Arc::clone(hidden.inner())))
+            .expect("split pass with room");
+        assert!(
+            verdict(),
+            "checked with room, the cell kept whole gets a verdict"
+        );
+        assert_eq!(hidden_cells(&hidden).0, cells, "one vector is not split");
+    }
+
+    /// Recalibration with room for one cell's rows at a time, but not for as
+    /// many cells as its pool is wide, decodes fewer cells at a time and
+    /// stamps, rather than refusing a table no cell of which is large.
+    #[test]
+    fn recalibration_narrows_its_chunk_to_the_budget() {
+        use crate::supertable::writer::{
+            maint_pool, materialized_row_bytes, recalibrate_probe_laws,
+        };
+
+        /// Axes the rows point along: one cell each.
+        const AXES: usize = 4;
+        /// Rows per axis.
+        const PER_AXIS: usize = 24;
+        assert!(
+            maint_pool().expect("pool").current_num_threads() > 1,
+            "the pool decodes several cells at once"
+        );
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let budget = ConnectionMemoryBudget::with_limit(HIDDEN_TEST_BUDGET);
+        let commit: Vec<usize> = (0..AXES * PER_AXIS).map(|row| row % AXES).collect();
+        let (_st, hidden) = drained_axis_table(storage, Arc::clone(&budget), &[commit]);
+        let (cells, parents_by_cell) = hidden_cells(&hidden);
+        assert!(
+            cells.len() >= 2,
+            "the axes drain into several cells: {cells:?}"
+        );
+        let shared = cells
+            .iter()
+            .filter(|(cell, _)| parents_by_cell[cell].len() == 1)
+            .count();
+        assert!(shared >= 2, "several cells share one superfile");
+        plant_stale_width_law(&hidden);
+
+        let row_bytes = materialized_row_bytes(HIDDEN_TEST_DIM, RerankCodec::Sq8Residual);
+        let largest = cells.iter().map(|&(_, n)| n).max().expect("cells");
+        let one_cell = usize::try_from(largest * row_bytes).expect("small");
+        let room = budget.remaining().expect("a bounded budget");
+        let held = budget
+            .try_reserve(room - one_cell)
+            .expect("leave room for one cell");
+        let stamped = hidden
+            .block_on_query(recalibrate_probe_laws(hidden.inner()))
+            .expect("recalibrate");
+        drop(held);
+        assert!(stamped, "room for one cell at a time is enough to stamp");
     }
 
     /// The derived vector-index table runs the same code as the user table,

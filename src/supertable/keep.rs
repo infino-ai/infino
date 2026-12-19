@@ -81,6 +81,8 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableInner", "options", Holds("SupertableOptions")),
     c("SupertableInner", "manifest", Holds("ManifestSnapshot")),
     c("SupertableInner", "statistics_loading", NotACache),
+    c("SupertableInner", "recalibrations_refused", NotACache),
+    c("SupertableInner", "recalibration_owed", NotACache),
     c("SupertableInner", "writer_slot", NotACache),
     c("SupertableInner", "append_queue", NotACache),
     c("SupertableInner", "compaction_outstanding", NotACache),
@@ -242,6 +244,12 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Metadata("which files' id sidecars failed their checks"),
     ),
     c("SupertableOptions", "row_group_size", NotACache),
+    c("SupertableOptions", "streams_cell_splits", NotACache),
+    c(
+        "SupertableOptions",
+        "streamed_split_max_open_files",
+        NotACache,
+    ),
     c("SupertableOptions", "writes_without_flag_index", NotACache),
     c(
         "SupertableOptions",
@@ -491,6 +499,11 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "TierChunks",
         "preloaded",
         Metadata("which block indexes an open read ahead"),
+    ),
+    c(
+        "TierChunks",
+        "prefix_walks",
+        Dropped("prefix walks read by range: terms' entries; emptied"),
     ),
     // A kept superfile reader.
     c("SuperfileReader", "bytes", NotACache),

@@ -91,6 +91,19 @@ pub struct ResolvedBatch {
     pub added: Vec<AddColumn>,
 }
 
+/// Each field's position in `schema`, by name, for a caller that looks up
+/// every column of a table. `Schema::index_of` scans the fields in turn, so
+/// one lookup per column is quadratic in the table's width: on a table of
+/// ten thousand columns that was most of an append's time. A name held
+/// twice keeps its first position, as `index_of` finds it.
+pub(crate) fn positions_by_name(schema: &Schema) -> HashMap<&str, usize> {
+    let mut positions = HashMap::with_capacity(schema.fields().len());
+    for (i, field) in schema.fields().iter().enumerate() {
+        positions.entry(field.name().as_str()).or_insert(i);
+    }
+    positions
+}
+
 /// Bring `batch` to `schema`'s shape, or refuse it whole.
 pub fn resolve_batch(
     batch: &RecordBatch,
@@ -114,9 +127,10 @@ pub fn resolve_batch(
     let mut nulls = SharedNulls::new(batch.num_rows());
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
     let mut fields: Vec<Field> = Vec::with_capacity(schema.fields().len());
+    let offered = positions_by_name(&input);
     for field in schema.fields() {
-        match input.index_of(&field.name) {
-            Ok(i) => {
+        match offered.get(field.name.as_str()).copied() {
+            Some(i) => {
                 let array = batch.column(i);
                 if array.data_type() != &field.data_type {
                     return Err(SchemaError::TypeMismatch {
@@ -134,10 +148,10 @@ pub fn resolve_batch(
                 check_term_lengths(&field.name, field.index.as_ref(), array)?;
                 columns.push(Arc::clone(array));
             }
-            Err(_) if field.nullable => {
+            None if field.nullable => {
                 columns.push(nulls.of(&field.data_type));
             }
-            Err(_) => {
+            None => {
                 return Err(SchemaError::MissingColumn {
                     column: field.name.clone(),
                 });
@@ -344,10 +358,12 @@ pub fn try_conform(batch: &RecordBatch, target: &Arc<Schema>) -> Result<RecordBa
     // be filled with an array of its rows for each of the rest.
     let mut nulls = SharedNulls::new(batch.num_rows());
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
+    let own = batch.schema();
+    let offered = positions_by_name(&own);
     for field in target.fields() {
-        let array = match batch.schema().index_of(field.name()) {
-            Ok(i) => Arc::clone(batch.column(i)),
-            Err(_) => nulls.of(field.data_type()),
+        let array = match offered.get(field.name().as_str()) {
+            Some(&i) => Arc::clone(batch.column(i)),
+            None => nulls.of(field.data_type()),
         };
         if !field.is_nullable() && array.null_count() > 0 {
             return Err(SchemaError::NullInNonNullable {
@@ -443,6 +459,39 @@ mod tests {
         let whole = batch(vec![("_id", ids()), ("title", titles())]);
         let shaped = try_conform(&whole, &target).expect("conform");
         assert_eq!(shaped.schema().fields(), target.fields());
+    }
+
+    /// A batch whose columns are in another order than the table's, and
+    /// that lacks one, is shaped by name: each column from where the batch
+    /// holds it, the missing one null.
+    #[test]
+    fn conforming_takes_each_column_by_name_whatever_its_place() {
+        let target = table().scalar_schema("_id");
+        let reordered = batch(vec![("title", titles()), ("_id", ids())]);
+        let shaped = try_conform(&reordered, &target).expect("conform");
+        assert_eq!(shaped.schema().fields(), target.fields());
+        for field in target.fields() {
+            let column = shaped.column_by_name(field.name()).expect("column");
+            match reordered.column_by_name(field.name()) {
+                Some(offered) => assert_eq!(column.as_ref(), offered.as_ref(), "{}", field.name()),
+                None => assert_eq!(column.null_count(), column.len(), "{}", field.name()),
+            }
+        }
+    }
+
+    /// A name a schema holds twice resolves to its first place, as
+    /// `Schema::index_of` resolves it.
+    #[test]
+    fn a_name_held_twice_keeps_its_first_position() {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+            Field::new("a", DataType::Int64, true),
+        ]);
+        let positions = positions_by_name(&schema);
+        assert_eq!(positions.get("a"), Some(&0));
+        assert_eq!(positions.get("b"), Some(&1));
+        assert_eq!(positions.len(), 2);
     }
 
     /// Nullable columns a table of [`WIDE_COLUMNS`] has beside `title`.

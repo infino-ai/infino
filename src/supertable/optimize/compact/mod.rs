@@ -879,14 +879,19 @@ impl Supertable {
         };
         // Recalibration is the O(N) query-serving calibration — gate it by the
         // caller's policy (default Auto). Skip runs none; Force always runs it;
-        // Auto runs it only on a grid or growth change, or a lagging rerank
-        // law. The policy never gates the split/merge steps above.
+        // Auto runs it only on a grid or growth change, a lagging rerank law,
+        // or one an earlier pass's refusal left owed. The policy never gates
+        // the split/merge steps above.
         let run_recalibrate = hidden_ivf
             && !graph_served
             && match cfg.steps.recalibrate {
                 RecalibratePolicy::Skip => false,
                 RecalibratePolicy::Force => true,
-                RecalibratePolicy::Auto => grid_or_growth() || rerank_lags(),
+                RecalibratePolicy::Auto => {
+                    inner.recalibration_owed.load(Ordering::Relaxed)
+                        || grid_or_growth()
+                        || rerank_lags()
+                }
             };
         if run_recalibrate {
             if phase_timers {
