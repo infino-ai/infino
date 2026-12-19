@@ -512,6 +512,7 @@ impl Table for RemoteTable {
         _column: &str,
         _predicate: &Expr,
         _descending: bool,
+        _nulls_first: bool,
         _k: usize,
         _projection: Option<&[&str]>,
     ) -> Result<Option<Vec<RecordBatch>>, InfinoError> {

@@ -140,6 +140,7 @@ pub(crate) trait Table: Send + Sync {
         column: &str,
         predicate: &Expr,
         descending: bool,
+        nulls_first: bool,
         k: usize,
         projection: Option<&[&str]>,
     ) -> Result<Option<Vec<RecordBatch>>, InfinoError>;
@@ -370,13 +371,20 @@ impl Table for SupertableHandle {
         column: &str,
         predicate: &Expr,
         descending: bool,
+        nulls_first: bool,
         k: usize,
         projection: Option<&[&str]>,
     ) -> Result<Option<Vec<RecordBatch>>, InfinoError> {
         query_ended(
             self,
             SupertableHandle::sorted_search_where(
-                self, column, predicate, descending, k, projection,
+                self,
+                column,
+                predicate,
+                descending,
+                nulls_first,
+                k,
+                projection,
             ),
         )
     }
@@ -976,14 +984,16 @@ impl Supertable {
     }
 
     /// The first `k` live rows `predicate` keeps, in [`Self::sorted_search`]'s
-    /// order by the range-indexed `column`: what `SELECT … WHERE predicate
-    /// ORDER BY column, _id LIMIT k` answers. Read from the column's range
+    /// order by the range-indexed `column`, rows without a value first instead
+    /// with `nulls_first`: what `SELECT … WHERE predicate ORDER BY column
+    /// NULLS LAST|FIRST, _id LIMIT k` answers. Read from the column's range
     /// index over the files the table's statistics keep, without planning a
     /// statement; `projection` follows [`Self::sorted_search`]'s rules.
     ///
     /// `None` when that read cannot answer and the statement should: no range
-    /// index on `column`, or a predicate holding a subquery or a full-text
-    /// match, or one the index walk cannot check.
+    /// index on `column`, a predicate holding a subquery or a full-text match,
+    /// one the index walk cannot check, or rows without a value first when a
+    /// kept file may hold one and `predicate` does not bound `column`.
     ///
     /// ```
     /// # use std::sync::Arc;
@@ -997,10 +1007,16 @@ impl Supertable {
     /// # logs.append(&RecordBatch::try_new(
     /// #     schema, vec![Arc::new(Int64Array::from(vec![30, 10, 20, 40]))])?, None)?;
     /// let page = logs
-    ///     .sorted_search_where("size", &col("size").lt(lit(35_i64)), true, 2, Some(&["size"]))?
+    ///     .sorted_search_where("size", &col("size").lt(lit(35_i64)), true, false, 2, Some(&["size"]))?
     ///     .expect("a range-indexed column is walked");
     /// let sizes = page[0].column(0).as_any().downcast_ref::<Int64Array>().expect("size");
     /// assert_eq!(sizes.values(), &[30, 20]);
+    /// // No row lacks a size, so rows without one first changes nothing.
+    /// let smallest = logs
+    ///     .sorted_search_where("size", &lit(true), false, true, 1, Some(&["size"]))?
+    ///     .expect("no file holds a row without a size");
+    /// let sizes = smallest[0].column(0).as_any().downcast_ref::<Int64Array>().expect("size");
+    /// assert_eq!(sizes.values(), &[10]);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn sorted_search_where(
@@ -1008,12 +1024,13 @@ impl Supertable {
         column: &str,
         predicate: &Expr,
         descending: bool,
+        nulls_first: bool,
         k: usize,
         projection: Option<&[&str]>,
     ) -> Result<Option<Vec<RecordBatch>>, InfinoError> {
         ensure_expr_within_connective_cap(predicate)?;
         self.inner
-            .sorted_search_where(column, predicate, descending, k, projection)
+            .sorted_search_where(column, predicate, descending, nulls_first, k, projection)
     }
 
     /// `column`'s rows grouped by value: the rows of

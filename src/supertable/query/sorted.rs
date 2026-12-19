@@ -347,6 +347,21 @@ impl SupertableReader {
         ))
     }
 
+    /// Whether no row of `files` lacks a value in the range-indexed `column`, by each file's
+    /// recorded null count. `false` when a file records none, as one written before the column was.
+    fn none_missing(&self, column: &str, files: &[Arc<SuperfileEntry>]) -> bool {
+        let range_cols = self.manifest().table_schema().range_column_types();
+        let Some((field, _)) = range_cols.get(column) else {
+            return false;
+        };
+        files.iter().all(|entry| {
+            entry
+                .scalar_stats
+                .column(*field)
+                .is_some_and(|stats| stats.null_count() == Some(0))
+        })
+    }
+
     /// The rows this snapshot's superfiles hold, deleted ones included: no
     /// sort can return more.
     fn rows_held(&self) -> u64 {
@@ -885,7 +900,8 @@ impl SupertableReader {
 
     /// The first `k` rows `predicates` keep in `column`'s order, ties by `_id` ascending, walked
     /// over the files a scan kept. `None`, and the scan reads every row, when the walk cannot
-    /// answer, or when rows with no value sort first and no filter on `column` keeps them out.
+    /// answer, or when rows with no value sort first, some file may hold one, and no filter on
+    /// `column` keeps them out.
     pub(crate) async fn sorted_hits_for_scan(
         &self,
         column: &str,
@@ -895,6 +911,8 @@ impl SupertableReader {
         k: usize,
         files: &[Arc<SuperfileEntry>],
     ) -> Result<Option<Vec<SuperfileHit>>, QueryError> {
+        // With no row missing the value, rows missing it sort nowhere: first is last.
+        let nulls_first = nulls_first && !self.none_missing(column, files);
         // A filter the walk cannot read leaves the rows to the scan.
         let filter = conjunction(predicates.to_vec())
             .and_then(|filter| self.sorted_filter(column, &filter).ok().flatten())
@@ -909,8 +927,8 @@ impl SupertableReader {
     }
 
     /// The first `k` live rows `predicate` keeps in `column`'s order, ties by `_id` ascending and
-    /// rows without a value last: what `SELECT … WHERE predicate ORDER BY column, _id LIMIT k`
-    /// answers, walked from the column's range index over the files the scan would keep, with no
+    /// rows without a value last, or first with `nulls_first`: what `SELECT … WHERE predicate
+    /// ORDER BY column NULLS LAST|FIRST, _id LIMIT k` answers, walked from the column's range index over the files the scan would keep, with no
     /// statement planned. `None`, and the statement reads the page, when the walk cannot answer
     /// ([`Self::sorted_hits_for_scan`]) or the predicate is one only a statement checks
     /// ([`Self::walkable_predicate`]).
@@ -919,6 +937,7 @@ impl SupertableReader {
         column: &str,
         predicate: &Expr,
         descending: bool,
+        nulls_first: bool,
         k: usize,
     ) -> Result<Option<Vec<SuperfileHit>>, QueryError> {
         let _foreground = ForegroundQueryGuard::enter();
@@ -929,7 +948,7 @@ impl SupertableReader {
         let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
         self.block_on(async {
             let files = self.files_kept(&filters).await?;
-            self.sorted_hits_for_scan(column, &filters, descending, false, k, &files)
+            self.sorted_hits_for_scan(column, &filters, descending, nulls_first, k, &files)
                 .await
         })
     }
@@ -1004,28 +1023,32 @@ impl Supertable {
     }
 
     /// The first `k` live rows `predicate` keeps by `column`, a
-    /// range-indexed column, in [`Supertable::sorted_search`]'s order: what
-    /// `SELECT … WHERE predicate ORDER BY column, _id LIMIT k` answers, read
+    /// range-indexed column, in [`Supertable::sorted_search`]'s order, rows
+    /// without a value first instead with `nulls_first`: what `SELECT … WHERE
+    /// predicate ORDER BY column NULLS LAST|FIRST, _id LIMIT k` answers, read
     /// from the column's range index without planning a statement.
     /// `projection` follows [`Supertable::bm25_search`]'s rules. `None` when
-    /// the walk cannot answer (no range index on `column`, or a predicate it
-    /// cannot check), and the statement reads the page.
+    /// the walk cannot answer (no range index on `column`, a predicate it
+    /// cannot check, or rows without a value first where a file may hold one
+    /// and `predicate` does not bound `column`), and the statement reads the
+    /// page.
     pub fn sorted_search_where(
         &self,
         column: &str,
         predicate: &Expr,
         descending: bool,
+        nulls_first: bool,
         k: usize,
         projection: Option<&[&str]>,
     ) -> Result<Option<Vec<RecordBatch>>, InfinoError> {
-        debug!(column, descending, k, "sorted_search_where");
+        debug!(column, descending, nulls_first, k, "sorted_search_where");
         let close_out = self.close_out();
         let reader = self.reader()?;
         let context =
             |e: QueryError| InfinoError::from(e).with_context("sorted_search_where", None);
         reader.check_projection(projection).map_err(context)?;
         let Some(hits) = reader
-            .sorted_where_hits(column, predicate, descending, k)
+            .sorted_where_hits(column, predicate, descending, nulls_first, k)
             .map_err(context)?
         else {
             return Ok(None);
@@ -1319,51 +1342,63 @@ mod tests {
         // The public call, over the files the statistics keep, before and after optimize.
         //  - A filter on another column than the sort, which prunes files, and one mixing both,
         //    each page matching the SQL sort row for row, deleted rows left out.
+        //  - Rows without `key` first: a filter bounding `key` keeps them out, so the walk answers;
+        //    without one the files hold such rows, and the statement reads the page.
         //  - A column with no range index leaves the page to the statement.
         // This test pins the walk's page to the statement's over a pruned file list.
         let dir = TempDir::new().expect("tempdir");
         let st = table(&dir);
-        let filters: [(Expr, &str); 3] = [
-            (col("seq").lt(lit(ROWS_PER_FILE)), "seq < 3000"),
+        let filters: [(Expr, &str, bool); 3] = [
+            (col("seq").lt(lit(ROWS_PER_FILE)), "seq < 3000", false),
             (
                 col("seq")
                     .gt_eq(lit(ROWS_PER_FILE))
                     .and(col("key").lt(lit(20_i64))),
                 "seq >= 3000 AND key < 20",
+                true,
             ),
-            (lit(true), "true"),
+            (lit(true), "true", false),
         ];
         for pass in ["appended", "optimized"] {
             if pass == "optimized" {
                 st.optimize(&OptimizeOptions::default()).expect("optimize");
             }
             let reader = st.reader().expect("reader");
-            for (filter, sql) in &filters {
+            for (filter, sql, bounds_key) in &filters {
                 for &(descending, k) in ASKS {
-                    let got = st
-                        .sorted_search_where(
-                            "key",
-                            filter,
-                            descending,
-                            k,
-                            Some(&["_id", "seq", "key"]),
-                        )
-                        .expect("sorted_search_where")
-                        .unwrap_or_else(|| panic!("{pass}: {sql}: the index answers"));
-                    let direction = if descending { "DESC" } else { "ASC" };
-                    let want = reader
-                        .query_sql(&format!(
-                            "SELECT _id, seq, key FROM supertable WHERE {sql} ORDER BY key {direction} NULLS LAST, _id ASC LIMIT {k}"
-                        ))
-                        .expect("sql");
-                    let what = format!("{pass}: {sql}, descending {descending}, k {k}");
-                    assert_eq!(ids(&got), ids(&want), "{what}");
-                    assert_eq!(ints(&got, "seq"), ints(&want, "seq"), "{what}");
-                    assert_eq!(ints(&got, "key"), ints(&want, "key"), "{what}");
+                    for nulls_first in [false, true] {
+                        let got = st
+                            .sorted_search_where(
+                                "key",
+                                filter,
+                                descending,
+                                nulls_first,
+                                k,
+                                Some(&["_id", "seq", "key"]),
+                            )
+                            .expect("sorted_search_where");
+                        let what = format!(
+                            "{pass}: {sql}, descending {descending}, nulls first {nulls_first}, k {k}"
+                        );
+                        let Some(got) = got else {
+                            assert!(nulls_first && !bounds_key, "{what}: the index answers");
+                            continue;
+                        };
+                        let direction = if descending { "DESC" } else { "ASC" };
+                        let nulls = if nulls_first { "FIRST" } else { "LAST" };
+                        let want = reader
+                            .query_sql(&format!(
+                                "SELECT _id, seq, key FROM supertable WHERE {sql} ORDER BY key {direction} NULLS {nulls}, _id ASC LIMIT {k}"
+                            ))
+                            .expect("sql");
+                        assert_eq!(ids(&got), ids(&want), "{what}");
+                        assert_eq!(ints(&got, "seq"), ints(&want, "seq"), "{what}");
+                        assert_eq!(ints(&got, "key"), ints(&want, "key"), "{what}");
+                    }
                 }
             }
             let unindexed = st
-                .sorted_search_where("seq", &lit(true), false, 10, None)
+                .sorted_search_where("seq", &lit(true), false, false, 10, None)
                 .expect("sorted_search_where");
             assert!(unindexed.is_none(), "{pass}: no range index on seq");
         }
