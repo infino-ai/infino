@@ -133,6 +133,10 @@ struct SortedFilter {
     interval: (u64, u64),
     /// Whether a filter bounds the column, so a row with no value is out of the answer, not unread.
     bounded: bool,
+    /// Whether no row without a value can be in the answer: a filter bounds the column, or no file
+    /// the walk reads holds such a row. A walk that reaches the end of the column's values then
+    /// holds the whole answer.
+    nulls_out: bool,
     /// Whether a filter keeps no row (`false`, or a `NULL` the simplifier made), so the answer is
     /// empty.
     keeps_none: bool,
@@ -430,6 +434,7 @@ impl SupertableReader {
             column,
             interval,
             bounded: !bounds.is_empty(),
+            nulls_out: !bounds.is_empty(),
             keeps_none,
             rest: conjunction(rest),
         }))
@@ -793,15 +798,15 @@ impl SupertableReader {
             return Ok(Some(Vec::new()));
         }
         // No window needs more than the rows the files hold, plus one so reading them all ends it.
-        // Under a bounded filter that end answers, so a walk reads no more rows than are left, and
-        // one over a few small files starts.
+        // When no row without a value can be kept that end answers, so a walk reads no more rows
+        // than are left, and one over a few small files starts.
         let rows_held = files.iter().map(|entry| entry.n_docs).sum::<u64>();
         let rows_left = |walked: usize| {
             (rows_held as usize)
                 .saturating_sub(walked)
                 .saturating_add(1)
         };
-        let reads = |rows: f64, walked: usize| match filter.bounded {
+        let reads = |rows: f64, walked: usize| match filter.nulls_out {
             true => rows.min(rows_left(walked) as f64),
             false => rows,
         };
@@ -869,7 +874,7 @@ impl SupertableReader {
                     .filter_map(|(hit, kept)| kept.then_some(*hit))
                     .take(room),
             );
-            if page.len() == k || (ended && filter.bounded) {
+            if page.len() == k || (ended && filter.nulls_out) {
                 return Ok(Some(page));
             }
             if ended || walked >= MAX_WALKED_ROWS {
@@ -911,12 +916,18 @@ impl SupertableReader {
         k: usize,
         files: &[Arc<SuperfileEntry>],
     ) -> Result<Option<Vec<SuperfileHit>>, QueryError> {
-        // With no row missing the value, rows missing it sort nowhere: first is last.
-        let nulls_first = nulls_first && !self.none_missing(column, files);
+        // With no row missing the value, rows missing it sort nowhere: first is last, and a walk
+        // reaching the end of the values has read every row.
+        let none_missing = self.none_missing(column, files);
+        let nulls_first = nulls_first && !none_missing;
         // A filter the walk cannot read leaves the rows to the scan.
         let filter = conjunction(predicates.to_vec())
             .and_then(|filter| self.sorted_filter(column, &filter).ok().flatten())
-            .filter(|filter| filter.bounded || !nulls_first);
+            .map(|filter| SortedFilter {
+                nulls_out: filter.nulls_out || none_missing,
+                ..filter
+            })
+            .filter(|filter| filter.nulls_out || !nulls_first);
         match filter {
             Some(filter) => {
                 self.sorted_hits_where_async(&filter, descending, k, files)
@@ -1575,6 +1586,77 @@ mod tests {
             )
             .expect("sql");
         assert_eq!(ints(&held, "seq"), ints(&want, "seq"));
+    }
+
+    /// Rows of the one file in the no-missing-value test: a small table.
+    const SMALL_TABLE_ROWS: i64 = 34;
+    /// The no-missing-value test's `tag` cycles through this many values, so one keeps a few rows.
+    const SMALL_TABLE_TAGS: i64 = 11;
+    /// A page larger than the rows any one `tag` keeps there.
+    const PAST_THE_MATCHES: usize = 100;
+
+    #[test]
+    fn a_page_past_the_matches_of_a_column_no_row_lacks_is_walked() {
+        // A filter on another column than the sort, keeping a few rows of a small table whose
+        // sort column every row holds a value in, asked for more rows than it keeps.
+        //  - The walk reads every value, so its short page is the whole answer, as a bounded
+        //    filter's is: the walk answers.
+        //  - Rows without a value first is the same page.
+        // This test pins that a walk ending on a column with no missing value answers.
+        let dir = TempDir::new().expect("tempdir");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, false),
+        ]));
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("options")
+            .with_storage(storage)
+            .with_range_indexes(&["seq".to_string()]);
+        let st = Supertable::create(options).expect("create");
+        let seqs: Vec<i64> = (0..SMALL_TABLE_ROWS).collect();
+        let tags: Vec<String> = seqs
+            .iter()
+            .map(|s| format!("t{}", s % SMALL_TABLE_TAGS))
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(seqs)),
+                Arc::new(arrow_array::StringArray::from(tags)),
+            ],
+        )
+        .expect("batch");
+        let mut writer = st.writer().expect("writer");
+        writer.append(&batch).expect("append");
+        writer.commit().expect("commit");
+        let reader = st.reader().expect("reader");
+        let want = reader
+            .query_sql(&format!(
+                "SELECT _id, seq FROM supertable WHERE tag = 't3' ORDER BY seq DESC NULLS LAST, _id ASC LIMIT {PAST_THE_MATCHES}"
+            ))
+            .expect("sql");
+        assert!(!ints(&want, "seq").is_empty(), "t3 keeps rows");
+        for nulls_first in [false, true] {
+            let got = st
+                .sorted_search_where(
+                    "seq",
+                    &col("tag").eq(lit("t3")),
+                    true,
+                    nulls_first,
+                    PAST_THE_MATCHES,
+                    Some(&["_id", "seq"]),
+                )
+                .expect("sorted_search_where")
+                .unwrap_or_else(|| panic!("nulls first {nulls_first}: the walk answers"));
+            assert_eq!(ids(&got), ids(&want), "nulls first {nulls_first}");
+            assert_eq!(
+                ints(&got, "seq"),
+                ints(&want, "seq"),
+                "nulls first {nulls_first}"
+            );
+        }
     }
 
     /// Distinct `n` values in the repeated-literal test's file: more than its value tables keep.
