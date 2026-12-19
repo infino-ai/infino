@@ -24,7 +24,9 @@
 //! first upload. Before swapping the pointer it asks storage for each object it names that a sweep
 //! since the ticket deleted. One that is not there gives the attempt up
 //! ([`CommitError::SweptObject`]), with nothing published, and the retry writes again what it
-//! had kept from the attempt before instead of naming it as stored.
+//! had kept from the attempt before instead of naming it as stored. A term-index object it cannot
+//! write again, one of the latest root's own, is noted gone, and the retry restarts the index
+//! from its own layer, as a read that finds such an object gone does.
 //!
 //! The fence holds within one handle. A sweep run by another handle or process on the same table
 //! is not fenced; a read that finds a term-index object gone answers without the index until
@@ -203,6 +205,15 @@ impl PublishTicket {
                 object = %uri,
                 "a sweep on this handle deleted an object this publish names; writing it again"
             );
+            // A retry builds its own layer again, but takes the rest of the index from the root
+            // the latest manifest names. Noted gone, a term-index object that root names restarts
+            // the index on the retry (see `GoneObjects::still_gone`) rather than being named
+            // again, which would send every retry back the same way.
+            if uri.starts_with(TERM_INDEX_STORAGE_PREFIX)
+                && let Some(gone) = manifest.term_index_gone()
+            {
+                gone.note(&uri);
+            }
             return Err(CommitError::SweptObject { uri });
         }
         publish.await
@@ -558,7 +569,7 @@ mod tests {
     /// A retry derives the same root key a sweep deleted after an earlier attempt lost. The
     /// publish writes that root itself, so the key it names is not a lost race, and the slices
     /// the root names are read from its bytes, not from storage where it is gone.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn publish_writing_a_swept_root_again_lands() {
         let dir = tempdir().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
@@ -598,7 +609,7 @@ mod tests {
 
     /// Publishes on one handle share the fence: a publish whose writes are still running, such as
     /// a large root going up, holds up no other publish, only a sweep.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_publish_still_writing_holds_up_no_other_publish() {
         let dir = tempdir().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
@@ -634,8 +645,10 @@ mod tests {
 
     /// A commit that writes a new root checks the slices it names against the sweeps since its
     /// ticket from the root it uploads, not from storage, where the root is not yet. A sweep that
-    /// deletes a slice the new root names, after the commit's layer goes up and before it
-    /// publishes, sends the attempt back, and what lands names only stored objects.
+    /// deletes a slice the new root carries from the latest root, after the commit's layer goes
+    /// up and before it publishes, sends the attempt back. The commit cannot write that slice
+    /// again, so the retry restarts the index from its own layer instead of naming it, and what
+    /// lands names only stored objects.
     #[test]
     fn a_commit_writing_a_new_root_checks_its_slices_against_a_sweep_before_its_publish() {
         let dir = tempdir().expect("tempdir");
@@ -708,8 +721,12 @@ mod tests {
             .expect("the published root is stored");
         let named: Vec<String> = term_index::object_uris(&root).collect();
         assert!(
-            named.contains(&carried),
-            "the new root carries the swept slice"
+            !named.contains(&carried),
+            "the published root names the swept slice"
+        );
+        assert!(
+            !named.is_empty(),
+            "the published root holds the commit's layer"
         );
         for uri in named {
             rt.block_on(storage.head(&uri))

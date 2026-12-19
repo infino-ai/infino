@@ -454,7 +454,7 @@ mod tests {
     const COMPACTION_INPUTS: usize = 10;
 
     /// Where term-index roots are stored.
-    const TERM_INDEX_ROOT_PREFIX: &str = "term-index/root-";
+    const TERM_INDEX_SLICE_PREFIX: &str = "term-index/slice-";
 
     /// How long a test lets a fenced sweep run before taking it as waiting for the fence.
     const FENCE_WAIT: Duration = Duration::from_millis(500);
@@ -477,7 +477,7 @@ mod tests {
         fail_pointer_reads: AtomicBool,
         deletes: AtomicUsize,
         delete_hook: Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>>,
-        root_put_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        slice_put_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// The fence whose sweeps [`Self::read_under_fence`] records reads under, once armed.
         watched_fence: Mutex<Option<Arc<ReclaimFence>>>,
         read_under_fence: Mutex<Vec<String>>,
@@ -507,7 +507,7 @@ mod tests {
                 fail_pointer_reads: AtomicBool::new(false),
                 deletes: AtomicUsize::new(0),
                 delete_hook: Mutex::new(None),
-                root_put_hook: Mutex::new(None),
+                slice_put_hook: Mutex::new(None),
                 watched_fence: Mutex::new(None),
                 read_under_fence: Mutex::new(Vec::new()),
                 fenced_read_hook: Mutex::new(None),
@@ -537,10 +537,11 @@ mod tests {
             }
         }
 
-        /// Run `hook` on a plain thread before the next term-index root is put: after a commit
-        /// wrote its layer and before it publishes.
-        fn run_before_root_put(&self, hook: Box<dyn FnOnce() + Send>) {
-            *self.root_put_hook.lock().expect("root put hook slot") = Some(hook);
+        /// Run `hook` on a plain thread once the next term-index slice is put: after a commit
+        /// wrote part of its layer and before it publishes. Not before the root's put, which a
+        /// commit makes inside its publish, beside the manifest list, where no sweep runs.
+        fn run_after_slice_put(&self, hook: Box<dyn FnOnce() + Send>) {
+            *self.slice_put_hook.lock().expect("slice put hook slot") = Some(hook);
         }
 
         /// Run `hook` on a plain thread before each plain pointer read made while a sweep holds
@@ -629,18 +630,19 @@ mod tests {
             uri: &str,
             bytes: Bytes,
         ) -> Result<Option<String>, StorageError> {
-            let hook = match uri.starts_with(TERM_INDEX_ROOT_PREFIX) {
+            let hook = match uri.starts_with(TERM_INDEX_SLICE_PREFIX) {
                 true => self
-                    .root_put_hook
+                    .slice_put_hook
                     .lock()
-                    .expect("root put hook slot")
+                    .expect("slice put hook slot")
                     .take(),
                 false => None,
             };
+            let put = self.inner.put_atomic(uri, bytes).await;
             if let Some(hook) = hook {
                 run_on_thread(hook).await;
             }
-            self.inner.put_atomic(uri, bytes).await
+            put
         }
 
         async fn put_if_match(
@@ -1566,8 +1568,8 @@ mod tests {
         );
     }
 
-    /// A commit writes its term-index layer, and a sweep deletes the layer's objects before the
-    /// commit publishes, as one dropping the same slices from an earlier root would. The publish
+    /// A commit writes its term-index layer, and a sweep deletes the layer's objects written so
+    /// far before the commit publishes, as one dropping the same slices from an earlier root would. The publish
     /// finds them gone and is given up; the retry builds and writes the layer again rather than
     /// append it as stored, so the commit lands and its term is found through the index. A retry
     /// that appended the layer it kept was given up the same way until the commit failed. Both
@@ -1591,7 +1593,7 @@ mod tests {
         let (sweeper, fence) = (Arc::clone(&storage), Arc::clone(&st.inner().reclaim_fence));
         let swept = Arc::new(AtomicBool::new(false));
         let hook_swept = Arc::clone(&swept);
-        storage.run_before_root_put(Box::new(move || {
+        storage.run_after_slice_put(Box::new(move || {
             hook_swept.store(true, Ordering::SeqCst);
             block_on(async {
                 let sweeping = fence.sweep().await;
