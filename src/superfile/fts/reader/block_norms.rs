@@ -22,10 +22,10 @@
 //!
 //! Its own `impl FtsReader` block, split from the reader `core`.
 
-use std::ops::Range;
+use std::{ops::Range, slice::from_ref};
 
 use bytes::Bytes;
-use futures::future::try_join;
+use futures::future::{try_join, try_join_all};
 use memmap2::MmapMut;
 use rayon::ThreadPool;
 
@@ -80,6 +80,11 @@ const BLOCK_POSTINGS_WHOLE_MAX_BYTES: usize = if cfg!(test) {
     PROBE_WHOLE_TERM_MAX_BYTES
 };
 
+/// What the bytes of a term read in part that were not read hold: zero,
+/// as a fresh mapping is, but a pattern no block is made of under test, so
+/// a walk that decodes a block that was not read reads nonsense and fails.
+const UNREAD_FILL: u8 = if cfg!(test) { 0xA5 } else { 0 };
+
 /// Most terms a ranked query may have for its norms to be read by block:
 /// each span of doc ids is bounded by one block of every term, and more
 /// terms split the ids into more, shorter spans for less pruning.
@@ -93,6 +98,10 @@ const BLOCK_POSTINGS_HEAD: &str = "fts/postings term head by block";
 
 /// What the reads of a term's chosen blocks are labelled.
 const BLOCK_POSTINGS_BLOCKS: &str = "fts/postings term blocks by block";
+
+/// What the read of a term small enough to read whole beside the others'
+/// headers is labelled.
+const BLOCK_POSTINGS_WHOLE: &str = "fts/postings term whole by block";
 
 /// What scoring a lone term by block takes from its column and the query.
 struct BlockInputs<'a> {
@@ -231,10 +240,11 @@ pub(crate) enum TermsJoin {
     Any,
 }
 
-/// One long-form term of a query of several scored by block: its whole
-/// postings, its weight and its blocks bounded at the query's scoring.
-struct HeldTerm {
-    bytes: Bytes,
+/// One long-form term of a query of several scored by block: its postings
+/// (whole, or a [`PartialTerm`] being read), its weight and its blocks
+/// bounded at the query's scoring.
+struct HeldTerm<B = Bytes> {
+    bytes: B,
     meta: TermMeta,
     /// The term's table idf, which its scores are weighted with.
     weight: f32,
@@ -246,14 +256,15 @@ struct HeldTerm {
     edges: Vec<u32>,
 }
 
-impl HeldTerm {
-    /// The term `meta` describes in `bytes`, bounded with `decoder`.
-    fn new(bytes: Bytes, meta: TermMeta, weight: f32, decoder: &BoundDecoder) -> Self {
+impl<B: AsRef<[u8]>> HeldTerm<B> {
+    /// The term `meta` describes in `bytes`, of which only its header and
+    /// skip table need be in place, bounded with `decoder`.
+    fn new(bytes: B, meta: TermMeta, weight: f32, decoder: &BoundDecoder) -> Self {
         let mut bounds = Vec::with_capacity(meta.num_blocks);
         let mut edges = Vec::with_capacity(meta.num_blocks + 1);
         edges.push(0);
         for i in 0..meta.num_blocks {
-            let (last, slot) = meta.skip_entry(&bytes, i);
+            let (last, slot) = meta.skip_entry(bytes.as_ref(), i);
             bounds.push(decoder.bound(slot));
             edges.push(last.saturating_add(1));
         }
@@ -264,6 +275,15 @@ impl HeldTerm {
             bounds,
             edges,
         }
+    }
+
+    /// The share of the doc ids block `b` spans that hold the term, as its
+    /// documents spread evenly over its blocks would: a guess at how many
+    /// of a span's documents it holds.
+    fn density(&self, b: usize) -> f64 {
+        let per_block = self.meta.df as f64 / self.meta.num_blocks as f64;
+        let ids = f64::from(self.edges[b + 1] - self.edges[b]);
+        (per_block / ids).min(1.0)
     }
 }
 
@@ -286,7 +306,7 @@ type SpanMatch = (u32, [u32; BLOCK_TERMS_MAX]);
 /// match under `join`, ascending: the doc ids split at every block
 /// boundary of every term. Under [`TermsJoin::All`] a span some term has no
 /// block over holds no match and is left out.
-fn spans(terms: &[HeldTerm], join: TermsJoin) -> Vec<Span> {
+fn spans<B>(terms: &[HeldTerm<B>], join: TermsJoin) -> Vec<Span> {
     let mut cuts: Vec<u32> = terms.iter().flat_map(|t| t.edges.iter().copied()).collect();
     cuts.sort_unstable();
     cuts.dedup();
@@ -323,8 +343,8 @@ fn spans(terms: &[HeldTerm], join: TermsJoin) -> Vec<Span> {
 
 /// The matches under `join` among the documents of `span` of `terms`,
 /// ascending by doc, decoded from the blocks over it.
-fn span_matches(
-    terms: &[HeldTerm],
+fn span_matches<B: AsRef<[u8]>>(
+    terms: &[HeldTerm<B>],
     span: &Span,
     join: TermsJoin,
     wide_blocks: bool,
@@ -334,7 +354,7 @@ fn span_matches(
         let Some(i) = span.blocks[t] else {
             continue;
         };
-        let docs = decode_blocks(&term.bytes, &term.meta, wide_blocks, &[i]);
+        let docs = decode_blocks(term.bytes.as_ref(), &term.meta, wide_blocks, &[i]);
         postings.extend(
             docs.into_iter()
                 .filter(|(doc, _)| span.docs.contains(doc))
@@ -409,13 +429,87 @@ impl SpanPlan {
         }
     }
 
-    /// The matches of every span other than the seeds whose bound reaches
-    /// `floor`, and whose own score, bounded at the shortest length its
-    /// frequencies allow (norms from `lut`), reaches it too, ascending by
-    /// doc. Each bound is widened by [`CANDIDATE_BOUND_SLACK`]: the kernel
+    /// [`Self::new`] before any block is read: the seeds chosen alike, but
+    /// on a guess at their matches, each term's documents taken to spread
+    /// evenly over its blocks and independently of the others'. No seed
+    /// is chosen when the guess at every span's matches is under `want`.
+    /// The seeds' matches are left to be decoded once their blocks are in.
+    fn guessed<B: AsRef<[u8]>>(
+        terms: &[HeldTerm<B>],
+        join: TermsJoin,
+        k: usize,
+        want: usize,
+    ) -> Self {
+        let spans = spans(terms, join);
+        let guess = |span: &Span| {
+            let ids = f64::from(span.docs.end - span.docs.start);
+            let (mut all, mut none) = (1.0f64, 1.0f64);
+            for (t, term) in terms.iter().enumerate() {
+                let density = span.blocks[t].map_or(0.0, |b| term.density(b));
+                all *= density;
+                none *= 1.0 - density;
+            }
+            ids * match join {
+                TermsJoin::All => all,
+                TermsJoin::Any => 1.0 - none,
+            }
+        };
+        let mut order: Vec<usize> = (0..spans.len()).collect();
+        order.sort_unstable_by(|&a, &b| spans[b].bound.total_cmp(&spans[a].bound));
+        let min_spans = seed_blocks_for(k);
+        let mut seeded = vec![false; spans.len()];
+        let mut guessed = 0.0f64;
+        for (taken, i) in order.into_iter().enumerate() {
+            if guessed >= want as f64 && taken >= min_spans {
+                break;
+            }
+            guessed += guess(&spans[i]);
+            seeded[i] = true;
+        }
+        if guessed < want as f64 {
+            seeded.fill(false);
+        }
+        Self {
+            spans,
+            seeded,
+            seeds: Vec::new(),
+        }
+    }
+
+    /// The seed spans, ascending.
+    fn seed_spans(&self) -> Vec<usize> {
+        (0..self.spans.len()).filter(|&i| self.seeded[i]).collect()
+    }
+
+    /// Every span other than the seeds whose bound, widened by
+    /// [`CANDIDATE_BOUND_SLACK`], reaches `floor`, ascending: the kernel
     /// adds a document's terms in its own order, which may round a step
     /// above either sum. A bound equal to the floor is kept, as a document
     /// tied with it must be scored at its own length.
+    fn reaching_spans(&self, floor: f32) -> Vec<usize> {
+        (0..self.spans.len())
+            .filter(|&i| !self.seeded[i] && reaches(self.spans[i].bound, floor))
+            .collect()
+    }
+
+    /// The matches of `spans` (ascending) of `terms`, ascending by doc.
+    fn matches_of<B: AsRef<[u8]>>(
+        &self,
+        terms: &[HeldTerm<B>],
+        spans: &[usize],
+        join: TermsJoin,
+        wide_blocks: bool,
+    ) -> Vec<SpanMatch> {
+        spans
+            .iter()
+            .flat_map(|&i| span_matches(terms, &self.spans[i], join, wide_blocks))
+            .collect()
+    }
+
+    /// The matches of every span [`Self::reaching_spans`] names at `floor`
+    /// whose own score, bounded at the shortest length its frequencies allow
+    /// (norms from `lut`) and widened alike, reaches it too, ascending by
+    /// doc.
     fn reaching(
         &self,
         terms: &[HeldTerm],
@@ -424,27 +518,42 @@ impl SpanPlan {
         lut: &[f32; 256],
         floor: f32,
     ) -> Vec<u32> {
-        let reaches = |bound: f32| bound * CANDIDATE_BOUND_SLACK >= floor;
-        self.spans
-            .iter()
-            .zip(&self.seeded)
-            .filter(|&(span, &seeded)| !seeded && reaches(span.bound))
-            .flat_map(|(span, _)| span_matches(terms, span, join, wide_blocks))
-            .filter(|(_, tfs)| {
-                let norm = shortest_norm(&tfs[..terms.len()], lut);
-                reaches(match_score(tfs, terms, norm))
-            })
-            .map(|(doc, _)| doc)
-            .collect()
+        let matches = self.matches_of(terms, &self.reaching_spans(floor), join, wide_blocks);
+        shortest_reaching(matches, terms, lut, floor)
     }
+}
+
+/// The docs of those of `matches` of `terms` whose score, bounded at the
+/// shortest length their frequencies allow (norms from `lut`) and widened
+/// as [`reaches`] widens it, reaches `floor`, in the same order.
+fn shortest_reaching<B>(
+    matches: Vec<SpanMatch>,
+    terms: &[HeldTerm<B>],
+    lut: &[f32; 256],
+    floor: f32,
+) -> Vec<u32> {
+    matches
+        .into_iter()
+        .filter(|(_, tfs)| {
+            let norm = shortest_norm(&tfs[..terms.len()], lut);
+            reaches(match_score(tfs, terms, norm), floor)
+        })
+        .map(|(doc, _)| doc)
+        .collect()
+}
+
+/// Whether a score bound of `bound` reaches `floor` once widened by
+/// [`CANDIDATE_BOUND_SLACK`] for the kernel's order of adding terms.
+fn reaches(bound: f32, floor: f32) -> bool {
+    bound * CANDIDATE_BOUND_SLACK >= floor
 }
 
 /// The exact score of each of `matches` at `buckets`, their buckets in the
 /// same order, over `terms` weighted as the kernel weights them.
-fn match_scores(
+fn match_scores<B>(
     matches: &[SpanMatch],
     buckets: &[(u32, u8)],
-    terms: &[HeldTerm],
+    terms: &[HeldTerm<B>],
     inputs: &BlockInputs<'_>,
 ) -> Vec<f32> {
     let lut = build_lut(inputs.avgdl, inputs.params);
@@ -457,13 +566,45 @@ fn match_scores(
 
 /// The score of a match of frequencies `tfs` in `terms` at length norm
 /// `norm`, each term weighted as the kernel weights it.
-fn match_score(tfs: &[u32; BLOCK_TERMS_MAX], terms: &[HeldTerm], norm: f32) -> f32 {
+fn match_score<B>(tfs: &[u32; BLOCK_TERMS_MAX], terms: &[HeldTerm<B>], norm: f32) -> f32 {
     terms
         .iter()
         .zip(tfs)
         .filter(|&(_, &tf)| tf > 0)
         .map(|(term, &tf)| bm25::score_with_dl_norm_k1(term.weight, tf, norm))
         .sum()
+}
+
+/// The reads of the bucket array at `buckets` spanning `docs` (ascending
+/// runs of doc ids, each from its first to one past its last), joined;
+/// `None` past `max_bytes` or [`CANDIDATE_MAX_RANGES`] reads, or when a run
+/// is empty or reaches past the array.
+fn bucket_reads(
+    docs: impl IntoIterator<Item = Range<usize>>,
+    buckets: &Range<usize>,
+    max_bytes: usize,
+) -> Option<Vec<Range<usize>>> {
+    let mut reads = Vec::new();
+    for run in docs {
+        let (start, end) = (buckets.start + run.start, buckets.start + run.end);
+        if start >= end || end > buckets.end {
+            return None;
+        }
+        reads.push(start..end);
+    }
+    joined_reads_within(&reads, FEW_NORMS_GAP_BYTES, CANDIDATE_MAX_RANGES, max_bytes)
+}
+
+/// Where a long-form term's postings sit in a superfile's postings region,
+/// as a table-level term index records them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PostingsAt {
+    /// The term's offset in the postings region.
+    pub(crate) offset: u64,
+    /// Its bytes there.
+    pub(crate) len: usize,
+    /// Its documents.
+    pub(crate) df: u64,
 }
 
 /// A long-form term being read in part: a buffer as long as the term,
@@ -474,63 +615,125 @@ struct PartialTerm {
     meta: TermMeta,
     /// Each block's term-relative start, and the end of the last.
     offsets: Vec<usize>,
+    /// Whether each block is in place.
+    held: Vec<bool>,
     /// Where the term starts in the blob.
     base: usize,
     /// Bytes read from storage.
     read: u64,
 }
 
+impl AsRef<[u8]> for PartialTerm {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 impl PartialTerm {
-    /// The blob reads of `blocks` (ascending) joined, at most a share of
-    /// the term; `None` past that or [`CANDIDATE_MAX_RANGES`] reads.
-    fn block_reads(&self, blocks: &[usize]) -> Option<Vec<Range<usize>>> {
+    /// The term whose `bytes` start at `base` of the blob, its header,
+    /// skip table and coarse table in place, and its blocks too when
+    /// `whole`, `read` of them read from storage. `None` when the header
+    /// disagrees with `df`, the bytes or a block table read with it.
+    fn parse(
+        bytes: MmapMut,
+        df: u64,
+        positional: bool,
+        base: usize,
+        whole: bool,
+        read: u64,
+    ) -> Option<Self> {
+        let len = bytes.len();
+        let meta = TermMeta::parse(&bytes, 0, positional).ok()?;
+        let coarse_len = TermMeta::coarse_len(meta.num_blocks);
+        if meta.df != df
+            || TermMeta::head_len(meta.num_blocks, positional) > len
+            || meta.coarse_start + coarse_len != len
+        {
+            return None;
+        }
+        let offsets = meta.block_offsets(&bytes, positional);
+        if offsets[meta.num_blocks] > meta.coarse_start {
+            return None;
+        }
+        Some(Self {
+            held: vec![whole; meta.num_blocks],
+            bytes,
+            meta,
+            offsets,
+            base,
+            read,
+        })
+    }
+
+    /// The blob reads of those of `blocks` (ascending) not yet in place,
+    /// joined, at most a share of the term; `None` past that or
+    /// `max_ranges` reads.
+    fn block_reads(&self, blocks: &[usize], max_ranges: usize) -> Option<Vec<Range<usize>>> {
         let reads: Vec<Range<usize>> = blocks
             .iter()
+            .filter(|&&i| !self.held[i])
             .map(|&i| self.base + self.offsets[i]..self.base + self.offsets[i + 1])
             .collect();
         joined_reads_within(
             &reads,
             BLOCK_POSTINGS_JOIN_GAP_BYTES,
-            CANDIDATE_MAX_RANGES,
+            max_ranges,
             self.bytes.len() / BLOCK_POSTINGS_MAX_SHARE,
         )
     }
 
-    /// The reads of the bucket array at `buckets` spanning the doc ids each
-    /// of `blocks` (ascending) covers, from the one after the previous
-    /// block's last to its own last, joined; `None` past `max_bytes` or
-    /// [`CANDIDATE_MAX_RANGES`] reads, or when a block reaches past the
-    /// array.
-    fn bucket_reads(
-        &self,
-        blocks: &[usize],
-        buckets: &Range<usize>,
-        max_bytes: usize,
-    ) -> Option<Vec<Range<usize>>> {
-        let mut reads = Vec::with_capacity(blocks.len());
-        for &i in blocks {
-            let first = self
-                .meta
-                .prev_last_doc_id(&self.bytes, i)
-                .map_or(0, |prev| prev as usize + 1);
-            let last = self.meta.skip_entry(&self.bytes, i).0 as usize;
-            let (start, end) = (buckets.start + first, buckets.start + last + 1);
-            if start >= end || end > buckets.end {
-                return None;
-            }
-            reads.push(start..end);
-        }
-        joined_reads_within(&reads, FEW_NORMS_GAP_BYTES, CANDIDATE_MAX_RANGES, max_bytes)
+    /// The doc ids block `i` covers, from the one after the previous
+    /// block's last to one past its own last.
+    fn block_docs(&self, i: usize) -> Range<usize> {
+        let first = self
+            .meta
+            .prev_last_doc_id(&self.bytes, i)
+            .map_or(0, |prev| prev as usize + 1);
+        first..self.meta.skip_entry(&self.bytes, i).0 as usize + 1
     }
 
     /// Copy `fetched`, the bytes of the blob reads `reads` of this term,
-    /// into place.
-    fn fill(&mut self, reads: &[Range<usize>], fetched: &[Bytes]) {
+    /// into place, where they put `blocks`.
+    fn fill(&mut self, reads: &[Range<usize>], fetched: &[Bytes], blocks: &[usize]) {
         for (read, bytes) in reads.iter().zip(fetched) {
             let at = read.start - self.base;
             self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
             self.read += bytes.len() as u64;
         }
+        for &i in blocks {
+            self.held[i] = true;
+        }
+    }
+
+    /// The blob read of the whole term.
+    fn whole_read(&self) -> Range<usize> {
+        self.base..self.base + self.bytes.len()
+    }
+
+    /// The term as a memo slot for a query that read it at `at`: whole
+    /// when every block is in place, else a [`FetchedTermSlot::Blocks`]
+    /// of the blocks in place, every document of any other scoring at or
+    /// under `reach`. `None` when the buffer cannot be frozen.
+    fn into_slot(self, at: PostingsAt, reach: f32) -> Option<FetchedTermSlot> {
+        let blocks: Vec<usize> = (0..self.held.len()).filter(|&i| self.held[i]).collect();
+        let whole = blocks.len() == self.held.len();
+        let bytes = Bytes::from_owner(self.bytes.make_read_only().ok()?);
+        Some(match whole {
+            true => FetchedTermSlot::Pfor {
+                bytes,
+                df: at.df,
+                short: false,
+                metadata_offset: at.offset,
+            },
+            false => FetchedTermSlot::Blocks {
+                bytes,
+                df: at.df,
+                metadata_offset: at.offset,
+                reach,
+                blocks: blocks.into(),
+                read: self.read,
+            },
+        })
     }
 }
 
@@ -755,8 +958,7 @@ impl FtsReader {
         prefetched: &FetchedTermMemo,
         pool: Option<&ThreadPool>,
     ) -> Result<Option<ColumnNorms>, FtsError> {
-        let repeated = (1..terms.len()).any(|i| terms[..i].contains(&terms[i]));
-        if terms.len() < 2 || terms.len() > BLOCK_TERMS_MAX || repeated {
+        if !several_distinct(terms) {
             return Ok(None);
         }
         let Some(want) = wanted(k, deleted) else {
@@ -849,9 +1051,8 @@ impl FtsReader {
     /// The one bare `term` of `column` (`k` hits) read only for the blocks
     /// that can reach the floor, postings and norms both: a
     /// [`FetchedTermSlot::Blocks`] for the single-term walk and the norms
-    /// [`Self::block_norms`] would build. The term is the long-form one of
-    /// `df` postings whose `postings_length` bytes sit at `metadata_offset`
-    /// of the postings region, as a table-level term index records them.
+    /// [`Self::block_norms`] would build. The term is the long-form one
+    /// whose postings sit `at`, as a table-level term index records them.
     ///
     /// Three rounds of reads. The header, skip table and coarse table,
     /// which bound every block. The seed blocks (see [`Self::block_norms`])
@@ -863,7 +1064,7 @@ impl FtsReader {
     ///
     /// `None` wherever [`Self::block_norms`] would be, for a term small
     /// enough to read whole in one request, and where the header is not what
-    /// `df` and the term's length promise or a block read would take too
+    /// `at` promises or a block read would take too
     /// many requests or too large a share of the term: the caller then reads
     /// the term whole. Reads stay on the calling runtime; bounding and
     /// decoding run on `pool` (rayon's global pool when `None`) behind a
@@ -873,9 +1074,7 @@ impl FtsReader {
         &self,
         column: &str,
         term: &str,
-        metadata_offset: u64,
-        postings_length: usize,
-        df: u64,
+        at: PostingsAt,
         idf: &GlobalTermIdf,
         scoring: &ScoringView<'_>,
         k: usize,
@@ -889,18 +1088,13 @@ impl FtsReader {
         let Some(want) = wanted(k, deleted) else {
             return Ok(None);
         };
-        if postings_length <= BLOCK_POSTINGS_WHOLE_MAX_BYTES
-            || (df < want as u64 && !floor.is_finite())
-        {
+        if at.len <= BLOCK_POSTINGS_WHOLE_MAX_BYTES || (at.df < want as u64 && !floor.is_finite()) {
             return Ok(None);
         }
-        let Some(partial) = self
-            .read_term_head(metadata_offset, postings_length, df, inputs.col.positions)
-            .await?
-        else {
+        let Some(partial) = self.read_term_head(at, inputs.col.positions).await? else {
             return Ok(None);
         };
-        let decoder = inputs.decoder(df);
+        let decoder = inputs.decoder(at.df);
         let (plan, mut partial) = run_on_pool_unless_blocking(pool, BLOCK_NORMS_TASK, move || {
             let plan = BlockPlan::new(&partial.meta, &partial.bytes, &decoder, k, want);
             (plan, partial)
@@ -940,46 +1134,293 @@ impl FtsReader {
         let Some(norms) = self.longest_but(inputs.col, inputs.stored, pairs) else {
             return Ok(None);
         };
-        let Ok(bytes) = partial.bytes.make_read_only() else {
-            return Ok(None);
-        };
         // Every block whose bound reaches the floor was read: those above
         // the float just under it.
-        let slot = FetchedTermSlot::Blocks {
-            bytes: Bytes::from_owner(bytes),
-            df,
-            metadata_offset,
-            reach: floor.next_down(),
-            read: partial.read,
+        let Some(slot) = partial.into_slot(at, floor.next_down()) else {
+            return Ok(None);
         };
         Ok(Some((slot, norms)))
     }
 
-    /// The header, skip table and coarse table of the long-form term of
-    /// `df` postings whose `postings_length` bytes sit at `metadata_offset`
-    /// of the postings region, read in one round into a buffer as long as
-    /// the term. The skip table is read for the blocks `df` postings fill
+    /// The bare `terms` of `column` (`k` hits), every one required or any
+    /// one, as `join` says, with nothing negated and no phrase, read only
+    /// for the blocks over the spans of doc ids that can reach the floor,
+    /// postings and norms both: a memo slot for each term, in order, and the
+    /// norms [`Self::terms_block_norms`] would build. Each term is the
+    /// long-form one whose postings sit where its `Option<PostingsAt>`
+    /// says, as a table-level term index records them, or absent from this
+    /// superfile where it is `None`.
+    ///
+    /// Three rounds of reads, sometimes four. Every term's header, skip table and coarse
+    /// table, which bound every block and so every span (see
+    /// [`Self::terms_block_norms`]); a term small enough to read whole in
+    /// one request is read whole instead. Then the seed spans' blocks of
+    /// every term, with the buckets of the doc ids those spans cover: the
+    /// spans of highest bound until a guess at their matches holds
+    /// `k + deleted`, whose `k + deleted`-th best exact score is a floor,
+    /// as for one term. The floor the walk takes is the larger of that,
+    /// narrowed by [`CANDIDATE_BOUND_SLACK`] since the kernel adds a
+    /// document's terms in its own order, and `floor`. Then every term's
+    /// blocks over every other span whose bound reaches it, with their
+    /// buckets; where those spans' doc ids are too many or too spread out
+    /// to read so, a fourth round reads the buckets of only their matches
+    /// whose score at the shortest length their frequencies allow reaches
+    /// the floor, as for terms read whole. No other block is read: a document holding a posting of one
+    /// lies in a span whose bound is under the floor, so it scores under
+    /// it, and is in no answer, whatever else it holds. A term read in part
+    /// comes as a [`FetchedTermSlot::Blocks`] of the blocks read, whose
+    /// reach is that floor, which the walk takes as its own.
+    ///
+    /// `None` wherever [`Self::terms_block_norms`] would be for terms read
+    /// whole, for a required term absent here, where a header is not what
+    /// its place promises, where the seeds' or the last bucket read would
+    /// take too many requests or too large a share of the array, where some
+    /// term would have no
+    /// block read, and where nothing gives a floor: the caller then reads
+    /// the terms whole. A term whose block reads would take more than their
+    /// share of the requests or a quarter of the term is read whole in
+    /// that round instead. Reads stay on the calling runtime; bounding and
+    /// decoding run on `pool` (rayon's global pool when `None`) behind a
+    /// oneshot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn terms_block_postings(
+        &self,
+        column: &str,
+        terms: &[(&str, Option<PostingsAt>)],
+        join: TermsJoin,
+        idf: &GlobalTermIdf,
+        scoring: &ScoringView<'_>,
+        k: usize,
+        deleted: u64,
+        floor: f32,
+        pool: Option<&ThreadPool>,
+    ) -> Result<Option<(Vec<(Box<str>, Option<FetchedTermSlot>)>, ColumnNorms)>, FtsError> {
+        let names: Vec<&str> = terms.iter().map(|&(term, _)| term).collect();
+        if !several_distinct(&names) {
+            return Ok(None);
+        }
+        let Some(want) = wanted(k, deleted) else {
+            return Ok(None);
+        };
+        let mut places = Vec::with_capacity(terms.len());
+        let mut column_inputs = None;
+        for &(term, at) in terms {
+            let Some(inputs) = self.block_inputs(column, term, idf, scoring)? else {
+                return Ok(None);
+            };
+            match at {
+                Some(at) => places.push((at, inputs.idf_weight, inputs.decoder(at.df))),
+                None if join == TermsJoin::Any => {}
+                None => return Ok(None),
+            }
+            column_inputs = Some(inputs);
+        }
+        let Some(inputs) = column_inputs.filter(|_| !places.is_empty()) else {
+            return Ok(None);
+        };
+        let positional = inputs.col.positions;
+        let heads = try_join_all(places.iter().map(|&(at, ..)| async move {
+            match at.len <= BLOCK_POSTINGS_WHOLE_MAX_BYTES {
+                true => self.read_term_whole(at, positional).await,
+                false => self.read_term_head(at, positional).await,
+            }
+        }))
+        .await?;
+        let Some(parts) = heads.into_iter().collect::<Option<Vec<PartialTerm>>>() else {
+            return Ok(None);
+        };
+        let ats: Vec<PostingsAt> = places.iter().map(|&(at, ..)| at).collect();
+        let (plan, mut held) = run_on_pool_unless_blocking(pool, BLOCK_NORMS_TASK, move || {
+            let held: Vec<HeldTerm<PartialTerm>> = parts
+                .into_iter()
+                .zip(places)
+                .map(|(part, (_, weight, decoder))| {
+                    let meta = part.meta;
+                    HeldTerm::new(part, meta, weight, &decoder)
+                })
+                .collect();
+            let plan = SpanPlan::guessed(&held, join, k, want);
+            (plan, held)
+        })
+        .await
+        .map_err(|_| FtsError::TaskDropped(BLOCK_NORMS_TASK))?;
+
+        let mut floor = floor;
+        let mut pairs = Vec::new();
+        let seeds = plan.seed_spans();
+        let plan = match seeds.is_empty() {
+            true => plan,
+            false => {
+                let (plan, read, matches, seed_pairs) = self
+                    .read_spans(plan, held, seeds, join, &inputs, pool)
+                    .await?;
+                let Some(seed_pairs) = seed_pairs else {
+                    return Ok(None);
+                };
+                held = read;
+                if let Some(kth) =
+                    kth_best(match_scores(&matches, &seed_pairs, &held, &inputs), want)
+                {
+                    floor = floor.max(kth / CANDIDATE_BOUND_SLACK);
+                }
+                pairs = seed_pairs;
+                plan
+            }
+        };
+        if !floor.is_finite() {
+            return Ok(None);
+        }
+        let reach = floor.next_down();
+        let rest = plan.reaching_spans(reach);
+        if !rest.is_empty() {
+            let (_, read, matches, rest_pairs) = self
+                .read_spans(plan, held, rest, join, &inputs, pool)
+                .await?;
+            held = read;
+            let rest_pairs = match rest_pairs {
+                Some(rest_pairs) => rest_pairs,
+                // The spans' doc ids were too many or too spread out to read
+                // beside their blocks: only those of their matches that can
+                // reach the floor at their shortest length read theirs, as
+                // for terms read whole, in a round of their own.
+                None => {
+                    let lut = build_lut(inputs.avgdl, inputs.params);
+                    let docs = shortest_reaching(matches, &held, &lut, reach);
+                    let Some(rest_pairs) = self
+                        .read_buckets_within(
+                            inputs.col,
+                            inputs.buckets.clone(),
+                            &docs,
+                            CANDIDATE_MAX_RANGES,
+                            inputs.max_bucket_bytes(),
+                        )
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    rest_pairs
+                }
+            };
+            pairs.extend(rest_pairs);
+        }
+        if held.iter().any(|term| !term.bytes.held.contains(&true)) {
+            return Ok(None);
+        }
+        let Some(norms) = self.longest_but(inputs.col, inputs.stored, pairs) else {
+            return Ok(None);
+        };
+        let mut slots = held.into_iter().zip(ats);
+        let mut out = Vec::with_capacity(terms.len());
+        for &(term, at) in terms {
+            let slot = match at {
+                None => None,
+                Some(_) => {
+                    let (part, at) = slots.next().expect("one held term per place");
+                    let Some(slot) = part.bytes.into_slot(at, reach) else {
+                        return Ok(None);
+                    };
+                    Some(slot)
+                }
+            };
+            out.push((Box::from(term), slot));
+        }
+        Ok(Some((out, norms)))
+    }
+
+    /// Read the blocks of every term of `held` over the spans `chosen`
+    /// (ascending) of `plan` into place, and in the same round the buckets
+    /// of the doc ids those spans cover; the plan and the terms back, the
+    /// spans' matches decoded, and each match's bucket, `None` when that
+    /// bucket read would take too many requests or too large a share of the
+    /// array and so was not made. A term whose block reads would pass its
+    /// share of [`CANDIDATE_MAX_RANGES`] or of its bytes is read whole
+    /// instead.
+    async fn read_spans(
+        &self,
+        plan: SpanPlan,
+        mut held: Vec<HeldTerm<PartialTerm>>,
+        chosen: Vec<usize>,
+        join: TermsJoin,
+        inputs: &BlockInputs<'_>,
+        pool: Option<&ThreadPool>,
+    ) -> Result<SpansRead, FtsError> {
+        let docs = chosen.iter().map(|&i| {
+            let docs = &plan.spans[i].docs;
+            docs.start as usize..docs.end as usize
+        });
+        let bucket_reads = bucket_reads(docs, &inputs.buckets, inputs.max_bucket_bytes());
+        let max_ranges = CANDIDATE_MAX_RANGES / held.len();
+        let mut reads = Vec::with_capacity(held.len());
+        for (t, term) in held.iter().enumerate() {
+            let part = &term.bytes;
+            let mut blocks: Vec<usize> = chosen
+                .iter()
+                .filter_map(|&i| plan.spans[i].blocks[t])
+                .collect();
+            blocks.dedup();
+            let term_reads = match part.block_reads(&blocks, max_ranges) {
+                Some(term_reads) => term_reads,
+                None => {
+                    blocks = (0..part.held.len()).collect();
+                    vec![part.whole_read()]
+                }
+            };
+            reads.push((term_reads, blocks));
+        }
+        let post_reads: Vec<Range<usize>> =
+            reads.iter().flat_map(|(r, _)| r.iter().cloned()).collect();
+        let posts = async {
+            match post_reads.is_empty() {
+                true => Ok(Vec::new()),
+                false => {
+                    self.fetch_kept(&post_reads, BLOCK_POSTINGS_BLOCKS, false)
+                        .await
+                }
+            }
+        };
+        let buckets = async {
+            match &bucket_reads {
+                Some(reads) => self.fetch_bucket_ranges(reads).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        let (posted, spans) = try_join(posts, buckets).await?;
+        let mut posted = posted.into_iter();
+        for (term, (term_reads, blocks)) in held.iter_mut().zip(&reads) {
+            let fetched: Vec<Bytes> = posted.by_ref().take(term_reads.len()).collect();
+            term.bytes.fill(term_reads, &fetched, blocks);
+        }
+        let wide_blocks = self.wide_blocks();
+        let (plan, held, matches) =
+            run_on_pool_unless_blocking(pool, BLOCK_NORMS_TASK, move || {
+                let matches = plan.matches_of(&held, &chosen, join, wide_blocks);
+                (plan, held, matches)
+            })
+            .await
+            .map_err(|_| FtsError::TaskDropped(BLOCK_NORMS_TASK))?;
+        let pairs = match &bucket_reads {
+            Some(reads) => {
+                let ids: Vec<u32> = matches.iter().map(|&(doc, _)| doc).collect();
+                Some(buckets_in(&inputs.buckets, &ids, reads, &spans)?)
+            }
+            None => None,
+        };
+        Ok((plan, held, matches, pairs))
+    }
+
+    /// The header, skip table and coarse table of the long-form term whose
+    /// postings sit `at`, read in one round into a buffer as long as the
+    /// term. The skip table is read for the blocks its `df` postings fill
     /// at this file's widest block, which a term too long to read whole is
     /// written in, and the coarse table for as many. `None` when the header
-    /// disagrees with `df` or names more blocks than were read, or the
+    /// disagrees with `at` or names more blocks than were read, or the
     /// coarse table places a block other than the skip table does.
     async fn read_term_head(
         &self,
-        metadata_offset: u64,
-        postings_length: usize,
-        df: u64,
+        at: PostingsAt,
         positional: bool,
     ) -> Result<Option<PartialTerm>, FtsError> {
-        let offset = metadata_offset as usize;
-        if offset
-            .checked_add(postings_length)
-            .is_none_or(|end| end > self.postings_range.len())
-        {
-            return Err(FtsError::Read(ReadError::Malformed(
-                "term range past the postings region".into(),
-            )));
-        }
-        let base = self.postings_range.start + offset;
+        let (base, postings_length, df) = (self.term_base(at)?, at.len, at.df);
         let lanes = block_lanes(self.wide_blocks());
         let blocks = usize::try_from(df).map_or(usize::MAX, |df| df.div_ceil(lanes));
         let head_len = TermMeta::head_len(blocks, positional).min(postings_length);
@@ -990,21 +1431,19 @@ impl FtsReader {
         let Ok(mut bytes) = MmapMut::map_anon(postings_length) else {
             return Ok(None);
         };
+        if UNREAD_FILL != 0 {
+            bytes.fill(UNREAD_FILL);
+        }
         bytes[..head_len].copy_from_slice(&fetched[0]);
         bytes[postings_length - tail_len..].copy_from_slice(&fetched[1]);
-        let Ok(meta) = TermMeta::parse(&bytes, 0, positional) else {
+        let read = (head_len + tail_len) as u64;
+        let Some(partial) = PartialTerm::parse(bytes, df, positional, base, false, read) else {
             return Ok(None);
         };
-        let coarse_len = TermMeta::coarse_len(meta.num_blocks);
-        if meta.df != df
-            || TermMeta::head_len(meta.num_blocks, positional) > head_len
-            || meta.coarse_start + coarse_len != postings_length
-            || coarse_len > tail_len
+        let meta = &partial.meta;
+        if TermMeta::head_len(meta.num_blocks, positional) > head_len
+            || TermMeta::coarse_len(meta.num_blocks) > tail_len
         {
-            return Ok(None);
-        }
-        let offsets = meta.block_offsets(&bytes, positional);
-        if offsets[meta.num_blocks] > meta.coarse_start {
             return Ok(None);
         }
         // The walk finds a block from its span's recorded start: each must
@@ -1012,17 +1451,48 @@ impl FtsReader {
         // read never placed.
         let agree = (0..meta.num_blocks)
             .step_by(COARSE_BLOCK_MAX_SPAN)
-            .all(|i| meta.block_range_in_term(&bytes, i, None).start == offsets[i]);
+            .all(|i| meta.block_range_in_term(&partial.bytes, i, None).start == partial.offsets[i]);
         if !agree {
             return Ok(None);
         }
-        Ok(Some(PartialTerm {
-            bytes,
-            meta,
-            offsets,
-            base,
-            read: (head_len + tail_len) as u64,
-        }))
+        Ok(Some(partial))
+    }
+
+    /// The long-form term at `at` read whole in one request, every block
+    /// in place; `None` when its header disagrees with `at`.
+    async fn read_term_whole(
+        &self,
+        at: PostingsAt,
+        positional: bool,
+    ) -> Result<Option<PartialTerm>, FtsError> {
+        let base = self.term_base(at)?;
+        let whole = base..base + at.len;
+        let fetched = self
+            .fetch_kept(from_ref(&whole), BLOCK_POSTINGS_WHOLE, false)
+            .await?;
+        let Ok(mut bytes) = MmapMut::map_anon(at.len) else {
+            return Ok(None);
+        };
+        bytes.copy_from_slice(&fetched[0]);
+        let read = at.len as u64;
+        Ok(PartialTerm::parse(
+            bytes, at.df, positional, base, true, read,
+        ))
+    }
+
+    /// Where the term at `at` starts in the blob; an error when it reaches
+    /// past the postings region.
+    fn term_base(&self, at: PostingsAt) -> Result<usize, FtsError> {
+        let offset = at.offset as usize;
+        if offset
+            .checked_add(at.len)
+            .is_none_or(|end| end > self.postings_range.len())
+        {
+            return Err(FtsError::Read(ReadError::Malformed(
+                "term range past the postings region".into(),
+            )));
+        }
+        Ok(self.postings_range.start + offset)
     }
 
     /// Read `blocks` (ascending) of `partial` into it, and in the same round
@@ -1035,9 +1505,10 @@ impl FtsReader {
         inputs: &BlockInputs<'_>,
         pool: Option<&ThreadPool>,
     ) -> Result<Option<BlockRead>, FtsError> {
+        let docs = blocks.iter().map(|&i| partial.block_docs(i));
         let (Some(post_reads), Some(bucket_reads)) = (
-            partial.block_reads(&blocks),
-            partial.bucket_reads(&blocks, &inputs.buckets, inputs.max_bucket_bytes()),
+            partial.block_reads(&blocks, CANDIDATE_MAX_RANGES),
+            bucket_reads(docs, &inputs.buckets, inputs.max_bucket_bytes()),
         ) else {
             return Ok(None);
         };
@@ -1046,7 +1517,7 @@ impl FtsReader {
             self.fetch_bucket_ranges(&bucket_reads),
         )
         .await?;
-        partial.fill(&post_reads, &posted);
+        partial.fill(&post_reads, &posted, &blocks);
         let wide_blocks = self.wide_blocks();
         let (docs, partial) = run_on_pool_unless_blocking(pool, BLOCK_NORMS_TASK, move || {
             let docs = decode_blocks(&partial.bytes, &partial.meta, wide_blocks, &blocks);
@@ -1059,6 +1530,23 @@ impl FtsReader {
         Ok(Some((partial, docs, pairs)))
     }
 }
+
+/// Whether `terms` are at least two and at most [`BLOCK_TERMS_MAX`] terms,
+/// none repeated: what a query of several terms scored by block takes.
+fn several_distinct(terms: &[&str]) -> bool {
+    let repeated = (1..terms.len()).any(|i| terms[..i].contains(&terms[i]));
+    (2..=BLOCK_TERMS_MAX).contains(&terms.len()) && !repeated
+}
+
+/// What [`FtsReader::read_spans`] returns: the plan and the terms with the
+/// spans' blocks in place, the spans' matches and, when read, each match's
+/// bucket.
+type SpansRead = (
+    SpanPlan,
+    Vec<HeldTerm<PartialTerm>>,
+    Vec<SpanMatch>,
+    Option<Vec<(u32, u8)>>,
+);
 
 /// What [`FtsReader::read_blocks`] returns: the term with the blocks in
 /// place, their `(doc, tf)` and each document's bucket.
@@ -1142,6 +1630,16 @@ mod tests {
     /// The queries of several terms scored by block: two common terms, and
     /// those with the rarer `mid`, which few documents hold all of.
     const TERM_QUERIES: [&[&str]; 2] = [&["common", "often"], &["common", "often", "mid"]];
+    /// The queries of several terms read by block, and whether their
+    /// common terms are read in part: with the rarer `mid` the spans that
+    /// can reach the floor are few, while `common` and `often` alone reach
+    /// it in every one of their clusters, more than one round's requests
+    /// can read apart, so each is read whole.
+    const POSTINGS_QUERIES: [(&[&str], bool); 3] = [
+        (&["often", "mid"], true),
+        (&["common", "often", "mid"], true),
+        (&["common", "often"], false),
+    ];
 
     /// A positionless `body` corpus in which `common` is in every
     /// document, at tf 1 in a long document except in clusters of short
@@ -1347,9 +1845,8 @@ mod tests {
         (deleted, live)
     }
 
-    /// The long-form `term`'s offset and length in `r`'s postings region,
-    /// and its document count.
-    async fn term_location(r: &FtsReader, term: &str) -> (u64, usize, u64) {
+    /// Where the long-form `term`'s postings sit in `r`'s postings region.
+    async fn term_location(r: &FtsReader, term: &str) -> PostingsAt {
         let memo = r.fetch_scored_terms("body", &[term]).await.expect("memo");
         let Some(Some(FetchedTermSlot::Pfor {
             bytes,
@@ -1360,7 +1857,11 @@ mod tests {
         else {
             panic!("{term} is a long-form term");
         };
-        (metadata_offset, bytes.len(), df)
+        PostingsAt {
+            offset: metadata_offset,
+            len: bytes.len(),
+            df,
+        }
     }
 
     /// Meter what `src`, `r`'s source, serves of the postings at `offset`
@@ -1616,7 +2117,8 @@ mod tests {
         let eager = FtsReader::open(blob.clone(), json).expect("open");
         let idf = corpus_idf();
         let (deleted, live) = corpus_deletes();
-        let (offset, len, df) = term_location(&eager, "often").await;
+        let at = term_location(&eager, "often").await;
+        let (offset, len, df) = (at.offset, at.len, at.df);
         let past_df = df as usize + 1;
         for (deletes, allow) in [(0, None), (deleted.len(), Some(&live))] {
             for k in KS.into_iter().chain([past_df]) {
@@ -1636,9 +2138,7 @@ mod tests {
                         .block_postings(
                             "body",
                             "often",
-                            offset,
-                            len,
-                            df,
+                            at,
                             &idf,
                             &no_view(),
                             k,
@@ -1678,9 +2178,7 @@ mod tests {
             .block_postings(
                 "body",
                 "often",
-                offset,
-                len,
-                df,
+                at,
                 &idf,
                 &no_view(),
                 past_df,
@@ -1699,6 +2197,134 @@ mod tests {
         assert_eq!(src.bytes.load(Ordering::Relaxed), 0, "no buckets read");
     }
 
+    /// Several common terms read by block — each term's postings only for
+    /// the blocks over the spans of doc ids that can reach the floor, with
+    /// their norms — rank as the whole terms and the whole length array do,
+    /// every one required or any one, two and three of them, for every `k`,
+    /// one past the matches included, with no floor given or one given, with
+    /// and without deleted rows: the hits, their scores and which of a tie are
+    /// kept. Where their spans that can reach the floor are few they read far
+    /// less than the whole posting lists; where they are too many to read
+    /// apart, the terms are read whole and rank alike. They read a small part
+    /// of the bucket array but never the array itself. The bytes not read
+    /// hold a pattern no block decodes from, so a walk that touched a block
+    /// not read would rank otherwise. With no floor and fewer matches than
+    /// hits, they step aside.
+    #[tokio::test]
+    async fn terms_block_postings_rank_as_the_whole_terms_do() {
+        let (blob, json) = block_corpus();
+        let eager = FtsReader::open(blob.clone(), json).expect("open");
+        let idf = corpus_idf();
+        let (deleted, live) = corpus_deletes();
+        let unbounded = f32::NEG_INFINITY;
+        for (terms, in_part) in POSTINGS_QUERIES {
+            let mut places = Vec::new();
+            for &term in terms {
+                places.push((term, Some(term_location(&eager, term).await)));
+            }
+            let whole_len: usize = places.iter().flat_map(|(_, at)| at.map(|at| at.len)).sum();
+            for join in [TermsJoin::All, TermsJoin::Any] {
+                let past = match (join, terms.contains(&"mid")) {
+                    (TermsJoin::All, true) => {
+                        let all = MID_DOCS as usize;
+                        let matches =
+                            ranked_terms(&eager, terms, join, &idf, all, unbounded, None, None);
+                        Some(matches.await.len() + 1)
+                    }
+                    _ => None,
+                };
+                for (deletes, allow) in [(0, None), (deleted.len(), Some(&live))] {
+                    for k in KS.into_iter().chain(past) {
+                        let all =
+                            ranked_terms(&eager, terms, join, &idf, k, unbounded, allow, None)
+                                .await;
+                        let floors = match Some(k) == past {
+                            true => vec![all[MID_FLOOR_RANK].1],
+                            false => vec![unbounded, all[k - 1].1 * 0.5],
+                        };
+                        for given in floors {
+                            let at = format!(
+                                "{terms:?} {join:?}, k {k}, deletes {deletes}, floor {given}"
+                            );
+                            let whole =
+                                ranked_terms(&eager, terms, join, &idf, k, given, allow, None)
+                                    .await;
+                            let (lazy, src) = metered_reader(&blob, json).await;
+                            watch_postings(&lazy, &src, 0, lazy.postings_range.len());
+                            let (slots, norms) = lazy
+                                .terms_block_postings(
+                                    "body",
+                                    &places,
+                                    join,
+                                    &idf,
+                                    &no_view(),
+                                    k,
+                                    deletes,
+                                    given,
+                                    None,
+                                )
+                                .await
+                                .expect("read by block")
+                                .unwrap_or_else(|| panic!("{at}: read by block"));
+                            let read_in_part = slots.iter().any(|(_, slot)| {
+                                matches!(slot, Some(FetchedTermSlot::Blocks { .. }))
+                            });
+                            assert_eq!(read_in_part, in_part, "{at}: read in part");
+                            let memo = FetchedTermMemo::from_slots(slots);
+                            let view = with_norms(&lazy, &norms);
+                            let by_block = ranked_terms(
+                                &view,
+                                terms,
+                                join,
+                                &idf,
+                                k,
+                                given,
+                                allow,
+                                Some(&memo),
+                            );
+                            assert_eq!(by_block.await, whole, "{at}");
+                            assert!(
+                                !lazy.columns[0].norms_loaded(),
+                                "{at}: the array was never read"
+                            );
+                            let read = src.postings_bytes.load(Ordering::Relaxed);
+                            assert!(
+                                !in_part || read * POSTINGS_READ_AT_MOST_SHARE < whole_len as u64,
+                                "{at}: read {read} of {whole_len} posting bytes"
+                            );
+                            let array =
+                                lazy.columns[0].bucket_bytes().expect("buckets").len() as u64;
+                            let read = src.bytes.load(Ordering::Relaxed);
+                            assert!(
+                                read * READ_AT_MOST_SHARE < array,
+                                "{at}: read {read} of {array} bucket bytes"
+                            );
+                        }
+                    }
+                }
+                let Some(k) = past else {
+                    continue;
+                };
+                let (lazy, _) = metered_reader(&blob, json).await;
+                let none = lazy
+                    .terms_block_postings(
+                        "body",
+                        &places,
+                        join,
+                        &idf,
+                        &no_view(),
+                        k,
+                        0,
+                        unbounded,
+                        None,
+                    )
+                    .await
+                    .expect("read by block");
+                assert!(none.is_none(), "no floor and too few matches to take one");
+            }
+        }
+    }
+
     /// Scoring by block is ruled out before the postings are read exactly
     /// where block norms would step aside once they are in, so a unit that
     /// knows it ahead reads the whole array beside the postings, as any
@@ -1711,7 +2337,7 @@ mod tests {
         let (blob, json) = block_corpus();
         let eager = FtsReader::open(blob.clone(), json).expect("open");
         let idf = corpus_idf();
-        let (_, _, df) = term_location(&eager, "often").await;
+        let df = term_location(&eager, "often").await.df;
         let k = KS[1];
         let floor = ranked(&eager, "often", &idf, k, f32::NEG_INFINITY, None).await[k - 1].1;
         // (deleted rows, floor given, idf, CRC checked, ruled out)

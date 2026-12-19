@@ -2413,6 +2413,7 @@ impl FtsReader {
                 None,
                 prefetched,
                 None,
+                false,
             )
             .await?;
         // Only the terms this superfile holds take part: a prefix query asks
@@ -2683,7 +2684,9 @@ impl FtsReader {
         // dictionary range for the whole batch.
         if !terms.is_empty() {
             let term_cursors = self
-                .build_term_cursors_opt(column_id, terms, idf, purpose, None, prefetched, None)
+                .build_term_cursors_opt(
+                    column_id, terms, idf, purpose, None, prefetched, None, false,
+                )
                 .await?;
             dict_ranges += super::count::dictionary_fetches(terms, prefetched);
             for cursor in term_cursors {

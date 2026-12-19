@@ -10,6 +10,7 @@
 use std::{
     collections::{BinaryHeap, HashMap, HashSet, hash_map::Entry},
     ops::Range,
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -103,18 +104,24 @@ pub(crate) enum FetchedTermSlot {
         metadata_offset: u64,
     },
     /// A long-form term of which only the blocks a ranked walk can reach
-    /// were read (see `FtsReader::block_postings`): `bytes` is as long as
+    /// were read (see `FtsReader::block_postings` for a lone term and
+    /// `FtsReader::terms_block_postings` for a few): `bytes` is as long as
     /// the term and holds its header, skip table and coarse table, and
-    /// every block whose bound is above `reach`; any other block's bytes
-    /// are zero. Only the single-term walk reads it, and only above
-    /// `reach`; any other reader reads the whole term again.
+    /// `blocks`; any other block's bytes are zero. A document of any other
+    /// block scores at or under `reach` in the query read, whatever other
+    /// terms it holds. The single-term walk reads it above `reach`, and a
+    /// ranked walk of a few terms builds its cursor over `blocks` with its
+    /// floor raised to `reach`; any other reader reads the whole term again.
     Blocks {
         bytes: Bytes,
         df: u64,
         /// The term's offset in the postings region.
         metadata_offset: u64,
-        /// Every block whose bound is above this is in `bytes`.
+        /// No document of a block not in `bytes` scores above this. For a
+        /// lone term, every block whose bound is above it is in `bytes`.
         reach: f32,
+        /// The blocks in `bytes`, ascending.
+        blocks: Arc<[usize]>,
         /// Bytes of the term read from storage.
         read: u64,
     },
@@ -165,6 +172,19 @@ impl FetchedTermMemo {
     /// a dictionary read that would only confirm the absence.
     pub(crate) fn note_absent(&mut self, term: &str) {
         self.map.entry(Box::from(term)).or_insert(None);
+    }
+
+    /// The floor a ranked walk of `terms` takes from the terms of them read
+    /// only in part: the highest `reach` among them, below every score
+    /// when none is.
+    pub(super) fn reach(&self, terms: &[&str]) -> f32 {
+        terms
+            .iter()
+            .filter_map(|term| match self.map.get(*term) {
+                Some(Some(FetchedTermSlot::Blocks { reach, .. })) => Some(*reach),
+                _ => None,
+            })
+            .fold(f32::NEG_INFINITY, f32::max)
     }
 
     /// This superfile's df contribution per term (0 for a miss or an
@@ -904,6 +924,13 @@ impl FtsReader {
         // so a repeated lone term (`+to +to`) routes through the weighted path.
         let (musts, must_qtf) = Self::dedup_terms_with_qtf(lists.musts);
         let (shoulds, should_qtf) = Self::dedup_terms_with_qtf(lists.shoulds);
+        // A term read only in part holds just the blocks whose documents can
+        // reach the floor its reader chose: the walk takes that floor, which
+        // drops only documents that cannot place, and so needs no other block.
+        let floor_eff = match lists.prefetched {
+            Some(memo) => floor_eff.max(memo.reach(&musts)).max(memo.reach(&shoulds)),
+            None => floor_eff,
+        };
 
         // Single-atom fast path: BlockMaxWAND-driven block skipping.
         // One term scores identically whichever clause list it sits
@@ -950,11 +977,10 @@ impl FtsReader {
 
         if musts.is_empty() {
             let cursors = self
-                .build_term_cursors(
+                .build_ranked_cursors(
                     column_id,
                     &shoulds,
                     lists.idf,
-                    CursorUse::Score,
                     Some(&should_qtf),
                     lists.prefetched,
                 )
@@ -986,11 +1012,10 @@ impl FtsReader {
         // Build must cursors; if any must is missing, the
         // intersection is empty.
         let must_cursors = self
-            .build_term_cursors(
+            .build_ranked_cursors(
                 column_id,
                 &musts,
                 lists.idf,
-                CursorUse::Score,
                 Some(&must_qtf),
                 lists.prefetched,
             )
@@ -1025,11 +1050,10 @@ impl FtsReader {
         // Shoulds absent from this superfile contribute nothing;
         // when none survive, the walk is a plain must intersection.
         let should_cursors = self
-            .build_term_cursors(
+            .build_ranked_cursors(
                 column_id,
                 &shoulds,
                 lists.idf,
-                CursorUse::Score,
                 Some(&should_qtf),
                 lists.prefetched,
             )
@@ -2266,7 +2290,28 @@ impl FtsReader {
         prefetched: Option<&FetchedTermMemo>,
     ) -> Result<Vec<TermCursor>, FtsError> {
         Ok(self
-            .build_term_cursors_opt(column_id, terms, idf, purpose, qtf, prefetched, None)
+            .build_term_cursors_opt(column_id, terms, idf, purpose, qtf, prefetched, None, false)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    /// [`Self::build_term_cursors`] for a ranked walk of bare terms, which
+    /// builds a term read only in part ([`FetchedTermSlot::Blocks`]) over
+    /// the blocks read rather than reading it whole. The walk must take the
+    /// floor [`FetchedTermMemo::reach`] gives for its terms.
+    async fn build_ranked_cursors(
+        &self,
+        column_id: u32,
+        terms: &[&str],
+        idf: QueryIdf<'_>,
+        qtf: Option<&[u32]>,
+        prefetched: Option<&FetchedTermMemo>,
+    ) -> Result<Vec<TermCursor>, FtsError> {
+        let purpose = CursorUse::Score;
+        Ok(self
+            .build_term_cursors_opt(column_id, terms, idf, purpose, qtf, prefetched, None, true)
             .await?
             .into_iter()
             .flatten()
@@ -2370,7 +2415,9 @@ impl FtsReader {
     /// ceilings, so a deduplicated repeated term ranks identically to the
     /// duplicates it replaced (BM25 is linear in idf). `None` leaves idf
     /// unweighted. `dict_bytes`, when present, is this reader's dictionary
-    /// already fetched by the caller, so it is not fetched again.
+    /// already fetched by the caller, so it is not fetched again. With
+    /// `in_part`, a term read only in part is built over the blocks read, as
+    /// [`Self::build_ranked_cursors`] says; otherwise it is read whole.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn build_term_cursors_opt(
         &self,
@@ -2381,6 +2428,7 @@ impl FtsReader {
         qtf: Option<&[u32]>,
         prefetched: Option<&FetchedTermMemo>,
         dict_bytes: Option<&[u8]>,
+        in_part: bool,
     ) -> Result<Vec<Option<TermCursor>>, FtsError> {
         let col_meta = &self.columns[column_id as usize];
         // Scoring needs the column's norms; an unscored build does not,
@@ -2429,8 +2477,15 @@ impl FtsReader {
         for term in terms {
             let gidf = idf.term(term);
             match prefetched.and_then(|m| m.lookup(term)) {
-                // A term read only in part is read whole for a cursor, which
-                // may reach any block: the slot is as long as the term.
+                // A term read only in part serves a ranked walk that takes its
+                // floor; any other cursor may reach any block and reads it
+                // whole: the slot is as long as the term.
+                Some(Some(slot @ FetchedTermSlot::Blocks { .. }))
+                    if in_part && purpose.scores() =>
+                {
+                    resolved.push(Some(Resolved::Memo { slot, gidf }));
+                    continue;
+                }
                 Some(Some(FetchedTermSlot::Blocks {
                     bytes,
                     metadata_offset,
@@ -2521,9 +2576,26 @@ impl FtsReader {
                     )?));
                 }
                 Some(Resolved::Memo {
-                    slot: FetchedTermSlot::Blocks { .. },
-                    ..
-                }) => unreachable!("a term read in part is resolved to be read whole"),
+                    slot:
+                        FetchedTermSlot::Blocks {
+                            bytes,
+                            metadata_offset,
+                            blocks,
+                            read,
+                            ..
+                        },
+                    gidf,
+                }) => {
+                    cursors.push(Some(TermCursor::over_blocks(
+                        bytes,
+                        &blocks,
+                        read,
+                        col_meta,
+                        gidf,
+                        weight,
+                        Some((&self.block_tables, metadata_offset)),
+                    )?));
+                }
                 Some(Resolved::Inline { doc_id, tf, gidf }) => {
                     // Scoring must use the implied tf, never the slot. (Phrase
                     // members recover the position itself with their own

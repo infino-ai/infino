@@ -610,6 +610,7 @@ impl FtsReader {
                 None,
                 prefetched,
                 dict_bytes.as_ref().map(Bytes::as_ref),
+                false,
             )
             .await?
             .into_iter()
@@ -658,6 +659,7 @@ impl FtsReader {
                 None,
                 prefetched,
                 dict_bytes.as_ref().map(Bytes::as_ref),
+                false,
             )
             .await?
             .into_iter()
@@ -860,6 +862,7 @@ impl FtsReader {
                 None,
                 None,
                 Some(dict_bytes),
+                false,
             )
             .await?;
         let norms = col_meta.dl_norm_k1();

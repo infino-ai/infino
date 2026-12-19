@@ -133,7 +133,7 @@ use crate::{
                 Bm25SearchOptions, CANDIDATE_MAX_CELLS, CANDIDATE_MAX_POSTINGS, CandidateNorms,
                 ClauseLists, ColumnLengthStats, ColumnNorms, FEW_NORMS_MAX_DOCS, FetchedTermMemo,
                 GlobalTermIdf, LiveFloor, OR_WINDOW_MIN_TERMS, OrCursorSet, POOL_MIN_POSTING_MASS,
-                PreparedClauses, QueryDict, QueryIdf, ScoringView, TermsJoin,
+                PostingsAt, PreparedClauses, QueryDict, QueryIdf, ScoringView, TermsJoin,
             },
             tokenize::{KEYWORD_TOKENIZER, Phrase},
         },
@@ -1019,6 +1019,31 @@ impl<'a> HeldTerms<'a> {
     fn dict_entry(&self, term: &str) -> Option<(u64, DictEntry)> {
         let (_, df, location) = self.entry(term)?;
         Some((*df, location.to_dict_value()?))
+    }
+
+    /// Where `term`'s postings sit here when they are long-form, as the index
+    /// records them: `Some(None)` when the superfile does not hold it, and
+    /// `None` when it holds it in another form or the index does not say
+    /// where.
+    fn long_postings(&self, term: &str) -> Option<Option<PostingsAt>> {
+        if self.entry(term).is_none() {
+            return Some(None);
+        }
+        match self.dict_entry(term)? {
+            (
+                df,
+                DictEntry::Pfor {
+                    metadata_offset,
+                    postings_length,
+                    short: false,
+                },
+            ) => Some(Some(PostingsAt {
+                offset: metadata_offset,
+                len: postings_length as usize,
+                df,
+            })),
+            _ => None,
+        }
     }
 
     /// Bytes of `term`'s postings in this superfile, as the index records them: `0` when the
@@ -2985,24 +3010,15 @@ impl SupertableReader {
                     if let Some((term, deleted)) = block_terms
                         && let Some(fts) = r.fts()
                         && r.parquet_bytes().is_none()
-                        && let Some((
-                            df,
-                            DictEntry::Pfor {
-                                metadata_offset,
-                                postings_length,
-                                short: false,
-                            },
-                        )) = index_locations
+                        && let Some(Some(at)) = index_locations
                             .held(suid)
-                            .and_then(|held| held.dict_entry(term))
+                            .and_then(|held| held.long_postings(term))
                     {
                         match fts
                             .block_postings(
                                 &column_arc,
                                 term,
-                                metadata_offset,
-                                postings_length as usize,
-                                df,
+                                at,
                                 &global_idf,
                                 &scoring,
                                 k,
@@ -3022,6 +3038,44 @@ impl SupertableReader {
                             Ok(None) => {}
                             Err(error) => {
                                 debug!(%error, "term unreadable by block; it is read whole");
+                            }
+                        }
+                    }
+                    // A query of a few such terms, on a unit that is the whole superfile, reads
+                    // only every term's blocks over the doc ids that can reach the floor, with
+                    // their norms (see `terms_block_postings`), where the index says where each
+                    // term's postings sit or that the superfile does not hold it.
+                    if let Some((terms, join, deleted)) = &terms_by_block
+                        && range.is_none()
+                        && let Some(fts) = r.fts()
+                        && r.parquet_bytes().is_none()
+                        && let Some(held) = index_locations.held(suid)
+                        && let Some(places) = terms
+                            .iter()
+                            .map(|&term| held.long_postings(term).map(|at| (term, at)))
+                            .collect::<Option<Vec<_>>>()
+                    {
+                        match fts
+                            .terms_block_postings(
+                                &column_arc,
+                                &places,
+                                *join,
+                                &global_idf,
+                                &scoring,
+                                k,
+                                *deleted,
+                                shared.floor(),
+                                Some(&reader_pool),
+                            )
+                            .await
+                        {
+                            Ok(Some((slots, norms))) => {
+                                let memo = FetchedTermMemo::from_slots(slots);
+                                return (Some(Arc::new(memo)), Some(Arc::new(norms)));
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                debug!(%error, "terms unreadable by block; they are read whole");
                             }
                         }
                     }
@@ -3073,7 +3127,9 @@ impl SupertableReader {
                 // `candidate_norms`). Anything it cannot read that way keeps
                 // the column's own norms.
                 let candidates = match (r.fts(), &candidate_terms) {
-                    (Some(fts), Some((bare, phrases))) if r.parquet_bytes().is_none() => {
+                    (Some(fts), Some((bare, phrases)))
+                        if r.parquet_bytes().is_none() && by_block.is_none() =>
+                    {
                         let build = || async {
                             fts.candidate_norms(
                                 &column_arc,
@@ -6789,6 +6845,7 @@ mod tests {
     use bytes::Bytes;
     use datafusion::prelude::{col, lit};
     use object_store::MultipartUpload;
+    use rayon::ThreadPoolBuilder;
     use tempfile::TempDir;
     use tokio::runtime::Builder;
     use uuid::Uuid;
@@ -6953,6 +7010,16 @@ mod tests {
     /// engages the BMW/MaxScore pruning path; a large `k` returns the
     /// whole match set.
     fn top_k_scored(st: &Supertable, query: &str, k: usize) -> Vec<(String, f32)> {
+        top_k_scored_in(st, query, k, BoolMode::Or)
+    }
+
+    /// [`top_k_scored`] with the query's terms joined as `mode` says.
+    fn top_k_scored_in(
+        st: &Supertable,
+        query: &str,
+        k: usize,
+        mode: BoolMode,
+    ) -> Vec<(String, f32)> {
         use arrow_array::{Float32Array, LargeStringArray};
         let batches = st
             .reader()
@@ -6961,7 +7028,7 @@ mod tests {
                 "title",
                 query,
                 k,
-                Bm25SearchOptions::new().with_mode(BoolMode::Or),
+                Bm25SearchOptions::new().with_mode(mode),
                 Some(&["title", "score"]),
             )
             .expect("bm25_search");
@@ -7646,6 +7713,91 @@ mod tests {
     /// The hit counts the read-by-block test ranks: as many as its clusters
     /// seed from far apart.
     const BY_BLOCK_KS: [usize; 2] = [1, 10];
+    /// Outside the clusters the second common term of the read-by-block
+    /// test of two terms is in `BY_BLOCK_HELD` documents of every
+    /// `BY_BLOCK_EVERY`, which ones scattered by this other odd stride, so
+    /// it shares some of the first term's documents and not others.
+    const BY_BLOCK_OTHER_SPREAD: usize = 104_729;
+    /// The second common term repeats up to this many times in a cluster
+    /// document.
+    const BY_BLOCK_OTHER_MAX_TF: usize = 3;
+
+    /// The titles of the read-by-block tests: `alpha` in clusters of short
+    /// documents, repeated, and scattered over the rest; with `beta` too
+    /// when `with_beta`, alike but scattered otherwise.
+    fn by_block_titles(with_beta: bool) -> Vec<String> {
+        (0..BY_BLOCK_DOCS)
+            .map(|i| {
+                let scattered = i * BY_BLOCK_SPREAD;
+                let other = i * BY_BLOCK_OTHER_SPREAD;
+                let words = match i % BY_BLOCK_CLUSTER_EVERY < BY_BLOCK_CLUSTER_RUN {
+                    true => {
+                        let mut words = vec!["alpha"; 1 + scattered % BY_BLOCK_MAX_TF];
+                        if with_beta {
+                            words.extend(vec!["beta"; 1 + other % BY_BLOCK_OTHER_MAX_TF]);
+                        }
+                        words
+                    }
+                    false => {
+                        let mut words = match scattered % BY_BLOCK_EVERY < BY_BLOCK_HELD {
+                            true => vec!["alpha"],
+                            false => Vec::new(),
+                        };
+                        if with_beta && other % BY_BLOCK_EVERY < BY_BLOCK_HELD {
+                            words.push("beta");
+                        }
+                        let filler = BY_BLOCK_MIN_FILLER + scattered % BY_BLOCK_FILLER_SPREAD;
+                        words.extend(vec!["f"; filler]);
+                        words
+                    }
+                };
+                format!("{} u{i}", words.join(" "))
+            })
+            .collect()
+    }
+
+    /// The table of `titles` in one commit behind `storage`, and the same
+    /// commit held in memory, where every byte is in hand.
+    fn stored_and_in_memory(storage: &Arc<dyn StorageProvider>, titles: &[String]) -> Supertable {
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        commit_each(storage, &[&refs]);
+        let memory = Supertable::create(options_one_superfile_per_commit()).expect("create");
+        let mut w = memory.writer().expect("writer");
+        w.append(&build_batch(0, &refs)).expect("append");
+        w.commit().expect("commit");
+        memory
+    }
+
+    /// `got` ranks as `want` does at `k`: the same scores, and the same
+    /// documents above the k-th; and every superfile of `stored` was read
+    /// from storage without its whole length array.
+    fn assert_ranks_by_block(
+        stored: &Supertable,
+        got: &[(String, f32)],
+        want: &[(String, f32)],
+        k: usize,
+        at: &str,
+    ) {
+        let scores = |hits: &[(String, f32)]| hits.iter().map(|h| h.1).collect::<Vec<_>>();
+        assert_eq!(scores(got), scores(want), "{at}");
+        let kth = want[k - 1].1;
+        let above = |hits: &[(String, f32)]| -> HashSet<String> {
+            hits.iter()
+                .filter(|h| h.1 > kth)
+                .map(|h| h.0.clone())
+                .collect()
+        };
+        assert_eq!(above(got), above(want), "{at}");
+        let reader = stored.reader().expect("reader");
+        for entry in reader.manifest().get_all_superfiles() {
+            let superfile = reader.open_superfile(entry).expect("open superfile");
+            assert!(superfile.parquet_bytes().is_none(), "read from storage");
+            assert!(
+                !superfile.fts().expect("fts index").norms_loaded("title"),
+                "{at}: the superfile read its whole length array"
+            );
+        }
+    }
 
     /// A lone common term over a superfile read from storage reads only the
     /// blocks of its postings that can reach the floor, with their norms,
@@ -7654,33 +7806,10 @@ mod tests {
     /// superfile never reads its whole length array.
     #[test]
     fn a_lone_common_term_read_by_block_ranks_as_in_memory() {
-        let titles: Vec<String> = (0..BY_BLOCK_DOCS)
-            .map(|i| {
-                let scattered = i * BY_BLOCK_SPREAD;
-                let words = match i % BY_BLOCK_CLUSTER_EVERY < BY_BLOCK_CLUSTER_RUN {
-                    true => vec!["alpha"; 1 + scattered % BY_BLOCK_MAX_TF],
-                    false => {
-                        let mut words = match scattered % BY_BLOCK_EVERY < BY_BLOCK_HELD {
-                            true => vec!["alpha"],
-                            false => Vec::new(),
-                        };
-                        let filler = BY_BLOCK_MIN_FILLER + scattered % BY_BLOCK_FILLER_SPREAD;
-                        words.extend(vec!["f"; filler]);
-                        words
-                    }
-                };
-                format!("{} u{i}", words.join(" "))
-            })
-            .collect();
-        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
         let dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        commit_each(&storage, &[&refs]);
-        let memory = Supertable::create(options_one_superfile_per_commit()).expect("create");
-        let mut w = memory.writer().expect("writer");
-        w.append(&build_batch(0, &refs)).expect("append");
-        w.commit().expect("commit");
+        let memory = stored_and_in_memory(&storage, &by_block_titles(false));
         for k in BY_BLOCK_KS {
             // A fixture's files are far below the rows block scoring pays at.
             let mut options = eager_options(&storage);
@@ -7688,24 +7817,35 @@ mod tests {
             let stored = Supertable::open(options).expect("open");
             let got = top_k_scored(&stored, "alpha", k);
             let want = top_k_scored(&memory, "alpha", k);
-            let scores = |hits: &[(String, f32)]| hits.iter().map(|h| h.1).collect::<Vec<_>>();
-            assert_eq!(scores(&got), scores(&want), "k {k}");
-            let kth = want[k - 1].1;
-            let above = |hits: &[(String, f32)]| -> HashSet<String> {
-                hits.iter()
-                    .filter(|h| h.1 > kth)
-                    .map(|h| h.0.clone())
-                    .collect()
-            };
-            assert_eq!(above(&got), above(&want), "k {k}");
-            let reader = stored.reader().expect("reader");
-            for entry in reader.manifest().get_all_superfiles() {
-                let superfile = reader.open_superfile(entry).expect("open superfile");
-                assert!(superfile.parquet_bytes().is_none(), "read from storage");
-                assert!(
-                    !superfile.fts().expect("fts index").norms_loaded("title"),
-                    "k {k}: the superfile read its whole length array"
-                );
+            assert_ranks_by_block(&stored, &got, &want, k, &format!("k {k}"));
+        }
+    }
+
+    /// Two common terms over a superfile read from storage, every one
+    /// required or any one, read only the blocks of their postings over the
+    /// doc ids that can reach the floor, with their norms, and rank as the
+    /// same commit does in memory: the same scores, and the same documents
+    /// above the k-th. The superfile never reads its whole length array.
+    #[test]
+    fn common_terms_read_by_block_rank_as_in_memory() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let memory = stored_and_in_memory(&storage, &by_block_titles(true));
+        for mode in [BoolMode::And, BoolMode::Or] {
+            for k in BY_BLOCK_KS {
+                // One reader thread, so a union is ranked over the whole file
+                // rather than in slices of its doc ids, which read it whole.
+                let pool = ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .expect("pool");
+                let mut options = eager_options(&storage).with_reader_pool(Arc::new(pool));
+                options.block_scoring_min_rows = 0;
+                let stored = Supertable::open(options).expect("open");
+                let got = top_k_scored_in(&stored, "alpha beta", k, mode);
+                let want = top_k_scored_in(&memory, "alpha beta", k, mode);
+                assert_ranks_by_block(&stored, &got, &want, k, &format!("{mode:?}, k {k}"));
             }
         }
     }
