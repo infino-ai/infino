@@ -496,6 +496,16 @@ impl Table for RemoteTable {
         Ok(true)
     }
 
+    /// The wire has no row walk: the caller's statement reads the page.
+    fn rows_where(
+        &self,
+        _predicate: &Expr,
+        _k: usize,
+        _projection: Option<&[&str]>,
+    ) -> Result<Option<Vec<RecordBatch>>, InfinoError> {
+        Ok(None)
+    }
+
     /// The wire has no predicate-count call, so the counts travel as SQL
     /// aggregates ([`count_where_statements`]) and the hosted side answers
     /// them.
