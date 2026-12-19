@@ -948,6 +948,10 @@ impl SupertableReader {
         let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
         self.block_on(async {
             let files = self.files_kept(&filters).await?;
+            if files.is_empty() {
+                // No file can hold a row the predicate keeps: the page is empty.
+                return Ok(Some(Vec::new()));
+            }
             self.sorted_hits_for_scan(column, &filters, descending, nulls_first, k, &files)
                 .await
         })
@@ -1401,6 +1405,13 @@ mod tests {
                 .sorted_search_where("seq", &lit(true), false, false, 10, None)
                 .expect("sorted_search_where");
             assert!(unindexed.is_none(), "{pass}: no range index on seq");
+            // A filter no file's statistics keep is an empty page, rows without `key` first or not.
+            let past_every_row = col("seq").gt_eq(lit(FILES * ROWS_PER_FILE));
+            let empty = st
+                .sorted_search_where("key", &past_every_row, true, true, 10, Some(&["_id"]))
+                .expect("sorted_search_where")
+                .unwrap_or_else(|| panic!("{pass}: a filter keeping no file answers"));
+            assert!(ids(&empty).is_empty(), "{pass}: no row past every seq");
         }
     }
 
