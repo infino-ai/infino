@@ -1560,18 +1560,14 @@ fn count_where_name(i: usize) -> String {
 /// order. A name `schema` does not hold is left out, for planning against
 /// the narrowed schema to report as it would against the whole one.
 fn scan_columns_read(schema: &Schema, exprs: &[Expr]) -> Vec<usize> {
-    let names: HashSet<&str> = exprs
+    let mut read: Vec<usize> = exprs
         .iter()
         .flat_map(Expr::column_refs)
-        .map(|column| column.name.as_str())
+        .filter_map(|column| schema.index_of(&column.name).ok())
         .collect();
-    schema
-        .fields()
-        .iter()
-        .enumerate()
-        .filter(|(_, field)| names.contains(field.name().as_str()))
-        .map(|(i, _)| i)
-        .collect()
+    read.sort_unstable();
+    read.dedup();
+    read
 }
 
 /// Whether `expr` reads another relation: an `IN`, `EXISTS` or scalar
