@@ -21,10 +21,9 @@
 //! shared from its check to its pointer swap. A publish that lands between batches is picked up by
 //! the next batch's re-read, so the first order cannot happen: the sweep reads a manifest at least
 //! as new as any publish before it. For the second, a publish carries a ticket taken before its
-//! first upload. Before
-//! swapping the pointer it asks storage for each object it names that a sweep since the ticket
-//! deleted. One that is not there gives the attempt up as a lost race, with nothing published,
-//! and the retry writes it again.
+//! first upload. Before swapping the pointer it asks storage for each object it names that a sweep
+//! since the ticket deleted. One that is not there gives the attempt up as a lost race, with
+//! nothing published, and the retry writes it again.
 //!
 //! The fence holds within one handle. A sweep run by another handle or process on the same table
 //! is not fenced; a read that finds a term-index object gone answers without the index until
