@@ -458,6 +458,31 @@ pub(crate) fn text_match_call(expr: &Expr) -> Option<TextMatchCall> {
     })
 }
 
+/// The column of `expr`, a `text_match` call on a bare column with a literal query, and the
+/// query's tokens split as the scan splits them once the call is bound to the column's analyzer
+/// (see [`BindTextMatch`]), which `analyzer_of` gives; `None` for any other expression, or a
+/// column `analyzer_of` does not know.
+pub(crate) fn text_match_terms(
+    expr: &Expr,
+    analyzer_of: impl Fn(&str) -> Option<Analyzer>,
+) -> Option<(String, Vec<String>)> {
+    let Expr::ScalarFunction(ScalarFunction { func, args }) = expr else {
+        return None;
+    };
+    if func.name() != TEXT_MATCH_UDF || !(2..=3).contains(&args.len()) {
+        return None;
+    }
+    let Expr::Column(column) = &args[0] else {
+        return None;
+    };
+    let query = string_literal(&args[1])?;
+    let analyzer = text_match_analyzer(analyzer_of(&column.name)?);
+    Some((
+        column.name.clone(),
+        TextQuery::parse_as(query, analyzer).tokens().to_vec(),
+    ))
+}
+
 /// Whether `expr` calls `text_match` anywhere in it.
 pub(crate) fn holds_text_match(expr: &Expr) -> bool {
     expr.exists(|e| {

@@ -71,7 +71,7 @@ use std::{
     str::from_utf8,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver as StdReceiver, sync_channel as std_sync_channel},
     },
     thread::available_parallelism,
@@ -131,7 +131,7 @@ use crate::{
         op_stats::{self, OpStatsCollector, timed_kernel},
         rss::{available_memory_bytes, status_anon_rss_bytes, total_memory_bytes},
     },
-    storage::{StorageError, StorageProvider, hedged},
+    storage::{ContentPut, StorageError, StorageProvider, hedged},
     superfile::{
         BuildError as SuperfileBuildError, FtsError, ReadError, SuperfileReader,
         builder::{
@@ -208,7 +208,7 @@ use crate::{
             superfile_stem,
             term_index::{
                 self, Contribution as TermContribution, ReservedLayer, ReservedSegment, Root,
-                RootObjects, TermIndexError,
+                RootObjects, RootToWrite, TermIndexError,
             },
         },
         mutations::{
@@ -234,7 +234,7 @@ use crate::{
             TableSchema,
             change::{MergeContext, SchemaPatch, merge},
             error::SchemaError,
-            resolve::{resolve_batch, try_conform, union_schema},
+            resolve::{positions_by_name, resolve_batch, try_conform, union_schema},
         },
         slow_vector_state::{self, CentroidSection, fetch_centroid_section},
         utils::{
@@ -984,6 +984,20 @@ fn piece_bounds(weights: &[u64], n: usize) -> Vec<usize> {
     }
     bounds.push(rows);
     bounds
+}
+
+/// Whether `batch` holds exactly the columns of `table`, in any order.
+/// Asked of every live-fed batch, so the table's names are hashed once
+/// rather than scanned once per column.
+fn same_columns(batch: &Schema, table: &Schema) -> bool {
+    if batch.fields().len() != table.fields().len() {
+        return false;
+    }
+    let held = positions_by_name(table);
+    batch
+        .fields()
+        .iter()
+        .all(|f| held.contains_key(f.name().as_str()))
 }
 
 /// The buffered bytes one superfile of a commit is cut at, from
@@ -3319,16 +3333,10 @@ impl SupertableWriter {
         // tokenize early. A batch of the table's own columns is conformed to
         // the manifest's field metadata like the commit conforms it.
         let scalar_schema = manifest.scalar_schema();
-        let same_columns = batch.schema().fields().len() == scalar_schema.fields().len()
-            && batch
-                .schema()
-                .fields()
-                .iter()
-                .all(|f| scalar_schema.index_of(f.name()).is_ok());
         let eligible = options.vector_columns.is_empty()
             && manifest.vector_configs().is_empty()
             && !manifest.fts_configs().is_empty()
-            && same_columns
+            && same_columns(&batch.schema(), &scalar_schema)
             && self
                 .live
                 .as_ref()
@@ -4486,11 +4494,20 @@ impl SupertableWriter {
                 stale.built_against
             )));
         }
-        check_staged_superfiles_exist(storage, &staged, &self.inner.query_runtime())?;
         let mut batch = SuperfilePublishBatch::default();
         for one in &staged {
             batch.absorb(one.batch.landed_copy());
         }
+        // Set when the check refuses: the publish then stops before its
+        // pointer swap, so these appends did not land. A term-index layer
+        // reserved beside the check may already be written; gc reclaims it.
+        let refused = Arc::new(AtomicBool::new(false));
+        batch.uploads.push(check_staged_superfiles_exist(
+            storage,
+            &staged,
+            &self.inner.query_runtime(),
+            Arc::clone(&refused),
+        ));
         let list_metadata = CommitListMetadata {
             expected_schema_id: Some(current),
             idempotency_token: self.idempotency_token.clone(),
@@ -4498,15 +4515,18 @@ impl SupertableWriter {
         };
         let output_stats = self.op_stats.as_ref().map(|_| commit_output_stats(&batch));
         claim.publishing();
-        let published = self.publish_appended(batch, list_metadata).map_err(
-            |error| match error {
+        let published = self.publish_appended(batch, list_metadata).map_err(|error| {
+            if refused.load(Ordering::Acquire) {
+                claim.not_published();
+            }
+            match error {
                 BuildError::SchemaMoved { expected, current } => BuildError::Unsupported(format!(
                     "the table's schema moved from {expected} to {current} while the staged \
                      appends were committed; stage their rows again"
                 )),
                 error => error,
-            },
-        )?;
+            }
+        })?;
         claim.keep();
         if let Some(stats) = self.op_stats.as_ref().filter(|_| published) {
             for one in &staged {
@@ -6085,7 +6105,7 @@ async fn write_superfile_terms(
                     Some(f) => (
                         f.df,
                         f.bound,
-                        term_index::Location::from_dict_value(f.entry),
+                        term_index::Location::from_dict_value(f.entry).with_positions(f.positions),
                         f.head.tail,
                         f.head.docs,
                         Some(f.head.buckets),
@@ -6522,6 +6542,11 @@ impl<'a> StagedClaim<'a> {
         self.publishing = true;
     }
 
+    /// The publish failed before its pointer swap: the appends did not land.
+    fn not_published(&mut self) {
+        self.publishing = false;
+    }
+
     /// The commit landed: the appends are committed.
     fn keep(mut self) {
         for one in self.held.drain(..) {
@@ -6564,9 +6589,12 @@ fn check_stageable(inner: &SupertableInner) -> Result<&Arc<dyn StorageProvider>,
     Ok(storage)
 }
 
-/// Refuse `staged` unless every superfile it would list is in `storage`: one
-/// that waited past a `gc` sweep's safety gap had its superfiles deleted as
-/// orphans, and published would list superfiles no read can open. Best
+/// Check that every superfile `staged` would list is in `storage`, on
+/// `runtime`, as one more of the publish's uploads: one that waited past a
+/// `gc` sweep's safety gap had its superfiles deleted as orphans, and
+/// published would list superfiles no read can open. The publish waits for
+/// it before the pointer swap, as for any upload, while the commit's other
+/// pieces are built and written beside it; a refusal sets `refused`. Best
 /// effort: the check is not atomic with the publish, so a sweep that runs
 /// between them still deletes a superfile the commit then lists. Committing
 /// well within the safety gap is what keeps them.
@@ -6574,41 +6602,42 @@ fn check_staged_superfiles_exist(
     storage: &Arc<dyn StorageProvider>,
     staged: &[&StagedAppend],
     runtime: &Runtime,
-) -> Result<(), BuildError> {
+    refused: Arc<AtomicBool>,
+) -> SuperfileUpload {
     let keys: Vec<String> = staged
         .iter()
         .flat_map(|one| one.batch.new_entries.iter())
         .map(|entry| entry.storage_path())
         .collect();
-    let heads = keys.into_iter().map(|key| {
-        let storage = Arc::clone(storage);
-        async move {
-            storage
-                .head(&key)
-                .await
-                .map(drop)
-                .map_err(|error| (key, error))
-        }
-    });
-    let missing = bridge_on_runtime(
-        async {
-            stream::iter(heads)
-                .buffer_unordered(commit_write_concurrency().get())
-                .filter_map(|head| async move { head.err() })
-                .collect::<Vec<_>>()
-                .await
-        },
-        runtime,
-    );
-    let Some((key, error)) = missing.into_iter().next() else {
-        return Ok(());
-    };
-    Err(match error {
-        StorageError::NotFound { .. } => BuildError::Unsupported(format!(
-            "staged superfile {key} is not in this table's storage: the batch waited past a \
-             garbage-collection sweep that reclaimed it; stage its rows again"
-        )),
-        error => SupertableCommitError::from(error).into(),
+    let storage = Arc::clone(storage);
+    runtime.spawn(async move {
+        let heads = keys.into_iter().map(|key| {
+            let storage = Arc::clone(&storage);
+            async move {
+                storage
+                    .head(&key)
+                    .await
+                    .map(drop)
+                    .map_err(|error| (key, error))
+            }
+        });
+        let missing = stream::iter(heads)
+            .buffer_unordered(commit_write_concurrency().get())
+            .filter_map(|head| async move { head.err() })
+            .collect::<Vec<_>>()
+            .await;
+        let Some((key, error)) = missing.into_iter().next() else {
+            return Ok(());
+        };
+        refused.store(true, Ordering::Release);
+        Err(match error {
+            StorageError::NotFound { .. } => BuildError::Unsupported(format!(
+                "staged superfile {key} is not in this table's storage: the batch waited past a \
+                 garbage-collection sweep that reclaimed it; stage its rows again"
+            ))
+            .into(),
+            error => SupertableCommitError::from(error),
+        })
     })
 }
 
@@ -17829,9 +17858,9 @@ pub(crate) enum NewEntryBirthVersions {
 /// Everything a commit does before its pointer PUT is invisible until that PUT lands, so a safety
 /// property proved *before* that work has a hole exactly as wide as the work is slow — and
 /// uploading the new superfiles is the slow part, minutes of it at scale. A fence is checked once
-/// that is done, leaving the manifest parts and list and then the pointer PUT: a handful of small
-/// writes rather than the uploads. Not zero, but the closest to the swap that a condition on a
-/// separate object can be checked at all.
+/// that and the new term-index root are up, before the list, leaving the manifest parts and list
+/// and then the pointer PUT: a handful of small writes rather than the uploads. Not zero, but the
+/// closest to the swap that a condition on a separate object can be checked at all.
 ///
 /// Compaction uses it to re-stamp the seals on the inputs this commit is about to remove: a seal
 /// that expired during a long upload lets a delete land a tombstone on a superfile that is then
@@ -17841,6 +17870,11 @@ pub(crate) trait CommitFence: Send {
     /// with nothing published.
     fn check(&mut self) -> BoxFuture<'_, Result<(), SupertableCommitError>>;
 }
+
+/// An attempt whose uploads took at least this long reads the pointer again before it writes
+/// anything else (see `try_commit_attempt`, step 3a). One GET against uploads this long costs a
+/// few percent at most; a one-document commit uploads well within it and pays nothing.
+const REREAD_POINTER_AFTER: time::Duration = time::Duration::from_secs(1);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn try_commit_attempt(
@@ -17868,16 +17902,73 @@ pub(crate) async fn try_commit_attempt(
     // against the handle's sweeps through it (see `ReclaimFence`).
     ticket: Option<&PublishTicket>,
 ) -> Result<ManifestSnapshot, SupertableCommitError> {
-    // 1. Write each new superfile's bytes to storage in parallel.
-    write_superfile_list(
-        &storage,
-        &opts,
-        pending_storage_writes,
-        pending_storage_replaces,
-    )
-    .await?;
+    // 3. Read the prior pointer's etag for the CAS, while step 1 runs:
+    //    neither needs the other. Every storage-backed
+    //    table has a pointer by now — `create` publishes one before any
+    //    writer runs — so an absent pointer is not an initial commit but a
+    //    table dropped and purged under this handle, and the read refuses
+    //    rather than republishing one from stale state. The prior
+    //    term-index root (3b) is read alongside. Step 1 writes while these
+    //    reads are out; the term-index writes below wait for both, and
+    //    after a long upload for the second pointer read in 3a.
+    let prior_root = async {
+        match current_manifest.term_index_ref() {
+            Some(reference) if !term_contributions.is_empty() => Some((
+                reference,
+                term_index::load_root_through(
+                    storage.as_ref(),
+                    opts.metadata_disk_cache.as_ref(),
+                    reference,
+                )
+                .instrument(detail_span!("term_index.load_root"))
+                .await,
+            )),
+            _ => None,
+        }
+    };
+    let reads = async {
+        tokio::join!(
+            get_current_manifest_etag(&storage, Arc::clone(&current_manifest)),
+            prior_root
+        )
+    };
+    // 1. Write each new superfile's bytes to storage in parallel, while the
+    //    reads are out.
+    let upload = async {
+        let started = Instant::now();
+        let written = write_superfile_list(
+            &storage,
+            &opts,
+            pending_storage_writes,
+            pending_storage_replaces,
+        )
+        .await;
+        (written, started.elapsed())
+    };
+    let ((written, upload_took), (prev_etag, prior_root)) = tokio::join!(upload, reads);
+    written?;
+    // 3a. That read went out as the uploads started, so a commit that landed or a purge that ran
+    //     while they were in flight is still unseen. After a long upload, read the pointer again
+    //     before anything else is written: a lost race then writes no index, part or list
+    //     objects, and a purged table gets none under its prefix. A short upload, such as one
+    //     document's, skips the read, as does an attempt whose first read already lost. The swap
+    //     still fences on the etag read above. Awaited alone, like the update below, so no other
+    //     pending read can wake this thread during the update's bridge.
+    if prev_etag.is_ok() && upload_took >= REREAD_POINTER_AFTER {
+        get_current_manifest_etag(&storage, Arc::clone(&current_manifest))
+            .await
+            .inspect_err(|e| {
+                if matches!(e, SupertableCommitError::WriteContentionExhausted) {
+                    record("lost", "pointer_recheck");
+                }
+            })?;
+    }
 
-    // 2. update the manifest for the commit.
+    // 2. The manifest update runs only once the reads are back. On a handle
+    //    whose summaries are not loaded it reads them with a nested blocking
+    //    bridge on this thread; a read still pending beside it could wake
+    //    the thread during that bridge, which would take the wakeup, and
+    //    this commit would wait for it forever.
     let (mut new_manifest, parts_to_write) = async {
         match birth_versions {
             NewEntryBirthVersions::StampCommit => {
@@ -17962,29 +18053,6 @@ pub(crate) async fn try_commit_attempt(
     // 2c. Rollups an earlier list left inline past the cap move into objects
     //     of their own, written in step 4 with the parts, before the list.
     let stored_rollups = new_manifest.store_inline_rollups()?;
-
-    // 3. Read the prior pointer's etag for the CAS. Every storage-backed
-    //    table has a pointer by now — `create` publishes one before any
-    //    writer runs — so an absent pointer is not an initial commit but a
-    //    table dropped and purged under this handle, and the read refuses
-    //    rather than republishing one from stale state. The prior
-    //    term-index root (3b) is read alongside: both are reads, and nothing
-    //    is written until both are back.
-    let prior_root = async {
-        match current_manifest.term_index_ref() {
-            Some(reference) if !term_contributions.is_empty() => Some((
-                reference,
-                term_index::load_root(storage.as_ref(), reference)
-                    .instrument(detail_span!("term_index.load_root"))
-                    .await,
-            )),
-            _ => None,
-        }
-    };
-    let (prev_etag, prior_root) = tokio::join!(
-        get_current_manifest_etag(&storage, Arc::clone(&current_manifest)),
-        prior_root
-    );
     let prev_etag = prev_etag.inspect_err(|e| {
         if matches!(e, SupertableCommitError::WriteContentionExhausted) {
             record("lost", "pointer_check");
@@ -18001,8 +18069,11 @@ pub(crate) async fn try_commit_attempt(
     //     a reserved layer: then the retry appends the layer it already
     //     built and writes only a new root.
     //
-    //     Its writes run after the pointer fence above so a purged table
-    //     refuses the commit before any artifact is written. A prior root that cannot
+    //     Its writes run after the pointer read above. That read goes out
+    //     beside step 1, so after a long upload the pointer is read again
+    //     (3a): a table purged or a commit lost while it uploaded is
+    //     refused before any of them. After a short upload it is refused
+    //     only at the pointer PUT. A prior root that cannot
     //     be loaded is not fatal to the commit — membership is the commit's
     //     job, routing is derived. A root that is gone or corrupt restarts
     //     the index from this commit's superfiles alone, marked incomplete;
@@ -18023,6 +18094,9 @@ pub(crate) async fn try_commit_attempt(
     // The prior root: loaded, absent (no index yet, or gone for good), or
     // unreadable for now.
     let mut unreadable_prior: Option<RoutingRef> = None;
+    // The root this commit's term-index delta publishes, written beside
+    // the manifest list in step 4.
+    let mut root_to_write = None;
     let prior = match prior_root {
         // A root naming an object a read found gone would hand the gone object on to every
         // root after it, and each new root would fail the first read through it: so it is
@@ -18073,10 +18147,10 @@ pub(crate) async fn try_commit_attempt(
         let store = &storage;
         // A fold the root calls for is CPU work, merged on the reader pool.
         let pool = Some(&*current_manifest.options.reader_pool);
-        let reference = async move {
+        let prepared = async move {
             match reserved_layers {
                 Some(reserved) => {
-                    term_index::append_reserved_run(
+                    term_index::prepare_reserved_run(
                         store,
                         prior,
                         term_contributions,
@@ -18087,7 +18161,7 @@ pub(crate) async fn try_commit_attempt(
                     .await
                 }
                 None => {
-                    term_index::append_delta(store, prior, term_contributions, &policy, pool).await
+                    term_index::prepare_delta(store, prior, term_contributions, &policy, pool).await
                 }
             }
         }
@@ -18096,13 +18170,9 @@ pub(crate) async fn try_commit_attempt(
             contributions = term_contributions.len(),
         ))
         .await
-        // A storage error keeps its kind, so a caller can tell a retried
-        // fault from refused credentials.
-        .map_err(|e| match e {
-            TermIndexError::Storage(source) => SupertableCommitError::Storage(source),
-            other => BuildError::Store(other.to_string()).into(),
-        })?;
-        new_manifest = new_manifest.with_term_index_ref(reference, complete);
+        .map_err(term_index_commit_error)?;
+        new_manifest = new_manifest.with_term_index_ref(prepared.reference().clone(), complete);
+        root_to_write = Some(prepared);
     } else if !every_new_covered
         && current_manifest.term_index_complete()
         && let Some(reference) = current_manifest.term_index_ref()
@@ -18122,29 +18192,72 @@ pub(crate) async fn try_commit_attempt(
         .flat_map(|ep| ep.objects())
         .chain(stored_rollups)
         .collect();
-    let write = async {
-        // Whatever this commit's safety rests on has to still hold here. What is left after it is
-        // the manifest parts and list and then the pointer PUT — small writes, not the uploads
-        // above. Checked inside the publish, so a sweep the publish waited for does not come
-        // between the check and the swap.
-        if let Some(fence) = fence {
-            fence.check().await.inspect_err(|e| {
-                if matches!(e, SupertableCommitError::InputsChanged { .. }) {
-                    record("lost", "seal");
-                }
-            })?;
+    // The new root goes up beside the list that names it: its slices are
+    // written, and the pointer swap that publishes both waits for both.
+    let root_write = async {
+        match &root_to_write {
+            Some(root) => root
+                .write(storage.as_ref())
+                .await
+                .map(drop)
+                .map_err(term_index_commit_error),
+            None => Ok(()),
         }
+    };
+    let write = async {
+        // Whatever a fenced commit's safety rests on has to still hold at the
+        // swap. Its fence is checked once the root is up and before the list
+        // goes out, so what follows it is only the manifest parts and list and
+        // the pointer PUT, small writes, and a refusal leaves nothing behind.
+        // Checked inside the publish, so a sweep the publish waited for does
+        // not come between the check and the swap.
+        let root_beside = match fence {
+            Some(fence) => {
+                root_write.await?;
+                fence.check().await.inspect_err(|e| {
+                    if matches!(e, SupertableCommitError::InputsChanged { .. }) {
+                        record("lost", "seal");
+                    }
+                })?;
+                None
+            }
+            None => Some(root_write),
+        };
         new_manifest
-            .write(storage.as_ref(), prev_etag.as_deref(), &encoded_parts)
+            .write_beside(
+                storage.as_ref(),
+                prev_etag.as_deref(),
+                &encoded_parts,
+                async {
+                    match root_beside {
+                        Some(root_write) => root_write.await,
+                        None => Ok(()),
+                    }
+                },
+            )
             .await
     };
     match ticket {
+        // The root is this publish's own upload, absent by design until it
+        // runs: the slices it names are checked from these bytes, not storage.
         Some(ticket) => {
+            let written: Vec<(String, Bytes)> = encoded_parts
+                .iter()
+                .cloned()
+                .chain(root_to_write.as_ref().map(RootToWrite::object))
+                .collect();
             ticket
-                .publish(storage.as_ref(), &new_manifest, &encoded_parts, write)
+                .publish(storage.as_ref(), &new_manifest, &written, write)
                 .await?
         }
         None => write.await?,
+    }
+    // Published: only now is the root worth keeping in the disk cache, where
+    // the next commit and the queries that read it find it. Off the commit's
+    // return, so its eviction and synced write do not hold the caller; a read
+    // that comes first fetches the root, and the cache keeps one copy.
+    if let (Some(root), Some(cache)) = (root_to_write, opts.metadata_disk_cache.clone()) {
+        spawn(async move { root.keep_in(&cache).await });
     }
     // Silence the unused-import warning when no path uses
     // `PartId` / `part_mod` directly (helpers consume them
@@ -18152,6 +18265,15 @@ pub(crate) async fn try_commit_attempt(
     let _ = PhantomData::<(PartId, part_mod::ContentHash)>;
 
     Ok(new_manifest)
+}
+
+/// A term-index failure as the commit reports it. A storage error keeps its
+/// kind, so a caller can tell a retried fault from refused credentials.
+fn term_index_commit_error(e: TermIndexError) -> SupertableCommitError {
+    match e {
+        TermIndexError::Storage(source) => SupertableCommitError::Storage(source),
+        other => BuildError::Store(other.to_string()).into(),
+    }
 }
 
 /// Re-read the manifest pointer from storage, load any newer
@@ -18420,28 +18542,67 @@ pub(in crate::supertable) const CONTENT_ADDRESSED_MULTIPART_THRESHOLD_BYTES: u64
 /// first has run long enough to be taken for stuck (see [`hedged`]).
 /// The stores answer an 8 MB PUT in under half a second and now and then
 /// hold one for the whole request timeout: one such PUT held a billion-row
-/// ingest's commit for a minute. The first attempt to land wins; one that
-/// fails waits for the other, so a quick refusal of the hedge cannot cancel
-/// a slow first attempt that would have landed, and the PUT fails only if
-/// both do. Only for an object whose name is its content: a second attempt
-/// that lands second is refused as already present, which the caller takes
-/// as the same outcome.
+/// ingest's commit for a minute. Only for an object whose name is its
+/// content.
+///
+/// The first attempt to create the object wins. A held answer only waits
+/// for the other attempt, so it cannot cancel a slow first attempt that
+/// would have landed: S3 answers a conflicting upload with 409, which it
+/// documents as retryable, and the store client reports that as held. A
+/// lone attempt answered held is taken as held, as any content-addressed
+/// PUT is. Once a second attempt has gone out, a race in which one was
+/// answered held and neither created the object is settled by whether the
+/// object is there, and when it is not, by one more PUT with nothing of
+/// ours in flight.
 async fn put_new_hedged(
     storage: &dyn StorageProvider,
     uri: &str,
     bytes: Bytes,
 ) -> Result<(), StorageError> {
-    hedged(bytes.len() as u64, None, || {
-        storage.put_atomic(uri, bytes.clone())
+    let len = bytes.len() as u64;
+    let attempts = AtomicUsize::new(0);
+    let hedge_sent = || attempts.load(Ordering::Relaxed) > 1;
+    let held = AtomicBool::new(false);
+    let raced = hedged(len, None, || {
+        attempts.fetch_add(1, Ordering::Relaxed);
+        let bytes = bytes.clone();
+        let (held, hedge_sent) = (&held, &hedge_sent);
+        async move {
+            match storage.put_content(uri, bytes).await? {
+                ContentPut::Created => Ok(()),
+                // Once a hedge is out, a held answer is checked at once: an
+                // object that is there ends the race, rather than waiting out
+                // a stuck attempt whose PUT landed.
+                ContentPut::Held if hedge_sent() && is_stored(storage, uri, len).await => Ok(()),
+                ContentPut::Held => {
+                    held.store(true, Ordering::Relaxed);
+                    Err(StorageError::PreconditionFailed { uri: uri.into() })
+                }
+            }
+        }
     })
-    .await
-    .map(drop)
+    .await;
+    let Err(error) = raced else {
+        return Ok(());
+    };
+    if !held.load(Ordering::Relaxed) {
+        return Err(error);
+    }
+    if !hedge_sent() || is_stored(storage, uri, len).await {
+        return Ok(());
+    }
+    // The key was just seen empty, so a held answer here is checked too.
+    match storage.put_content(uri, bytes).await? {
+        ContentPut::Created => Ok(()),
+        ContentPut::Held if is_stored(storage, uri, len).await => Ok(()),
+        ContentPut::Held => Err(StorageError::PreconditionFailed { uri: uri.into() }),
+    }
 }
 
 /// Persist `bytes` under the name `uri_for` derives from their content
 /// hash and return the reference a manifest records. Idempotent: an
 /// object that already exists under its hash name is the same bytes, so
-/// the store's `PreconditionFailed` is success. A store can refuse such a
+/// finding one is success. A store can refuse such a
 /// PUT before it has read the body and close the connection, which reaches
 /// here as a transport failure, so a failed PUT is also success when the
 /// object is stored.
@@ -18452,6 +18613,16 @@ pub(in crate::supertable) async fn put_content_addressed(
 ) -> Result<RoutingRef, StorageError> {
     let content_hash = part_mod::ContentHash::of(&bytes);
     let uri = uri_for(&content_hash);
+    put_content_at(storage, RoutingRef { uri, content_hash }, bytes).await
+}
+
+/// [`put_content_addressed`] for bytes already hashed into `reference`.
+pub(in crate::supertable) async fn put_content_at(
+    storage: &dyn StorageProvider,
+    reference: RoutingRef,
+    bytes: Bytes,
+) -> Result<RoutingRef, StorageError> {
+    let RoutingRef { uri, content_hash } = reference;
     let len = bytes.len() as u64;
     let span = detail_span!("put_content_addressed", len = len);
     let put = async {
@@ -18468,9 +18639,7 @@ pub(in crate::supertable) async fn put_content_addressed(
         }
     };
     match put.instrument(span).await {
-        Ok(()) | Err(StorageError::PreconditionFailed { .. }) => {
-            Ok(RoutingRef { uri, content_hash })
-        }
+        Ok(()) => Ok(RoutingRef { uri, content_hash }),
         Err(StorageError::TransientExhausted { .. }) if is_stored(storage, &uri, len).await => {
             Ok(RoutingRef { uri, content_hash })
         }
@@ -18695,11 +18864,11 @@ mod tests {
         fs::{self, File, OpenOptions},
         future::pending,
         io::Write,
-        panic::{AssertUnwindSafe, catch_unwind},
+        panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
         sync::{
             Arc, Barrier,
             atomic::{AtomicUsize, Ordering},
-            mpsc,
+            mpsc::{self, RecvTimeoutError},
         },
         thread,
         time::{Duration, Instant, UNIX_EPOCH},
@@ -18718,7 +18887,7 @@ mod tests {
     };
     use rayon::ThreadPoolBuilder;
     use tempfile::TempDir;
-    use tokio::{runtime::Builder, sync::oneshot};
+    use tokio::{runtime::Builder, sync::oneshot, task::yield_now, time::timeout};
 
     use super::{
         piece_fault::{FailingPieces, PIECE_FAULT},
@@ -18752,6 +18921,7 @@ mod tests {
                 CellVectorSummary, ClusterCentroids, SUPERFILE_DATA_DIR, SUPERFILE_KEY_SUFFIX,
                 VectorSummary,
                 commit::{MANIFEST_DIR, POINTER_PATH, manifest_uri},
+                summaries::MANIFEST_SUMMARIES_DIR,
             },
             query::{
                 fine_graph_store::GraphHead,
@@ -19849,11 +20019,40 @@ mod tests {
         /// How long the first PUT takes before it lands; `None` holds it
         /// for ever. Later PUTs fail at once when it is set.
         first_lands_after: Option<Duration>,
+        /// The first PUT fails, rather than lands, once `first_lands_after`
+        /// has passed.
+        first_fails: bool,
+        /// The PUTs, counted from 1, refused as already present without
+        /// storing anything, as S3 answers a conflicting upload. When any
+        /// are, every other PUT after the first goes through.
+        held_puts: &'static [usize],
+        /// A HEAD of an object named with `held` fails.
+        head_fails: bool,
+    }
+
+    impl HeldFirstPutStorage {
+        /// Storage under `dir` whose first PUT of an object named with `held`
+        /// never answers; every other PUT and HEAD goes through.
+        fn new(dir: &TempDir, held: &'static str) -> Self {
+            Self {
+                inner: LocalFsStorageProvider::new(dir.path()).expect("provider"),
+                held,
+                first: AtomicBool::new(true),
+                puts: AtomicUsize::new(0),
+                first_lands_after: None,
+                first_fails: false,
+                held_puts: &[],
+                head_fails: false,
+            }
+        }
     }
 
     #[async_trait::async_trait]
     impl StorageProvider for HeldFirstPutStorage {
         async fn head(&self, uri: &str) -> Result<ObjectMeta, StorageError> {
+            if self.head_fails && uri.contains(self.held) {
+                return Err(StorageError::PermissionDenied { uri: uri.into() });
+            }
             self.inner.head(uri).await
         }
         async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
@@ -19868,15 +20067,25 @@ mod tests {
             bytes: Bytes,
         ) -> Result<Option<String>, StorageError> {
             if uri.contains(self.held) {
-                self.puts.fetch_add(1, Ordering::SeqCst);
+                let nth = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
                 let first = self.first.swap(false, Ordering::SeqCst);
                 match (first, self.first_lands_after) {
                     (true, None) => pending::<()>().await,
-                    (true, Some(after)) => tokio::time::sleep(after).await,
+                    (true, Some(after)) => {
+                        tokio::time::sleep(after).await;
+                        if self.first_fails {
+                            return Err(StorageError::NotFound { uri: uri.into() });
+                        }
+                    }
                     // Any refusal but "already present", which the caller
-                    // would take as success.
-                    (false, Some(_)) => return Err(StorageError::NotFound { uri: uri.into() }),
-                    (false, None) => {}
+                    // would take as held.
+                    (false, Some(_)) if self.held_puts.is_empty() => {
+                        return Err(StorageError::NotFound { uri: uri.into() });
+                    }
+                    (false, _) => {}
+                }
+                if self.held_puts.contains(&nth) {
+                    return Err(StorageError::PreconditionFailed { uri: uri.into() });
                 }
             }
             self.inner.put_atomic(uri, bytes).await
@@ -19906,13 +20115,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_held_content_addressed_put_is_answered_by_its_hedge() {
         let dir = TempDir::new().expect("tempdir");
-        let storage = HeldFirstPutStorage {
-            inner: LocalFsStorageProvider::new(dir.path()).expect("provider"),
-            held: "hedged",
-            first: AtomicBool::new(true),
-            puts: AtomicUsize::new(0),
-            first_lands_after: None,
-        };
+        let storage = HeldFirstPutStorage::new(&dir, "hedged");
         let reference = put_content_addressed(
             &storage,
             |hash| format!("hedged/{hash}"),
@@ -19937,11 +20140,8 @@ mod tests {
     async fn a_failed_hedge_waits_for_the_first_attempt() {
         let dir = TempDir::new().expect("tempdir");
         let storage = HeldFirstPutStorage {
-            inner: LocalFsStorageProvider::new(dir.path()).expect("provider"),
-            held: "hedged",
-            first: AtomicBool::new(true),
-            puts: AtomicUsize::new(0),
-            first_lands_after: Some(stuck_after(0) * 4),
+            first_lands_after: Some(stuck_after(0) * FIRST_LANDS_AFTER_DELAYS),
+            ..HeldFirstPutStorage::new(&dir, "hedged")
         };
         let reference = put_content_addressed(
             &storage,
@@ -19956,6 +20156,340 @@ mod tests {
             "the first, and a hedge that failed"
         );
         assert!(storage.inner.head(&reference.uri).await.is_ok());
+    }
+
+    /// The PUT a hedge is: the second of an object's PUTs.
+    const HEDGE_PUT: usize = 2;
+
+    /// Hedge delays before a slow first PUT answers: well after the hedge.
+    const FIRST_LANDS_AFTER_DELAYS: u32 = 4;
+
+    /// A hedge refused as already present while the first attempt is still
+    /// uploading does not cancel it: the PUT waits, and the object the
+    /// first attempt lands is there.
+    #[tokio::test(start_paused = true)]
+    async fn a_hedge_refused_as_held_waits_for_the_first_attempt() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = HeldFirstPutStorage {
+            first_lands_after: Some(stuck_after(0) * FIRST_LANDS_AFTER_DELAYS),
+            held_puts: &[HEDGE_PUT],
+            ..HeldFirstPutStorage::new(&dir, "hedged")
+        };
+        let reference = put_content_addressed(
+            &storage,
+            |hash| format!("hedged/{hash}"),
+            b"bytes".to_vec().into(),
+        )
+        .await
+        .expect("the first attempt lands");
+        assert_eq!(
+            storage.puts.load(Ordering::SeqCst),
+            HEDGE_PUT,
+            "the first, and a hedge refused as held"
+        );
+        assert!(
+            storage.inner.head(&reference.uri).await.is_ok(),
+            "the first attempt was not cancelled"
+        );
+    }
+
+    /// A race that ends with the hedge refused as held and the first
+    /// attempt failed has stored nothing: one more PUT stores the object.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_race_that_stored_nothing_puts_once_more() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = HeldFirstPutStorage {
+            first_lands_after: Some(stuck_after(0) * FIRST_LANDS_AFTER_DELAYS),
+            first_fails: true,
+            held_puts: &[HEDGE_PUT],
+            ..HeldFirstPutStorage::new(&dir, "hedged")
+        };
+        let reference = put_content_addressed(
+            &storage,
+            |hash| format!("hedged/{hash}"),
+            b"bytes".to_vec().into(),
+        )
+        .await
+        .expect("the last PUT lands");
+        assert_eq!(
+            storage.puts.load(Ordering::SeqCst),
+            HEDGE_PUT + 1,
+            "the failed first, the held hedge, and one more"
+        );
+        assert!(storage.inner.head(&reference.uri).await.is_ok());
+    }
+
+    /// How long the race below may take before it is taken to be waiting
+    /// on its stuck first attempt: well past the hedge's delay.
+    const HELD_HEDGE_RACE_BOUND_DELAYS: u32 = 10;
+
+    /// A hedge refused as held while the object is there ends the race: the
+    /// PUT does not wait out a first attempt that never answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_hedge_with_the_object_stored_ends_the_race() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = HeldFirstPutStorage {
+            held_puts: &[HEDGE_PUT],
+            ..HeldFirstPutStorage::new(&dir, "hedged")
+        };
+        let bytes = Bytes::from_static(b"bytes");
+        let uri = format!("hedged/{}", part_mod::ContentHash::of(&bytes));
+        storage
+            .inner
+            .put_atomic(&uri, bytes.clone())
+            .await
+            .expect("the object is already stored");
+        let reference = timeout(
+            stuck_after(0) * HELD_HEDGE_RACE_BOUND_DELAYS,
+            put_content_addressed(&storage, |hash| format!("hedged/{hash}"), bytes),
+        )
+        .await
+        .expect("the held hedge ends the race")
+        .expect("the object is stored");
+        assert_eq!(reference.uri, uri);
+        assert_eq!(storage.puts.load(Ordering::SeqCst), HEDGE_PUT);
+    }
+
+    /// How long a bridged summaries group read takes in the lost-wakeup
+    /// test: it keeps the committing thread inside the bridge while the
+    /// pointer read is released.
+    const BRIDGED_GROUP_READ: Duration = Duration::from_millis(50);
+    /// How long a held pointer read waits for a group read before it
+    /// answers anyway, as it must when the commit reads no group meanwhile.
+    const POINTER_HELD_AT_MOST: Duration = Duration::from_millis(300);
+    /// How often the thread holding a pointer read looks for a group read.
+    const GROUP_READ_POLL: Duration = Duration::from_millis(1);
+    /// Commits the test makes, each on a freshly, lazily opened handle.
+    /// `join!` rotates which branch it polls first, so a commit that
+    /// overlaps the reads with the update loses the wakeup on some commits
+    /// only; this many make the hang certain.
+    const LAZY_COMMITS: usize = 12;
+    /// Yields each pointer read makes before it is held, cycled over the
+    /// commits, so the bridge falls on polls of either parity.
+    const POINTER_YIELDS_CYCLE: usize = 3;
+    /// How long the test waits for those commits before it calls them hung:
+    /// far past what they take.
+    const LAZY_COMMITS_DEADLINE: Duration = Duration::from_secs(60);
+
+    /// Append `titles` to `st` and commit them.
+    fn commit_rows(st: &Supertable, titles: &[&str]) {
+        let mut writer = st.writer().expect("writer");
+        writer.append(&build_title_batch(titles)).expect("append");
+        writer.commit().expect("commit");
+    }
+
+    /// Local storage that, once armed, holds each pointer read until a
+    /// summaries group read starts, and
+    /// releases it from another thread while that read runs. A commit
+    /// whose pointer read is still pending when its manifest update reads
+    /// the groups through a blocking bridge sees the release arrive inside
+    /// the bridge.
+    #[derive(Debug)]
+    struct PointerDuringGroupReadStorage {
+        inner: LocalFsStorageProvider,
+        armed: AtomicBool,
+        group_reads: Arc<AtomicUsize>,
+        pointer_reads: AtomicUsize,
+    }
+
+    impl PointerDuringGroupReadStorage {
+        /// Whether `range` of `uri` is a read of a summaries section's
+        /// groups: the bytes after its header, to the end of the section.
+        /// The header is read from the start, async; the groups are read
+        /// past it, through the blocking bridge.
+        fn reads_groups(&self, uri: &str, range: &Range<u64>) -> bool {
+            uri.starts_with(MANIFEST_SUMMARIES_DIR)
+                && range.start > 0
+                && self
+                    .inner
+                    .local_path(uri)
+                    .and_then(|path| fs::metadata(path).ok())
+                    .is_some_and(|meta| meta.len() == range.end)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageProvider for PointerDuringGroupReadStorage {
+        async fn head(&self, uri: &str) -> Result<ObjectMeta, StorageError> {
+            self.inner.head(uri).await
+        }
+        async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
+            if uri == POINTER_PATH && self.armed.load(Ordering::SeqCst) {
+                let nth = self.pointer_reads.fetch_add(1, Ordering::SeqCst);
+                for _ in 0..nth % POINTER_YIELDS_CYCLE {
+                    yield_now().await;
+                }
+                let (group_reads, seen) = (
+                    Arc::clone(&self.group_reads),
+                    self.group_reads.load(Ordering::SeqCst),
+                );
+                let (release, released) = oneshot::channel();
+                thread::spawn(move || {
+                    let held = Instant::now();
+                    while group_reads.load(Ordering::SeqCst) == seen
+                        && held.elapsed() < POINTER_HELD_AT_MOST
+                    {
+                        thread::sleep(GROUP_READ_POLL);
+                    }
+                    let _ = release.send(());
+                });
+                let _ = released.await;
+            }
+            self.inner.get(uri).await
+        }
+        async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError> {
+            if self.armed.load(Ordering::SeqCst) && self.reads_groups(uri, &range) {
+                self.group_reads.fetch_add(1, Ordering::SeqCst);
+                sleep(BRIDGED_GROUP_READ).await;
+            }
+            self.inner.get_range(uri, range).await
+        }
+        async fn put_atomic(
+            &self,
+            uri: &str,
+            bytes: Bytes,
+        ) -> Result<Option<String>, StorageError> {
+            self.inner.put_atomic(uri, bytes).await
+        }
+        async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
+            self.inner.put_overwrite(uri, bytes).await
+        }
+        async fn put_if_match(
+            &self,
+            uri: &str,
+            bytes: Bytes,
+            expected_etag: Option<&str>,
+        ) -> Result<Option<String>, StorageError> {
+            self.inner.put_if_match(uri, bytes, expected_etag).await
+        }
+        async fn put_multipart(&self, uri: &str) -> Result<Box<dyn MultipartUpload>, StorageError> {
+            self.inner.put_multipart(uri).await
+        }
+        async fn delete(&self, uri: &str) -> Result<(), StorageError> {
+            self.inner.delete(uri).await
+        }
+        async fn list_with_prefix_metadata(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<(String, ObjectMeta)>, StorageError> {
+            self.inner.list_with_prefix_metadata(prefix).await
+        }
+    }
+
+    /// A commit on a handle whose summaries are not loaded reads them with a
+    /// blocking bridge on the thread that drives the commit. A read of the
+    /// commit's own that answers inside that bridge must still be seen: the
+    /// commit lands rather than waits forever. The commits run on a thread
+    /// of their own, so a hang fails this test instead of holding it.
+    #[test]
+    fn a_commit_that_reads_its_summaries_sees_the_reads_that_answer_meanwhile() {
+        let dir = TempDir::new().expect("tempdir");
+        let gated = Arc::new(PointerDuringGroupReadStorage {
+            inner: LocalFsStorageProvider::new(dir.path()).expect("provider"),
+            armed: AtomicBool::new(false),
+            group_reads: Arc::new(AtomicUsize::new(0)),
+            pointer_reads: AtomicUsize::new(0),
+        });
+        let storage: Arc<dyn StorageProvider> = Arc::clone(&gated) as _;
+        let options = move || default_supertable_options().with_storage(Arc::clone(&storage));
+        let created = Supertable::create(options()).expect("create");
+        commit_rows(&created, &["seed"]);
+        drop(created);
+        let (done, landed) = mpsc::channel();
+        let committing = thread::spawn(move || {
+            for i in 0..LAZY_COMMITS {
+                let lazy =
+                    Supertable::open(options().with_eager_load_threshold(0)).expect("open lazily");
+                gated.armed.store(true, Ordering::SeqCst);
+                commit_rows(&lazy, &[&format!("row {i}")]);
+                gated.armed.store(false, Ordering::SeqCst);
+            }
+            assert!(
+                gated.group_reads.load(Ordering::SeqCst) > 0,
+                "the commits read summaries groups through the bridge"
+            );
+            let _ = done.send(());
+        });
+        match landed.recv_timeout(LAZY_COMMITS_DEADLINE) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("a commit waited past {LAZY_COMMITS_DEADLINE:?} on a lost wakeup")
+            }
+            Err(RecvTimeoutError::Disconnected) => resume_unwind(
+                committing
+                    .join()
+                    .expect_err("the commits ended without landing"),
+            ),
+        }
+    }
+
+    /// Storage for a hedged race: the first PUT of a `hedged/` object
+    /// answers once the hedge has gone out, failing with `first_fails`; the
+    /// PUTs in `held_puts` are refused as held; `head_fails` fails its HEADs.
+    fn hedged_race_storage(
+        dir: &TempDir,
+        first_fails: bool,
+        held_puts: &'static [usize],
+        head_fails: bool,
+    ) -> HeldFirstPutStorage {
+        HeldFirstPutStorage {
+            first_lands_after: Some(stuck_after(0) * FIRST_LANDS_AFTER_DELAYS),
+            first_fails,
+            held_puts,
+            head_fails,
+            ..HeldFirstPutStorage::new(dir, "hedged")
+        }
+    }
+
+    /// PUT `b"bytes"` content-addressed under `hedged/`.
+    async fn put_hedged_bytes(storage: &HeldFirstPutStorage) -> Result<RoutingRef, StorageError> {
+        put_content_addressed(
+            storage,
+            |hash| format!("hedged/{hash}"),
+            b"bytes".to_vec().into(),
+        )
+        .await
+    }
+
+    /// Both attempts refused as held with nothing stored: the object is
+    /// checked for, and one more PUT stores it.
+    #[tokio::test(start_paused = true)]
+    async fn a_race_with_both_attempts_held_puts_once_more() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = hedged_race_storage(&dir, false, &[1, HEDGE_PUT], false);
+        let reference = put_hedged_bytes(&storage)
+            .await
+            .expect("the last PUT lands");
+        assert_eq!(storage.puts.load(Ordering::SeqCst), HEDGE_PUT + 1);
+        assert!(storage.inner.head(&reference.uri).await.is_ok());
+    }
+
+    /// A HEAD that fails is not taken as the object being there: the held
+    /// race still puts once more.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_head_after_a_held_race_puts_once_more() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = hedged_race_storage(&dir, true, &[HEDGE_PUT], true);
+        let reference = put_hedged_bytes(&storage)
+            .await
+            .expect("the last PUT lands");
+        assert_eq!(storage.puts.load(Ordering::SeqCst), HEDGE_PUT + 1);
+        assert!(storage.inner.head(&reference.uri).await.is_ok());
+    }
+
+    /// The PUT after a held race is refused as held too, and the object is
+    /// still not there: the write fails rather than claim it is stored.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_answer_to_the_last_put_with_nothing_stored_fails() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = hedged_race_storage(&dir, true, &[HEDGE_PUT, HEDGE_PUT + 1], false);
+        let error = put_hedged_bytes(&storage)
+            .await
+            .expect_err("nothing is stored, so the write fails");
+        assert!(
+            matches!(error, StorageError::PreconditionFailed { .. }),
+            "{error:?}"
+        );
     }
 
     /// Bytes of the large object in the hedge-delay test: enough that its
@@ -19976,11 +20510,8 @@ mod tests {
         ] {
             let dir = TempDir::new().expect("tempdir");
             let storage = HeldFirstPutStorage {
-                inner: LocalFsStorageProvider::new(dir.path()).expect("provider"),
-                held: "hedged",
-                first: AtomicBool::new(true),
-                puts: AtomicUsize::new(0),
                 first_lands_after: Some(lands_after),
+                ..HeldFirstPutStorage::new(&dir, "hedged")
             };
             put_content_addressed(&storage, |hash| format!("hedged/{hash}"), bytes.into())
                 .await
@@ -29573,7 +30104,7 @@ mod lost_write_span_tests {
             lose_attempt(&rt, &st, stale, None);
             assert_eq!(lost.take(), [("attempt", "pointer_check".to_string())]);
 
-            // A seal is taken over before anything is written.
+            // A seal is taken over before the list is written.
             let base = st.inner().manifest.load_full();
             lose_attempt(&rt, &st, Arc::clone(&base), Some(&mut SealTakenOver));
             assert_eq!(lost.take(), [("attempt", "seal".to_string())]);
@@ -29594,5 +30125,303 @@ mod lost_write_span_tests {
             assert!(result.is_err(), "the pointer swap loses");
             assert_eq!(lost.take(), [("manifest.write", "pointer".to_string())]);
         });
+    }
+}
+
+/// The pointer is read again after a long upload, so a purge or a peer's commit during it is
+/// refused before the attempt writes anything else.
+#[cfg(test)]
+mod pointer_reread_tests {
+    use std::{
+        fmt, fs,
+        ops::Range,
+        path::PathBuf,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        thread,
+    };
+
+    use bytes::Bytes;
+    use object_store::MultipartUpload;
+    use tempfile::TempDir;
+    use tokio::runtime::Builder;
+
+    use crate::{
+        storage::{LocalFsStorageProvider, ObjectMeta, StorageError, StorageProvider},
+        supertable::{
+            Supertable,
+            manifest::commit::POINTER_PATH,
+            writer::{
+                NewEntryBirthVersions, REREAD_POINTER_AFTER, SupertableCommitError, time,
+                try_commit_attempt,
+            },
+        },
+        test_helpers::{build_title_batch, default_supertable_options},
+    };
+
+    /// The one upload an attempt here stages.
+    const UPLOAD: &str = "data/slow-upload.sf.parquet";
+    /// How long a slow upload or pointer read takes: past [`REREAD_POINTER_AFTER`].
+    const PAST_REREAD: time::Duration = time::Duration::from_millis(1200);
+    const _: () = assert!(PAST_REREAD.as_millis() > REREAD_POINTER_AFTER.as_millis());
+
+    /// Storage whose PUT of [`UPLOAD`] lands and then, when `slow`, takes past
+    /// [`REREAD_POINTER_AFTER`] and runs `during` before it answers: another process acting while
+    /// a long upload is in flight. Every write after that is recorded, and pointer reads counted.
+    struct SlowUpload {
+        inner: LocalFsStorageProvider,
+        slow: bool,
+        during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        uploaded: AtomicBool,
+        writes_after: Mutex<Vec<String>>,
+        pointer_reads: AtomicUsize,
+        /// When set, the next pointer read takes past [`REREAD_POINTER_AFTER`].
+        slow_pointer: AtomicBool,
+    }
+
+    impl fmt::Debug for SlowUpload {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("SlowUpload").finish_non_exhaustive()
+        }
+    }
+
+    impl SlowUpload {
+        fn new(dir: &TempDir, slow: bool) -> Arc<Self> {
+            Arc::new(Self {
+                inner: LocalFsStorageProvider::new(dir.path()).expect("provider"),
+                slow,
+                during: Mutex::new(None),
+                uploaded: AtomicBool::new(false),
+                writes_after: Mutex::new(Vec::new()),
+                pointer_reads: AtomicUsize::new(0),
+                slow_pointer: AtomicBool::new(false),
+            })
+        }
+
+        fn note(&self, uri: &str) {
+            if self.uploaded.load(Ordering::SeqCst) {
+                self.writes_after
+                    .lock()
+                    .expect("writes")
+                    .push(uri.to_string());
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageProvider for SlowUpload {
+        async fn head(&self, uri: &str) -> Result<ObjectMeta, StorageError> {
+            self.inner.head(uri).await
+        }
+        async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
+            if uri == POINTER_PATH {
+                self.pointer_reads.fetch_add(1, Ordering::SeqCst);
+                if self.slow_pointer.swap(false, Ordering::SeqCst) {
+                    tokio::time::sleep(PAST_REREAD).await;
+                }
+            }
+            self.inner.get(uri).await
+        }
+        async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError> {
+            self.inner.get_range(uri, range).await
+        }
+        async fn put_atomic(
+            &self,
+            uri: &str,
+            bytes: Bytes,
+        ) -> Result<Option<String>, StorageError> {
+            self.note(uri);
+            self.inner.put_atomic(uri, bytes).await
+        }
+        async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
+            if uri != UPLOAD {
+                self.note(uri);
+                return self.inner.put_overwrite(uri, bytes).await;
+            }
+            self.inner.put_overwrite(uri, bytes).await?;
+            if self.slow {
+                tokio::time::sleep(PAST_REREAD).await;
+                if let Some(during) = self.during.lock().expect("during").take() {
+                    during();
+                }
+            }
+            self.uploaded.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn put_if_match(
+            &self,
+            uri: &str,
+            bytes: Bytes,
+            expected_etag: Option<&str>,
+        ) -> Result<Option<String>, StorageError> {
+            self.note(uri);
+            self.inner.put_if_match(uri, bytes, expected_etag).await
+        }
+        async fn put_multipart(&self, uri: &str) -> Result<Box<dyn MultipartUpload>, StorageError> {
+            self.note(uri);
+            self.inner.put_multipart(uri).await
+        }
+        async fn delete(&self, uri: &str) -> Result<(), StorageError> {
+            self.inner.delete(uri).await
+        }
+    }
+
+    /// A table over `storage` holding one committed row.
+    fn table(storage: &Arc<SlowUpload>) -> Supertable {
+        let storage: Arc<dyn StorageProvider> = Arc::<SlowUpload>::clone(storage);
+        let table =
+            Supertable::create(default_supertable_options().with_storage(storage)).expect("create");
+        commit_titles(&table, &["first"]);
+        table
+    }
+
+    fn commit_titles(table: &Supertable, titles: &[&str]) {
+        let mut writer = table.writer().expect("writer");
+        writer.append(&build_title_batch(titles)).expect("append");
+        writer.commit().expect("commit");
+    }
+
+    /// One attempt on the table's current manifest that uploads [`UPLOAD`].
+    fn attempt(table: &Supertable) -> Result<(), SupertableCommitError> {
+        let storage = table.inner().options.storage.clone().expect("storage");
+        let opts = Arc::clone(&table.inner().options);
+        let base = table.inner().manifest.load_full();
+        let rt = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(try_commit_attempt(
+            storage,
+            opts,
+            base,
+            &[],
+            &[],
+            NewEntryBirthVersions::StampCommit,
+            None,
+            &mut vec![(UPLOAD.to_string(), Bytes::from_static(b"superfile"))],
+            &mut Vec::new(),
+            &[],
+            None,
+            None,
+            None,
+            None,
+        ))
+        .map(drop)
+    }
+
+    /// Everything stored under `root`, as paths relative to it.
+    fn stored(root: &PathBuf) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).expect("read dir") {
+                let path = entry.expect("entry").path();
+                match path.is_dir() {
+                    true => dirs.push(path),
+                    false => out.push(path.strip_prefix(root).expect("under root").to_path_buf()),
+                }
+            }
+        }
+        out
+    }
+
+    /// A table purged while an attempt uploads: the attempt refuses after the upload and writes
+    /// nothing under the purged prefix.
+    #[test]
+    fn a_purge_during_a_long_upload_refuses_before_anything_else_is_written() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = SlowUpload::new(&dir, true);
+        let st = table(&storage);
+        let root = dir.path().to_path_buf();
+        let purge_root = root.clone();
+        *storage.during.lock().expect("during") = Some(Box::new(move || {
+            for entry in fs::read_dir(&purge_root).expect("read dir") {
+                let path = entry.expect("entry").path();
+                match path.is_dir() {
+                    true => fs::remove_dir_all(&path).expect("purge dir"),
+                    false => fs::remove_file(&path).expect("purge file"),
+                }
+            }
+        }));
+
+        let err = attempt(&st).expect_err("a purged table refuses the commit");
+        assert!(
+            matches!(err, SupertableCommitError::PointerVanished),
+            "{err:?}"
+        );
+        assert_eq!(
+            *storage.writes_after.lock().expect("writes"),
+            Vec::<String>::new(),
+            "no write after the purge"
+        );
+        assert_eq!(
+            stored(&root),
+            Vec::<PathBuf>::new(),
+            "the prefix stays empty"
+        );
+    }
+
+    /// A peer that commits while an attempt uploads: the attempt loses after the upload, before
+    /// it writes an index root, part, list or pointer.
+    #[test]
+    fn a_commit_during_a_long_upload_is_lost_before_anything_else_is_written() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = SlowUpload::new(&dir, true);
+        let st = table(&storage);
+        let peer_storage: Arc<dyn StorageProvider> = Arc::<SlowUpload>::clone(&storage);
+        let peer = Arc::new(
+            Supertable::open(default_supertable_options().with_storage(peer_storage))
+                .expect("open"),
+        );
+        let committed = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&committed);
+        *storage.during.lock().expect("during") = Some(Box::new(move || {
+            // The sync API runs its own runtime, so the peer commits on a thread of its own.
+            thread::spawn(move || commit_titles(&peer, &["peer"]))
+                .join()
+                .expect("peer commit");
+            done.store(true, Ordering::SeqCst);
+        }));
+
+        let err = attempt(&st).expect_err("the attempt loses to the peer");
+        assert!(
+            committed.load(Ordering::SeqCst),
+            "the peer committed mid-upload"
+        );
+        assert!(
+            matches!(err, SupertableCommitError::WriteContentionExhausted),
+            "{err:?}"
+        );
+        assert_eq!(
+            *storage.writes_after.lock().expect("writes"),
+            Vec::<String>::new(),
+            "nothing written after the peer's commit"
+        );
+    }
+
+    /// A short upload, one document's, reads the pointer once.
+    #[test]
+    fn a_short_upload_reads_the_pointer_once() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = SlowUpload::new(&dir, false);
+        let st = table(&storage);
+        let before = storage.pointer_reads.load(Ordering::SeqCst);
+        attempt(&st).expect("the attempt publishes");
+        assert_eq!(storage.pointer_reads.load(Ordering::SeqCst) - before, 1);
+    }
+
+    /// A slow pointer read beside a short upload reads the pointer once: the
+    /// threshold times the upload alone, not the reads that run beside it.
+    #[test]
+    fn a_slow_read_beside_a_short_upload_reads_the_pointer_once() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = SlowUpload::new(&dir, false);
+        let st = table(&storage);
+        let before = storage.pointer_reads.load(Ordering::SeqCst);
+        storage.slow_pointer.store(true, Ordering::SeqCst);
+        attempt(&st).expect("the attempt publishes");
+        assert_eq!(storage.pointer_reads.load(Ordering::SeqCst) - before, 1);
     }
 }

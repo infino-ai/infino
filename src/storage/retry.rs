@@ -19,14 +19,15 @@ use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream::BoxStream};
 use object_store::{
     Attribute, Attributes, BackoffConfig, Error as ObjError, GetOptions, GetResult,
-    ObjectMeta as StoreMeta, PutMode, PutOptions, RetryConfig,
+    ObjectMeta as StoreMeta, ObjectStore, PutMode, PutOptions, PutPayload, RetryConfig,
+    path::Path as ObjPath,
 };
 use tokio::{sync::Semaphore, time};
 use tracing::warn;
 use uuid::Uuid;
 
 use super::StorageError;
-use crate::{runtime_metrics::io::UsageMeter, utils::trace::record};
+use crate::{runtime_metrics::io::UsageMeter, storage::ContentPut, utils::trace::record};
 
 /// The user-metadata key a create-only PUT stamps with its [`CreateId`]
 /// (`x-amz-meta-`, `x-goog-meta-` or `x-ms-meta-` on the wire). Lowercase
@@ -350,6 +351,89 @@ where
     }
 }
 
+/// Run a create-only PUT of content-addressed bytes through the app-level
+/// transient budget: [`ContentPut::Created`] when this call's PUT stored
+/// the object, [`ContentPut::Held`] when the store refused it as held.
+///
+/// The key is derived from the bytes, so an object already under it holds
+/// the same bytes whoever wrote it. A `PreconditionFailed` is therefore
+/// success and needs no HEAD to tell this call's write from a peer's (as
+/// [`create_with_reissue`] must for a minted key), and a re-issue is safe
+/// for the same reason. A transient failure is still settled by a bounded
+/// HEAD before it is re-issued, for the store that refuses a create against
+/// a held key by closing the connection: there the key being held is the
+/// answer, as [`ContentPut::Held`]. That also covers this call's own PUT
+/// landing with its answer lost: without a create id the two look the same,
+/// so such a PUT goes unmetered rather than every refused one metered.
+///
+/// `create` performs one create-only PUT, `exists` one HEAD answering
+/// whether the key is held. Both are already translated to `StorageError`.
+async fn create_content<C, CFut, H, HFut>(
+    mut create: C,
+    mut exists: H,
+) -> Result<ContentPut, StorageError>
+where
+    C: FnMut() -> CFut,
+    CFut: Future<Output = Result<(), StorageError>>,
+    H: FnMut() -> HFut,
+    HFut: Future<Output = Result<(), StorageError>>,
+{
+    let mut attempt = 0u32;
+    loop {
+        match create().await {
+            Ok(()) => return Ok(ContentPut::Created),
+            Err(StorageError::PreconditionFailed { .. }) => return Ok(ContentPut::Held),
+            Err(e) if is_retryable(&e) && attempt < MAX_TRANSIENT_RETRIES => {
+                if let Ok(Ok(())) = time::timeout(SETTLE_HEAD_TIMEOUT, exists()).await {
+                    return Ok(ContentPut::Held);
+                }
+                warn!(attempt, error = %e, "transient object-store error; re-issuing");
+                time::sleep(backoff(attempt)).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// [`create_content`] on `store` with a create-only PUT and a HEAD, metered
+/// on `meter`: the content-addressed write every object-store provider
+/// shares. `translate` maps the store's errors as the provider does.
+pub(crate) async fn put_content(
+    store: &dyn ObjectStore,
+    path: &ObjPath,
+    bytes: Bytes,
+    meter: &UsageMeter,
+    translate: impl Fn(ObjError) -> StorageError,
+) -> Result<ContentPut, StorageError> {
+    let n = bytes.len() as u64;
+    let put = create_content(
+        || {
+            let bytes = bytes.clone();
+            async {
+                store
+                    .put_opts(path, PutPayload::from_bytes(bytes), PutMode::Create.into())
+                    .await
+                    .map(drop)
+                    .map_err(&translate)
+            }
+        },
+        || async {
+            store
+                .get_opts(path, head_options())
+                .await
+                .map_err(&translate)?;
+            meter.record_head();
+            Ok(())
+        },
+    )
+    .await?;
+    if put == ContentPut::Created {
+        meter.record_put(n);
+    }
+    Ok(put)
+}
+
 /// Run a DELETE through the app-level transient budget.
 ///
 /// A delete is idempotent: a re-issue of one that landed meets no object,
@@ -417,6 +501,14 @@ const BODY_IDLE: Duration = Duration::from_secs(5);
 /// them: the read fails instead, not after one such window per re-issue. A read that keeps hearing
 /// from the store keeps its budget.
 const REISSUE_WITHIN: Duration = Duration::from_secs(60);
+
+/// How long a read whose body keeps stalling (headers come, then no frame for [`BODY_IDLE`]) may
+/// go without keeping a byte it lacked before it fails: the window [`RETRY_TIMEOUT`] gives a
+/// request `object_store` retries itself. Past [`MAX_TRANSIENT_RETRIES`] stalls in a row a read is
+/// asked for again only within it. The count alone ended such a read after about 45 s, so a host
+/// whose reads all stall for a minute failed every read in flight, and a maintenance job lost the
+/// hours of work before it to one of them.
+const STALL_WITHIN: Duration = RETRY_TIMEOUT;
 
 /// Most second requests for reads' headers out at once across the process. Each holds its permit
 /// until it or its read's first request answers. One as stuck as its first holds it until
@@ -551,31 +643,38 @@ impl<'a> Response<'a> {
 }
 
 /// When a read that stopped short may be asked for again: at most [`MAX_TRANSIENT_RETRIES`] times
-/// in a row without the read keeping bytes it lacked, and only within [`REISSUE_WITHIN`] of the
+/// in a row without the read keeping bytes it lacked, or, for a body that stalled, more often
+/// within [`STALL_WITHIN`] of the last bytes it kept; and only within [`REISSUE_WITHIN`] of the
 /// last time it heard from the store. A range read keeps the bytes each request brings, so a big
 /// one on a link that stalls now and then is bounded by its bytes, not by the count; a whole read
 /// starts over on every request and keeps none, so its count never starts again.
 struct Reissue {
     since: time::Instant,
     attempt: u32,
+    /// When the read last kept bytes it lacked, or started.
+    kept: time::Instant,
 }
 
 impl Reissue {
     fn new() -> Self {
+        let now = time::Instant::now();
         Self {
-            since: time::Instant::now(),
+            since: now,
             attempt: 0,
+            kept: now,
         }
     }
 
     /// Which re-issue comes next (from 0) and the backoff to sleep before it, or `None` once the
-    /// read may not be asked for again.
-    fn next(&mut self) -> Option<(u32, Duration)> {
-        if self.attempt >= MAX_TRANSIENT_RETRIES || self.since.elapsed() >= REISSUE_WITHIN {
+    /// read may not be asked for again. `stalled` says the last response's body stalled.
+    fn next(&mut self, stalled: bool) -> Option<(u32, Duration)> {
+        let counted_out = self.attempt >= MAX_TRANSIENT_RETRIES
+            && !(stalled && self.kept.elapsed() < STALL_WITHIN);
+        if counted_out || self.since.elapsed() >= REISSUE_WITHIN {
             return None;
         }
         let attempt = self.attempt;
-        self.attempt += 1;
+        self.attempt = self.attempt.saturating_add(1);
         Some((attempt, backoff(attempt)))
     }
 
@@ -584,9 +683,10 @@ impl Reissue {
         self.since = time::Instant::now();
     }
 
-    /// The read kept bytes it lacked: the count starts again.
+    /// The read kept bytes it lacked: the count and the stall window start again.
     fn advanced(&mut self) {
         self.attempt = 0;
+        self.kept = time::Instant::now();
     }
 }
 
@@ -804,7 +904,7 @@ async fn again(
         Stop::Failed(e) if !is_retryable(&e) => return Err(e),
         stop => stop,
     };
-    let Some((attempt, wait)) = reissue.next() else {
+    let Some((attempt, wait)) = reissue.next(matches!(stop, Stop::Idle)) else {
         return Err(match stop {
             Stop::Failed(e) => e,
             Stop::Idle => transient(uri, format!("no response bytes for {BODY_IDLE:?}")),
@@ -1677,6 +1777,13 @@ mod tests {
     /// Virtual time a test read may take before it is taken for looping: far past any read here.
     const TEST_READ_BOUND: Duration = Duration::from_secs(3600);
 
+    /// What one read of a body that never sends a frame costs: the GETs it makes and the virtual
+    /// time it takes before the read fails. Each GET is answered with headers, then stalls for
+    /// `BODY_IDLE`; the read asks again, past `MAX_TRANSIENT_RETRIES`, until `STALL_WITHIN` passes
+    /// without a byte. A change to either number is a change in a stalled read's cost.
+    const DEAD_BODY_GETS: usize = 47;
+    const DEAD_BODY_TIME: Duration = Duration::from_millis(302_150);
+
     type Body = BoxStream<'static, Result<Bytes, StorageError>>;
 
     /// `OBJECT`'s bytes in `range`.
@@ -2121,11 +2228,14 @@ mod tests {
         );
     }
 
-    /// A body stalled on every request ends the read with a transient error that names the stall.
+    /// A body stalled on every request ends the read with a transient error that names the stall,
+    /// once `STALL_WITHIN` has passed without a byte: past the count, not at it. One such read
+    /// costs [`DEAD_BODY_GETS`] GETs over [`DEAD_BODY_TIME`].
     #[tokio::test(start_paused = true)]
     async fn a_stall_on_every_request_ends_in_a_transient_error() {
         let hedges = UsageMeter::new();
         let opens = Opens::new();
+        let started = time::Instant::now();
         let r = read(0..3, &hedges, |range| {
             opens.note(&range);
             async move { Ok(response(range, stalling(vec![]))) }
@@ -2134,7 +2244,43 @@ mod tests {
         let e = r.expect_err("stalled every time");
         assert!(matches!(e, StorageError::TransientExhausted { .. }));
         assert!(e.to_string().contains("no response bytes"), "{e}");
-        assert_eq!(opens.count(), 1 + MAX_TRANSIENT_RETRIES as usize);
+        assert!(
+            opens.count() > 1 + MAX_TRANSIENT_RETRIES as usize,
+            "{}",
+            opens.count()
+        );
+        assert_eq!(opens.count(), DEAD_BODY_GETS);
+        assert!(started.elapsed() >= STALL_WITHIN, "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < STALL_WITHIN + BODY_IDLE + backoff(MAX_TRANSIENT_RETRIES),
+            "it stops at the first stall past the window: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(started.elapsed(), DEAD_BODY_TIME);
+    }
+
+    /// A read whose body stalls more times in a row than the count, while the store keeps
+    /// answering, is still asked for again within `STALL_WITHIN`, and gathers its bytes once the
+    /// body moves: a minute of stalls does not end it.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_outlasts_a_burst_of_stalls_past_the_count() {
+        let hedges = UsageMeter::new();
+        let opens = Opens::new();
+        let stalls = 2 * MAX_TRANSIENT_RETRIES as usize;
+        let r = read(0..5, &hedges, |range| {
+            let stalled = opens.note(&range) < stalls;
+            async move {
+                Ok(if stalled {
+                    response(range, stalling(vec![]))
+                } else {
+                    whole(range)
+                })
+            }
+        })
+        .await
+        .expect("the body moves again");
+        assert_eq!(&r[..], b"abcde");
+        assert_eq!(opens.count(), stalls + 1);
     }
 
     /// Headers that have not arrived after `STUCK_AFTER` get a second request, which answers.
@@ -3003,5 +3149,95 @@ mod tests {
         many.push(served(&(2..5)));
         assert!(many.rest.capacity() >= 5);
         assert_eq!(&many.into_bytes()[..], b"abcde");
+    }
+
+    /// Create [`BYTES`] at `path` as a content-addressed write, counting the
+    /// creates and HEADs; with `drops_on_held_key` the store refuses a create
+    /// against a held key by dropping the connection.
+    async fn create_content_at(
+        store: &InMemory,
+        path: &ObjPath,
+        drops_on_held_key: bool,
+        puts: &Cell<u32>,
+        heads: &Cell<u32>,
+    ) -> Result<ContentPut, StorageError> {
+        create_content(
+            || {
+                puts.set(puts.get() + 1);
+                async move {
+                    if drops_on_held_key && store.head(path).await.is_ok() {
+                        return Err(transient());
+                    }
+                    store
+                        .put_opts(path, PutPayload::from_static(BYTES), PutMode::Create.into())
+                        .await
+                        .map(drop)
+                        .map_err(translate)
+                }
+            },
+            || {
+                heads.set(heads.get() + 1);
+                async move { store.head(path).await.map(drop).map_err(translate) }
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_content_addressed_create_takes_a_held_key_without_a_head() {
+        let store = InMemory::new();
+        let path = ObjPath::from(CREATE_URI);
+        let (puts, heads) = (Cell::new(0), Cell::new(0));
+        let created = create_content_at(&store, &path, false, &puts, &heads).await;
+        assert_eq!(created.expect("free key"), ContentPut::Created);
+        let again = create_content_at(&store, &path, false, &puts, &heads).await;
+        assert_eq!(
+            again.expect("held key"),
+            ContentPut::Held,
+            "a held key is success, not a create"
+        );
+        assert_eq!((puts.get(), heads.get()), (2, 0), "one PUT each, no HEAD");
+    }
+
+    /// The providers' shared write meters a PUT only when it created the
+    /// object, and spends no HEAD on a held key.
+    #[tokio::test]
+    async fn a_provider_content_put_meters_only_a_create() {
+        let store = InMemory::new();
+        let path = ObjPath::from(CREATE_URI);
+        let meter = UsageMeter::new();
+        let bytes = Bytes::from_static(BYTES);
+        let first = put_content(&store, &path, bytes.clone(), &meter, translate).await;
+        assert_eq!(first.expect("free key"), ContentPut::Created);
+        let again = put_content(&store, &path, bytes, &meter, translate).await;
+        assert_eq!(again.expect("held key"), ContentPut::Held);
+        let usage = meter.snapshot();
+        assert_eq!(
+            (usage.put_count, usage.put_bytes, usage.head_count),
+            (1, BYTES.len() as u64, 0),
+            "one metered PUT, for the create"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_content_addressed_create_dropped_on_a_held_key_is_settled_by_one_head() {
+        let store = InMemory::new();
+        let path = ObjPath::from(CREATE_URI);
+        store
+            .put(&path, PutPayload::from_static(BYTES))
+            .await
+            .expect("seed");
+        let (puts, heads) = (Cell::new(0), Cell::new(0));
+        let created = create_content_at(&store, &path, true, &puts, &heads).await;
+        assert_eq!(
+            created.expect("held key"),
+            ContentPut::Held,
+            "the held key answers"
+        );
+        assert_eq!(
+            (puts.get(), heads.get()),
+            (1, 1),
+            "no re-issue once the HEAD answers"
+        );
     }
 }

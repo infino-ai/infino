@@ -533,6 +533,21 @@ impl TableSchema {
         }))
     }
 
+    /// Whether any column is indexed by the `keyword` analyzer. One pass over
+    /// the fields that copies nothing: every statement asks it of each table
+    /// it reads.
+    pub(crate) fn has_keyword_column(&self) -> bool {
+        self.fields.iter().any(|f| {
+            matches!(
+                f.index,
+                Some(ColumnIndex::Fts {
+                    analyzer: Analyzer::Keyword,
+                    ..
+                })
+            )
+        })
+    }
+
     /// The analyzer of the full-text column named `column`, or `None` when
     /// the column carries no full-text index.
     pub(crate) fn fts_analyzer_for(&self, column: &str) -> Option<Analyzer> {
@@ -1398,6 +1413,18 @@ mod tests {
         let json = plain.to_json();
         assert!(json["fields"][0].get("index").is_none());
         assert_eq!(TableSchema::from_json(&json).expect("decode"), plain);
+    }
+
+    /// A table has a `keyword` column only when some column's index uses
+    /// that analyzer: another analyzer or no index has none.
+    #[test]
+    fn has_keyword_column_sees_only_the_keyword_analyzer() {
+        let (user, _, _) = indexed();
+        assert!(!TableSchema::from_user_schema(&user).has_keyword_column());
+        let text = vec![FtsConfig::new("title")];
+        assert!(!TableSchema::from_options(&user, &text, &[]).has_keyword_column());
+        let keyword = vec![FtsConfig::new("title").analyzer(Analyzer::Keyword)];
+        assert!(TableSchema::from_options(&user, &keyword, &[]).has_keyword_column());
     }
 
     /// A filter on a `pattern` index is refused when read, as on `keyword`.

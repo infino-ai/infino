@@ -57,6 +57,7 @@ use crate::{
         },
         reader_cache::disk,
         schema::{FieldId, LegacyNames},
+        writer::put_content_addressed,
     },
 };
 
@@ -262,7 +263,7 @@ async fn write_bytes(
     storage: &dyn StorageProvider,
     bytes: Bytes,
 ) -> Result<(String, ContentHash), SlowVectorStateError> {
-    let reference = crate::supertable::writer::put_content_addressed(storage, storage_path, bytes)
+    let reference = put_content_addressed(storage, storage_path, bytes)
         .await
         .map_err(|error| SlowVectorStateError::Storage(error.to_string()))?;
     Ok((reference.uri, reference.content_hash))
@@ -657,9 +658,8 @@ async fn fetch_section_into(
 }
 
 /// Content-address and PUT the blob for `entries` plus its routing
-/// sibling. Idempotent: URIs are hash-derived, so a raced identical PUT
-/// surfacing [`StorageError::PreconditionFailed`] means the bytes are
-/// already durable. Visibility is decided by the manifest-list ref
+/// sibling. Idempotent: URIs are hash-derived, so a key already held by a
+/// raced identical PUT holds the same bytes. Visibility is decided by the manifest-list ref
 /// stamp, not by these PUTs.
 pub(crate) async fn write_state(
     storage: &dyn StorageProvider,
@@ -1463,8 +1463,8 @@ mod tests {
             .await
             .expect("write");
         let (uri, hash) = (published.uri, published.content_hash);
-        // Re-publishing identical content must succeed (PreconditionFailed
-        // from the hash-derived URI is benign by construction).
+        // Re-publishing identical content must succeed (a held
+        // hash-derived URI is benign by construction).
         let republished = write_state(&storage, None, &entries, None)
             .await
             .expect("rewrite");

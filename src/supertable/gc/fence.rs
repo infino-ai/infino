@@ -337,14 +337,20 @@ async fn first_absent(
 
 #[cfg(test)]
 mod tests {
+    use std::{thread, time::Duration};
+
     use bytes::Bytes;
     use tempfile::tempdir;
+    use tokio::{runtime::Builder, sync::oneshot, time::timeout};
 
     use super::*;
     use crate::{
         storage::LocalFsStorageProvider,
         supertable::{Supertable, gc::term_index_slices},
-        test_helpers::{build_title_batch, default_supertable_options},
+        test_helpers::{
+            build_title_batch, default_supertable_options,
+            fault_storage::{FaultOp, FaultStorage},
+        },
     };
 
     /// Tickets a test takes, at most.
@@ -547,5 +553,167 @@ mod tests {
             matches!(refused, Err(CommitError::SweptObject { .. })),
             "a missing slice the write does not upload is still a lost race"
         );
+    }
+
+    /// A retry derives the same root key a sweep deleted after an earlier attempt lost. The
+    /// publish writes that root itself, so the key it names is not a lost race, and the slices
+    /// the root names are read from its bytes, not from storage where it is gone.
+    #[tokio::test]
+    async fn publish_writing_a_swept_root_again_lands() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
+        let mut writer = st.writer().expect("writer");
+        writer
+            .append(&build_title_batch(&["alpha"]))
+            .expect("append");
+        writer.commit().expect("commit");
+
+        let manifest = st.inner().manifest.load_full();
+        let root = manifest
+            .term_index_ref()
+            .expect("the commit published a term index")
+            .clone();
+        let (bytes, _) = storage.get(&root.uri).await.expect("root is stored");
+        storage.delete(&root.uri).await.expect("delete root");
+
+        let fence = Arc::new(ReclaimFence::default());
+        let ticket = fence.ticket();
+        fence.sweep().await.deleted(keys(&[root.uri.as_str()]));
+
+        let written = [(root.uri.clone(), bytes)];
+        let published = ticket
+            .publish(storage.as_ref(), &manifest, &written, async {
+                Ok::<_, CommitError>("published")
+            })
+            .await;
+        assert_eq!(
+            published.expect("the write puts the root back"),
+            "published"
+        );
+    }
+
+    /// Publishes on one handle share the fence: a publish whose writes are still running, such as
+    /// a large root going up, holds up no other publish, only a sweep.
+    #[tokio::test]
+    async fn a_publish_still_writing_holds_up_no_other_publish() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
+        let manifest = st.inner().manifest.load_full();
+        let fence = Arc::new(ReclaimFence::default());
+        let (slow_ticket, quick_ticket) = (fence.ticket(), fence.ticket());
+        let (quick_done, slow_released) = oneshot::channel::<()>();
+        let slow = slow_ticket.publish(storage.as_ref(), &manifest, &[], async {
+            slow_released.await.expect("the quick publish ends");
+            Ok::<_, CommitError>("slow")
+        });
+        let quick = async {
+            let published = quick_ticket
+                .publish(storage.as_ref(), &manifest, &[], async {
+                    Ok::<_, CommitError>("quick")
+                })
+                .await;
+            quick_done.send(()).expect("the slow publish waits");
+            published
+        };
+        let (slow, quick) = timeout(Duration::from_secs(10), async { tokio::join!(slow, quick) })
+            .await
+            .expect("a publish waited on another publish's writes");
+        assert_eq!(
+            (slow.expect("slow"), quick.expect("quick")),
+            ("slow", "quick")
+        );
+    }
+
+    /// A commit that writes a new root checks the slices it names against the sweeps since its
+    /// ticket from the root it uploads, not from storage, where the root is not yet. A sweep that
+    /// deletes a slice the new root names, after the commit's layer goes up and before it
+    /// publishes, sends the attempt back, and what lands names only stored objects.
+    #[test]
+    fn a_commit_writing_a_new_root_checks_its_slices_against_a_sweep_before_its_publish() {
+        let dir = tempdir().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = faults.clone();
+        let st =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
+        let commit = |title: &str| {
+            let mut writer = st.writer().expect("writer");
+            writer.append(&build_title_batch(&[title])).expect("append");
+            writer.commit()
+        };
+        commit("alpha").expect("first commit");
+        let rt = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let root = st
+            .inner()
+            .manifest
+            .load_full()
+            .term_index_ref()
+            .expect("the commit published a term index")
+            .clone();
+        let carried = rt
+            .block_on(term_index_slices(storage.as_ref(), &root))
+            .expect("slices")
+            .into_iter()
+            .next()
+            .expect("a term-index slice");
+
+        // The next commit's first slice upload runs after its ticket and before its publish: a
+        // sweep then deletes a slice of the first commit's layer, which the new root carries.
+        let fence = Arc::clone(&st.inner().reclaim_fence);
+        let sweep_storage = Arc::clone(&local);
+        let gone = carried.clone();
+        faults.before(
+            FaultOp::PutAtomic,
+            &format!("{TERM_INDEX_STORAGE_PREFIX}slice-"),
+            move || {
+                thread::spawn(move || {
+                    Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("sweep runtime")
+                        .block_on(async {
+                            let sweeping = fence.sweep().await;
+                            sweep_storage.delete(&gone).await.expect("delete slice");
+                            sweeping.deleted(keys(&[gone.as_str()]));
+                        });
+                })
+                .join()
+                .expect("sweep");
+            },
+        );
+        commit("beta").expect("the second commit lands");
+
+        let root = st
+            .inner()
+            .manifest
+            .load_full()
+            .term_index_ref()
+            .expect("a term index")
+            .clone();
+        let root = rt
+            .block_on(term_index::load_root(storage.as_ref(), &root))
+            .expect("the published root is stored");
+        let named: Vec<String> = term_index::object_uris(&root).collect();
+        assert!(
+            named.contains(&carried),
+            "the new root carries the swept slice"
+        );
+        for uri in named {
+            rt.block_on(storage.head(&uri))
+                .unwrap_or_else(|e| panic!("the published root names {uri}, not stored: {e}"));
+        }
     }
 }

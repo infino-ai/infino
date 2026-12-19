@@ -12,11 +12,9 @@ use bytes::Bytes;
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
 
-#[cfg(any(test, feature = "test-helpers"))]
-use super::cursor::TermMeta;
 use super::{
     core::*,
-    cursor::{CursorUse, TermCursor},
+    cursor::{CursorUse, TermCursor, TermMeta},
     filter::AtomExcludeFilter,
     metadata::NormTable,
     options::BoolMode,
@@ -74,6 +72,10 @@ pub(crate) struct TermIndexFact {
     pub(crate) entry: DictEntry,
     /// The term's best documents here, to the depth the caller asked for.
     pub(crate) head: TermHead,
+    /// Where a long-form term of a positional column keeps its positions here: their offset
+    /// within the positions region and their length, as its header records them. `None`
+    /// otherwise.
+    pub(crate) positions: Option<(u64, u32)>,
 }
 
 /// What one term contributes to the term index's tier from this
@@ -573,6 +575,13 @@ impl FtsReader {
             }
             _ => {
                 let docs = or_merge_unranked(cursors);
+                // The ids stand for rows where the blob is in row order: one past the blob's
+                // end is a damaged blob, refused before it names a row the file does not hold.
+                if docs.last().is_some_and(|&doc| doc >= n_docs) {
+                    return Err(FtsError::Read(ReadError::Malformed(
+                        "fts posting names a document past the blob's end".into(),
+                    )));
+                }
                 Ok(RoaringBitmap::from_sorted_iter(docs.iter().copied())
                     .unwrap_or_else(|_| docs.into_iter().collect()))
             }
@@ -867,14 +876,21 @@ impl FtsReader {
             .zip(cursors)
             .map(|(entry, cursor)| {
                 let mut cursor = cursor?;
+                let entry = entry?;
+                let long = matches!(entry, DictEntry::Pfor { short: false, .. });
+                let positions = (long && col_meta.positions)
+                    .then(|| TermMeta::parse_head(&cursor.bytes, 0, true).ok())
+                    .flatten()
+                    .map(|(meta, _)| (meta.positions_offset, meta.positions_length));
                 // A depth of zero is read as one: an empty head would read
                 // as a term no document carries.
                 let (head, bound) = self.head_of(&mut cursor, norms, head_depth.max(1));
                 Some(TermIndexFact {
                     df: cursor.df,
                     bound,
-                    entry: entry?,
+                    entry,
                     head,
+                    positions,
                 })
             })
             .collect())
@@ -988,6 +1004,7 @@ impl FtsReader {
                         bound,
                         entry,
                         head,
+                        positions: None,
                     })
                 }
                 DictEntry::Pfor { .. } => {
@@ -2442,22 +2459,32 @@ mod tests {
     const DAMAGED_CLAIMED_DOCS: u32 = 1_000;
 
     #[tokio::test]
-    async fn a_dense_term_whose_postings_pass_the_blob_is_refused() {
-        // A blob of DAMAGED_DOCS documents, each holding `all`, read as though it held only
-        // DAMAGED_CLAIMED_DOCS, so the term's postings name documents past its end:
-        // - the term, dense enough for the bitset, is refused as malformed;
-        // - it is not ORed into a bitset too short for it.
-        // This test pins the check before the bitset is filled.
-        let docs: Vec<&str> = (0..DAMAGED_DOCS).map(|_| "all").collect();
+    async fn a_term_whose_postings_pass_the_blob_is_refused() {
+        // A blob of DAMAGED_DOCS documents, each holding `all` and the last also `rare`, read as
+        // though it held only DAMAGED_CLAIMED_DOCS, so both terms' postings name documents past
+        // its end:
+        // - `all`, dense enough for the bitset, is refused as malformed, not ORed into a bitset
+        //   too short for it;
+        // - `rare`, listed, is refused as malformed, not returned naming a row the file does not
+        //   hold.
+        // This test pins the check on each way the bitmap is built.
+        let docs: Vec<&str> = (0..DAMAGED_DOCS)
+            .map(|n| match n + 1 == DAMAGED_DOCS {
+                true => "all rare",
+                false => "all",
+            })
+            .collect();
         let (blob, json) = build_standard_blob_with(&docs, None);
         let mut r = FtsReader::open(blob, &json).expect("open");
         r.n_docs = DAMAGED_CLAIMED_DOCS;
-        let refused = r
-            .term_blob_id_bitmap("body", "all", None, &QueryDict::default())
-            .await;
-        assert!(
-            matches!(refused, Err(FtsError::Read(ReadError::Malformed(_)))),
-            "{refused:?}"
-        );
+        for term in ["all", "rare"] {
+            let refused = r
+                .term_blob_id_bitmap("body", term, None, &QueryDict::default())
+                .await;
+            assert!(
+                matches!(refused, Err(FtsError::Read(ReadError::Malformed(_)))),
+                "{term}: {refused:?}"
+            );
+        }
     }
 }
