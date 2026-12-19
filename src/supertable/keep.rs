@@ -152,7 +152,6 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableInner", "hidden_index_open_error", NotACache),
     c("SupertableInner", "last_pointer_check", NotACache),
     c("SupertableInner", "last_pointer_etag", NotACache),
-    c("SupertableInner", "published_pointer", NotACache),
     c("SupertableInner", "superseded", NotACache),
     c(
         "SupertableInner",

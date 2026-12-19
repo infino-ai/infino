@@ -41,10 +41,7 @@
 //! URI predictable before any PUT); a serial implementation
 //! is correctness-equivalent but pessimistic on object stores.
 
-use std::{
-    str::from_utf8,
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::{str::from_utf8, sync::Arc};
 
 use bytes::Bytes;
 use zstd::zstd_safe::get_frame_content_size;
@@ -464,18 +461,6 @@ pub async fn write_pointer(
     pointer: &PointerFile,
     expected_prev_etag: Option<&str>,
 ) -> Result<(), CommitError> {
-    write_pointer_etag(storage, pointer, expected_prev_etag)
-        .await
-        .map(drop)
-}
-
-/// [`write_pointer`], returning the etag the store gave the pointer it
-/// wrote, when it gives one.
-pub(crate) async fn write_pointer_etag(
-    storage: &dyn StorageProvider,
-    pointer: &PointerFile,
-    expected_prev_etag: Option<&str>,
-) -> Result<Option<String>, CommitError> {
     let bytes = Bytes::from(pointer.to_bytes());
     let result = match expected_prev_etag {
         None => storage.put_atomic(POINTER_PATH, bytes).await,
@@ -486,44 +471,9 @@ pub(crate) async fn write_pointer_etag(
         }
     };
     match result {
-        Ok(etag) => Ok(etag),
+        Ok(_) => Ok(()),
         Err(StorageError::PreconditionFailed { .. }) => Err(CommitError::WriteContentionExhausted),
         Err(e) => Err(e.into()),
-    }
-}
-
-/// The pointer a handle's last commit published: the manifest id it names
-/// and the etag the store gave it. A commit whose base is that manifest
-/// conditions its pointer write on that etag without reading the pointer
-/// first. Should another writer have moved the pointer since, the
-/// conditional write is refused as a lost race, which the commit's retry
-/// handles as it handles a race lost after the read.
-#[derive(Debug, Default)]
-pub(crate) struct PublishedPointer(Mutex<Option<(u64, String)>>);
-
-impl PublishedPointer {
-    /// The etag of the pointer this handle published naming `manifest_id`,
-    /// if its last published pointer names that manifest.
-    pub(crate) fn etag_for(&self, manifest_id: u64) -> Option<String> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .filter(|(id, _)| *id == manifest_id)
-            .map(|(_, etag)| etag.clone())
-    }
-
-    /// Keep no etag: a commit that failed leaves the next one to read the
-    /// pointer, which may have been written since under any id.
-    pub(crate) fn forget(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    }
-
-    /// Note the pointer this handle just published naming `manifest_id`;
-    /// a write the store gave no etag for leaves nothing to reuse.
-    pub(crate) fn published(&self, manifest_id: u64, etag: Option<String>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) =
-            etag.map(|etag| (manifest_id, etag));
     }
 }
 
@@ -557,21 +507,6 @@ pub async fn get_current_manifest_etag(
     storage: &Arc<dyn StorageProvider>,
     current: Arc<ManifestSnapshot>,
 ) -> Result<Option<String>, CommitError> {
-    known_or_current_manifest_etag(storage, current, None).await
-}
-
-/// [`get_current_manifest_etag`], answered with no read when `published`
-/// holds the etag of the pointer this handle published naming `current`.
-pub(crate) async fn known_or_current_manifest_etag(
-    storage: &Arc<dyn StorageProvider>,
-    current: Arc<ManifestSnapshot>,
-    published: Option<&PublishedPointer>,
-) -> Result<Option<String>, CommitError> {
-    if let (Some(published), Some(list)) = (published, current.list.as_ref())
-        && let Some(etag) = published.etag_for(list.manifest_id)
-    {
-        return Ok(Some(etag));
-    }
     let Some((pointer_file, meta)) = read_pointer(storage.as_ref())
         .await
         .map_err(|e| CommitError::PointerParse(e.to_string()))?
