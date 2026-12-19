@@ -451,11 +451,15 @@ fn grouped_values(
     provider: &SupertableProvider,
     grouped: &HashSet<String>,
 ) -> Vec<(String, Vec<String>)> {
-    keyword_columns(provider.manifest())
+    let mut keyword: Vec<&String> = grouped
+        .iter()
+        .filter(|column| is_keyword_column(provider.manifest(), column))
+        .collect();
+    keyword.sort_unstable();
+    keyword
         .into_iter()
-        .filter(|column| grouped.contains(column))
         .filter_map(|column| {
-            let counts = provider.exact_value_counts(&column)?;
+            let counts = provider.exact_value_counts(column)?;
             let values = counts
                 .entries()
                 .iter()
@@ -466,7 +470,7 @@ fn grouped_values(
                     _ => None,
                 })
                 .collect::<Vec<String>>();
-            (values.len() <= GROUP_POSTINGS_MAX_VALUES).then_some((column, values))
+            (values.len() <= GROUP_POSTINGS_MAX_VALUES).then_some((column.clone(), values))
         })
         .collect()
 }
