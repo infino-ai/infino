@@ -2759,6 +2759,51 @@ mod tests {
     }
 
     #[test]
+    fn a_slice_of_the_layout_before_positions_reads_as_before() {
+        // A slice in the layout before positions locations, which the previous release writes:
+        // run starts kept, every long-form location the plain kind.
+        //  - its index opens and gives each block its span of runs;
+        //  - every term's run reads by block then run as the whole-slice read's, with no
+        //    positions on any location.
+        // This test pins that indexes the previous release wrote still read.
+        let terms: Vec<String> = (0..RANGED_TEST_TERMS).map(|t| format!("t{t:03}")).collect();
+        let plain: Vec<Posting> = sample_postings()
+            .into_iter()
+            .map(|p| Posting {
+                location: p.location.with_positions(None),
+                ..p
+            })
+            .collect();
+        let entries: Vec<(&str, &str, Vec<Posting>)> = terms
+            .iter()
+            .map(|t| ("body", t.as_str(), plain.clone()))
+            .collect();
+        let mut slice = build_slice(&entries);
+        let version_at = SLICE_MAGIC.len();
+        slice[version_at..version_at + U32_LEN]
+            .copy_from_slice(&RUN_STARTS_SLICE_FORMAT_VERSION.to_le_bytes());
+        let header = SliceHeader::decode(&slice).expect("header");
+        assert_eq!(header.version, RUN_STARTS_SLICE_FORMAT_VERSION);
+        let whole = Slice::open(&slice).expect("whole");
+        let index = ranged_index(&slice);
+        assert!((0..index.n_blocks).all(|b| index.block_runs(b).is_some()));
+        for t in &terms {
+            let key = make_key("body", t);
+            let (b, block) = index.block_for(&key).expect("a block");
+            let run = index
+                .block(b, at(&slice, block))
+                .expect("block")
+                .run_range(&key)
+                .expect("entry")
+                .expect("present");
+            let got = index.decode_run(at(&slice, run)).expect("run").postings;
+            let want = whole.run(&key).expect("whole run").expect("present");
+            assert_eq!(got, want.postings);
+            assert_eq!(got, plain);
+        }
+    }
+
+    #[test]
     fn a_slice_refuses_corrupt_run_starts() {
         // One byte flipped in a slice's run starts.
         //  - its index is refused, never read with spans that are wrong.

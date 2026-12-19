@@ -2459,22 +2459,32 @@ mod tests {
     const DAMAGED_CLAIMED_DOCS: u32 = 1_000;
 
     #[tokio::test]
-    async fn a_dense_term_whose_postings_pass_the_blob_is_refused() {
-        // A blob of DAMAGED_DOCS documents, each holding `all`, read as though it held only
-        // DAMAGED_CLAIMED_DOCS, so the term's postings name documents past its end:
-        // - the term, dense enough for the bitset, is refused as malformed;
-        // - it is not ORed into a bitset too short for it.
-        // This test pins the check before the bitset is filled.
-        let docs: Vec<&str> = (0..DAMAGED_DOCS).map(|_| "all").collect();
+    async fn a_term_whose_postings_pass_the_blob_is_refused() {
+        // A blob of DAMAGED_DOCS documents, each holding `all` and the last also `rare`, read as
+        // though it held only DAMAGED_CLAIMED_DOCS, so both terms' postings name documents past
+        // its end:
+        // - `all`, dense enough for the bitset, is refused as malformed, not ORed into a bitset
+        //   too short for it;
+        // - `rare`, listed, is refused as malformed, not returned naming a row the file does not
+        //   hold.
+        // This test pins the check on each way the bitmap is built.
+        let docs: Vec<&str> = (0..DAMAGED_DOCS)
+            .map(|n| match n + 1 == DAMAGED_DOCS {
+                true => "all rare",
+                false => "all",
+            })
+            .collect();
         let (blob, json) = build_standard_blob_with(&docs, None);
         let mut r = FtsReader::open(blob, &json).expect("open");
         r.n_docs = DAMAGED_CLAIMED_DOCS;
-        let refused = r
-            .term_blob_id_bitmap("body", "all", None, &QueryDict::default())
-            .await;
-        assert!(
-            matches!(refused, Err(FtsError::Read(ReadError::Malformed(_)))),
-            "{refused:?}"
-        );
+        for term in ["all", "rare"] {
+            let refused = r
+                .term_blob_id_bitmap("body", term, None, &QueryDict::default())
+                .await;
+            assert!(
+                matches!(refused, Err(FtsError::Read(ReadError::Malformed(_)))),
+                "{term}: {refused:?}"
+            );
+        }
     }
 }

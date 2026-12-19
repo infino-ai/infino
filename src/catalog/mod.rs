@@ -3089,6 +3089,7 @@ mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet, HashSet},
         fs,
+        ops::Range,
         path::{Path, PathBuf},
         slice,
         sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc},
@@ -7180,6 +7181,9 @@ mod tests {
     /// appended file: the `WHERE`'s postings with the search's postings and length array beside
     /// them, then the hits' rows. The search's reads after the `WHERE`'s are a third.
     const RANKED_SCOPED_MOST_ROUNDS: usize = 2;
+    /// Rows of the file the scoped read-ahead test appends, every one in the scope and holding
+    /// none of the search's terms.
+    const SCOPED_SPARE_ROWS: usize = 50_000;
 
     /// A table `logs_ranked` in a fresh directory of RANKED_ROUNDS_ROWS rows, `body` full-text
     /// with `error` on every third row and a distinct word on each, and `svc` a plain column:
@@ -7429,6 +7433,106 @@ mod tests {
             (1..=RANKED_SCOPED_MOST_ROUNDS).contains(&rounds),
             "the file's reads took {rounds} rounds"
         );
+    }
+
+    /// A ranked search under a `WHERE` reads ahead nothing of a file holding none of its terms,
+    /// which the search never opens.
+    #[test]
+    fn a_scoped_ranked_search_reads_nothing_ahead_of_a_file_without_its_terms() {
+        // The scoped search's table, `svc` keyword-indexed, with a second appended file of
+        // SCOPED_SPARE_ROWS `svc3` rows whose bodies hold neither `error` nor `s3`, searched
+        // cold for each where `svc = 'svc3'`:
+        //  - the rows equal a warm connection's, each holding the term and `svc3`;
+        //  - the second file's reads come to fewer bytes than it has rows: its length array,
+        //    a byte a row, is not read.
+        // This test pins the read ahead of a search's scope to the files the search opens.
+        let dir = ranked_rounds_table_indexed(
+            false,
+            IndexSpec::new()
+                .fts("body")
+                .fts(FtsField::new("svc").analyzer("keyword")),
+        );
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let table = conn.open_table("logs_ranked").expect("open");
+        let schema = table.schema();
+        let spare = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(LargeStringArray::from(vec!["svc3"; SCOPED_SPARE_ROWS])),
+                Arc::new(LargeStringArray::from(
+                    (0..SCOPED_SPARE_ROWS)
+                        .map(|r| format!("quiet q{r}"))
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        table.append(&spare, None).expect("append");
+        let spare_name = table
+            .local_handle()
+            .reader()
+            .expect("reader")
+            .manifest()
+            .superfiles
+            .iter()
+            .max_by_key(|entry| entry.id_min)
+            .expect("a file")
+            .uri
+            .storage_path();
+        let spare_file = spare_name
+            .rsplit('/')
+            .next()
+            .expect("a file name")
+            .to_owned();
+        let rows = |batches: &[RecordBatch]| -> Vec<(i128, String)> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let ids = batch.column(0).as_primitive::<Decimal128Type>();
+                    let body = batch.column(1).as_string::<i64>();
+                    (0..batch.num_rows())
+                        .map(|i| (ids.value(i), body.value(i).to_owned()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        for term in ["error", "s3"] {
+            let sql = format!(
+                "SELECT _id, body FROM bm25_search('logs_ranked', 'body', '{term}', \
+                 {RANKED_ROUNDS_HITS}) WHERE svc = 'svc3' ORDER BY _id"
+            );
+            let stores = Arc::new(SlowStores::default());
+            let wrapping = Arc::clone(&stores);
+            let cold = connect_with(
+                dir.path().to_str().expect("utf8 path"),
+                ConnectOptions::new().with_storage_wrapper(move |inner| wrapping.wrap(inner)),
+            )
+            .expect("connect");
+            cold.open_table("logs_ranked").expect("open");
+            let marks = store_marks(&stores);
+            let got = rows(&cold.query_sql(&sql).expect("sql"));
+            let reads: Vec<(String, Option<Range<u64>>)> = marks
+                .iter()
+                .flat_map(|(store, mark)| store.reads_of_since(&spare_file, *mark))
+                .collect();
+            let spare_bytes: u64 = reads
+                .iter()
+                .map(|(_, range)| range.as_ref().map_or(u64::MAX, |r| r.end - r.start))
+                .fold(0, u64::saturating_add);
+            let expected = rows(&conn.query_sql(&sql).expect("sql"));
+            assert!(!expected.is_empty(), "{term}");
+            assert!(
+                expected
+                    .iter()
+                    .all(|(_, body)| body.split(' ').any(|w| w == term)),
+                "{term}: {expected:?}"
+            );
+            assert_eq!(got, expected, "{term}");
+            assert!(
+                spare_bytes < SCOPED_SPARE_ROWS as u64,
+                "{term}: the second file read {spare_bytes} bytes: {reads:?}"
+            );
+        }
     }
 
     /// A grouped count under a `keyword` equality looks up its own terms, and the values it
