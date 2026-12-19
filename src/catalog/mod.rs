@@ -10150,10 +10150,11 @@ mod tests {
 
     /// Whether `EXPLAIN` output plans a scan of any table.
     fn scans(explained: &[RecordBatch]) -> bool {
-        pretty_format_batches(explained)
-            .expect("format plan")
-            .to_string()
-            .contains("TableScan")
+        crate::supertable::query::covered_agg::reads_a_table(
+            &pretty_format_batches(explained)
+                .expect("format plan")
+                .to_string(),
+        )
     }
 
     /// `GROUP BY col, COUNT(*)` and a single-column filtered `COUNT(*)` are answered from the
@@ -10188,6 +10189,20 @@ mod tests {
                 "answered from manifest stats, no scan: {sql}"
             );
         }
+        // The groups are one batch the plan scans, not a `VALUES` list of
+        // literals, which every optimizer pass would rewrite.
+        let plan = pretty_format_batches(
+            &conn
+                .query_sql(&format!("EXPLAIN {grouped}"))
+                .expect("explain"),
+        )
+        .expect("format plan")
+        .to_string();
+        assert!(
+            plan.contains(crate::supertable::query::covered_agg::STATISTICS_GROUPS_TABLE)
+                && !plan.contains("Values:"),
+            "{plan}"
+        );
     }
 
     /// `count(col)` over files that leave the column out, because none of their rows set it,

@@ -233,7 +233,7 @@ use crate::{
             TableSchema,
             change::{MergeContext, SchemaPatch, merge},
             error::SchemaError,
-            resolve::{resolve_batch, try_conform, union_schema},
+            resolve::{positions_by_name, resolve_batch, try_conform, union_schema},
         },
         slow_vector_state::{self, CentroidSection, fetch_centroid_section},
         utils::{
@@ -983,6 +983,20 @@ fn piece_bounds(weights: &[u64], n: usize) -> Vec<usize> {
     }
     bounds.push(rows);
     bounds
+}
+
+/// Whether `batch` holds exactly the columns of `table`, in any order.
+/// Asked of every live-fed batch, so the table's names are hashed once
+/// rather than scanned once per column.
+fn same_columns(batch: &Schema, table: &Schema) -> bool {
+    if batch.fields().len() != table.fields().len() {
+        return false;
+    }
+    let held = positions_by_name(table);
+    batch
+        .fields()
+        .iter()
+        .all(|f| held.contains_key(f.name().as_str()))
 }
 
 /// The buffered bytes one superfile of a commit is cut at, from
@@ -3316,16 +3330,10 @@ impl SupertableWriter {
         // tokenize early. A batch of the table's own columns is conformed to
         // the manifest's field metadata like the commit conforms it.
         let scalar_schema = manifest.scalar_schema();
-        let same_columns = batch.schema().fields().len() == scalar_schema.fields().len()
-            && batch
-                .schema()
-                .fields()
-                .iter()
-                .all(|f| scalar_schema.index_of(f.name()).is_ok());
         let eligible = options.vector_columns.is_empty()
             && manifest.vector_configs().is_empty()
             && !manifest.fts_configs().is_empty()
-            && same_columns
+            && same_columns(&batch.schema(), &scalar_schema)
             && self
                 .live
                 .as_ref()

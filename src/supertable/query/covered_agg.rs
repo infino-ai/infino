@@ -82,8 +82,8 @@ use std::{
     time::Instant,
 };
 
-use arrow_array::ArrayRef;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, new_empty_array};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::{
     catalog::TableProvider,
     common::{
@@ -291,21 +291,19 @@ pub(crate) async fn prepare_aggregate_inputs(
     read_value_frequencies(plan).await?;
     let mut sources: Vec<Arc<dyn TableSource>> = Vec::new();
     let mut aggregated: Vec<Arc<dyn TableSource>> = Vec::new();
-    // The columns the plan groups by alone, and the `keyword` columns of the
-    // tables it reads: term counts can answer only a grouping of one of
+    // The columns the plan groups by alone, and the tables it reads: term
+    // counts can answer only a grouping of a `keyword` column of one of
     // those, so only such a plan pays for the dry run below.
     let mut grouped: Vec<String> = Vec::new();
-    let mut keywords: Vec<(SupertableProvider, String)> = Vec::new();
+    let mut scanned: Vec<Arc<dyn TableSource>> = Vec::new();
     plan.apply_with_subqueries(|node| {
         if let Some(column) = single_grouped_column(node) {
             grouped.push(column.to_string());
         }
         if let LogicalPlan::TableScan(scan) = node
-            && let Some(provider) = supertable_provider(&scan.source)
+            && supertable_provider(&scan.source).is_some()
         {
-            for column in keyword_columns(provider.manifest()) {
-                keywords.push((provider.share(), column));
-            }
+            scanned.push(Arc::clone(&scan.source));
         }
         if let LogicalPlan::Aggregate(agg) = node
             && let Some(scan) = aggregated_scan(agg)
@@ -321,12 +319,18 @@ pub(crate) async fn prepare_aggregate_inputs(
     })
     .map_err(QueryError::DataFusion)?;
     // The dry run costs about what a small grouping does, so it runs for
-    // term counts only when a grouped `keyword` column would read them.
+    // term counts only when a grouped `keyword` column would read them. Only
+    // the grouped columns are looked up: a wide table holds hundreds of
+    // `keyword` columns, and a plan groups by one at most.
     let mut over_keywords = false;
-    for (provider, column) in &keywords {
-        if grouped.contains(column) && term_counts_wanted(provider, column).await {
-            over_keywords = true;
-            break;
+    'tables: for provider in scanned.iter().filter_map(supertable_provider) {
+        for column in &grouped {
+            if is_keyword_column(provider.manifest(), column)
+                && term_counts_wanted(provider, column).await
+            {
+                over_keywords = true;
+                break 'tables;
+            }
         }
     }
     try_join_all(
@@ -418,7 +422,7 @@ async fn read_value_frequencies(plan: &LogicalPlan) -> Result<(), QueryError> {
             LogicalPlan::TableScan(scan) => {
                 filters.extend(scan.filters.iter().cloned());
                 if let Some(provider) = supertable_provider(&scan.source)
-                    && !keyword_columns(provider.manifest()).is_empty()
+                    && provider.manifest().table_schema().has_keyword_column()
                 {
                     providers.push(provider.share());
                 }
@@ -521,22 +525,9 @@ async fn term_counts_wanted(provider: &SupertableProvider, column: &str) -> bool
 }
 
 /// Whether `column` is indexed by the `keyword` analyzer, which holds each
-/// whole value as one term. Read from the column's analyzer, as
-/// [`keyword_columns`] reads every column's.
+/// whole value as one term. Read from the column's analyzer, found by name.
 pub(crate) fn is_keyword_column(manifest: &ManifestSnapshot, column: &str) -> bool {
     manifest.table_schema().fts_analyzer_for(column) == Some(Analyzer::Keyword)
-}
-
-/// The `keyword` columns of `manifest`'s table, read from each column's
-/// analyzer in one pass: this runs on every statement, and looking each
-/// column up by name costs time in the square of a wide table's columns.
-fn keyword_columns(manifest: &ManifestSnapshot) -> Vec<String> {
-    manifest
-        .fts_configs()
-        .into_iter()
-        .filter(|config| config.analyzer == Analyzer::Keyword)
-        .map(|config| config.column)
-        .collect()
 }
 
 /// The one column `node` groups by, as the statement is written, before
@@ -1881,12 +1872,26 @@ fn rewrite_grouped_count_from_value_counts(
         }
         // Named and qualified exactly as the aggregate's output, which may be
         // the plan's root: the schema a rule leaves must be the one it found.
-        let columns = (1..=aggregate.schema.fields().len())
-            .map(|index| col(format!("column{index}")))
-            .collect();
+        let schema = Arc::new(Schema::new(vec![
+            aggregate
+                .schema
+                .field(0)
+                .as_ref()
+                .clone()
+                .with_name(GROUP_VALUE),
+            aggregate
+                .schema
+                .field(1)
+                .as_ref()
+                .clone()
+                .with_name(GROUP_COUNT),
+        ]));
         return Ok(Some(
-            LogicalPlanBuilder::values_with_schema(rows, &aggregate.schema)?
-                .project(as_output(&aggregate.schema, columns))?
+            LogicalPlanBuilder::from(groups_plan(rows, schema)?)
+                .project(as_output(
+                    &aggregate.schema,
+                    vec![col(GROUP_VALUE), col(GROUP_COUNT)],
+                ))?
                 .build()?,
         ));
     }
@@ -2268,30 +2273,69 @@ pub(super) fn grouping_from_terms(
     Ok(Some(plan))
 }
 
-/// One row of `(value, count)` per value of `counts`, cast to the grouping
-/// column's `group_type`, and one for the null group when `nulls` rows are
-/// null; why not, when one does not fit.
+/// One `(value, count)` per value of `counts`, cast to the grouping column's
+/// `group_type`, and one for the null group when `nulls` rows are null; why
+/// not, when one does not fit.
 fn group_rows(
     counts: &Counts,
     nulls: u64,
     group_type: &DataType,
-) -> Result<Vec<Vec<Expr>>, &'static str> {
+) -> Result<Vec<(ScalarValue, i64)>, &'static str> {
     let mut rows = Vec::with_capacity(counts.len() + 1);
     for (value, count) in counts.iter() {
         let count = i64::try_from(count).map_err(|_| "a count overflows")?;
         let value = value
             .cast_to(group_type)
             .map_err(|_| "a value does not cast to the column's type")?;
-        rows.push(vec![lit(value), lit(count)]);
+        rows.push((value, count));
     }
     if nulls > 0 {
         let (Ok(nulls), Ok(null)) = (i64::try_from(nulls), ScalarValue::try_from(group_type))
         else {
             return Err("the null group does not fit");
         };
-        rows.push(vec![lit(null), lit(nulls)]);
+        rows.push((null, nulls));
     }
     Ok(rows)
+}
+
+/// A scan of `rows`, the groups answered from statistics, as one batch of
+/// `schema`: the group's value, then its count. A batch in a memory table,
+/// not a `VALUES` list of literals: the optimizer rewrites every expression
+/// of a plan on each of its passes, so a column of a thousand values as
+/// literals cost several milliseconds a statement, more than scanning a
+/// small table's rows.
+fn groups_plan(rows: Vec<(ScalarValue, i64)>, schema: SchemaRef) -> DfResult<LogicalPlan> {
+    let (values, counts): (Vec<ScalarValue>, Vec<i64>) = rows.into_iter().unzip();
+    let values = if values.is_empty() {
+        new_empty_array(schema.field(0).data_type())
+    } else {
+        ScalarValue::iter_to_array(values)?
+    };
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![values, Arc::new(Int64Array::from(counts)) as ArrayRef],
+    )?;
+    let table = MemTable::try_new(schema, vec![vec![batch]])?;
+    LogicalPlanBuilder::scan(
+        STATISTICS_GROUPS_TABLE,
+        provider_as_source(Arc::new(table) as Arc<dyn TableProvider>),
+        None,
+    )?
+    .build()
+}
+
+/// The relation [`groups_plan`] scans.
+pub(crate) const STATISTICS_GROUPS_TABLE: &str = "__statistics_groups";
+
+/// Whether an `EXPLAIN`'s text reads a table: a `TableScan` of any relation
+/// but the groups answered from statistics ([`groups_plan`]), which hold no
+/// row of the table.
+#[cfg(test)]
+pub(crate) fn reads_a_table(explained: &str) -> bool {
+    explained
+        .lines()
+        .any(|line| line.contains("TableScan") && !line.contains(STATISTICS_GROUPS_TABLE))
 }
 
 /// The grouped count over the `restricted` scan of `scan`'s superfiles,
@@ -2303,7 +2347,7 @@ fn union_with_scanned_groups(
     restricted: SupertableProvider,
     group_column: &Column,
     nulls_filtered: bool,
-    rows: Vec<Vec<Expr>>,
+    rows: Vec<(ScalarValue, i64)>,
 ) -> DfResult<LogicalPlan> {
     let mut scanned = LogicalPlanBuilder::scan(
         scan.table_name.clone(),
@@ -2324,18 +2368,16 @@ fn union_with_scanned_groups(
     let groups = if rows.is_empty() {
         LogicalPlanBuilder::from(scanned)
     } else {
-        let schema = Arc::new(DFSchema::from_unqualified_fields(
+        let schema = Arc::new(Schema::new(
             scanned
                 .schema()
                 .fields()
                 .iter()
                 .map(|field| field.as_ref().clone())
-                .collect::<Vec<_>>()
-                .into(),
-            HashMap::new(),
-        )?);
+                .collect::<Vec<_>>(),
+        ));
         // A union is named by its first input.
-        let answered = LogicalPlanBuilder::values_with_schema(rows, &schema)?.build()?;
+        let answered = groups_plan(rows, schema)?;
         LogicalPlanBuilder::from(scanned).union(answered)?
     };
     // A group's sum is never null: a group has at least one row. The

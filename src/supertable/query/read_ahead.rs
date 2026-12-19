@@ -340,7 +340,7 @@ impl ScanReadAhead {
     /// off when the reads go out of order.
     fn pruning(&self, meta: &ParquetMetaData) -> Option<(PruningPredicate, SchemaRef)> {
         let (predicate, adapter) = self.predicate.get()?;
-        file_pruning(predicate, adapter, &self.schema, meta)
+        file_pruning(predicate, adapter, &self.schema, &parsed_file_schema(meta)?)
     }
 
     /// Reserve `bytes`, or `None` if that takes the budget past
@@ -1182,20 +1182,29 @@ impl ReadAhead {
     }
 }
 
-/// The Arrow schema of the file `meta` describes, coerced to read against
-/// `table` as DataFusion's opener reads it (a column widened since the file
-/// was written reads as the wider type). `None` if the file schema doesn't
-/// parse; nothing can be pruned then.
+/// The Arrow schema of the file `meta` describes, parsed from its footer.
+/// `None` if it doesn't parse; nothing can be pruned then. A superfile's
+/// reader parses it once at open ([`SuperfileReader::schema`]), and a
+/// caller that holds the reader takes it from there: a wide table's schema
+/// costs more to parse than a small statement does to plan.
+///
+/// [`SuperfileReader::schema`]: crate::superfile::reader::SuperfileReader::schema
+pub(crate) fn parsed_file_schema(meta: &ParquetMetaData) -> Option<SchemaRef> {
+    let file_meta = meta.file_metadata();
+    parquet_to_arrow_schema(file_meta.schema_descr(), file_meta.key_value_metadata())
+        .ok()
+        .map(Arc::new)
+}
+
+/// `file`, a file's own Arrow schema, coerced to read against `table` as
+/// DataFusion's opener reads it (a column widened since the file was
+/// written reads as the wider type).
 ///
 /// A file's schema is fixed, so this is read once per file; the pruning of a
 /// filter that tightens as the statement runs ([`pruning_for`]) is rebuilt
 /// against it.
-pub(crate) fn file_schema(table: &SchemaRef, meta: &ParquetMetaData) -> Option<SchemaRef> {
-    let file_meta = meta.file_metadata();
-    let file_schema = Arc::new(
-        parquet_to_arrow_schema(file_meta.schema_descr(), file_meta.key_value_metadata()).ok()?,
-    );
-    Some(apply_file_schema_type_coercions(table, &file_schema).map_or(file_schema, Arc::new))
+pub(crate) fn file_schema(table: &SchemaRef, file: &SchemaRef) -> SchemaRef {
+    apply_file_schema_type_coercions(table, file).map_or_else(|| Arc::clone(file), Arc::new)
 }
 
 /// The row-group pruning of a scan filtered by `predicate`, written against
@@ -1223,17 +1232,17 @@ pub(crate) fn pruning_for(
     PruningPredicate::try_new(simplified, Arc::clone(schema)).ok()
 }
 
-/// The row-group pruning for the file `meta` describes: its coerced schema
-/// ([`file_schema`]) and the pruning of `predicate` against it
-/// ([`pruning_for`]). `None` if the file schema doesn't parse or the filter
-/// doesn't convert; nothing can be pruned then.
+/// The row-group pruning for a file whose own Arrow schema is `file`: its
+/// coerced schema ([`file_schema`]) and the pruning of `predicate` against it
+/// ([`pruning_for`]). `None` if the filter doesn't convert; nothing can be
+/// pruned then.
 pub(crate) fn file_pruning(
     predicate: &Arc<dyn PhysicalExpr>,
     adapter: &Arc<dyn PhysicalExprAdapterFactory>,
     table: &SchemaRef,
-    meta: &ParquetMetaData,
+    file: &SchemaRef,
 ) -> Option<(PruningPredicate, SchemaRef)> {
-    let schema = file_schema(table, meta)?;
+    let schema = file_schema(table, file);
     let pruning = pruning_for(predicate, adapter, table, &schema)?;
     Some((pruning, schema))
 }
