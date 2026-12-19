@@ -4495,10 +4495,14 @@ impl SupertableWriter {
         for one in &staged {
             batch.absorb(one.batch.landed_copy());
         }
+        // Set when the check refuses: the publish then stops before its
+        // pointer swap, so these appends did not land.
+        let refused = Arc::new(AtomicBool::new(false));
         batch.uploads.push(check_staged_superfiles_exist(
             storage,
             &staged,
             &self.inner.query_runtime(),
+            Arc::clone(&refused),
         ));
         let list_metadata = CommitListMetadata {
             expected_schema_id: Some(current),
@@ -4507,15 +4511,18 @@ impl SupertableWriter {
         };
         let output_stats = self.op_stats.as_ref().map(|_| commit_output_stats(&batch));
         claim.publishing();
-        let published = self.publish_appended(batch, list_metadata).map_err(
-            |error| match error {
+        let published = self.publish_appended(batch, list_metadata).map_err(|error| {
+            if refused.load(Ordering::Acquire) {
+                claim.not_published();
+            }
+            match error {
                 BuildError::SchemaMoved { expected, current } => BuildError::Unsupported(format!(
                     "the table's schema moved from {expected} to {current} while the staged \
                      appends were committed; stage their rows again"
                 )),
                 error => error,
-            },
-        )?;
+            }
+        })?;
         claim.keep();
         if let Some(stats) = self.op_stats.as_ref().filter(|_| published) {
             for one in &staged {
@@ -6518,6 +6525,11 @@ impl<'a> StagedClaim<'a> {
         self.publishing = true;
     }
 
+    /// The publish failed before its pointer swap: the appends did not land.
+    fn not_published(&mut self) {
+        self.publishing = false;
+    }
+
     /// The commit landed: the appends are committed.
     fn keep(mut self) {
         for one in self.held.drain(..) {
@@ -6565,14 +6577,15 @@ fn check_stageable(inner: &SupertableInner) -> Result<&Arc<dyn StorageProvider>,
 /// `gc` sweep's safety gap had its superfiles deleted as orphans, and
 /// published would list superfiles no read can open. The publish waits for
 /// it before the pointer swap, as for any upload, while the commit's other
-/// pieces are built and written beside it. Best effort: the check is not
-/// atomic with the publish, so a sweep that runs between them still deletes
-/// a superfile the commit then lists. Committing well within the safety gap
+/// pieces are built and written beside it; a refusal sets `refused`. Best
+/// effort: the check is not atomic with the publish, so a sweep that runs
+/// between them still deletes a superfile the commit then lists. Committing well within the safety gap
 /// is what keeps them.
 fn check_staged_superfiles_exist(
     storage: &Arc<dyn StorageProvider>,
     staged: &[&StagedAppend],
     runtime: &Runtime,
+    refused: Arc<AtomicBool>,
 ) -> SuperfileUpload {
     let keys: Vec<String> = staged
         .iter()
@@ -6599,6 +6612,7 @@ fn check_staged_superfiles_exist(
         let Some((key, error)) = missing.into_iter().next() else {
             return Ok(());
         };
+        refused.store(true, Ordering::Release);
         Err(match error {
             StorageError::NotFound { .. } => BuildError::Unsupported(format!(
                 "staged superfile {key} is not in this table's storage: the batch waited past a \
