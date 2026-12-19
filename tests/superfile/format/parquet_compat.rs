@@ -30,20 +30,35 @@
 //! truth. If we ever break the Parquet body (e.g. by an off-by-one
 //! in the splice's truncation), this test catches it.
 
-use std::sync::Arc;
+use std::{
+    collections::BTreeSet,
+    fs::{self, File},
+    iter,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use arrow_array::{Array, Decimal128Array, LargeStringArray, RecordBatch};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_array::{
+    Array, ArrayRef, Decimal128Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+    StructArray,
+    builder::{ListBuilder, StringBuilder},
+};
+use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use bytes::Bytes;
 use datafusion::prelude::*;
 use infino::{
+    CompactionSettings, FieldPatch, IndexSpec, OptimizeOptions, SchemaPatch, connect,
     superfile::{
         builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
         vector::distance::normalize,
     },
     test_helpers::{decimal128_ids, default_vector_config},
 };
-use tempfile::NamedTempFile;
+use parquet::{
+    basic::Encoding,
+    file::reader::{FileReader, SerializedFileReader},
+};
+use tempfile::{NamedTempFile, TempDir};
 
 /// Decimal128 precision / scale for the `doc_id` column.
 const ID_DECIMAL_PRECISION: u8 = 38;
@@ -123,7 +138,7 @@ fn build_planted_superfile() -> Bytes {
 /// DataFusion's `register_parquet` takes a path, not bytes.
 fn spill_to_tempfile(bytes: &Bytes) -> NamedTempFile {
     let f = NamedTempFile::with_suffix(".parquet").expect("tempfile");
-    std::fs::write(f.path(), bytes).expect("write tempfile");
+    fs::write(f.path(), bytes).expect("write tempfile");
     f
 }
 
@@ -314,4 +329,292 @@ async fn datafusion_predicate_pushdown_does_not_break_on_inf_kv_metadata() {
         .expect("downcast");
     let collected: Vec<i128> = (0..ids.len()).map(|i| ids.value(i)).collect();
     assert_eq!(collected, (FILTER_LO..=FILTER_HI).collect::<Vec<i128>>());
+}
+
+/// Rows per append of the table fixture: enough for a merge to weigh a dictionary per column.
+const TABLE_ROWS: usize = 2_000;
+/// Distinct values of the `kind` column, which a dictionary encodes smaller than plain.
+const KIND_VALUES: usize = 4;
+
+/// The table's columns: one of few values, one of unique values, one renamed after the first
+/// files, one never set, a struct and a list.
+fn compat_table_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("kind", DataType::LargeUtf8, true),
+        Field::new("token", DataType::LargeUtf8, true),
+        Field::new("points", DataType::Int64, true),
+        Field::new("unused", DataType::LargeUtf8, true),
+        Field::new("pair", DataType::Struct(pair_fields()), true),
+        Field::new("tags", DataType::List(tag_item()), true),
+    ]))
+}
+
+fn pair_fields() -> Fields {
+    Fields::from(vec![
+        Field::new("n", DataType::Int64, true),
+        Field::new("s", DataType::Utf8, true),
+    ])
+}
+
+fn tag_item() -> FieldRef {
+    Arc::new(Field::new("item", DataType::Utf8, true))
+}
+
+/// Rows `first..first + TABLE_ROWS` of `columns`, in the order given: a batch carrying some of the
+/// table's columns, in an order of its own. Row `r` holds `r` in `points`, so every value is
+/// distinct across appends.
+fn compat_batch(columns: &[&str], first: usize) -> RecordBatch {
+    let rows = first..first + TABLE_ROWS;
+    let (fields, arrays): (Vec<Field>, Vec<ArrayRef>) = columns
+        .iter()
+        .map(|&name| -> (Field, ArrayRef) {
+            match name {
+                "kind" => (
+                    Field::new(name, DataType::LargeUtf8, true),
+                    Arc::new(LargeStringArray::from_iter_values(
+                        rows.clone().map(|r| format!("kind-{}", r % KIND_VALUES)),
+                    )),
+                ),
+                "token" => (
+                    Field::new(name, DataType::LargeUtf8, true),
+                    Arc::new(LargeStringArray::from_iter_values(rows.clone().map(|r| {
+                        format!(
+                            "token-{r:08}-{:016x}",
+                            r.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        )
+                    }))),
+                ),
+                "points" | "score" => (
+                    Field::new(name, DataType::Int64, true),
+                    Arc::new(Int64Array::from_iter_values(rows.clone().map(|r| r as i64))),
+                ),
+                "pair" => (
+                    Field::new(name, DataType::Struct(pair_fields()), true),
+                    Arc::new(StructArray::new(
+                        pair_fields(),
+                        vec![
+                            Arc::new(Int64Array::from_iter_values(rows.clone().map(|r| r as i64))),
+                            Arc::new(StringArray::from_iter_values(
+                                rows.clone().map(|r| format!("s{}", r % 9)),
+                            )),
+                        ],
+                        None,
+                    )),
+                ),
+                "tags" => {
+                    let mut tags = ListBuilder::new(StringBuilder::new()).with_field(tag_item());
+                    for r in rows.clone() {
+                        if r.is_multiple_of(2) {
+                            tags.values().append_value(format!("t{}", r % 11));
+                        }
+                        tags.append(r.is_multiple_of(2));
+                    }
+                    (
+                        Field::new(name, DataType::List(tag_item()), true),
+                        Arc::new(tags.finish()),
+                    )
+                }
+                other => panic!("no fixture column {other}"),
+            }
+        })
+        .unzip();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).expect("fixture batch")
+}
+
+/// Every superfile under `dir`.
+fn superfiles_under(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(at) = pending.pop() {
+        for entry in fs::read_dir(&at).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.to_string_lossy().ends_with(".sf.parquet") {
+                found.insert(path);
+            }
+        }
+    }
+    found
+}
+
+/// The superfile `act` writes under `dir`: the one file there afterwards that was not before.
+fn new_superfile(dir: &Path, act: impl FnOnce()) -> PathBuf {
+    let before = superfiles_under(dir);
+    act();
+    let added: Vec<PathBuf> = superfiles_under(dir).difference(&before).cloned().collect();
+    assert_eq!(added.len(), 1, "one new superfile: {added:?}");
+    added.into_iter().next().expect("one")
+}
+
+/// What a plain Parquet reader sees in `path`: its column names, and per name of `columns` the
+/// non-null count (`count(*)` first), read through DataFusion.
+async fn read_counts(path: &Path, columns: &[&str]) -> (Vec<String>, Vec<i64>) {
+    let ctx = SessionContext::new();
+    ctx.register_parquet(
+        "f",
+        path.to_str().expect("utf8 path"),
+        ParquetReadOptions::default(),
+    )
+    .await
+    .expect("a plain Parquet reader registers the file");
+    let names: Vec<String> = ctx
+        .table("f")
+        .await
+        .expect("table")
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    let select: Vec<String> = iter::once("count(*)".to_string())
+        .chain(columns.iter().map(|c| format!("count(\"{c}\")")))
+        .collect();
+    let batches = ctx
+        .sql(&format!("SELECT {} FROM f", select.join(", ")))
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("read every row");
+    let counts = batches[0]
+        .columns()
+        .iter()
+        .map(|c| {
+            c.as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count")
+                .value(0)
+        })
+        .collect();
+    (names, counts)
+}
+
+/// Per column chunk of `path`, its column and whether it has a dictionary page, after checking
+/// that every chunk whose encodings name a dictionary has one and no other does: the chunk
+/// metadata a reader outside the engine trusts to find the dictionary.
+fn dictionary_chunks(path: &Path) -> Vec<(String, bool)> {
+    let file = File::open(path).expect("open");
+    let reader = SerializedFileReader::new(file).expect("a plain Parquet footer");
+    let mut chunks = Vec::new();
+    for rg in reader.metadata().row_groups() {
+        for c in rg.columns() {
+            let has_page = c.dictionary_page_offset().is_some();
+            let names_one = c
+                .encodings()
+                .any(|e| matches!(e, Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY));
+            assert_eq!(
+                has_page,
+                names_one,
+                "{} in {}",
+                c.column_path(),
+                path.display()
+            );
+            chunks.push((c.column_path().string(), has_page));
+        }
+    }
+    chunks
+}
+
+/// Files the table writes, a commit's and a merge's, read as plain Parquet: appends that carry
+/// some of the table's columns in orders of their own, a column renamed between them, one never
+/// set, a struct and a list. Each file holds exactly the values appended, under the names it was
+/// written with, and its chunks' dictionary metadata is consistent; the merged file mixes
+/// dictionary and plain chunks, takes the renamed column's new name and leaves out the column no
+/// row ever set.
+#[test]
+fn files_of_reordered_sparse_appends_and_their_merge_read_as_plain_parquet() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    let table = db
+        .create_table("compat", compat_table_schema(), IndexSpec::new())
+        .expect("create_table");
+    let appends: [&[&str]; 3] = [
+        &["kind", "token", "points", "pair", "tags"],
+        &["tags", "points", "kind"],
+        &["pair", "token"],
+    ];
+    let mut commits: Vec<(PathBuf, &[&str])> = Vec::new();
+    for (k, columns) in appends.into_iter().enumerate() {
+        let path = new_superfile(dir.path(), || {
+            table
+                .append(&compat_batch(columns, k * TABLE_ROWS), None)
+                .expect("append")
+        });
+        commits.push((path, columns));
+    }
+    let doc = db
+        .apply_schema("compat", &SchemaPatch::new(Vec::new()), None)
+        .expect("schema");
+    let points = doc.id_of("points").expect("points");
+    db.apply_schema(
+        "compat",
+        &SchemaPatch::new(vec![FieldPatch::named("score").with_id(points)]),
+        None,
+    )
+    .expect("rename points to score");
+    let renamed: &[&str] = &["score", "kind", "token"];
+    let path = new_superfile(dir.path(), || {
+        table
+            .append(&compat_batch(renamed, 3 * TABLE_ROWS), None)
+            .expect("append after the rename")
+    });
+    commits.push((path, renamed));
+    let merged = new_superfile(dir.path(), || {
+        table
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                target_superfile_size_mb: 1,
+                min_fill_percent: 1,
+                min_superfiles_for_merge: 2,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize merges the four files")
+    });
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    for (path, columns) in &commits {
+        let (names, counts) = runtime.block_on(read_counts(path, columns));
+        for column in *columns {
+            assert!(names.iter().any(|n| n == column), "{column} in {names:?}");
+        }
+        let set: Vec<i64> = columns
+            .iter()
+            .map(|&c| match c {
+                "tags" => (TABLE_ROWS / 2) as i64,
+                _ => TABLE_ROWS as i64,
+            })
+            .collect();
+        assert_eq!(counts[0], TABLE_ROWS as i64, "{columns:?}");
+        assert_eq!(&counts[1..], &set[..], "{columns:?}");
+        dictionary_chunks(path);
+    }
+
+    let all = ["kind", "token", "score", "pair", "tags"];
+    let (names, counts) = runtime.block_on(read_counts(&merged, &all));
+    let rows = TABLE_ROWS as i64;
+    assert_eq!(
+        counts,
+        vec![4 * rows, 3 * rows, 3 * rows, 3 * rows, 2 * rows, rows]
+    );
+    assert!(!names.iter().any(|n| n == "points"), "renamed: {names:?}");
+    assert!(!names.iter().any(|n| n == "unused"), "never set: {names:?}");
+    let chunks = dictionary_chunks(&merged);
+    let has_dictionary = |column: &str| {
+        chunks
+            .iter()
+            .filter(|(path, _)| path == column)
+            .map(|(_, dictionary)| *dictionary)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        has_dictionary("kind").iter().all(|d| *d),
+        "few values: dictionary"
+    );
+    assert!(
+        has_dictionary("token").iter().all(|d| !*d),
+        "unique values: plain"
+    );
 }
