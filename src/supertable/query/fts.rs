@@ -2880,6 +2880,33 @@ impl SupertableReader {
                 // file of the first wave does, would read the whole length array anyway, after
                 // its postings: it reads the array beside them instead.
                 let candidate_cheap = candidate_terms.is_some() && shared.floor().is_finite();
+                // The set the merge read for this superfile, when every
+                // sidecar was readable then; else this unit's own lookup.
+                let tomb = match deny_by_superfile.get(&suid) {
+                    Some(set) => Some(Ok(Arc::clone(set))),
+                    None => tombstones.as_ref().map(|c| c.bitmap_for(suid, now)),
+                };
+                // Any other lone term, of more postings here than the paths above take, reads
+                // the buckets of only the blocks that can reach the floor (see `block_norms`),
+                // once its postings are in. It needs the floor to be the k-th best of every
+                // live row the unit ranks: not under an exact count, a score tolerance, a scope
+                // or check that ranks only some rows, or deletes it cannot count.
+                let deleted = match &tomb {
+                    None => Some(0),
+                    Some(Ok(bitmap)) => Some(bitmap.len()),
+                    Some(Err(_)) => None,
+                };
+                let block_terms = (lone_term
+                    && !few_postings
+                    && !candidate_cheap
+                    && !exact_count
+                    && score_tolerance <= 0.0
+                    && range.is_none()
+                    && allow.is_none()
+                    && check.is_none())
+                .then(|| must_arc.iter().chain(should_arc.iter()).next())
+                .flatten()
+                .zip(deleted);
                 let prewarm = async {
                     if r.parquet_bytes().is_some() {
                         return;
@@ -2887,6 +2914,7 @@ impl SupertableReader {
                     let scoring = async {
                         if !few_postings
                             && !candidate_cheap
+                            && block_terms.is_none()
                             && let Some(fts) = r.fts()
                             && let Err(error) = fts.prewarm_scoring(&column_arc).await
                         {
@@ -2954,6 +2982,30 @@ impl SupertableReader {
                     }
                     _ => None,
                 };
+                let candidates = match (r.fts(), candidates, block_terms, memo.as_deref()) {
+                    (Some(fts), None, Some((term, deleted)), Some(memo))
+                        if r.parquet_bytes().is_none() =>
+                    {
+                        fts.block_norms(
+                            &column_arc,
+                            term,
+                            &global_idf,
+                            &scoring,
+                            k,
+                            deleted,
+                            shared.floor(),
+                            memo,
+                            Some(&reader_pool),
+                        )
+                        .await
+                        .unwrap_or_else(|error| {
+                            debug!(%error, "block norms unreadable; scoring reads the column's");
+                            None
+                        })
+                        .map(Arc::new)
+                    }
+                    (_, candidates, ..) => candidates,
+                };
                 let scoring = ScoringView {
                     norms: candidates.as_ref().map(|norms| CandidateNorms {
                         column: &column_arc,
@@ -2962,12 +3014,6 @@ impl SupertableReader {
                     ..scoring
                 };
                 let (live_floor, allow) = {
-                    // The set the merge read for this superfile, when every
-                    // sidecar was readable then; else this unit's own lookup.
-                    let tomb = match deny_by_superfile.get(&suid) {
-                        Some(set) => Some(Ok(Arc::clone(set))),
-                        None => tombstones.as_ref().map(|c| c.bitmap_for(suid, now)),
-                    };
                     // The atom walks may also read the floor LIVE mid-walk and
                     // publish their own local kth into it — but a kernel heap
                     // is pre-tombstone-filter, so only a superfile with no

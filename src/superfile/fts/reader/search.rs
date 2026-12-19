@@ -2476,6 +2476,25 @@ impl FtsReader {
     }
 }
 
+/// Decode block `i` of the long-form term `term_meta` describes, whose bytes
+/// are `range` of `postings`, into `ids` and `tfs`; the count of its docs.
+/// `wide_blocks` is the file's block header reading.
+#[inline]
+pub(super) fn decode_term_block(
+    term_meta: &TermMeta,
+    postings: &[u8],
+    i: usize,
+    range: Range<usize>,
+    wide_blocks: bool,
+    ids: &mut [u32; BLOCK_LEN],
+    tfs: &mut [u32; BLOCK_LEN],
+) -> usize {
+    let bytes = &postings[range];
+    let prev = term_meta.prev_last_doc_id(postings, i);
+    let hdr = BlockHeader::parse(bytes, prev, wide_blocks);
+    decode_block(bytes, &hdr, ids, tfs)
+}
+
 /// The single-term walk's inputs once the term is parsed and the seed
 /// taken: the coarse and per-block skips and the per-doc admission, generic
 /// over the top-k collector.
@@ -2538,10 +2557,15 @@ impl SingleTermWalk<'_> {
         ids: &mut [u32; BLOCK_LEN],
         tfs: &mut [u32; BLOCK_LEN],
     ) -> usize {
-        let bytes = &self.postings[range];
-        let prev = self.term_meta.prev_last_doc_id(self.postings, i);
-        let hdr = BlockHeader::parse(bytes, prev, self.wide_blocks);
-        decode_block(bytes, &hdr, ids, tfs)
+        decode_term_block(
+            self.term_meta,
+            self.postings,
+            i,
+            range,
+            self.wide_blocks,
+            ids,
+            tfs,
+        )
     }
 
     /// The term's best `k`, reading its coarse spans highest bound first and

@@ -5,6 +5,7 @@
 //! across the submodules below; this file only wires them together and
 //! re-exports the surface callers reach as `fts::reader::*`.
 
+mod block_norms;
 mod bounds;
 mod core;
 mod count;
