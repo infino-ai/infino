@@ -7,15 +7,18 @@
 //! an adapter to rewrite each predicate and projection expression against
 //! the file's own schema. The default adapter resolves a column by name,
 //! which is wrong once a column has been renamed and casts with options the
-//! engine does not control. This one resolves every column through the
-//! file's [`FileSchemaMap`]: by field id, by creation name for a file
-//! written before ids, to a typed null when the file predates the column,
-//! and through the engine's one cast kernel when the file holds the column
-//! in another type. A file matching the table rewrites nothing.
+//! engine does not control. This one resolves each column an expression
+//! reads as the file's [`FileSchemaMap`] would: by field id, by creation
+//! name for a file written before ids, to a typed null when the file
+//! predates the column, and through the engine's one cast kernel when the
+//! file holds the column in another type. A file matching the table
+//! rewrites nothing.
+//!
+//! [`FileSchemaMap`]: crate::supertable::schema::map::FileSchemaMap
 
 use std::sync::Arc;
 
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use datafusion::{
     common::{
         Result, ScalarValue,
@@ -32,16 +35,20 @@ use datafusion::{
 
 use crate::supertable::{
     manifest::ManifestSnapshot,
-    schema::{
-        LegacyNames, PhysicalKind, PhysicalSchema, TableSchema, cast::CAST_OPTIONS,
-        map::FileSchemaMap,
-    },
+    schema::{FieldId, LegacyNames, TableSchema, cast::CAST_OPTIONS, field_id_of},
 };
 
 /// Builds one [`TableExprAdapter`] per scanned file, against the table
 /// schema of the snapshot the scan was planned on.
 #[derive(Debug)]
 pub(crate) struct TableExprAdapterFactory {
+    names: Arc<TableNames>,
+}
+
+/// What resolves a table column in a file: the table schema, its id
+/// column's name, and the names files written before ids use.
+#[derive(Debug)]
+struct TableNames {
     table: Arc<TableSchema>,
     id_column: String,
     legacy: LegacyNames,
@@ -50,10 +57,38 @@ pub(crate) struct TableExprAdapterFactory {
 impl TableExprAdapterFactory {
     pub(crate) fn new(manifest: &ManifestSnapshot) -> Self {
         Self {
-            table: manifest.table_schema(),
-            id_column: manifest.options.id_column.clone(),
-            legacy: manifest.options.legacy_names(),
+            names: Arc::new(TableNames {
+                table: manifest.table_schema(),
+                id_column: manifest.options.id_column.clone(),
+                legacy: manifest.options.legacy_names(),
+            }),
         }
+    }
+}
+
+impl TableNames {
+    /// The file column of `physical` holding the table column `name`, by
+    /// name and type, as [`FileSchemaMap`] resolves it: the id column, else
+    /// the first table column so named, held by the first file column with
+    /// its field id (a column written before ids by its legacy name).
+    /// `None` when the table has no such column or the file predates it.
+    ///
+    /// One column at a time: an adapter rewrites the few columns an
+    /// expression reads, and resolving every column of a wide table for
+    /// each file a statement opens cost more than planning the statement.
+    ///
+    /// [`FileSchemaMap`]: crate::supertable::schema::map::FileSchemaMap
+    fn stored<'a>(&self, physical: &'a SchemaRef, name: &str) -> Option<(&'a str, &'a DataType)> {
+        let id = if name == self.id_column {
+            FieldId::ID_COLUMN
+        } else {
+            self.table.fields().iter().find(|f| f.name == name)?.id
+        };
+        physical
+            .fields()
+            .iter()
+            .find(|f| field_id_of(f).or_else(|| self.legacy.resolve(f.name())) == Some(id))
+            .map(|f| (f.name().as_str(), f.data_type()))
     }
 }
 
@@ -63,15 +98,10 @@ impl PhysicalExprAdapterFactory for TableExprAdapterFactory {
         logical_file_schema: SchemaRef,
         physical_file_schema: SchemaRef,
     ) -> Result<Arc<dyn PhysicalExprAdapter>> {
-        let map = FileSchemaMap::new(
-            &self.table,
-            &self.id_column,
-            &PhysicalSchema::of_stored_schema(&physical_file_schema).resolved(&self.legacy),
-        );
         Ok(Arc::new(TableExprAdapter {
             logical: logical_file_schema,
             physical: physical_file_schema,
-            map,
+            names: Arc::clone(&self.names),
         }))
     }
 }
@@ -82,7 +112,7 @@ impl PhysicalExprAdapterFactory for TableExprAdapterFactory {
 struct TableExprAdapter {
     logical: SchemaRef,
     physical: SchemaRef,
-    map: FileSchemaMap,
+    names: Arc<TableNames>,
 }
 
 impl PhysicalExprAdapter for TableExprAdapter {
@@ -104,15 +134,11 @@ impl TableExprAdapter {
         column: &Column,
     ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
         // A column the plan does not know is not the table's to resolve.
-        let Ok(logical_field) = self.logical.field_with_name(column.name()) else {
+        let Some((_, logical_field)) = self.logical.column_with_name(column.name()) else {
             return Ok(Transformed::no(expr));
         };
-        let stored = self
-            .map
-            .resolve(column.name())
-            .and_then(|r| r.physical.as_ref())
-            .filter(|p| p.kind == PhysicalKind::Stored);
-        let Some(stored) = stored else {
+        let Some((stored_name, stored_type)) = self.names.stored(&self.physical, column.name())
+        else {
             if !logical_field.is_nullable() {
                 return Err(DataFusionError::Execution(format!(
                     "column `{}` is not nullable but the file does not hold it",
@@ -125,8 +151,8 @@ impl TableExprAdapter {
                 Some(FieldMetadata::from(logical_field)),
             ))));
         };
-        let resolved = Column::new_with_schema(&stored.name, self.physical.as_ref())?;
-        if stored.data_type == *logical_field.data_type() {
+        let resolved = Column::new_with_schema(stored_name, self.physical.as_ref())?;
+        if stored_type == logical_field.data_type() {
             if resolved.index() == column.index() && resolved.name() == column.name() {
                 return Ok(Transformed::no(expr));
             }
@@ -157,9 +183,11 @@ mod tests {
     fn factory() -> TableExprAdapterFactory {
         let table = table();
         TableExprAdapterFactory {
-            legacy: LegacyNames::new(Arc::clone(&table), "_id"),
-            table,
-            id_column: "_id".into(),
+            names: Arc::new(TableNames {
+                legacy: LegacyNames::new(Arc::clone(&table), "_id"),
+                table,
+                id_column: "_id".into(),
+            }),
         }
     }
 
