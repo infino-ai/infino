@@ -440,9 +440,9 @@ const READ_HEDGES_IN_FLIGHT: usize = 16;
 /// The permits [`READ_HEDGES_IN_FLIGHT`] counts.
 static READ_HEDGES: Semaphore = Semaphore::const_new(READ_HEDGES_IN_FLIGHT);
 
-/// Header latencies a store's reads keep, the newest [`LATENCY_SAMPLES`].
+/// Header latencies each class of a store's reads keeps, the newest [`LATENCY_SAMPLES`].
 const LATENCY_SAMPLES: usize = 256;
-/// Samples taken between recomputations of [`HeaderLatency`]'s hedge delay, and before the first.
+/// Samples taken between recomputations of a class's hedge delay, and before the first.
 const LATENCY_RECOMPUTE_EVERY: usize = 32;
 /// The share of reads, in thousandths, whose headers come later than the hedge delay: their
 /// second request goes out then. A read whose headers are among the slowest 5% is usually one
@@ -454,21 +454,28 @@ const LATENCY_HEDGE_PRIOR: Duration = Duration::from_millis(150);
 /// The earliest a second request goes out, however fast the store: below this a hedge saves
 /// little, and a burst of fast reads would otherwise send seconds for what is only jitter.
 const LATENCY_HEDGE_FLOOR: Duration = Duration::from_millis(50);
+/// Reads asking for fewer bytes than this are small: their header latencies are kept and their
+/// hedge delay chosen apart from larger reads'. Many concurrent multi-megabyte reads can fill the
+/// host's link, and then every response's headers queue behind their bodies' bytes: those late
+/// headers say the link is full, which a second request cannot fix, not that one request is slow.
+/// Mixed into one window they raised the delay of the small reads that followed to hundreds of
+/// milliseconds, so a lone slow small read, which a second request does fix, went unhedged.
+const SMALL_READ_BYTES: u64 = 256 << 10;
 
-/// The header latencies of one store's reads, newest [`LATENCY_SAMPLES`], and the
-/// delay after which a read's first second request goes out: their [`LATENCY_HEDGE_PERMILLE`]th
+/// The newest [`LATENCY_SAMPLES`] header latencies of one class of a store's reads, and the delay
+/// after which such a read's first second request goes out: their [`LATENCY_HEDGE_PERMILLE`]th
 /// quantile, between [`LATENCY_HEDGE_FLOOR`] and [`STUCK_AFTER`], recomputed every
 /// [`LATENCY_RECOMPUTE_EVERY`] samples. Lock-free: samples are relaxed atomics, and a delay read
 /// while another thread recomputes it is the last one, never a torn one.
 #[derive(Debug)]
-pub(crate) struct HeaderLatency {
+struct LatencyWindow {
     samples: [AtomicU32; LATENCY_SAMPLES],
     taken: AtomicUsize,
     hedge_after_us: AtomicU64,
 }
 
-impl HeaderLatency {
-    pub(crate) const fn new() -> Self {
+impl LatencyWindow {
+    const fn new() -> Self {
         Self {
             samples: [const { AtomicU32::new(0) }; LATENCY_SAMPLES],
             taken: AtomicUsize::new(0),
@@ -499,12 +506,52 @@ impl HeaderLatency {
         );
     }
 
-    /// How long a read's first request waits for its headers before a second one goes out.
+    /// How long a first request of this class waits for its headers before a second one goes out.
     fn hedge_after(&self) -> Duration {
         match self.hedge_after_us.load(Ordering::Relaxed) {
             0 => LATENCY_HEDGE_PRIOR,
             us => Duration::from_micros(us),
         }
+    }
+}
+
+/// The header latencies of one store's reads, kept per size class: reads asking for fewer than
+/// [`SMALL_READ_BYTES`] in one [`LatencyWindow`], larger reads in another. Each read is hedged by
+/// its own class's delay and its latency kept there, so a burst of large reads slowed by a full
+/// link leaves small reads' delay where their own latencies put it, while a store whose small reads
+/// are all slow still gets a high small-read delay. A read whose size is not known before it is
+/// sent (a whole object) counts as large, the more cautious class.
+#[derive(Debug)]
+pub(crate) struct HeaderLatency {
+    small: LatencyWindow,
+    large: LatencyWindow,
+}
+
+impl HeaderLatency {
+    pub(crate) const fn new() -> Self {
+        Self {
+            small: LatencyWindow::new(),
+            large: LatencyWindow::new(),
+        }
+    }
+
+    /// The window of reads asking for `bytes`, `None` when unknown.
+    fn class(&self, bytes: Option<u64>) -> &LatencyWindow {
+        match bytes {
+            Some(bytes) if bytes < SMALL_READ_BYTES => &self.small,
+            _ => &self.large,
+        }
+    }
+
+    /// Keep `latency`, the time to its headers of a first request asking for `bytes`.
+    fn record(&self, bytes: Option<u64>, latency: Duration) {
+        self.class(bytes).record(latency);
+    }
+
+    /// How long a first request asking for `bytes` waits for its headers before a second one goes
+    /// out.
+    fn hedge_after(&self, bytes: Option<u64>) -> Duration {
+        self.class(bytes).hedge_after()
     }
 }
 
@@ -681,11 +728,12 @@ enum Stop {
     Failed(StorageError),
 }
 
-/// Open a read's response: `open` sends one request and answers once its headers arrive. While the
-/// first request has no headers, a second request goes out beside it once its headers are later
-/// than most reads' ([`HeaderLatency::hedge_after`]), or, for a hedging without latencies,
-/// [`STUCK_AFTER`] after it was sent, under one of `hedging`'s permits, and runs until one of the two answers: the first headers
-/// win. It is not cut short, so on a store whose every answer takes longer than [`STUCK_AFTER`] a
+/// Open a read's response: `open` sends one request, asking for `bytes` (`None` when unknown), and
+/// answers once its headers arrive. While the first request has no headers, a second request goes
+/// out beside it once its headers are later than most reads' of its size
+/// ([`HeaderLatency::hedge_after`]), or, for a hedging without latencies, [`STUCK_AFTER`] after it
+/// was sent, under one of `hedging`'s permits, and runs until one of the two answers: the first
+/// headers win. It is not cut short, so on a store whose every answer takes longer than [`STUCK_AFTER`] a
 /// stuck read still finishes through it. A read has one second request at a time; after one fails,
 /// the next goes out [`STUCK_AFTER`] later.
 /// A request that loses is dropped before any of its body is read, so a hedge costs one request,
@@ -696,23 +744,31 @@ enum Stop {
 /// request gives up when it would without hedging. A hedge the store refused (not found, say)
 /// answers for both unless the first has already answered; one that failed otherwise leaves the
 /// first to answer. An answer ready at the same time as a timer is taken first.
-async fn race_headers<T, F, Fut>(hedging: &Hedging<'_>, open: F) -> Result<T, StorageError>
+async fn race_headers<T, F, Fut>(
+    hedging: &Hedging<'_>,
+    bytes: Option<u64>,
+    open: F,
+) -> Result<T, StorageError>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<T, StorageError>>,
 {
     let sent = time::Instant::now();
-    let answer = hedged_headers(hedging, open).await;
+    let answer = hedged_headers(hedging, bytes, open).await;
     // What the read waited for its headers, from whichever request answered: a slow request a
     // hedge overtook counts as the time the hedge took, so the delay follows what reads see.
     if let (Ok(_), Some(latency)) = (&answer, hedging.latency) {
-        latency.record(sent.elapsed());
+        latency.record(bytes, sent.elapsed());
     }
     answer
 }
 
 /// [`race_headers`] but for keeping the latency.
-async fn hedged_headers<T, F, Fut>(hedging: &Hedging<'_>, open: F) -> Result<T, StorageError>
+async fn hedged_headers<T, F, Fut>(
+    hedging: &Hedging<'_>,
+    bytes: Option<u64>,
+    open: F,
+) -> Result<T, StorageError>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<T, StorageError>>,
@@ -720,7 +776,7 @@ where
     let mut first = pin!(open());
     let mut wait = hedging
         .latency
-        .map_or(STUCK_AFTER, HeaderLatency::hedge_after);
+        .map_or(STUCK_AFTER, |latency| latency.hedge_after(bytes));
     loop {
         tokio::select! {
             biased;
@@ -881,7 +937,8 @@ where
     let mut most = 0;
     while !got.done() {
         let missing = range.start + got.len()..range.end;
-        let stop = match race_headers(&hedging, || open(missing.clone())).await {
+        let asked = missing.end - missing.start;
+        let stop = match race_headers(&hedging, Some(asked), || open(missing.clone())).await {
             Ok(mut response) => {
                 reissue.heard();
                 if got.len() > 0 && response.meta.e_tag != version {
@@ -915,12 +972,14 @@ where
 /// Read a response's whole body the way [`read_range`] reads a range, for a request whose bytes
 /// can't be asked for in part (a whole object, its last bytes, a conditional read): a body that
 /// stops short is dropped and the request sent again whole, and the bytes must be exactly what the
-/// headers of the response that carried them state, no fewer and no more. `open` sends the
-/// request, already translated; `None` is an answer without a body to read (not modified),
-/// returned as it is.
+/// headers of the response that carried them state, no fewer and no more. `bytes` is what the
+/// request asks for, when known before it is sent (a tail's length), and sets which reads'
+/// latencies its hedging follows. `open` sends the request, already translated; `None` is an
+/// answer without a body to read (not modified), returned as it is.
 pub(crate) async fn read_whole<'a, F, Fut>(
     uri: &str,
     hedging: Hedging<'_>,
+    bytes: Option<u64>,
     open: F,
 ) -> Result<Option<(Bytes, StoreMeta)>, StorageError>
 where
@@ -931,7 +990,7 @@ where
     // The offset, length and bytes sent of the last body whose length was wrong.
     let mut short = (0, 0, 0);
     loop {
-        let stop = match race_headers(&hedging, &open).await {
+        let stop = match race_headers(&hedging, bytes, &open).await {
             Ok(None) => return Ok(None),
             Ok(Some(Response {
                 meta,
@@ -976,13 +1035,14 @@ where
 pub(crate) async fn read_body<'a, F, Fut>(
     uri: &str,
     hedging: Hedging<'_>,
+    bytes: Option<u64>,
     open: F,
 ) -> Result<(Bytes, StoreMeta), StorageError>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<Response<'a>, StorageError>>,
 {
-    let read = read_whole(uri, hedging, || {
+    let read = read_whole(uri, hedging, bytes, || {
         let opened = open();
         async move { opened.await.map(Some) }
     })
@@ -1681,6 +1741,10 @@ mod tests {
     const HEDGE_FAILS_AFTER: Duration = Duration::from_secs(1);
     /// How long past a deadline a test's request fails or answers: inside every other delay.
     const PAST_DEADLINE: Duration = Duration::from_secs(1);
+    /// The size of a small read in the latency tests, a footer's or a block's.
+    const SMALL: Option<u64> = Some(16 << 10);
+    /// The size of a large read in the latency tests, a whole column chunk's.
+    const LARGE: Option<u64> = Some(8 << 20);
 
     /// Slow frames the cut-timing test sends before its body goes quiet: enough to move the body's
     /// timer more than once.
@@ -1785,7 +1849,7 @@ mod tests {
             meter: hedges,
             latency: None,
         };
-        time::timeout(TEST_READ_BOUND, read_whole("u", hedging, open))
+        time::timeout(TEST_READ_BOUND, read_whole("u", hedging, None, open))
             .await
             .expect("the read ends")
     }
@@ -1981,31 +2045,80 @@ mod tests {
         // - The newest LATENCY_SAMPLES only: a slow past is forgotten.
         // This test pins how the hedge delay is chosen.
         let latency = HeaderLatency::new();
-        assert_eq!(latency.hedge_after(), LATENCY_HEDGE_PRIOR);
+        assert_eq!(latency.hedge_after(SMALL), LATENCY_HEDGE_PRIOR);
         for n in 0..LATENCY_RECOMPUTE_EVERY - 1 {
-            latency.record(Duration::from_millis(if n % 10 == 0 { 300 } else { 20 }));
+            latency.record(
+                SMALL,
+                Duration::from_millis(if n % 10 == 0 { 300 } else { 20 }),
+            );
         }
         assert_eq!(
-            latency.hedge_after(),
+            latency.hedge_after(SMALL),
             LATENCY_HEDGE_PRIOR,
             "not yet recomputed"
         );
-        latency.record(Duration::from_millis(20));
-        assert_eq!(latency.hedge_after(), Duration::from_millis(300));
+        latency.record(SMALL, Duration::from_millis(20));
+        assert_eq!(latency.hedge_after(SMALL), Duration::from_millis(300));
         let fast = HeaderLatency::new();
         for _ in 0..LATENCY_RECOMPUTE_EVERY {
-            fast.record(Duration::from_millis(5));
+            fast.record(SMALL, Duration::from_millis(5));
         }
-        assert_eq!(fast.hedge_after(), LATENCY_HEDGE_FLOOR);
+        assert_eq!(fast.hedge_after(SMALL), LATENCY_HEDGE_FLOOR);
         let slow = HeaderLatency::new();
         for _ in 0..LATENCY_RECOMPUTE_EVERY {
-            slow.record(Duration::from_secs(10));
+            slow.record(SMALL, Duration::from_secs(10));
         }
-        assert_eq!(slow.hedge_after(), STUCK_AFTER);
+        assert_eq!(slow.hedge_after(SMALL), STUCK_AFTER);
         for _ in 0..LATENCY_SAMPLES {
-            slow.record(Duration::from_millis(80));
+            slow.record(SMALL, Duration::from_millis(80));
         }
-        assert_eq!(slow.hedge_after(), Duration::from_millis(80));
+        assert_eq!(slow.hedge_after(SMALL), Duration::from_millis(80));
+    }
+
+    #[test]
+    fn slow_large_reads_leave_small_reads_hedge_delay_at_their_own_quantile() {
+        // Small reads of 20 ms but for one in ten at 90 ms, then a burst of large reads whose
+        // headers all take 400 ms (a full link), more than a window's worth:
+        // - large reads hedge at their own quantile, 400 ms, so a full link sends no storm;
+        // - small reads still hedge at theirs, 90 ms, not at 400 ms;
+        // - a read of unknown size hedges as a large one.
+        // This test pins that a burst of large reads does not delay small reads' hedges.
+        let latency = HeaderLatency::new();
+        for n in 0..LATENCY_SAMPLES {
+            latency.record(
+                SMALL,
+                Duration::from_millis(if n % 10 == 0 { 90 } else { 20 }),
+            );
+        }
+        for _ in 0..LATENCY_SAMPLES * 2 {
+            latency.record(LARGE, Duration::from_millis(400));
+        }
+        assert_eq!(latency.hedge_after(LARGE), Duration::from_millis(400));
+        assert_eq!(latency.hedge_after(None), Duration::from_millis(400));
+        assert_eq!(latency.hedge_after(SMALL), Duration::from_millis(90));
+        assert_eq!(
+            latency.hedge_after(Some(SMALL_READ_BYTES - 1)),
+            Duration::from_millis(90)
+        );
+        assert_eq!(
+            latency.hedge_after(Some(SMALL_READ_BYTES)),
+            Duration::from_millis(400)
+        );
+    }
+
+    #[test]
+    fn a_store_whose_small_reads_are_all_slow_hedges_them_late() {
+        // Small reads whose headers all take 600 ms, large reads fast at 30 ms: small reads hedge
+        // at their own 600 ms, so a slow store does not get a second request for every small read
+        // because its large reads happen to be quick.
+        // This test pins that the small-read delay follows small reads, however slow.
+        let latency = HeaderLatency::new();
+        for _ in 0..LATENCY_SAMPLES {
+            latency.record(SMALL, Duration::from_millis(600));
+            latency.record(LARGE, Duration::from_millis(30));
+        }
+        assert_eq!(latency.hedge_after(SMALL), Duration::from_millis(600));
+        assert_eq!(latency.hedge_after(LARGE), LATENCY_HEDGE_FLOOR);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2049,7 +2162,7 @@ mod tests {
                 "by reads: {by_reads}"
             );
             assert_eq!(hedges.hedge_count(), 1, "by reads: {by_reads}");
-            assert_eq!(latency.taken.load(Ordering::Relaxed), 1);
+            assert_eq!(latency.small.taken.load(Ordering::Relaxed), 1);
         }
     }
 
