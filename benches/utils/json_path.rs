@@ -18,9 +18,10 @@
 //!   hold their pages). Both tables must return the same count.
 //!
 //! The documents are synthetic and open-ended: [`SECTIONS`] objects of
-//! [`FIELDS`] leaves each, a document holding 10 to 200 leaves drawn with
-//! a skew, so a few paths are in most documents and most paths are rare,
-//! with string, integer and boolean leaves and an array of objects.
+//! [`FIELDS`] leaves each, a document holding 10 to 200 leaves (uniformly)
+//! whose section and field are drawn with a skew, so a few paths are in
+//! most documents and most paths are rare, with string, integer and boolean
+//! leaves and an array of objects.
 //!
 //! Invoked as `cargo bench -- json-path`. `INFINO_BENCH_JSON_DOCS` sets the
 //! document count, `INFINO_DIAG_QUERY_ITERS` the warm runs and
@@ -88,7 +89,7 @@ const FIELD_KINDS: u64 = 5;
 const MAX_ITEMS: u64 = 4;
 /// Draws a skewed index takes the minimum of: higher skews further towards
 /// the first sections and fields, so they are common and the last rare.
-const SKEW_DRAWS: usize = 3;
+const SKEW_DRAWS: usize = 2;
 
 /// The words a two-word leaf draws from.
 const WORDS: [&str; 32] = [
@@ -106,7 +107,7 @@ const PREDICATES: [(&str, &str); 9] = [
     ),
     (
         "json_contains, rare path",
-        "json_contains({c}, 's199', 'f48')",
+        "json_contains({c}, 's150', 'f31')",
     ),
     (
         "json_contains, array element",
@@ -118,7 +119,7 @@ const PREDICATES: [(&str, &str); 9] = [
     ),
     (
         "json_get_str =, rare path",
-        "json_get_str({c}, 's150', 'f6') = 'renewal invoice'",
+        "json_get_str({c}, 's150', 'f31') = 'renewal invoice'",
     ),
     (
         "json_get_str IN (3)",
@@ -210,8 +211,7 @@ impl Docs {
 
     /// One document.
     fn doc(&mut self) -> String {
-        let spread = MAX_LEAVES - MIN_LEAVES;
-        let leaves = MIN_LEAVES + spread - self.skewed(spread + 1);
+        let leaves = MIN_LEAVES + self.below(MAX_LEAVES - MIN_LEAVES + 1);
         let mut sections: BTreeMap<u64, BTreeMap<u64, ()>> = BTreeMap::new();
         for _ in 0..leaves {
             let section = self.skewed(SECTIONS);
