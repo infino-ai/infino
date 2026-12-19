@@ -790,8 +790,11 @@ pub struct ManifestPartEntry {
     pub id_range: (i128, i128),
     /// Per-scalar-column aggregate min/max across all
     /// superfiles in this part. An empty map is interpreted as
-    /// "always-keep" by the list-level pruner.
-    pub scalar_stats_agg: HashMap<FieldId, ScalarStatsAgg>,
+    /// "always-keep" by the list-level pruner. Shared, not copied: a part's
+    /// rollups never change, and every commit carries each untouched part's
+    /// entry forward into the next list, which on a wide table would copy
+    /// one min/max per column per part.
+    pub scalar_stats_agg: Arc<HashMap<FieldId, ScalarStatsAgg>>,
     /// Where those rollups live: inline in the list, or in an object of
     /// their own that the loader reads into `scalar_stats_agg`
     /// ([`super::rollups`]).
@@ -2778,7 +2781,7 @@ fn entry_from_dto(
                 })?;
             (lo, hi)
         },
-        scalar_stats_agg,
+        scalar_stats_agg: Arc::new(scalar_stats_agg),
         fts_summary_agg,
         fts_length_totals: d.fts_length_totals.map(|totals| {
             totals
@@ -3414,7 +3417,7 @@ mod tests {
         let entry = rich_entry(2);
         let mut dto = entry_to_dto(&entry).expect("encode");
         dto.scalar_stats_agg_ipc = None;
-        for (id, agg) in &entry.scalar_stats_agg {
+        for (id, agg) in entry.scalar_stats_agg.iter() {
             let key = wire_key(*id);
             let bound = |array: &ArrayRef| {
                 encode_b64(&encode_length1_array(&key, array).expect("a length-one array"))
@@ -3456,11 +3459,11 @@ mod tests {
                 value_counts: None,
             },
         );
-        entry.scalar_stats_agg = stats;
+        entry.scalar_stats_agg = Arc::new(stats);
         assert_eq!(entry.birth_version_range(), Some((10, 20)));
 
         let mut bare = rich_entry(2);
-        bare.scalar_stats_agg = HashMap::new();
+        bare.scalar_stats_agg = Default::default();
         assert_eq!(bare.birth_version_range(), None);
     }
 
@@ -4610,8 +4613,7 @@ mod tests {
         let mut list = empty_list();
         let mut entry = rich_entry(1);
         let bad: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
-        entry
-            .scalar_stats_agg
+        Arc::make_mut(&mut entry.scalar_stats_agg)
             .get_mut(&fid("ts"))
             .expect("ts present")
             .min = bad;
@@ -4753,7 +4755,7 @@ mod tests {
                 content_hash: ContentHash([seed ^ 0xff; 32]),
             }),
             id_range: (0, 245_678_901),
-            scalar_stats_agg: scalar,
+            scalar_stats_agg: Arc::new(scalar),
             fts_summary_agg: fts,
             fts_length_totals: None,
             summaries: Some(SummariesRef {

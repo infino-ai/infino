@@ -906,7 +906,7 @@ mod tests {
                     content_hash: ContentHash::of(b"part"),
                     routing: None,
                     id_range: (0, 0),
-                    scalar_stats_agg: HashMap::new(),
+                    scalar_stats_agg: Default::default(),
                     fts_summary_agg: Default::default(),
                     fts_length_totals: None,
                     summaries,

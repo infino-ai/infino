@@ -47,7 +47,9 @@ use crate::{
 #[derive(Debug, Default)]
 pub struct AggregateSet {
     pub id_range: (i128, i128),
-    pub scalar_stats_agg: HashMap<FieldId, ScalarStatsAgg>,
+    /// Shared with the entry built from it, and from there with every list
+    /// that carries the entry forward (see [`ManifestPartEntry`]).
+    pub scalar_stats_agg: Arc<HashMap<FieldId, ScalarStatsAgg>>,
     pub fts_summary_agg: BTreeMap<FieldId, FtsSummaryAgg>,
 }
 
@@ -66,7 +68,7 @@ pub fn compute(
         return base_part
             .map(|b| AggregateSet {
                 id_range: (b.id_range.0, b.id_range.1),
-                scalar_stats_agg: b.scalar_stats_agg.clone(),
+                scalar_stats_agg: Arc::clone(&b.scalar_stats_agg),
                 fts_summary_agg: b.fts_summary_agg.clone(),
             })
             .unwrap_or_default();
@@ -115,7 +117,7 @@ pub fn compute(
 
     AggregateSet {
         id_range: (id_min, id_max),
-        scalar_stats_agg,
+        scalar_stats_agg: Arc::new(scalar_stats_agg),
         fts_summary_agg,
     }
 }
@@ -274,7 +276,7 @@ mod tests {
             content_hash: ContentHash([0u8; 32]),
             routing: None,
             id_range,
-            scalar_stats_agg,
+            scalar_stats_agg: Arc::new(scalar_stats_agg),
             fts_summary_agg: BTreeMap::new(),
             fts_length_totals: None,
             summaries: None,
