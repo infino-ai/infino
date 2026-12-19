@@ -6077,7 +6077,7 @@ async fn write_superfile_terms(
                     Some(f) => (
                         f.df,
                         f.bound,
-                        term_index::Location::from_dict_value(f.entry),
+                        term_index::Location::from_dict_value(f.entry).with_positions(f.positions),
                         f.head.tail,
                         f.head.docs,
                         Some(f.head.buckets),

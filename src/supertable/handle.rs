@@ -250,11 +250,11 @@ impl Supertable {
     /// vector index.
     fn own_query_data_held(&self) -> Vec<(&'static str, usize)> {
         let inner = &self.inner;
-        let (tiers, whole, runs) = inner
+        let (tiers, whole, walks, runs) = inner
             .manifest
             .load()
             .part_loader()
-            .map_or((0, 0, 0), |loader| loader.query_data_held());
+            .map_or((0, 0, 0, 0), |loader| loader.query_data_held());
         let held = |cache: bool| usize::from(cache);
         vec![
             (
@@ -328,6 +328,7 @@ impl Supertable {
             ("TermIndex::runs", runs),
             ("TierChunks::resident", tiers),
             ("TierChunks::slices", whole),
+            ("TierChunks::prefix_walks", walks),
         ]
     }
 

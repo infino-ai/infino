@@ -500,6 +500,11 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "preloaded",
         Metadata("which block indexes an open read ahead"),
     ),
+    c(
+        "TierChunks",
+        "prefix_walks",
+        Dropped("prefix walks read by range: terms' entries; emptied"),
+    ),
     // A kept superfile reader.
     c("SuperfileReader", "bytes", NotACache),
     c(
