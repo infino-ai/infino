@@ -453,9 +453,6 @@ mod tests {
     /// Superfiles in the compaction fixture: enough small ones for the planner to merge them.
     const COMPACTION_INPUTS: usize = 10;
 
-    /// Where term-index roots are stored.
-    const TERM_INDEX_SLICE_PREFIX: &str = "term-index/slice-";
-
     /// How long a test lets a fenced sweep run before taking it as waiting for the fence.
     const FENCE_WAIT: Duration = Duration::from_millis(500);
 
@@ -477,7 +474,8 @@ mod tests {
         fail_pointer_reads: AtomicBool,
         deletes: AtomicUsize,
         delete_hook: Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>>,
-        slice_put_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        lose_swap_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        after_lost_swap_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// The fence whose sweeps [`Self::read_under_fence`] records reads under, once armed.
         watched_fence: Mutex<Option<Arc<ReclaimFence>>>,
         read_under_fence: Mutex<Vec<String>>,
@@ -507,7 +505,8 @@ mod tests {
                 fail_pointer_reads: AtomicBool::new(false),
                 deletes: AtomicUsize::new(0),
                 delete_hook: Mutex::new(None),
-                slice_put_hook: Mutex::new(None),
+                lose_swap_hook: Mutex::new(None),
+                after_lost_swap_hook: Mutex::new(None),
                 watched_fence: Mutex::new(None),
                 read_under_fence: Mutex::new(Vec::new()),
                 fenced_read_hook: Mutex::new(None),
@@ -537,11 +536,26 @@ mod tests {
             }
         }
 
-        /// Run `hook` on a plain thread once the next term-index slice is put: after a commit
-        /// wrote part of its layer and before it publishes. Not before the root's put, which a
-        /// commit makes inside its publish, beside the manifest list, where no sweep runs.
-        fn run_after_slice_put(&self, hook: Box<dyn FnOnce() + Send>) {
-            *self.slice_put_hook.lock().expect("slice put hook slot") = Some(hook);
+        /// Refuse the next pointer swap as a lost race, and run `hook` on a plain thread before
+        /// the pointer read that follows: after a commit wrote its layer and root, outside any
+        /// publish, before its next attempt.
+        fn run_after_a_lost_swap(&self, hook: Box<dyn FnOnce() + Send>) {
+            *self.lose_swap_hook.lock().expect("lose swap hook slot") = Some(hook);
+        }
+
+        /// The hook a lost swap left for the pointer read after it.
+        async fn after_lost_swap(&self, uri: &str) {
+            let hook = match uri == POINTER_PATH {
+                true => self
+                    .after_lost_swap_hook
+                    .lock()
+                    .expect("after lost swap hook slot")
+                    .take(),
+                false => None,
+            };
+            if let Some(hook) = hook {
+                run_on_thread(hook).await;
+            }
         }
 
         /// Run `hook` on a plain thread before each plain pointer read made while a sweep holds
@@ -582,11 +596,13 @@ mod tests {
     impl StorageProvider for Hooked {
         async fn head(&self, uri: &str) -> Result<ObjectMeta, StorageError> {
             self.pointer_read(uri)?;
+            self.after_lost_swap(uri).await;
             self.inner.head(uri).await
         }
 
         async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
             self.pointer_read(uri)?;
+            self.after_lost_swap(uri).await;
             self.read(uri);
             let hook = match uri == POINTER_PATH {
                 true => self
@@ -613,6 +629,7 @@ mod tests {
             etag: &str,
         ) -> Result<Option<(Bytes, ObjectMeta)>, StorageError> {
             self.pointer_read(uri)?;
+            self.after_lost_swap(uri).await;
             self.inner.get_if_none_match(uri, etag).await
         }
 
@@ -630,19 +647,7 @@ mod tests {
             uri: &str,
             bytes: Bytes,
         ) -> Result<Option<String>, StorageError> {
-            let hook = match uri.starts_with(TERM_INDEX_SLICE_PREFIX) {
-                true => self
-                    .slice_put_hook
-                    .lock()
-                    .expect("slice put hook slot")
-                    .take(),
-                false => None,
-            };
-            let put = self.inner.put_atomic(uri, bytes).await;
-            if let Some(hook) = hook {
-                run_on_thread(hook).await;
-            }
-            put
+            self.inner.put_atomic(uri, bytes).await
         }
 
         async fn put_if_match(
@@ -651,6 +656,19 @@ mod tests {
             bytes: Bytes,
             expected_etag: Option<&str>,
         ) -> Result<Option<String>, StorageError> {
+            if uri == POINTER_PATH
+                && let Some(hook) = self
+                    .lose_swap_hook
+                    .lock()
+                    .expect("lose swap hook slot")
+                    .take()
+            {
+                *self
+                    .after_lost_swap_hook
+                    .lock()
+                    .expect("after lost swap hook slot") = Some(hook);
+                return Err(StorageError::PreconditionFailed { uri: uri.into() });
+            }
             if uri == POINTER_PATH && self.stall_next_swap.swap(false, Ordering::Relaxed) {
                 self.swap_reached.notify_one();
                 self.swap_released.notified().await;
@@ -1568,12 +1586,12 @@ mod tests {
         );
     }
 
-    /// A commit writes its term-index layer, and a sweep deletes the layer's objects written so
-    /// far before the commit publishes, as one dropping the same slices from an earlier root would. The publish
-    /// finds them gone and is given up; the retry builds and writes the layer again rather than
-    /// append it as stored, so the commit lands and its term is found through the index. A retry
-    /// that appended the layer it kept was given up the same way until the commit failed. Both
-    /// writers: the exclusive one builds its layer per attempt, the shared one reserves it once.
+    /// A commit writes its term-index layer and root, loses its pointer swap, and a sweep deletes
+    /// what it wrote before its next attempt publishes, as one dropping the same slices from an
+    /// earlier root would. That attempt writes the layer again rather than name it as stored, so
+    /// the commit lands and its term is found through the index. A retry that named the layer it
+    /// kept was given up until the commit failed. Both writers: the exclusive one builds its
+    /// layer per attempt, the shared one reserves it once and keeps it across attempts.
     #[test]
     fn a_commit_writes_its_layer_again_after_a_sweep_deleted_it() {
         layer_swept_before_publish_is_written_again(commit_title);
@@ -1593,7 +1611,7 @@ mod tests {
         let (sweeper, fence) = (Arc::clone(&storage), Arc::clone(&st.inner().reclaim_fence));
         let swept = Arc::new(AtomicBool::new(false));
         let hook_swept = Arc::clone(&swept);
-        storage.run_after_slice_put(Box::new(move || {
+        storage.run_after_a_lost_swap(Box::new(move || {
             hook_swept.store(true, Ordering::SeqCst);
             block_on(async {
                 let sweeping = fence.sweep().await;

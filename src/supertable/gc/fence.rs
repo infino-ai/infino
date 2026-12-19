@@ -24,9 +24,7 @@
 //! first upload. Before swapping the pointer it asks storage for each object it names that a sweep
 //! since the ticket deleted. One that is not there gives the attempt up
 //! ([`CommitError::SweptObject`]), with nothing published, and the retry writes again what it
-//! had kept from the attempt before instead of naming it as stored. A term-index object it cannot
-//! write again, one of the latest root's own, is noted gone, and the retry restarts the index
-//! from its own layer, as a read that finds such an object gone does.
+//! had kept from the attempt before instead of naming it as stored.
 //!
 //! The fence holds within one handle. A sweep run by another handle or process on the same table
 //! is not fenced; a read that finds a term-index object gone answers without the index until
@@ -205,15 +203,6 @@ impl PublishTicket {
                 object = %uri,
                 "a sweep on this handle deleted an object this publish names; writing it again"
             );
-            // A retry builds its own layer again, but takes the rest of the index from the root
-            // the latest manifest names. Noted gone, a term-index object that root names restarts
-            // the index on the retry (see `GoneObjects::still_gone`) rather than being named
-            // again, which would send every retry back the same way.
-            if uri.starts_with(TERM_INDEX_STORAGE_PREFIX)
-                && let Some(gone) = manifest.term_index_gone()
-            {
-                gone.note(&uri);
-            }
             return Err(CommitError::SweptObject { uri });
         }
         publish.await
@@ -357,10 +346,10 @@ mod tests {
     use super::*;
     use crate::{
         storage::LocalFsStorageProvider,
-        supertable::{Supertable, gc::term_index_slices},
+        supertable::{Supertable, gc::term_index_slices, manifest::commit::POINTER_PATH},
         test_helpers::{
             build_title_batch, default_supertable_options,
-            fault_storage::{FaultOp, FaultStorage},
+            fault_storage::{FaultKind, FaultOp, FaultStorage},
         },
     };
 
@@ -643,12 +632,10 @@ mod tests {
         );
     }
 
-    /// A commit that writes a new root checks the slices it names against the sweeps since its
-    /// ticket from the root it uploads, not from storage, where the root is not yet. A sweep that
-    /// deletes a slice the new root carries from the latest root, after the commit's layer goes
-    /// up and before it publishes, sends the attempt back. The commit cannot write that slice
-    /// again, so the retry restarts the index from its own layer instead of naming it, and what
-    /// lands names only stored objects.
+    /// A commit whose pointer swap lost a race keeps its term-index layer for the next attempt.
+    /// A sweep that deletes the layer and its root before that attempt publishes gives it up,
+    /// though the root it derives again is its own upload: the slices that root names are checked
+    /// from its bytes, not storage. The attempt after writes the layer again and lands.
     #[test]
     fn a_commit_writing_a_new_root_checks_its_slices_against_a_sweep_before_its_publish() {
         let dir = tempdir().expect("tempdir");
@@ -660,7 +647,7 @@ mod tests {
             Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
                 .expect("create");
         let commit = |title: &str| {
-            let mut writer = st.writer().expect("writer");
+            let mut writer = st.append_writer().expect("append writer");
             writer.append(&build_title_batch(&[title])).expect("append");
             writer.commit()
         };
@@ -669,29 +656,23 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime");
-        let root = st
-            .inner()
-            .manifest
-            .load_full()
-            .term_index_ref()
-            .expect("the commit published a term index")
-            .clone();
-        let carried = rt
-            .block_on(term_index_slices(storage.as_ref(), &root))
-            .expect("slices")
+        let before: HashSet<String> = rt
+            .block_on(local.list_with_prefix(TERM_INDEX_STORAGE_PREFIX))
+            .expect("list")
             .into_iter()
-            .next()
-            .expect("a term-index slice");
+            .collect();
 
-        // The next commit's first slice upload runs after its ticket and before its publish: a
-        // sweep then deletes a slice of the first commit's layer, which the new root carries.
-        let fence = Arc::clone(&st.inner().reclaim_fence);
-        let sweep_storage = Arc::clone(&local);
-        let gone = carried.clone();
-        faults.before(
-            FaultOp::PutAtomic,
-            &format!("{TERM_INDEX_STORAGE_PREFIX}slice-"),
-            move || {
+        // The second commit's first pointer swap loses its race. The pointer read after it, on
+        // the way to the next attempt and outside any publish, is when a sweep deletes every
+        // term-index object the commit wrote.
+        let swept: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let sweep: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> = {
+            let (fence, local, swept) = (
+                Arc::clone(&st.inner().reclaim_fence),
+                Arc::clone(&local),
+                Arc::clone(&swept),
+            );
+            Arc::new(Mutex::new(Some(Box::new(move || {
                 thread::spawn(move || {
                     Builder::new_current_thread()
                         .enable_all()
@@ -699,16 +680,47 @@ mod tests {
                         .expect("sweep runtime")
                         .block_on(async {
                             let sweeping = fence.sweep().await;
-                            sweep_storage.delete(&gone).await.expect("delete slice");
-                            sweeping.deleted(keys(&[gone.as_str()]));
+                            let written: HashSet<String> = local
+                                .list_with_prefix(TERM_INDEX_STORAGE_PREFIX)
+                                .await
+                                .expect("list")
+                                .into_iter()
+                                .filter(|key| !before.contains(key))
+                                .collect();
+                            for key in &written {
+                                local.delete(key).await.expect("delete");
+                            }
+                            sweeping.deleted(written.clone());
+                            *swept.lock().expect("swept") = written;
                         });
                 })
                 .join()
                 .expect("sweep");
-            },
+            }))))
+        };
+        let pointer_read = |sweep: &Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>| {
+            let sweep = Arc::clone(sweep);
+            move || {
+                if let Some(run) = sweep.lock().expect("sweep").take() {
+                    run();
+                }
+            }
+        };
+        let (on_get, on_head, chained) =
+            (pointer_read(&sweep), pointer_read(&sweep), faults.clone());
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            chained.before(FaultOp::Get, POINTER_PATH, on_get);
+            chained.before(FaultOp::Head, POINTER_PATH, on_head);
+        });
+        faults.fail_with(
+            FaultKind::Precondition,
+            FaultOp::PutIfMatch,
+            POINTER_PATH,
+            1,
         );
         commit("beta").expect("the second commit lands");
 
+        let swept = swept.lock().expect("swept").clone();
         let root = st
             .inner()
             .manifest
@@ -721,12 +733,8 @@ mod tests {
             .expect("the published root is stored");
         let named: Vec<String> = term_index::object_uris(&root).collect();
         assert!(
-            !named.contains(&carried),
-            "the published root names the swept slice"
-        );
-        assert!(
-            !named.is_empty(),
-            "the published root holds the commit's layer"
+            named.iter().any(|uri| swept.contains(uri)),
+            "the sweep deleted a slice the published root names: swept {swept:?}"
         );
         for uri in named {
             rt.block_on(storage.head(&uri))
