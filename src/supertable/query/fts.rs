@@ -111,12 +111,6 @@ use uuid::Uuid;
 /// cannot drift apart.
 const RANGED_KERNEL_POOL_MIN_TERMS: usize = OR_WINDOW_MIN_TERMS;
 
-/// Fewest summed term document frequencies for which the un-ranged
-/// clause kernel runs on the reader pool instead of inline. Measured
-/// masses split bimodal — cheap matches stay under 4,000, real scans
-/// start past 60,000 — so this sits in the gap.
-const UNRANGED_KERNEL_POOL_MIN_MASS: u64 = 20_000;
-
 /// The error a match's column take fails with once its consumer has gone.
 const MATCH_COLUMNS_CLOSED: &str = "token_match columns: the consumer stopped reading";
 
@@ -138,8 +132,8 @@ use crate::{
             reader::{
                 Bm25SearchOptions, CANDIDATE_MAX_CELLS, CANDIDATE_MAX_POSTINGS, CandidateNorms,
                 ClauseLists, ColumnLengthStats, ColumnNorms, FEW_NORMS_MAX_DOCS, FetchedTermMemo,
-                GlobalTermIdf, LiveFloor, OR_WINDOW_MIN_TERMS, OrCursorSet, PreparedClauses,
-                QueryDict, QueryIdf, ScoringView,
+                GlobalTermIdf, LiveFloor, OR_WINDOW_MIN_TERMS, OrCursorSet, POOL_MIN_POSTING_MASS,
+                PreparedClauses, QueryDict, QueryIdf, ScoringView,
             },
             tokenize::{KEYWORD_TOKENIZER, Phrase},
         },
@@ -3131,7 +3125,7 @@ impl SupertableReader {
                             // Gate on posting mass, not term count: this scan
                             // isn't sliced, so a rare-term query with many
                             // terms can be cheaper than a common-term pair.
-                            prep if prep.posting_mass() >= UNRANGED_KERNEL_POOL_MIN_MASS => {
+                            prep if prep.posting_mass() >= POOL_MIN_POSTING_MASS => {
                                 let kernel_reader = Arc::clone(&r);
                                 let kernel_stats = op_stats.clone();
                                 let kernel_column = column_arc.clone();

@@ -90,6 +90,12 @@ use crate::{
 /// of read-ahead's share, so read-ahead always keeps room beside them.
 pub(crate) const QUERY_DICT_SHARE_PERCENT: usize = READ_AHEAD_SHARE_PERCENT / 2;
 
+/// Fewest postings, summed over a kernel's terms, for which an unranked kernel runs on the reader
+/// pool instead of inline on the runtime's worker. Measured masses split bimodal: cheap matches
+/// stay under 4,000, real scans start past 60,000, so this sits in the gap. Below it the hop to a
+/// pool thread and back costs more than the kernel.
+pub(crate) const POOL_MIN_POSTING_MASS: u64 = 20_000;
+
 /// Largest gap worth overfetching when adjacent term postings share a request.
 const TERM_RANGE_COALESCE_MAX_GAP: usize = 64 * 1024;
 /// Maximum total gap bytes tolerated in one coalesced postings request.
@@ -4098,6 +4104,24 @@ where
     }
 }
 
+/// [`on_pool_or_here`] for a kernel over `mass` postings: one under [`POOL_MIN_POSTING_MASS`]
+/// runs here, as the hop to the pool would cost more than the kernel.
+pub(super) async fn on_pool_if_heavy<R, F>(
+    pool: Option<&ThreadPool>,
+    mass: u64,
+    what: &'static str,
+    f: F,
+) -> Result<R, FtsError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    match mass >= POOL_MIN_POSTING_MASS {
+        true => on_pool_or_here(pool, what, f).await,
+        false => Ok(f()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -6178,6 +6202,7 @@ mod tests {
                 None,
                 &QueryDict::with_budget(&budget),
                 SetSpace::Rows,
+                None,
             )
             .await
             .expect("terms through a kept dictionary");
@@ -6196,6 +6221,7 @@ mod tests {
                 None,
                 &QueryDict::default(),
                 SetSpace::Rows,
+                None,
             )
             .await
             .expect("terms without a kept dictionary");

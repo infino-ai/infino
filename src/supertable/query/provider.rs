@@ -131,6 +131,8 @@ use uuid::Uuid;
 use crate::supertable::{manifest::ColumnStats, query::provider::tests::FOLDED_FROM_COPIES};
 use crate::{
     memory::stop::{Stopped, current as current_stop},
+    runtime_bridge::run_on_pool_unless_blocking,
+    runtime_metrics::op_stats::{self, timed_section},
     storage::StorageProvider,
     superfile::{
         ReadError, SuperfileReader,
@@ -140,7 +142,7 @@ use crate::{
         fts::{
             fuzzy_term::FuzzyTerm,
             fuzzy_word::FuzzyWord,
-            reader::{BoolMode, ContainsRows, MatchWork, QueryDict},
+            reader::{BoolMode, ContainsRows, MatchWork, POOL_MIN_POSTING_MASS, QueryDict},
             tokenize::{STANDARD_TOKENIZER, Tokenizer, unique_tokens},
             word_pattern::WordPattern,
         },
@@ -2393,6 +2395,7 @@ impl SupertableProvider {
                         memos.get(&leaf.column).map(Arc::as_ref),
                         &dict,
                         space,
+                        Some(pool),
                     )
                     .await;
                 match read {
@@ -2497,6 +2500,7 @@ impl SupertableProvider {
                             memos.get(column).map(Arc::as_ref),
                             &dict,
                             space,
+                            Some(pool),
                         )
                         .await
                 }
@@ -2642,6 +2646,7 @@ impl SupertableProvider {
                             memos.get(&text.column).map(Arc::as_ref),
                             &dict,
                             space,
+                            Some(pool),
                         )
                         .await
                         .map_err(QueryError::from)?;
@@ -2991,9 +2996,8 @@ impl SupertableProvider {
                         }
                         None => (selecting.await?, None),
                     };
-                    let mut counts: HashMap<Vec<Option<String>>, u64> = HashMap::new();
                     if selected.len() == 0 {
-                        return Ok::<_, DataFusionError>(counts);
+                        return Ok::<_, DataFusionError>(HashMap::new());
                     }
                     let key_memos = match key_memos {
                         Some(memos) => memos,
@@ -3010,21 +3014,44 @@ impl SupertableProvider {
                     // were found in; the rows checked against their text, and any document no
                     // value's postings hold (a NULL, a value the statistics do not list), have
                     // their keys read.
-                    let mut grouped = RoaringBitmap::new();
-                    if let Some(value_rows) = provider
-                        .key_value_rows(&reader, &keys, &key_memos, selected.space)
+                    let Selected {
+                        space,
+                        proven,
+                        checked,
+                    } = selected;
+                    let (mut counts, ungrouped) = match provider
+                        .key_value_rows(&reader, &keys, &key_memos, space)
                         .await?
                     {
-                        group_by_postings(
-                            &keys,
-                            &selected.proven,
-                            &value_rows,
-                            &mut counts,
-                            &mut grouped,
-                        );
-                    }
-                    let ungrouped = &selected.proven - &grouped;
-                    let ungrouped = match selected.space {
+                        Some(value_rows) => {
+                            let mass = value_rows
+                                .iter()
+                                .flatten()
+                                .map(RoaringBitmap::len)
+                                .sum::<u64>()
+                                + proven.len();
+                            let keys = Arc::clone(&keys);
+                            let grouping = move || {
+                                timed_section(|| group_by_postings(&keys, proven, &value_rows))
+                            };
+                            // Intersecting many values' documents with the selection's is CPU,
+                            // so a large grouping runs on the reader pool.
+                            let (grouped, ns) = match mass >= POOL_MIN_POSTING_MASS {
+                                true => run_on_pool_unless_blocking(
+                                    Some(&provider.manifest.options.reader_pool),
+                                    "grouped count",
+                                    grouping,
+                                )
+                                .await
+                                .map_err(QueryError::internal)?,
+                                false => grouping(),
+                            };
+                            add_kernel_cpu_ns(ns);
+                            grouped
+                        }
+                        None => (HashMap::new(), proven),
+                    };
+                    let ungrouped = match space {
                         SetSpace::Rows => ungrouped,
                         SetSpace::BlobIds if ungrouped.is_empty() => ungrouped,
                         SetSpace::BlobIds => Arc::unwrap_or_clone(
@@ -3034,7 +3061,7 @@ impl SupertableProvider {
                                 .map_err(QueryError::from)?,
                         ),
                     };
-                    let rest = ungrouped | &selected.checked;
+                    let rest = ungrouped | &checked;
                     if !rest.is_empty() {
                         let names: Vec<&str> = key_names.iter().map(String::as_str).collect();
                         let batch = take_file_columns(
@@ -3223,7 +3250,7 @@ impl SupertableProvider {
             pushdown_rows(reader.n_docs()),
         )
         .await;
-        let (mut selected, _) = self
+        let (mut selected, work) = self
             .exact_rows(
                 &reader,
                 entry,
@@ -3237,6 +3264,7 @@ impl SupertableProvider {
                 space,
             )
             .await?;
+        add_kernel_cpu_ns(work.kernel_cpu_ns);
         selected.proven -= tombstones.as_ref();
         selected.checked -= tombstones.as_ref();
         Ok((reader, selected))
@@ -3429,10 +3457,12 @@ impl SupertableProvider {
                     memos.get(key).map(Arc::as_ref),
                     &dict,
                     space,
+                    Some(&self.manifest.options.reader_pool),
                 )
                 .await;
             match read {
-                Ok((rows, _)) if rows.len() == values.len() => {
+                Ok((rows, work)) if rows.len() == values.len() => {
+                    add_kernel_cpu_ns(work.kernel_cpu_ns);
                     out.push(rows.into_iter().map(|rows| rows.proven).collect());
                 }
                 Ok(_) => {
@@ -5284,17 +5314,17 @@ pub(crate) const HANDED_TAKE_MAX_ROWS: u64 = 4_096;
 /// so far held, its next group reads: a margin for files that hold fewer.
 const LIMIT_GROUP_MARGIN: usize = 2;
 
-/// Add to `counts` each group of `keys`' values the selection's `rows` hold, from
-/// `value_rows` (each value's rows, as `keys` lists them), and mark the rows
-/// counted in `grouped`. A `keyword` row holds one value per key, so a row falls
-/// in one group at most.
+/// Each group of `keys`' values the selection's `rows` hold, with its count, from
+/// `value_rows` (each value's rows, as `keys` lists them), and the rows no group
+/// holds. A `keyword` row holds one value per key, so a row falls in one group at
+/// most.
 fn group_by_postings(
     keys: &[(String, Vec<String>)],
-    rows: &RoaringBitmap,
+    rows: RoaringBitmap,
     value_rows: &[Vec<RoaringBitmap>],
-    counts: &mut HashMap<Vec<Option<String>>, u64>,
-    grouped: &mut RoaringBitmap,
-) {
+) -> (HashMap<Vec<Option<String>>, u64>, RoaringBitmap) {
+    let mut counts: HashMap<Vec<Option<String>>, u64> = HashMap::new();
+    let mut grouped = RoaringBitmap::new();
     let mut groups: Vec<(Vec<usize>, RoaringBitmap)> = vec![(Vec::new(), rows.clone())];
     for values in value_rows {
         groups = groups
@@ -5312,13 +5342,23 @@ fn group_by_postings(
             .collect();
     }
     for (path, shared) in groups {
-        *grouped |= &shared;
+        grouped |= &shared;
         let group = path
             .into_iter()
             .zip(keys)
             .map(|(v, (_, values))| Some(values[v].clone()))
             .collect();
         *counts.entry(group).or_default() += shared.len();
+    }
+    (counts, rows - grouped)
+}
+
+/// Bill `ns` of kernel CPU to the statement's stats, if it collects any: a kernel run on the
+/// reader pool, which the polls that bill the statement's task never covered. A kernel run inline
+/// under such a poll measures 0 ([`timed_section`]), so nothing is billed twice.
+fn add_kernel_cpu_ns(ns: u64) {
+    if let Some(stats) = op_stats::current() {
+        stats.add_kernel_cpu_ns(ns);
     }
 }
 
@@ -13698,6 +13738,108 @@ pub(crate) mod tests {
             *want.entry(sev(row).to_owned()).or_default() += 1;
         }
         assert_eq!(counts, want);
+    }
+
+    /// Rows saying `error` in the pooled grouped-count test: past the posting mass from which a
+    /// term's postings are decoded, and the selection grouped, on the reader pool.
+    const POOLED_GROUP_ROWS: usize = POOL_MIN_POSTING_MASS as usize + 1_000;
+    /// Rows saying something else in that test, beside them.
+    const POOLED_OTHER_ROWS: usize = 500;
+
+    /// A grouped count and a count whose postings are many enough to decode on the reader pool
+    /// count what the rows hold.
+    #[test]
+    fn a_grouped_count_over_many_postings_counts_every_group() {
+        // One file of a `keyword` sev and a text body: POOLED_GROUP_ROWS bodies say `error`,
+        // POOLED_OTHER_ROWS say `fine`.
+        //  - `sev, count(*) ... WHERE text_match(body, 'error') GROUP BY sev` counts each sev of
+        //    the `error` rows, from the postings, its term and groups past the pool's mass;
+        //  - `count(*) ... WHERE text_match(body, 'error') AND sev = 'warn'` counts the `warn`
+        //    rows among them.
+        // This test pins the pooled decode and grouping giving the counts the rows hold.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sev", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let options = SupertableOptions::new(
+            Arc::clone(&schema),
+            vec![
+                FtsConfig::new("body"),
+                FtsConfig::new("sev").analyzer(Analyzer::Keyword),
+            ],
+            vec![],
+        )
+        .expect("options");
+        let sev = |row: usize| ["info", "warn", "error"][row % 3];
+        let rows = POOLED_GROUP_ROWS + POOLED_OTHER_ROWS;
+        let bodies: Vec<String> = (0..rows)
+            .map(|row| match row < POOLED_GROUP_ROWS {
+                true => format!("error number {row}"),
+                false => format!("fine number {row}"),
+            })
+            .collect();
+        let storage_dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
+        let table = Supertable::create(options.with_storage(storage)).expect("create");
+        let mut writer = table.writer().expect("writer");
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(LargeStringArray::from(
+                    (0..rows).map(sev).collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        writer.append(&batch).expect("append");
+        writer.commit().expect("commit");
+        let reader = table.reader().expect("reader");
+        let sql =
+            "SELECT sev, count(*) FROM supertable WHERE text_match(body, 'error') GROUP BY sev";
+        let plan = pretty_format_batches(
+            &reader
+                .query_sql(&format!("EXPLAIN {sql}"))
+                .expect("explain"),
+        )
+        .expect("format")
+        .to_string();
+        assert!(
+            plan.contains("__group_counts"),
+            "counted from the postings: {plan}"
+        );
+        let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+        for batch in reader.query_sql(sql).expect("sql") {
+            let keys = batch.column(0).as_string::<i64>();
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count");
+            for i in 0..batch.num_rows() {
+                counts.insert(keys.value(i).to_owned(), values.value(i));
+            }
+        }
+        let mut want: BTreeMap<String, i64> = BTreeMap::new();
+        for row in 0..POOLED_GROUP_ROWS {
+            *want.entry(sev(row).to_owned()).or_default() += 1;
+        }
+        assert_eq!(counts, want);
+        let warn = reader
+            .query_sql(
+                "SELECT count(*) FROM supertable WHERE text_match(body, 'error') AND sev = 'warn'",
+            )
+            .expect("count");
+        let warn = warn[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count")
+            .value(0);
+        assert_eq!(warn, want["warn"]);
     }
 
     /// Files in the test that more files than the reader pool's threads read their exact rows at
