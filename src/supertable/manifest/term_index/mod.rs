@@ -40,6 +40,7 @@ mod level_head_build_tests;
 pub(crate) mod tier;
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -59,7 +60,7 @@ use std::{
 use build::merge_layers;
 pub(crate) use build::{
     BuildPolicy, BuiltBytes, Contribution, ContributionWriter, HEAD_DEPTH, HEAD_DEPTH_MAX,
-    HeadSink, SliceFile, SliceSource, build_onto, scratch_dir, tier_path,
+    HeadSink, ScoringSource, SliceFile, SliceSource, build_onto, scratch_dir, tier_path,
 };
 #[cfg(test)]
 pub(crate) use build::{Built, build, first_contribution_difference};
@@ -269,7 +270,7 @@ const LAYER_FETCH_CONCURRENCY: usize = 64;
 const SLICE_WRITE_CONCURRENCY: usize = 2 * LAYER_FETCH_CONCURRENCY;
 
 /// Fan-out of the tiered fold a commit applies to its root's layers (see
-/// [`fold_tail`]). A lookup opens one slice per layer, so a root that only
+/// [`tail_folds`]). A lookup opens one slice per layer, so a root that only
 /// ever appended would cost one slice per commit since the last optimize;
 /// folding every run of this many layers of one size level into one keeps
 /// fewer than this many per level, a logarithmic number in all, while a
@@ -1350,7 +1351,7 @@ pub(crate) async fn append_delta(
 /// prior root's superfile count, so earlier postings keep their meaning.
 /// Content-addressed throughout: a retry after a lost CAS re-derives the
 /// same slice hashes and re-PUTs them as no-ops. A fold the root's layers
-/// call for merges on `pool` ([`fold_tail`]).
+/// call for merges on `pool` ([`fold_for_publish`]).
 pub(crate) async fn prepare_delta(
     storage: &Arc<dyn StorageProvider>,
     prior: Option<Root>,
@@ -1429,7 +1430,7 @@ pub(crate) async fn reserve_layer(
 /// A delta layer ([`prepare_delta`]) for a commit that may retry: the layer is built once,
 /// numbered from `prior`'s length, and kept in `reserved`. A call at that
 /// length appends it, writing only the root unless the root's layers make a
-/// run [`fold_tail`] merges, on `pool`. When `prior`'s list has grown since,
+/// run [`tail_folds`] picks, merged on `pool`. When `prior`'s list has grown since,
 /// the layer is moved to its length and the moved slices written; it is
 /// built again only when it cannot be moved, or the contributions are not
 /// the ones it was built from.
@@ -1553,8 +1554,9 @@ fn remove_spilled(objects: &[(ContentHash, BuiltBytes)]) {
 /// an optimisation, so one that fails is logged and the root published as
 /// far as the folds before it took it, every layer still in it: the
 /// commit it is part of never fails on its account.
+///
 /// The first `named` of `root`'s layers are the ones the root it replaces
-/// named; the rest were written by this publish (see [`fold_tail`]).
+/// named; the rest were written by this publish (see [`tail_folds`]).
 async fn fold_for_publish(
     storage: &Arc<dyn StorageProvider>,
     mut root: Root,
@@ -1562,39 +1564,28 @@ async fn fold_for_publish(
     policy: &BuildPolicy,
     pool: Option<&ThreadPool>,
 ) -> RootToWrite {
-    // A commit's policy knows its superfiles' scoring by id, not by
-    // ordinal — the ordinals are this root's; the fold's merge keys the
-    // tiers it rewrites by ordinal, so the table is laid out by the root
-    // here. A policy that already carries the ordinal table keeps it.
-    let fold_policy = match policy.scoring_by_ordinal.is_empty() {
-        true => BuildPolicy {
-            scoring_by_ordinal: Arc::new(
-                root.superfiles
-                    .iter()
-                    .map(|id| {
-                        policy
-                            .scoring_by_superfile
-                            .get(id)
-                            .cloned()
-                            .unwrap_or_default()
-                    })
-                    .collect(),
-            ),
-            ..policy.clone()
-        },
-        false => policy.clone(),
-    };
-    if let Err(error) = fold_tail(storage, &mut root, named, &fold_policy, pool).await {
-        warn!(%error, "term index: folding layers at commit failed; publishing the root unfolded");
+    let (runs, folded) = tail_folds(&root.layers, named, policy);
+    if !runs.is_empty() {
+        let folds = async {
+            let fold_policy = scoring_for_folds(&root, &folded, policy).await?;
+            fold_runs(storage, &mut root, &runs, &fold_policy, pool).await
+        };
+        if let Err(error) = folds.await {
+            warn!(
+                %error,
+                "term index: folding layers at commit failed; publishing the root unfolded"
+            );
+        }
     }
     RootToWrite::new(&root)
 }
 
-/// Merge each run of layers [`next_fold`] picks into one, the merge on
-/// `pool`, until it picks none. Sizes are the slice bytes the root records,
-/// so no slice is read to decide. Ordinals are unchanged: a fold is the
-/// same postings in fewer slices, and its run is consecutive, so every
-/// reader of the folded root answers as it did, in the same order.
+/// The runs of `layers` a commit's publish folds, each merged into one
+/// ([`fold_runs`]), as [`next_fold`] picks them until it picks none. Sizes
+/// are the slice bytes the root records, so no slice is read to decide.
+/// Ordinals are unchanged: a fold is the same postings in fewer slices, and
+/// its run is consecutive, so every reader of the folded root answers as it
+/// did, in the same order.
 ///
 /// This is what keeps a lookup cheap on a table taking a stream of
 /// commits: each commit appends one layer and a lookup opens one slice per
@@ -1603,27 +1594,57 @@ async fn fold_for_publish(
 /// commit pays is amortized to the same logarithm, as each posting is
 /// rewritten about once per level it climbs.
 ///
-/// `root` changes only once a fold's merged slices are written, so a fold
-/// that fails leaves it as the last one that succeeded made it.
-///
 /// Only the first `named` layers, the ones the root this publish replaces
 /// named, are folded, and a layer a fold made here is not folded again.
 /// The others' slices were written by this publish and no root names them
 /// yet: a fold that retired them would leave objects no root ever named,
 /// which the commit's sweep, reading what retired roots named, could not
 /// find. A publish that carries several appends adds a layer for each.
-pub(crate) async fn fold_tail(
+///
+/// So the runs follow from the recorded sizes alone, with nothing merged.
+/// Returned in fold order, each indexing the layers as the runs before it
+/// left them, with the ordinal range of every layer they fold.
+fn tail_folds(
+    layers: &[Layer],
+    named: usize,
+    policy: &BuildPolicy,
+) -> (Vec<Range<usize>>, Vec<Option<Range<u32>>>) {
+    // Most commits fold nothing, so the layers are copied only once a run
+    // is found. A merged layer never folds again here, so a placeholder
+    // stands in for it: its size is never read.
+    let mut layers = Cow::Borrowed(layers);
+    let mut foldable: Vec<bool> = (0..layers.len()).map(|i| i < named).collect();
+    let (mut runs, mut folded) = (Vec::new(), Vec::new());
+    while let Some(run) = next_fold(&layers, &foldable, policy) {
+        folded.extend(
+            layers[run.clone()]
+                .iter()
+                .map(|layer| layer.ordinals.clone()),
+        );
+        let planned = layers.to_mut();
+        planned.drain(run.clone());
+        planned.insert(run.start, Layer::default());
+        foldable.drain(run.clone());
+        foldable.insert(run.start, false);
+        runs.push(run);
+    }
+    (runs, folded)
+}
+
+/// Merge each of `runs` ([`tail_folds`]) of `root`'s layers into one, the
+/// merge on `pool`. `root` changes only once a fold's merged slices are
+/// written, so a fold that fails leaves it as the last one that succeeded
+/// made it.
+async fn fold_runs(
     storage: &Arc<dyn StorageProvider>,
     root: &mut Root,
-    named: usize,
+    runs: &[Range<usize>],
     policy: &BuildPolicy,
     pool: Option<&ThreadPool>,
 ) -> Result<(), TermIndexError> {
     // Every ordinal keeps its place: the fold renumbers nothing.
     let ordinals: Vec<Option<u32>> = (0..root.superfiles.len() as u32).map(Some).collect();
-    // Whether each layer is one the replaced root named.
-    let mut foldable: Vec<bool> = (0..root.layers.len()).map(|i| i < named).collect();
-    while let Some(run) = next_fold(root, &foldable, policy) {
+    for run in runs {
         let merged = fold_layers(
             storage,
             &root.layers[run.clone()],
@@ -1635,10 +1656,61 @@ pub(crate) async fn fold_tail(
         .await?;
         root.layers.drain(run.clone());
         root.layers.insert(run.start, merged);
-        foldable.drain(run.clone());
-        foldable.insert(run.start, false);
     }
     Ok(())
+}
+
+/// `policy` with the scoring the folds of `root` key the tiers they rewrite
+/// by, laid out by `root`'s ordinals. A commit's policy knows its
+/// superfiles' scoring by id, as the ordinals are this root's; one that
+/// already carries the ordinal table keeps it. A superfile of a folded
+/// layer (`folded`, each layer's ordinal range, `None` for any) that the
+/// policy leaves out is asked of its [`BuildPolicy::scoring_source`].
+async fn scoring_for_folds(
+    root: &Root,
+    folded: &[Option<Range<u32>>],
+    policy: &BuildPolicy,
+) -> Result<BuildPolicy, TermIndexError> {
+    if !policy.scoring_by_ordinal.is_empty() {
+        return Ok(policy.clone());
+    }
+    let known = &policy.scoring_by_superfile;
+    let mut asked = HashMap::new();
+    if let Some(source) = &policy.scoring_source {
+        let every = 0..root.superfiles.len() as u32;
+        let ordinals: BTreeSet<u32> = folded
+            .iter()
+            .flat_map(|range| range.clone().unwrap_or_else(|| every.clone()))
+            .collect();
+        // An ordinal past a malformed root's superfiles is skipped rather
+        // than panicking the commit.
+        let superfiles: Vec<(Uuid, i128)> = ordinals
+            .iter()
+            .filter_map(|&o| {
+                let id = *root.superfiles.get(o as usize)?;
+                let id_min = *root.id_mins.get(o as usize)?;
+                (!id.is_nil() && !known.contains_key(&id)).then_some((id, id_min))
+            })
+            .collect();
+        if !superfiles.is_empty() {
+            asked = source.scoring_of(&superfiles).await?;
+        }
+    }
+    let scoring_by_ordinal = root
+        .superfiles
+        .iter()
+        .map(|id| {
+            known
+                .get(id)
+                .or_else(|| asked.get(id))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    Ok(BuildPolicy {
+        scoring_by_ordinal: Arc::new(scoring_by_ordinal),
+        ..policy.clone()
+    })
 }
 
 /// One fold optimize makes of a root (see [`plan_fold_at_optimize`]): the
@@ -2489,7 +2561,7 @@ fn merged_ordinals(layers: &[Layer], ordinals: &[Option<u32>]) -> Option<Range<u
     Some(range.unwrap_or(0..0))
 }
 
-/// The run of layers [`fold_tail`] merges next: [`FOLD_FAN_OUT`]
+/// The run of layers [`tail_folds`] picks next: [`FOLD_FAN_OUT`]
 /// consecutive layers of one size level whose bytes together fit one
 /// slice of `policy`'s target size. `None` when there is no such run.
 ///
@@ -2510,18 +2582,18 @@ fn merged_ordinals(layers: &[Layer], ordinals: &[Option<u32>]) -> Option<Range<u
 /// A run lies within one stretch of consecutive `foldable` layers, the
 /// ones the root this publish replaces named, so the slices a fold retires
 /// are exactly the ones the sweep reclaims from that root (see
-/// [`fold_tail`]).
-fn next_fold(root: &Root, foldable: &[bool], policy: &BuildPolicy) -> Option<Range<usize>> {
+/// [`tail_folds`]).
+fn next_fold(layers: &[Layer], foldable: &[bool], policy: &BuildPolicy) -> Option<Range<usize>> {
     let mut start = 0;
-    while start < root.layers.len() {
+    while start < layers.len() {
         if !foldable[start] {
             start += 1;
             continue;
         }
-        let end = (start..root.layers.len())
+        let end = (start..layers.len())
             .find(|&i| !foldable[i])
-            .unwrap_or(root.layers.len());
-        if let Some(run) = fold_run(&root.layers[start..end], policy.slice_target_bytes as u64) {
+            .unwrap_or(layers.len());
+        if let Some(run) = fold_run(&layers[start..end], policy.slice_target_bytes as u64) {
             return Some(start + run.start..start + run.end);
         }
         start = end;
@@ -15385,6 +15457,54 @@ mod tests {
         assert_routes_every_commit(&root, &local, unfolded + 1).await;
     }
 
+    /// A [`ScoringSource`] whose every ask fails, counting the asks.
+    #[derive(Debug, Default)]
+    struct FailingScoring {
+        asks: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ScoringSource for FailingScoring {
+        async fn scoring_of(
+            &self,
+            _superfiles: &[(Uuid, i128)],
+        ) -> Result<HashMap<Uuid, BTreeMap<FieldId, ColumnScoring>>, TermIndexError> {
+            self.asks.fetch_add(1, Ordering::SeqCst);
+            Err(TermIndexError::Build("scoring unavailable".into()))
+        }
+    }
+
+    /// A fold whose scoring cannot be read does not fail the commit either:
+    /// the root is published unfolded, every layer in it, and routes as
+    /// before.
+    #[tokio::test]
+    async fn a_fold_whose_scoring_cannot_be_read_publishes_the_root_unfolded() {
+        let dir = TempDir::new().expect("tempdir");
+        let policy = BuildPolicy::default();
+        let (_store_dir, local, base) = store_with_base(&dir, &policy).await;
+        let mut root = base;
+        let unfolded = FOLD_FAN_OUT as u128;
+        for id in 2..=unfolded {
+            root = commit_delta(&dir, &local, root, id, false, &policy).await;
+        }
+        assert_eq!(root.layers.len(), FOLD_FAN_OUT, "nothing folded yet");
+        // The next commit makes a run, and the scoring of the superfiles it
+        // would merge is known only to a source that fails.
+        let source = Arc::new(FailingScoring::default());
+        let asking = BuildPolicy {
+            scoring_source: Some(Arc::clone(&source) as Arc<dyn ScoringSource>),
+            ..policy.clone()
+        };
+        let root = commit_delta(&dir, &local, root, unfolded + 1, false, &asking).await;
+        assert_eq!(source.asks.load(Ordering::SeqCst), 1, "the fold asked");
+        assert_eq!(
+            root.layers.len(),
+            FOLD_FAN_OUT + 1,
+            "the root is published with every layer unfolded"
+        );
+        assert_routes_every_commit(&root, &local, unfolded + 1).await;
+    }
+
     /// A retry that appends its reserved layer onto a winner's root folds
     /// the run beneath it like any delta: the reserved layer, moved to the
     /// winner's length, stays newest, the root is not padded, and every
@@ -16194,7 +16314,16 @@ mod tests {
                 "gc cannot derive the live set either"
             );
 
-            maintenance_only_optimize(&st);
+            // A handle that loads parts on demand refuses to compact, so it
+            // runs the maintenance passes with the compact step off.
+            let maintenance = match eager_load_threshold {
+                0 => maintenance_only_options().with_steps(OptimizeSteps {
+                    compact: false,
+                    ..OptimizeSteps::default()
+                }),
+                _ => maintenance_only_options(),
+            };
+            st.optimize(&maintenance).expect("optimize");
             let reader = st.reader().expect("reader");
             assert!(reader.count("title", "alpha", BoolMode::Or).expect("count") > 0);
             assert!(

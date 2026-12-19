@@ -85,6 +85,7 @@ use arrow_array::{
     LargeStringArray, RecordBatch, UInt32Array,
 };
 use arrow_schema::{Field, Schema};
+use async_trait::async_trait;
 use blake3::Hasher as Blake3Hasher;
 use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -194,8 +195,8 @@ use crate::{
         idempotency::{self, IdempotencyToken, OwnedToken, TokenRefused, TokenStatus},
         manifest::{
             CellVectorSummary, ClusterCentroids, ConstantColumns, FtsSummaryAgg, ManifestSnapshot,
-            RabitqAdmitContext, RebuiltParts, RoutingRef, ScalarStatsAgg, SubsectionOffsets,
-            SuperfileEntry, SuperfileUri, VectorSummary,
+            PartScope, RabitqAdmitContext, RebuiltParts, RoutingRef, ScalarStatsAgg,
+            SubsectionOffsets, SuperfileEntry, SuperfileUri, VectorSummary,
             bloom::BloomBuilder,
             commit::{get_current_manifest_etag, manifest_uri},
             list::{
@@ -624,6 +625,9 @@ struct PendingUpdateEntry {
     token: Option<OwnedToken>,
     target_ids: Vec<i128>,
     preallocated_superfile_id: uuid::Uuid,
+    /// The id of a manifest read before `preallocated_superfile_id` was
+    /// minted: any publish of that superfile lands past it.
+    minted_after: u64,
     minted_id_spans: Vec<IdSpan>,
     new_row_count: u32,
     new_row_content_hash: String,
@@ -2609,6 +2613,7 @@ impl SupertableWriter {
             return Ok(PendingUpdate { matched: 0 });
         }
 
+        let minted_after = self.inner.manifest.load().get_manifest_id();
         // Reserve _id range + preallocate superfile id + mint
         // wal_id under one lock so the relative ordering is
         // deterministic and visible to any recovery replay.
@@ -2657,6 +2662,7 @@ impl SupertableWriter {
             wal_id: WalId(wal_id_value),
             target_ids,
             preallocated_superfile_id,
+            minted_after,
             minted_id_spans,
             new_row_count: matched as u32,
             new_row_content_hash: content_hash,
@@ -2886,6 +2892,7 @@ impl SupertableWriter {
         let supertable = Supertable::from_inner(Arc::clone(&self.inner));
         let wal_id = entry.wal_id;
         let preallocated_superfile_id = entry.preallocated_superfile_id;
+        let minted_after = entry.minted_after;
         let ipc_bytes = entry.ipc_bytes.clone();
         let owner = self.inner.handle_id;
         let drive_op_stats = self.op_stats.clone();
@@ -2921,6 +2928,7 @@ impl SupertableWriter {
                 &wal_doc,
                 &etag,
                 ipc_bytes,
+                minted_after,
                 drive_op_stats,
             )
             .await;
@@ -2939,15 +2947,29 @@ impl SupertableWriter {
                     // advance past them) leave the old rows live beside
                     // them: finish the update soon rather than at the next
                     // open, and before a retry under its token is skipped.
-                    // A manifest that cannot be read to tell leaves the WAL
-                    // to the sweep the next open runs.
-                    if pipeline::manifest_contains(
+                    // A manifest that cannot be read to tell counts as
+                    // published.
+                    let published = pipeline::manifest_contains(
                         &supertable.inner().manifest.load_full(),
                         preallocated_superfile_id,
+                        PartScope::WrittenAfter(minted_after),
                     )
                     .await
-                    .unwrap_or(false)
-                    {
+                    .unwrap_or_else(|error| {
+                        // Noted all the same. A WAL still in its intent
+                        // state is driven again from its append, so the
+                        // update this call reports failed can land within
+                        // seconds rather than at the next open, as recovery
+                        // would land it anyway.
+                        warn!(
+                            wal_id = ?wal_id,
+                            error = %error,
+                            "could not read whether a failed update published its rows; \
+                             finishing it as if it did"
+                        );
+                        true
+                    });
+                    if published {
                         supertable.inner().unfinished_wals.note(wal_id);
                     }
                     return Err(cause.into());
@@ -3497,6 +3519,8 @@ impl SupertableWriter {
             bootstrap_grid: false,
             idempotency_token: self.idempotency_token.clone(),
             mark_mutation_tokens: false,
+            rival_publish: None,
+            stamped_rows: Vec::new(),
         };
         let scalar_schema = manifest.scalar_schema();
         let stats = self.op_stats.clone();
@@ -3921,6 +3945,8 @@ impl SupertableWriter {
             bootstrap_grid: pending_gvi.is_some(),
             idempotency_token: self.idempotency_token.clone(),
             mark_mutation_tokens: false,
+            rival_publish: None,
+            stamped_rows: Vec::new(),
         };
 
         // Vector commit: same row-shard fanout as the legacy path. Each writer
@@ -4470,15 +4496,16 @@ impl SupertableWriter {
                 .iter()
                 .flat_map(|one| one.batch.new_entries.iter().map(|e| e.superfile_id))
                 .collect();
-            let published_after = claim.held.iter().map(|one| one.staged_after).min();
+            let scope = claim
+                .held
+                .iter()
+                .map(|one| one.staged_after)
+                .min()
+                .map_or(PartScope::Every, PartScope::WrittenAfter);
             let listed = bridge_on_runtime(
                 async move {
                     inner.refresh().await?;
-                    inner
-                        .manifest
-                        .load_full()
-                        .listed_of(held, published_after)
-                        .await
+                    inner.manifest.load_full().listed_of(held, scope).await
                 },
                 &inner.query_runtime(),
             )
@@ -10099,6 +10126,8 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             bootstrap_grid: false,
             idempotency_token: None,
             mark_mutation_tokens: false,
+            rival_publish: None,
+            stamped_rows: Vec::new(),
         };
         let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
         // Build the resident `hnsw` graph NOW, against a PROSPECTIVE manifest
@@ -13475,6 +13504,8 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
         bootstrap_grid: false,
         idempotency_token: None,
         mark_mutation_tokens: false,
+        rival_publish: None,
+        stamped_rows: Vec::new(),
     };
     let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
     let new_manifest = match persist_commit_async(
@@ -14104,6 +14135,8 @@ pub(in crate::supertable) async fn split_repack_bulk(
         bootstrap_grid: false,
         idempotency_token: None,
         mark_mutation_tokens: false,
+        rival_publish: None,
+        stamped_rows: Vec::new(),
     };
     let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
     let new_manifest = match persist_commit_async(
@@ -15305,6 +15338,8 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             bootstrap_grid: false,
             idempotency_token: None,
             mark_mutation_tokens: false,
+            rival_publish: None,
+            stamped_rows: Vec::new(),
         };
         let base = Arc::new(list_metadata.apply(&manifest));
         let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
@@ -16158,7 +16193,9 @@ pub(in crate::supertable) async fn stamp_term_index(
                     .await
                     .map_err(|e| BuildError::Store(e.to_string()))?;
                 let policy = term_index::BuildPolicy {
-                    scoring_by_superfile: Arc::new(scoring_by_superfile(&old)),
+                    // Every listed superfile, not the flat view: on a lazily
+                    // loaded handle that holds only the parts read so far.
+                    scoring_by_superfile: Arc::new(scoring_by_superfile(&old, &entries)),
                     ..old.options.term_index_build_policy()
                 };
                 let live: HashSet<Uuid> = entries.iter().map(|e| e.superfile_id).collect();
@@ -16274,7 +16311,11 @@ pub(in crate::supertable) async fn stamp_term_index(
                                 )));
                         }
                         let policy = term_index::BuildPolicy {
-                            scoring_by_ordinal: Arc::new(scoring_by_ordinal(&old, fold.superfiles())),
+                            scoring_by_ordinal: Arc::new(scoring_by_ordinal(
+                                &old,
+                                &entries,
+                                fold.superfiles(),
+                            )),
                             ..policy.clone()
                         };
                         let io = term_index::FoldIo {
@@ -16451,34 +16492,79 @@ fn term_index_scratch(policy: &term_index::BuildPolicy) -> io::Result<TempDir> {
 }
 
 /// Per superfile of `superfiles`, by position, the average length and
-/// parameters each text column scores at, as the manifest records them:
-/// what a merge keys the superfile's tier entries at. A superfile the
-/// manifest does not list, or a column it records no average for, is left
-/// out and keys at the default.
+/// parameters each text column scores at, as `listed` (the superfiles the
+/// manifest lists) records them: what a merge keys the superfile's tier
+/// entries at. A superfile not in `listed`, or a column it records no
+/// average for, is left out and keys at the default.
 pub(in crate::supertable) fn scoring_by_ordinal(
     manifest: &ManifestSnapshot,
+    listed: &[Arc<SuperfileEntry>],
     superfiles: &[Uuid],
 ) -> Vec<BTreeMap<FieldId, term_index::ColumnScoring>> {
-    let mut by_id = scoring_by_superfile(manifest);
+    let mut by_id = scoring_by_superfile(manifest, listed);
     superfiles
         .iter()
         .map(|id| by_id.remove(id).unwrap_or_default())
         .collect()
 }
 
-/// Each superfile's scoring facts per full-text column, by superfile id:
-/// what [`scoring_by_ordinal`] lays out by a root's ordinals, and what a
-/// commit hands the fold that may follow it, before its ordinals exist.
+/// The scoring a commit's fold reads for superfiles the committing handle
+/// does not hold, from the parts of the manifest the commit builds on. A
+/// superfile's scoring is fixed when it is built, so any manifest listing it
+/// records the same.
+struct ListedScoring(Arc<ManifestSnapshot>);
+
+impl fmt::Debug for ListedScoring {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ListedScoring")
+            .field(&self.0.get_manifest_id())
+            .finish()
+    }
+}
+
+#[async_trait]
+impl term_index::ScoringSource for ListedScoring {
+    async fn scoring_of(
+        &self,
+        superfiles: &[(Uuid, i128)],
+    ) -> Result<HashMap<Uuid, BTreeMap<FieldId, term_index::ColumnScoring>>, TermIndexError> {
+        let mut id_mins: Vec<i128> = superfiles.iter().map(|&(_, id_min)| id_min).collect();
+        id_mins.sort_unstable();
+        let wanted: HashSet<Uuid> = superfiles.iter().map(|&(id, _)| id).collect();
+        // A superfile's smallest id lies in its part's id range.
+        let covering =
+            self.0
+                .superfiles_covering_ids(&id_mins)
+                .await
+                .map_err(|error| match error {
+                    ManifestLoadError::Storage(error) => TermIndexError::Storage(error),
+                    error => TermIndexError::Build(format!(
+                        "reading the manifest parts a fold's scoring is in: {error}"
+                    )),
+                })?;
+        let listed: Vec<Arc<SuperfileEntry>> = covering
+            .iter()
+            .filter(|entry| wanted.contains(&entry.superfile_id))
+            .cloned()
+            .collect();
+        Ok(scoring_by_superfile(&self.0, &listed))
+    }
+}
+
+/// Each superfile of `listed`'s scoring facts per full-text column of
+/// `manifest`, by superfile id: what [`scoring_by_ordinal`] lays out by a
+/// root's ordinals, and what a commit hands the fold that may follow it,
+/// before its ordinals exist.
 fn scoring_by_superfile(
     manifest: &ManifestSnapshot,
+    listed: &[Arc<SuperfileEntry>],
 ) -> HashMap<Uuid, BTreeMap<FieldId, term_index::ColumnScoring>> {
     let columns: Vec<(FieldId, Bm25Params)> = manifest
         .fts_configs()
         .iter()
         .filter_map(|c| Some((manifest.field_id(&c.column)?, c.bm25)))
         .collect();
-    manifest
-        .superfiles
+    listed
         .iter()
         .map(|entry| {
             let scoring = columns
@@ -16939,6 +17025,18 @@ pub(crate) struct CommitListMetadata {
     /// keeps the table at the major engines unaware of WAL tokens refuse
     /// (see `Idempotency::mutation_tokens`).
     pub(crate) mark_mutation_tokens: bool,
+    /// Set for a commit whose superfiles another driver may publish too: an
+    /// update's replacement rows, which a sweep can drive from its WAL. The
+    /// parts such a publish is listed in. Each attempt refuses a superfile
+    /// they list, as [`ManifestSnapshot::update`] does from the parts it
+    /// holds, which on a lazily loaded base are not all of them. `None`
+    /// when only this call knows the superfiles.
+    pub(crate) rival_publish: Option<PartScope<'static>>,
+    /// The sorted, deduplicated ids of the rows `tombstone_stamps` retire.
+    /// Each stamped superfile holds one of them, so on a lazily loaded base
+    /// only the parts covering them are read to find which stamped
+    /// superfiles are still listed. Empty reads every part.
+    pub(crate) stamped_rows: Vec<i128>,
 }
 
 impl CommitListMetadata {
@@ -16966,6 +17064,8 @@ impl CommitListMetadata {
             && self.schema.is_none()
             && self.idempotency_token.is_none()
             && !self.mark_mutation_tokens
+            && self.rival_publish.is_none()
+            && self.stamped_rows.is_empty()
     }
 
     /// Whether `base` records this commit's idempotency token, so the rows
@@ -17024,8 +17124,10 @@ impl CommitListMetadata {
         &self,
         manifest: Arc<ManifestSnapshot>,
         new_entries: &[Arc<SuperfileEntry>],
+        published_after: Option<u64>,
     ) -> Result<CommitLanding, SupertableCommitError> {
-        if let Some(published) = published_in(manifest, new_entries, None).await? {
+        let scope = self.published_scope(published_after);
+        if let Some(published) = published_in(manifest, new_entries, scope).await? {
             return Ok(CommitLanding::Published(published));
         }
         match &self.idempotency_token {
@@ -17036,6 +17138,43 @@ impl CommitListMetadata {
                 )))
             }
             _ => Ok(CommitLanding::TokenHeld),
+        }
+    }
+
+    /// The parts a publish of this commit's superfiles is listed in: where a
+    /// rival driver's would be ([`Self::rival_publish`]), else the parts
+    /// written after `published_after`, a manifest read before this call's
+    /// first attempt.
+    fn published_scope(&self, published_after: Option<u64>) -> PartScope<'static> {
+        self.rival_publish
+            .unwrap_or(published_after.map_or(PartScope::Every, PartScope::WrittenAfter))
+    }
+
+    /// Refuse `new_entries` when a rival driver has published one of them
+    /// into `base` (see [`Self::rival_publish`]). A base whose resident view
+    /// is the whole table is left to [`ManifestSnapshot::update`].
+    async fn refuse_rival_publish(
+        &self,
+        base: &ManifestSnapshot,
+        new_entries: &[Arc<SuperfileEntry>],
+    ) -> Result<(), SupertableCommitError> {
+        let Some(scope) = self.rival_publish else {
+            return Ok(());
+        };
+        if base.complete_flat_superfiles().is_some() {
+            return Ok(());
+        }
+        let listed = base
+            .listed_of(new_entries.iter().map(|e| e.superfile_id).collect(), scope)
+            .await
+            .map_err(|e| {
+                SupertableCommitError::ManifestError(ManifestError::ManifestLoadError(e))
+            })?;
+        match listed.into_iter().next() {
+            Some(superfile_id) => Err(SupertableCommitError::ManifestError(
+                ManifestError::SuperfileAlreadyListed { superfile_id },
+            )),
+            None => Ok(()),
         }
     }
 
@@ -17123,8 +17262,12 @@ impl CommitListMetadata {
         let Some(stamps) = &self.tombstone_stamps else {
             return Ok(self.apply_with_tombstone_listed(base, &BTreeSet::new()));
         };
+        let scope = match self.stamped_rows.is_empty() {
+            true => PartScope::Every,
+            false => PartScope::Covering(&self.stamped_rows),
+        };
         let listed: BTreeSet<Uuid> = base
-            .listed_of(stamps.iter().copied().collect(), None)
+            .listed_of(stamps.iter().copied().collect(), scope)
             .await
             .map_err(|e| SupertableCommitError::ManifestError(ManifestError::ManifestLoadError(e)))?
             .into_iter()
@@ -17262,7 +17405,9 @@ async fn persist_commit_with_layer_async(
             // committed. Checked before the schema, whose move a retry of a
             // committed write would otherwise be refused for.
             if list_metadata.token_held_in(&old)? {
-                return list_metadata.settle_held_token(old, &new_entries).await;
+                return list_metadata
+                    .settle_held_token(old, &new_entries, published_after)
+                    .await;
             }
             list_metadata.check_base(&old)?;
             // Re-apply call-site stamps on every attempt. A pre-store of these
@@ -17294,6 +17439,9 @@ async fn persist_commit_with_layer_async(
                 ),
                 None => base,
             };
+            list_metadata
+                .refuse_rival_publish(&base, &new_entries)
+                .await?;
             let pending_writes = &mut pending_storage_writes;
             let pending_replaces = &mut pending_storage_replaces;
             match try_commit_attempt(
@@ -17340,7 +17488,7 @@ async fn persist_commit_with_layer_async(
                                  again"
                             );
                             return list_metadata
-                                .settle_held_token(refreshed, &new_entries)
+                                .settle_held_token(refreshed, &new_entries, published_after)
                                 .await;
                         }
                         Ok(false) => {}
@@ -17351,7 +17499,7 @@ async fn persist_commit_with_layer_async(
                             return match published_by_earlier_attempt(
                                 inner,
                                 &new_entries,
-                                published_after,
+                                list_metadata.published_scope(published_after),
                             )
                             .await
                             {
@@ -17368,7 +17516,8 @@ async fn persist_commit_with_layer_async(
                     // Nothing is recorded for the deferred sweep here: the attempt that landed was
                     // an earlier one, whose base this loop no longer holds, and `published` may be
                     // several commits past it. What that commit replaced is left to the listing sweep.
-                    match published_by_earlier_attempt(inner, &new_entries, published_after).await {
+                    let scope = list_metadata.published_scope(published_after);
+                    match published_by_earlier_attempt(inner, &new_entries, scope).await {
                         Ok(Some(published)) => return Ok(CommitLanding::Published(published)),
                         Ok(None) => {}
                         Err(e) => {
@@ -17414,35 +17563,31 @@ async fn persist_commit_with_layer_async(
 ///    write, and reports `PreconditionFailed`.
 ///  - the commit sees `WriteContentionExhausted`, as for a real lost race.
 ///
-/// `published_after` is the id of a manifest read before the first attempt
-/// (see [`ManifestSnapshot::listed_of`]): only the parts written since are
-/// read, so on a lazily loaded table the check costs the parts the racing
-/// commits wrote, not the whole list.
+/// `scope` is the parts such a publish is listed in, typically those written
+/// after a manifest read before the first attempt (see [`PartScope`]): on a
+/// lazily loaded table the check costs the parts the racing commits wrote,
+/// not the whole list.
 ///
 /// Always `None` for a commit that adds no superfiles.
 async fn published_by_earlier_attempt(
     inner: &SupertableInner,
     new_entries: &[Arc<SuperfileEntry>],
-    published_after: Option<u64>,
+    scope: PartScope<'_>,
 ) -> Result<Option<Arc<ManifestSnapshot>>, SupertableCommitError> {
-    published_in(inner.manifest.load_full(), new_entries, published_after).await
+    published_in(inner.manifest.load_full(), new_entries, scope).await
 }
 
 /// `refreshed`, when it lists every one of `new_entries`: see
 /// [`published_by_earlier_attempt`]. A listing of only some of them is
 /// refused, and a commit with no superfiles is never found published.
-/// `published_after` scopes the parts read as
-/// [`ManifestSnapshot::listed_of`] does; `None` reads every part.
+/// `scope` is the parts read (see [`ManifestSnapshot::listed_of`]).
 async fn published_in(
     refreshed: Arc<ManifestSnapshot>,
     new_entries: &[Arc<SuperfileEntry>],
-    published_after: Option<u64>,
+    scope: PartScope<'_>,
 ) -> Result<Option<Arc<ManifestSnapshot>>, SupertableCommitError> {
     let listed = refreshed
-        .listed_of(
-            new_entries.iter().map(|e| e.superfile_id).collect(),
-            published_after,
-        )
+        .listed_of(new_entries.iter().map(|e| e.superfile_id).collect(), scope)
         .await
         .map_err(|e| SupertableCommitError::ManifestError(ManifestError::ManifestLoadError(e)))?;
     let (listed_ids, unlisted_ids): (Vec<Uuid>, Vec<Uuid>) = new_entries
@@ -18055,10 +18200,20 @@ pub(crate) async fn try_commit_attempt(
                 false => current_manifest.holds_no_superfiles(),
             };
         // The fold that may follow the commit keys the tiers it rewrites by
-        // each superfile's own scoring; the manifest being committed holds
-        // the new superfiles' facts as well as the old.
+        // each superfile's own scoring, taken from the manifest being
+        // committed. When that manifest lists only some of its superfiles,
+        // as on a handle that loads parts on demand, the rest are read from
+        // the base's parts, and only when a fold runs.
+        let scoring_source = new_manifest.complete_flat_superfiles().is_none().then(|| {
+            Arc::new(ListedScoring(Arc::clone(&current_manifest)))
+                as Arc<dyn term_index::ScoringSource>
+        });
         let policy = term_index::BuildPolicy {
-            scoring_by_superfile: Arc::new(scoring_by_superfile(&new_manifest)),
+            scoring_by_superfile: Arc::new(scoring_by_superfile(
+                &new_manifest,
+                new_manifest.get_all_superfiles(),
+            )),
+            scoring_source,
             ..current_manifest.options.term_index_build_policy()
         };
         let store = &storage;
@@ -18781,6 +18936,8 @@ mod tests {
         piece_fault::{FailingPieces, PIECE_FAULT},
         *,
     };
+    #[cfg(feature = "graph-index")]
+    use crate::config::OptimizeSteps;
     #[cfg(unix)]
     use crate::test_helpers::links::assert_cache_copies_are_links;
     use crate::{
@@ -18802,7 +18959,7 @@ mod tests {
         },
         supertable::{
             SupertableOptions,
-            error::QueryError,
+            error::{OptimizeError, QueryError},
             gc::superseded::reclaim,
             handle::{Supertable, SupertableReader, probe_open_before_registering},
             manifest::{
@@ -24019,6 +24176,54 @@ mod tests {
     }
 
     #[test]
+    fn a_landed_pointer_write_is_found_on_a_lazily_opened_table() {
+        // As above, through a handle that loads no part at open: the
+        // read-back looks for this commit in the parts written since it
+        // began, which the handle has not loaded.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let options = || options_id_title_serial().with_storage(Arc::clone(&storage));
+        let st = Supertable::create(options()).expect("create");
+        st.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("append");
+        drop(st);
+        let lazy = Supertable::open(options().with_eager_load_threshold(0)).expect("open lazily");
+
+        faults.fail_with(
+            FaultKind::LandedThenFailed,
+            FaultOp::PutIfMatch,
+            POINTER_PATH,
+            1,
+        );
+        lazy.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("an append that landed returns Ok");
+        assert_eq!(faults.fired(), 1, "the pointer write failed after landing");
+
+        let staged = [lazy
+            .stage(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("stage")];
+        faults.fail_with(
+            FaultKind::LandedThenFailed,
+            FaultOp::PutIfMatch,
+            POINTER_PATH,
+            1,
+        );
+        lazy.commit_staged(&staged)
+            .expect("a staged commit that landed returns Ok");
+        assert_eq!(
+            faults.fired(),
+            2,
+            "the second pointer write failed after landing"
+        );
+        let reopened =
+            Supertable::open(options_id_title_serial().with_storage(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
     fn a_pointer_write_that_failed_without_landing_reports_the_error() {
         // The pointer PUT fails before landing: the read-back finds the
         // pointer where the commit found it, so the error stands and
@@ -24632,7 +24837,7 @@ mod tests {
         };
         let settle = |metadata: &CommitListMetadata, entries: &[Arc<SuperfileEntry>]| {
             bridge_on_runtime(
-                metadata.settle_held_token(Arc::clone(&manifest), entries),
+                metadata.settle_held_token(Arc::clone(&manifest), entries, None),
                 &st.inner().query_runtime(),
             )
         };
@@ -24821,7 +25026,7 @@ mod tests {
 
         let attempt = |entries: &[Arc<SuperfileEntry>]| {
             bridge_on_runtime(
-                published_by_earlier_attempt(st.inner(), entries, None),
+                published_by_earlier_attempt(st.inner(), entries, PartScope::Every),
                 &st.inner().query_runtime(),
             )
         };
@@ -24834,6 +25039,58 @@ mod tests {
                 ..
             })) => {}
             other => panic!("some listed: expected SuperfileAlreadyListed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_rival_publish_in_a_part_not_yet_loaded_is_refused() {
+        // A sweep driving an update's WAL may publish its superfile while the
+        // update's own driver is still committing it. A lazily opened handle
+        // holds none of the parts, so the commit must look for that publish
+        // in the parts it has not read, or it lists the superfile twice.
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let options = || options_id_title_serial().with_storage(Arc::clone(&storage));
+        let st = Supertable::create(options()).expect("create");
+        let minted_after = st.inner().manifest.load().get_manifest_id();
+        st.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("append");
+        let published = st.inner().manifest.load().get_all_superfiles()[0].clone();
+        drop(st);
+
+        for threshold in [0, u32::MAX] {
+            let handle =
+                Supertable::open(options().with_eager_load_threshold(threshold)).expect("open");
+            let again = persist_commit(
+                handle.inner(),
+                Arc::clone(&storage),
+                vec![Arc::clone(&published)],
+                &[],
+                Vec::new(),
+                Vec::new(),
+                CommitListMetadata {
+                    rival_publish: Some(PartScope::WrittenAfter(minted_after)),
+                    ..CommitListMetadata::empty()
+                },
+                Vec::new(),
+                |_| {},
+            );
+            assert!(
+                matches!(
+                    again,
+                    Err(SupertableCommitError::ManifestError(
+                        ManifestError::SuperfileAlreadyListed { superfile_id }
+                    )) if superfile_id == published.superfile_id
+                ),
+                "threshold {threshold}: {again:?}"
+            );
+            let reopened = Supertable::open(options()).expect("reopen");
+            assert_eq!(
+                reopened.inner().manifest.load().get_all_superfiles().len(),
+                1,
+                "threshold {threshold}: listed once"
+            );
         }
     }
 
@@ -24861,7 +25118,7 @@ mod tests {
             "no part is read yet"
         );
         let published = bridge_on_runtime(
-            published_by_earlier_attempt(lazy.inner(), &[listed], None),
+            published_by_earlier_attempt(lazy.inner(), &[listed], PartScope::Every),
             &lazy.inner().query_runtime(),
         )
         .expect("the parts load");
@@ -24912,7 +25169,7 @@ mod tests {
             published_by_earlier_attempt(
                 lazy.inner(),
                 std::slice::from_ref(&listed),
-                Some(published_after),
+                PartScope::WrittenAfter(published_after),
             ),
             &runtime,
         )
@@ -24936,7 +25193,7 @@ mod tests {
             published_by_earlier_attempt(
                 lazy.inner(),
                 std::slice::from_ref(&unlisted),
-                Some(published_after),
+                PartScope::WrittenAfter(published_after),
             ),
             &runtime,
         )
@@ -24944,7 +25201,7 @@ mod tests {
         assert!(missed.is_none(), "listed nowhere: not published");
         assert!(
             bridge_on_runtime(
-                published_by_earlier_attempt(lazy.inner(), &[unlisted], None),
+                published_by_earlier_attempt(lazy.inner(), &[unlisted], PartScope::Every),
                 &runtime,
             )
             .is_err(),
@@ -25069,6 +25326,288 @@ mod tests {
         assert!(
             matches!(&err, InfinoError::Schema(SchemaError::NotEmpty { column }) if column == "score"),
             "{err}"
+        );
+    }
+
+    /// Rows a lazily reopened table is given before maintenance runs on it.
+    const LAZY_MAINTENANCE_TITLES: [&str; 6] =
+        ["alpha", "bravo", "charlie", "delta", "echo", "golf"];
+
+    /// A merge target, fill floor and group size every pair of one-row
+    /// superfiles qualifies for.
+    fn merge_every_small_file() -> OptimizeOptions {
+        OptimizeOptions::compact(CompactionSettings {
+            target_superfile_size_mb: 1,
+            min_fill_percent: 1,
+            min_superfiles_for_merge: 2,
+            ..CompactionSettings::default()
+        })
+    }
+
+    /// How many of the parts `manifest` lists it holds loaded.
+    fn cached_parts(manifest: &ManifestSnapshot) -> usize {
+        manifest
+            .get_all_list_entries()
+            .iter()
+            .filter(|entry| manifest.get_cached_part_by_id(&entry.part_id).is_some())
+            .count()
+    }
+
+    #[test]
+    fn gc_on_a_lazily_opened_table_keeps_its_deleted_rows_deleted() {
+        // The sweep keeps a tombstone sidecar only for a superfile it knows
+        // is listed. A lazily opened handle has loaded none of the parts that
+        // list them, and a sidecar the sweep missed would be deleted and its
+        // rows read as live again.
+        let directory = TempDir::new().expect("tempdir");
+        let st = Supertable::create(part_per_commit_options(&directory)).expect("create");
+        for title in LAZY_MAINTENANCE_TITLES {
+            st.append(&row(title)).expect("append");
+        }
+        let deleted = st.delete(col("title").eq(lit("alpha"))).expect("delete");
+        assert_eq!(deleted.n_tombstoned(), 1);
+        drop(st);
+        let lazy =
+            Supertable::open(part_per_commit_options(&directory).with_eager_load_threshold(0))
+                .expect("open lazily");
+        lazy.gc(Duration::ZERO).expect("gc");
+        assert_eq!(
+            cached_parts(&lazy.inner().manifest.load()),
+            0,
+            "gc leaves the handle lazy"
+        );
+        drop(lazy);
+        let reopened = Supertable::open(part_per_commit_options(&directory)).expect("reopen");
+        assert!(
+            hit_titles(&reopened, "alpha", LAZY_MAINTENANCE_TITLES.len()).is_empty(),
+            "the deleted row stays deleted"
+        );
+        assert_eq!(
+            hit_titles(&reopened, "bravo", LAZY_MAINTENANCE_TITLES.len()).len(),
+            1,
+            "the others stay"
+        );
+    }
+
+    /// Whether a sealed round that landed nothing earns its budget back,
+    /// having last seen `before` (`None`: this is the first round) and now
+    /// seeing `now`.
+    fn sealed_round_refunds(
+        handle: &Supertable,
+        before: Option<&ManifestSnapshot>,
+        now: &ManifestSnapshot,
+    ) -> bool {
+        sealed_round_after(handle, false, before, now)
+    }
+
+    /// [`sealed_round_refunds`] for a round that landed something or not.
+    fn sealed_round_after(
+        handle: &Supertable,
+        landed_any: bool,
+        before: Option<&ManifestSnapshot>,
+        now: &ManifestSnapshot,
+    ) -> bool {
+        bridge_on_runtime(
+            pipeline::sealed_round_refunds(WalId(0), landed_any, before, now),
+            &handle.inner().query_runtime(),
+        )
+    }
+
+    #[test]
+    fn changed_parts_show_a_merge_and_not_an_append() {
+        // A sealed delete refunds its budget when a superfile leaves the
+        // listing, which only the parts that differ between two manifests can
+        // show. An append rewrites the newest part and drops nothing; a merge
+        // drops its inputs. A first round has nothing to compare with.
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let st =
+            Supertable::create(options_id_title_serial().with_storage(storage)).expect("create");
+        for title in &LAZY_MAINTENANCE_TITLES[..3] {
+            st.append(&row(title)).expect("append");
+        }
+        let before = st.inner().manifest.load_full();
+        for title in &LAZY_MAINTENANCE_TITLES[3..] {
+            st.append(&row(title)).expect("append");
+        }
+        let appended = st.inner().manifest.load_full();
+        assert_ne!(
+            before.part_hashes(),
+            appended.part_hashes(),
+            "the appends rewrote a part"
+        );
+        assert!(
+            !sealed_round_refunds(&st, Some(&before), &appended),
+            "appends drop no superfile"
+        );
+
+        st.optimize(&merge_every_small_file()).expect("compact");
+        let merged = st.inner().manifest.load_full();
+        assert!(
+            merged.get_all_superfiles().len() < appended.get_all_superfiles().len(),
+            "the pass merged"
+        );
+        assert!(
+            sealed_round_refunds(&st, Some(&appended), &merged),
+            "a merge drops its inputs"
+        );
+        assert!(
+            !sealed_round_refunds(&st, Some(&merged), &merged),
+            "nothing changed, nothing dropped"
+        );
+        assert!(
+            !sealed_round_refunds(&st, None, &merged),
+            "a first round compares nothing"
+        );
+    }
+
+    #[test]
+    fn changed_parts_are_read_without_the_parts_no_commit_touched() {
+        // On a lazily opened handle the comparison reads only the parts that
+        // differ: here an older part no commit since touched is gone from
+        // storage, and the comparison still reads.
+        let directory = TempDir::new().expect("tempdir");
+        let st = Supertable::create(part_per_commit_options(&directory)).expect("create");
+        for title in &LAZY_MAINTENANCE_TITLES[..2] {
+            st.append(&row(title)).expect("append");
+        }
+        let lazy =
+            Supertable::open(part_per_commit_options(&directory).with_eager_load_threshold(0))
+                .expect("open lazily");
+        let before = lazy.inner().manifest.load_full();
+        let untouched = directory.path().join(&before.get_all_list_entries()[0].uri);
+        for title in &LAZY_MAINTENANCE_TITLES[2..] {
+            st.append(&row(title)).expect("append");
+        }
+        let inner = lazy.inner();
+        bridge_on_runtime(async move { inner.refresh().await }, &inner.query_runtime())
+            .expect("refresh");
+        let appended = lazy.inner().manifest.load_full();
+        fs::remove_file(&untouched).expect("drop an untouched part");
+        // The comparison itself, as the refund swallows a failed read.
+        let (was, now) = bridge_on_runtime(
+            {
+                let (before, appended) = (Arc::clone(&before), Arc::clone(&appended));
+                async move { appended.superfiles_changed_since(&before).await }
+            },
+            &inner.query_runtime(),
+        )
+        .expect("the untouched part is not read");
+        assert!(
+            !now.is_empty() && was.is_subset(&now),
+            "appends drop no superfile"
+        );
+        assert!(
+            !sealed_round_refunds(&lazy, Some(&before), &appended),
+            "appends drop no superfile"
+        );
+        assert_eq!(cached_parts(&appended), 0, "the parts read are not kept");
+    }
+
+    #[test]
+    fn a_part_a_sweep_reclaimed_earns_no_refund() {
+        // A sweep reclaims a part once no manifest lists it. What the part
+        // held can then no longer be read, so a merge that a comparison would
+        // credit goes unseen: the round counts only its own progress, rather
+        // than failing the delete that waits on it.
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let options = || options_id_title_serial().with_storage(Arc::clone(&storage));
+        let st = Supertable::create(options()).expect("create");
+        for title in LAZY_MAINTENANCE_TITLES {
+            st.append(&row(title)).expect("append");
+        }
+        let lazy = Supertable::open(options().with_eager_load_threshold(0)).expect("open lazily");
+        let before = lazy.inner().manifest.load_full();
+        st.optimize(&merge_every_small_file()).expect("compact");
+        let inner = lazy.inner();
+        bridge_on_runtime(async move { inner.refresh().await }, &inner.query_runtime())
+            .expect("refresh");
+        let now = lazy.inner().manifest.load_full();
+        assert!(
+            sealed_round_refunds(&lazy, Some(&before), &now),
+            "read, the merge refunds"
+        );
+        let listed_now = now.part_hashes();
+        let reclaimed: Vec<_> = before
+            .get_all_list_entries()
+            .iter()
+            .filter(|part| !listed_now.contains(&part.content_hash))
+            .collect();
+        assert!(!reclaimed.is_empty(), "the merge rewrote a part");
+        for part in reclaimed {
+            fs::remove_file(directory.path().join(&part.uri)).expect("reclaim the part");
+        }
+        assert!(
+            !sealed_round_after(&lazy, false, Some(&before), &now),
+            "unread, the merge earns nothing"
+        );
+        assert!(
+            sealed_round_after(&lazy, true, Some(&before), &now),
+            "the round's own landing still counts"
+        );
+    }
+
+    #[cfg(feature = "graph-index")]
+    #[test]
+    fn a_lazily_opened_table_refuses_to_refresh_adjacency() {
+        // The adjacency index builds from every superfile the table lists; a
+        // handle holding none of its parts would drop the index. Refused
+        // before any step, with compaction off as the compaction refusal
+        // suggests.
+        let directory = TempDir::new().expect("tempdir");
+        let (lazy, _) = lazily_reopened(&directory, &LAZY_MAINTENANCE_TITLES);
+        let adjacency = OptimizeOptions::default()
+            .with_steps(OptimizeSteps {
+                compact: false,
+                ..OptimizeSteps::default()
+            })
+            .with_adjacency("edges", "src", "nodes", "dst");
+        match lazy.optimize(&adjacency) {
+            Err(OptimizeError::Unsupported(reason)) => {
+                assert!(reason.contains("adjacency"), "{reason}")
+            }
+            other => panic!("expected the adjacency step refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_lazily_opened_table_refuses_to_compact_and_keeps_every_row() {
+        // Compaction plans from every superfile the table lists, which a
+        // lazily opened handle does not hold, so it is refused before any
+        // merge rather than planned from part of the table.
+        let directory = TempDir::new().expect("tempdir");
+        let (lazy, _) = lazily_reopened(&directory, &LAZY_MAINTENANCE_TITLES);
+        let refused = lazy
+            .optimize(&merge_every_small_file())
+            .expect_err("compaction needs every part");
+        assert!(
+            matches!(refused, OptimizeError::Unsupported(_)),
+            "{refused}"
+        );
+        drop(lazy);
+        let reopened = Supertable::open(part_per_commit_options(&directory)).expect("reopen");
+        assert_eq!(
+            reopened.inner().manifest.load().get_all_superfiles().len(),
+            LAZY_MAINTENANCE_TITLES.len(),
+            "nothing merged"
+        );
+        for title in LAZY_MAINTENANCE_TITLES {
+            assert_eq!(
+                hit_titles(&reopened, title, LAZY_MAINTENANCE_TITLES.len()).len(),
+                1,
+                "{title} is still there"
+            );
+        }
+        reopened
+            .optimize(&merge_every_small_file())
+            .expect("a fully loaded handle compacts");
+        assert!(
+            reopened.inner().manifest.load().get_all_superfiles().len()
+                < LAZY_MAINTENANCE_TITLES.len(),
+            "the same pass merges from a fully loaded handle"
         );
     }
 

@@ -8127,6 +8127,8 @@ mod tests {
             bootstrap_grid: false,
             idempotency_token: None,
             mark_mutation_tokens: false,
+            rival_publish: None,
+            stamped_rows: Vec::new(),
         };
         let no_removals = Vec::new();
         // The hidden table's own scoped provider — its pointer file, not the
@@ -8335,6 +8337,8 @@ mod tests {
             bootstrap_grid: false,
             idempotency_token: None,
             mark_mutation_tokens: false,
+            rival_publish: None,
+            stamped_rows: Vec::new(),
         };
         let no_removals = Vec::new();
         let hidden_storage = hidden
@@ -8420,6 +8424,8 @@ mod tests {
             bootstrap_grid: false,
             idempotency_token: None,
             mark_mutation_tokens: false,
+            rival_publish: None,
+            stamped_rows: Vec::new(),
         };
         let zero_manifest = hidden
             .block_on_query(persist_commit_async(
@@ -9180,6 +9186,8 @@ mod tests {
             bootstrap_grid: false,
             idempotency_token: None,
             mark_mutation_tokens: false,
+            rival_publish: None,
+            stamped_rows: Vec::new(),
         };
         let no_removals = Vec::new();
         let hidden_storage = hidden
@@ -9369,6 +9377,8 @@ mod tests {
             bootstrap_grid: false,
             idempotency_token: None,
             mark_mutation_tokens: false,
+            rival_publish: None,
+            stamped_rows: Vec::new(),
         };
         let hidden_storage = hidden
             .inner()

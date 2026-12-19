@@ -254,20 +254,29 @@ impl ConnectOptions {
     /// of the handle). Suits a connection that mostly appends to large
     /// tables.
     ///
-    /// Commits never keep a part they read. An append reads none of the
-    /// older parts. A delete or update finds its rows with a read of its
-    /// predicate, which keeps the parts that read touches as any read does;
-    /// it then reads the parts whose id ranges may hold those rows. An update
-    /// also checks every part once for an earlier attempt of itself, and a
-    /// delete that meets a superfile sealed by a running compaction lists
-    /// every part on each retry. Those commit-side reads are transient, so an
-    /// appending handle stays small however large the manifest grows.
+    /// Commits read older parts only when they need them, and do not keep
+    /// them. An append reads none. A delete or update finds its rows with a
+    /// read of its predicate, which keeps the parts that read touches as any
+    /// read does, then reads the parts whose id ranges may hold those rows.
+    /// An update also reads the parts written since it was called, to find an
+    /// earlier publish of itself. The handle does keep the superfiles its own
+    /// commits list, and a commit to a table with a vector index loads every
+    /// part, so a long-lived writer grows with what it writes.
     ///
     /// A read (a search, a scan, a count) fetches each part it first touches
     /// and keeps it for the life of the handle, so a connection that both
     /// writes and reads a whole large table ends up holding its whole
-    /// manifest. `optimize` and the handle's statistics see only the parts
-    /// already loaded: run maintenance from a default connection. Chainable.
+    /// manifest. `gc` reads every part without keeping it.
+    ///
+    /// Maintenance that plans from every superfile the table lists is
+    /// refused: `optimize` with the compact step on, or with the adjacency
+    /// step on and an adjacency spec, and `reindex`, `reindex_plan` and
+    /// `index_staleness`. Run those from a default connection, or turn the
+    /// refused `optimize` steps off
+    /// ([`OptimizeOptions::with_steps`](crate::OptimizeOptions::with_steps)).
+    /// The steps left (the vector drain and the term-index refresh) load
+    /// every part and keep it, so one `optimize` leaves the handle holding
+    /// its whole manifest. Chainable.
     pub fn with_lazy_manifest(mut self, lazy: bool) -> Self {
         self.lazy_manifest = lazy;
         self

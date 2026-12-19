@@ -380,6 +380,24 @@ fn sorted_id_mins<'a>(
     Some(id_mins)
 }
 
+/// The manifest parts [`ManifestSnapshot::listed_of`] reads on a lazily
+/// loaded manifest, which holds only the parts read so far.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PartScope<'a> {
+    /// Every part.
+    Every,
+    /// The parts written after the manifest with this id. A commit stamps
+    /// its superfiles with a birth version past its base's id, and a part's
+    /// list entry records the newest birth version among its superfiles, so
+    /// a superfile published after that manifest is in a part whose newest
+    /// is past it. A part whose entry records no birth versions is read.
+    WrittenAfter(u64),
+    /// The parts whose id range covers one of these sorted row ids. A
+    /// superfile holding one of them is in such a part, as a part's id range
+    /// spans its superfiles'.
+    Covering(&'a [i128]),
+}
+
 /// The parts whose id range holds at least one of `sorted_id_mins`: the
 /// only parts a superfile with one of those smallest ids can live in.
 fn parts_covering<'a>(
@@ -2963,24 +2981,17 @@ impl ManifestSnapshot {
 
     /// Which of `ids` this manifest lists.
     ///
-    /// `published_after` is the id of a manifest read before any of `ids` was
-    /// published: a commit stamps its superfiles with a birth version past
-    /// its base's id, and a part's list entry records the newest birth
-    /// version among its superfiles, so a part whose newest is at or below
-    /// `published_after` holds none of `ids` and is not read. On a lazily
-    /// loaded manifest the check then loads only the parts written since —
-    /// on a large table a few, not the whole list. A part whose entry records
-    /// no birth versions is read.
-    ///
-    /// With `None` every part is read, since an id in a part not yet read is
-    /// listed all the same. Resident superfiles that are the whole table are
-    /// scanned in memory either way. Parts are read newest first, as an
+    /// Resident superfiles that are the whole table are scanned in memory.
+    /// Otherwise the parts `scope` selects are read, newest first, as an
     /// earlier attempt of a commit lands in the newest, without being kept
-    /// (see [`Self::visit_parts_unkept`]). Stops once every id is found.
+    /// (see [`Self::visit_parts_unkept`]), stopping once every id is found.
+    /// An id in a part not yet read is listed all the same, so a scope
+    /// narrower than [`PartScope::Every`] must be one no listing of `ids`
+    /// can fall outside.
     pub(crate) async fn listed_of(
         &self,
         mut ids: FxHashSet<Uuid>,
-        published_after: Option<u64>,
+        scope: PartScope<'_>,
     ) -> Result<FxHashSet<Uuid>, ManifestLoadError> {
         let mut listed = FxHashSet::default();
         if ids.is_empty() {
@@ -3002,25 +3013,53 @@ impl ManifestSnapshot {
             take(all);
             return Ok(listed);
         }
-        let written_since = |part: &ManifestPartEntry| {
-            !published_after.is_some_and(|after| {
-                part.birth_version_range()
-                    .is_some_and(|(_, newest)| newest <= after)
-            })
+        let covering: HashSet<PartId> = match scope {
+            PartScope::Covering(sorted_ids) => {
+                parts_covering(self.get_all_list_entries(), sorted_ids).collect()
+            }
+            PartScope::Every | PartScope::WrittenAfter(_) => HashSet::new(),
         };
-        self.visit_parts_unkept(written_since, take).await?;
+        let selected = |part: &ManifestPartEntry| match scope {
+            PartScope::Every => true,
+            PartScope::WrittenAfter(after) => part
+                .birth_version_range()
+                .is_none_or(|(_, newest)| newest > after),
+            PartScope::Covering(_) => covering.contains(&part.part_id),
+        };
+        self.visit_parts_unkept(selected, false, take).await?;
         Ok(listed)
     }
 
-    /// The id of every superfile the table lists. Parts not resident are
-    /// read without being kept (see [`Self::visit_parts_unkept`]).
-    pub(crate) async fn listed_superfile_ids(&self) -> Result<HashSet<Uuid>, ManifestLoadError> {
-        if let Some(all) = self.complete_flat_superfiles() {
-            return Ok(all.iter().map(|e| e.superfile_id).collect());
+    /// The content hash of every part this manifest lists. A commit rewrites
+    /// or drops each part whose superfiles it changes and carries the rest
+    /// over as they are, so two manifests list different superfiles only in
+    /// the parts whose hash one of them lacks.
+    pub(crate) fn part_hashes(&self) -> HashSet<ContentHash> {
+        self.get_all_list_entries()
+            .iter()
+            .map(|part| part.content_hash)
+            .collect()
+    }
+
+    /// The superfile ids of the parts whose content hash is not in `known`
+    /// (see [`Self::part_hashes`]): from the flat view when it is complete,
+    /// otherwise read without being kept. Each side of a comparison reads
+    /// only its changed parts, whichever of its parts are resident, so the
+    /// two sides always cover the same parts.
+    async fn superfile_ids_of_parts_outside(
+        &self,
+        known: &HashSet<ContentHash>,
+    ) -> Result<HashSet<Uuid>, ManifestLoadError> {
+        if let Some(by_part) = self.resident_superfiles_by_part() {
+            return Ok(by_part
+                .filter(|(part, _)| !known.contains(&part.content_hash))
+                .flat_map(|(_, in_part)| in_part.iter().map(|entry| entry.superfile_id))
+                .collect());
         }
         let mut ids = HashSet::new();
         self.visit_parts_unkept(
-            |_| true,
+            |part| !known.contains(&part.content_hash),
+            false,
             |entries| {
                 ids.extend(entries.iter().map(|e| e.superfile_id));
                 false
@@ -3028,6 +3067,50 @@ impl ManifestSnapshot {
         )
         .await?;
         Ok(ids)
+    }
+
+    /// The superfile ids `before` lists and those this manifest lists, each
+    /// read only from the parts whose content hash the other lacks (see
+    /// [`Self::part_hashes`]), as `(before, now)`: an id in the first and not
+    /// the second left the listing.
+    pub(crate) async fn superfiles_changed_since(
+        &self,
+        before: &Self,
+    ) -> Result<(HashSet<Uuid>, HashSet<Uuid>), ManifestLoadError> {
+        let now = self
+            .superfile_ids_of_parts_outside(&before.part_hashes())
+            .await?;
+        let was = before
+            .superfile_ids_of_parts_outside(&self.part_hashes())
+            .await?;
+        Ok((was, now))
+    }
+
+    /// Hands `visit` every superfile the table lists outside the parts whose
+    /// content hash is in `known` (see [`Self::part_hashes`]): the resident
+    /// superfiles at once when they are the whole table, `known` or not, as
+    /// reading them costs no I/O; otherwise each part's as it is read,
+    /// without being kept or its statistics read (see
+    /// [`Self::visit_parts_unkept`]), so a lazily loaded handle holds no more
+    /// than the parts in flight.
+    pub(crate) async fn visit_listed_superfiles(
+        &self,
+        known: &HashSet<ContentHash>,
+        mut visit: impl FnMut(&[Arc<SuperfileEntry>]),
+    ) -> Result<(), ManifestLoadError> {
+        if let Some(all) = self.resident_superfiles() {
+            visit(&all);
+            return Ok(());
+        }
+        self.visit_parts_unkept(
+            |part| !known.contains(&part.content_hash),
+            false,
+            |superfiles| {
+                visit(superfiles);
+                false
+            },
+        )
+        .await
     }
 
     /// The superfiles that can hold a row whose id is one of `sorted_ids`,
@@ -3043,14 +3126,21 @@ impl ManifestSnapshot {
         }
         let covering: HashSet<PartId> =
             parts_covering(self.get_all_list_entries(), sorted_ids).collect();
+        self.superfiles_of_parts(|part| covering.contains(&part.part_id))
+            .await
+    }
+
+    /// The superfiles of the parts `select` keeps, in manifest order, read
+    /// without being kept (see [`Self::visit_parts_unkept`]).
+    async fn superfiles_of_parts(
+        &self,
+        select: impl Fn(&ManifestPartEntry) -> bool,
+    ) -> Result<Cow<'_, [Arc<SuperfileEntry>]>, ManifestLoadError> {
         let mut newest_first = Vec::new();
-        self.visit_parts_unkept(
-            |part| covering.contains(&part.part_id),
-            |entries| {
-                newest_first.push(entries.to_vec());
-                false
-            },
-        )
+        self.visit_parts_unkept(select, true, |entries| {
+            newest_first.push(entries.to_vec());
+            false
+        })
         .await?;
         Ok(Cow::Owned(
             newest_first.into_iter().rev().flatten().collect(),
@@ -3062,10 +3152,14 @@ impl ManifestSnapshot {
     /// its cell; any other is fetched through the loader and dropped once
     /// visited, so a lazily loaded handle keeps no extra part resident
     /// however many parts this reads. Fetches up to
-    /// [`MANIFEST_PART_LOAD_CONCURRENCY`] parts at once.
+    /// [`MANIFEST_PART_LOAD_CONCURRENCY`] parts at once. Without
+    /// `statistics`, a fetched part's summaries section is not read and its
+    /// superfiles' statistics read as unavailable (see
+    /// [`ManifestPartLoader::load_without_statistics`]).
     async fn visit_parts_unkept(
         &self,
         select: impl Fn(&ManifestPartEntry) -> bool,
+        statistics: bool,
         mut visit: impl FnMut(&[Arc<SuperfileEntry>]) -> bool,
     ) -> Result<(), ManifestLoadError> {
         // Pick the parts up front so the fetch futures own their inputs and
@@ -3084,7 +3178,8 @@ impl ManifestSnapshot {
                 async move {
                     match (resident, loader) {
                         (Some(part), _) => Ok(part),
-                        (None, Some(loader)) => loader.load(part_id).await,
+                        (None, Some(loader)) if statistics => loader.load(part_id).await,
+                        (None, Some(loader)) => loader.load_without_statistics(part_id).await,
                         (None, None) => Err(ManifestLoadError::NoLoaderAttached),
                     }
                 }
@@ -3098,24 +3193,40 @@ impl ManifestSnapshot {
         Ok(())
     }
 
-    /// The parts that hold any of `ids`, found without loading a part. A
-    /// complete flat view lists every part's superfiles in list order, so
-    /// each run of `n_superfiles` entries is one part. `None` when the flat
-    /// view is incomplete, as on a lazily loaded manifest.
+    /// The parts that hold any of `ids`, found without loading a part (see
+    /// [`Self::resident_superfiles_by_part`]).
     fn parts_holding(&self, ids: &HashSet<Uuid>) -> Option<HashSet<PartId>> {
+        Some(
+            self.resident_superfiles_by_part()?
+                .filter(|(_, in_part)| {
+                    in_part
+                        .iter()
+                        .any(|entry| ids.contains(&entry.superfile_id))
+                })
+                .map(|(part, _)| part.part_id)
+                .collect(),
+        )
+    }
+
+    /// Each part this manifest lists with its superfiles, read with no I/O.
+    /// A complete flat view lists every part's superfiles in list order, so
+    /// each run of `n_superfiles` entries is one part. `None` when the flat
+    /// view is incomplete, as on a lazily loaded manifest, or does not hold
+    /// exactly the superfiles the parts count.
+    fn resident_superfiles_by_part(
+        &self,
+    ) -> Option<impl Iterator<Item = (&ManifestPartEntry, &[Arc<SuperfileEntry>])>> {
         let mut rest = self.complete_flat_superfiles()?;
-        let mut holding = HashSet::new();
-        for part in self.get_all_list_entries() {
-            let (in_part, after) = rest.split_at_checked(part.n_superfiles as usize)?;
-            if in_part
-                .iter()
-                .any(|entry| ids.contains(&entry.superfile_id))
-            {
-                holding.insert(part.part_id);
-            }
-            rest = after;
+        let parts = self.get_all_list_entries();
+        let counted: u64 = parts.iter().map(|part| part.n_superfiles).sum();
+        if counted != rest.len() as u64 {
+            return None;
         }
-        Some(holding)
+        Some(parts.iter().map(move |part| {
+            let (in_part, after) = rest.split_at(part.n_superfiles as usize);
+            rest = after;
+            (part, in_part)
+        }))
     }
 
     async fn update_inner(
@@ -4307,7 +4418,21 @@ impl ManifestPartLoader {
     /// on a miss the freshly-fetched bytes are written back to the
     /// cache (best-effort) before decoding.
     pub async fn load(&self, part_id: PartId) -> Result<Arc<ManifestPart>, ManifestLoadError> {
-        self.load_with_form(part_id, self.prefer_routing).await
+        self.load_with_form(part_id, self.prefer_routing, self.statistics)
+            .await
+    }
+
+    /// [`Self::load`] without the part's summaries section, for a caller that
+    /// reads only which superfiles the part lists and where they are stored:
+    /// one GET instead of two, and no statistics decoded. The part's
+    /// superfiles read their statistics as unavailable, so it must not be
+    /// kept, served to a query or carried into a commit.
+    async fn load_without_statistics(
+        &self,
+        part_id: PartId,
+    ) -> Result<Arc<ManifestPart>, ManifestLoadError> {
+        self.load_with_form(part_id, self.prefer_routing, false)
+            .await
     }
 
     /// [`Self::load`] forced to the FULL wire form (fp32 summaries intact)
@@ -4315,7 +4440,7 @@ impl ManifestPartLoader {
     /// centroid hydration reads full parts once even on consumers that
     /// open with routing siblings.
     pub async fn load_full(&self, part_id: PartId) -> Result<Arc<ManifestPart>, ManifestLoadError> {
-        self.load_with_form(part_id, false).await
+        self.load_with_form(part_id, false, self.statistics).await
     }
 
     #[cfg_attr(
@@ -4335,6 +4460,7 @@ impl ManifestPartLoader {
         &self,
         part_id: PartId,
         prefer_routing: bool,
+        statistics: bool,
     ) -> Result<Arc<ManifestPart>, ManifestLoadError> {
         let refs = self.refs(part_id)?;
         // Routing decode lands in the stripped in-memory shape; both forms
@@ -4347,7 +4473,13 @@ impl ManifestPartLoader {
         // The part and its summaries section are fetched together: the
         // list entry names both, so the section's round trip overlaps the
         // part's instead of following its decode.
-        let (parsed, section) = join!(self.load_part_bytes(expected_hash, uri), self.section(refs));
+        let section = async {
+            match statistics {
+                true => self.section(refs).await,
+                false => Ok(None),
+            }
+        };
+        let (parsed, section) = join!(self.load_part_bytes(expected_hash, uri), section);
         let mut part = parsed?;
         if part.part_id != part_id {
             return Err(ManifestLoadError::PartIdMismatch {
@@ -4355,7 +4487,7 @@ impl ManifestPartLoader {
                 decoded: part.part_id,
             });
         }
-        if !self.statistics && refs.summaries.is_some() {
+        if !statistics && refs.summaries.is_some() {
             mark_statistics_unavailable(&mut part);
             return Ok(Arc::new(part));
         }
