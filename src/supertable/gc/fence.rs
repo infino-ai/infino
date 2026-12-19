@@ -22,8 +22,9 @@
 //! the next batch's re-read, so the first order cannot happen: the sweep reads a manifest at least
 //! as new as any publish before it. For the second, a publish carries a ticket taken before its
 //! first upload. Before swapping the pointer it asks storage for each object it names that a sweep
-//! since the ticket deleted. One that is not there gives the attempt up as a lost race, with
-//! nothing published, and the retry writes it again.
+//! since the ticket deleted. One that is not there gives the attempt up
+//! ([`CommitError::SweptObject`]), with nothing published, and the retry writes again what it
+//! had kept from the attempt before instead of naming it as stored.
 //!
 //! The fence holds within one handle. A sweep run by another handle or process on the same table
 //! is not fenced; a read that finds a term-index object gone answers without the index until
@@ -39,24 +40,26 @@ use std::{
 use bytes::Bytes;
 use futures::{StreamExt, stream};
 use tokio::sync::{RwLock, RwLockWriteGuard};
-use tracing::{debug, warn};
+use tracing::{info, warn};
 
 use crate::{
     storage::{StorageError, StorageProvider},
     supertable::{
         ManifestSnapshot,
         error::{BuildError, CommitError, GcError},
-        gc::{list_refs, term_index_slices},
+        gc::{centroid_graph_heads, centroid_graph_objects, list_refs},
         manifest::term_index::{
-            LAYER_FETCH_CONCURRENCY, STORAGE_PREFIX as TERM_INDEX_STORAGE_PREFIX,
+            self, LAYER_FETCH_CONCURRENCY, Root, STORAGE_PREFIX as TERM_INDEX_STORAGE_PREFIX,
+            TermIndexError,
         },
+        slow_vector_state::STORAGE_PREFIX as SLOW_VECTOR_STATE_STORAGE_PREFIX,
     },
 };
 
 /// A handle's sweeps and publishes, kept apart; see the module docs.
 #[derive(Default)]
 pub(in crate::supertable) struct ReclaimFence {
-    /// Exclusive for one batch of a sweep, from reading the latest manifest to that batch's last
+    /// Exclusive for one batch of a sweep, from its read of the pointer to that batch's last
     /// delete; shared for a publish from its check to its pointer swap.
     gate: RwLock<()>,
     log: Mutex<SweepLog>,
@@ -91,8 +94,9 @@ impl ReclaimFence {
         self.log.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Hold the fence for one batch of a sweep's deletes. Take it before reading the latest manifest
-    /// the batch keeps; the caller takes it again for each batch.
+    /// Hold the fence for one batch of a sweep's deletes. Take it once the batch was checked against
+    /// the latest manifest, and re-read the pointer under it to confirm nothing landed since; the
+    /// caller takes it again for each batch.
     pub(in crate::supertable) async fn sweep(&self) -> Sweeping<'_> {
         Sweeping {
             fence: self,
@@ -100,13 +104,22 @@ impl ReclaimFence {
         }
     }
 
+    /// Whether a sweep holds the gate now.
+    #[cfg(test)]
+    pub(in crate::supertable) fn swept_now(&self) -> bool {
+        self.gate.try_read().is_err()
+    }
+
     /// A ticket for a publish. Take it before the publish writes or finds stored any object its
     /// manifest will name, and keep it while that manifest may still be published.
-    pub(in crate::supertable) fn ticket(&self) -> PublishTicket<'_> {
+    pub(in crate::supertable) fn ticket(self: &Arc<Self>) -> PublishTicket {
         let mut log = self.log();
         let at = log.sweeps;
         *log.open.entry(at).or_default() += 1;
-        PublishTicket { fence: self, at }
+        PublishTicket {
+            fence: Arc::clone(self),
+            at,
+        }
     }
 }
 
@@ -140,12 +153,12 @@ impl Sweeping<'_> {
 }
 
 /// A publish's place against the sweeps on its handle; see [`ReclaimFence::ticket`].
-pub(crate) struct PublishTicket<'a> {
-    fence: &'a ReclaimFence,
+pub(crate) struct PublishTicket {
+    fence: Arc<ReclaimFence>,
     at: u64,
 }
 
-impl Drop for PublishTicket<'_> {
+impl Drop for PublishTicket {
     fn drop(&mut self) {
         let mut log = self.fence.log();
         if let Entry::Occupied(mut open) = log.open.entry(self.at) {
@@ -158,13 +171,22 @@ impl Drop for PublishTicket<'_> {
     }
 }
 
-impl PublishTicket<'_> {
+impl PublishTicket {
+    /// The older of two tickets, which sees every sweep the newer one does: what a publish of
+    /// several uploads checks against.
+    pub(in crate::supertable) fn older(self, other: Self) -> Self {
+        match other.at < self.at {
+            true => other,
+            false => self,
+        }
+    }
+
     /// Run `publish`, the writes that end in the pointer swap, unless `manifest` names an object
     /// a sweep deleted since this ticket was taken and storage does not hold now. `written` is
     /// every URI the write itself uploads: those are absent by design until it runs, so only the
-    /// objects it does not write are checked. A missing one gives the attempt up as a lost race
-    /// ([`CommitError::WriteContentionExhausted`]), nothing published, and the retry writes it
-    /// again.
+    /// objects it does not write are checked. A missing one gives the attempt up
+    /// ([`CommitError::SweptObject`]) with nothing published; the caller writes again what it kept
+    /// from this attempt before it retries.
     pub(in crate::supertable) async fn publish<T>(
         &self,
         storage: &dyn StorageProvider,
@@ -177,11 +199,11 @@ impl PublishTicket<'_> {
         if !deleted.is_empty()
             && let Some(uri) = swept_object(storage, manifest, &deleted, written).await?
         {
-            debug!(
+            info!(
                 object = %uri,
-                "a sweep deleted an object this publish names; publishing again"
+                "a sweep on this handle deleted an object this publish names; writing it again"
             );
-            return Err(CommitError::WriteContentionExhausted);
+            return Err(CommitError::SweptObject { uri });
         }
         publish.await
     }
@@ -200,7 +222,7 @@ impl PublishTicket<'_> {
 
 /// The first object `manifest` names that a set in `deleted` holds and storage does not. The
 /// term-index root's slices and tier objects are read off the root only when a sweep deleted a
-/// term-index object.
+/// term-index object: from `written` when the publish writes the root itself, else from storage.
 async fn swept_object(
     storage: &dyn StorageProvider,
     manifest: &ManifestSnapshot,
@@ -208,49 +230,81 @@ async fn swept_object(
     written: &[(String, Bytes)],
 ) -> Result<Option<String>, CommitError> {
     let was_deleted = |uri: &str| deleted.iter().any(|keys| keys.contains(uri));
-    let written: HashSet<&str> = written.iter().map(|(uri, _)| uri.as_str()).collect();
+    let uploads: HashSet<&str> = written.iter().map(|(uri, _)| uri.as_str()).collect();
     let named: Vec<String> = list_refs(manifest)
-        .filter(|uri| !written.contains(*uri))
+        .filter(|uri| !uploads.contains(*uri))
         .filter(|uri| was_deleted(uri))
         .map(str::to_owned)
         .collect();
     if let Some(gone) = first_absent(storage, named).await? {
         return Ok(Some(gone));
     }
+    // A graph head names its base and steps, which a sweep deletes like any other object once no
+    // manifest names the head. Found stored, the head alone would pass the check above.
+    if deleted
+        .iter()
+        .flat_map(|keys| keys.iter())
+        .any(|key| key.starts_with(SLOW_VECTOR_STATE_STORAGE_PREFIX))
+    {
+        let mut named = Vec::new();
+        for head in centroid_graph_heads(manifest) {
+            let objects =
+                centroid_graph_objects(storage, head)
+                    .await
+                    .map_err(|error| match error {
+                        GcError::Storage(error) => CommitError::Storage(error),
+                        error => CommitError::Build(BuildError::Store(error.to_string())),
+                    })?;
+            named.extend(
+                objects
+                    .into_iter()
+                    .filter(|uri| !uploads.contains(uri.as_str()))
+                    .filter(|uri| was_deleted(uri.as_str())),
+            );
+        }
+        if let Some(gone) = first_absent(storage, named).await? {
+            return Ok(Some(gone));
+        }
+    }
     let swept_term_index = deleted
         .iter()
         .flat_map(|keys| keys.iter())
         .any(|key| key.starts_with(TERM_INDEX_STORAGE_PREFIX));
-    let Some(root) = manifest.term_index_ref().filter(|_| swept_term_index) else {
+    let Some(reference) = manifest.term_index_ref().filter(|_| swept_term_index) else {
         return Ok(None);
     };
-    // A root this handle's sweeps deleted is a lost race, found above with the list's other
-    // objects. One gone otherwise went to a sweep the fence does not hold (another handle or
-    // process): the publish lands, as it would without the fence, and reads answer without the
-    // index until maintenance rebuilds it (see the module docs).
-    match storage.head(&root.uri).await {
-        Ok(_) => {}
-        Err(StorageError::NotFound { .. }) => {
+    let root = match written_root(reference.uri.as_str(), written) {
+        Some(bytes) => Root::decode(bytes),
+        None => term_index::load_root(storage, reference).await,
+    };
+    let root = match root {
+        Ok(root) => root,
+        // A root this handle's sweeps deleted is a lost race, found above with the list's other
+        // objects. One gone otherwise went to a sweep the fence does not hold (another handle or
+        // process): the publish lands, as it would without the fence, and reads answer without
+        // the index until maintenance rebuilds it (see the module docs).
+        Err(error) if error.is_not_found() => {
             warn!(
-                root = %root.uri,
+                root = %reference.uri,
                 "the term-index root this publish names is gone, deleted outside this handle's sweeps"
             );
             return Ok(None);
         }
-        Err(error) => return Err(CommitError::Storage(error)),
-    }
-    let objects = term_index_slices(storage, root)
-        .await
-        .map_err(|error| match error {
-            GcError::Storage(error) => CommitError::Storage(error),
-            other => CommitError::Build(BuildError::Store(other.to_string())),
-        })?;
-    let named: Vec<String> = objects
-        .into_iter()
-        .filter(|uri| !written.contains(uri.as_str()))
+        Err(TermIndexError::Storage(error)) => return Err(CommitError::Storage(error)),
+        Err(error) => return Err(CommitError::Build(BuildError::Store(error.to_string()))),
+    };
+    let named: Vec<String> = term_index::object_uris(&root)
+        .filter(|uri| !uploads.contains(uri.as_str()))
         .filter(|uri| was_deleted(uri.as_str()))
         .collect();
     first_absent(storage, named).await
+}
+
+/// The bytes of the root at `uri`, when the publish writes it itself.
+fn written_root<'a>(uri: &str, written: &'a [(String, Bytes)]) -> Option<&'a Bytes> {
+    written
+        .iter()
+        .find_map(|(key, bytes)| (key == uri).then_some(bytes))
 }
 
 /// The first of `uris` storage does not hold.
@@ -289,7 +343,7 @@ mod tests {
     use super::*;
     use crate::{
         storage::LocalFsStorageProvider,
-        supertable::Supertable,
+        supertable::{Supertable, gc::term_index_slices},
         test_helpers::{build_title_batch, default_supertable_options},
     };
 
@@ -300,7 +354,7 @@ mod tests {
         names.iter().map(|name| (*name).to_owned()).collect()
     }
 
-    fn swept(ticket: &PublishTicket<'_>) -> HashSet<String> {
+    fn swept(ticket: &PublishTicket) -> HashSet<String> {
         ticket
             .deleted_since()
             .iter()
@@ -312,7 +366,7 @@ mod tests {
     /// forgotten once no open ticket predates it.
     #[tokio::test]
     async fn a_ticket_sees_the_sweeps_after_it_and_the_log_forgets_them_with_it() {
-        let fence = ReclaimFence::default();
+        let fence = Arc::new(ReclaimFence::default());
         fence.sweep().await.deleted(keys(&["before"]));
         let early = fence.ticket();
         fence.sweep().await.deleted(keys(&["a"]));
@@ -361,7 +415,7 @@ mod tests {
         // Another process's sweep deleted the root; this handle's sweep deleted a slice, which
         // is still stored.
         storage.delete(&root.uri).await.expect("delete root");
-        let fence = ReclaimFence::default();
+        let fence = Arc::new(ReclaimFence::default());
         let ticket = fence.ticket();
         fence.sweep().await.deleted(keys(&[slice_uri.as_str()]));
 
@@ -378,7 +432,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_sweep_no_ticket_predates_is_not_kept() {
-        let fence = ReclaimFence::default();
+        let fence = Arc::new(ReclaimFence::default());
         fence.sweep().await.deleted(keys(&["gone"]));
         assert!(fence.log().deleted.is_empty());
         let tickets: Vec<_> = (0..TICKETS).map(|_| fence.ticket()).collect();
@@ -412,7 +466,7 @@ mod tests {
         storage.delete(&part_uri).await.expect("delete part");
 
         // A sweep deleted the part after this ticket was taken.
-        let fence = ReclaimFence::default();
+        let fence = Arc::new(ReclaimFence::default());
         let ticket = fence.ticket();
         fence.sweep().await.deleted(keys(&[part_uri.as_str()]));
 
@@ -433,7 +487,7 @@ mod tests {
             })
             .await;
         assert!(
-            matches!(refused, Err(CommitError::WriteContentionExhausted)),
+            matches!(refused, Err(CommitError::SweptObject { .. })),
             "a missing object the write does not upload is still a lost race"
         );
     }
@@ -469,7 +523,7 @@ mod tests {
         storage.delete(&slice_uri).await.expect("delete slice");
 
         // A sweep deleted the slice after this ticket was taken.
-        let fence = ReclaimFence::default();
+        let fence = Arc::new(ReclaimFence::default());
         let ticket = fence.ticket();
         fence.sweep().await.deleted(keys(&[slice_uri.as_str()]));
 
@@ -490,7 +544,7 @@ mod tests {
             })
             .await;
         assert!(
-            matches!(refused, Err(CommitError::WriteContentionExhausted)),
+            matches!(refused, Err(CommitError::SweptObject { .. })),
             "a missing slice the write does not upload is still a lost race"
         );
     }

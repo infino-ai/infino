@@ -20,9 +20,10 @@
 //!                        skip keys the latest manifest names ──► DELETE the rest
 //! ```
 //!
-//! From the pointer re-read to the last DELETE of each batch the sweep holds the handle's fence,
-//! so no commit on the handle publishes a manifest naming a key between the keep-set and the
-//! delete, and a commit waits for one batch rather than the whole sweep. A commit that found a key
+//! What is left is checked against each manifest that lands outside the handle's fence. From a
+//! re-read of the pointer, finding it unchanged since that check, to the last DELETE of each batch
+//! the sweep holds the fence, so no commit on the handle publishes a manifest naming a key between
+//! the check and the delete, and a commit waits for one batch of deletes rather than a check. A commit that found a key
 //! stored before it went writes it again (see [`fence`](super::fence)).
 //!
 //! An upload whose commit has not landed is in no committed manifest, so no commit can have
@@ -47,8 +48,8 @@ use crate::{
         ManifestSnapshot,
         error::GcError,
         gc::{
-            RECLAIM_GATE_BATCH, delete_objects, forget_seen_term_index_objects, list_refs,
-            refresh_to_committed, term_index_slices,
+            Batch, BatchFence, RECLAIM_GATE_BATCH, delete_objects, forget_seen_term_index_objects,
+            list_refs, term_index_slices,
         },
         handle::SupertableInner,
         manifest::{ManifestLoadError, SuperfileEntry, commit::manifest_uri, list::RoutingRef},
@@ -156,64 +157,66 @@ pub(in crate::supertable) async fn reclaim(
     // which of them the latest root still names, so the hold is only the deletes.
     let mut slices = orphaned_slices(storage.as_ref(), &term_index_roots).await;
     let mut term_index_roots = term_index_roots;
-    let mut checked_manifest_id = None;
+    let mut fence = BatchFence::new(inner, None);
     let mut first = true;
 
-    // One fence hold per batch: a publish waits for at most `RECLAIM_GATE_BATCH` deletes, and
-    // every batch re-checks the pointer first, so one that landed between batches is not lost.
+    // One fence hold per batch: a publish waits for at most `RECLAIM_GATE_BATCH` deletes. What is
+    // left is checked against each manifest that lands, outside the fence; under it a batch reads
+    // only the pointer (see `BatchFence`), so one that landed between batches is not lost.
     while first || !keys.is_empty() || !slices.is_empty() {
-        let sweeping = inner.reclaim_fence.sweep().await;
-        if let Err(error) = refresh_to_committed(inner).await {
-            // A purge took the objects this sweep exists to delete, so there is
-            // nothing left to do and nothing worth reporting. The keys are let go
-            // rather than held: no later sweep can run against a dead handle.
-            if table_was_purged(storage.as_ref(), &error).await {
-                debug!("gc: table dropped before its superseded objects were reclaimed");
-                return Ok(ReclaimReport::default());
-            }
-            // Slices are re-derived from their roots on the next sweep; roots whose slices were
-            // all dealt with are no longer needed.
-            let term_index_roots = if slices.is_empty() {
-                Vec::new()
-            } else {
-                mem::take(&mut term_index_roots)
-            };
-            inner.hold_superseded(Superseded {
-                keys: mem::take(&mut keys),
-                term_index_roots,
-            });
-            return Err(error);
-        }
-        let latest = inner.manifest.load_full();
-        let manifest_id = latest.get_manifest_id();
-        if checked_manifest_id != Some(manifest_id) {
-            let latest_list = manifest_uri(manifest_id);
-            let referenced: HashSet<&str> =
-                list_refs(&latest).chain([latest_list.as_str()]).collect();
-            let (kept, remaining): (Vec<String>, Vec<String>) = keys
-                .drain(..)
-                .partition(|key| referenced.contains(key.as_str()));
-            report.still_referenced += kept.len();
-            keys = remaining;
-            // A publish that landed between batches may name a replaced slice again. The latest
-            // root is the authority on which slices are live now. With no slices left there is
-            // nothing to filter, and the root read would be a request per sweep for nothing.
-            if !slices.is_empty()
-                && let Some(root) = latest.term_index_ref()
-            {
-                match term_index_slices(storage.as_ref(), root).await {
-                    Ok(live) => {
-                        let live: HashSet<String> = live.into_iter().collect();
-                        slices.retain(|slice| !live.contains(slice));
+        let fenced = async {
+            loop {
+                match fence.next(storage.as_ref()).await? {
+                    Batch::Delete(sweeping) => break Ok(sweeping),
+                    Batch::Check(latest) => {
+                        keep_referenced(
+                            storage.as_ref(),
+                            &latest,
+                            &mut keys,
+                            &mut slices,
+                            &mut report,
+                        )
+                        .await;
                     }
-                    Err(error) => {
-                        warn!(%error, "gc: could not read the latest term-index root; leaving replaced slices to the listing sweep");
-                        slices.clear();
+                    Batch::CheckThenDelete(latest, sweeping) => {
+                        keep_referenced(
+                            storage.as_ref(),
+                            &latest,
+                            &mut keys,
+                            &mut slices,
+                            &mut report,
+                        )
+                        .await;
+                        break Ok(sweeping);
                     }
                 }
             }
-            checked_manifest_id = Some(manifest_id);
         }
+        .await;
+        let sweeping = match fenced {
+            Ok(sweeping) => sweeping,
+            Err(error) => {
+                // A purge took the objects this sweep exists to delete, so there is nothing left
+                // to do and nothing worth reporting. The keys are let go rather than held: no
+                // later sweep can run against a dead handle.
+                if table_was_purged(storage.as_ref(), &error).await {
+                    debug!("gc: table dropped before its superseded objects were reclaimed");
+                    return Ok(ReclaimReport::default());
+                }
+                // Slices are re-derived from their roots on the next sweep; roots whose slices
+                // were all dealt with are no longer needed.
+                let term_index_roots = if slices.is_empty() {
+                    Vec::new()
+                } else {
+                    mem::take(&mut term_index_roots)
+                };
+                inner.hold_superseded(Superseded {
+                    keys: mem::take(&mut keys),
+                    term_index_roots,
+                });
+                return Err(error);
+            }
+        };
         first = false;
 
         let mut batch: Vec<String> = keys.drain(..keys.len().min(RECLAIM_GATE_BATCH)).collect();
@@ -226,7 +229,6 @@ pub(in crate::supertable) async fn reclaim(
             break;
         }
         let swept: HashSet<String> = batch.iter().cloned().collect();
-        forget_seen_term_index_objects(inner, &swept);
         delete_objects(inner, &storage, batch, |key, result| match result {
             Ok(()) => report.deleted += 1,
             Err(error) => {
@@ -235,6 +237,9 @@ pub(in crate::supertable) async fn reclaim(
             }
         })
         .await;
+        // After the deletes, so a record of objects found stored made while they ran is dropped
+        // with them.
+        forget_seen_term_index_objects(inner, &swept);
         sweeping.deleted(swept);
     }
 
@@ -247,6 +252,38 @@ pub(in crate::supertable) async fn reclaim(
         "gc: reclaimed superseded objects"
     );
     Ok(report)
+}
+
+/// Drop from `keys` what `latest` names, and from `slices` what its term-index root names.
+async fn keep_referenced(
+    storage: &dyn StorageProvider,
+    latest: &ManifestSnapshot,
+    keys: &mut Vec<String>,
+    slices: &mut Vec<String>,
+    report: &mut ReclaimReport,
+) {
+    let latest_list = manifest_uri(latest.get_manifest_id());
+    let referenced: HashSet<&str> = list_refs(latest).chain([latest_list.as_str()]).collect();
+    let before = keys.len();
+    keys.retain(|key| !referenced.contains(key.as_str()));
+    report.still_referenced += before - keys.len();
+    // A publish that landed between batches may name a replaced slice again. The latest root is
+    // the authority on which slices are live now. With no slices left there is nothing to filter,
+    // and the root read would be a request per sweep for nothing.
+    if !slices.is_empty()
+        && let Some(root) = latest.term_index_ref()
+    {
+        match term_index_slices(storage, root).await {
+            Ok(live) => {
+                let live: HashSet<String> = live.into_iter().collect();
+                slices.retain(|slice| !live.contains(slice));
+            }
+            Err(error) => {
+                warn!(%error, "gc: could not read the latest term-index root; leaving replaced slices to the listing sweep");
+                slices.clear();
+            }
+        }
+    }
 }
 
 /// [`reclaim`] `superseded` once `grace` has passed, holding the table only weakly until then.
@@ -360,8 +397,9 @@ impl SupertableInner {
 mod tests {
     use std::{
         fmt,
-        fs::{File, FileTimes, create_dir_all, read_dir, write},
+        fs::{File, FileTimes, create_dir_all, read, read_dir, write},
         future::Future,
+        iter,
         ops::Range,
         path::Path,
         pin::{Pin, pin},
@@ -387,18 +425,23 @@ mod tests {
     use crate::{
         CompactionSettings, OptimizeOptions,
         storage::{LocalFsStorageProvider, ObjectMeta, StorageError, StorageProvider},
+        superfile::fts::reader::BoolMode,
         supertable::{
             Supertable,
             error::{BuildError, CommitError},
-            gc::{gc_storage_sweep_for_inner, term_index_slices},
+            gc::{
+                BATCH_CHECKS_OUTSIDE_THE_FENCE, GcReport, fence::ReclaimFence,
+                gc_storage_sweep_for_inner, term_index_slices,
+            },
             manifest::{
-                commit::{MANIFEST_PARTS_DIR, POINTER_PATH},
+                commit::{MANIFEST_PARTS_DIR, POINTER_PATH, PointerFile},
                 list::RoutingRef,
                 part::ContentHash,
                 term_index::STORAGE_PREFIX as TERM_INDEX_STORAGE_PREFIX,
             },
             writer::{
-                CommitListMetadata, persist_commit_async, put_content_addressed, stamp_with_retries,
+                CommitListMetadata, Swept, persist_commit_async, put_content_addressed,
+                stamp_with_retries,
             },
         },
         test_helpers::{build_title_batch, default_supertable_options},
@@ -410,6 +453,9 @@ mod tests {
     /// Superfiles in the compaction fixture: enough small ones for the planner to merge them.
     const COMPACTION_INPUTS: usize = 10;
 
+    /// Where term-index roots are stored.
+    const TERM_INDEX_ROOT_PREFIX: &str = "term-index/root-";
+
     /// How long a test lets a fenced sweep run before taking it as waiting for the fence.
     const FENCE_WAIT: Duration = Duration::from_millis(500);
 
@@ -419,8 +465,9 @@ mod tests {
 
     /// Local storage wrapped so a test can see and steer what the sweep does: it counts LISTs,
     /// can hold the next pointer swap until released (a commit stalled between its upload and its
-    /// pointer swap), can fail pointer reads, and can run a hook once a sweep has finished a
-    /// chosen number of deletes.
+    /// pointer swap), can fail pointer reads, can run a hook once a sweep has finished a chosen
+    /// number of deletes or before each pointer read it makes holding a fence, and can record what
+    /// is read while a sweep holds a fence.
     struct Hooked {
         inner: Arc<dyn StorageProvider>,
         lists: AtomicUsize,
@@ -430,6 +477,16 @@ mod tests {
         fail_pointer_reads: AtomicBool,
         deletes: AtomicUsize,
         delete_hook: Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>>,
+        root_put_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// The fence whose sweeps [`Self::read_under_fence`] records reads under, once armed.
+        watched_fence: Mutex<Option<Arc<ReclaimFence>>>,
+        read_under_fence: Mutex<Vec<String>>,
+        /// Run before each pointer read made while a sweep holds `.0`; see
+        /// [`Self::run_before_fenced_pointer_reads`].
+        fenced_read_hook: Mutex<Option<(Arc<ReclaimFence>, Arc<dyn Fn() + Send + Sync>)>>,
+        /// Set while that hook runs, so the reads its own commits make neither run it again nor
+        /// count as the sweep's.
+        in_fenced_read_hook: AtomicBool,
     }
 
     // `StorageProvider: Debug`; the wrapper is its inner provider.
@@ -450,7 +507,55 @@ mod tests {
                 fail_pointer_reads: AtomicBool::new(false),
                 deletes: AtomicUsize::new(0),
                 delete_hook: Mutex::new(None),
+                root_put_hook: Mutex::new(None),
+                watched_fence: Mutex::new(None),
+                read_under_fence: Mutex::new(Vec::new()),
+                fenced_read_hook: Mutex::new(None),
+                in_fenced_read_hook: AtomicBool::new(false),
             })
+        }
+
+        /// From now on, record every read and LIST other than the pointer's made while a sweep
+        /// holds `fence`, but for those of a commit the fenced read hook runs, which the sweep
+        /// waits on.
+        fn record_reads_under(&self, fence: Arc<ReclaimFence>) {
+            *self.watched_fence.lock().expect("watched fence") = Some(fence);
+        }
+
+        fn read(&self, uri: &str) {
+            let swept = self
+                .watched_fence
+                .lock()
+                .expect("watched fence")
+                .as_ref()
+                .is_some_and(|fence| fence.swept_now());
+            if swept && uri != POINTER_PATH && !self.in_fenced_read_hook.load(Ordering::SeqCst) {
+                self.read_under_fence
+                    .lock()
+                    .expect("reads under the fence")
+                    .push(uri.to_owned());
+            }
+        }
+
+        /// Run `hook` on a plain thread before the next term-index root is put: after a commit
+        /// wrote its layer and before it publishes.
+        fn run_before_root_put(&self, hook: Box<dyn FnOnce() + Send>) {
+            *self.root_put_hook.lock().expect("root put hook slot") = Some(hook);
+        }
+
+        /// Run `hook` on a plain thread before each plain pointer read made while a sweep holds
+        /// `fence`, until the sweep's first delete: a commit it lands is one the read sees and
+        /// the check before it did not.
+        ///
+        /// Tied to how a batch asks to delete (see `BatchFence::next`): under the fence it reads
+        /// the pointer, and nothing else, with a plain GET; a refresh probes it conditionally.
+        /// Should the batch read the pointer some other way, the tests' read counts show it.
+        fn run_before_fenced_pointer_reads(
+            &self,
+            fence: Arc<ReclaimFence>,
+            hook: Arc<dyn Fn() + Send + Sync>,
+        ) {
+            *self.fenced_read_hook.lock().expect("fenced read hook slot") = Some((fence, hook));
         }
 
         /// Run `hook` on a plain thread once `after` deletes have completed, before the delete
@@ -481,6 +586,23 @@ mod tests {
 
         async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
             self.pointer_read(uri)?;
+            self.read(uri);
+            let hook = match uri == POINTER_PATH {
+                true => self
+                    .fenced_read_hook
+                    .lock()
+                    .expect("fenced read hook slot")
+                    .as_ref()
+                    .filter(|(fence, _)| fence.swept_now())
+                    .map(|(_, hook)| Arc::clone(hook)),
+                false => None,
+            };
+            if let Some(hook) = hook
+                && !self.in_fenced_read_hook.swap(true, Ordering::SeqCst)
+            {
+                run_on_thread(Box::new(move || hook())).await;
+                self.in_fenced_read_hook.store(false, Ordering::SeqCst);
+            }
             self.inner.get(uri).await
         }
 
@@ -494,6 +616,7 @@ mod tests {
         }
 
         async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError> {
+            self.read(uri);
             self.inner.get_range(uri, range).await
         }
 
@@ -506,6 +629,17 @@ mod tests {
             uri: &str,
             bytes: Bytes,
         ) -> Result<Option<String>, StorageError> {
+            let hook = match uri.starts_with(TERM_INDEX_ROOT_PREFIX) {
+                true => self
+                    .root_put_hook
+                    .lock()
+                    .expect("root put hook slot")
+                    .take(),
+                false => None,
+            };
+            if let Some(hook) = hook {
+                run_on_thread(hook).await;
+            }
             self.inner.put_atomic(uri, bytes).await
         }
 
@@ -527,6 +661,10 @@ mod tests {
         }
 
         async fn delete(&self, uri: &str) -> Result<(), StorageError> {
+            self.fenced_read_hook
+                .lock()
+                .expect("fenced read hook slot")
+                .take();
             let result = self.inner.delete(uri).await;
             let deleted = self.deletes.fetch_add(1, Ordering::Relaxed) + 1;
             let hook = {
@@ -537,12 +675,7 @@ mod tests {
                 }
             };
             if let Some(hook) = hook {
-                let (done, finished) = oneshot::channel();
-                thread::spawn(move || {
-                    hook();
-                    let _ = done.send(());
-                });
-                finished.await.expect("delete hook thread");
+                run_on_thread(hook).await;
             }
             result
         }
@@ -552,8 +685,19 @@ mod tests {
             prefix: &str,
         ) -> Result<Vec<(String, ObjectMeta)>, StorageError> {
             self.lists.fetch_add(1, Ordering::Relaxed);
+            self.read(prefix);
             self.inner.list_with_prefix_metadata(prefix).await
         }
+    }
+
+    /// Run `hook` on a plain thread and wait for it, so it can block on a runtime of its own.
+    async fn run_on_thread(hook: Box<dyn FnOnce() + Send>) {
+        let (done, finished) = oneshot::channel();
+        thread::spawn(move || {
+            hook();
+            let _ = done.send(());
+        });
+        finished.await.expect("hook thread");
     }
 
     fn block_on<F: Future>(future: F) -> F::Output {
@@ -571,6 +715,14 @@ mod tests {
 
     fn commit_title(st: &Supertable, title: &str) {
         let mut writer = st.writer().expect("writer");
+        writer.append(&build_title_batch(&[title])).expect("append");
+        writer.commit().expect("commit");
+    }
+
+    /// [`commit_title`] through a shared append writer, whose commit reserves its layer before
+    /// the publish and keeps it across retries.
+    fn append_title(st: &Supertable, title: &str) {
+        let mut writer = st.append_writer().expect("append writer");
         writer.append(&build_title_batch(&[title])).expect("append");
         writer.commit().expect("commit");
     }
@@ -999,35 +1151,42 @@ mod tests {
     }
 
     /// Publish a successor that names `root` again, through `inner`'s stamp path, after
-    /// `before_publish` runs. The root's bytes are read once and put on every attempt, as a rebuild
-    /// that cut the same bytes holds them across its retries.
+    /// `before_publish` runs. It keeps across its retries what it put, as a rebuild that cut the
+    /// same bytes keeps its layer: the root and every object it names are put by the first
+    /// attempt, found stored, and put again only after an attempt a sweep gave up.
     async fn republish_root(
         inner: &SupertableInner,
         root: &RoutingRef,
         before_publish: impl Fn() -> BoxedWait,
     ) -> Result<(), BuildError> {
         let storage = inner.options.storage.clone().expect("storage");
-        let root_bytes = Arc::new(Mutex::new(None));
-        stamp_with_retries(inner, &storage, "republished root", |old| {
-            let (storage, wait, root_bytes) = (
-                Arc::clone(&storage),
-                before_publish(),
-                Arc::clone(&root_bytes),
-            );
-            async move {
-                let cached = root_bytes.lock().expect("root bytes").clone();
-                let bytes = match cached {
-                    Some(bytes) => bytes,
-                    None => {
-                        let (bytes, _) = storage.get(&root.uri).await.map_err(CommitError::from)?;
-                        *root_bytes.lock().expect("root bytes") = Some(bytes.clone());
-                        bytes
-                    }
-                };
-                let stored = put_content_addressed(storage.as_ref(), |_| root.uri.clone(), bytes)
+        let objects: Vec<String> = iter::once(root.uri.clone())
+            .chain(
+                term_index_slices(storage.as_ref(), root)
                     .await
-                    .map_err(CommitError::from)?;
-                assert_eq!(stored.content_hash, root.content_hash);
+                    .expect("root objects"),
+            )
+            .collect();
+        let mut kept = Vec::with_capacity(objects.len());
+        for uri in objects {
+            let (bytes, _) = storage.get(&uri).await.map_err(CommitError::from)?;
+            kept.push((uri, bytes));
+        }
+        let kept = Arc::new(kept);
+        let first = AtomicBool::new(true);
+        stamp_with_retries(inner, &storage, "republished root", |old, swept| {
+            let (storage, wait, kept) = (Arc::clone(&storage), before_publish(), Arc::clone(&kept));
+            let put = first.swap(false, Ordering::SeqCst) || swept == Swept::Deleted;
+            async move {
+                if put {
+                    for (uri, bytes) in kept.iter() {
+                        let stored =
+                            put_content_addressed(storage.as_ref(), |_| uri.clone(), bytes.clone())
+                                .await
+                                .map_err(CommitError::from)?;
+                        assert_eq!(&stored.uri, uri);
+                    }
+                }
                 wait.await;
                 Ok(Some(old.with_term_index(root.clone(), false)))
             }
@@ -1097,6 +1256,20 @@ mod tests {
     /// root and its slices, and every read through the new manifest fails.
     #[test]
     fn a_commit_landing_between_batches_keeps_the_objects_it_names() {
+        commit_between_batches_keeps_what_it_names(FILLER_OBJECTS);
+    }
+
+    /// As above, with a batch of filler checked against the commit before the batch holding the
+    /// root and slices: that batch is checked against it too, though the batch before it already
+    /// was.
+    #[test]
+    fn every_batch_after_a_commit_is_checked_against_it() {
+        commit_between_batches_keeps_what_it_names(FILLER_OBJECTS + RECLAIM_GATE_BATCH);
+    }
+
+    /// Sweep a table with `filler` orphans listed ahead of a replaced term-index root and its
+    /// slices, and publish that root once the first batch is deleted.
+    fn commit_between_batches_keeps_what_it_names(filler: usize) {
         let dir = tempdir().expect("tempdir");
         let storage = Hooked::over(dir.path());
         let (st, replaced, _superseded) = replaced_term_index(&storage);
@@ -1111,7 +1284,7 @@ mod tests {
         // batch and leave the root and its slices for the next one.
         let filler_dir = dir.path().join(MANIFEST_PARTS_DIR);
         create_dir_all(&filler_dir).expect("filler dir");
-        for i in 0..FILLER_OBJECTS {
+        for i in 0..filler {
             let key = format!("{MANIFEST_PARTS_DIR}/filler-{i:04}");
             write(dir.path().join(&key), b"orphan").expect("plant filler");
             backdate(&dir, &key);
@@ -1126,6 +1299,7 @@ mod tests {
         );
         let hook_publisher = Arc::clone(&publisher);
         let hook_root = replaced.clone();
+        let (hook_storage, fence) = (Arc::clone(&storage), Arc::clone(&st.inner().reclaim_fence));
         storage.run_after_deletes(
             RECLAIM_GATE_BATCH,
             Box::new(move || {
@@ -1134,6 +1308,8 @@ mod tests {
                         Box::pin(async {})
                     }))
                     .expect("republish the replaced root");
+                // From here on only the sweep reads.
+                hook_storage.record_reads_under(fence);
             }),
         );
 
@@ -1154,29 +1330,204 @@ mod tests {
             latest_term_index_is_whole(&st, &storage, &dir),
             "the batch after the publish deleted an object its manifest names: {report:?}"
         );
+        // Checking the batch against the commit read the new list and root, but outside the
+        // fence, so the commits after it did not wait on that: under it, the sweep read only the
+        // pointer.
+        assert_eq!(
+            *storage
+                .read_under_fence
+                .lock()
+                .expect("reads under the fence"),
+            Vec::<String>::new(),
+            "the sweep read under the fence"
+        );
+    }
+
+    /// A commit landing after a batch was checked and before its read of the pointer under the
+    /// fence sends the batch back: the pointer names a manifest the check did not read. The batch
+    /// is checked against it outside the fence, so it keeps the root and slices the commit names,
+    /// and under the fence nothing but the pointer is read. Without comparing the pointer, the
+    /// batch deleted them.
+    #[test]
+    fn a_commit_landing_between_a_batch_check_and_its_fenced_read_sends_the_batch_back() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let (st, replaced, publisher) = raced_sweep_fixture(&dir, &storage);
+
+        let fenced_reads = Arc::new(AtomicUsize::new(0));
+        let (hook_reads, hook_root) = (Arc::clone(&fenced_reads), replaced.clone());
+        storage.run_before_fenced_pointer_reads(
+            Arc::clone(&st.inner().reclaim_fence),
+            Arc::new(move || {
+                if hook_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    republish(&publisher, &hook_root);
+                }
+            }),
+        );
+        storage.record_reads_under(Arc::clone(&st.inner().reclaim_fence));
+
+        let report =
+            block_on(gc_storage_sweep_for_inner(st.inner(), Duration::ZERO)).expect("sweep");
+
+        assert_root_survived(&st, &storage, &dir, &replaced, &report);
+        assert_eq!(
+            fenced_reads.load(Ordering::SeqCst),
+            2,
+            "the batch read the pointer under the fence, was sent back, and read it again: \
+             {report:?}"
+        );
+        assert_eq!(
+            *storage
+                .read_under_fence
+                .lock()
+                .expect("reads under the fence"),
+            Vec::<String>::new(),
+            "the batch was checked again outside the fence, not under it"
+        );
+    }
+
+    /// A pointer naming a lower id than the one the sweep checked is a table dropped and created
+    /// again, its ids counted from the start: the handle refreshes only forward, so a check would
+    /// keep running against the dropped table's manifest. The sweep stops instead; sending the
+    /// batch back to be checked deleted the root and slices once the checks ran out.
+    #[test]
+    fn a_pointer_naming_a_lower_id_stops_the_sweep() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let (st, replaced, _publisher) = raced_sweep_fixture(&dir, &storage);
+        let pointer_path = dir.path().join(POINTER_PATH);
+        let rewritten = AtomicBool::new(false);
+        storage.run_before_fenced_pointer_reads(
+            Arc::clone(&st.inner().reclaim_fence),
+            Arc::new(move || {
+                if !rewritten.swap(true, Ordering::SeqCst) {
+                    let pointer =
+                        PointerFile::from_bytes(&read(&pointer_path).expect("read the pointer"))
+                            .expect("a pointer");
+                    let lower = PointerFile {
+                        manifest_id: pointer.manifest_id - 1,
+                        ..pointer
+                    };
+                    write(&pointer_path, lower.to_bytes()).expect("rewrite the pointer");
+                }
+            }),
+        );
+
+        let swept = block_on(gc_storage_sweep_for_inner(st.inner(), Duration::ZERO));
+
+        assert!(swept.is_err(), "the sweep stopped: {swept:?}");
+        for object in iter::once(replaced.uri.clone()).chain(
+            block_on(term_index_slices(storage.as_ref(), &replaced)).expect("replaced root slices"),
+        ) {
+            assert!(dir.path().join(&object).exists(), "{object} was deleted");
+        }
+    }
+
+    /// A commit landing before every read of the pointer under the fence stops sending the batch
+    /// back after a bounded number of checks outside it: the next is made under the fence, which
+    /// keeps the root and slices the final commit names. Without that check, the batch deleted
+    /// them; with no bound, it was sent back for as long as commits landed.
+    #[test]
+    fn a_batch_raced_on_every_check_is_checked_once_under_the_fence() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let (st, replaced, publisher) = raced_sweep_fixture(&dir, &storage);
+
+        let fenced_reads = Arc::new(AtomicUsize::new(0));
+        let (hook_reads, hook_root) = (Arc::clone(&fenced_reads), replaced.clone());
+        storage.run_before_fenced_pointer_reads(
+            Arc::clone(&st.inner().reclaim_fence),
+            Arc::new(move || {
+                // The reads that send the batch back race commits naming nothing it holds; the
+                // read after them races the commit naming the root, and later reads race none.
+                let read = hook_reads.fetch_add(1, Ordering::SeqCst) + 1;
+                if read <= BATCH_CHECKS_OUTSIDE_THE_FENCE {
+                    commit_title(&publisher, &format!("racer{read} marker"));
+                } else if read == BATCH_CHECKS_OUTSIDE_THE_FENCE + 1 {
+                    republish(&publisher, &hook_root);
+                }
+            }),
+        );
+
+        let report =
+            block_on(gc_storage_sweep_for_inner(st.inner(), Duration::ZERO)).expect("sweep");
+
+        assert_root_survived(&st, &storage, &dir, &replaced, &report);
+        assert_eq!(
+            fenced_reads.load(Ordering::SeqCst),
+            BATCH_CHECKS_OUTSIDE_THE_FENCE + 1,
+            "the batch was sent back this many times, then checked under the fence"
+        );
+    }
+
+    /// A table whose replaced term-index root and slices are past the sweep's gap and fall in its
+    /// one batch, with a second handle on it to commit from while the sweep runs.
+    fn raced_sweep_fixture(
+        dir: &TempDir,
+        storage: &Arc<Hooked>,
+    ) -> (Arc<Supertable>, RoutingRef, Arc<Supertable>) {
+        let (st, replaced, _superseded) = replaced_term_index(storage);
+        backdate(dir, &replaced.uri);
+        for object in
+            block_on(term_index_slices(storage.as_ref(), &replaced)).expect("replaced root slices")
+        {
+            backdate(dir, &object);
+        }
+        let publisher = Arc::new(
+            Supertable::open(
+                default_supertable_options()
+                    .with_storage(Arc::clone(storage) as Arc<dyn StorageProvider>),
+            )
+            .expect("open publisher"),
+        );
+        (st, replaced, publisher)
+    }
+
+    /// Publish `root` again from `publisher`.
+    fn republish(publisher: &Supertable, root: &RoutingRef) {
+        publisher
+            .block_on_query(republish_root(publisher.inner(), root, || {
+                Box::pin(async {})
+            }))
+            .expect("republish the replaced root");
+    }
+
+    /// The sweep ran one batch, and the root a commit published during it, with every slice and
+    /// tier object it names, is still stored.
+    fn assert_root_survived(
+        st: &Supertable,
+        storage: &Arc<Hooked>,
+        dir: &TempDir,
+        root: &RoutingRef,
+        report: &GcReport,
+    ) {
+        assert!(
+            report.objects_deleted > 0 && report.objects_deleted < RECLAIM_GATE_BATCH as u64,
+            "the sweep ran one batch: {report:?}"
+        );
+        block_on(st.inner().refresh()).expect("refresh");
+        assert_eq!(
+            st.inner().manifest.load_full().term_index_ref(),
+            Some(root),
+            "the commit landed mid-sweep"
+        );
+        assert!(
+            latest_term_index_is_whole(st, storage, dir),
+            "the batch deleted an object the commit names: {report:?}"
+        );
     }
 
     /// A rebuild finds a replaced root and its slices still stored, so writes none of them, and the
     /// optimize's sweep deletes them before the rebuild publishes. The first attempt finds them
-    /// gone and is given up rather than name them. The retry writes the root and its slices again,
-    /// so what it publishes is readable. Without the ticket, the manifest named a root that was
-    /// gone.
+    /// gone and is given up rather than name them. The retry, told a sweep gave the attempt up,
+    /// writes the root and its slices again, so what it publishes is readable. Without the ticket,
+    /// the manifest named a root that was gone; with it but a retry that kept what it had put, every
+    /// attempt was given up the same way until the budget ran out.
     #[test]
     fn a_publish_that_found_objects_stored_before_a_sweep_deleted_them_does_not_name_them() {
         let dir = tempdir().expect("tempdir");
         let storage = Hooked::over(dir.path());
         let (st, replaced, superseded) = replaced_term_index(&storage);
-        let slice_objects = Arc::new(block_on(async {
-            let mut objects = Vec::new();
-            for uri in term_index_slices(storage.as_ref(), &replaced)
-                .await
-                .expect("replaced slices")
-            {
-                let (bytes, _) = storage.get(&uri).await.expect("replaced slice");
-                objects.push((uri, bytes));
-            }
-            objects
-        }));
 
         let put_done = Arc::new(Notify::new());
         let sweep_done = Arc::new(Notify::new());
@@ -1185,22 +1536,10 @@ mod tests {
             let republish = republish_root(st.inner(), &replaced, || {
                 let (put_done, sweep_done) = (Arc::clone(&put_done), Arc::clone(&sweep_done));
                 let first_attempt = first.swap(false, Ordering::SeqCst);
-                let (storage, slice_objects) = (Arc::clone(&storage), Arc::clone(&slice_objects));
                 Box::pin(async move {
                     if first_attempt {
                         put_done.notify_one();
                         sweep_done.notified().await;
-                    } else {
-                        for (uri, bytes) in slice_objects.iter() {
-                            let stored = put_content_addressed(
-                                storage.as_ref(),
-                                |_| uri.clone(),
-                                bytes.clone(),
-                            )
-                            .await
-                            .expect("re-put a replaced slice");
-                            assert_eq!(&stored.uri, uri);
-                        }
                     }
                 })
             });
@@ -1224,6 +1563,72 @@ mod tests {
         assert!(
             latest_term_index_is_whole(&st, &storage, &dir),
             "the latest manifest names a term-index object that is gone"
+        );
+    }
+
+    /// A commit writes its term-index layer, and a sweep deletes the layer's objects before the
+    /// commit publishes, as one dropping the same slices from an earlier root would. The publish
+    /// finds them gone and is given up; the retry builds and writes the layer again rather than
+    /// append it as stored, so the commit lands and its term is found through the index. A retry
+    /// that appended the layer it kept was given up the same way until the commit failed. Both
+    /// writers: the exclusive one builds its layer per attempt, the shared one reserves it once.
+    #[test]
+    fn a_commit_writes_its_layer_again_after_a_sweep_deleted_it() {
+        layer_swept_before_publish_is_written_again(commit_title);
+        layer_swept_before_publish_is_written_again(append_title);
+    }
+
+    fn layer_swept_before_publish_is_written_again(commit: fn(&Supertable, &str)) {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let st = Arc::new(table(&storage));
+        commit(&st, "alpha");
+        let before: HashSet<String> = block_on(storage.list_with_prefix(TERM_INDEX_STORAGE_PREFIX))
+            .expect("list")
+            .into_iter()
+            .collect();
+
+        let (sweeper, fence) = (Arc::clone(&storage), Arc::clone(&st.inner().reclaim_fence));
+        let swept = Arc::new(AtomicBool::new(false));
+        let hook_swept = Arc::clone(&swept);
+        storage.run_before_root_put(Box::new(move || {
+            hook_swept.store(true, Ordering::SeqCst);
+            block_on(async {
+                let sweeping = fence.sweep().await;
+                let layer: HashSet<String> = sweeper
+                    .list_with_prefix(TERM_INDEX_STORAGE_PREFIX)
+                    .await
+                    .expect("list")
+                    .into_iter()
+                    .filter(|key| !before.contains(key))
+                    .collect();
+                assert!(!layer.is_empty(), "the commit wrote its layer");
+                for key in &layer {
+                    sweeper.delete(key).await.expect("delete a layer object");
+                }
+                sweeping.deleted(layer);
+            });
+        }));
+        commit(&st, "bravo");
+
+        assert!(
+            swept.load(Ordering::SeqCst),
+            "the sweep ran before the publish"
+        );
+        assert!(
+            latest_term_index_is_whole(&st, &storage, &dir),
+            "the latest manifest names a term-index object that is gone"
+        );
+        let reader = st.reader().expect("reader");
+        let rows = reader
+            .token_match("title", "bravo", BoolMode::Or)
+            .expect("token match");
+        assert_eq!(rows.len(), 1, "the commit's row is found");
+        assert!(
+            st.block_on_query(reader.manifest().term_index())
+                .expect("the index loads")
+                .is_some(),
+            "reads go through the index"
         );
     }
 }

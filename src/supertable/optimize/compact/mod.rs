@@ -1781,7 +1781,9 @@ impl Supertable {
                 // and discarding every finished, already-uploaded merge in the
                 // batch and ending the pass.
                 Err(
-                    e @ (CommitError::WriteContentionExhausted | CommitError::InputsChanged { .. }),
+                    e @ (CommitError::WriteContentionExhausted
+                    | CommitError::InputsChanged { .. }
+                    | CommitError::SweptObject { .. }),
                 ) if attempt + 1 < max_retries || started.elapsed() < COMMIT_RETRY_BUDGET => {
                     warn!(
                         jobs = batch.len(),
@@ -1790,6 +1792,11 @@ impl Supertable {
                         error = %e,
                         "compaction commit lost a race, retrying"
                     );
+                    // A sweep deleted an object the attempt named: the layer is built and
+                    // written again rather than appended as stored.
+                    if matches!(e, CommitError::SweptObject { .. }) {
+                        reserved_layer = None;
+                    }
                     // Put the undrained writes and the borrowed contributions
                     // back so the next attempt still knows what it owes.
                     redistribute_pending_writes(&mut batch, pending_storage_writes);

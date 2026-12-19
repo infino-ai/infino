@@ -50,6 +50,13 @@ fn continues(last: &KeyedGraph, next: &KeyedGraph) -> bool {
             .all(|(before, after)| after.is_none() || after == before)
 }
 
+/// Forget the graph whose head is `reference`, so the next write of it stores
+/// its base and head again. For a publish a sweep refused: an object it named,
+/// which this record says is stored, may be gone.
+pub(crate) fn forget(reference: &RoutingRef) {
+    lock_written().retain(|w| w.reference != *reference);
+}
+
 /// Whether `reference` is the head of a graph this process wrote.
 pub(crate) fn wrote(reference: &RoutingRef) -> bool {
     lock_written().iter().any(|w| w.reference == *reference)
@@ -214,6 +221,37 @@ mod tests {
 
         let again = head(&storage, two).await.expect("unchanged");
         assert_eq!(again, stepped);
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_graph_is_written_again_whole() {
+        let table = 0xA3_0000;
+        let dir = TempDir::new().expect("tempdir");
+        let storage = LocalFsStorageProvider::new(dir.path()).expect("storage");
+        let graph = first(table);
+        let reference = write(
+            &storage,
+            GraphRole::Router,
+            FieldId(1),
+            DIM as u32,
+            graph.clone(),
+        )
+        .await
+        .expect("first write");
+        storage
+            .delete(&reference.uri)
+            .await
+            .expect("sweep the head");
+
+        forget(&reference);
+        let again = write(&storage, GraphRole::Router, FieldId(1), DIM as u32, graph)
+            .await
+            .expect("second write");
+
+        assert_eq!(again, reference, "the same graph has the same head");
+        fetch_resident_index_blob(&storage, &again)
+            .await
+            .expect("the head is stored again");
     }
 
     #[tokio::test]
