@@ -1455,6 +1455,17 @@ impl TermHeadSink for HeadSink {
     }
 }
 
+/// Every key a contribution file lists, in order.
+#[cfg(test)]
+pub(crate) fn contribution_keys(path: &Path) -> Result<Vec<Vec<u8>>, TermIndexError> {
+    let mut reader = ContributionReader::open_at(path, 0)?;
+    let mut keys = Vec::new();
+    while let Some(record) = reader.next_in(None, None)? {
+        keys.push(record.key);
+    }
+    Ok(keys)
+}
+
 /// The first record on which two contributions differ, described, or
 /// `None` when they are the same record for record.
 #[cfg(test)]

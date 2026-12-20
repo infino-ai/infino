@@ -228,6 +228,22 @@ pub(crate) fn is_path_term(term: &str) -> bool {
     term.starts_with(SEPARATOR)
 }
 
+/// Whether the table-level term index lists `term`, of a `json_path`
+/// column: every bare word, and of the path terms the presence terms and
+/// the unindexed marker. A string's value term and its escaped term stay in
+/// the superfile's own dictionary: they are many, nearly every one in one
+/// document, and the SQL scan finds them there.
+///
+/// Written for a `json_path` column only, and read for every column: a
+/// reader that finds a term it says is not listed asks the superfile, as it
+/// does for a superfile the index does not cover, which is never wrong.
+pub(crate) fn listed_in_term_index(term: &[u8]) -> bool {
+    match path_term_kind(term) {
+        None | Some(Some(KIND_EXISTS)) => true,
+        Some(_) => term == UNINDEXED_TERM.as_bytes(),
+    }
+}
+
 /// The kind of a dictionary term: `None` for a bare word, `Some(None)` for
 /// the unindexed marker (or bytes no path term has), and `Some(Some(kind))`
 /// for a path term of that kind.

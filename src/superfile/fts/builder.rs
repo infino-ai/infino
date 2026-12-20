@@ -127,7 +127,9 @@ use crate::{
         fts::{
             analysis::ChainTokenizer,
             bm25,
-            json_path::{JsonPathTokenizer, is_path_term},
+            json_path::{
+                JSON_PATH_TOKENIZER, JsonPathTokenizer, is_path_term, listed_in_term_index,
+            },
             positions::{TermRuns, encode_group_runs, encode_run, skip_run},
             posting::{BLOCK_LEN, Block, EncodedBlock, block_lanes, encode_block_with},
             reader::{ColumnLengthStats, TopKEntry, finish_head, select_head},
@@ -3429,6 +3431,7 @@ impl FtsBuilder {
                 col_name: &col_name,
                 col_name_bytes,
                 col_positions,
+                col_json_path: column_tokenizers[orig_col_idx].name() == JSON_PATH_TOKENIZER,
                 key_buf: &mut key_buf,
                 postings_writer: &mut postings_writer,
                 postings_crc_acc: &mut postings_crc_acc,
@@ -3628,6 +3631,7 @@ impl FtsBuilder {
                 col_name: &col_name,
                 col_name_bytes,
                 col_positions,
+                col_json_path: column_tokenizers[orig_col_idx].name() == JSON_PATH_TOKENIZER,
                 key_buf: &mut key_buf,
                 postings_writer: &mut postings_writer,
                 postings_crc_acc: &mut postings_crc_acc,
@@ -5013,6 +5017,9 @@ struct TermSink<'a, W> {
     /// Whether the column keeps positions: only then does a term carry
     /// runs into the positions region.
     col_positions: bool,
+    /// Whether the column is indexed by `json_path`, whose term index lists
+    /// only some of its terms (see [`listed_in_term_index`]).
+    col_json_path: bool,
     key_buf: &'a mut Vec<u8>,
     postings_writer: &'a mut W,
     postings_crc_acc: &'a mut u32,
@@ -5498,7 +5505,9 @@ fn write_term<W: Write>(
         }
     };
 
-    if let Some(head_sink) = sink.head_sink.as_mut() {
+    if let Some(head_sink) = sink.head_sink.as_mut()
+        && (!sink.col_json_path || listed_in_term_index(term.as_bytes()))
+    {
         head_sink.term(
             sink.col_name,
             term,
