@@ -199,8 +199,10 @@ const QUERIES: [Query; 13] = [
     },
     Query {
         label: "string LIKE prefix",
-        json: "SELECT count(*) FROM {t} WHERE json_get_str({c}, 's0', 'f3') LIKE 'user_123%'",
-        promoted: r#"SELECT count(*) FROM {t} WHERE "s0.f3" LIKE 'user_123%'"#,
+        // The `_` escaped: unescaped it matches any one character, and the
+        // pattern's literal prefix would be `user` alone.
+        json: r"SELECT count(*) FROM {t} WHERE json_get_str({c}, 's0', 'f3') LIKE 'user\_123%' ESCAPE '\'",
+        promoted: r#"SELECT count(*) FROM {t} WHERE "s0.f3" LIKE 'user\_123%' ESCAPE '\'"#,
     },
     Query {
         label: "word in a text path, one word",
