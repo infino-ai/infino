@@ -37,7 +37,7 @@ pub mod rollups;
 pub mod summaries;
 pub(crate) mod term_index;
 use arrow_schema::Schema;
-use term_index::{PermanentLoadFailure, TermIndex, TermIndexError};
+use term_index::{GoneObjects, PermanentLoadFailure, TermIndex, TermIndexError};
 
 use crate::{
     superfile::{
@@ -1271,7 +1271,12 @@ impl ManifestSnapshot {
             options.summary_centroids_from_superfiles,
             options.legacy_names(),
         )
-        .keeping(options.keep_between_queries);
+        .keeping(options.keep_between_queries)
+        .after(
+            current_manifest
+                .as_ref()
+                .and_then(|current| current.loader.as_deref()),
+        );
         // A load keeps the snapshot it loads over as it is, with or without statistics (a statistics
         // read swaps the handle's snapshot in place, `with_statistics`); a first load follows the
         // open. Without them it reads no rollups and no summaries section.
@@ -2271,13 +2276,34 @@ impl ManifestSnapshot {
     }
 
     /// The loaded term index for this snapshot: `None` when the list
-    /// carries no reference or no storage is attached, an error when the
-    /// referenced index cannot be loaded.
+    /// carries no reference or no storage is attached, or when an object
+    /// the index needs is gone from storage; an error when it cannot be
+    /// loaded otherwise.
+    ///
+    /// An index with an object gone is answered around rather than failed
+    /// on. Objects are content-addressed and never rewritten, so every later
+    /// read would fail the same way: every query, and every write that
+    /// queries first, until maintenance rebuilds the index
+    /// (`stamp_term_index`). The index only narrows which superfiles a query
+    /// reads, and a table without one reads them by their statistics, with
+    /// the same results. The loader logs it once per root. A corrupt root or
+    /// one in a layout this engine no longer reads still fails the read: that
+    /// is a fault, or a repair the caller is told to run.
     pub(crate) async fn term_index(&self) -> Result<Option<Arc<TermIndex>>, TermIndexError> {
         let (Some(reference), Some(loader)) = (self.term_index_ref(), self.loader.as_ref()) else {
             return Ok(None);
         };
-        loader.term_index(reference).await.map(Some)
+        match loader.term_index(reference).await {
+            Ok(index) => Ok(Some(index)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The term-index objects reads through this handle found gone; see
+    /// [`GoneObjects`].
+    pub(crate) fn term_index_gone(&self) -> Option<&GoneObjects> {
+        self.loader.as_ref().map(|loader| &loader.term_index_gone)
     }
 
     /// This manifest with the term-index root reference replaced, id
@@ -3540,7 +3566,8 @@ impl ManifestSnapshot {
                     false,
                     opts.legacy_names(),
                 )
-                .keeping(opts.keep_between_queries),
+                .keeping(opts.keep_between_queries)
+                .after(self.loader.as_deref()),
             )
         });
         // Inherit only the cached parts the new list still references —
@@ -3988,6 +4015,10 @@ pub struct ManifestPartLoader {
     /// new root and loads that instead. A root that can never load is kept
     /// as its failure.
     term_index: Arc<Mutex<Option<TermIndexSlot>>>,
+    /// Term-index objects reads found gone, shared with the loaders of the
+    /// manifests this handle loads after this one: a root that still names
+    /// one is read around from its first query (see [`GoneObjects`]).
+    term_index_gone: GoneObjects,
     /// The tier chunks read so far, shared by every root this loader goes
     /// through: a delta commit replaces the root, not the tiers.
     tier_chunks: term_index::TierChunkCache,
@@ -4078,6 +4109,7 @@ impl ManifestPartLoader {
             prefer_routing,
             open_blob_budget: Arc::new(OpenBlobBudget::new(DEFAULT_OPEN_BLOB_BUDGET_BYTES)),
             term_index: Arc::default(),
+            term_index_gone: GoneObjects::default(),
             tier_chunks: term_index::new_tier_chunk_cache(),
             legacy: Arc::new(legacy),
             statistics: true,
@@ -4088,6 +4120,14 @@ impl ManifestPartLoader {
     /// This loader keeping between queries what `keep` says.
     pub(crate) fn keeping(mut self, keep: KeepBetweenQueries) -> Self {
         self.keep = keep;
+        self
+    }
+
+    /// This loader sharing what `before`'s reads found gone of the term index.
+    fn after(mut self, before: Option<&ManifestPartLoader>) -> Self {
+        if let Some(before) = before {
+            self.term_index_gone = before.term_index_gone.clone();
+        }
         self
     }
 
@@ -4107,12 +4147,12 @@ impl ManifestPartLoader {
         }
     }
 
-    /// Bytes of tier chunks and of whole slices kept, and the decoded runs
+    /// Bytes of tier chunks, of whole slices and of prefix walks kept, and the decoded runs
     /// kept, for a test that a table keeping only metadata keeps
     /// none.
     #[cfg(test)]
-    pub(crate) fn query_data_held(&self) -> (usize, usize, usize) {
-        let (tiers, whole) = self
+    pub(crate) fn query_data_held(&self) -> (usize, usize, usize, usize) {
+        let (tiers, whole, walks) = self
             .tier_chunks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -4121,25 +4161,32 @@ impl ManifestPartLoader {
             Some(Some(TermIndexSlot::Loaded(index))) => index.kept_runs(),
             _ => 0,
         };
-        (tiers, whole, runs)
+        (tiers, whole, walks, runs)
     }
 
     /// The term index `reference` names, loaded on first use and reused
     /// while the reference is unchanged. A failure every retry would repeat
-    /// is kept too, so a broken root is fetched once.
+    /// is kept too, so a broken root is fetched once; an index a read found
+    /// an object of gone is dropped for that failure.
     pub(crate) async fn term_index(
         &self,
         reference: &RoutingRef,
     ) -> Result<Arc<TermIndex>, TermIndexError> {
         let mut slot = self.term_index.lock().await;
-        match slot.as_ref() {
+        let gone = match slot.as_ref() {
             Some(TermIndexSlot::Loaded(index)) if index.root_uri() == reference.uri => {
-                return Ok(Arc::clone(index));
+                match index.missing_object() {
+                    None => return Ok(Arc::clone(index)),
+                    Some(missing) => Some(missing.to_owned()),
+                }
             }
             Some(TermIndexSlot::Unusable { uri, failure }) if *uri == reference.uri => {
                 return Err(failure.clone().into());
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(missing) = gone {
+            return Err(Self::read_around(&mut slot, reference, missing));
         }
         match TermIndex::load(
             Arc::clone(&self.storage),
@@ -4149,7 +4196,25 @@ impl ManifestPartLoader {
         .await
         {
             Ok(index) => {
-                let mut index = index.with_tier_chunk_cache(Arc::clone(&self.tier_chunks));
+                // A root a commit wrote after a read found one of its objects gone. Storage that
+                // cannot be asked leaves the root in use: a read through a gone object still
+                // fails and notes it, as the first read did.
+                match self
+                    .term_index_gone
+                    .still_gone(self.storage.as_ref(), index.root())
+                    .await
+                {
+                    Ok(Some(missing)) => {
+                        return Err(Self::read_around(&mut slot, reference, missing));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(root = %reference.uri, %error, "term index: could not ask storage about an object a read found gone; using the root");
+                    }
+                }
+                let mut index = index
+                    .with_tier_chunk_cache(Arc::clone(&self.tier_chunks))
+                    .noting_gone_in(self.term_index_gone.clone());
                 if self.keep == KeepBetweenQueries::Metadata {
                     index = index.without_promotion();
                 }
@@ -4159,6 +4224,13 @@ impl ManifestPartLoader {
             }
             Err(e) => {
                 if let Some(failure) = e.as_permanent() {
+                    if e.is_not_found() {
+                        warn!(
+                            root = %reference.uri,
+                            error = %e,
+                            "term index: the root is gone; queries read without the index until maintenance rebuilds it"
+                        );
+                    }
                     *slot = Some(TermIndexSlot::Unusable {
                         uri: reference.uri.clone(),
                         failure,
@@ -4167,6 +4239,27 @@ impl ManifestPartLoader {
                 Err(e)
             }
         }
+    }
+
+    /// Keep the root at `reference` as unusable for `missing`, an object of it
+    /// that is gone, so queries read without the index until maintenance
+    /// rebuilds it; the failure to hand back.
+    fn read_around(
+        slot: &mut Option<TermIndexSlot>,
+        reference: &RoutingRef,
+        missing: String,
+    ) -> TermIndexError {
+        warn!(
+            root = %reference.uri,
+            object = %missing,
+            "term index: an object the root names is gone; queries read without the index until maintenance rebuilds it"
+        );
+        let failure = PermanentLoadFailure::NotFound(missing);
+        *slot = Some(TermIndexSlot::Unusable {
+            uri: reference.uri.clone(),
+            failure: failure.clone(),
+        });
+        failure.into()
     }
 
     /// This loader reading no summaries sections: every part's superfiles read as unavailable.
@@ -4712,7 +4805,7 @@ async fn fill_rollups(
         let entry = &mut list.parts[at];
         match result {
             Ok(rollups) => {
-                entry.scalar_stats_agg = rollups;
+                entry.scalar_stats_agg = Arc::new(rollups);
                 entry.rollups = RollupsAt::Stored(reference);
             }
             Err(error) if error.is_permission_denied() => return Err(error),
@@ -15584,6 +15677,83 @@ mod tests {
             commit_titles(&st, &[&format!("title {i}")]);
         }
         (dir, st)
+    }
+
+    /// A commit carries each part it leaves alone into the next list by
+    /// sharing that part's rollups, not copying them, gives the part it
+    /// writes rollups of its own that cover the new superfile, and the list it
+    /// then holds encodes to the same bytes as the one a fresh open reads back.
+    #[test]
+    fn a_commit_shares_untouched_parts_rollups_and_encodes_the_list_it_stored() {
+        let (dir, st) = multi_part_table();
+        let before = st.inner().manifest.load_full();
+        commit_titles(&st, &["one more title"]);
+        let after = st.inner().manifest.load_full();
+        let written: Vec<&ManifestPartEntry> = after
+            .get_all_list_entries()
+            .iter()
+            .filter(|new| {
+                !before
+                    .get_all_list_entries()
+                    .iter()
+                    .any(|old| old.part_id == new.part_id)
+            })
+            .collect();
+        assert_eq!(written.len(), 1, "the commit writes one part");
+        let written = written[0];
+        assert!(
+            !before
+                .get_all_list_entries()
+                .iter()
+                .any(|old| Arc::ptr_eq(&old.scalar_stats_agg, &written.scalar_stats_agg)),
+            "the written part's rollups are its own"
+        );
+        assert_eq!(
+            written.birth_version_range().map(|(_, newest)| newest),
+            Some(st.manifest_id()),
+            "the written part's rollups cover the new superfile"
+        );
+        let kept: Vec<(&ManifestPartEntry, &ManifestPartEntry)> = before
+            .get_all_list_entries()
+            .iter()
+            .filter_map(|old| {
+                let new = after
+                    .get_all_list_entries()
+                    .iter()
+                    .find(|new| new.part_id == old.part_id)?;
+                Some((old, new))
+            })
+            .collect();
+        assert!(kept.len() > 1, "the commit leaves older parts alone");
+        for (old, new) in &kept {
+            assert!(!old.scalar_stats_agg.is_empty(), "the part records rollups");
+            assert!(
+                Arc::ptr_eq(&old.scalar_stats_agg, &new.scalar_stats_agg),
+                "part {:?}: rollups shared, not copied",
+                old.part_id
+            );
+        }
+
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let reopened = Supertable::open(
+            default_supertable_options()
+                .with_target_superfiles_per_part(SUPERFILES_PER_PART)
+                .with_storage(storage),
+        )
+        .expect("open");
+        let held = list::encode(after.list.as_ref().expect("a stored list")).expect("encode");
+        let stored = list::encode(
+            reopened
+                .inner()
+                .manifest
+                .load()
+                .list
+                .as_ref()
+                .expect("a stored list"),
+        )
+        .expect("encode");
+        assert_eq!(held, stored, "the held list encodes as the stored one");
     }
 
     fn ids(manifest: &ManifestSnapshot) -> HashSet<Uuid> {

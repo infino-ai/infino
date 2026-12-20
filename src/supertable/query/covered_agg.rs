@@ -291,21 +291,19 @@ pub(crate) async fn prepare_aggregate_inputs(
     read_value_frequencies(plan).await?;
     let mut sources: Vec<Arc<dyn TableSource>> = Vec::new();
     let mut aggregated: Vec<Arc<dyn TableSource>> = Vec::new();
-    // The columns the plan groups by alone, and the `keyword` columns of the
-    // tables it reads: term counts can answer only a grouping of one of
+    // The columns the plan groups by alone, and the tables it reads: term
+    // counts can answer only a grouping of a `keyword` column of one of
     // those, so only such a plan pays for the dry run below.
     let mut grouped: Vec<String> = Vec::new();
-    let mut keywords: Vec<(SupertableProvider, String)> = Vec::new();
+    let mut scanned: Vec<Arc<dyn TableSource>> = Vec::new();
     plan.apply_with_subqueries(|node| {
         if let Some(column) = single_grouped_column(node) {
             grouped.push(column.to_string());
         }
         if let LogicalPlan::TableScan(scan) = node
-            && let Some(provider) = supertable_provider(&scan.source)
+            && supertable_provider(&scan.source).is_some()
         {
-            for column in keyword_columns(provider.manifest()) {
-                keywords.push((provider.share(), column));
-            }
+            scanned.push(Arc::clone(&scan.source));
         }
         if let LogicalPlan::Aggregate(agg) = node
             && let Some(scan) = aggregated_scan(agg)
@@ -321,12 +319,18 @@ pub(crate) async fn prepare_aggregate_inputs(
     })
     .map_err(QueryError::DataFusion)?;
     // The dry run costs about what a small grouping does, so it runs for
-    // term counts only when a grouped `keyword` column would read them.
+    // term counts only when a grouped `keyword` column would read them. Only
+    // the grouped columns are looked up: a wide table holds hundreds of
+    // `keyword` columns, and a plan groups by one at most.
     let mut over_keywords = false;
-    for (provider, column) in &keywords {
-        if grouped.contains(column) && term_counts_wanted(provider, column).await {
-            over_keywords = true;
-            break;
+    'tables: for provider in scanned.iter().filter_map(supertable_provider) {
+        for column in &grouped {
+            if is_keyword_column(provider.manifest(), column)
+                && term_counts_wanted(provider, column).await
+            {
+                over_keywords = true;
+                break 'tables;
+            }
         }
     }
     try_join_all(
@@ -396,19 +400,29 @@ pub(crate) async fn prepare_aggregate_inputs(
 /// For each table `plan` reads, how many rows hold the `keyword` values its
 /// filters compare to, read from the term index before the plan is
 /// optimized: the pushdown decides by them whether an equality is read from
-/// the postings (see [`SupertableProvider::read_value_frequencies`]).
+/// the postings (see [`SupertableProvider::read_value_frequencies`]). The
+/// values the statistics list for each `keyword` column the plan groups by,
+/// which a grouped count looks up, go in the same lookups.
 async fn read_value_frequencies(plan: &LogicalPlan) -> Result<(), QueryError> {
     let mut providers: Vec<SupertableProvider> = Vec::new();
     let mut filters: Vec<Expr> = Vec::new();
+    let mut grouped: HashSet<String> = HashSet::new();
     plan.apply_with_subqueries(|node| {
         match node {
+            LogicalPlan::Aggregate(aggregate) => {
+                for expr in &aggregate.group_expr {
+                    if let Expr::Column(column) = expr {
+                        grouped.insert(column.name.clone());
+                    }
+                }
+            }
             LogicalPlan::Filter(filter) => {
                 filters.extend(split_conjunction(&filter.predicate).into_iter().cloned());
             }
             LogicalPlan::TableScan(scan) => {
                 filters.extend(scan.filters.iter().cloned());
                 if let Some(provider) = supertable_provider(&scan.source)
-                    && !keyword_columns(provider.manifest()).is_empty()
+                    && provider.manifest().table_schema().has_keyword_column()
                 {
                     providers.push(provider.share());
                 }
@@ -421,13 +435,44 @@ async fn read_value_frequencies(plan: &LogicalPlan) -> Result<(), QueryError> {
     if filters.is_empty() {
         return Ok(());
     }
-    join_all(
-        providers
-            .iter()
-            .map(|provider| provider.read_value_frequencies(&filters)),
-    )
+    join_all(providers.iter().map(|provider| {
+        let also = grouped_values(provider, &grouped);
+        let filters = &filters;
+        async move { provider.read_value_frequencies(filters, &also).await }
+    }))
     .await;
     Ok(())
+}
+
+/// Each of `grouped` that is a `keyword` column of `provider`, with the values its statistics
+/// list, when they are few enough for a grouped count to look them up
+/// ([`GROUP_POSTINGS_MAX_VALUES`]).
+fn grouped_values(
+    provider: &SupertableProvider,
+    grouped: &HashSet<String>,
+) -> Vec<(String, Vec<String>)> {
+    let mut keyword: Vec<&String> = grouped
+        .iter()
+        .filter(|column| is_keyword_column(provider.manifest(), column))
+        .collect();
+    keyword.sort_unstable();
+    keyword
+        .into_iter()
+        .filter_map(|column| {
+            let counts = provider.exact_value_counts(column)?;
+            let values = counts
+                .entries()
+                .iter()
+                .filter_map(|(value, _)| match value {
+                    ScalarValue::Utf8(Some(s))
+                    | ScalarValue::LargeUtf8(Some(s))
+                    | ScalarValue::Utf8View(Some(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<String>>();
+            (values.len() <= GROUP_POSTINGS_MAX_VALUES).then_some((column.clone(), values))
+        })
+        .collect()
 }
 
 /// A `keyword` column's live value counts read from its term index before
@@ -484,22 +529,9 @@ async fn term_counts_wanted(provider: &SupertableProvider, column: &str) -> bool
 }
 
 /// Whether `column` is indexed by the `keyword` analyzer, which holds each
-/// whole value as one term. Read from the column's analyzer, as
-/// [`keyword_columns`] reads every column's.
+/// whole value as one term. Read from the column's analyzer, found by name.
 pub(crate) fn is_keyword_column(manifest: &ManifestSnapshot, column: &str) -> bool {
     manifest.table_schema().fts_analyzer_for(column) == Some(Analyzer::Keyword)
-}
-
-/// The `keyword` columns of `manifest`'s table, read from each column's
-/// analyzer in one pass: this runs on every statement, and looking each
-/// column up by name costs time in the square of a wide table's columns.
-fn keyword_columns(manifest: &ManifestSnapshot) -> Vec<String> {
-    manifest
-        .fts_configs()
-        .into_iter()
-        .filter(|config| config.analyzer == Analyzer::Keyword)
-        .map(|config| config.column)
-        .collect()
 }
 
 /// The one column `node` groups by, as the statement is written, before

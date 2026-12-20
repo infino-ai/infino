@@ -1411,7 +1411,7 @@ impl TermHeadSink for HeadSink {
                 &state.key,
                 facts.df,
                 facts.bound,
-                Location::from_dict_value(facts.entry),
+                Location::from_dict_value(facts.entry).with_positions(facts.positions),
                 facts.tail,
                 facts.head,
                 Some(facts.buckets),
@@ -3823,6 +3823,7 @@ mod contribution_mark_tests {
                         avgdl: 4.0,
                         params: Bm25Params::default(),
                         buckets: &[],
+                        positions: None,
                     },
                 )
                 .expect("term");
@@ -3866,6 +3867,7 @@ mod contribution_mark_tests {
                 let location = Location::Pfor {
                     offset: t as u64 * 64,
                     len: 64,
+                    positions: None,
                 };
                 let pushed = match encoded {
                     true => {

@@ -32,7 +32,7 @@ use crate::{
             tokenize::{KEYWORD_TERM_MAX_BYTES, PATTERN_TERM_MAX_BYTES, longest_pattern_run},
         },
     },
-    utils::nulls::SharedNulls,
+    utils::{names::positions_by_name, nulls::SharedNulls},
 };
 
 /// A column a batch adds to the table.
@@ -91,19 +91,6 @@ pub struct ResolvedBatch {
     pub added: Vec<AddColumn>,
 }
 
-/// Each field's position in `schema`, by name, for a caller that looks up
-/// every column of a table. `Schema::index_of` scans the fields in turn, so
-/// one lookup per column is quadratic in the table's width: on a table of
-/// ten thousand columns that was most of an append's time. A name held
-/// twice keeps its first position, as `index_of` finds it.
-pub(crate) fn positions_by_name(schema: &Schema) -> HashMap<&str, usize> {
-    let mut positions = HashMap::with_capacity(schema.fields().len());
-    for (i, field) in schema.fields().iter().enumerate() {
-        positions.entry(field.name().as_str()).or_insert(i);
-    }
-    positions
-}
-
 /// Bring `batch` to `schema`'s shape, or refuse it whole.
 pub fn resolve_batch(
     batch: &RecordBatch,
@@ -127,9 +114,12 @@ pub fn resolve_batch(
     let mut nulls = SharedNulls::new(batch.num_rows());
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
     let mut fields: Vec<Field> = Vec::with_capacity(schema.fields().len());
-    let offered = positions_by_name(&input);
-    for field in schema.fields() {
-        match offered.get(field.name.as_str()).copied() {
+    let positions = positions_by_name(
+        schema.fields().iter().map(|f| f.name.as_str()),
+        input.fields().iter().map(|f| f.name().as_str()),
+    );
+    for (field, at) in schema.fields().iter().zip(positions.iter()) {
+        match at {
             Some(i) => {
                 let array = batch.column(i);
                 if array.data_type() != &field.data_type {
@@ -358,11 +348,14 @@ pub fn try_conform(batch: &RecordBatch, target: &Arc<Schema>) -> Result<RecordBa
     // be filled with an array of its rows for each of the rest.
     let mut nulls = SharedNulls::new(batch.num_rows());
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
-    let own = batch.schema();
-    let offered = positions_by_name(&own);
-    for field in target.fields() {
-        let array = match offered.get(field.name().as_str()) {
-            Some(&i) => Arc::clone(batch.column(i)),
+    let input = batch.schema();
+    let positions = positions_by_name(
+        target.fields().iter().map(|f| f.name().as_str()),
+        input.fields().iter().map(|f| f.name().as_str()),
+    );
+    for (field, at) in target.fields().iter().zip(positions.iter()) {
+        let array = match at {
+            Some(i) => Arc::clone(batch.column(i)),
             None => nulls.of(field.data_type()),
         };
         if !field.is_nullable() && array.null_count() > 0 {
@@ -391,7 +384,8 @@ pub fn conform(batch: &RecordBatch, target: &Arc<Schema>) -> RecordBatch {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Array, Decimal128Array, Int64Array, LargeStringArray};
+    use arrow_array::{Array, Decimal128Array, Int64Array, LargeStringArray, StructArray};
+    use arrow_schema::Fields;
 
     use super::{
         super::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId, index_to_json},
@@ -479,21 +473,6 @@ mod tests {
         }
     }
 
-    /// A name a schema holds twice resolves to its first place, as
-    /// `Schema::index_of` resolves it.
-    #[test]
-    fn a_name_held_twice_keeps_its_first_position() {
-        let schema = Schema::new(vec![
-            Field::new("a", DataType::Int64, true),
-            Field::new("b", DataType::Int64, true),
-            Field::new("a", DataType::Int64, true),
-        ]);
-        let positions = positions_by_name(&schema);
-        assert_eq!(positions.get("a"), Some(&0));
-        assert_eq!(positions.get("b"), Some(&1));
-        assert_eq!(positions.len(), 2);
-    }
-
     /// Nullable columns a table of [`WIDE_COLUMNS`] has beside `title`.
     const WIDE_COLUMNS: usize = 200;
 
@@ -534,6 +513,43 @@ mod tests {
         let shaped = try_conform(&with_id, &target).expect("conform");
         assert_eq!(shaped.schema().fields(), target.fields());
         filled_with_shared_nulls(&shaped);
+    }
+
+    /// A batch carrying the table's columns in another order, a struct among them and one
+    /// missing, conforms to the table's order with its own arrays and the missing one null.
+    #[test]
+    fn a_reordered_batch_conforms_to_table_order_with_its_own_arrays() {
+        let inner = Fields::from(vec![Field::new("a", DataType::Int64, true)]);
+        let t = TableSchema::from_user_schema(&Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("score", DataType::Int64, true),
+            Field::new("nested", DataType::Struct(inner.clone()), true),
+            Field::new("gone", DataType::Int64, true),
+        ]));
+        let target = t.scalar_schema("_id");
+        let nested: ArrayRef = Arc::new(StructArray::new(
+            inner,
+            vec![ints(vec![Some(3), None])],
+            None,
+        ));
+        let (title, score) = (titles(), ints(vec![Some(1), Some(2)]));
+        let b = batch(vec![
+            ("nested", Arc::clone(&nested)),
+            ("score", Arc::clone(&score)),
+            ("title", Arc::clone(&title)),
+            ("_id", ids()),
+        ]);
+        let shaped = try_conform(&b, &target).expect("conform");
+        assert_eq!(shaped.schema().fields(), target.fields());
+        let at = |name: &str| shaped.column(target.index_of(name).expect("column"));
+        assert!(Arc::ptr_eq(at("title"), &title));
+        assert!(Arc::ptr_eq(at("score"), &score));
+        assert!(Arc::ptr_eq(at("nested"), &nested));
+        assert_eq!(at("gone").null_count(), 2);
+        let resolved =
+            resolve_batch(&b.project(&[0, 1, 2]).expect("no id"), &t, "_id").expect("resolve");
+        assert!(Arc::ptr_eq(resolved.batch.column(2), &nested));
+        assert_eq!(resolved.batch.column(3).null_count(), 2);
     }
 
     #[test]

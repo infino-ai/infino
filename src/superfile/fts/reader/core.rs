@@ -2482,7 +2482,7 @@ impl FtsReader {
         for &(off, len) in terms {
             let off = off as usize;
             let len = len as usize;
-            if off + len > region_len {
+            if off.checked_add(len).is_none_or(|end| end > region_len) {
                 return Err(FtsError::Read(ReadError::Malformed(
                     "term positions range runs past positions region".into(),
                 )));
@@ -2490,6 +2490,28 @@ impl FtsReader {
             ranges.push(base + off..base + off + len);
         }
         self.fetch_kept(&ranges, "fts/positions term", false).await
+    }
+
+    /// Read `terms`' positions (`(positions_offset, positions_length)` pairs, as their headers
+    /// record them) into the table's kept ranges, for a phrase that will read them: it then
+    /// finds them read. Nothing when the table keeps no ranges for this reader, as nothing would
+    /// keep them; a failed read is left to the phrase, which reads them again and reports.
+    /// A run the ranges would not keep is left to the phrase: read ahead, it would be read twice.
+    pub(crate) async fn read_positions_ahead(&self, terms: &[(u64, u32)]) {
+        let Some(kept) = self.kept_ranges.get() else {
+            return;
+        };
+        let terms: Vec<(u64, u32)> = terms
+            .iter()
+            .copied()
+            .filter(|&(_, len)| kept.would_keep(len as usize))
+            .collect();
+        if terms.is_empty() {
+            return;
+        }
+        if let Err(error) = self.fetch_term_positions(&terms).await {
+            debug!(%error, "a phrase's positions were not read ahead of it");
+        }
     }
 
     /// Build one [`AnyCursor`] per requested atom, preserving input
