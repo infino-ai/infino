@@ -1516,11 +1516,77 @@ impl Supertable {
 
     /// Whether some live row may hold `predicate` over the current snapshot,
     /// as the table's statistics tell it — see [`SupertableReader::may_match`].
+    ///
+    /// The snapshot is checked for freshness first, as every read is; an
+    /// answer this handle already gave for `predicate` over that same
+    /// snapshot is then returned without planning again (see
+    /// [`MayMatchAnswers`]).
     pub fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError> {
-        self.reader()?
+        let reader = self.reader()?;
+        let answers = &self.inner().may_match_answers;
+        if let Some(answer) = answers.get(reader.manifest(), predicate) {
+            return Ok(answer);
+        }
+        let answer = reader
             .may_match(predicate)
             .map_err(InfinoError::from)
-            .map_err(|e| e.with_context("may_match", None))
+            .map_err(|e| e.with_context("may_match", None))?;
+        answers.keep(reader.manifest(), predicate, answer);
+        Ok(answer)
+    }
+}
+
+/// Most [`Supertable::may_match`] answers a handle keeps for one snapshot;
+/// past it the kept ones are dropped and keeping starts again.
+const MAX_KEPT_MAY_MATCH_ANSWERS: usize = 256;
+
+/// The answers a handle's [`Supertable::may_match`] gave over its latest
+/// snapshot, by predicate. An answer is a pure function of the snapshot and
+/// the predicate: the snapshot is immutable, and the prune reads only it
+/// (its manifest, schema, statistics and term index). Reading statistics or
+/// moving to a newer commit swaps in another snapshot, which starts a new
+/// set. The snapshot is held weakly, so the set never keeps a manifest
+/// alive; a `Weak` keeps its allocation, so another snapshot cannot take
+/// its address while the set names it.
+#[derive(Default)]
+pub(crate) struct MayMatchAnswers(Mutex<Option<KeptAnswers>>);
+
+/// [`MayMatchAnswers`] for one snapshot.
+struct KeptAnswers {
+    snapshot: Weak<ManifestSnapshot>,
+    answers: HashMap<Expr, bool>,
+}
+
+impl MayMatchAnswers {
+    /// The answer kept for `predicate` over `snapshot`, if any.
+    fn get(&self, snapshot: &Arc<ManifestSnapshot>, predicate: &Expr) -> Option<bool> {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = kept.as_ref()?;
+        if kept.snapshot.as_ptr() != Arc::as_ptr(snapshot) {
+            return None;
+        }
+        kept.answers.get(predicate).copied()
+    }
+
+    /// Keep `answer` for `predicate` over `snapshot`. The answers of any
+    /// other snapshot are dropped, and so are this one's once
+    /// [`MAX_KEPT_MAY_MATCH_ANSWERS`] are kept.
+    fn keep(&self, snapshot: &Arc<ManifestSnapshot>, predicate: &Expr, answer: bool) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let snapshot = Arc::downgrade(snapshot);
+        let adds_to_kept = kept.as_ref().is_some_and(|kept| {
+            Weak::ptr_eq(&kept.snapshot, &snapshot)
+                && kept.answers.len() < MAX_KEPT_MAY_MATCH_ANSWERS
+        });
+        if !adds_to_kept {
+            *kept = Some(KeptAnswers {
+                snapshot,
+                answers: HashMap::new(),
+            });
+        }
+        if let Some(kept) = kept.as_mut() {
+            kept.answers.insert(predicate.clone(), answer);
+        }
     }
 }
 
@@ -2343,6 +2409,39 @@ mod tests {
         assert_eq!(
             run_count(&table, "SELECT COUNT(*) FROM supertable WHERE rating > 100"),
             0
+        );
+    }
+
+    /// [`Supertable::may_match`] keeps its answer for a predicate over the
+    /// snapshot it read, and a commit's new snapshot answers afresh: a value
+    /// the first snapshot ruled out may match once a commit adds it.
+    #[test]
+    fn a_kept_may_match_answer_lasts_until_the_next_commit() {
+        let table = rating_table(&[0, 5, 9]);
+        let past_range = col("rating").gt(lit(100_i64));
+        assert!(!table.may_match(&past_range).expect("may_match"));
+        let snapshot = Arc::clone(table.reader().expect("reader").manifest());
+        assert_eq!(
+            table.inner().may_match_answers.get(&snapshot, &past_range),
+            Some(false),
+            "the answer is kept for its snapshot"
+        );
+        assert!(!table.may_match(&past_range).expect("kept may_match"));
+
+        let mut writer = table.writer().expect("rating writer");
+        let batch = RecordBatch::try_new(
+            table.schema(),
+            vec![Arc::new(Int64Array::from(vec![150_i64]))],
+        )
+        .expect("rating batch");
+        writer.append(&batch).expect("append rating");
+        writer.commit().expect("commit rating");
+        drop(writer);
+        assert!(
+            table
+                .may_match(&past_range)
+                .expect("may_match after commit"),
+            "the new snapshot holds a rating past 100"
         );
     }
 
