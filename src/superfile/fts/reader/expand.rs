@@ -1029,11 +1029,13 @@ impl FtsReader {
     /// for a `text_match`, the whole value under `keyword` for an equality),
     /// so each term is looked up as that analyzer wrote it. One result per
     /// term, in order; a term the column never indexed has no rows. The
-    /// dictionary, for terms the memo lacks, is read through `dict`.
+    /// dictionary, for terms the memo lacks, is read through `dict`; a term's
+    /// many postings are decoded on `pool`.
     ///
     /// Errors as [`Self::contains_rows`] does: `FtsError::UnknownColumn`
     /// when `column` is not FTS-indexed here, `FtsError::ExactNeedsAnalyzer`
     /// when this superfile indexed it with another analyzer than `analyzer`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn term_rows(
         &self,
         column: &str,
@@ -1042,6 +1044,7 @@ impl FtsReader {
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
         space: SetSpace,
+        pool: Option<&ThreadPool>,
     ) -> Result<(Vec<ContainsRows>, MatchWork), FtsError> {
         self.ensure_analyzer(column, analyzer)?;
         let mut work = MatchWork::default();
@@ -1051,22 +1054,16 @@ impl FtsReader {
                 // A blob in row order stores each row under its own number: its ids are its rows,
                 // and the term's bitmap of them is the rows' bitmap, with no list between.
                 SetSpace::BlobIds => {
-                    self.term_blob_id_bitmap(column, term, prefetched, dict)
+                    self.term_blob_id_bitmap(column, term, prefetched, dict, pool)
                         .await?
                 }
                 SetSpace::Rows if !self.has_doc_map() => {
-                    self.term_blob_id_bitmap(column, term, prefetched, dict)
+                    self.term_blob_id_bitmap(column, term, prefetched, dict, pool)
                         .await?
                 }
                 SetSpace::Rows => {
                     let (ids, term_work) = self
-                        .token_match_prefetched_in_blob_ids(
-                            column,
-                            &[term],
-                            BoolMode::Or,
-                            prefetched,
-                            dict,
-                        )
+                        .term_blob_ids(column, term, prefetched, dict, pool)
                         .await?;
                     (row_bitmap(&self.ids_to_rows_async(ids).await?), term_work)
                 }

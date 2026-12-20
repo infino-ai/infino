@@ -7133,6 +7133,181 @@ mod tests {
         );
     }
 
+    /// Rows in the complemented-value test's table: enough that the common value's postings are
+    /// a large share of what the grouped count would read for it.
+    const COMPLEMENT_ROWS: usize = 60_000;
+    /// One row in this many holds `error`, the selection the complemented-value test counts.
+    const COMPLEMENT_SELECTED_EVERY: usize = 7;
+    /// One run of three rows in this many holds a rare severity; the rest hold the common one.
+    const COMPLEMENT_RARE_EVERY: usize = 10;
+    /// The common severity, and the rare ones the runs hold in turn. The common one sorts last,
+    /// so its postings follow the others' and a read of theirs does not span it.
+    const COMPLEMENT_COMMON: &str = "WARN";
+    const COMPLEMENT_RARE: [&str; 3] = ["DEBUG", "ERROR", "INFO"];
+    /// The row `sev_n` holds a NULL on: one the selection does not hold.
+    const COMPLEMENT_NULL_ROW: usize = 1;
+    /// Rows deleted from the start of the table for the last comparison, so the file is read in
+    /// rows rather than in its index's ids.
+    const COMPLEMENT_DELETED: usize = 500;
+
+    /// The complemented-value test's row `row`: its `sev`, `sev_n`, `scope` and body.
+    fn complement_row(row: usize) -> (&'static str, Option<&'static str>, &'static str, String) {
+        let sev = match (row / 3).is_multiple_of(COMPLEMENT_RARE_EVERY) {
+            true => COMPLEMENT_RARE[row % COMPLEMENT_RARE.len()],
+            false => COMPLEMENT_COMMON,
+        };
+        let sev_n = (row != COMPLEMENT_NULL_ROW).then_some(sev);
+        let scope = GROUPED_SCOPES[row % GROUPED_SCOPES.len()];
+        let body = match row.is_multiple_of(COMPLEMENT_SELECTED_EVERY) {
+            true => format!("error s{row}"),
+            false => format!("ok s{row}"),
+        };
+        (sev, sev_n, scope, body)
+    }
+
+    /// Bytes of superfiles `stores` read since `marks`.
+    fn superfile_bytes_since(marks: &[(Arc<SlowStorage>, usize)]) -> u64 {
+        marks
+            .iter()
+            .flat_map(|(store, mark)| store.reads_of_since(SUPERFILE_PATH_FRAGMENT, *mark))
+            .map(|(_, range)| range.map_or(u64::MAX, |range| range.end - range.start))
+            .sum()
+    }
+
+    /// A grouped count leaves its common value's postings unread where every row holds a listed
+    /// value, and counts that value as the selection's rows no other value holds.
+    #[test]
+    fn a_grouped_count_reads_no_postings_of_a_value_every_other_row_holds() {
+        // One file of COMPLEMENT_ROWS rows: `sev` keyword-indexed with a value on every row,
+        // mostly COMPLEMENT_COMMON; `sev_n` the same values but a NULL on a row the selection
+        // does not hold; `scope` keyword-indexed; `body` full-text, `error` on every
+        // COMPLEMENT_SELECTED_EVERY-th row. Over slowed, logged storage keeping only metadata,
+        // after a warm-up that keeps each reader's metadata:
+        //  - grouped by `sev`, by `sev_n`, and by `sev, scope` under `text_match(body, 'error')`,
+        //    each counted from the postings and equal to a scan's grouping of `sev || ''`;
+        //  - the count by `sev` reads under half of the bytes the count by `sev_n` reads, which
+        //    the NULL makes read the common value's postings; both in one round;
+        //  - after COMPLEMENT_DELETED rows are deleted, the groupings still equal the scan's.
+        // This test pins the common value read as the complement of the others.
+        let (conn, dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sev", DataType::LargeUtf8, false),
+            Field::new("sev_n", DataType::LargeUtf8, true),
+            Field::new("scope", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "logs_complement",
+                Arc::clone(&schema),
+                IndexSpec::new()
+                    .fts("body")
+                    .fts(FtsField::new("sev").analyzer("keyword"))
+                    .fts(FtsField::new("sev_n").analyzer("keyword"))
+                    .fts(FtsField::new("scope").analyzer("keyword")),
+            )
+            .expect("create");
+        let rows: Vec<_> = (0..COMPLEMENT_ROWS).map(complement_row).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(LargeStringArray::from(
+                    rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    rows.iter().map(|row| row.3.as_str()).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        table.append(&batch, None).expect("append");
+        drop(table);
+        drop(conn);
+        let stores = Arc::new(SlowStores::default());
+        let wrapping = Arc::clone(&stores);
+        let slow_conn = connect_with(
+            dir.path().to_str().expect("utf8 path"),
+            ConnectOptions::new()
+                .with_keep_between_queries(KeepBetweenQueries::Metadata)
+                .with_storage_wrapper(move |inner| wrapping.wrap(inner)),
+        )
+        .expect("connect");
+        slow_conn.open_table("logs_complement").expect("open");
+        let grouped = |keys: &str| {
+            format!(
+                "SELECT {keys}, count(*) FROM logs_complement \
+                 WHERE text_match(body, 'error') GROUP BY {keys}"
+            )
+        };
+        let scanned = |keys: &[&str]| {
+            let exprs: Vec<String> = keys.iter().map(|key| format!("{key} || ''")).collect();
+            let exprs = exprs.join(", ");
+            format!(
+                "SELECT {exprs}, count(*) FROM logs_complement \
+                 WHERE text_match(body, 'error') GROUP BY {exprs}"
+            )
+        };
+        let sorted = |batches: &[RecordBatch]| {
+            let mut groups = group_rows(batches);
+            groups.sort();
+            groups
+        };
+        // Each reader keeps its metadata before the measured counts run.
+        slow_conn.query_sql(&grouped("scope")).expect("warm-up sql");
+        let mut bytes = Vec::new();
+        for keys in [&["sev"][..], &["sev_n"], &["sev", "scope"]] {
+            let sql = grouped(&keys.join(", "));
+            let marks = store_marks(&stores);
+            let groups = sorted(&slow_conn.query_sql(&sql).expect("sql"));
+            let rounds = marks
+                .iter()
+                .map(|(store, mark)| store.busy_periods_of_since(SUPERFILE_PATH_FRAGMENT, *mark))
+                .max()
+                .unwrap_or_default();
+            bytes.push(superfile_bytes_since(&marks));
+            assert!(grouped_from_postings(&slow_conn, &sql), "{sql}");
+            assert_eq!(
+                groups,
+                sorted(&slow_conn.query_sql(&scanned(keys)).expect("scan")),
+                "{sql}"
+            );
+            assert_eq!(rounds, 1, "{sql}: the file's reads took {rounds} rounds");
+        }
+        assert!(
+            bytes[0] * 2 < bytes[1],
+            "by `sev` read {} bytes, by `sev_n` {}",
+            bytes[0],
+            bytes[1]
+        );
+        let table = slow_conn.open_table("logs_complement").expect("open");
+        let deleted = table
+            .delete(
+                col("body").in_list(
+                    (0..COMPLEMENT_DELETED)
+                        .map(|row| lit(complement_row(row).3))
+                        .collect(),
+                    false,
+                ),
+            )
+            .expect("delete");
+        assert_eq!(deleted.n_tombstoned(), COMPLEMENT_DELETED);
+        for keys in [&["sev"][..], &["sev", "scope"]] {
+            let sql = grouped(&keys.join(", "));
+            assert!(grouped_from_postings(&slow_conn, &sql), "{sql}");
+            assert_eq!(
+                sorted(&slow_conn.query_sql(&sql).expect("sql")),
+                sorted(&slow_conn.query_sql(&scanned(keys)).expect("scan")),
+                "{sql} after deletes"
+            );
+        }
+    }
+
     /// Rows in the ranked-search round tests' table: enough that its postings, page index and id
     /// sidecar lie past the tail of the file its manifest entry carries.
     const RANKED_ROUNDS_ROWS: usize = 200_000;

@@ -32,6 +32,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use futures::future::try_join_all;
 use rayon::ThreadPool;
 use rustc_hash::FxHashMap;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
@@ -90,6 +91,12 @@ use crate::{
 /// of read-ahead's share, so read-ahead always keeps room beside them.
 pub(crate) const QUERY_DICT_SHARE_PERCENT: usize = READ_AHEAD_SHARE_PERCENT / 2;
 
+/// Fewest postings, summed over a kernel's terms, for which an unranked kernel runs on the reader
+/// pool instead of inline on the runtime's worker. Measured masses split bimodal: cheap matches
+/// stay under 4,000, real scans start past 60,000, so this sits in the gap. Below it the hop to a
+/// pool thread and back costs more than the kernel.
+pub(crate) const POOL_MIN_POSTING_MASS: u64 = 20_000;
+
 /// Largest gap worth overfetching when adjacent term postings share a request.
 const TERM_RANGE_COALESCE_MAX_GAP: usize = 64 * 1024;
 /// Maximum total gap bytes tolerated in one coalesced postings request.
@@ -111,6 +118,19 @@ pub(crate) struct ScoringView<'a> {
     /// Norms that stand in for one column's own for this query alone, never
     /// cached (see [`FtsReader::candidate_norms`]).
     pub norms: Option<CandidateNorms<'a>>,
+}
+
+impl ScoringView<'_> {
+    /// The BM25 parameters and average length `col` is scored at under
+    /// this view.
+    pub(super) fn target(&self, col: &ColumnMeta) -> (bm25::Bm25Params, f32) {
+        let params = self.params.unwrap_or(col.params);
+        let avgdl = match self.avgdl {
+            Some((column, avgdl)) if column == col.name => avgdl,
+            _ => col.score_avgdl,
+        };
+        (params, avgdl)
+    }
 }
 
 /// One query's candidate norms for one column, as this file labels it.
@@ -804,7 +824,7 @@ pub(crate) const FEW_NORMS_MAX_DOCS: usize = SHORT_MAX_DF;
 
 /// Documents whose buckets lie at most this many bytes apart are read
 /// together: one storage page.
-const FEW_NORMS_GAP_BYTES: usize = 4096;
+pub(super) const FEW_NORMS_GAP_BYTES: usize = 4096;
 
 /// Most postings [`FtsReader::candidate_norms`] decodes in one superfile:
 /// all of a query's terms, or a lone phrase's rarest word. Past this the
@@ -829,7 +849,7 @@ pub(super) const CANDIDATE_MAX_RANGES: usize = 64;
 
 /// A candidate's bound is a sum of a few terms added in another order than
 /// the kernel adds them: widened so a rounding never drops a tie.
-const CANDIDATE_BOUND_SLACK: f32 = 1.0 + 1e-4;
+pub(super) const CANDIDATE_BOUND_SLACK: f32 = 1.0 + 1e-4;
 
 /// The documents of `cursors` (a query's held terms) whose score, bounded
 /// at the shortest length each can have, reaches `floor`, sorted; `None`
@@ -892,13 +912,7 @@ fn candidate_docs(
     let mut docs: Vec<u32> = tfs
         .iter()
         .filter_map(|(&doc, tf)| {
-            // A document holds at least the query's occurrences, and its
-            // length is scored capped as the writer stores it.
-            let tokens = tf
-                .iter()
-                .fold(0u32, |sum, &t| sum.saturating_add(t))
-                .clamp(1, DOC_LENGTH_STORED_MAX);
-            let norm = lut[usize::from(bm25::quantize_len(tokens))];
+            let norm = shortest_norm(tf, lut);
             let mut bound = 0.0f32;
             for (t, &w) in weights.iter().enumerate() {
                 if w > 0.0 && tf[t] > 0 {
@@ -919,6 +933,117 @@ fn candidate_docs(
     }
     docs.sort_unstable();
     Some(docs)
+}
+
+/// The length norm in `lut` of the shortest document holding `tfs`, a
+/// document's frequencies in a query's terms: a document holds at least
+/// the query's occurrences, and its length is scored capped as the writer
+/// stores it. No document holding them scores higher at its own length.
+pub(super) fn shortest_norm(tfs: &[u32], lut: &[f32; 256]) -> f32 {
+    let tokens = tfs
+        .iter()
+        .fold(0u32, |sum, &t| sum.saturating_add(t))
+        .clamp(1, DOC_LENGTH_STORED_MAX);
+    lut[usize::from(bm25::quantize_len(tokens))]
+}
+
+/// The one-byte reads of the bucket array at `buckets` holding the buckets
+/// of `docs` (sorted, distinct). A document past the array is malformed.
+fn doc_bucket_reads(
+    col: &ColumnMeta,
+    buckets: &Range<usize>,
+    docs: &[u32],
+) -> Result<Vec<Range<usize>>, FtsError> {
+    docs.iter()
+        .map(|&doc| {
+            let at = buckets.start + doc as usize;
+            match at < buckets.end {
+                true => Ok(at..at + 1),
+                false => Err(FtsError::Read(ReadError::Malformed(format!(
+                    "doc {doc} past the bucket array of column '{}'",
+                    col.name
+                )))),
+            }
+        })
+        .collect()
+}
+
+/// `reads` (ascending, disjoint) with those at most `gap` bytes apart read
+/// together; `None` when that takes more than `max_ranges` reads.
+fn joined_reads(
+    reads: &[Range<usize>],
+    gap: usize,
+    max_ranges: usize,
+) -> Option<Vec<Range<usize>>> {
+    let mut joined: Vec<Range<usize>> = Vec::new();
+    for read in reads {
+        match joined.last_mut() {
+            Some(r) if read.start < r.end + gap => r.end = r.end.max(read.end),
+            _ => joined.push(read.clone()),
+        }
+        if joined.len() > max_ranges {
+            return None;
+        }
+    }
+    Some(joined)
+}
+
+/// [`joined_reads`] joining reads further apart, the gap doubling from
+/// `gap`, until `reads` take at most `max_ranges`; `None` when those reads
+/// then span more than `max_bytes`.
+pub(super) fn joined_reads_within(
+    reads: &[Range<usize>],
+    gap: usize,
+    max_ranges: usize,
+    max_bytes: usize,
+) -> Option<Vec<Range<usize>>> {
+    let span = match (reads.first(), reads.last()) {
+        (Some(first), Some(last)) => last.end - first.start,
+        _ => 0,
+    };
+    let mut gap = gap.max(1);
+    let joined = loop {
+        if let Some(joined) = joined_reads(reads, gap, max_ranges) {
+            break joined;
+        }
+        // At a gap as long as the reads span they all join one, so only
+        // `max_ranges` of zero gets here.
+        if gap >= span {
+            return None;
+        }
+        gap = gap.saturating_mul(2);
+    };
+    (joined.iter().map(Range::len).sum::<usize>() <= max_bytes).then_some(joined)
+}
+
+/// The bucket of each of `docs` (sorted, distinct) from `fetched`, the
+/// bytes of `ranges` of the array at `buckets`, which cover them in order.
+/// A document no range covers is malformed.
+pub(super) fn buckets_in(
+    buckets: &Range<usize>,
+    docs: &[u32],
+    ranges: &[Range<usize>],
+    fetched: &[Bytes],
+) -> Result<Vec<(u32, u8)>, FtsError> {
+    let mut pairs = Vec::with_capacity(docs.len());
+    let mut r = 0;
+    for &doc in docs {
+        let at = buckets.start + doc as usize;
+        while r < ranges.len() && at >= ranges[r].end {
+            r += 1;
+        }
+        match ranges.get(r) {
+            Some(range) if at >= range.start => {
+                pairs.push((doc, fetched[r][at - range.start]));
+            }
+            _ => {
+                return Err(FtsError::Read(ReadError::Malformed(format!(
+                    "doc {doc} outside the buckets read"
+                ))));
+            }
+        }
+    }
+    Ok(pairs)
 }
 
 impl FtsReader {
@@ -1031,14 +1156,7 @@ impl FtsReader {
     /// under the new values. Results stay exact; only pruning power is
     /// traded.
     pub(crate) fn with_scoring(&self, scoring: &ScoringView<'_>) -> Option<Self> {
-        let target = |col: &ColumnMeta| {
-            let params = scoring.params.unwrap_or(col.params);
-            let avgdl = match scoring.avgdl {
-                Some((column, avgdl)) if column == col.name => avgdl,
-                _ => col.score_avgdl,
-            };
-            (params, avgdl)
-        };
+        let target = |col: &ColumnMeta| scoring.target(col);
         if scoring.norms.is_none()
             && self
                 .columns
@@ -2139,41 +2257,71 @@ impl FtsReader {
         docs: &[u32],
         max_ranges: usize,
     ) -> Result<Option<Vec<(u32, u8)>>, FtsError> {
-        let mut ranges: Vec<Range<usize>> = Vec::new();
-        for &doc in docs {
-            let at = buckets.start + doc as usize;
-            if at >= buckets.end {
-                return Err(FtsError::Read(ReadError::Malformed(format!(
-                    "doc {doc} past the bucket array of column '{}'",
-                    col.name
-                ))));
-            }
-            match ranges.last_mut() {
-                Some(r) if at < r.end + FEW_NORMS_GAP_BYTES => r.end = at + 1,
-                _ => ranges.push(at..at + 1),
-            }
-            if ranges.len() > max_ranges {
-                return Ok(None);
-            }
+        let reads = doc_bucket_reads(col, &buckets, docs)?;
+        let Some(ranges) = joined_reads(&reads, FEW_NORMS_GAP_BYTES, max_ranges) else {
+            return Ok(None);
+        };
+        let fetched = self.fetch_bucket_ranges(&ranges).await?;
+        buckets_in(&buckets, docs, &ranges, &fetched).map(Some)
+    }
+
+    /// [`Self::read_buckets`] joining reads further apart (see
+    /// [`joined_reads_within`]); `None` when they would take more than
+    /// `max_ranges` reads or span more than `max_bytes`.
+    pub(super) async fn read_buckets_within(
+        &self,
+        col: &ColumnMeta,
+        buckets: Range<usize>,
+        docs: &[u32],
+        max_ranges: usize,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<(u32, u8)>>, FtsError> {
+        let reads = doc_bucket_reads(col, &buckets, docs)?;
+        let Some(ranges) = joined_reads_within(&reads, FEW_NORMS_GAP_BYTES, max_ranges, max_bytes)
+        else {
+            return Ok(None);
+        };
+        let fetched = self.fetch_bucket_ranges(&ranges).await?;
+        buckets_in(&buckets, docs, &ranges, &fetched).map(Some)
+    }
+
+    /// `ranges` of the blob's bucket arrays, each its own request.
+    pub(super) async fn fetch_bucket_ranges(
+        &self,
+        ranges: &[Range<usize>],
+    ) -> Result<Vec<Bytes>, FtsError> {
+        try_join_all(ranges.iter().map(|r| self.source.range_async(r.clone())))
+            .await
+            .map_err(|e| FtsError::RangeFetch {
+                what: LENGTH_ARRAY,
+                source: e,
+            })
+    }
+
+    /// Norms over this column's buckets in which each of `pairs` (`(doc,
+    /// bucket)`) keeps its own bucket and every other document reads the
+    /// longest one. One byte per document, megabytes on a large superfile,
+    /// stored reversed in fresh anonymous memory: its zero pages already
+    /// read the longest length, and only the pages holding a read document
+    /// are written. An allocator's zeroed block would be filled first.
+    /// `None` when the memory cannot be mapped.
+    pub(super) fn longest_but(
+        &self,
+        col: &ColumnMeta,
+        stored: &StoredNorms,
+        pairs: impl IntoIterator<Item = (u32, u8)>,
+    ) -> Option<ColumnNorms> {
+        let mut table = memmap2::MmapMut::map_anon(self.n_docs as usize).ok()?;
+        for (doc, bucket) in pairs {
+            table[doc as usize] = u8::MAX - bucket;
         }
-        let fetched = futures::future::try_join_all(
-            ranges.iter().map(|r| self.source.range_async(r.clone())),
-        )
-        .await
-        .map_err(|e| FtsError::RangeFetch {
-            what: LENGTH_ARRAY,
-            source: e,
-        })?;
-        let mut pairs = Vec::with_capacity(docs.len());
-        let mut r = 0;
-        for &doc in docs {
-            let at = buckets.start + doc as usize;
-            while at >= ranges[r].end {
-                r += 1;
-            }
-            pairs.push((doc, fetched[r][at - ranges[r].start]));
-        }
-        Ok(Some(pairs))
+        let table = table.make_read_only().ok()?;
+        Some(ColumnNorms::from_reversed(
+            Bytes::from_owner(table),
+            stored,
+            col.declared_params,
+            col.baked_avgdl,
+        ))
     }
 
     /// Norms for one query in this superfile built from its candidates'
@@ -2254,11 +2402,7 @@ impl FtsReader {
         if terms.is_empty() {
             return Ok(None);
         }
-        let params = scoring.params.unwrap_or(col.params);
-        let avgdl = match scoring.avgdl {
-            Some((name, avgdl)) if name == col.name => avgdl,
-            _ => col.score_avgdl,
-        };
+        let (params, avgdl) = scoring.target(col);
         let lut = build_lut(avgdl, params);
         let mut built = self
             .build_term_cursors_opt(
@@ -2269,6 +2413,7 @@ impl FtsReader {
                 None,
                 prefetched,
                 None,
+                false,
             )
             .await?;
         // Only the terms this superfile holds take part: a prefix query asks
@@ -2314,25 +2459,7 @@ impl FtsReader {
         else {
             return Ok(None);
         };
-        // One byte per document, megabytes on a large superfile, stored
-        // reversed in fresh anonymous memory: its zero pages already read the
-        // longest length, and only the pages holding a candidate are written.
-        // An allocator's zeroed block would be filled first.
-        let Ok(mut table) = memmap2::MmapMut::map_anon(self.n_docs as usize) else {
-            return Ok(None);
-        };
-        for (doc, bucket) in pairs {
-            table[doc as usize] = u8::MAX - bucket;
-        }
-        let Ok(table) = table.make_read_only() else {
-            return Ok(None);
-        };
-        Ok(Some(ColumnNorms::from_reversed(
-            Bytes::from_owner(table),
-            stored,
-            col.declared_params,
-            col.baked_avgdl,
-        )))
+        Ok(self.longest_but(col, stored, pairs))
     }
 
     /// Async term-dictionary fetch for the query path. Resolves
@@ -2418,12 +2545,14 @@ impl FtsReader {
         let kept = self.kept_ranges.get();
         // A range the source already holds (an open batch the manifest carried) is served from
         // it and not kept again: keeping it would save no request and charge its bytes twice.
-        let mut out: Vec<Option<Bytes>> = ranges
-            .iter()
-            .map(|range| {
-                kept.and_then(|kept| kept.get(range))
-                    .or_else(|| self.source.try_get_range_sync(range.clone()))
-            })
+        let held = match kept {
+            Some(kept) => kept.get_all(ranges),
+            None => vec![None; ranges.len()],
+        };
+        let mut out: Vec<Option<Bytes>> = held
+            .into_iter()
+            .zip(ranges)
+            .map(|(held, range)| held.or_else(|| self.source.try_get_range_sync(range.clone())))
             .collect();
         let missing: Vec<usize> = (0..ranges.len()).filter(|&at| out[at].is_none()).collect();
         if missing.is_empty() {
@@ -2455,10 +2584,15 @@ impl FtsReader {
                 .await
                 .map_err(|e| FtsError::RangeFetch { what, source: e })?
         };
+        if let Some(kept) = kept {
+            kept.insert_all(
+                missing
+                    .iter()
+                    .zip(&fetched)
+                    .map(|(&at, bytes)| (&ranges[at], &bytes[..])),
+            );
+        }
         for (&at, bytes) in missing.iter().zip(fetched) {
-            if let Some(kept) = kept {
-                kept.insert(&ranges[at], &bytes);
-            }
             out[at] = Some(bytes);
         }
         Ok(out.into_iter().flatten().collect())
@@ -2471,7 +2605,10 @@ impl FtsReader {
     /// `terms` pairs are `(positions_offset, positions_length)` from
     /// the terms' metadata; zero-length entries (inline terms) yield
     /// empty buffers without touching the source.
-    async fn fetch_term_positions(&self, terms: &[(u64, u32)]) -> Result<Vec<Bytes>, FtsError> {
+    pub(super) async fn fetch_term_positions(
+        &self,
+        terms: &[(u64, u32)],
+    ) -> Result<Vec<Bytes>, FtsError> {
         if terms.iter().all(|&(_, len)| len == 0) {
             return Ok(vec![Bytes::new(); terms.len()]);
         }
@@ -2557,7 +2694,9 @@ impl FtsReader {
         // dictionary range for the whole batch.
         if !terms.is_empty() {
             let term_cursors = self
-                .build_term_cursors_opt(column_id, terms, idf, purpose, None, prefetched, None)
+                .build_term_cursors_opt(
+                    column_id, terms, idf, purpose, None, prefetched, None, false,
+                )
                 .await?;
             dict_ranges += super::count::dictionary_fetches(terms, prefetched);
             for cursor in term_cursors {
@@ -4027,6 +4166,24 @@ where
             .await
             .map_err(|_| FtsError::TaskDropped(what)),
         None => Ok(f()),
+    }
+}
+
+/// [`on_pool_or_here`] for a kernel over `mass` postings: one under [`POOL_MIN_POSTING_MASS`]
+/// runs here, as the hop to the pool would cost more than the kernel.
+pub(super) async fn on_pool_if_heavy<R, F>(
+    pool: Option<&ThreadPool>,
+    mass: u64,
+    what: &'static str,
+    f: F,
+) -> Result<R, FtsError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    match mass >= POOL_MIN_POSTING_MASS {
+        true => on_pool_or_here(pool, what, f).await,
+        false => Ok(f()),
     }
 }
 
@@ -6110,6 +6267,7 @@ mod tests {
                 None,
                 &QueryDict::with_budget(&budget),
                 SetSpace::Rows,
+                None,
             )
             .await
             .expect("terms through a kept dictionary");
@@ -6128,6 +6286,7 @@ mod tests {
                 None,
                 &QueryDict::default(),
                 SetSpace::Rows,
+                None,
             )
             .await
             .expect("terms without a kept dictionary");

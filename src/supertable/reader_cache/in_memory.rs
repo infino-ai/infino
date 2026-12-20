@@ -92,7 +92,7 @@ pub struct InMemoryReaderCache {
 impl InMemoryReaderCache {
     /// Empty store.
     pub fn new() -> Self {
-        let kept_lazy = Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES));
+        let kept_lazy = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
         let kept_ranges = Arc::new(KeptRanges::new(KEPT_RANGES_MAX_BYTES));
         register_kept(&kept_lazy);
         register_kept(&kept_ranges);
@@ -261,7 +261,11 @@ mod tests {
     use super::*;
     use crate::{
         memory::KeptMemory,
-        superfile::builder::{BuilderOptions, SuperfileBuilder},
+        superfile::{
+            LazyByteSource,
+            builder::{BuilderOptions, SuperfileBuilder},
+        },
+        supertable::query::read_ahead::fixture::Superfile,
         test_helpers::{decimal128_id_field, decimal128_ids},
     };
 
@@ -579,7 +583,7 @@ mod tests {
         let weight = a.held_bytes();
         assert!(weight > 0, "a reader holds at least its parsed footer");
         // Room for two of these readers, not three.
-        let kept = Arc::new(KeptLazyReaders::new(weight * 2 + weight / 2));
+        let kept = KeptLazyReaders::new(weight * 2 + weight / 2);
 
         assert!(Arc::ptr_eq(&kept.keep(ua, Arc::clone(&a)), &a));
         // A racing open of the same superfile is handed the first reader.
@@ -598,7 +602,7 @@ mod tests {
         assert_eq!(kept.bytes(), a.held_bytes() + c.held_bytes());
 
         // A reader heavier than the whole bound is handed back, not kept.
-        let small = Arc::new(KeptLazyReaders::new(weight / 2));
+        let small = KeptLazyReaders::new(weight / 2);
         assert!(Arc::ptr_eq(&small.keep(ua, Arc::clone(&a)), &a));
         assert_eq!(small.len(), 0);
         assert_eq!(small.bytes(), 0);
@@ -611,7 +615,7 @@ mod tests {
         let (a, b, c) = (reader(), reader(), reader());
         let (ua, ub, uc) = (fresh_uri(), fresh_uri(), fresh_uri());
         let weight = a.held_bytes();
-        let kept = Arc::new(KeptLazyReaders::new(weight * 4));
+        let kept = KeptLazyReaders::new(weight * 4);
         for (uri, reader) in [(ua, &a), (ub, &b), (uc, &c)] {
             kept.keep(uri, Arc::clone(reader));
         }
@@ -633,7 +637,7 @@ mod tests {
     #[test]
     fn kept_readers_charge_the_connection_budget_which_can_take_them_back() {
         let budget = ConnectionMemoryBudget::with_limit(ROOMY_BUDGET_BYTES);
-        let kept = Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES));
+        let kept = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
         let (ua, ub) = (fresh_uri(), fresh_uri());
         kept.keep(ua, reader());
         // Attaching moves what is already kept onto the budget.
@@ -687,7 +691,7 @@ mod tests {
     #[test]
     fn a_load_into_a_kept_reader_is_charged_as_it_lands() {
         let budget = ConnectionMemoryBudget::with_limit(ROOMY_BUDGET_BYTES);
-        let kept = Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES));
+        let kept = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
         kept.attach(&budget);
         let a = reader();
         assert!(Arc::ptr_eq(&kept.keep(fresh_uri(), Arc::clone(&a)), &a));
@@ -711,7 +715,7 @@ mod tests {
         // holds a scan footer as large as its parsed one.
         let bound = weight * 2 + weight / 2;
         let budget = ConnectionMemoryBudget::with_limit(ROOMY_BUDGET_BYTES);
-        let kept = Arc::new(KeptLazyReaders::new(bound));
+        let kept = KeptLazyReaders::new(bound);
         kept.attach(&budget);
         kept.keep(ua, Arc::clone(&a));
         kept.keep(ub, Arc::clone(&b));
@@ -733,7 +737,7 @@ mod tests {
     #[test]
     fn a_load_into_a_reader_no_longer_kept_is_not_charged() {
         let budget = ConnectionMemoryBudget::with_limit(ROOMY_BUDGET_BYTES);
-        let kept = Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES));
+        let kept = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
         kept.attach(&budget);
         let ua = fresh_uri();
         let (dropped, replacement) = (reader(), reader());
@@ -759,12 +763,81 @@ mod tests {
         assert!(Arc::ptr_eq(&kept.get(&ua).expect("kept"), &replacement));
     }
 
+    /// A reader opened lazily over `source`, as the storage-only tier opens
+    /// one, with what resolving hits' `_id`s loads into it: the id sidecar's
+    /// directory, which describes the file, and the sidecar blocks' bounds,
+    /// which a query read from the file's data.
+    async fn loaded_lazy_reader(source: &Arc<Superfile>) -> Arc<SuperfileReader> {
+        let bytes: Arc<dyn LazyByteSource> = Arc::clone(source) as _;
+        let reader = Arc::new(SuperfileReader::open_lazy(bytes).await.expect("open lazy"));
+        reader.prewarm_id_directory().await;
+        assert!(reader.id_blocks().await.is_some(), "the sidecar is packed");
+        assert!(reader.query_data_bytes() > 0, "the bounds are query data");
+        reader
+    }
+
+    /// Readers past the bound give up what queries loaded into them before
+    /// any of them is dropped: the least recently used keeps its file's
+    /// metadata, so a later read of the file opens nothing again.
+    #[tokio::test]
+    async fn past_the_bound_query_data_goes_before_a_reader() {
+        // Two lazily opened readers holding the id sidecar's directory and
+        // block bounds, kept under a bound that holds the older with its
+        // metadata alone and the newer whole, not both whole:
+        //  - both stay kept, the older replaced by one holding no query data,
+        //    the newer kept as it was;
+        //  - resolving a row's `_id` through the replacement gives the same id
+        //    and reads at most the row's block: not the file's tail, which an
+        //    open reads, nor the directory.
+        // This test pins shedding query data first: the older reader used to
+        // be dropped whole, so the next read of its file opened it again and
+        // read its directory again before the block, round trips one after
+        // another on every hot query of a table whose readers fill the bound.
+        let bytes = minimal_superfile_bytes();
+        let (older_source, newer_source) = (
+            Superfile::new(bytes.clone(), false),
+            Superfile::new(bytes, false),
+        );
+        let older = loaded_lazy_reader(&older_source).await;
+        let newer = loaded_lazy_reader(&newer_source).await;
+        let (uo, un) = (fresh_uri(), fresh_uri());
+        let older_metadata = older.without_query_data().held_bytes();
+        let kept = KeptLazyReaders::new(older_metadata + newer.held_bytes());
+        kept.keep(uo, Arc::clone(&older));
+        kept.keep(un, Arc::clone(&newer));
+
+        assert_eq!(kept.len(), 2, "no reader is dropped");
+        assert!(Arc::ptr_eq(&kept.get(&un).expect("kept"), &newer));
+        let replacement = kept.get(&uo).expect("the older reader's file stays kept");
+        assert!(!Arc::ptr_eq(&replacement, &older), "replaced");
+        assert_eq!(replacement.query_data_bytes(), 0, "its query data went");
+        assert_eq!(kept.bytes(), older_metadata + newer.held_bytes());
+
+        let want = older
+            .ids_from_sidecar_blocks(&[0], 0)
+            .await
+            .expect("read")
+            .expect("served");
+        older_source.clear();
+        let got = replacement
+            .ids_from_sidecar_blocks(&[0], 0)
+            .await
+            .expect("read")
+            .expect("served");
+        assert_eq!(&got, &want, "the same id");
+        assert!(
+            older_source.reads().len() <= 1,
+            "the row's block at most: {:?}",
+            older_source.reads()
+        );
+    }
+
     /// A reader the budget has no room for is handed back without being
     /// kept, so keeping never takes the connection past its budget.
     #[test]
     fn a_reader_the_budget_refuses_is_not_kept() {
         let budget = ConnectionMemoryBudget::with_limit(TINY_BUDGET_BYTES);
-        let kept = Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES));
+        let kept = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
         kept.attach(&budget);
         let a = reader();
         assert!(Arc::ptr_eq(&kept.keep(fresh_uri(), Arc::clone(&a)), &a));

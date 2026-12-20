@@ -325,6 +325,7 @@ impl StorageProvider for GcsStorageProvider {
         let out = retry::read_body(
             uri,
             retry::Hedging::reads(&self.meter, &self.read_latency),
+            None,
             || async {
                 let result = self.store.get(&path).await.map_err(|e| translate(uri, e))?;
                 Ok(retry::Response::new(result, move |e| translate(uri, e)))
@@ -389,6 +390,7 @@ impl StorageProvider for GcsStorageProvider {
         let out = retry::read_body(
             uri,
             retry::Hedging::reads(&self.meter, &self.read_latency),
+            Some(len),
             || async {
                 let opts = GetOptions {
                     range: Some(GetRange::Suffix(len)),

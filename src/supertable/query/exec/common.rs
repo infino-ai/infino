@@ -98,7 +98,7 @@ use crate::{
     },
     runtime_bridge::{run_on_pool, run_on_pool_unless_blocking},
     runtime_metrics::{
-        op_stats::{OpStatsCollector, attached_to_future, timed_section},
+        op_stats::{self, OpStatsCollector, attached_to_future, timed_future, timed_section},
         rss::{status_anon_rss_bytes, total_memory_bytes},
     },
     superfile::{
@@ -523,6 +523,38 @@ pub(crate) fn spawn_for_statement<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
 ) -> SpawnedTask<T> {
     SpawnedTask::spawn(stopping(current_stop(), attached_to_future(op_stats, work)))
+}
+
+/// Run `futures` each on a task of its own, at most `limit` at a time, and return their outputs
+/// in input order (see [`try_join_bounded`]).
+///
+/// Joined in one task, the futures share its thread: whatever each decodes once its reads are in
+/// runs one after another on a single core, however many files are read at once. On tasks of their
+/// own, the runtime's threads decode them side by side. Each task carries the statement's stop, its
+/// collector, whose CPU it bills (the task runs outside the polls that bill a statement), and the
+/// current span; a task dropped unfinished, on the first error or a cancel, is aborted.
+pub(crate) async fn try_join_tasks<I, F, T>(futures: I, limit: usize) -> DfResult<Vec<T>>
+where
+    I: IntoIterator<Item = F>,
+    F: Future<Output = DfResult<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let (stop, collector) = (current_stop(), op_stats::current());
+    try_join_bounded(
+        futures.into_iter().map(|work| {
+            let work = timed_future(collector.clone(), work.in_current_span());
+            let task = SpawnedTask::spawn(stopping(
+                stop.clone(),
+                attached_to_future(collector.clone(), work),
+            ));
+            async move {
+                task.await
+                    .map_err(|join| DataFusionError::ExecutionJoin(Box::new(join)))?
+            }
+        }),
+        limit,
+    )
+    .await
 }
 
 /// The result of a statement whose task ended.
@@ -1903,7 +1935,10 @@ async fn resolve_columns(
 /// The map from a file's own column names to the table's, when the file
 /// was written under different ones (before a rename); `None` when the
 /// file's columns are the table's and reads need no translation.
-fn file_adapter(manifest: &ManifestSnapshot, rd: &SuperfileReader) -> Option<FileSchemaMap> {
+pub(crate) fn file_adapter(
+    manifest: &ManifestSnapshot,
+    rd: &SuperfileReader,
+) -> Option<FileSchemaMap> {
     let map = FileSchemaMap::new(
         &manifest.table_schema(),
         &manifest.options.id_column,
