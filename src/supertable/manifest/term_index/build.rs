@@ -1466,6 +1466,26 @@ pub(crate) fn contribution_keys(path: &Path) -> Result<Vec<Vec<u8>>, TermIndexEr
     Ok(keys)
 }
 
+/// Every record a contribution file lists, in order: its key, its
+/// posting's df, bound and tail, and how many documents its head holds.
+#[cfg(test)]
+pub(crate) fn contribution_heads(
+    path: &Path,
+) -> Result<Vec<(Vec<u8>, u64, f32, f32, usize)>, TermIndexError> {
+    let mut reader = ContributionReader::open_at(path, 0)?;
+    let mut records = Vec::new();
+    while let Some(record) = reader.next_in(None, None)? {
+        records.push((
+            record.key,
+            record.posting.df,
+            record.posting.bound,
+            record.posting.tail,
+            record.head.len(),
+        ));
+    }
+    Ok(records)
+}
+
 /// The first record on which two contributions differ, described, or
 /// `None` when they are the same record for record.
 #[cfg(test)]

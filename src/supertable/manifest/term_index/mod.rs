@@ -64,7 +64,9 @@ pub(crate) use build::{
     HeadSink, ScoringSource, SliceFile, SliceSource, build_onto, scratch_dir, tier_path,
 };
 #[cfg(test)]
-pub(crate) use build::{Built, build, contribution_keys, first_contribution_difference};
+pub(crate) use build::{
+    Built, build, contribution_heads, contribution_keys, first_contribution_difference,
+};
 use build::{
     BuiltLayer, MERGE_RANGE_MIN_BYTES, SLICE_TARGET_BYTES, build_layer, merge_layers_into,
     rebase_run,

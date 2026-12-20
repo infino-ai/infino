@@ -252,6 +252,16 @@ pub(crate) fn listed_in_term_index(term: &[u8]) -> bool {
     }
 }
 
+/// Whether the table-level term index keeps a head of best documents for
+/// `term`, of a `json_path` column: a bare word's, which BM25 scores. A path
+/// term (presence, the unindexed marker) is looked up for the rows that
+/// hold it and never scored, so the index keeps where it is and how many
+/// rows hold it, but no head: its tail is then its bound, every document
+/// left out.
+pub(crate) fn headed_in_term_index(term: &[u8]) -> bool {
+    term.first() != Some(&SEPARATOR_BYTE)
+}
+
 /// The kind of a dictionary term: `None` for a bare word, `Some(None)` for
 /// the unindexed marker (or bytes no path term has), and `Some(Some(kind))`
 /// for a path term of that kind.

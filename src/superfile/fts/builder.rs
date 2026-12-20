@@ -128,7 +128,8 @@ use crate::{
             analysis::ChainTokenizer,
             bm25,
             json_path::{
-                JSON_PATH_TOKENIZER, JsonPathTokenizer, is_path_term, listed_in_term_index,
+                JSON_PATH_TOKENIZER, JsonPathTokenizer, headed_in_term_index, is_path_term,
+                listed_in_term_index,
             },
             positions::{TermRuns, encode_group_runs, encode_run, skip_run},
             posting::{BLOCK_LEN, Block, EncodedBlock, block_lanes, encode_block_with},
@@ -1945,6 +1946,9 @@ pub(crate) struct TermHeadFacts<'a> {
     /// the positions region and their length, as its header records them. `None` otherwise.
     pub(crate) positions: Option<(u64, u32)>,
 }
+
+/// A head of no documents as [`push_head`] encodes one: its count, zero.
+const EMPTY_HEAD: &[u8] = &[0];
 
 /// A term's head as the encoder gathers it.
 #[derive(Default, Clone)]
@@ -5508,6 +5512,7 @@ fn write_term<W: Write>(
     if let Some(head_sink) = sink.head_sink.as_mut()
         && (!sink.col_json_path || listed_in_term_index(term.as_bytes()))
     {
+        let scored = !sink.col_json_path || headed_in_term_index(term.as_bytes());
         head_sink.term(
             sink.col_name,
             term,
@@ -5515,8 +5520,8 @@ fn write_term<W: Write>(
                 df: head.df,
                 bound: head.bound,
                 entry: dict_entry,
-                head: &head.facts,
-                tail: head.tail,
+                head: if scored { &head.facts } else { EMPTY_HEAD },
+                tail: if scored { head.tail } else { head.bound },
                 avgdl: head.avgdl,
                 params: head.params,
                 buckets: &head.buckets,

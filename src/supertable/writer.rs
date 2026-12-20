@@ -156,7 +156,7 @@ use crate::{
                 DEFAULT_SPILL_THRESHOLD_BYTES, FrozenLane, FrozenLanes, FtsBuilder, MAX_LANES,
                 Stretch, doc_lengths_entry_size, freeze_lanes,
             },
-            json_path::{JSON_PATH_TOKENIZER, listed_in_term_index},
+            json_path::{JSON_PATH_TOKENIZER, headed_in_term_index, listed_in_term_index},
         },
         reader::vector_layout_from_kv,
         vector::{
@@ -6146,13 +6146,24 @@ async fn write_superfile_terms(
                 // A term the dictionary lists but no cursor could describe
                 // keeps its presence and is given the ceiling that prunes
                 // nothing rather than one that could be wrong.
+                // A path term is listed without a head, as the builder lists
+                // it (see `headed_in_term_index`).
+                let headed = !*json_path || headed_in_term_index(term.as_bytes());
                 let (df, bound, location, tail, head, buckets) = match fact {
-                    Some(f) => (
+                    Some(f) if headed => (
                         f.df,
                         f.bound,
                         term_index::Location::from_dict_value(f.entry).with_positions(f.positions),
                         f.head.tail,
                         f.head.docs,
+                        Some(f.head.buckets),
+                    ),
+                    Some(f) => (
+                        f.df,
+                        f.bound,
+                        term_index::Location::from_dict_value(f.entry).with_positions(f.positions),
+                        f.bound,
+                        Vec::new(),
                         Some(f.head.buckets),
                     ),
                     None => (
@@ -30499,6 +30510,32 @@ supertable:
             }
             let value = string_term(".tags[]", "t1").into_bytes();
             assert!(!terms.contains(&value), "a string value term is not listed");
+
+            // A word keeps a head of its best documents for BM25; a path
+            // term, never scored, is listed with its rows and bound but no
+            // head, its tail the bound.
+            let records = term_index::contribution_heads(&gathered.path).expect("records");
+            let record = |term: &[u8]| {
+                records
+                    .iter()
+                    .find(|(key, ..)| key.ends_with(term))
+                    .unwrap_or_else(|| panic!("{:?} is listed", String::from_utf8_lossy(term)))
+            };
+            let (_, df, _, _, head) = record(b"alpha");
+            assert!(*df > 0 && *head > 0, "a word has a head");
+            for term in [
+                exists_term(".w").into_bytes(),
+                escaped_term(".tags[]").into_bytes(),
+            ] {
+                let (_, df, bound, tail, head) = record(&term);
+                assert_eq!(
+                    (*df, *head),
+                    (DOCS as u64, 0),
+                    "{:?}: every row, no head",
+                    String::from_utf8_lossy(&term)
+                );
+                assert_eq!(tail.to_bits(), bound.to_bits(), "every document left out");
+            }
         }
     }
 
