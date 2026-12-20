@@ -1736,6 +1736,38 @@ enum Grouping {
     ByType,
 }
 
+/// The superfiles whose part sections tests have the writer encode by type: a section written
+/// for any of them uses [`Grouping::ByType`]. Keyed by superfile so tests that run at once and
+/// write other tables keep the default layout.
+#[cfg(test)]
+pub(crate) mod by_type_sections {
+    use std::{
+        collections::HashSet,
+        sync::{LazyLock, Mutex},
+    };
+
+    use uuid::Uuid;
+
+    /// The registered superfiles.
+    static SUPERFILES: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Mutex::default);
+
+    /// Have every later section that lists one of `ids` encoded by type.
+    pub(crate) fn register(ids: impl IntoIterator<Item = Uuid>) {
+        SUPERFILES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(ids);
+    }
+
+    /// Whether any of `ids` is registered.
+    pub(super) fn any(ids: &[Uuid]) -> bool {
+        let registered = SUPERFILES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ids.iter().any(|id| registered.contains(id))
+    }
+}
+
 /// One row of the section as it is given to the encoder: a column's
 /// statistics for one superfile, read from wherever they live. A row
 /// read from an earlier section is carried into the new one array for
@@ -1762,6 +1794,10 @@ impl SummariesSection {
         ids: &[Uuid],
         rows: Vec<SummaryRow<'_>>,
     ) -> Result<Vec<u8>, SummariesError> {
+        #[cfg(test)]
+        if by_type_sections::any(ids) {
+            return Self::encode_grouped(part_id, ids, rows, Grouping::ByType);
+        }
         Self::encode_grouped(part_id, ids, rows, Grouping::PerColumn)
     }
 

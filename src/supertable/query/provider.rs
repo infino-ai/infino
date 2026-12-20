@@ -8736,7 +8736,7 @@ pub(crate) mod tests {
             manifest::{
                 ScalarStats, ScalarStatsAgg, SuperfileUri, column_hll,
                 disk_cache::MetadataDiskCache,
-                summaries::{MANIFEST_SUMMARIES_DIR, SummariesSection},
+                summaries::{MANIFEST_SUMMARIES_DIR, SummariesSection, by_type_sections},
             },
             query::{
                 column_cache::DecodedColumnCache,
@@ -15752,6 +15752,27 @@ pub(crate) mod tests {
 
     /// [`derived_stats_table`] with `floats` float columns and `rows` rows per commit.
     fn derived_stats_table_of(floats: usize, rows: usize) -> DerivedStatsTable {
+        derived_stats_table_laid_out(floats, rows, SectionLayout::PerColumn)
+    }
+
+    /// How a derived-statistics table's part sections group their statistics.
+    #[derive(Clone, Copy, PartialEq)]
+    enum SectionLayout {
+        /// The writer's own layout: one group per column.
+        PerColumn,
+        /// One group per bounds' type, as sections written before the per-column layout are:
+        /// with many columns, a group is large enough to read by slices.
+        ByType,
+    }
+
+    /// [`derived_stats_table_of`] with its sections laid out as `layout`. By type, each commit
+    /// registers the table's superfiles, so the section the next commit writes for their part
+    /// is encoded by type; a part's last commit rewrites its section with all of them.
+    fn derived_stats_table_laid_out(
+        floats: usize,
+        rows: usize,
+        layout: SectionLayout,
+    ) -> DerivedStatsTable {
         let budget = HeapBudget::with_budget(Some(DERIVED_ROOMY_BUDGET_BYTES));
         budget.set_short_of_memory(false);
         let dir = TempDir::new().expect("tempdir");
@@ -15793,6 +15814,13 @@ pub(crate) mod tests {
             let mut writer = table.writer().expect("writer");
             writer.append(&batch).expect("append");
             writer.commit().expect("commit");
+            if layout == SectionLayout::ByType {
+                let provider = provider_of(&table);
+                let entries = query_runtime()
+                    .block_on(provider.manifest().get_all_superfiles_loaded())
+                    .expect("entries");
+                by_type_sections::register(entries.iter().map(|entry| entry.superfile_id));
+            }
         }
         DerivedStatsTable {
             table,
@@ -15916,7 +15944,13 @@ pub(crate) mod tests {
     fn past_the_line_a_cached_wide_part_derives_its_footers_from_bounds_alone() {
         // Past both lines, learned groups' footer derives read bounds by slices: nothing
         // decoded or copied, and the fold's statistics match a walk under the line.
-        let derived_table = derived_stats_table_of(WIDE_DERIVED_FLOAT_COLUMNS, WIDE_DERIVED_ROWS);
+        // Sections grouped by type, as tables written before the per-column layout have them:
+        // the writer's per-column groups are each too small to read by slices.
+        let derived_table = derived_stats_table_laid_out(
+            WIDE_DERIVED_FLOAT_COLUMNS,
+            WIDE_DERIVED_ROWS,
+            SectionLayout::ByType,
+        );
         derived_table.budget.set_past_run_line(true);
         let provider = provider_of(&derived_table.table);
         let rt = query_runtime();
