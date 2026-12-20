@@ -1721,6 +1721,21 @@ impl fmt::Debug for SummariesSection {
     }
 }
 
+/// How the encoder groups a section's statistics.
+#[derive(Clone, Copy)]
+enum Grouping {
+    /// One group per column (per column and type, for a column retyped
+    /// between superfiles). A query decodes the groups of the columns it
+    /// reads, so a filter on one column decodes that column's statistics
+    /// only, however many columns the table has; a group per type would
+    /// decode every column of the type.
+    PerColumn,
+    /// One group per bounds' type, many columns to a group, so a column's run is a small share
+    /// of its group: a layout the reader reads, which the slice-read tests use.
+    #[cfg(test)]
+    ByType,
+}
+
 /// One row of the section as it is given to the encoder: a column's
 /// statistics for one superfile, read from wherever they live. A row
 /// read from an earlier section is carried into the new one array for
@@ -1747,13 +1762,28 @@ impl SummariesSection {
         ids: &[Uuid],
         rows: Vec<SummaryRow<'_>>,
     ) -> Result<Vec<u8>, SummariesError> {
-        // One group per column and bounds' type, in a fixed order so equal
-        // input gives equal bytes, which content addressing relies on. A
-        // query decodes the groups of the columns it reads, so a group
-        // holding one column costs a filter on that column its own
-        // statistics only, however many columns the table has; a group
-        // per type would decode every column of the type.
-        let mut by_column: BTreeMap<(FieldId, String), (DataType, Vec<SummaryRow<'_>>)> =
+        Self::encode_grouped(part_id, ids, rows, Grouping::PerColumn)
+    }
+
+    /// [`Self::encode`] with one group per bounds' type ([`Grouping::ByType`]).
+    #[cfg(test)]
+    pub(crate) fn encode_by_type(
+        part_id: PartId,
+        ids: &[Uuid],
+        rows: Vec<SummaryRow<'_>>,
+    ) -> Result<Vec<u8>, SummariesError> {
+        Self::encode_grouped(part_id, ids, rows, Grouping::ByType)
+    }
+
+    fn encode_grouped(
+        part_id: PartId,
+        ids: &[Uuid],
+        rows: Vec<SummaryRow<'_>>,
+        grouping: Grouping,
+    ) -> Result<Vec<u8>, SummariesError> {
+        // Groups in a fixed order so equal input gives equal bytes, which
+        // content addressing relies on.
+        let mut groups: BTreeMap<(Option<FieldId>, String), (DataType, Vec<SummaryRow<'_>>)> =
             BTreeMap::new();
         for row in rows {
             let (min, max) = (row.stats.min(), row.stats.max());
@@ -1770,24 +1800,37 @@ impl SummariesSection {
                 continue;
             }
             let data_type = min.data_type().clone();
-            by_column
-                .entry((row.column, data_type.to_string()))
+            let column = match grouping {
+                Grouping::PerColumn => Some(row.column),
+                #[cfg(test)]
+                Grouping::ByType => None,
+            };
+            groups
+                .entry((column, data_type.to_string()))
                 .or_insert_with(|| (data_type, Vec::new()))
                 .1
                 .push(row);
         }
 
-        let mut directory: Vec<DirectoryEntry> = Vec::with_capacity(by_column.len());
-        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(by_column.len());
-        for (group_index, ((field, _), (data_type, mut rows))) in by_column.into_iter().enumerate()
-        {
-            rows.sort_by_key(|row| row.superfile);
-            directory.push(DirectoryEntry {
-                field,
-                group: group_index as u32,
-                row_start: 0,
-                row_count: rows.len() as u32,
-            });
+        let mut directory: Vec<DirectoryEntry> = Vec::new();
+        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(groups.len());
+        for (group_index, (data_type, mut rows)) in groups.into_values().enumerate() {
+            rows.sort_by_key(|row| (row.column, row.superfile));
+            let mut start = 0usize;
+            while start < rows.len() {
+                let field = rows[start].column;
+                let mut end = start + 1;
+                while end < rows.len() && rows[end].column == field {
+                    end += 1;
+                }
+                directory.push(DirectoryEntry {
+                    field,
+                    group: group_index as u32,
+                    row_start: start as u32,
+                    row_count: (end - start) as u32,
+                });
+                start = end;
+            }
             payloads.push(encode_group(&data_type, &rows)?);
         }
         directory.sort_by_key(|entry| (entry.field, entry.group));
@@ -5589,10 +5632,11 @@ mod tests {
         columns
     }
 
-    /// The wide section's bytes, and the section parsed whole to compare against.
+    /// The wide section's bytes, and the section parsed whole to compare against: a group per
+    /// type, so a run is a small share of its group.
     fn wide_section() -> (Vec<u8>, SummariesSection) {
         let (ids, owned) = wide_superfiles();
-        let bytes = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
+        let bytes = SummariesSection::encode_by_type(part(), &ids, owned.rows()).expect("encode");
         let whole = SummariesSection::parse(Bytes::from(bytes.clone())).expect("parse");
         (bytes, whole)
     }
@@ -5665,7 +5709,9 @@ mod tests {
     /// decode every string column's.
     #[test]
     fn a_read_of_one_column_decodes_its_statistics_alone() {
-        let (bytes, whole) = wide_section();
+        let (ids, owned) = wide_superfiles();
+        let bytes = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
+        let whole = SummariesSection::parse(Bytes::from(bytes.clone())).expect("parse");
         let section = SummariesSection::parse(Bytes::from(bytes)).expect("parse");
         let column = FieldId(WIDE_TEXTS + 1);
         let groups: Vec<usize> = section.groups_of(&[column]).collect();

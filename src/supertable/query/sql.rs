@@ -4447,9 +4447,9 @@ mod tests {
 
     // ---- A wide table's statistics groups, all kept until the group line ----
 
-    /// Text columns of the wide table: their statistics are one type group per section.
+    /// Text columns of the wide table: their statistics are a group per column per section.
     const WIDE_TEXT_COLUMNS: usize = 100;
-    /// Integer columns of the wide table: another type group per section.
+    /// Integer columns of the wide table: a group per column per section too.
     const WIDE_INT_COLUMNS: usize = 20;
     /// Rows each commit writes.
     const WIDE_ROWS_PER_COMMIT: usize = 4;
@@ -4468,9 +4468,9 @@ mod tests {
     /// A plan of a filter on one text column of the wide table, which reads the statistics of
     /// every section.
     const WIDE_TEXT_FILTER: &str = "EXPLAIN SELECT t0 FROM supertable WHERE t7 = 'c7-v5'";
-    /// The same filter over the integer columns, whose statistics are another group per section.
+    /// The same filter over an integer column, whose statistics are its own group per section.
     const WIDE_INT_FILTER: &str = "EXPLAIN SELECT i0 FROM supertable WHERE i7 = 5";
-    /// A filter on another text column, whose statistics share the text group with `t7`'s.
+    /// A filter on another text column, whose statistics are a group of their own, apart from `t7`'s.
     const WIDE_OTHER_TEXT_FILTER: &str = "EXPLAIN SELECT t0 FROM supertable WHERE t3 = 'c3-v2'";
     /// A count of the rows equal to one value of a text column: the covered aggregate answers it
     /// from the value counts of every section, read table-wide while it is planned.
@@ -4825,8 +4825,8 @@ mod tests {
         reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
         assert_eq!(decodes(&sections), before, "nor under the line");
     }
-    /// With memory to spare, a handle decodes each part's group once, as main does: statements
-    /// on other columns of a group already read decode nothing, and repeating any decodes nothing.
+    /// With memory to spare, a handle decodes each part's groups once: a statement on another
+    /// column decodes that column's groups alone, and repeating any statement decodes nothing.
     #[test]
     fn with_memory_to_spare_each_parts_group_is_decoded_once() {
         let wide = wide_table(WIDE_TINY_BUDGET_BYTES);
@@ -4849,16 +4849,13 @@ mod tests {
         assert!(!sections.is_empty(), "the sections are read cold");
         reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
         let text = decodes(&sections);
-        assert!(text > 0, "the text group is read");
+        assert!(text > 0, "the text column's groups are read");
         reader.query_sql(WIDE_OTHER_TEXT_FILTER).expect("plans");
-        assert_eq!(
-            decodes(&sections),
-            text,
-            "another text column: its group is decoded"
-        );
+        let other = decodes(&sections);
+        assert!(other > text, "another text column: its own groups are read");
         reader.query_sql(WIDE_INT_FILTER).expect("plans");
         let both = decodes(&sections);
-        assert!(both > text, "the integer group is read");
+        assert!(both > other, "the integer column's groups are read");
         assert_eq!(run_count(table, WIDE_TEXT_COUNT), WIDE_TEXT_COUNT_ROWS);
         for sql in [WIDE_TEXT_FILTER, WIDE_OTHER_TEXT_FILTER, WIDE_INT_FILTER] {
             reader.query_sql(sql).expect("plans");
