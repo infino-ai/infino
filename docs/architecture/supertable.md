@@ -238,9 +238,12 @@ cannot load a table once one writer on major 4 has committed to it.
 The loader writes each section into the table's metadata disk
 cache, and a handle keeps only the section's header (the part id, the
 superfile ids, the directory and the group table): a query decodes the
-columns it asks about, reading the type group a column sits in back
-from the cache file on first use, every same-typed column's rows with
-it, once per handle for as long as the part is cached. The pruner and
+columns it asks about, reading each one's group back from the cache
+file on first use, that column's rows alone, once per handle for as
+long as the part is cached. A section holds one group per column (per
+column and type, for a column retyped between superfiles), so a filter
+on one column of a table with thousands decodes that column's
+statistics, not those of every column sharing its type. The pruner and
 the scan read and decode the groups of the columns they test or project
 as blocking tasks before they read them, and so do the plan rewrites
 that answer from value and null counts, so a query's runtime threads do
