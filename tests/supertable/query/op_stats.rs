@@ -939,6 +939,16 @@ fn the_reader_level_sql_surface_reports_materialized_rows() {
 /// Rows in the SQL fixture.
 const SQL_ROWS: usize = 64;
 
+/// A second connection on [`sql_fixture`]'s catalog in `dir` that answers
+/// `information_schema` (off by default).
+fn describing(dir: &TempDir) -> Connection {
+    connect_with(
+        dir.path().to_str().expect("utf-8 path"),
+        ConnectOptions::new().with_information_schema(true),
+    )
+    .expect("connect")
+}
+
 /// A storage-backed catalog connection with one FTS-indexed table whose
 /// scans and search TVFs exercise the per-query SQL channel.
 fn sql_fixture(dir: &TempDir) -> Connection {
@@ -1924,7 +1934,8 @@ fn a_statement_that_names_no_table_reads_none() {
 #[test]
 fn describing_the_catalog_reads_no_table() {
     let dir = TempDir::new().expect("tempdir");
-    let db = sql_fixture(&dir);
+    sql_fixture(&dir);
+    let db = describing(&dir);
     assert_eq!(
         tables_read(&db, "SELECT table_name FROM information_schema.tables"),
         0,
@@ -1988,6 +1999,7 @@ fn a_table_named_like_an_introspection_view_is_not_read_by_describing_the_catalo
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     db.create_table("columns", schema, IndexSpec::new())
         .expect("create_table");
+    let db = describing(&dir);
     assert_eq!(tables_read(&db, "SHOW TABLES"), 0);
     assert_eq!(
         tables_read(&db, "SELECT column_name FROM information_schema.columns"),

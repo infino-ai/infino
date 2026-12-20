@@ -14,6 +14,7 @@
 //! scan, so it never lists a table that can't be opened.
 
 mod cancel;
+mod described;
 pub mod hosted;
 mod index_spec;
 mod manifest;
@@ -71,6 +72,7 @@ use datafusion::{
         },
     },
 };
+use described::DescribedTable;
 use futures::{StreamExt, TryStreamExt, stream};
 pub(crate) use index_spec::DEFAULT_ROT_SEED;
 pub use index_spec::{FtsField, IndexSpec};
@@ -122,11 +124,17 @@ const MAX_CANCELLABLE_OPENS: usize = 64;
 /// the manifest holds. Matched against a call's printed text, upper-cased.
 const ROW_COUNTS: [&str; 2] = ["COUNT(*)", "COUNT(1)"];
 
-/// Most catalog tables one `information_schema` query opens at once. Such a query registers every
-/// table, and a cold open loads the table's whole manifest, so opening them one by one made the
-/// query as slow as the sum of all opens. Well below [`MAX_CANCELLABLE_OPENS`], so one query
-/// leaves slots for others.
-const SCHEMA_OPEN_CONCURRENCY: usize = 16;
+/// Most catalog tables one `information_schema` query describes at once. Such a query registers
+/// every table, and each describe reads the table's pointer and list from storage, so describing
+/// them one by one would make the query as slow as the sum of those reads. Well below
+/// [`MAX_CANCELLABLE_OPENS`], so one query leaves slots for others.
+const SCHEMA_DESCRIBE_CONCURRENCY: usize = 16;
+
+/// What `query_sql` answers a statement that reads `information_schema` with on a connection that
+/// has not turned it on.
+const INFORMATION_SCHEMA_OFF: &str = "information_schema is off on this connection: list the \
+     tables with Connection::list_tables and a table's columns with Connection::schema, or turn \
+     it on with ConnectOptions::with_information_schema(true)";
 
 /// Slots for the opens [`MAX_CANCELLABLE_OPENS`] bounds.
 static CANCELLABLE_OPENS: Semaphore = Semaphore::const_new(MAX_CANCELLABLE_OPENS);
@@ -167,7 +175,7 @@ use crate::{
             sql::{KeptTables, NamedColumns, SessionTemplate, StatementPlans},
         },
         reader_cache::{DiskCacheConfig, DiskCacheError, DiskCacheStore},
-        schema::{ColumnIndex, TableSchema, change::SchemaPatch, error::SchemaError},
+        schema::{ColumnIndex, TableSchema, change::SchemaPatch, error::SchemaError, sql_schema},
     },
     utils::{
         disk::disk_space,
@@ -994,10 +1002,25 @@ impl Connection {
                 .schema_document(name)
                 .map_err(|e| e.with_context("schema", Some(name)));
         }
+        self.local_schema(name, "schema").map(|(schema, _)| schema)
+    }
+
+    /// A local table's schema document and its id column, as
+    /// [`Self::schema`] reads them: from a handle already open, or else from
+    /// the table's pointer and list alone, never by opening it. `context`
+    /// names the operation in any error.
+    fn local_schema(
+        &self,
+        name: &str,
+        context: &'static str,
+    ) -> Result<(TableSchema, String), InfinoError> {
         match &self.inner.store {
             CatalogStore::Memory(_) => {
                 let handle = self.open_table_handle(name)?;
-                Ok((*handle.table_schema()).clone())
+                Ok((
+                    (*handle.table_schema()).clone(),
+                    handle.options().id_column.clone(),
+                ))
             }
             CatalogStore::Storage { root, handles, .. } => {
                 // A handle already open answers with the document it holds,
@@ -1007,7 +1030,10 @@ impl Connection {
                 if let Some(handle) = live_handle(handles, name) {
                     let _ = handle.ensure_fresh();
                     if !handle.pointer_vanished() {
-                        return Ok((*handle.table_schema()).clone());
+                        return Ok((
+                            (*handle.table_schema()).clone(),
+                            handle.options().id_column.clone(),
+                        ));
                     }
                 }
                 // Otherwise the pointer and the list, and nothing of the
@@ -1017,24 +1043,34 @@ impl Connection {
                 // reason to pay that — or to hold a handle — and a describe
                 // of every table in a database must fit in memory whatever
                 // the tables' width.
-                let resolved = self.resolve_table(root, name, "schema")?;
+                let resolved = self.resolve_table(root, name, context)?;
                 let document = bridge_on_runtime(
                     ManifestSnapshot::read_schema_document(resolved.storage.as_ref()),
                     &shared_io_runtime(),
                 )
-                .map_err(|e| InfinoError::from(e).with_context("schema", Some(name)))?;
+                .map_err(|e| InfinoError::from(e).with_context(context, Some(name)))?;
                 // A list from before the document was carried: the schema is
                 // the creation record's, as an open reads it.
-                Ok(document
+                let schema = document
                     .map(|document| (*document).clone())
-                    .unwrap_or_else(|| (*resolved.options.table_schema).clone()))
+                    .unwrap_or_else(|| (*resolved.options.table_schema).clone());
+                Ok((schema, resolved.options.id_column))
             }
             #[cfg(feature = "remote")]
             CatalogStore::Remote(_) => Err(InfinoError::Backend(
                 "internal: a remote connection answers a describe above".to_string(),
             )
-            .with_context("schema", Some(name))),
+            .with_context(context, Some(name))),
         }
+    }
+
+    /// The columns `name` declares as SQL shows them (`DESCRIBE`,
+    /// `information_schema`): the schema a table opened for a statement that
+    /// shows its columns plans against, built from [`Self::local_schema`]
+    /// without opening the table.
+    fn declared_sql_schema(&self, name: &str) -> Result<SchemaRef, InfinoError> {
+        let (schema, id_column) = self.local_schema(name, "query_sql")?;
+        Ok(sql_schema(schema.stored_schema(&id_column)))
     }
 
     /// Change the schema of table `name` by merging `patch` into it, or
@@ -1463,13 +1499,14 @@ impl Connection {
                     .filter(|r| !calls.contains(*r))
                     .map(|r| r.table().to_string())
                     .collect();
-                let declared_types =
-                    describes_table(&statement) || references_information_schema(&refs);
+                let describes_catalog = references_information_schema(&refs);
+                let declared_types = describes_table(&statement) || describes_catalog;
                 let tables = KeptTables {
                     names,
                     reads_data: reads_table_data(&statement),
                     statistics: uses_statistics(&statement),
                     declared_types,
+                    describes_catalog,
                     // A statement that shows a table's columns shows them all.
                     columns: if declared_types {
                         None
@@ -1491,6 +1528,14 @@ impl Connection {
             .as_ref()
             .filter(|_| tables.reads_data)
             .map(|stats| Arc::new(search_tvf::TableReads::new(Arc::clone(stats))));
+
+        // `information_schema` is off unless the connection turns it on
+        // (`ConnectOptions::with_information_schema`): refused here, before
+        // any table is opened.
+        if tables.describes_catalog && !self.inner.options.information_schema {
+            return Err(InfinoError::Query(INFORMATION_SCHEMA_OFF.to_string())
+                .with_context("query_sql", None));
+        }
 
         let registration = Registration {
             statistics: tables.statistics,
@@ -1524,21 +1569,22 @@ impl Connection {
         // `SHOW TABLES` / `SHOW COLUMNS` statement the planner rewrites into
         // one — describes the catalog rather than naming the tables it wants
         // registered: the only `FROM` relations it resolves are the
-        // introspection views themselves. Register every catalog table so the
-        // views reflect the whole catalog, not just the tables a query happens
-        // to name elsewhere. The views are synthesized from the registered
-        // catalog, so this is what makes them non-empty.
-        if references_information_schema(&refs) {
+        // introspection views themselves. The views are synthesized from the
+        // registered catalog, so every catalog table the statement does not
+        // name is registered by its declared columns alone, read as
+        // `Connection::schema` reads them: no table is opened, because opening
+        // one loads its manifest, which grows with its columns and superfiles,
+        // and a describe of every table in a catalog of wide tables must fit in
+        // memory. A table the statement names was opened above.
+        if tables.describes_catalog {
             let names: Vec<String> = self
                 .list_tables()
                 .map_err(|e| e.with_context("query_sql", None))?
                 .into_iter()
                 .filter(|name| seen.insert(name.clone()))
                 .collect();
-            handles.extend(
-                self.open_and_register_all(&ctx, &names, cancel, registration)
-                    .map_err(|e| e.with_context("query_sql", None))?,
-            );
+            self.describe_and_register_all(&ctx, &names, cancel)
+                .map_err(|e| e.with_context("query_sql", None))?;
         }
 
         // Search TVFs resolve their leading table-name argument through
@@ -1692,7 +1738,10 @@ impl Connection {
                 read_only_sql_options()
                     .verify_plan(&plan)
                     .map_err(|e| InfinoError::Query(format!("{READ_ONLY_REFUSAL} ({e})")))?;
-                if parsed {
+                // A statement that describes the catalog is planned afresh each
+                // time: its views list the tables registered for this run, and
+                // the catalog can have gained or lost a table since.
+                if parsed && !kept_tables.describes_catalog {
                     connection
                         .inner
                         .statement_plans
@@ -1905,60 +1954,68 @@ impl Connection {
         }
     }
 
-    /// [`Self::open_and_register_cancellable`] for every name in `names`,
-    /// returning the opened tables in `names` order, or the first error.
+    /// Register every catalog table in `names` into `ctx` by its declared
+    /// columns alone ([`DescribedTable`], from [`Self::declared_sql_schema`]),
+    /// so the `information_schema` views list it without the table being
+    /// opened. A table dropped since `names` was listed is left out, as a
+    /// table the statement names is when it is not there.
     ///
-    /// Up to [`SCHEMA_OPEN_CONCURRENCY`] opens are in flight at once, and the
-    /// next one starts as soon as any one ends, so one slow table never holds
-    /// back the rest. The calling thread only waits on the opens, so an open
-    /// past [`MAX_CANCELLABLE_OPENS`] waits for a slot here rather than
-    /// running on this thread.
-    fn open_and_register_all(
+    /// Up to [`SCHEMA_DESCRIBE_CONCURRENCY`] describes are in flight at once,
+    /// each on the I/O runtime's blocking pool holding a
+    /// [`CANCELLABLE_OPENS`] slot, and the next one starts as soon as any one
+    /// ends, so one slow table never holds back the rest.
+    fn describe_and_register_all(
         &self,
         ctx: &SessionContext,
         names: &[String],
         cancel: &QueryCancel,
-        registration: Registration,
-    ) -> Result<Vec<SupertableHandle>, InfinoError> {
+    ) -> Result<(), InfinoError> {
         cancel.check()?;
-        let CatalogStore::Storage { handles, .. } = &self.inner.store else {
-            // These opens read no storage, so one by one costs nothing.
-            let mut tables = Vec::new();
-            for name in names {
-                tables.extend(self.open_and_register(ctx, name, registration.clone())?);
-            }
-            return Ok(tables);
-        };
-        let collector = op_stats::current();
-        let opens = stream::iter(names.iter().enumerate())
-            .map(|(index, name)| {
-                let collector = collector.clone();
-                let registration = registration.clone();
+        let describes = stream::iter(names.iter())
+            .map(|name| {
+                let conn = self.clone();
+                let session = ctx.clone();
+                let table = name.clone();
                 async move {
-                    let warm =
-                        live_handle(handles, name).filter(|t| ready(t, registration.statistics));
-                    let opened = match warm {
-                        Some(table) => register(table, ctx, name, &registration)?,
-                        None => {
-                            let slot = CANCELLABLE_OPENS
-                                .acquire()
-                                .await
-                                .expect("invariant: the open slots are never closed");
-                            self.open_on_pool(ctx, name, slot, collector, registration)
-                                .await?
-                        }
-                    };
-                    Ok::<_, InfinoError>((index, opened))
+                    let slot = CANCELLABLE_OPENS
+                        .acquire()
+                        .await
+                        .expect("invariant: the open slots are never closed");
+                    let describing = shared_io_runtime().spawn_blocking(carry_span(move || {
+                        let _slot = slot;
+                        conn.describe_and_register(&session, &table)
+                    }));
+                    match describing.await {
+                        Ok(described) => described,
+                        // A panic reaches the caller as it does from an inline describe.
+                        Err(join) => panic::resume_unwind(join.into_panic()),
+                    }
                 }
             })
-            .buffer_unordered(SCHEMA_OPEN_CONCURRENCY)
-            .try_collect::<Vec<_>>();
-        let mut opened = bridge_on_runtime(
-            cancel.unless_cancelled(opens).in_current_span(),
+            .buffer_unordered(SCHEMA_DESCRIBE_CONCURRENCY)
+            .try_collect::<Vec<()>>();
+        bridge_on_runtime(
+            cancel.unless_cancelled(describes).in_current_span(),
             &shared_io_runtime(),
         )?;
-        opened.sort_by_key(|(index, _)| *index);
-        Ok(opened.into_iter().filter_map(|(_, table)| table).collect())
+        Ok(())
+    }
+
+    /// Register the catalog table `name` into `ctx` by its declared columns
+    /// alone (see [`Self::describe_and_register_all`]); nothing for a table
+    /// that is not there.
+    fn describe_and_register(&self, ctx: &SessionContext, name: &str) -> Result<(), InfinoError> {
+        let schema = match self.declared_sql_schema(name) {
+            Ok(schema) => schema,
+            Err(InfinoError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        // Registering a table we just built is ours to get right.
+        ctx.register_table(name, Arc::new(DescribedTable::new(name.to_owned(), schema)))
+            .map_err(|e| {
+                InfinoError::Backend(e.to_string()).with_context("query_sql", Some(name))
+            })?;
+        Ok(())
     }
 
     /// Open the catalog table `name` and register it into `ctx`, or `None`
@@ -12721,6 +12778,7 @@ mod tests {
             reads_data: true,
             statistics: true,
             declared_types: false,
+            describes_catalog: false,
             columns: None,
         };
         let bytes: Vec<usize> = sqls
@@ -12802,6 +12860,7 @@ mod tests {
             reads_data: true,
             statistics: true,
             declared_types: false,
+            describes_catalog: false,
             columns: None,
         };
         let names: HashSet<String> = (0..NAMED).map(|i| format!("column_{i}")).collect();
@@ -15110,27 +15169,85 @@ mod tests {
             conn.query_sql(sql)
                 .unwrap_or_else(|e| panic!("{sql:?} should be allowed: {e}"));
         }
-        // `SHOW` reads too, and `information_schema` is enabled, so they plan
-        // and run rather than erroring.
-        for sql in [
+        // `SHOW` reads `information_schema`, which is off by default: refused
+        // with the message that names the switch, and allowed once it is on.
+        let shows = [
             "SHOW TABLES",
             "SHOW COLUMNS FROM docs",
             "SHOW CREATE TABLE docs",
             "SHOW FUNCTIONS",
             "SHOW datafusion.execution.batch_size",
-        ] {
-            conn.query_sql(sql)
+        ];
+        for sql in shows {
+            let err = conn
+                .query_sql(sql)
+                .expect_err("information_schema is off by default");
+            assert!(
+                err.to_string().contains(INFORMATION_SCHEMA_OFF),
+                "{sql:?}: {err}"
+            );
+        }
+        let described = connect_with(
+            "memory://",
+            ConnectOptions::new().with_information_schema(true),
+        )
+        .expect("connect");
+        described
+            .create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("create docs");
+        for sql in shows {
+            described
+                .query_sql(sql)
                 .unwrap_or_else(|e| panic!("{sql:?} should be allowed: {e}"));
         }
     }
 
-    /// `information_schema` reflects the catalog's tables and their columns:
-    /// the engine registers every catalog table for a query that reads it, so
-    /// `SHOW TABLES`, `SHOW COLUMNS` and `information_schema.columns` describe
-    /// the real schema rather than coming back empty.
+    /// A connection that has not turned `information_schema` on refuses a
+    /// statement that reads it before any table is opened, and says how to
+    /// describe the catalog instead.
+    #[test]
+    fn query_sql_information_schema_is_off_by_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = format!("file://{}", dir.path().join("data").display());
+        connect(&uri)
+            .expect("connect")
+            .create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("create docs");
+
+        let conn = connect(&uri).expect("connect");
+        for sql in [
+            "SELECT table_name, column_name FROM information_schema.columns",
+            "SELECT table_name FROM information_schema.tables",
+            "SELECT title FROM docs WHERE title IN \
+             (SELECT column_name FROM information_schema.columns)",
+        ] {
+            let err = conn
+                .query_sql(sql)
+                .expect_err("information_schema is off by default");
+            assert!(
+                matches!(err, InfinoError::Query(_))
+                    && err.to_string().contains(INFORMATION_SCHEMA_OFF),
+                "{sql:?}: {err}"
+            );
+        }
+        let CatalogStore::Storage { handles, .. } = &conn.inner.store else {
+            panic!("a file catalog is a storage catalog");
+        };
+        assert!(handles.is_empty(), "a refused statement opens no table");
+    }
+
+    /// `information_schema` reflects the catalog's tables and their columns
+    /// once the connection turns it on: every catalog table is registered for
+    /// a query that reads it, so `SHOW TABLES`, `SHOW COLUMNS` and
+    /// `information_schema.columns` describe the real schema rather than
+    /// coming back empty.
     #[test]
     fn query_sql_information_schema_describes_the_catalog() {
-        let conn = connect("memory://").expect("connect");
+        let conn = connect_with(
+            "memory://",
+            ConnectOptions::new().with_information_schema(true),
+        )
+        .expect("connect");
         conn.create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
             .expect("create docs");
         conn.create_table("notes", schema_id_title(), IndexSpec::new().fts("title"))
@@ -15181,14 +15298,109 @@ mod tests {
             .map(|b| b.num_rows())
             .sum();
         assert_eq!(named, 1, "the title column is reflected");
+
+        // A table created after a run is listed by the next: the statement is
+        // planned afresh, not from a kept plan.
+        conn.create_table("later", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("create later");
+        let relisted: usize = conn
+            .query_sql(
+                "SELECT table_name FROM information_schema.tables \
+                 WHERE table_name IN ('docs', 'notes', 'later')",
+            )
+            .expect("information_schema.tables again")
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(relisted, 3, "the table created since is listed");
     }
 
-    /// `information_schema` opens the catalog's tables several at a time; a
-    /// catalog with more tables than workers still lists every one of them.
+    /// With `information_schema` on, a query that reads it describes every
+    /// table from its schema document and opens none: no handle is left
+    /// behind and no table claims a cache directory. A table the statement
+    /// also reads by name is opened, and its rows come back.
+    #[test]
+    fn query_sql_information_schema_opens_no_table() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = format!("file://{}", dir.path().join("data").display());
+        {
+            let writer = connect(&uri).expect("connect");
+            for name in ["docs", "notes"] {
+                let table = writer
+                    .create_table(name, schema_id_title(), IndexSpec::new().fts("title"))
+                    .expect("create_table");
+                // Two commits, so the manifest has parts to not read.
+                table
+                    .append(&build_title_batch(&["the quick brown fox"]), None)
+                    .expect("append");
+                table
+                    .append(&build_title_batch(&["jumps over the lazy dog"]), None)
+                    .expect("append");
+            }
+            let patch =
+                SchemaPatch::new(vec![FieldPatch::named("views").with_type(DataType::Int64)]);
+            writer
+                .apply_schema("docs", &patch, None)
+                .expect("apply_schema");
+        }
+
+        let cache_dir = dir.path().join("cache");
+        let conn = connect_with(
+            &uri,
+            ConnectOptions::new()
+                .with_cache_dir(&cache_dir)
+                .with_information_schema(true),
+        )
+        .expect("connect");
+        let columns = rows_of(
+            &conn
+                .query_sql(
+                    "SELECT table_name, column_name FROM information_schema.columns \
+                     ORDER BY table_name, column_name",
+                )
+                .expect("information_schema.columns"),
+        );
+        assert!(
+            columns.contains(&vec!["docs".to_string(), "views".to_string()]),
+            "the committed schema change is described, got {columns:?}"
+        );
+        assert!(
+            columns.contains(&vec!["notes".to_string(), "title".to_string()]),
+            "every table is described, got {columns:?}"
+        );
+        let CatalogStore::Storage { handles, .. } = &conn.inner.store else {
+            panic!("a file catalog is a storage catalog");
+        };
+        assert!(handles.is_empty(), "describing the catalog opens no table");
+        assert!(
+            !cache_dir.join("docs").exists() && !cache_dir.join("notes").exists(),
+            "describing the catalog claims no cache directory"
+        );
+
+        // A table the statement names is read, not just described.
+        let rows: usize = conn
+            .query_sql(
+                "SELECT title FROM docs WHERE 'title' IN \
+                 (SELECT column_name FROM information_schema.columns WHERE table_name = 'notes')",
+            )
+            .expect("a named table alongside the views")
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(rows, 2, "docs' rows come back");
+    }
+
+    /// `information_schema` describes the catalog's tables several at a time;
+    /// a catalog with more tables than describes in flight still lists every
+    /// one of them.
     #[test]
     fn query_sql_information_schema_lists_more_tables_than_workers() {
-        let conn = connect("memory://").expect("connect");
-        let count = SCHEMA_OPEN_CONCURRENCY * 2 + 3;
+        let conn = connect_with(
+            "memory://",
+            ConnectOptions::new().with_information_schema(true),
+        )
+        .expect("connect");
+        let count = SCHEMA_DESCRIBE_CONCURRENCY * 2 + 3;
         for i in 0..count {
             conn.create_table(
                 &format!("open_check_{i}"),
