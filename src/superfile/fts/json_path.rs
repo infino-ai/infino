@@ -148,7 +148,6 @@ const QUOTED_CHAR_BYTES: usize = 1 + 4;
 const PATH_POSITION_GAP: u64 = 1;
 
 /// [`SEPARATOR`] as the one byte it encodes to.
-#[cfg(any(test, feature = "test-helpers"))]
 const SEPARATOR_BYTE: u8 = 0x1F;
 
 /// A byte no UTF-8 text holds: a key ending in it sorts after every term
