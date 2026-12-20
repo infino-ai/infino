@@ -536,15 +536,14 @@ impl FtsReader {
         let needs_dict = walks
             .iter()
             .any(|w| *w == Walk::Subtree || (*w == Walk::Full && allow_full_walk));
-        // Prefixes alone are walked over the blocks they fall in, unless
-        // the whole dictionary is local or the query already holds it.
+        // Prefixes alone are walked over the blocks they fall in, unless a
+        // step reads the whole dictionary (see `reads_dict_whole`).
         let by_blocks = !fold
             && walks
                 .iter()
                 .all(|w| matches!(w, Walk::None | Walk::Subtree))
             && self.dict_keys_at < self.dict_range.end
-            && !self.dict_is_local()
-            && dict.held_by(self.identity()).is_none();
+            && !self.reads_dict_whole(dict);
         let collected = if needs_dict && by_blocks {
             self.prefixes_by_blocks(column, patterns, &walks, max_terms, pool, &mut work)
                 .await?

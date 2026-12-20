@@ -24,7 +24,7 @@
 //! | --- | --- | --- |
 //! | [`KIND_EXISTS`] | none | every node: object, array, string, number, boolean, null |
 //! | [`KIND_STRING`] | the string's [head](string_head) | each string |
-//! | [`KIND_ESCAPED`] | none | each string written with a `\` escape |
+//! | [`KIND_ESCAPED`] | none | each string whose words its document's bare words may not hold |
 //!
 //! Only strings have value terms: an equality, a list and a prefix on
 //! `json_get_str` look them up. A number, boolean or null is found by its
@@ -32,12 +32,15 @@
 //!
 //! A word search on a path is not a term of its own: it is the path's
 //! presence and the query's bare words. A string's words are among the
-//! document's bare words whenever the string is written without an escape,
-//! since the text between its quotes is then the string itself and a quote
-//! ends a `standard` token. A string written with one (`"a\nb"` splits as
-//! `a`, `nb`, the value as `a`, `b`) has a [`KIND_ESCAPED`] term instead,
-//! and a word search on its path takes every row holding one as a
-//! candidate.
+//! document's bare words when the text between its quotes is the string
+//! itself and the quotes stand apart from it, since a quote then ends a
+//! `standard` token. Two strings fail that, and get a [`KIND_ESCAPED`] term
+//! instead: one written with an escape (`"a\nb"` splits as `a`, `nb`, the
+//! value as `a`, `b`), and one whose first character joins the quote before
+//! it into one segment (a combining mark, a joiner, an emoji modifier: word
+//! segmentation keeps such a character with the character before it, so
+//! the text holds the token `"\u{93f}` where the value alone holds `\u{93f}`).
+//! A word search on a path takes every row holding the term as a candidate.
 //!
 //! ## Paths
 //!
@@ -92,6 +95,7 @@
 use std::{any::Any, borrow::Cow, str::from_utf8};
 
 use jiter::{Jiter, JiterError, Peek};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::tokenize::{KEYWORD_TERM_MAX_BYTES, ParsedQuery, StandardTokenizer, Tokenizer};
 #[cfg(any(test, feature = "test-helpers"))]
@@ -114,8 +118,9 @@ pub(crate) const UNINDEXED_TERM: &str = "\u{1f}\u{1f}unindexed";
 pub(crate) const KIND_EXISTS: char = 'e';
 /// A string, as its [head](string_head).
 pub(crate) const KIND_STRING: char = 's';
-/// A string written with a `\` escape, whose words its document's bare
-/// words may not hold.
+/// A string whose words its document's bare words may not hold: written
+/// with a `\` escape, or starting with a character that joins the quote
+/// before it (see the module docs).
 pub(crate) const KIND_ESCAPED: char = 'x';
 
 /// The longest string, in bytes, indexed whole. A longer string is indexed
@@ -134,6 +139,9 @@ pub(crate) const MAX_DEPTH: usize = 64;
 
 /// Longest path term, the longest term any column takes.
 pub(crate) const MAX_TERM_BYTES: usize = KEYWORD_TERM_MAX_BYTES;
+
+/// Bytes of a quote and one character after it, the most UTF-8 takes.
+const QUOTED_CHAR_BYTES: usize = 1 + 4;
 
 /// Positions left between a document's last bare word and its first path
 /// term, so a phrase never spans from one into the other.
@@ -229,17 +237,17 @@ pub(crate) fn is_path_term(term: &str) -> bool {
 }
 
 /// Whether the table-level term index lists `term`, of a `json_path`
-/// column: every bare word, and of the path terms the presence terms and
-/// the unindexed marker. A string's value term and its escaped term stay in
-/// the superfile's own dictionary: they are many, nearly every one in one
-/// document, and the SQL scan finds them there.
+/// column: every bare word, and of the path terms the presence and escaped
+/// terms (at most one each per path) and the unindexed marker. A string's
+/// value term stays in the superfile's own dictionary: they are many, nearly
+/// every one in one document, and the SQL scan finds them there.
 ///
 /// Written for a `json_path` column only, and read for every column: a
 /// reader that finds a term it says is not listed asks the superfile, as it
 /// does for a superfile the index does not cover, which is never wrong.
 pub(crate) fn listed_in_term_index(term: &[u8]) -> bool {
     match path_term_kind(term) {
-        None | Some(Some(KIND_EXISTS)) => true,
+        None | Some(Some(KIND_EXISTS | KIND_ESCAPED)) => true,
         Some(_) => term == UNINDEXED_TERM.as_bytes(),
     }
 }
@@ -447,9 +455,23 @@ pub(crate) fn string_prefix(path: &str, prefix: &str) -> PrefixLookup {
     }
 }
 
-/// The term of a string at `path` written with an escape.
+/// The term of a string at `path` whose words the bare words may not hold.
 pub(crate) fn escaped_term(path: &str) -> String {
     term_head(path, KIND_ESCAPED)
+}
+
+/// Whether `value`'s first character joins the quote written before it
+/// into one word segment, so the text's tokens differ from the value's own
+/// (see the module docs). Only a non-ASCII character can: every ASCII one
+/// starts a segment of its own after a quote.
+fn joins_opening_quote(value: &str) -> bool {
+    let Some(first) = value.chars().next().filter(|c| !c.is_ascii()) else {
+        return false;
+    };
+    let mut quoted = [0u8; QUOTED_CHAR_BYTES];
+    quoted[0] = b'"';
+    let len = 1 + first.encode_utf8(&mut quoted[1..]).len();
+    from_utf8(&quoted[..len]).is_ok_and(|text| text.split_word_bounds().nth(1).is_none())
 }
 
 /// One node of a document, as [`flatten`] reads it: what it holds, typed
@@ -668,7 +690,8 @@ impl<F: FnMut(&str)> TermEmitter<F> {
         match node {
             JsonNode::String { value, escaped } => {
                 let head = self.term(path, KIND_STRING, string_head(value));
-                let words = !escaped || self.term(path, KIND_ESCAPED, "");
+                let apart = !escaped && !joins_opening_quote(value);
+                let words = apart || self.term(path, KIND_ESCAPED, "");
                 head && words
             }
             JsonNode::Object
@@ -787,6 +810,27 @@ mod tests {
         // And its words are not all bare words: why the mark is needed.
         let bare: BTreeSet<String> = StandardTokenizer.tokenize(escaped).collect();
         assert!(!bare.contains("b"));
+    }
+
+    #[test]
+    fn a_string_starting_with_a_joining_character_is_marked() {
+        // A combining vowel sign (alphabetic, and joined to what comes
+        // before it), a zero-width joiner and an emoji modifier, each first.
+        for first in ['\u{93f}', '\u{200d}', '\u{1f3fd}'] {
+            let value = format!("{first}ab");
+            let doc = format!(r#"{{"m":"{value}","o":"plain \u{{e9}}t\u{{e9}}"}}"#);
+            let terms = paths(&doc);
+            assert!(terms.contains(&escaped_term(".m")), "{first:?}");
+            assert!(!terms.contains(&escaped_term(".o")), "{first:?}");
+        }
+        // Why: the value's own words are not all among the text's.
+        let doc = "{\"m\":\"\u{93f}ab\"}";
+        let bare: BTreeSet<String> = StandardTokenizer.tokenize(doc).collect();
+        let value: Vec<String> = StandardTokenizer.tokenize("\u{93f}ab").collect();
+        assert!(
+            value.iter().any(|word| !bare.contains(word)),
+            "{value:?} in {bare:?}"
+        );
     }
 
     #[test]

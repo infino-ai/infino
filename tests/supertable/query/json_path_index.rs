@@ -99,6 +99,11 @@ const SKIP_POOL_THREADS: usize = 1;
 /// A control character that is also the index's path separator.
 const SEP: char = '\u{1f}';
 
+/// A string's first character that word segmentation joins to the quote
+/// written before it: a combining vowel sign, a letter of its own when the
+/// string is read alone.
+const JOINING_FIRST: &str = "\u{93f}";
+
 /// The shared start of the long strings.
 fn long_shared() -> String {
     "L".repeat(LONG_SHARED_BYTES)
@@ -152,7 +157,7 @@ fn document(i: usize) -> Option<String> {
         11 => format!(r#"{{"user":{{"email":"100%_off@{email}","name":"ünïcode wörd {name}"}}}}"#),
         12 => format!(r#"{{"tier":"{tier}","tier":"dup"}}"#),
         13 => format!(
-            r#"{{"tags":[],"user":{{}},"n":"{i}","esc":"caf\u00e9 {tier}","note":"due\nalice\tsmith"}}"#
+            r#"{{"tags":[],"user":{{}},"n":"{i}","esc":"caf\u00e9 {tier}","note":"due\nalice\tsmith","mark":"{JOINING_FIRST}ab {tier}"}}"#
         ),
         14 => String::new(),
         15 => format!(r#"{{"日本":{{"ключ":"Ünïcode {name}"}},"tier":"{tier}"}}"#),
@@ -222,6 +227,7 @@ fn predicates() -> Vec<String> {
         // Strings written with escapes: their words are not all bare words.
         "text_match(json_get_str({c}, 'esc'), 'café')".to_owned(),
         "text_match(json_get_str({c}, 'note'), 'alice smith', 'and')".to_owned(),
+        format!("text_match(json_get_str({{c}}, 'mark'), '{JOINING_FIRST}')"),
         "json_contains({c}, 'tier') AND json_get_str({c}, 'user', 'email') LIKE 'ops@%'".to_owned(),
         "json_get_str({c}, 'tier') = 'gold' OR json_contains({c}, 'a.b')".to_owned(),
         "NOT json_contains({c}, 'tier')".to_owned(),

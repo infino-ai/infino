@@ -30470,7 +30470,7 @@ supertable:
             "positions {positions}: the gathered contribution is the derived one, byte for byte; first difference: {difference:?}"
         );
         if json {
-            // Bare words and presence terms are listed; string values are not.
+            // Bare words, presence and escaped terms are listed; string values are not.
             let terms: Vec<Vec<u8>> = term_index::contribution_keys(&gathered.path)
                 .expect("keys")
                 .into_iter()
@@ -30486,19 +30486,19 @@ supertable:
                 terms.iter().all(|t| listed_in_term_index(t)),
                 "only listed terms"
             );
-            for term in [b"alpha".to_vec(), exists_term(".w").into_bytes()] {
+            for term in [
+                b"alpha".to_vec(),
+                exists_term(".w").into_bytes(),
+                escaped_term(".tags[]").into_bytes(),
+            ] {
                 assert!(
                     terms.contains(&term),
                     "{:?} is listed",
                     String::from_utf8_lossy(&term)
                 );
             }
-            for term in [string_term(".tags[]", "t1"), escaped_term(".tags[]")] {
-                assert!(
-                    !terms.contains(&term.into_bytes()),
-                    "a string value term is not listed"
-                );
-            }
+            let value = string_term(".tags[]", "t1").into_bytes();
+            assert!(!terms.contains(&value), "a string value term is not listed");
         }
     }
 

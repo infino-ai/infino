@@ -626,6 +626,16 @@ impl QueryDict {
         self.keeping.is_some()
     }
 
+    /// Whether a dictionary of `bytes` read through this next would be
+    /// kept, as things stand: it keeps one, has kept none yet, and the
+    /// budget has room for it within the share a kept dictionary may take.
+    fn would_keep(&self, bytes: usize) -> bool {
+        self.keeping.as_ref().is_some_and(|(kept, budget)| {
+            matches!(&*kept.lock(), Kept::Nothing)
+                && budget.fits_share(bytes, QUERY_DICT_SHARE_PERCENT)
+        })
+    }
+
     /// The dictionary kept for the reader whose identity is `reader`, if
     /// that reader's is the one kept.
     pub(super) fn held_by(&self, reader: usize) -> Option<Bytes> {
@@ -2043,6 +2053,18 @@ impl FtsReader {
             dict.keep(&bytes, self.identity());
         }
         Ok((bytes, true))
+    }
+
+    /// Whether a step of a query reading through `dict` takes the whole
+    /// term dictionary rather than the blocks its terms fall in: when it is
+    /// local, `dict` holds it, or `dict` would keep it for the query's later
+    /// steps (which would read it whole after the blocks). Otherwise each
+    /// step that needs it whole downloads it again, and a few blocks cost
+    /// less.
+    pub(super) fn reads_dict_whole(&self, dict: &QueryDict) -> bool {
+        self.dict_is_local()
+            || dict.held_by(self.identity()).is_some()
+            || dict.would_keep(self.dict_range.len())
     }
 
     /// Whether the whole term dictionary can be read without a download:
@@ -6260,6 +6282,40 @@ mod tests {
             .await
             .expect("capped");
         assert_eq!(capped, vec![None]);
+    }
+
+    /// A query that may keep the dictionary reads it whole at its first
+    /// step, an expansion, and its estimate reads the kept copy: one read in
+    /// all, and no block reads beside it that a later step would repeat.
+    #[tokio::test]
+    async fn a_query_that_keeps_the_dictionary_reads_it_once_and_no_blocks() {
+        let (_, remote, recording) = many_block_readers().await;
+        let budget = ConnectionMemoryBudget::with_room();
+        let dict = QueryDict::with_budget(&budget);
+        let before = recording.0.len();
+        let (terms, _) = remote
+            .expand_terms(
+                "body",
+                &[TermPattern::Prefix("w012")],
+                false,
+                EXPANSION_CAP,
+                false,
+                None,
+                &dict,
+            )
+            .await
+            .expect("expansion");
+        let terms = terms[0].clone().expect("within the cap");
+        let tokens: Vec<&str> = terms.iter().map(String::as_str).collect();
+        remote
+            .term_dfs_with_dict("body", &tokens, &dict)
+            .await
+            .expect("estimate");
+        assert_eq!(
+            recording.0.touches(before, &remote.dict_range),
+            1,
+            "one read of the dictionary, and none of its index or blocks apart"
+        );
     }
 
     #[tokio::test]

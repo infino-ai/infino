@@ -1058,9 +1058,9 @@ impl FtsReader {
         self.dfs_of_entries(entries, work).await
     }
 
-    /// [`Self::term_dfs`] for an estimate: from the whole dictionary when
-    /// `dict` holds it or it is local, and otherwise from the dictionary
-    /// blocks the tokens fall in. The estimate decides whether the index is
+    /// [`Self::term_dfs`] for an estimate: from the whole dictionary when a
+    /// step reads it whole (see [`Self::reads_dict_whole`]), and otherwise
+    /// from the dictionary blocks the tokens fall in. The estimate decides whether the index is
     /// read at all, so when it says no, the scan has downloaded a few blocks
     /// rather than a dictionary it never uses.
     pub(crate) async fn term_dfs_with_dict(
@@ -1074,7 +1074,7 @@ impl FtsReader {
             return Ok((Vec::new(), MatchWork::default()));
         }
         let mut work = MatchWork::default();
-        let entries = if dict.held_by(self.identity()).is_some() || self.dict_is_local() {
+        let entries = if self.reads_dict_whole(dict) {
             // The dictionary read counts once, when this call made it.
             let (dict_bytes, fetched) = self.query_dict(dict).await?;
             work.planned_ranges += u64::from(fetched);
