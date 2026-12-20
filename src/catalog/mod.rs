@@ -1469,8 +1469,8 @@ impl Connection {
         // kept plan names the catalog tables to register, and what the parse
         // found about them (see `StatementPlans`).
         let kept = self.inner.statement_plans.get(sql);
-        let (statement, refs, tables) = match &kept {
-            Some((tables, _)) => (None, Vec::new(), tables.clone()),
+        let (statement, tables) = match &kept {
+            Some((tables, _)) => (None, tables.clone()),
             None => {
                 let statement = read_only_statement(&state, sql)
                     .map_err(|e| e.with_context("query_sql", None))?;
@@ -1514,7 +1514,7 @@ impl Connection {
                         named_columns(&statement, normalize).map(Arc::new)
                     },
                 };
-                (Some(statement), refs, tables)
+                (Some(statement), tables)
             }
         };
 
