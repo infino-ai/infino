@@ -14887,7 +14887,7 @@ mod tests {
         let n = counted[0]
             .column(0)
             .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
+            .downcast_ref::<Int64Array>()
             .expect("an Int64 count")
             .value(0);
         assert_eq!(n, 4, "count(*) sees every row");

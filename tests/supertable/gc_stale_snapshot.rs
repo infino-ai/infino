@@ -303,8 +303,8 @@ impl StorageProvider for CommitDuringList {
 //    pass with or without the re-resolve.
 //  - only the re-resolve before deleting can put it back.
 // A sweeping handle and a writing handle over one table is a maintenance pass beside an ingest one.
-// The sweeper runs eager and lazy: a lazy one re-reads only the parts the commit wrote, and those
-// must hold the new superfile.
+// The sweeper runs eager and lazy: a lazy one cannot tell an orphan from a superfile in a part it
+// has not loaded, so its check keeps every superfile and sidecar left to delete.
 #[test]
 fn a_commit_landing_between_the_listing_and_the_deletes_loses_nothing() {
     for eager_load_threshold in [u32::MAX, 0] {

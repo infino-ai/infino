@@ -3007,10 +3007,11 @@ impl ManifestSnapshot {
 
     /// Which of `ids` this manifest lists.
     ///
-    /// Resident superfiles that are the whole table are scanned in memory.
-    /// Otherwise the parts `scope` selects are read, newest first, as an
-    /// earlier attempt of a commit lands in the newest, without being kept
-    /// (see [`Self::visit_parts_unkept`]), stopping once every id is found.
+    /// Resident superfiles that are the whole table are scanned in memory,
+    /// whatever `scope` says. Otherwise the parts `scope` selects are read,
+    /// newest first, as an earlier attempt of a commit lands in the newest,
+    /// without being kept (see [`Self::visit_parts_unkept`]), stopping once
+    /// every id is found.
     /// An id in a part not yet read is listed all the same, so a scope
     /// narrower than [`PartScope::Every`] must be one no listing of `ids`
     /// can fall outside.
@@ -3034,7 +3035,6 @@ impl ManifestSnapshot {
             }
             false
         };
-        // A resident whole table is scanned in memory, with no part read.
         if let Some(all) = self.complete_flat_superfiles() {
             take(all);
             return Ok(listed);
@@ -3052,7 +3052,8 @@ impl ManifestSnapshot {
                 .is_none_or(|(_, newest)| newest > after),
             PartScope::Covering(_) => covering.contains(&part.part_id),
         };
-        self.visit_parts_unkept(selected, false, take).await?;
+        self.visit_parts_unkept(selected, false, |part| take(&part.superfiles))
+            .await?;
         Ok(listed)
     }
 
@@ -3076,14 +3077,8 @@ impl ManifestSnapshot {
         &self,
         known: &HashSet<ContentHash>,
     ) -> Result<HashSet<Uuid>, ManifestLoadError> {
-        if let Some(by_part) = self.resident_superfiles_by_part() {
-            return Ok(by_part
-                .filter(|(part, _)| !known.contains(&part.content_hash))
-                .flat_map(|(_, in_part)| in_part.iter().map(|entry| entry.superfile_id))
-                .collect());
-        }
         let mut ids = HashSet::new();
-        self.visit_parts_unkept(
+        self.visit_superfiles_of(
             |part| !known.contains(&part.content_hash),
             false,
             |entries| {
@@ -3112,20 +3107,14 @@ impl ManifestSnapshot {
         Ok((was, now))
     }
 
-    /// Hands `visit` every superfile the table lists: the resident
-    /// superfiles at once when they are the whole table, as reading them
-    /// costs no I/O; otherwise each part's as it is read, without being kept
-    /// or its statistics read (see [`Self::visit_parts_unkept`]), so a
-    /// lazily loaded handle holds no more than the parts in flight.
+    /// Hands `visit` every superfile the table lists, a part at a time (see
+    /// [`Self::visit_superfiles_of`]), so a lazily loaded handle holds no
+    /// more than the parts in flight.
     pub(crate) async fn visit_listed_superfiles(
         &self,
         mut visit: impl FnMut(&[Arc<SuperfileEntry>]),
     ) -> Result<(), ManifestLoadError> {
-        if let Some(all) = self.resident_superfiles() {
-            visit(&all);
-            return Ok(());
-        }
-        self.visit_parts_unkept(
+        self.visit_superfiles_of(
             |_| true,
             false,
             |superfiles| {
@@ -3160,18 +3149,45 @@ impl ManifestSnapshot {
         select: impl Fn(&ManifestPartEntry) -> bool,
     ) -> Result<Cow<'_, [Arc<SuperfileEntry>]>, ManifestLoadError> {
         let mut newest_first = Vec::new();
-        self.visit_parts_unkept(select, true, |entries| {
-            newest_first.push(entries.to_vec());
+        self.visit_parts_unkept(select, true, |part| {
+            newest_first.push(part);
             false
         })
         .await?;
         Ok(Cow::Owned(
-            newest_first.into_iter().rev().flatten().collect(),
+            newest_first
+                .iter()
+                .rev()
+                .flat_map(|part| part.superfiles.iter().cloned())
+                .collect(),
         ))
     }
 
     /// Hands the superfiles of each part `select` keeps to `visit`, newest
-    /// part first, until `visit` returns `true`. A resident part is read from
+    /// part first, until `visit` returns `true`: from the flat view with no
+    /// I/O when it holds every part's superfiles, otherwise through
+    /// [`Self::visit_parts_unkept`]. `select` applies to both.
+    async fn visit_superfiles_of(
+        &self,
+        select: impl Fn(&ManifestPartEntry) -> bool,
+        statistics: bool,
+        mut visit: impl FnMut(&[Arc<SuperfileEntry>]) -> bool,
+    ) -> Result<(), ManifestLoadError> {
+        if let Some(by_part) = self.resident_superfiles_by_part() {
+            let by_part: Vec<_> = by_part.collect();
+            for (_, in_part) in by_part.into_iter().rev().filter(|(part, _)| select(part)) {
+                if visit(in_part) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        self.visit_parts_unkept(select, statistics, |part| visit(&part.superfiles))
+            .await
+    }
+
+    /// Hands each part `select` keeps to `visit`, newest part first, until
+    /// `visit` returns `true`. A resident part is read from
     /// its cell; any other is fetched through the loader and dropped once
     /// visited, so a lazily loaded handle keeps no extra part resident
     /// however many parts this reads. Fetches up to
@@ -3183,7 +3199,7 @@ impl ManifestSnapshot {
         &self,
         select: impl Fn(&ManifestPartEntry) -> bool,
         statistics: bool,
-        mut visit: impl FnMut(&[Arc<SuperfileEntry>]) -> bool,
+        mut visit: impl FnMut(Arc<ManifestPart>) -> bool,
     ) -> Result<(), ManifestLoadError> {
         // Pick the parts up front so the fetch futures own their inputs and
         // borrow neither `select` nor the list entries.
@@ -3209,7 +3225,7 @@ impl ManifestSnapshot {
             })
             .buffered(MANIFEST_PART_LOAD_CONCURRENCY);
         while let Some(part) = parts.next().await {
-            if visit(&part?.superfiles) {
+            if visit(part?) {
                 break;
             }
         }

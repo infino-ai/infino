@@ -2240,6 +2240,55 @@ mod tests {
         assert!(dir.path().join(&kept).exists(), "{report:?}");
     }
 
+    /// A handle that loads parts on demand still lists `data/` and checks it: an orphaned superfile
+    /// past the gap is deleted, the listed ones stay, and a listed one deleted behind the table's
+    /// back is reported as loss.
+    #[test]
+    fn a_lazy_sweep_reclaims_an_orphan_and_reports_a_lost_superfile() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let part_per_commit = || {
+            default_supertable_options()
+                .with_storage(Arc::clone(&storage))
+                .with_part_size_threshold_bytes(1)
+        };
+        let st = Supertable::create(part_per_commit()).expect("create");
+        for title in ["alphatoken marker", "betatoken marker", "gammatoken marker"] {
+            let mut writer = st.writer().expect("writer");
+            writer.append(&build_title_batch(&[title])).expect("append");
+            writer.commit().expect("commit");
+        }
+        let [lost, listed @ ..] =
+            <[String; 3]>::try_from(superfile_keys(&st)).expect("three superfiles");
+        drop(st);
+        let lazy =
+            Supertable::open(part_per_commit().with_eager_load_threshold(0)).expect("open lazily");
+        assert!(
+            lazy.inner()
+                .manifest
+                .load()
+                .complete_flat_superfiles()
+                .is_none(),
+            "the lazy open holds only some superfiles"
+        );
+        let orphan = SuperfileUri::new_v4().storage_path();
+        let orphan_path = dir.path().join(&orphan);
+        std::fs::create_dir_all(orphan_path.parent().expect("data dir")).expect("data dir");
+        std::fs::write(&orphan_path, b"bytes no manifest lists").expect("orphan");
+        std::fs::remove_file(dir.path().join(&lost)).expect("delete behind the table");
+
+        let (report, logs) = sweep_logging(&lazy);
+
+        assert!(!orphan_path.exists(), "the orphan is deleted: {report:?}");
+        for key in &listed {
+            assert!(dir.path().join(key).exists(), "{key} stays: {report:?}");
+        }
+        let lines = loss_lines(&logs);
+        assert_eq!(lines.len(), 1, "exactly the lost superfile: {logs}");
+        assert!(lines[0].contains(&lost), "{logs}");
+    }
+
     /// The race the ordering exists for: between the sweep's keep-set and its listing, a compaction
     /// drops two superfiles and a concurrent sweep reclaims them. They are absent and were
     /// referenced, but the committed manifest no longer names them, so nothing is lost and nothing

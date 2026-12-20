@@ -24763,6 +24763,102 @@ mod tests {
         assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
     }
 
+    /// Options for a table over `storage` whose every commit writes its own
+    /// manifest part.
+    fn part_per_commit_over(storage: Arc<dyn StorageProvider>) -> SupertableOptions {
+        options_id_title_serial()
+            .with_storage(storage)
+            .with_part_size_threshold_bytes(1)
+    }
+
+    /// A table over `faults`, one part per commit, with two commits made.
+    fn part_per_commit_table(faults: &Arc<FaultStorage>) {
+        let st = Supertable::create(part_per_commit_over(Arc::<FaultStorage>::clone(faults)))
+            .expect("create");
+        for _ in 0..2 {
+            st.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                .expect("append");
+        }
+    }
+
+    /// The table over `faults` opened with no part loaded, every read of a
+    /// part it lists failing and counted as fired.
+    fn open_lazily_with_parts_tripped(faults: &Arc<FaultStorage>) -> Supertable {
+        let lazy = Supertable::open(
+            part_per_commit_over(Arc::<FaultStorage>::clone(faults)).with_eager_load_threshold(0),
+        )
+        .expect("open lazily");
+        for part in lazy.inner().manifest.load().get_all_list_entries() {
+            for op in [FaultOp::Get, FaultOp::GetRange] {
+                faults.fail(op, &part.uri, usize::MAX);
+            }
+        }
+        lazy
+    }
+
+    #[test]
+    fn a_lost_pointer_response_reads_only_the_parts_written_since() {
+        // The pointer PUT lands, its response is lost, and the commit sees a
+        // lost race. It finds its own publish in the part it wrote, without
+        // reading the parts the table listed before it began.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let lazy = open_lazily_with_parts_tripped(&faults);
+        faults.fail_with(
+            FaultKind::ResponseLost,
+            FaultOp::PutIfMatch,
+            POINTER_PATH,
+            1,
+        );
+        lazy.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("the append that landed returns Ok");
+        assert_eq!(faults.fired(), 1, "only the pointer response was lost");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
+    fn a_token_recorded_mid_commit_settles_without_reading_older_parts() {
+        // Another handle commits the same token just before this commit's
+        // pointer write, so the write loses its race and the refreshed list
+        // holds the token. The commit then looks for its own superfiles only
+        // in the parts written since it began, finds none, and commits
+        // nothing, without reading the parts the table listed before.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let rival =
+            Supertable::open(part_per_commit_over(Arc::clone(&local))).expect("open the rival");
+        let lazy = open_lazily_with_parts_tripped(&faults);
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            thread::spawn(move || {
+                rival
+                    .append_idempotent(
+                        &build_simple_batch(0, LOST_RESPONSE_ROWS),
+                        None,
+                        Some(IdempotencyToken::Key("resumed")),
+                    )
+                    .expect("the rival records the token");
+            })
+            .join()
+            .expect("rival thread");
+        });
+        lazy.append_idempotent(
+            &build_simple_batch(0, LOST_RESPONSE_ROWS),
+            None,
+            Some(IdempotencyToken::Key("resumed")),
+        )
+        .expect("the commit settles on the token the rival recorded");
+        assert_eq!(faults.fired(), 0, "no part listed before the call was read");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
     #[test]
     fn a_pointer_write_that_failed_without_landing_reports_the_error() {
         // The pointer PUT fails before landing: the read-back finds the
@@ -25895,10 +25991,10 @@ mod tests {
 
     #[test]
     fn gc_on_a_lazily_opened_table_keeps_its_deleted_rows_deleted() {
-        // The sweep keeps a tombstone sidecar only for a superfile it knows
-        // is listed. A lazily opened handle has loaded none of the parts that
-        // list them, and a sidecar the sweep missed would be deleted and its
-        // rows read as live again.
+        // The sweep names each listed superfile's tombstone sidecar as it
+        // reads the parts. A lazily opened handle has loaded none of them,
+        // and a sidecar the sweep missed would be deleted and its rows read
+        // as live again.
         let directory = TempDir::new().expect("tempdir");
         let st = Supertable::create(part_per_commit_options(&directory)).expect("create");
         for title in LAZY_MAINTENANCE_TITLES {

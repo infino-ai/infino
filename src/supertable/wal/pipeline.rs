@@ -555,7 +555,7 @@ pub(crate) async fn manifest_contains(
     superfile_id: Uuid,
     scope: PartScope<'_>,
 ) -> Result<bool, ManifestLoadError> {
-    let ids = std::iter::once(superfile_id).collect();
+    let ids = [superfile_id].into_iter().collect();
     Ok(!manifest.listed_of(ids, scope).await?.is_empty())
 }
 
@@ -1691,8 +1691,10 @@ pub(in crate::supertable) async fn sealed_round_refunds(
     seen_before: Option<&ManifestSnapshot>,
     seen_now: &ManifestSnapshot,
 ) -> bool {
+    // The first sealed round has nothing to compare with. Its budget is unspent, so a refund
+    // would reset nothing: it earns none.
     let Some(seen_before) = seen_before else {
-        return landed_any;
+        return false;
     };
     match seen_now.superfiles_changed_since(seen_before).await {
         Ok((before, now)) => refunds_sealed_budget(landed_any, &before, &now),
