@@ -51,7 +51,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
 };
@@ -256,7 +256,7 @@ const SLICE_READ_MERGE_OVERFETCH_BYTES: usize = 1024 * 1024;
 /// client keeps far more warm connections than this. Each task holds one
 /// object at a time, so this many of the largest tier object bounds the
 /// transfer's memory.
-const LAYER_FETCH_CONCURRENCY: usize = 64;
+pub(crate) const LAYER_FETCH_CONCURRENCY: usize = 64;
 
 /// Objects of one kind a build writes at once; the write-side twin of
 /// [`LAYER_FETCH_CONCURRENCY`]. A build writes its tier objects and its
@@ -411,6 +411,11 @@ impl TermIndexError {
         self.as_permanent().is_some()
     }
 
+    /// Whether the object is gone from storage.
+    pub(crate) fn is_not_found(&self) -> bool {
+        matches!(self, Self::Storage(StorageError::NotFound { .. }))
+    }
+
     /// Whether the artifact is in a layout this engine no longer reads.
     pub(crate) fn is_unsupported_version(&self) -> bool {
         matches!(self, Self::UnsupportedVersion { .. })
@@ -480,6 +485,101 @@ fn object_uri(kind: &str, hash: &ContentHash) -> String {
 /// Storage URI of the slice with this content hash.
 pub(crate) fn slice_uri(hash: &ContentHash) -> String {
     object_uri("slice", hash)
+}
+
+/// The term-index objects reads through one handle found gone from storage,
+/// by URI. Every root a commit writes after such a read still names the
+/// object (it carries the layers before it), so a handle that knew it only
+/// per root failed the first read of every new root. Objects are named by
+/// their bytes, and a rebuild can store one again under the same name, so
+/// this is a hint checked against storage, never a verdict.
+#[derive(Clone, Default)]
+pub(crate) struct GoneObjects(Arc<Mutex<HashSet<String>>>);
+
+impl GoneObjects {
+    fn set(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record that a read found `uri` gone.
+    pub(crate) fn note(&self, uri: &str) {
+        self.set().insert(uri.to_owned());
+    }
+
+    /// The first object `root` names that a read found gone and storage
+    /// still does not hold. One storage holds again is forgotten. Asks
+    /// storage only about objects a read found gone, so it costs nothing
+    /// while none has been.
+    pub(crate) async fn still_gone(
+        &self,
+        storage: &dyn StorageProvider,
+        root: &Root,
+    ) -> Result<Option<String>, TermIndexError> {
+        let named: Vec<String> = {
+            let set = self.set();
+            if set.is_empty() {
+                return Ok(None);
+            }
+            object_uris(root).filter(|uri| set.contains(uri)).collect()
+        };
+        for uri in named {
+            match storage.head(&uri).await {
+                Ok(_) => {
+                    self.set().remove(&uri);
+                }
+                Err(StorageError::NotFound { .. }) => return Ok(Some(uri)),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Drop from `seen` the objects a read found gone, so the check that
+    /// trusts `seen` asks storage about them again (see [`check_objects`]).
+    pub(crate) fn forget_seen(&self, seen: &Mutex<HashSet<ContentHash>>) {
+        forget_seen_objects(seen, self.set().iter());
+    }
+}
+
+/// Drop from `seen` the slices and tier objects among `uris`, so the check that trusts `seen`
+/// asks storage about them again (see [`check_objects`]). The rest of `seen` stays trusted.
+pub(crate) fn forget_seen_objects<'a>(
+    seen: &Mutex<HashSet<ContentHash>>,
+    uris: impl IntoIterator<Item = &'a String>,
+) {
+    let hashes: HashSet<ContentHash> = uris
+        .into_iter()
+        .filter_map(|uri| object_hash(uri))
+        .collect();
+    if hashes.is_empty() {
+        return;
+    }
+    seen.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|hash| !hashes.contains(hash));
+}
+
+/// The content hash a slice or tier object's URI names, or `None` for any other URI.
+fn object_hash(uri: &str) -> Option<ContentHash> {
+    let (stem, _extension) = uri.rsplit_once('.')?;
+    let (_kind, hex) = stem.rsplit_once('-')?;
+    let hash = ContentHash::from_hex(hex)?;
+    (slice_uri(&hash) == uri || tier_uri(&hash) == uri).then_some(hash)
+}
+
+/// Storage URIs of every slice and tier object `root` names.
+pub(crate) fn object_uris(root: &Root) -> impl Iterator<Item = String> + '_ {
+    root.layers
+        .iter()
+        .flat_map(|layer| &layer.slices)
+        .flat_map(|slice| {
+            [
+                Some(slice_uri(&slice.content_hash)),
+                slice.tier.as_ref().map(tier_uri),
+            ]
+            .into_iter()
+            .flatten()
+        })
 }
 
 /// Storage URI of a slice's tier object with this content hash.
@@ -995,6 +1095,11 @@ impl RootToWrite {
     /// The reference a manifest records for this root.
     pub(crate) fn reference(&self) -> &RoutingRef {
         &self.reference
+    }
+
+    /// The root as the object its write uploads: its URI and bytes.
+    pub(crate) fn object(&self) -> (String, Bytes) {
+        (self.reference.uri.clone(), self.bytes.clone())
     }
 
     /// Write the root; idempotent by content hash.
@@ -3394,6 +3499,31 @@ pub(crate) struct TermIndex {
     /// Requests each batched lookup has in flight at most; see
     /// [`SLICE_REQUESTS_AT_ONCE`].
     requests_at_once: usize,
+    /// The first object of this index a read found gone from storage. Objects
+    /// are content-addressed and never rewritten, so one gone stays gone: the
+    /// index cannot answer for what it routes through that object, and the
+    /// manifest stops handing it out (see `ManifestPartLoader::term_index`).
+    missing: Arc<OnceLock<String>>,
+    /// Where every object a read finds gone is also noted, shared with the
+    /// handle's loaders, so the roots after this one are read around too.
+    gone: GoneObjects,
+}
+
+/// `result` of reading `asked`, which a `NotFound` keeps in `missing` and
+/// notes in `gone`. It is `asked`, not the key the error names: storage under
+/// a prefix (a companion table's) names the prefixed key, and the root names
+/// its objects without one.
+fn note_missing<T>(
+    missing: &OnceLock<String>,
+    gone: &GoneObjects,
+    asked: &str,
+    result: Result<T, TermIndexError>,
+) -> Result<T, TermIndexError> {
+    if let Err(TermIndexError::Storage(StorageError::NotFound { .. })) = &result {
+        gone.note(asked);
+        let _ = missing.set(asked.to_owned());
+    }
+    result
 }
 
 /// The first tick a use of a [`Resident`] entry takes. Entries taken in
@@ -3610,7 +3740,14 @@ impl TermIndex {
             promote,
             fetch_budget_bytes: SLICE_FETCH_BUDGET_BYTES,
             requests_at_once: SLICE_REQUESTS_AT_ONCE,
+            missing: Arc::default(),
+            gone: GoneObjects::default(),
         }
+    }
+
+    /// The first object of this index a read found gone from storage.
+    pub(crate) fn missing_object(&self) -> Option<&str> {
+        self.missing.get().map(String::as_str)
     }
 
     /// Whether a slice of length `len` is small enough to read whole in one
@@ -3705,6 +3842,12 @@ impl TermIndex {
     /// indexes of the roots before and after it.
     pub(crate) fn with_tier_chunk_cache(mut self, cache: TierChunkCache) -> Self {
         self.tier_chunks = cache;
+        self
+    }
+
+    /// This index noting the objects its reads find gone in `gone` as well.
+    pub(crate) fn noting_gone_in(mut self, gone: GoneObjects) -> Self {
+        self.gone = gone;
         self
     }
 
@@ -4748,7 +4891,14 @@ impl TermIndex {
                 return Ok(Bytes::from(bytes));
             }
         }
-        Ok(self.storage.get_range(&slice_uri(hash), range).await?)
+        let uri = slice_uri(hash);
+        let read = self.storage.get_range(&uri, range).await;
+        note_missing(
+            &self.missing,
+            &self.gone,
+            &uri,
+            read.map_err(TermIndexError::from),
+        )
     }
 
     /// Reads bytes `range` of slice `hash` and returns `decode` of them, run
@@ -4856,9 +5006,9 @@ impl TermIndex {
                 let reading = SharedRead::join(&self.tier_chunks, *hash, disk_reads);
                 let read = reading.cell().get_or_try_init(fetch).await.cloned();
                 drop(reading);
-                read?
+                note_missing(&self.missing, &self.gone, &uri, read)?
             }
-            false => fetch().await?,
+            false => note_missing(&self.missing, &self.gone, &uri, fetch().await)?,
         };
         let (kept, evicted) = self
             .tier_chunks
@@ -5184,11 +5334,18 @@ impl TermIndex {
                 let end = chunks[last].offset.checked_add(chunks[last].len);
                 let storage = Arc::clone(&self.storage);
                 let cache = Arc::clone(&self.tier_chunks);
+                let missing = Arc::clone(&self.missing);
+                let gone = self.gone.clone();
                 let object = *object;
                 let keys: Vec<(ContentHash, u64)> =
                     refs.iter().map(|(_, c)| (object, c.offset)).collect();
                 task::spawn(async move {
-                    let read = read_span(storage, &uri, start, end, refs).await;
+                    let read = note_missing(
+                        &missing,
+                        &gone,
+                        &uri,
+                        read_span(storage, &uri, start, end, refs).await,
+                    );
                     let mut cache = cache.lock().expect("tier chunk cache lock");
                     for key in &keys {
                         cache.in_flight.remove(key);
@@ -5267,10 +5424,14 @@ impl TermIndex {
         let end = ahead
             .last()
             .map_or(level.offset, |last| last.offset + last.len);
-        let bytes = self
-            .storage
-            .get_range(&tier_uri(object), level.offset..end)
-            .await?;
+        let uri = tier_uri(object);
+        let read = self.storage.get_range(&uri, level.offset..end).await;
+        let bytes = note_missing(
+            &self.missing,
+            &self.gone,
+            &uri,
+            read.map_err(TermIndexError::from),
+        )?;
         // A read shorter than the level asked for fails it. One that ends in a
         // level read ahead keeps the levels that arrived whole: the rest are
         // read, and fail, only when a query reaches them.
@@ -5516,7 +5677,7 @@ mod tests {
     use crate::{
         Bm25SearchOptions, CompactionSettings, InfinoError, OptimizeOptions, OptimizeSteps,
         memory::ConnectionMemoryBudget,
-        storage::{LocalFsStorageProvider, ObjectMeta},
+        storage::{LocalFsStorageProvider, ObjectMeta, PrefixedStorageProvider},
         superfile::{
             LazyByteSource, SuperfileReader,
             fts::{
@@ -5539,7 +5700,10 @@ mod tests {
                 prune::select_superfiles,
             },
             schema::{LegacyNames, TableSchema},
-            writer::{TERM_INDEX_BATCH_SUPERFILES, stamp_with_retries},
+            writer::{
+                CommitListMetadata, TERM_INDEX_BATCH_SUPERFILES, persist_list_metadata,
+                stamp_with_retries,
+            },
         },
         test_helpers::{
             copy_dir_recursive,
@@ -8225,6 +8389,173 @@ mod tests {
             .collect()
     }
 
+    /// An optimize fold whose merged tiers a sweep deletes before the fold's
+    /// root is published is given up and built again: the retry uploads what
+    /// it publishes, so the index is whole and answers as before. No manifest
+    /// names a fold's new objects until its root lands, so a sweep with no
+    /// grace takes them, as the one here does. A retry that kept the fold it
+    /// had built only wrote its root again, naming the deleted tiers on every
+    /// attempt until it ran out of them.
+    #[test]
+    fn a_fold_writes_its_tiers_again_after_a_sweep_deleted_them() {
+        let (dir, faults, storage, st) = fault_table();
+        for layer in 0..FOLD_FAN_OUT {
+            commit_layer(&st, layer);
+        }
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let alpha = st
+            .reader()
+            .expect("reader")
+            .count("title", "alpha", BoolMode::Or)
+            .expect("count");
+        let (_, live_root) = live_and_covered(&st, &storage, &rt);
+        let live_root_uri = st
+            .reader()
+            .expect("reader")
+            .manifest()
+            .term_index_ref()
+            .expect("a term index")
+            .uri
+            .clone();
+        let live: HashSet<String> = object_uris(&live_root).chain([live_root_uri]).collect();
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("local fs"));
+
+        let fence = Arc::clone(&st.inner().reclaim_fence);
+        let swept = Arc::new(Mutex::new(HashSet::new()));
+        let hook_swept = Arc::clone(&swept);
+        faults.before(FaultOp::PutAtomic, ROOT_URI_FRAGMENT, move || {
+            let deleted = thread::spawn(move || {
+                tokio::runtime::Runtime::new()
+                    .expect("runtime")
+                    .block_on(async {
+                        let mut sweeping = fence.sweep().await;
+                        let unnamed: HashSet<String> = local
+                            .list_with_prefix(STORAGE_PREFIX)
+                            .await
+                            .expect("list")
+                            .into_iter()
+                            .filter(|key| !live.contains(key))
+                            .collect();
+                        sweeping.deleting(Arc::new(unnamed.clone()));
+                        for key in &unnamed {
+                            local.delete(key).await.expect("delete an unnamed object");
+                        }
+                        unnamed
+                    })
+            })
+            .join()
+            .expect("sweep");
+            *hook_swept.lock().expect("swept") = deleted;
+        });
+        maintenance_only_optimize(&st);
+
+        let (_, root) = live_and_covered(&st, &storage, &rt);
+        let swept = swept.lock().expect("swept").clone();
+        assert!(
+            object_uris(&root).any(|uri| swept.contains(&uri)),
+            "the fold names a tier the sweep deleted: swept {swept:?}, named {:?}",
+            object_uris(&root).collect::<Vec<_>>()
+        );
+        for uri in object_uris(&root) {
+            assert!(
+                dir.path().join(&uri).exists(),
+                "the root names {uri}, which is gone"
+            );
+        }
+        let reader = st.reader().expect("reader");
+        assert!(
+            st.block_on_query(reader.manifest().term_index())
+                .expect("the index loads")
+                .is_some(),
+            "reads go through the index"
+        );
+        assert_eq!(
+            reader.count("title", "alpha", BoolMode::Or).expect("count"),
+            alpha
+        );
+    }
+
+    /// An optimize that indexes a batch of superfiles, whose new layer a
+    /// sweep deletes before the batch's root is published, uploads the layer
+    /// again on the retry, so the index is whole and answers as before. The
+    /// index here is rebuilt with every object of the old one gone, so the
+    /// batch writes each slice anew, which no manifest names until its root
+    /// lands. A retry that kept the layer it had reserved only wrote its root
+    /// again, naming the deleted slices on every attempt.
+    #[test]
+    fn an_indexed_batch_writes_its_layer_again_after_a_sweep_deleted_it() {
+        let (dir, faults, storage, st) = fault_table();
+        for layer in 0..LAYERS {
+            commit_layer(&st, layer);
+        }
+        let alpha = st
+            .reader()
+            .expect("reader")
+            .count("title", "alpha", BoolMode::Or)
+            .expect("count");
+        drop(st);
+        fs::remove_dir_all(dir.path().join(STORAGE_PREFIX)).expect("remove the index");
+        let st = Supertable::open(fresh_options(&storage)).expect("open");
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("local fs"));
+
+        // No root loads, so the sweep finds every term-index object unnamed.
+        let fence = Arc::clone(&st.inner().reclaim_fence);
+        let swept = Arc::new(Mutex::new(HashSet::new()));
+        let hook_swept = Arc::clone(&swept);
+        faults.before(FaultOp::PutAtomic, ROOT_URI_FRAGMENT, move || {
+            let deleted = thread::spawn(move || {
+                tokio::runtime::Runtime::new()
+                    .expect("runtime")
+                    .block_on(async {
+                        let mut sweeping = fence.sweep().await;
+                        let unnamed: HashSet<String> = local
+                            .list_with_prefix(STORAGE_PREFIX)
+                            .await
+                            .expect("list")
+                            .into_iter()
+                            .collect();
+                        sweeping.deleting(Arc::new(unnamed.clone()));
+                        for key in &unnamed {
+                            local.delete(key).await.expect("delete an unnamed object");
+                        }
+                        unnamed
+                    })
+            })
+            .join()
+            .expect("sweep");
+            *hook_swept.lock().expect("swept") = deleted;
+        });
+        maintenance_only_optimize(&st);
+
+        let (_, root) = live_and_covered(&st, &storage, &rt);
+        let swept = swept.lock().expect("swept").clone();
+        assert!(
+            object_uris(&root).any(|uri| swept.contains(&uri)),
+            "the batch names a slice the sweep deleted: swept {swept:?}, named {:?}",
+            object_uris(&root).collect::<Vec<_>>()
+        );
+        for uri in object_uris(&root) {
+            assert!(
+                dir.path().join(&uri).exists(),
+                "the root names {uri}, which is gone"
+            );
+        }
+        let reader = st.reader().expect("reader");
+        assert!(
+            st.block_on_query(reader.manifest().term_index())
+                .expect("the index loads")
+                .is_some(),
+            "reads go through the index"
+        );
+        assert_eq!(
+            reader.count("title", "alpha", BoolMode::Or).expect("count"),
+            alpha
+        );
+    }
+
     /// A commit that lands while optimize folds the index is stacked on the
     /// fold as it was committed, not merged in: the retry writes no slice,
     /// the delta's ordinals still name its superfile, and the removed
@@ -8429,7 +8760,7 @@ mod tests {
             st.inner(),
             store,
             "unsized root",
-            |old| {
+            |old, _| {
                 let bytes = bytes.clone();
                 async move {
                     let reference = put_content_addressed(store.as_ref(), "root", bytes).await?;
@@ -16259,7 +16590,7 @@ mod tests {
             st.inner(),
             storage,
             "old-layout root",
-            |old| {
+            |old, _| {
                 let bytes = bytes.clone();
                 async move {
                     let reference = put_content_addressed(storage.as_ref(), "root", bytes).await?;
@@ -16400,24 +16731,219 @@ mod tests {
         assert!(!optimize_writes_term_index(&st, &faults));
     }
 
-    /// A slice the root names that is gone fails the read.
+    /// A slice the root names that is gone is read around: the index only
+    /// narrows which superfiles a read opens, so reads answer as a table
+    /// without one does, with the rows they had before the slice went. The
+    /// read that finds it gone fails; every read after it works, and
+    /// optimize rebuilds the index.
     #[test]
-    fn a_missing_slice_fails_the_read() {
+    fn a_missing_slice_is_read_around_until_optimize_rebuilds_it() {
         let (dir, storage, st, _) = optimized_fragmented_table();
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         let (_, root) = live_and_covered(&st, &storage, &rt);
+        let reader = st.reader().expect("reader");
+        let count = reader.count("title", "alpha", BoolMode::Or).expect("count");
+        let rows = reader
+            .token_match("title", "alpha", BoolMode::Or)
+            .expect("token match")
+            .len();
+        assert!(count > 0);
+        drop(reader);
         drop(st);
         for slice in root.layers.iter().flat_map(|s| s.slices.iter()) {
             fs::remove_file(dir.path().join(slice_uri(&slice.content_hash))).expect("remove slice");
         }
         let st = Supertable::open(fresh_options(&storage)).expect("open");
         let reader = st.reader().expect("reader");
-        let e = InfinoError::from(
+        let first = reader
+            .token_match("title", "alpha", BoolMode::Or)
+            .expect_err("the read that finds a slice gone fails");
+        assert!(first.to_string().contains("not found"), "{first}");
+        assert_eq!(
             reader
                 .token_match("title", "alpha", BoolMode::Or)
-                .expect_err("the read fails"),
+                .expect("the next read works")
+                .len(),
+            rows
         );
-        assert!(matches!(e, InfinoError::Backend(_)), "{e}");
+        assert_eq!(
+            reader.count("title", "alpha", BoolMode::Or).expect("count"),
+            count
+        );
+        drop(reader);
+
+        maintenance_only_optimize(&st);
+        let reader = st.reader().expect("reader");
+        assert!(
+            st.block_on_query(reader.manifest().term_index())
+                .expect("the rebuilt index loads")
+                .is_some()
+        );
+        assert_eq!(
+            reader.count("title", "alpha", BoolMode::Or).expect("count"),
+            count
+        );
+    }
+
+    /// A commit after a read found a slice gone does not hand the slice on:
+    /// it restarts the index from its own superfiles, so the first read
+    /// through each later root works, with every row, and optimize rebuilds
+    /// the rest. Carrying the gone slice into each new root failed the first
+    /// read after every commit.
+    #[test]
+    fn commits_after_a_read_found_a_slice_gone_do_not_carry_it() {
+        let (dir, storage, st, _) = optimized_fragmented_table();
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (_, root) = live_and_covered(&st, &storage, &rt);
+        let mut alpha = st
+            .reader()
+            .expect("reader")
+            .count("title", "alpha", BoolMode::Or)
+            .expect("count");
+        drop(st);
+        let gone: HashSet<String> = root
+            .layers
+            .iter()
+            .flat_map(|layer| layer.slices.iter())
+            .map(|slice| slice_uri(&slice.content_hash))
+            .collect();
+        for uri in &gone {
+            fs::remove_file(dir.path().join(uri)).expect("remove slice");
+        }
+        let st = Supertable::open(fresh_options(&storage)).expect("open");
+        st.reader()
+            .expect("reader")
+            .token_match("title", "alpha", BoolMode::Or)
+            .expect_err("the read that finds a slice gone fails");
+
+        for layer in 0..LAYERS {
+            alpha += commit_layer(&st, LAYERS + layer);
+            let reader = st.reader().expect("reader");
+            reader
+                .token_match("title", "alpha", BoolMode::Or)
+                .expect("the first read through the commit's root works");
+            assert_eq!(
+                reader.count("title", "alpha", BoolMode::Or).expect("count"),
+                alpha
+            );
+            let (_, latest) = live_and_covered(&st, &storage, &rt);
+            assert!(
+                object_uris(&latest).all(|uri| !gone.contains(&uri)),
+                "commit {layer} handed on a gone slice"
+            );
+            assert!(!reader.manifest().term_index_complete());
+        }
+
+        maintenance_only_optimize(&st);
+        let reader = st.reader().expect("reader");
+        assert!(reader.manifest().term_index_complete());
+        assert_eq!(
+            reader.count("title", "alpha", BoolMode::Or).expect("count"),
+            alpha
+        );
+    }
+
+    /// A commit that writes no term-index layer, here one carrying list
+    /// metadata only, keeps what reads found gone: the root it carries is read
+    /// around from the first read after it, and the next append does not hand
+    /// the gone slice on. Each commit used to start its manifest with nothing
+    /// noted, so the first read after it failed again.
+    #[test]
+    fn a_commit_with_no_layer_keeps_what_reads_found_gone() {
+        let (dir, storage, st, _) = optimized_fragmented_table();
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (_, root) = live_and_covered(&st, &storage, &rt);
+        let mut alpha = st
+            .reader()
+            .expect("reader")
+            .count("title", "alpha", BoolMode::Or)
+            .expect("count");
+        drop(st);
+        let gone: HashSet<String> = root
+            .layers
+            .iter()
+            .flat_map(|layer| layer.slices.iter())
+            .map(|slice| slice_uri(&slice.content_hash))
+            .collect();
+        for uri in &gone {
+            fs::remove_file(dir.path().join(uri)).expect("remove slice");
+        }
+        let st = Supertable::open(fresh_options(&storage)).expect("open");
+        st.reader()
+            .expect("reader")
+            .token_match("title", "alpha", BoolMode::Or)
+            .expect_err("the read that finds a slice gone fails");
+
+        let before = st.inner().manifest.load().manifest_id;
+        persist_list_metadata(st.inner(), CommitListMetadata::default()).expect("metadata commit");
+        let reader = st.reader().expect("reader");
+        assert!(reader.manifest().manifest_id > before, "the commit landed");
+        reader
+            .token_match("title", "alpha", BoolMode::Or)
+            .expect("the first read after the commit works");
+        assert_eq!(
+            reader.count("title", "alpha", BoolMode::Or).expect("count"),
+            alpha
+        );
+
+        alpha += commit_layer(&st, LAYERS);
+        let (_, latest) = live_and_covered(&st, &storage, &rt);
+        assert!(
+            object_uris(&latest).all(|uri| !gone.contains(&uri)),
+            "the append handed on a gone slice"
+        );
+        assert_eq!(
+            st.reader()
+                .expect("reader")
+                .count("title", "alpha", BoolMode::Or)
+                .expect("count"),
+            alpha
+        );
+    }
+
+    /// A read through storage under a prefix (a companion table's) notes a
+    /// gone object as the root names it, not as the prefixed key storage
+    /// reports, so a root that still names it is found out.
+    #[test]
+    fn a_gone_slice_read_under_a_prefix_is_noted_as_the_root_names_it() {
+        let (dir, storage, st, _) = optimized_fragmented_table();
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (_, root) = live_and_covered(&st, &storage, &rt);
+        drop(st);
+        let gone: HashSet<String> = root
+            .layers
+            .iter()
+            .flat_map(|layer| layer.slices.iter())
+            .map(|slice| slice_uri(&slice.content_hash))
+            .collect();
+        for uri in &gone {
+            fs::remove_file(dir.path().join(uri)).expect("remove slice");
+        }
+        // The same objects, reached through the parent directory with the
+        // table's directory as the prefix.
+        let parent = dir.path().parent().expect("parent");
+        let name = dir
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("dir name");
+        let prefixed: Arc<dyn StorageProvider> = Arc::new(PrefixedStorageProvider::new(
+            Arc::new(LocalFsStorageProvider::new(parent).expect("provider")),
+            name,
+        ));
+        let noted = GoneObjects::default();
+        let index = TermIndex::new(root.clone(), String::new(), Arc::clone(&prefixed), None)
+            .noting_gone_in(noted.clone());
+        rt.block_on(index.postings(title_id(), "alpha"))
+            .expect_err("a slice is gone");
+
+        let found = rt
+            .block_on(noted.still_gone(prefixed.as_ref(), &root))
+            .expect("storage answers");
+        assert!(
+            found.is_some_and(|uri| gone.contains(&uri)),
+            "the gone slice is noted by the name the root gives it"
+        );
     }
 
     /// A commit on a table whose root is in an old layout succeeds: the

@@ -187,6 +187,7 @@ use crate::{
         CommitError as SupertableCommitError, ManifestLoadError,
         build::{fanout_shards, fanout_shards_metered, fanout_within_memory},
         error::{BuildError, ManifestError, QueryError},
+        gc::fence::PublishTicket,
         handle::{
             GLOBAL_VECTOR_KMEANS_ITERS, GLOBAL_VECTOR_KMEANS_SEED, Supertable, SupertableInner,
             hidden_vector_cell_count, user_vector_cell_count,
@@ -208,7 +209,7 @@ use crate::{
             superfile_stem,
             term_index::{
                 self, Contribution as TermContribution, ReservedLayer, ReservedSegment, Root,
-                RootObjects, TermIndexError,
+                RootObjects, RootToWrite, TermIndexError,
             },
         },
         mutations::{
@@ -234,7 +235,7 @@ use crate::{
             TableSchema,
             change::{MergeContext, SchemaPatch, merge},
             error::SchemaError,
-            resolve::{positions_by_name, resolve_batch, try_conform, union_schema},
+            resolve::{resolve_batch, try_conform, union_schema},
         },
         slow_vector_state::{self, CentroidSection, fetch_centroid_section},
         utils::{
@@ -256,6 +257,7 @@ use crate::{
     utils::{
         disk::disk_space,
         join::run_spawned,
+        names::positions_by_name,
         nulls::{concat_sharing_nulls, populated_columns, set_cell_bytes, take_sharing_nulls},
         trace::{self, detail_span, record},
     },
@@ -990,17 +992,15 @@ fn piece_bounds(weights: &[u64], n: usize) -> Vec<usize> {
 }
 
 /// Whether `batch` holds exactly the columns of `table`, in any order.
-/// Asked of every live-fed batch, so the table's names are hashed once
+/// Asked of every live-fed batch, so the names are matched in one pass
 /// rather than scanned once per column.
 fn same_columns(batch: &Schema, table: &Schema) -> bool {
-    if batch.fields().len() != table.fields().len() {
-        return false;
-    }
-    let held = positions_by_name(table);
-    batch
-        .fields()
-        .iter()
-        .all(|f| held.contains_key(f.name().as_str()))
+    batch.fields().len() == table.fields().len()
+        && positions_by_name(
+            batch.fields().iter().map(|f| f.name().as_str()),
+            table.fields().iter().map(|f| f.name().as_str()),
+        )
+        .all_found()
 }
 
 /// The buffered bytes one superfile of a commit is cut at, from
@@ -2005,6 +2005,8 @@ struct ParkedPublish {
     batch: SuperfilePublishBatch,
     list_metadata: CommitListMetadata,
     segment: ReservedSegment,
+    /// Taken before the segment's layer was uploaded; see `ReclaimFence`.
+    reclaim: PublishTicket,
 }
 
 /// What a ticket does once its publish is ready.
@@ -4608,7 +4610,13 @@ impl SupertableWriter {
         if self.kind != SlotKind::Shared || batch.new_entries.is_empty() {
             bridge_on_runtime(await_uploads(uploads), &runtime)?;
             return bridge_on_runtime(
-                persist_superfile_publish_batch_async(&self.inner, batch, list_metadata, None),
+                persist_superfile_publish_batch_async(
+                    &self.inner,
+                    batch,
+                    list_metadata,
+                    None,
+                    None,
+                ),
                 &runtime,
             );
         }
@@ -4635,6 +4643,9 @@ impl SupertableWriter {
         }
         let mut layer = None;
         let mut ticket = self.inner.append_queue.reserve();
+        // Before the layer is uploaded: a sweep may delete an object of it that the upload found
+        // stored, and the publish must check for that; see `ReclaimFence`.
+        let reclaim = self.inner.reclaim_fence.ticket();
         match &self.inner.options.storage {
             Some(storage) => {
                 // The term-index layer is built and written on its own task
@@ -4704,6 +4715,7 @@ impl SupertableWriter {
             },
             batch,
             list_metadata,
+            reclaim,
         };
         let mut run = match self.inner.append_queue.lead_or_follow(&mut ticket, parked) {
             Turn::Lead(run) => run,
@@ -4716,9 +4728,11 @@ impl SupertableWriter {
         // turn in the run comes.
         let mut lead = run.remove(0);
         let mut segments = vec![lead.segment];
+        let mut reclaim = lead.reclaim;
         for follower in run {
             lead.batch.absorb(follower.batch);
             segments.push(follower.segment);
+            reclaim = reclaim.older(follower.reclaim);
         }
         let published = bridge_on_runtime(
             persist_superfile_publish_batch_async(
@@ -4726,6 +4740,7 @@ impl SupertableWriter {
                 lead.batch,
                 lead.list_metadata,
                 Some(&mut segments),
+                Some(reclaim),
             ),
             &runtime,
         );
@@ -7053,6 +7068,7 @@ pub(crate) fn commit_built_superfile(st: &Supertable, bytes: Bytes) -> Result<()
         publish,
         CommitListMetadata::empty(),
         None,
+        None,
     ))
     .map(drop)
 }
@@ -7133,6 +7149,7 @@ pub(super) async fn persist_superfile_publish_batch_async(
     batch: SuperfilePublishBatch,
     list_metadata: CommitListMetadata,
     reserved_layers: Option<&mut [ReservedSegment]>,
+    ticket: Option<PublishTicket>,
 ) -> Result<bool, BuildError> {
     if batch.new_entries.is_empty() {
         return Ok(true);
@@ -7148,6 +7165,7 @@ pub(super) async fn persist_superfile_publish_batch_async(
             list_metadata,
             batch.term_contributions,
             reserved_layers,
+            ticket,
         )
         .await
         .map_err(BuildError::from)?;
@@ -15242,6 +15260,8 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
     // compaction slot this pass already holds; concurrent drains bump
     // counts, never the grid.
     let max_retries = inner.options.max_commit_retries.max(1);
+    // Before the first attempt writes anything its manifest names; see `ReclaimFence`.
+    let ticket = inner.reclaim_fence.ticket();
     for attempt in 0..max_retries {
         let manifest = inner.manifest.load_full();
         let (clusters, fresh_routing) = match manifest.get_partition_strategy() {
@@ -15357,6 +15377,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             None,
             None,
             None,
+            Some((&ticket, &manifest)),
         )
         .await
         {
@@ -15369,7 +15390,10 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
                 );
                 return Ok(true);
             }
-            Err(SupertableCommitError::WriteContentionExhausted) if attempt + 1 < max_retries => {
+            Err(
+                SupertableCommitError::WriteContentionExhausted
+                | SupertableCommitError::SweptObject { .. },
+            ) if attempt + 1 < max_retries => {
                 refresh_inner_state_async(inner, &storage)
                     .await
                     .map_err(BuildError::from)?;
@@ -15935,6 +15959,18 @@ impl CommitRetryBudget {
 /// loop.
 const MAX_CONSECUTIVE_RELOADS: u32 = 4;
 
+/// Whether a sweep deleted an object the attempt before a stamp's named;
+/// see [`stamp_within`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::supertable) enum Swept {
+    /// It did not, or there was no attempt before: what an earlier attempt
+    /// uploaded is still stored.
+    #[default]
+    Nothing,
+    /// It did: what the successor kept from that attempt is written again.
+    Deleted,
+}
+
 /// Publish one maintenance artifact under the commit-race protocol every
 /// stamp shares, within the table's own commit retry budget. See
 /// [`stamp_within`].
@@ -15945,7 +15981,7 @@ pub(in crate::supertable) async fn stamp_with_retries<F, Fut>(
     successor: F,
 ) -> Result<(), BuildError>
 where
-    F: Fn(Arc<ManifestSnapshot>) -> Fut,
+    F: Fn(Arc<ManifestSnapshot>, Swept) -> Fut,
     Fut: std::future::Future<Output = Result<Option<ManifestSnapshot>, BuildError>>,
 {
     stamp_within(
@@ -15970,6 +16006,11 @@ where
 /// Running out of budget is [`BuildError::WriteContention`]; any other
 /// failure keeps its own classification. `what` names the artifact in the
 /// log.
+///
+/// `successor` is told, as [`Swept::Deleted`], when the attempt before was
+/// given up because a sweep deleted an object it named: whatever it kept
+/// from that attempt (uploads it would name again rather than write) is
+/// built and written again.
 pub(in crate::supertable) async fn stamp_within<F, Fut>(
     inner: &SupertableInner,
     storage: &Arc<dyn StorageProvider>,
@@ -15978,13 +16019,16 @@ pub(in crate::supertable) async fn stamp_within<F, Fut>(
     successor: F,
 ) -> Result<(), BuildError>
 where
-    F: Fn(Arc<ManifestSnapshot>) -> Fut,
+    F: Fn(Arc<ManifestSnapshot>, Swept) -> Fut,
     Fut: std::future::Future<Output = Result<Option<ManifestSnapshot>, BuildError>>,
 {
     let max_attempts = budget.max_attempts.max(1);
+    // Before the first attempt builds anything its manifest names; see `ReclaimFence`.
+    let ticket = inner.reclaim_fence.ticket();
     let mut next_id_floor: u64 = 0;
     let mut lost_races: u32 = 0;
     let mut reloads: u32 = 0;
+    let mut swept = Swept::Nothing;
     // The longest one attempt has taken, so the deadline check can tell
     // whether the next one could still finish in time.
     let mut slowest_attempt = time::Duration::ZERO;
@@ -16001,13 +16045,19 @@ where
         // Rebuilt per attempt: a competing commit may have changed the
         // membership, and the artifact must describe exactly the set the
         // successor manifest publishes.
-        let Some(new_manifest) = successor(Arc::clone(&old)).await? else {
+        let Some(new_manifest) = successor(Arc::clone(&old), mem::take(&mut swept)).await? else {
             return Ok(());
         };
         let attempted_id = new_manifest.get_manifest_id();
         match get_current_manifest_etag(storage, Arc::clone(&old)).await {
-            Ok(prev_etag) => match new_manifest
-                .write(storage.as_ref(), prev_etag.as_deref(), &[])
+            Ok(prev_etag) => match ticket
+                .publish(
+                    storage.as_ref(),
+                    &old,
+                    &new_manifest,
+                    &[],
+                    new_manifest.write(storage.as_ref(), prev_etag.as_deref(), &[]),
+                )
                 .await
             {
                 Ok(()) => {
@@ -16015,7 +16065,13 @@ where
                     inner.advance_manifest(Arc::new(new_manifest));
                     return Ok(());
                 }
-                Err(SupertableCommitError::WriteContentionExhausted) => {
+                Err(
+                    e @ (SupertableCommitError::WriteContentionExhausted
+                    | SupertableCommitError::SweptObject { .. }),
+                ) => {
+                    if matches!(e, SupertableCommitError::SweptObject { .. }) {
+                        swept = Swept::Deleted;
+                    }
                     next_id_floor = next_id_floor.max(
                         refresh_and_orphaned_id_floor(inner, storage, attempted_id)
                             .await
@@ -16144,6 +16200,11 @@ pub(in crate::supertable) async fn stamp_term_index(
         return Ok(());
     }
     let seen = &inner.term_index_objects_seen;
+    // An object a read found gone may still be in `seen`, which the check of the root trusts
+    // over storage: then the root would be folded over rather than rebuilt.
+    if let Some(gone) = inner.manifest.load().term_index_gone() {
+        gone.forget_seen(seen);
+    }
     // Passes this call makes at most, set by the first: one per batch the
     // index lacks, and one per fold, of which there are no more than the
     // layers the root holds plus the one each batch adds, since every fold
@@ -16174,7 +16235,7 @@ pub(in crate::supertable) async fn stamp_term_index(
         let published = AtomicBool::new(false);
         let kept_batch: Mutex<Option<KeptBatch>> = Mutex::new(None);
         let kept_fold: Mutex<Option<KeptFold>> = Mutex::new(None);
-        stamp_with_retries(inner, &storage, "term-index", |old| {
+        stamp_with_retries(inner, &storage, "term-index", |old, swept| {
             let (storage, published, budget, reuse, reuse_path, prefetch, disk_per_slice) = (
                 &storage,
                 &published,
@@ -16188,6 +16249,14 @@ pub(in crate::supertable) async fn stamp_term_index(
             let (kept_batch, kept_fold, renumbered) = (&kept_batch, &kept_fold, &renumbered);
             async move {
                 published.store(false, Ordering::Relaxed);
+                // What the attempt before uploaded is not named as stored once a sweep
+                // deleted some of it: the batch's layer and the fold are written again.
+                if swept == Swept::Deleted {
+                    kept_fold.lock().expect("kept fold").take();
+                    if let Some(kept) = kept_batch.lock().expect("kept batch").as_mut() {
+                        kept.layer = None;
+                    }
+                }
                 let entries = old
                     .get_all_superfiles_loaded()
                     .await
@@ -16732,7 +16801,7 @@ pub(in crate::supertable) async fn stamp_slow_vector_state(
         &storage,
         "slow vector-state",
         CommitRetryBudget::of_table(inner),
-        |old| {
+        |old, swept| {
             let (storage, pending_drain, centroid_graph_ref, published_before) = (
                 &storage,
                 &pending_drain,
@@ -16740,6 +16809,23 @@ pub(in crate::supertable) async fn stamp_slow_vector_state(
                 &published_before,
             );
             async move {
+                // A sweep deleted some of what the attempt before uploaded: write it all again
+                // rather than name it as stored.
+                if swept == Swept::Deleted {
+                    published_before
+                        .lock()
+                        .expect("published state cache")
+                        .take();
+                    let named = centroid_graph_ref
+                        .lock()
+                        .expect("centroid graph cache")
+                        .take();
+                    // The graph writer's own record of what it stored would hand back the
+                    // same head without a write.
+                    if let Some((_, Some(graph))) = named {
+                        fine_graph_publish::forget(&graph);
+                    }
+                }
                 let entries = old.get_all_superfiles();
                 if entries.is_empty() && pending_drain.is_none() {
                     // Nothing to describe (pre-drain / empty table): no routing
@@ -16917,7 +17003,7 @@ pub(in crate::supertable) async fn record_hidden_deleted_ids(
         &storage,
         "deleted-set record",
         budget,
-        |old| async move {
+        |old, _| async move {
             let mut ids = hidden_deleted::deleted_user_ids(&old)
                 .map_err(|e| BuildError::Store(e.to_string()))?
                 .as_ref()
@@ -17336,6 +17422,7 @@ pub(in crate::supertable) async fn persist_commit_async(
         list_metadata,
         term_contributions,
         None,
+        None,
     )
     .await
     .map(|landing| match landing {
@@ -17365,6 +17452,8 @@ async fn persist_commit_with_layer_async(
     list_metadata: CommitListMetadata,
     term_contributions: Vec<TermContribution>,
     mut reserved_layers: Option<&mut [ReservedSegment]>,
+    // Taken before `reserved_layers` were uploaded, when they were; see `ReclaimFence`.
+    ticket: Option<PublishTicket>,
 ) -> Result<CommitLanding, SupertableCommitError> {
     let storage_async = Arc::clone(&storage);
     let opts = Arc::clone(&inner.options);
@@ -17387,6 +17476,8 @@ async fn persist_commit_with_layer_async(
         let max_attempts = MAX_COMMIT_ATTEMPTS.max(max_retries);
         let mut stalled: u32 = 0;
         let mut seen_at_last_loss = inner.manifest.load().get_manifest_id();
+        // Before the first attempt writes anything its manifest names; see `ReclaimFence`.
+        let ticket = ticket.unwrap_or_else(|| inner.reclaim_fence.ticket());
         for lost in 0..max_attempts {
             let old = inner.manifest.load_full();
             published_after.get_or_insert(old.get_manifest_id());
@@ -17458,6 +17549,7 @@ async fn persist_commit_with_layer_async(
                 reserved_layers.as_deref_mut(),
                 None,
                 None,
+                Some((&ticket, &committed)),
             )
             .await
             {
@@ -17465,7 +17557,19 @@ async fn persist_commit_with_layer_async(
                     inner.note_superseded(&committed, &new_manifest, entries_to_remove);
                     return Ok(CommitLanding::Published(Arc::new(new_manifest)));
                 }
-                Err(SupertableCommitError::WriteContentionExhausted) => {
+                Err(
+                    e @ (SupertableCommitError::WriteContentionExhausted
+                    | SupertableCommitError::SweptObject { .. }),
+                ) => {
+                    // A sweep deleted an object the attempt named: its layers are built and
+                    // written again rather than appended as stored.
+                    if matches!(e, SupertableCommitError::SweptObject { .. })
+                        && let Some(segments) = reserved_layers.as_deref_mut()
+                    {
+                        for segment in segments {
+                            segment.layer = None;
+                        }
+                    }
                     next_id_floor = next_id_floor.max(
                         refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id).await?,
                     );
@@ -17979,6 +18083,11 @@ pub(crate) async fn try_commit_attempt(
     mut rebuilt_parts: Option<&mut RebuiltParts>,
     // Checked immediately before the pointer PUT; see [`CommitFence`].
     fence: Option<&mut dyn CommitFence>,
+    // Taken by the caller before its first attempt wrote anything; the publish is checked
+    // against the handle's sweeps through it (see `ReclaimFence`). With it, the manifest
+    // `current_manifest` was built from, before the caller's stamps: the stamps can name this
+    // commit's own objects (a drain's new graph), which the check must not take as published.
+    ticket: Option<(&PublishTicket, &ManifestSnapshot)>,
 ) -> Result<ManifestSnapshot, SupertableCommitError> {
     // 3. Read the prior pointer's etag for the CAS, while step 1 runs:
     //    neither needs the other. Every storage-backed
@@ -18176,7 +18285,23 @@ pub(crate) async fn try_commit_attempt(
     // the manifest list in step 4.
     let mut root_to_write = None;
     let prior = match prior_root {
-        Some((_, Ok(root))) => Some(root),
+        // A root naming an object a read found gone would hand the gone object on to every
+        // root after it, and each new root would fail the first read through it: so it is
+        // restarted, like a root that is gone.
+        Some((reference, Ok(root))) => match current_manifest.term_index_gone() {
+            Some(gone) => match gone.still_gone(storage.as_ref(), &root).await {
+                Ok(None) => Some(root),
+                Ok(Some(object)) => {
+                    warn!(uri = %reference.uri, %object, "prior term-index root names an object that is gone; restarting the index from this commit");
+                    None
+                }
+                Err(e) => {
+                    warn!(error = %e, uri = %reference.uri, "prior term-index root names an object a read found gone and storage could not be asked; keeping the root");
+                    Some(root)
+                }
+            },
+            None => Some(root),
+        },
         Some((reference, Err(e))) if e.calls_for_rebuild() => {
             warn!(error = %e, uri = %reference.uri, "prior term-index root gone or corrupt; restarting the index from this commit");
             None
@@ -18276,36 +18401,54 @@ pub(crate) async fn try_commit_attempt(
             None => Ok(()),
         }
     };
-    // Whatever a fenced commit's safety rests on has to still hold at the
-    // swap. Its fence is checked once the root is up and before the list
-    // goes out, so what follows it is only the manifest parts and list and
-    // the pointer PUT, small writes, and a refusal leaves nothing behind.
-    // One more round, on a commit that has just spent minutes uploading.
-    let root_beside = match fence {
-        Some(fence) => {
-            root_write.await?;
-            fence.check().await.inspect_err(|e| {
-                if matches!(e, SupertableCommitError::InputsChanged { .. }) {
-                    record("lost", "seal");
-                }
-            })?;
-            None
-        }
-        None => Some(root_write),
+    let write = async {
+        // Whatever a fenced commit's safety rests on has to still hold at the
+        // swap. Its fence is checked once the root is up and before the list
+        // goes out, so what follows it is only the manifest parts and list and
+        // the pointer PUT, small writes, and a refusal leaves nothing behind.
+        // Checked inside the publish, so a sweep the publish waited for does
+        // not come between the check and the swap.
+        let root_beside = match fence {
+            Some(fence) => {
+                root_write.await?;
+                fence.check().await.inspect_err(|e| {
+                    if matches!(e, SupertableCommitError::InputsChanged { .. }) {
+                        record("lost", "seal");
+                    }
+                })?;
+                None
+            }
+            None => Some(root_write),
+        };
+        new_manifest
+            .write_beside(
+                storage.as_ref(),
+                prev_etag.as_deref(),
+                &encoded_parts,
+                async {
+                    match root_beside {
+                        Some(root_write) => root_write.await,
+                        None => Ok(()),
+                    }
+                },
+            )
+            .await
     };
-    new_manifest
-        .write_beside(
-            storage.as_ref(),
-            prev_etag.as_deref(),
-            &encoded_parts,
-            async {
-                match root_beside {
-                    Some(root_write) => root_write.await,
-                    None => Ok(()),
-                }
-            },
-        )
-        .await?;
+    match ticket {
+        // The root is this publish's own upload, absent by design until it
+        // runs: the slices it names are checked from these bytes, not storage.
+        Some((ticket, committed)) => {
+            let written: Vec<(String, Bytes)> = encoded_parts
+                .iter()
+                .cloned()
+                .chain(root_to_write.as_ref().map(RootToWrite::object))
+                .collect();
+            ticket
+                .publish(storage.as_ref(), committed, &new_manifest, &written, write)
+                .await?
+        }
+        None => write.await?,
+    }
     // Published: only now is the root worth keeping in the disk cache, where
     // the next commit and the queries that read it find it. Off the commit's
     // return, so its eviction and synced write do not hold the caller; a read
@@ -18493,6 +18636,8 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
         return Ok(Vec::new());
     };
     let max_retries = inner.options.max_commit_retries.max(1);
+    // Before any part this publish names is written; see `ReclaimFence`.
+    let ticket = inner.reclaim_fence.ticket();
     let mut next_id_floor: u64 = 0;
     for attempt in 0..max_retries {
         let old = inner.manifest.load_full();
@@ -18521,8 +18666,14 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
                 return Err(e);
             }
         };
-        match new_manifest
-            .write(storage.as_ref(), prev_etag.as_deref(), &[])
+        match ticket
+            .publish(
+                storage.as_ref(),
+                &old,
+                &new_manifest,
+                &[],
+                new_manifest.write(storage.as_ref(), prev_etag.as_deref(), &[]),
+            )
             .await
         {
             Ok(()) => {
@@ -18532,7 +18683,10 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
                 inner.reconcile_tombstone_seqs();
                 return Ok(stamped);
             }
-            Err(SupertableCommitError::WriteContentionExhausted) if attempt + 1 < max_retries => {
+            Err(
+                SupertableCommitError::WriteContentionExhausted
+                | SupertableCommitError::SweptObject { .. },
+            ) if attempt + 1 < max_retries => {
                 next_id_floor = next_id_floor
                     .max(refresh_and_orphaned_id_floor(inner, &storage, attempted_id).await?);
                 sleep(backoff_delay(attempt)).await;
@@ -18904,6 +19058,7 @@ mod tests {
     }
 
     use std::{
+        fmt::{Debug, Formatter},
         fs::{self, File, OpenOptions},
         future::pending,
         io::Write,
@@ -18930,7 +19085,7 @@ mod tests {
     };
     use rayon::ThreadPoolBuilder;
     use tempfile::TempDir;
-    use tokio::{sync::oneshot, task::yield_now, time::timeout};
+    use tokio::{runtime::Builder, sync::oneshot, task::yield_now, time::timeout};
 
     use super::{
         piece_fault::{FailingPieces, PIECE_FAULT},
@@ -18941,7 +19096,7 @@ mod tests {
     #[cfg(unix)]
     use crate::test_helpers::links::assert_cache_copies_are_links;
     use crate::{
-        config::{CompactionSettings, Config, OptimizeOptions},
+        config::{CompactionSettings, Config, IvfRouter, OptimizeOptions, global},
         storage::stuck_after,
         superfile::{
             BytesLazyByteSource, LazyByteSource, LazyByteSourceError, PrefetchedSource,
@@ -18960,7 +19115,7 @@ mod tests {
         supertable::{
             SupertableOptions,
             error::{OptimizeError, QueryError},
-            gc::superseded::reclaim,
+            gc::{fence::ReclaimFence, superseded::reclaim},
             handle::{Supertable, SupertableReader, probe_open_before_registering},
             manifest::{
                 CellVectorSummary, ClusterCentroids, SUPERFILE_DATA_DIR, SUPERFILE_KEY_SUFFIX,
@@ -18968,9 +19123,12 @@ mod tests {
                 commit::{MANIFEST_DIR, POINTER_PATH, manifest_uri},
                 summaries::MANIFEST_SUMMARIES_DIR,
             },
-            query::vector::{
-                assemble_flat_sections, assemble_hnsw_incremental, assemble_hnsw_sections,
-                collect_hnsw_plane,
+            query::{
+                fine_graph_store::GraphHead,
+                vector::{
+                    assemble_flat_sections, assemble_hnsw_incremental, assemble_hnsw_sections,
+                    collect_hnsw_plane,
+                },
             },
             reader_cache::{
                 config::DiskCacheConfig,
@@ -18982,7 +19140,9 @@ mod tests {
             wal::{recovery::scan_and_recover, state_doc::SupertableHandleId},
         },
         test_helpers::{
-            build_title_batch, decimal128_ids, default_supertable_options, distinct_unit_vectors,
+            build_title_batch,
+            child_process::in_child_process_with,
+            decimal128_ids, default_supertable_options, distinct_unit_vectors,
             fault_storage::{FaultKind, FaultOp, FaultStorage},
         },
         utils::nulls::test_support::distinct_buffer_bytes,
@@ -19136,7 +19296,7 @@ mod tests {
         let other = Supertable::open(options()).expect("open");
 
         let attempts = AtomicUsize::new(0);
-        stamp_with_retries(table.inner(), &storage, "test", |old| {
+        stamp_with_retries(table.inner(), &storage, "test", |old, _| {
             let attempt = attempts.fetch_add(1, Ordering::SeqCst);
             let other = &other;
             async move {
@@ -23446,6 +23606,386 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Set in the child process a router test reruns itself in.
+    const ROUTER_TEST_CHILD: &str = "INFINO_ROUTER_TEST_CHILD";
+
+    /// A user config that builds a centroid router for any table and stores it as a base and
+    /// steps. The process-wide config is read once per process, from files only.
+    const ROUTER_TEST_CONFIG: &str =
+        "vector:\n  ivf_router: centroid_graph\n  centroid_graph_as_steps: true\n";
+
+    /// Which object of a stored router graph a sweep deletes in
+    /// [`router_object_swept_mid_stamp_is_stored_again`].
+    #[derive(Clone, Copy, Debug)]
+    enum RouterObject {
+        Head,
+        Base,
+    }
+
+    /// Storage that runs a hook, once armed, before the next PUT under the vector-state prefix:
+    /// in a vector-state stamp, that is after the stamp took its ticket and before it builds the
+    /// router again. A hook armed in `after_put` runs once the PUT of its object has stored it,
+    /// matched by its key's end: the hidden table writes under a prefix of its own.
+    struct StatePutHook {
+        inner: Arc<dyn StorageProvider>,
+        hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        after_put: Mutex<Option<(String, Box<dyn FnOnce() + Send>)>>,
+    }
+
+    /// Run `hook` on its own thread, as a sweep on another task would, and wait for it.
+    async fn run_apart(hook: Box<dyn FnOnce() + Send>) {
+        let (done, finished) = oneshot::channel();
+        thread::spawn(move || {
+            hook();
+            let _ = done.send(());
+        });
+        finished.await.expect("hook thread");
+    }
+
+    // `StorageProvider: Debug`; the wrapper is its inner provider.
+    impl Debug for StatePutHook {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            self.inner.fmt(f)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageProvider for StatePutHook {
+        async fn head(&self, uri: &str) -> Result<ObjectMeta, StorageError> {
+            self.inner.head(uri).await
+        }
+        async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
+            self.inner.get(uri).await
+        }
+        async fn get_if_none_match(
+            &self,
+            uri: &str,
+            etag: &str,
+        ) -> Result<Option<(Bytes, ObjectMeta)>, StorageError> {
+            self.inner.get_if_none_match(uri, etag).await
+        }
+        async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError> {
+            self.inner.get_range(uri, range).await
+        }
+        async fn tail(&self, uri: &str, len: u64) -> Result<(Bytes, u64), StorageError> {
+            self.inner.tail(uri, len).await
+        }
+        async fn put_atomic(
+            &self,
+            uri: &str,
+            bytes: Bytes,
+        ) -> Result<Option<String>, StorageError> {
+            let hook = match uri.contains(SLOW_VECTOR_STATE_STORAGE_PREFIX) {
+                true => self.hook.lock().expect("hook slot").take(),
+                false => None,
+            };
+            if let Some(hook) = hook {
+                run_apart(hook).await;
+            }
+            let stored = self.inner.put_atomic(uri, bytes).await?;
+            let after = self
+                .after_put
+                .lock()
+                .expect("after-put slot")
+                .take_if(|(object, _)| uri.ends_with(object.as_str()));
+            if let Some((_, hook)) = after {
+                run_apart(hook).await;
+            }
+            Ok(stored)
+        }
+        async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
+            self.inner.put_overwrite(uri, bytes).await
+        }
+        async fn put_if_match(
+            &self,
+            uri: &str,
+            bytes: Bytes,
+            expected_etag: Option<&str>,
+        ) -> Result<Option<String>, StorageError> {
+            self.inner.put_if_match(uri, bytes, expected_etag).await
+        }
+        async fn put_multipart(&self, uri: &str) -> Result<Box<dyn MultipartUpload>, StorageError> {
+            self.inner.put_multipart(uri).await
+        }
+        async fn delete(&self, uri: &str) -> Result<(), StorageError> {
+            self.inner.delete(uri).await
+        }
+        async fn list_with_prefix_metadata(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<(String, ObjectMeta)>, StorageError> {
+            self.inner.list_with_prefix_metadata(prefix).await
+        }
+    }
+
+    /// A sweep on the hidden table deletes a router's head after a vector-state stamp took its
+    /// ticket, while the router is named by no manifest. The stamp builds the same graph, which
+    /// the process's record of what it wrote says is stored, so its first publish names a head
+    /// that is gone and is given up. The retry forgets the record and stores the head again.
+    /// Without forgetting it, every retry named the gone head until the budget ran out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_router_head_swept_mid_stamp_is_stored_again() {
+        router_object_swept_mid_stamp_is_stored_again(
+            concat!(
+                module_path!(),
+                "::a_router_head_swept_mid_stamp_is_stored_again"
+            ),
+            RouterObject::Head,
+            false,
+        )
+        .await;
+    }
+
+    /// As above, with the sweep deleting the graph's base and leaving its head. The head is
+    /// stored, so only the check of what the head names finds the base gone. Without it, the
+    /// stamp published a router whose base was gone, and every query routed through it failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_router_base_swept_mid_stamp_is_stored_again() {
+        router_object_swept_mid_stamp_is_stored_again(
+            concat!(
+                module_path!(),
+                "::a_router_base_swept_mid_stamp_is_stored_again"
+            ),
+            RouterObject::Base,
+            false,
+        )
+        .await;
+    }
+
+    /// As for the head above, and a later batch of the sweep deletes the head again once the
+    /// retry has put it back. The first refusal does not pass the head over for the rest of the
+    /// stamp: the later batch is checked like the first, and gives the retry up too. Passing it
+    /// over published a router whose head was gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_router_head_swept_again_once_put_back_is_stored_again() {
+        router_object_swept_mid_stamp_is_stored_again(
+            concat!(
+                module_path!(),
+                "::a_router_head_swept_again_once_put_back_is_stored_again"
+            ),
+            RouterObject::Head,
+            true,
+        )
+        .await;
+    }
+
+    /// Stamp a hidden table's router, publish a manifest without it, and stamp again while a
+    /// sweep deletes `swept` of the stored graph, and, with `again`, deletes it once more after
+    /// the stamp puts it back; the stamp must publish the same head with its base stored. Runs in
+    /// its own process, whose config builds the router for any table.
+    async fn router_object_swept_mid_stamp_is_stored_again(
+        test: &str,
+        swept: RouterObject,
+        again: bool,
+    ) {
+        let config_home = TempDir::new().expect("config home");
+        let config_dir = config_home.path().join("infino");
+        fs::create_dir_all(&config_dir).expect("config dir");
+        fs::write(config_dir.join("config.yaml"), ROUTER_TEST_CONFIG).expect("config");
+        if !in_child_process_with(
+            test,
+            ROUTER_TEST_CHILD,
+            &[("XDG_CONFIG_HOME", config_home.path())],
+        ) {
+            return;
+        }
+        let router = &global().vector;
+        assert!(
+            router.ivf_router == IvfRouter::CentroidGraph && router.centroid_graph_as_steps,
+            "the child read the router config"
+        );
+        let directory = TempDir::new().expect("tempdir");
+        let hooked = Arc::new(StatePutHook {
+            inner: Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider")),
+            hook: Mutex::new(None),
+            after_put: Mutex::new(None),
+        });
+        let options = options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
+            .with_storage(Arc::clone(&hooked) as Arc<dyn StorageProvider>)
+            .with_drain_batch_superfiles(1);
+        let table = Supertable::create(options).expect("create");
+        for _ in 0..2 {
+            let mut writer = table.writer().expect("writer");
+            writer
+                .append(&build_axis_vector_batch(
+                    COMMIT_AS_DRAIN_TEST_ROWS,
+                    COMMIT_AS_DRAIN_TEST_DIM,
+                ))
+                .expect("append");
+            writer.commit().expect("commit");
+        }
+        let (hidden, _epoch) = current_drain_epoch(&table).await;
+        drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await
+        .expect("drain");
+        stamp_slow_vector_state(hidden.inner(), true, None)
+            .await
+            .expect("stamp the router");
+        let head = hidden
+            .inner()
+            .manifest
+            .load_full()
+            .slow_vector_state_centroid_graph_blob()
+            .cloned()
+            .expect("the stamp published a router head");
+        let storage = hidden.inner().options.storage.clone().expect("storage");
+        let (head_bytes, _) = storage.get(&head.uri).await.expect("the head is stored");
+        let base = slow_vector_state::storage_path(
+            &GraphHead::from_bytes(&head_bytes)
+                .expect("the router is stored as a head")
+                .base
+                .0,
+        );
+
+        // A membership commit clears the router; the next stamp builds the same one again.
+        stamp_with_retries(
+            hidden.inner(),
+            &storage,
+            "router cleared",
+            |old, _| async move {
+                let (uri, hash) = old.slow_vector_state_blob().expect("vector state");
+                let centroids = old
+                    .slow_vector_state_centroids_blob()
+                    .expect("centroid section")
+                    .clone();
+                Ok(Some(old.with_slow_vector_state(
+                    uri.to_owned(),
+                    hash,
+                    centroids,
+                    old.resident_vector_index_blob().cloned(),
+                    None,
+                )))
+            },
+        )
+        .await
+        .expect("clear the router");
+
+        let victim = match swept {
+            RouterObject::Head => head.uri.clone(),
+            RouterObject::Base => base.clone(),
+        };
+        let sweep = {
+            let (fence, sweep_storage, victim) = (
+                Arc::clone(&hidden.inner().reclaim_fence),
+                Arc::clone(&storage),
+                victim.clone(),
+            );
+            move || {
+                Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(async move {
+                        let mut sweeping = fence.sweep().await;
+                        sweeping.deleting(Arc::new(HashSet::from([victim.clone()])));
+                        sweep_storage
+                            .delete(&victim)
+                            .await
+                            .expect("sweep the router object");
+                    });
+            }
+        };
+        let after_put = Arc::clone(&hooked);
+        let sweep_again = sweep.clone();
+        *hooked.hook.lock().expect("hook slot") = Some(Box::new(move || {
+            sweep();
+            if again {
+                *after_put.after_put.lock().expect("after-put slot") =
+                    Some((victim, Box::new(sweep_again)));
+            }
+        }));
+
+        stamp_slow_vector_state(hidden.inner(), true, None)
+            .await
+            .expect("the stamp publishes the router again");
+
+        assert!(
+            hooked.hook.lock().expect("hook slot").is_none(),
+            "the sweep ran during the stamp"
+        );
+        assert!(
+            hooked.after_put.lock().expect("after-put slot").is_none(),
+            "the second batch ran once the stamp put the object back"
+        );
+        assert_eq!(
+            hidden
+                .inner()
+                .manifest
+                .load_full()
+                .slow_vector_state_centroid_graph_blob(),
+            Some(&head),
+            "the same graph has the same head"
+        );
+        for object in [&head.uri, &base] {
+            storage.head(object).await.unwrap_or_else(|error| {
+                panic!("{object} the published router names is gone: {error}")
+            });
+        }
+    }
+
+    /// A drain stamps its new graph onto the base its attempt builds on. A sweep that deleted
+    /// that graph after the ticket gives every attempt up until the graph is written again: the
+    /// graph is the commit's own, not one the manifest it replaces had published, so the stamp
+    /// does not make it inherited. Checked against the stamped manifest, the second attempt
+    /// passed it over and landed naming the swept graph.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_attempt_naming_a_swept_graph_it_stamps_itself_is_given_up() {
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let st =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
+        let mut writer = st.writer().expect("writer");
+        writer
+            .append(&build_title_batch(&["first"]))
+            .expect("append");
+        writer.commit().expect("commit");
+        let committed = st.inner().manifest.load_full();
+        let graph_hash = part_mod::ContentHash::of(b"the graph a drain built");
+        let graph = RoutingRef {
+            uri: slow_vector_state::storage_path(&graph_hash),
+            content_hash: graph_hash,
+        };
+        let stamped = Arc::new(committed.with_slow_vector_state_graphs(Some(graph.clone())));
+        let fence = Arc::clone(&st.inner().reclaim_fence);
+        let ticket = fence.ticket();
+        // Never written, so absent: as the sweep leaves it.
+        fence
+            .sweep()
+            .await
+            .deleting(Arc::new(HashSet::from([graph.uri.clone()])));
+
+        for attempt in ["first", "second"] {
+            let result = try_commit_attempt(
+                Arc::clone(&storage),
+                Arc::clone(&st.inner().options),
+                Arc::clone(&stamped),
+                &[],
+                &[],
+                NewEntryBirthVersions::StampCommit,
+                None,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &[],
+                None,
+                None,
+                None,
+                Some((&ticket, &committed)),
+            )
+            .await;
+
+            assert!(
+                matches!(&result, Err(SupertableCommitError::SweptObject { uri }) if *uri == graph.uri),
+                "the {attempt} attempt names a graph swept after its ticket: {:?}",
+                result.map(|manifest| manifest.get_manifest_id())
+            );
+        }
     }
 
     fn options_title_emb_serial(dim: usize) -> SupertableOptions {
@@ -29016,6 +29556,7 @@ supertable:
                 contributions: 0,
                 layer: None,
             },
+            reclaim: Arc::new(ReclaimFence::default()).ticket(),
         }
     }
 
@@ -30428,6 +30969,7 @@ mod lost_write_span_tests {
                 None,
                 None,
                 fence,
+                None,
             )
             .instrument(attempt_span()),
         );
@@ -30661,6 +31203,7 @@ mod pointer_reread_tests {
             &mut vec![(UPLOAD.to_string(), Bytes::from_static(b"superfile"))],
             &mut Vec::new(),
             &[],
+            None,
             None,
             None,
             None,
