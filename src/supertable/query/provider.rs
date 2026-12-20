@@ -6262,6 +6262,22 @@ impl TableProvider for SupertableProvider {
             && range_cols.is_empty())
         .then(|| self.disk_cache.as_ref()?.heap_budget().planning_share())
         .flatten();
+        // PROFILING ONLY (draft PR, never merged): why a scan holds every file in planning.
+        eprintln!(
+            "PLANNING_SHARE share={:?} files={} read_rows={} top_k={} decoded_columns={} candidate_unbounded={} exact_check={} range_cols={} disk_cache={} budget_share={:?}",
+            planning_share,
+            survivor_entries.len(),
+            self.read_rows.is_some(),
+            top_k_rows.is_some(),
+            self.manifest.options.decoded_columns.is_some(),
+            matches!(*candidate_plan, CandidatePlan::Unbounded),
+            exact_check.is_some(),
+            range_cols.len(),
+            self.disk_cache.is_some(),
+            self.disk_cache
+                .as_ref()
+                .map(|c| c.heap_budget().planning_share()),
+        );
         // What the scan's statistics (below) read of each file, copied by the footer derives that
         // decode the file's groups in this call, so the statistics don't decode them again.
         let projected = self.projected_names(projection);
