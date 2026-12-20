@@ -29,7 +29,7 @@ use crate::{
         query::exec::common::test_support::sql_row_count,
         reader_cache::{ColdFetchMode, DiskCacheConfig, DiskCacheStore},
         wal::{
-            WalStore,
+            WalStore, WalStoreError,
             state_doc::{
                 Lease, OpKind, RowId, SCHEMA_VERSION, SealRecord, SupertableHandleId,
                 TombstoneEntry, TombstoneOutcome, WalId, WalState, WalStateDoc, WalToken,
@@ -746,6 +746,42 @@ fn updated_rows(st: &Supertable) -> usize {
     )
 }
 
+/// An update writes its replacement rows and its plan side by side. A plan
+/// whose rows are missing is one whose writer stopped between the two writes,
+/// before anything landed: the sweep drops it, and the table keeps the row
+/// the update would have replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_drops_an_update_plan_whose_rows_are_missing() {
+    let dir = TempDir::new().expect("tempdir");
+    let local: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let faults = FaultStorage::wrap(local);
+    let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+    let st = seeded_table(&storage);
+    faults.fail(FaultOp::PutAtomic, DATA_PREFIX, SIDECAR_FAULTS);
+    update_under_key(&st).expect_err("a superfile that never lands fails the update");
+    faults.clear();
+
+    let ws = WalStore::new(Arc::clone(&storage));
+    let wal_ids = ws.list_wal_ids().await.expect("list");
+    assert_eq!(wal_ids.len(), 1);
+    let (doc, _) = ws.read(wal_ids[0]).await.expect("read wal");
+    assert_eq!(doc.state, WalState::Intent);
+    ws.delete_arrow(wal_ids[0])
+        .await
+        .expect("the rows a stopped writer never stored");
+
+    let report = st.run_recovery_sweep_once().await.expect("sweep");
+    assert_eq!(report.n_payload_missing_dropped, 1, "{report:?}");
+    assert_eq!(report.n_full_pipeline_completed, 0, "{report:?}");
+    assert!(
+        ws.list_wal_ids().await.expect("list").is_empty(),
+        "the plan is dropped"
+    );
+    assert_eq!(updated_rows(&st), 0, "nothing of the update lands");
+    assert_eq!(sql_row_count(&st, ALL_ROWS), SEEDED_TITLES.len());
+}
+
 /// An update whose rows never landed leaves its plan in `Intent`. The
 /// caller's retry under the same token publishes the rows itself. A later
 /// sweep drops the first plan rather than replaying it: replayed, its rows
@@ -1383,10 +1419,17 @@ async fn a_superseded_update_finishes_the_attempt_that_published() {
         "one version of the updated row"
     );
     assert_eq!(updated_rows(&second), 1);
+    // A finished plan is removed after its update returns, so one listed
+    // here may be gone by the time it is read.
     let ws = WalStore::new(Arc::clone(&storage));
     for wal_id in ws.list_wal_ids().await.expect("list") {
-        let (doc, _) = ws.read(wal_id).await.expect("read wal");
-        assert_eq!(doc.state, WalState::Complete, "every plan is settled");
+        match ws.read(wal_id).await {
+            Ok((doc, _)) => {
+                assert_eq!(doc.state, WalState::Complete, "every plan is settled")
+            }
+            Err(WalStoreError::NotFound { .. }) => {}
+            Err(e) => panic!("read wal: {e}"),
+        }
     }
 }
 

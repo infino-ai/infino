@@ -143,6 +143,9 @@ pub struct FaultStorage {
     rules: Mutex<Vec<FaultRule>>,
     hooks: Mutex<Vec<Hook>>,
     fired: AtomicUsize,
+    /// Calls to [`StorageProvider::put_if_match`] with no expected etag,
+    /// including ones a backend refused: the caller's create-only writes.
+    create_only_puts: AtomicUsize,
     local_paths: Mutex<Option<LocalPaths>>,
     /// [`StorageProvider::delete`] calls under way, and the most there
     /// have been at once.
@@ -171,6 +174,7 @@ impl FaultStorage {
             rules: Mutex::new(Vec::new()),
             hooks: Mutex::new(Vec::new()),
             fired: AtomicUsize::new(0),
+            create_only_puts: AtomicUsize::new(0),
             local_paths: Mutex::new(None),
             deletes_in_flight: AtomicUsize::new(0),
             most_deletes_in_flight: AtomicUsize::new(0),
@@ -241,6 +245,12 @@ impl FaultStorage {
     /// failure it observed actually came from the injection.
     pub fn fired(&self) -> usize {
         self.fired.load(Ordering::SeqCst)
+    }
+
+    /// Create-only [`StorageProvider::put_if_match`] calls made since
+    /// construction, including ones the backend refused.
+    pub fn create_only_puts(&self) -> usize {
+        self.create_only_puts.load(Ordering::SeqCst)
     }
 
     /// The most [`StorageProvider::delete`] calls this wrapper has had under
@@ -363,6 +373,9 @@ impl StorageProvider for FaultStorage {
         bytes: Bytes,
         expected_etag: Option<&str>,
     ) -> Result<Option<String>, StorageError> {
+        if expected_etag.is_none() {
+            self.create_only_puts.fetch_add(1, Ordering::SeqCst);
+        }
         let injected = self.check(FaultOp::PutIfMatch, uri)?;
         if injected.lands_first() {
             let _ = self
