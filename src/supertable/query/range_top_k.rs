@@ -1714,8 +1714,9 @@ mod tests {
     /// Files in the key-ordered waves test, and rows in each.
     const WAVE_FILES: i64 = 3;
     const WAVE_ROWS: i64 = 1_000;
-    /// Limits of the waves test's sorts: within one file, and across two.
-    const WAVE_LIMITS: [usize; 2] = [10, 1_500];
+    /// Limits of the waves test's sorts: within one file, ending on the key two files share, and
+    /// across two.
+    const WAVE_LIMITS: [usize; 3] = [10, WAVE_ROWS as usize, 1_500];
 
     /// A selection reads files in the order of the best key their statistics allow, and stops
     /// once the files read hold the page: a file whose keys all lie past the page's is never read.
@@ -1724,7 +1725,8 @@ mod tests {
         // WAVE_FILES files of WAVE_ROWS rows, `big` in every row, `seq` (range indexed) rising
         // across the files, each file starting on the last `seq` of the one before, a tie across
         // files.
-        //  - each sort, both ways, with a limit within a file and across two, the walk made to
+        //  - each sort, both ways, with a limit within a file, one ending on the key two files
+        //    share (the tie at the page's edge, settled by `_id`) and one across two, the walk made to
         //    fail so the selection orders it, returns what the same sort over `seq + 0` returns,
         //    `_id` after the key;
         //  - a descending sort within the last file never reads the first, and an ascending one

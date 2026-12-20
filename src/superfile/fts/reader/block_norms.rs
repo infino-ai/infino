@@ -2549,6 +2549,39 @@ mod tests {
         assert_eq!(src.bytes.load(Ordering::Relaxed), 0, "no buckets read");
     }
 
+    /// A long-form term small enough to read whole in one request is not
+    /// read by block, even with a floor given and documents enough to take
+    /// one: [`FtsReader::block_postings`] steps aside before reading
+    /// anything, and the caller reads the term whole.
+    #[tokio::test]
+    async fn block_postings_step_aside_for_a_term_read_whole() {
+        let (blob, json) = block_corpus();
+        let eager = FtsReader::open(blob.clone(), json).expect("open");
+        let idf = corpus_idf();
+        let at = term_location(&eager, "mid").await;
+        assert!(
+            at.len <= BLOCK_POSTINGS_WHOLE_MAX_BYTES,
+            "guard: mid's {} posting bytes are read whole",
+            at.len
+        );
+        let k = KS[1];
+        assert!(at.df > k as u64, "guard: documents enough for a floor");
+        let floor = ranked(&eager, "mid", &idf, k, f32::NEG_INFINITY, None).await[k - 1].1;
+        let (lazy, src) = metered_reader(&blob, json).await;
+        watch_postings(&lazy, &src, at.offset, at.len);
+        let read = lazy
+            .block_postings("body", "mid", at, &idf, &no_view(), k, 0, floor, None)
+            .await
+            .expect("read by block");
+        assert!(read.is_none(), "a term read whole is not read by block");
+        assert_eq!(
+            src.postings_bytes.load(Ordering::Relaxed),
+            0,
+            "no postings read"
+        );
+        assert_eq!(src.bytes.load(Ordering::Relaxed), 0, "no buckets read");
+    }
+
     /// Several common terms read by block — each term's postings only for
     /// the blocks over the spans of doc ids that can reach the floor, with
     /// their norms — rank as the whole terms and the whole length array do,
