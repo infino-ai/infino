@@ -22460,14 +22460,19 @@ mod tests {
         );
     }
 
-    /// A compaction fits a 2 MiB thread, the stack of a caller's blocking
-    /// pool (`spawn_blocking` on a default tokio runtime), in a debug build:
-    /// a commit future held inline up the compaction chain once took it to
-    /// 2.7 MiB, and aborted the caller's process.
+    /// A compaction fits a 1 MiB thread in a debug build. A commit future
+    /// held inline up the compaction chain once made this path need about
+    /// 1.36 MiB, and a caller adding its own frames (one compacting from
+    /// `spawn_blocking` on a default tokio runtime, 2 MiB threads) about
+    /// 2.7 MiB, which aborted its process. Boxed, the path needs about
+    /// 0.62 MiB, so 1 MiB fails if that growth comes back and leaves room.
     #[test]
-    fn optimize_fits_a_two_mib_thread() {
+    fn optimize_fits_a_one_mib_thread() {
         /// Small commits, for compaction to merge.
         const SMALL_COMMITS: usize = 3;
+        /// Below the 1.36 MiB the unboxed path needed, above the 0.62 MiB the
+        /// boxed one needs (debug build).
+        const ONE_MIB_STACK: usize = 1 << 20;
         let dir = TempDir::new().expect("tempdir");
         let table = storage_backed_st(&dir);
         for n in 0..SMALL_COMMITS {
@@ -22476,7 +22481,7 @@ mod tests {
         let before = table.inner().manifest.load().get_all_superfiles().len();
         std::thread::scope(|scope| {
             std::thread::Builder::new()
-                .stack_size(2 << 20)
+                .stack_size(ONE_MIB_STACK)
                 .spawn_scoped(scope, || {
                     table
                         .optimize(&OptimizeOptions::compact(CompactionSettings {
@@ -22486,9 +22491,9 @@ mod tests {
                         }))
                         .expect("optimize");
                 })
-                .expect("a 2 MiB thread")
+                .expect("a 1 MiB thread")
                 .join()
-                .expect("optimize fits a 2 MiB stack");
+                .expect("optimize fits a 1 MiB stack");
         });
         let after = table.inner().manifest.load().get_all_superfiles().len();
         assert!(
