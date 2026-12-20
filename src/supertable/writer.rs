@@ -7165,7 +7165,7 @@ pub(super) async fn persist_superfile_publish_batch_async(
             list_metadata,
             batch.term_contributions,
             reserved_layers,
-            ticket,
+            ticket.as_ref(),
         )
         .await
         .map_err(BuildError::from)?;
@@ -8620,6 +8620,12 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         .ok_or_else(|| BuildError::Store("hidden drain requires storage".into()))?;
     let drain_pool = maint_pool()?;
     let consolidate = user_inner.options.drain_consolidate;
+    // Before the drain finds stored or uploads anything its commits name: a resumed drain's
+    // finished shards and a graph blob found stored were uploaded earlier, and a sweep may delete
+    // them before the commit that names them. Held through every batch, it keeps in the fence's
+    // log what this handle's sweeps delete meanwhile: the drain's own reclaims and any gc run on
+    // this handle. Another handle's sweeps are not logged. See `ReclaimFence`.
+    let ticket = hidden_inner.reclaim_fence.ticket();
 
     // A remote checkpoint pins the exact source epoch. New user commits can
     // land while it is in progress; they are intentionally left for the next
@@ -10229,7 +10235,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         // Commit A (membership). Visibility-gating state MUST land here,
         // atomically with `drained_ranges`: cells, watermark, and the resident
         // graph in one CAS. Do not defer any of it to the settle below.
-        let new_manifest = persist_commit_async(
+        let new_manifest = persist_commit_with_layer_async(
             &hidden_inner,
             Arc::clone(&storage),
             new_entries,
@@ -10238,10 +10244,13 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             Vec::new(),
             list_metadata,
             Vec::new(),
+            None,
+            Some(&ticket),
         )
         .instrument(detail_span!("drain.commit"))
         .await
-        .map_err(BuildError::from)?;
+        .map_err(BuildError::from)?
+        .into_manifest(&hidden_inner);
         hidden_inner.advance_manifest(new_manifest);
         drop(cached_ahead);
         // Simulate a crash AFTER the membership commit landed but BEFORE settle.
@@ -10294,6 +10303,8 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             );
         }
     }
+    // Every batch has committed; the settle below takes a ticket of its own.
+    drop(ticket);
 
     info!(
         "[supertable drain] done ({}, {} batch(es), budget {} sf): total {:.1}ms; RSS {} -> {} MiB",
@@ -17426,10 +17437,7 @@ pub(in crate::supertable) async fn persist_commit_async(
         None,
     )
     .await
-    .map(|landing| match landing {
-        CommitLanding::Published(manifest) => manifest,
-        CommitLanding::TokenHeld => inner.manifest.load_full(),
-    })
+    .map(|landing| landing.into_manifest(inner))
 }
 
 /// How a commit settled.
@@ -17439,6 +17447,17 @@ enum CommitLanding {
     /// The table already records the commit's idempotency token from an
     /// earlier call, which committed these rows; this one published nothing.
     TokenHeld,
+}
+
+impl CommitLanding {
+    /// The manifest the table is at once the commit settled: the one it published, or the current
+    /// one when an earlier call held its token.
+    fn into_manifest(self, inner: &SupertableInner) -> Arc<ManifestSnapshot> {
+        match self {
+            CommitLanding::Published(manifest) => manifest,
+            CommitLanding::TokenHeld => inner.manifest.load_full(),
+        }
+    }
 }
 
 /// [`persist_commit_async`] appending `reserved_layer`, when given, as the
@@ -17453,8 +17472,9 @@ async fn persist_commit_with_layer_async(
     list_metadata: CommitListMetadata,
     term_contributions: Vec<TermContribution>,
     mut reserved_layers: Option<&mut [ReservedSegment]>,
-    // Taken before `reserved_layers` were uploaded, when they were; see `ReclaimFence`.
-    ticket: Option<PublishTicket>,
+    // Taken before the caller uploaded or found stored any object the commit names, when it did
+    // either; see `ReclaimFence`.
+    ticket: Option<&PublishTicket>,
 ) -> Result<CommitLanding, SupertableCommitError> {
     let storage_async = Arc::clone(&storage);
     let opts = Arc::clone(&inner.options);
@@ -17478,7 +17498,14 @@ async fn persist_commit_with_layer_async(
         let mut stalled: u32 = 0;
         let mut seen_at_last_loss = inner.manifest.load().get_manifest_id();
         // Before the first attempt writes anything its manifest names; see `ReclaimFence`.
-        let ticket = ticket.unwrap_or_else(|| inner.reclaim_fence.ticket());
+        let own;
+        let ticket = match ticket {
+            Some(ticket) => ticket,
+            None => {
+                own = inner.reclaim_fence.ticket();
+                &own
+            }
+        };
         for lost in 0..max_attempts {
             let old = inner.manifest.load_full();
             published_after.get_or_insert(old.get_manifest_id());
@@ -17551,7 +17578,7 @@ async fn persist_commit_with_layer_async(
                 reserved_layers.as_deref_mut(),
                 None,
                 None,
-                Some((&ticket, &committed)),
+                Some((ticket, &committed)),
             ))
             .await
             {
@@ -17563,8 +17590,9 @@ async fn persist_commit_with_layer_async(
                     e @ (SupertableCommitError::WriteContentionExhausted
                     | SupertableCommitError::SweptObject { .. }),
                 ) => {
-                    // A sweep deleted an object the attempt named: its layers are built and
-                    // written again rather than appended as stored.
+                    // A sweep deleted an object the attempt named: its layers, when it has them,
+                    // are built and written again. Nothing else is, so a swept object the caller
+                    // wrote itself, such as a drain's graph, gives every attempt up.
                     if matches!(e, SupertableCommitError::SweptObject { .. })
                         && let Some(segments) = reserved_layers.as_deref_mut()
                     {
@@ -23676,12 +23704,29 @@ mod tests {
 
     /// Storage that runs a hook, once armed, before the next PUT under the vector-state prefix:
     /// in a vector-state stamp, that is after the stamp took its ticket and before it builds the
-    /// router again. A hook armed in `after_put` runs once the PUT of its object has stored it,
-    /// matched by its key's end: the hidden table writes under a prefix of its own.
+    /// router again. A hook armed in `after_put` runs once a PUT whose key holds its text has
+    /// stored the object, and is given the key: the hidden table writes under a prefix of its own.
     struct StatePutHook {
         inner: Arc<dyn StorageProvider>,
         hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-        after_put: Mutex<Option<(String, Box<dyn FnOnce() + Send>)>>,
+        after_put: Mutex<Option<(String, Box<dyn FnOnce(&str) + Send>)>>,
+    }
+
+    /// Delete `uri` in a sweep batch on `fence`, on a runtime of its own: run from a hook's thread,
+    /// as a sweep on another task would.
+    fn sweep_apart(fence: &ReclaimFence, storage: &dyn StorageProvider, uri: &str) {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let mut sweeping = fence.sweep().await;
+                sweeping.deleting(Arc::new(HashSet::from([uri.to_owned()])));
+                storage
+                    .delete(uri)
+                    .await
+                    .expect("the sweep deletes its object");
+            });
     }
 
     /// Run `hook` on its own thread, as a sweep on another task would, and wait for it.
@@ -23739,9 +23784,10 @@ mod tests {
                 .after_put
                 .lock()
                 .expect("after-put slot")
-                .take_if(|(object, _)| uri.ends_with(object.as_str()));
+                .take_if(|(object, _)| uri.contains(object.as_str()));
             if let Some((_, hook)) = after {
-                run_apart(hook).await;
+                let uri = uri.to_owned();
+                run_apart(Box::new(move || hook(&uri))).await;
             }
             Ok(stored)
         }
@@ -23925,20 +23971,7 @@ mod tests {
                 Arc::clone(&storage),
                 victim.clone(),
             );
-            move || {
-                Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("runtime")
-                    .block_on(async move {
-                        let mut sweeping = fence.sweep().await;
-                        sweeping.deleting(Arc::new(HashSet::from([victim.clone()])));
-                        sweep_storage
-                            .delete(&victim)
-                            .await
-                            .expect("sweep the router object");
-                    });
-            }
+            move || sweep_apart(&fence, sweep_storage.as_ref(), &victim)
         };
         let after_put = Arc::clone(&hooked);
         let sweep_again = sweep.clone();
@@ -23946,7 +23979,7 @@ mod tests {
             sweep();
             if again {
                 *after_put.after_put.lock().expect("after-put slot") =
-                    Some((victim, Box::new(sweep_again)));
+                    Some((victim, Box::new(move |_| sweep_again())));
             }
         }));
 
@@ -23976,6 +24009,79 @@ mod tests {
                 panic!("{object} the published router names is gone: {error}")
             });
         }
+    }
+
+    /// A sweep on the hidden table deletes the graph a drain has just stored, before the drain's
+    /// commit names it. The drain took its ticket before it built the graph, so the publish finds
+    /// the graph gone and is given up. Taking the ticket in the commit, after the sweep, the drain
+    /// published a manifest naming the deleted graph, and queries lost the index.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_graph_swept_before_its_commit_is_not_published() {
+        let directory = TempDir::new().expect("tempdir");
+        let hooked = Arc::new(StatePutHook {
+            inner: Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider")),
+            hook: Mutex::new(None),
+            after_put: Mutex::new(None),
+        });
+        let table = Supertable::create(
+            options_title_emb_sq16(COMMIT_AS_DRAIN_TEST_DIM)
+                .with_storage(Arc::clone(&hooked) as Arc<dyn StorageProvider>)
+                .with_drain_batch_superfiles(1),
+        )
+        .expect("create");
+        commit_axis_vectors(&table, GRAPH_DRAIN_TEST_ROWS);
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        build_index_in_drain_for_test(epoch_id.clone(), config::VectorSearchMode::HnswIvf);
+        let storage = hidden.inner().options.storage.clone().expect("storage");
+        let swept = Arc::new(StdMutex::new(None));
+        let sweep = {
+            let (fence, sweep_storage, swept) = (
+                Arc::clone(&hidden.inner().reclaim_fence),
+                Arc::clone(&storage),
+                Arc::clone(&swept),
+            );
+            move |key: &str| {
+                // The key under the hidden table's prefix, as the hidden table names it.
+                let start = key
+                    .find(SLOW_VECTOR_STATE_STORAGE_PREFIX)
+                    .expect("a vector-state key");
+                let graph = key[start..].to_owned();
+                sweep_apart(&fence, sweep_storage.as_ref(), &graph);
+                *swept.lock().expect("swept graph") = Some(graph);
+            }
+        };
+        // Armed just before the build: the graph is the first vector-state object stored after.
+        let armed = Arc::clone(&hooked);
+        probe_drain_before_commit(
+            epoch_id,
+            Box::new(move || {
+                *armed.after_put.lock().expect("after-put slot") =
+                    Some((SLOW_VECTOR_STATE_STORAGE_PREFIX.to_owned(), Box::new(sweep)));
+            }),
+        );
+
+        let drained = drain_once(&table).await;
+
+        let graph = swept
+            .lock()
+            .expect("swept graph")
+            .clone()
+            .expect("the sweep ran on the drain's graph");
+        assert!(
+            matches!(drained, Err(BuildError::WriteContention)),
+            "every attempt of the drain's commit is given up: {drained:?}"
+        );
+        let named = hidden
+            .inner()
+            .manifest
+            .load_full()
+            .resident_vector_index_blob()
+            .cloned();
+        assert_ne!(
+            named.map(|graph| graph.uri),
+            Some(graph),
+            "the hidden table names the swept graph"
+        );
     }
 
     /// A drain stamps its new graph onto the base its attempt builds on. A sweep that deleted
