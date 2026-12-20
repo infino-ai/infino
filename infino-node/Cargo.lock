@@ -2157,7 +2157,7 @@ dependencies = [
 
 [[package]]
 name = "infino"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "apache-avro",
  "arc-swap",
@@ -2213,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "infino-node"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "arrow",
  "arrow-array",
