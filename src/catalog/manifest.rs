@@ -14,7 +14,11 @@
 //! indirection (which exists to cache large immutable manifest lists)
 //! buys nothing here.
 
-use std::{collections::BTreeMap, io::Cursor, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io::Cursor,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use arrow::ipc::{reader::StreamReader, writer::StreamWriter};
 use arrow_schema::Schema;
@@ -112,14 +116,63 @@ pub(crate) async fn read_catalog(
     storage: &dyn StorageProvider,
 ) -> Result<(CatalogBody, Option<String>), InfinoError> {
     match storage.get(CATALOG_PATH).await {
-        Ok((bytes, meta)) => {
-            let body: CatalogBody = serde_json::from_slice(&bytes)
-                .map_err(|e| InfinoError::Backend(format!("corrupt catalog: {e}")))?;
-            Ok((body, meta.etag))
-        }
+        Ok((bytes, meta)) => Ok((parse_catalog(&bytes)?, meta.etag)),
         Err(StorageError::NotFound { .. }) => Ok((CatalogBody::default(), None)),
         Err(e) => Err(InfinoError::from(e)),
     }
+}
+
+fn parse_catalog(bytes: &[u8]) -> Result<CatalogBody, InfinoError> {
+    serde_json::from_slice(bytes).map_err(|e| InfinoError::Backend(format!("corrupt catalog: {e}")))
+}
+
+/// The catalog body last read from one catalog root, with its ETag. Every
+/// connection in the process to the same root shares one (see
+/// `kept_catalog` in the catalog module), so a connection opened afresh
+/// does not transfer and parse a catalog the process already holds.
+#[derive(Default)]
+pub(crate) struct KeptCatalog(Mutex<Option<(String, Arc<CatalogBody>)>>);
+
+impl KeptCatalog {
+    fn held(&self) -> Option<(String, Arc<CatalogBody>)> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Keep `body`, read under `etag`; a body with no ETag (no catalog
+    /// object) leaves nothing kept.
+    fn keep(&self, etag: Option<&str>, body: &Arc<CatalogBody>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) =
+            etag.map(|etag| (etag.to_string(), Arc::clone(body)));
+    }
+}
+
+/// [`read_catalog`], answered from `kept` while the catalog object's ETag is
+/// unchanged. Every call still asks storage, so a read is never staler than
+/// [`read_catalog`]'s: an unchanged catalog comes back as a bodyless 304 on
+/// object stores ([`StorageProvider::get_if_none_match`]), and a changed one
+/// is read whole and kept in place of the one before.
+pub(crate) async fn read_catalog_kept(
+    storage: &dyn StorageProvider,
+    kept: &KeptCatalog,
+) -> Result<(Arc<CatalogBody>, Option<String>), InfinoError> {
+    let read = match kept.held() {
+        Some((etag, body)) => match storage.get_if_none_match(CATALOG_PATH, &etag).await {
+            Ok(None) => return Ok((body, Some(etag))),
+            Ok(Some(read)) => Ok(read),
+            Err(e) => Err(e),
+        },
+        None => storage.get(CATALOG_PATH).await,
+    };
+    let (body, etag) = match read {
+        Ok((bytes, meta)) => (Arc::new(parse_catalog(&bytes)?), meta.etag),
+        Err(StorageError::NotFound { .. }) => (Arc::new(CatalogBody::default()), None),
+        Err(e) => return Err(InfinoError::from(e)),
+    };
+    kept.keep(etag.as_deref(), &body);
+    Ok((body, etag))
 }
 
 /// Apply `mutate` to the current catalog and publish it with an OCC
@@ -468,6 +521,25 @@ mod tests {
         async fn delete(&self, _uri: &str) -> Result<(), StorageError> {
             Ok(())
         }
+
+        /// Unchanged answers `None` without counting a `get`, as a 304 does.
+        async fn get_if_none_match(
+            &self,
+            uri: &str,
+            etag: &str,
+        ) -> Result<Option<(Bytes, ObjectMeta)>, StorageError> {
+            let unchanged = self
+                .state
+                .lock()
+                .expect("lock")
+                .object
+                .as_ref()
+                .is_some_and(|(_, held)| held == etag);
+            match unchanged {
+                true => Ok(None),
+                false => self.get(uri).await.map(Some),
+            }
+        }
     }
 
     #[tokio::test]
@@ -518,5 +590,71 @@ mod tests {
             MAX_CATALOG_RETRIES,
             "tries exactly the retry budget",
         );
+    }
+
+    // ---- read_catalog_kept -----------------------------------------------
+
+    #[tokio::test]
+    async fn read_catalog_kept_transfers_an_unchanged_catalog_once() {
+        let mock = Arc::new(OccMockStorage::new());
+        mock.seed(Bytes::from(
+            serde_json::to_vec(&CatalogBody::default()).expect("encode"),
+        ));
+        let s: Arc<dyn StorageProvider> = mock.clone();
+        let kept = KeptCatalog::default();
+
+        let (first, first_etag) = read_catalog_kept(s.as_ref(), &kept).await.expect("read");
+        let (again, again_etag) = read_catalog_kept(s.as_ref(), &kept).await.expect("read");
+
+        assert_eq!(mock.get_calls(), 1, "the second read is a conditional one");
+        assert!(Arc::ptr_eq(&first, &again), "the kept body answers");
+        assert_eq!(first_etag, again_etag);
+    }
+
+    #[tokio::test]
+    async fn read_catalog_kept_reads_a_changed_catalog_whole() {
+        let mock = Arc::new(OccMockStorage::new());
+        mock.seed(Bytes::from(
+            serde_json::to_vec(&CatalogBody::default()).expect("encode"),
+        ));
+        let s: Arc<dyn StorageProvider> = mock.clone();
+        let kept = KeptCatalog::default();
+        let (before, before_etag) = read_catalog_kept(s.as_ref(), &kept).await.expect("read");
+        assert!(before.tables.is_empty());
+
+        commit_catalog(s.as_ref(), |body| {
+            body.tables.insert("docs".into(), sample_table_entry());
+            Ok(())
+        })
+        .await
+        .expect("commit");
+
+        let (after, after_etag) = read_catalog_kept(s.as_ref(), &kept).await.expect("read");
+        assert!(after.tables.contains_key("docs"), "the commit is seen");
+        assert_ne!(before_etag, after_etag);
+        let (again, _) = read_catalog_kept(s.as_ref(), &kept).await.expect("read");
+        assert!(Arc::ptr_eq(&after, &again), "the new body is the one kept");
+    }
+
+    #[tokio::test]
+    async fn read_catalog_kept_on_a_fresh_root_keeps_nothing() {
+        let dir = TempDir::new().expect("tempdir");
+        let s = local(&dir);
+        let kept = KeptCatalog::default();
+
+        let (body, etag) = read_catalog_kept(s.as_ref(), &kept).await.expect("read");
+        assert!(body.tables.is_empty());
+        assert!(etag.is_none(), "no object yet");
+        assert!(kept.held().is_none());
+
+        commit_catalog(s.as_ref(), |body| {
+            body.tables.insert("docs".into(), sample_table_entry());
+            Ok(())
+        })
+        .await
+        .expect("commit");
+        let (body, etag) = read_catalog_kept(s.as_ref(), &kept).await.expect("read");
+        assert!(body.tables.contains_key("docs"));
+        assert!(etag.is_some());
     }
 }
