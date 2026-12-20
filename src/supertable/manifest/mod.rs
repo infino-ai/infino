@@ -930,11 +930,31 @@ impl ManifestSnapshot {
         parts
             .iter()
             .try_fold(ColumnLengthStats::default(), |mut acc, part| {
-                if let Some(stats) = self.part_length_totals(part)?.get(&column) {
-                    acc.merge_with(stats);
+                if let Some(stats) = self.part_column_length(part, column)? {
+                    acc.merge_with(&stats);
                 }
                 Some(acc)
             })
+    }
+
+    /// `column`'s totals in `entry`, read in place from the totals
+    /// [`Self::part_length_totals`] would hand out whole: `None` when the
+    /// part's totals are unknown, `Some(None)` when the part holds no
+    /// tokens of the column. Summing one column over a table reads one
+    /// entry per part instead of copying each part's totals for every
+    /// column.
+    fn part_column_length(
+        &self,
+        entry: &ManifestPartEntry,
+        column: FieldId,
+    ) -> Option<Option<ColumnLengthStats>> {
+        match &entry.fts_length_totals {
+            Some(totals) => Some(totals.get(&column).copied()),
+            None => self
+                .derived_length_totals
+                .get(&entry.part_id)
+                .and_then(|derived| derived.value().as_ref().map(|t| t.get(&column).copied())),
+        }
     }
 
     /// [`Self::fts_length_stats`] for every FTS column, less the superfiles
