@@ -116,6 +116,7 @@ use crate::{
         optimize::compact::MERGE_MEMORY_RESERVE_PERCENT,
         query::prune::PruneLeaf,
         schema::FieldId,
+        writer,
     },
     utils::{disk::disk_space, trace::detail_span},
 };
@@ -925,12 +926,7 @@ async fn put_content_addressed(
     kind: &str,
     bytes: Vec<u8>,
 ) -> Result<RoutingRef, TermIndexError> {
-    Ok(crate::supertable::writer::put_content_addressed(
-        storage,
-        |hash| object_uri(kind, hash),
-        bytes.into(),
-    )
-    .await?)
+    Ok(writer::put_content_addressed(storage, |hash| object_uri(kind, hash), bytes.into()).await?)
 }
 
 /// Persist the root; idempotent by content hash. Call after every slice it
@@ -944,7 +940,7 @@ pub(crate) async fn write_root(
     storage: &dyn StorageProvider,
     root: &Root,
 ) -> Result<RoutingRef, TermIndexError> {
-    RootToWrite::new(root).write(storage, None).await
+    RootToWrite::new(root).write(storage).await
 }
 
 /// A root encoded but not yet written, with the reference it is written
@@ -974,24 +970,22 @@ impl RootToWrite {
         &self.reference
     }
 
-    /// Write the root; idempotent by content hash. Once written it is also
-    /// kept in `disk_cache`, when one is attached: the next commit, and
-    /// the queries that read this root, find it there instead of fetching
-    /// back what this process just wrote.
+    /// Write the root; idempotent by content hash.
     pub(crate) async fn write(
-        self,
+        &self,
         storage: &dyn StorageProvider,
-        disk_cache: Option<&Arc<MetadataDiskCache>>,
     ) -> Result<RoutingRef, TermIndexError> {
-        let Self { reference, bytes } = self;
-        let uri = reference.uri.clone();
-        let written =
-            crate::supertable::writer::put_content_addressed(storage, |_| uri, bytes.clone())
-                .await?;
-        if let Some(cache) = disk_cache {
-            cache.put(reference.content_hash, bytes).await;
-        }
-        Ok(written)
+        Ok(writer::put_content_at(storage, self.reference.clone(), self.bytes.clone()).await?)
+    }
+
+    /// Keep the root in `disk_cache` once a manifest naming it is published:
+    /// the next commit, and the queries that read this root, find it there
+    /// instead of fetching back what this process just wrote. Not before, so
+    /// a commit that loses its swap does not cache a root nothing reads.
+    pub(crate) async fn keep_in(self, disk_cache: &Arc<MetadataDiskCache>) {
+        disk_cache
+            .put(self.reference.content_hash, self.bytes)
+            .await;
     }
 }
 
@@ -1318,7 +1312,7 @@ pub(crate) async fn append_delta(
 ) -> Result<RoutingRef, TermIndexError> {
     prepare_delta(storage, prior, contributions, policy, pool)
         .await?
-        .write(storage.as_ref(), None)
+        .write(storage.as_ref())
         .await
 }
 
@@ -1459,7 +1453,7 @@ pub(crate) async fn append_reserved_run(
 ) -> Result<RoutingRef, TermIndexError> {
     prepare_reserved_run(storage, prior, contributions, policy, run, pool)
         .await?
-        .write(storage.as_ref(), None)
+        .write(storage.as_ref())
         .await
 }
 

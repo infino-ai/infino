@@ -27,8 +27,8 @@ use object_store::{
 };
 
 use super::{
-    ObjectMeta, StorageError, StorageOptions, StorageProvider, child_prefix_names, counting,
-    hedged_multipart::HedgedUpload, io_counters, logical_list_key, options::apply, retry,
+    ContentPut, ObjectMeta, StorageError, StorageOptions, StorageProvider, child_prefix_names,
+    counting, hedged_multipart::HedgedUpload, io_counters, logical_list_key, options::apply, retry,
 };
 use crate::{runtime_metrics::io::UsageMeter, utils::trace::record};
 
@@ -453,34 +453,12 @@ impl StorageProvider for GcsStorageProvider {
         out
     }
 
-    async fn put_content(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
+    async fn put_content(&self, uri: &str, bytes: Bytes) -> Result<ContentPut, StorageError> {
         let path = self.path(uri)?;
-        let n = bytes.len() as u64;
-        let created = retry::create_content(
-            || {
-                let bytes = bytes.clone();
-                async {
-                    self.store
-                        .put_opts(&path, PutPayload::from_bytes(bytes), PutMode::Create.into())
-                        .await
-                        .map(drop)
-                        .map_err(|e| translate(uri, e))
-                }
-            },
-            || async {
-                self.store
-                    .get_opts(&path, retry::head_options())
-                    .await
-                    .map_err(|e| translate(uri, e))?;
-                self.meter.record_head();
-                Ok(())
-            },
-        )
-        .await?;
-        if created {
-            self.meter.record_put(n);
-        }
-        Ok(())
+        retry::put_content(&*self.store, &path, bytes, &self.meter, |e| {
+            translate(uri, e)
+        })
+        .await
     }
 
     async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {

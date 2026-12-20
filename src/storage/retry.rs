@@ -19,14 +19,15 @@ use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream::BoxStream};
 use object_store::{
     Attribute, Attributes, BackoffConfig, Error as ObjError, GetOptions, GetResult,
-    ObjectMeta as StoreMeta, PutMode, PutOptions, RetryConfig,
+    ObjectMeta as StoreMeta, ObjectStore, PutMode, PutOptions, PutPayload, RetryConfig,
+    path::Path as ObjPath,
 };
 use tokio::{sync::Semaphore, time};
 use tracing::warn;
 use uuid::Uuid;
 
 use super::StorageError;
-use crate::{runtime_metrics::io::UsageMeter, utils::trace::record};
+use crate::{runtime_metrics::io::UsageMeter, storage::ContentPut, utils::trace::record};
 
 /// The user-metadata key a create-only PUT stamps with its [`CreateId`]
 /// (`x-amz-meta-`, `x-goog-meta-` or `x-ms-meta-` on the wire). Lowercase
@@ -398,8 +399,8 @@ where
 }
 
 /// Run a create-only PUT of content-addressed bytes through the app-level
-/// transient budget: `true` when this call created the object, `false`
-/// when one was already there.
+/// transient budget: [`ContentPut::Created`] when this call's PUT stored
+/// the object, [`ContentPut::Held`] when the store refused it as held.
 ///
 /// The key is derived from the bytes, so an object already under it holds
 /// the same bytes whoever wrote it. A `PreconditionFailed` is therefore
@@ -408,14 +409,16 @@ where
 /// for the same reason. A transient failure is still settled by a bounded
 /// HEAD before it is re-issued, for the store that refuses a create against
 /// a held key by closing the connection: there the key being held is the
-/// answer.
+/// answer, as [`ContentPut::Held`]. That also covers this call's own PUT
+/// landing with its answer lost: without a create id the two look the same,
+/// so such a PUT goes unmetered rather than every refused one metered.
 ///
 /// `create` performs one create-only PUT, `exists` one HEAD answering
 /// whether the key is held. Both are already translated to `StorageError`.
-pub(crate) async fn create_content<C, CFut, H, HFut>(
+async fn create_content<C, CFut, H, HFut>(
     mut create: C,
     mut exists: H,
-) -> Result<bool, StorageError>
+) -> Result<ContentPut, StorageError>
 where
     C: FnMut() -> CFut,
     CFut: Future<Output = Result<(), StorageError>>,
@@ -424,17 +427,55 @@ where
 {
     let create_once = || {
         let creating = create();
-        async move { creating.await.map(|()| true) }
+        async move { creating.await.map(|()| ContentPut::Created) }
     };
     let settled = retry_create(create_once, &mut exists, |answer| match answer {
-        Ok(()) => Ok(CreateStep::Done(false)),
+        Ok(()) => Ok(CreateStep::Done(ContentPut::Held)),
         Err(_) => Ok(CreateStep::Retry),
     })
     .await?;
     match settled {
-        CreateOutcome::Done(created) => Ok(created),
-        CreateOutcome::Precondition(_) => Ok(false),
+        CreateOutcome::Done(put) => Ok(put),
+        CreateOutcome::Precondition(_) => Ok(ContentPut::Held),
     }
+}
+
+/// [`create_content`] on `store` with a create-only PUT and a HEAD, metered
+/// on `meter`: the content-addressed write every object-store provider
+/// shares. `translate` maps the store's errors as the provider does.
+pub(crate) async fn put_content(
+    store: &dyn ObjectStore,
+    path: &ObjPath,
+    bytes: Bytes,
+    meter: &UsageMeter,
+    translate: impl Fn(ObjError) -> StorageError,
+) -> Result<ContentPut, StorageError> {
+    let n = bytes.len() as u64;
+    let put = create_content(
+        || {
+            let bytes = bytes.clone();
+            async {
+                store
+                    .put_opts(path, PutPayload::from_bytes(bytes), PutMode::Create.into())
+                    .await
+                    .map(drop)
+                    .map_err(&translate)
+            }
+        },
+        || async {
+            store
+                .get_opts(path, head_options())
+                .await
+                .map_err(&translate)?;
+            meter.record_head();
+            Ok(())
+        },
+    )
+    .await?;
+    if put == ContentPut::Created {
+        meter.record_put(n);
+    }
+    Ok(put)
 }
 
 /// Run a DELETE through the app-level transient budget.
@@ -3163,7 +3204,7 @@ mod tests {
         drops_on_held_key: bool,
         puts: &Cell<u32>,
         heads: &Cell<u32>,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<ContentPut, StorageError> {
         create_content(
             || {
                 puts.set(puts.get() + 1);
@@ -3192,13 +3233,34 @@ mod tests {
         let path = ObjPath::from(CREATE_URI);
         let (puts, heads) = (Cell::new(0), Cell::new(0));
         let created = create_content_at(&store, &path, false, &puts, &heads).await;
-        assert!(created.expect("free key"), "a free key is created");
+        assert_eq!(created.expect("free key"), ContentPut::Created);
         let again = create_content_at(&store, &path, false, &puts, &heads).await;
-        assert!(
-            !again.expect("held key"),
+        assert_eq!(
+            again.expect("held key"),
+            ContentPut::Held,
             "a held key is success, not a create"
         );
         assert_eq!((puts.get(), heads.get()), (2, 0), "one PUT each, no HEAD");
+    }
+
+    /// The providers' shared write meters a PUT only when it created the
+    /// object, and spends no HEAD on a held key.
+    #[tokio::test]
+    async fn a_provider_content_put_meters_only_a_create() {
+        let store = InMemory::new();
+        let path = ObjPath::from(CREATE_URI);
+        let meter = UsageMeter::new();
+        let bytes = Bytes::from_static(BYTES);
+        let first = put_content(&store, &path, bytes.clone(), &meter, translate).await;
+        assert_eq!(first.expect("free key"), ContentPut::Created);
+        let again = put_content(&store, &path, bytes, &meter, translate).await;
+        assert_eq!(again.expect("held key"), ContentPut::Held);
+        let usage = meter.snapshot();
+        assert_eq!(
+            (usage.put_count, usage.put_bytes, usage.head_count),
+            (1, BYTES.len() as u64, 0),
+            "one metered PUT, for the create"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -3211,7 +3273,11 @@ mod tests {
             .expect("seed");
         let (puts, heads) = (Cell::new(0), Cell::new(0));
         let created = create_content_at(&store, &path, true, &puts, &heads).await;
-        assert!(!created.expect("held key"), "the held key answers");
+        assert_eq!(
+            created.expect("held key"),
+            ContentPut::Held,
+            "the held key answers"
+        );
         assert_eq!(
             (puts.get(), heads.get()),
             (1, 1),
@@ -3236,7 +3302,10 @@ mod tests {
             },
         )
         .await;
-        assert!(created.expect("created on the second issue"));
+        assert_eq!(
+            created.expect("created on the second issue"),
+            ContentPut::Created
+        );
         assert_eq!((puts.get(), heads.get()), (2, 1), "one re-issue, one HEAD");
     }
 }

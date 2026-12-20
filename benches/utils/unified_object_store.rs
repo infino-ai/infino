@@ -719,7 +719,7 @@ pub(crate) mod diag {
 
     use async_trait::async_trait;
     use infino::{
-        storage::{ObjectMeta, StorageError},
+        storage::{ContentPut, ObjectMeta, StorageError},
         supertable::manifest::SubsectionOffsets,
     };
 
@@ -874,6 +874,12 @@ pub(crate) mod diag {
             bytes: Bytes,
         ) -> Result<Option<String>, StorageError> {
             self.inner.put_atomic(uri, bytes).await
+        }
+
+        // Forwarded so the bench sees the provider's own write: the trait's
+        // default goes through `put_atomic`, which spends a HEAD on a held key.
+        async fn put_content(&self, uri: &str, bytes: Bytes) -> Result<ContentPut, StorageError> {
+            self.inner.put_content(uri, bytes).await
         }
 
         async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
