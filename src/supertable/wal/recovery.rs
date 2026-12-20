@@ -106,6 +106,10 @@ pub struct RecoveryReport {
     /// Update WALs whose rows never landed, dropped because the table
     /// already records their token from another attempt of the update.
     pub n_superseded_dropped: usize,
+    /// Update WALs whose replacement rows were never stored beside their
+    /// state doc: the writer stopped while writing both, before it published
+    /// or retired anything, so they are dropped without being replayed.
+    pub n_payload_missing_dropped: usize,
     /// WALs this engine cannot read, written by a newer engine at a WAL
     /// schema it does not know. Left untouched for an engine that knows it.
     pub n_unreadable: usize,
@@ -293,6 +297,7 @@ enum OneWalOutcome {
     },
     FencedOffDropped,
     SupersededDropped,
+    PayloadMissingDropped,
 }
 
 impl OneWalOutcome {
@@ -322,6 +327,9 @@ impl OneWalOutcome {
             }
             OneWalOutcome::SupersededDropped => {
                 report.n_superseded_dropped += 1;
+            }
+            OneWalOutcome::PayloadMissingDropped => {
+                report.n_payload_missing_dropped += 1;
             }
         }
     }
@@ -536,6 +544,25 @@ async fn drive_to_complete(
                 }
                 Ok(None) => {}
                 Err(_) => return Err(SweepStep::CasLost),
+            }
+            // The writer stores the replacement rows and the state doc side
+            // by side, and lands bits or publishes only once both are down. A
+            // doc whose rows are missing is one whose writer stopped in
+            // between: nothing of it is in the table, so it is dropped before
+            // any bit lands for it.
+            match wal_store.has_arrow(doc.wal_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return pipeline::drop_unpublished_wal(wal_store, doc.wal_id)
+                        .await
+                        .map(|()| OneWalOutcome::PayloadMissingDropped)
+                        .map_err(|_| SweepStep::CasLost);
+                }
+                Err(e) => {
+                    let wal_id = doc.wal_id.0;
+                    warn!(wal_id, error = %e, "recovery could not tell whether an update's replacement rows are stored");
+                    return Err(SweepStep::CasLost);
+                }
             }
             // As the writer drives it: the old rows' bits land (those a crash
             // left unlanded), then the replacement publishes with their stamps.

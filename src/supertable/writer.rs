@@ -2891,15 +2891,23 @@ impl SupertableWriter {
         let ipc_bytes = entry.ipc_bytes.clone();
         let owner = self.inner.handle_id;
         let drive_op_stats = self.op_stats.clone();
+        let ahead = pipeline::resolve_ahead(&supertable, &wal_doc);
         let drive = async move {
-            wal_store
-                .put_arrow(wal_id, ipc_bytes.clone())
-                .await
-                .map_err(MutationError::WalStore)?;
-            let etag = wal_store
-                .create(&wal_doc)
-                .await
-                .map_err(MutationError::WalStore)?;
+            // The replacement rows and the state doc are written side by
+            // side: nothing lands or publishes until both are down, and
+            // recovery drops a doc whose rows are missing.
+            let (stored, created) = tokio::join!(
+                wal_store.put_arrow(wal_id, ipc_bytes.clone()),
+                wal_store.create(&wal_doc)
+            );
+            let etag = match (stored, created) {
+                (Ok(()), Ok(etag)) => etag,
+                (Err(cause), Ok(_)) => {
+                    let _ = pipeline::drop_unpublished_wal(&wal_store, wal_id).await;
+                    return Err(MutationError::WalStore(cause));
+                }
+                (_, Err(cause)) => return Err(MutationError::WalStore(cause)),
+            };
             // The old rows' tombstone bits land first, unstamped; the append
             // then publishes the replacement and the stamps in one commit, so
             // no read sees a row and its replacement together. An update
@@ -2950,11 +2958,12 @@ impl SupertableWriter {
                     return Err(cause.into());
                 }
             };
-            let tombstone = pipeline::run_tombstone_phase(
+            let tombstone = pipeline::run_tombstone_phase_ahead(
                 &supertable,
                 &wal_store,
                 &doc_after_append,
                 &etag_after_append,
+                ahead,
             )
             .await;
             let (outcome, _post, _post_etag) = match tombstone {
@@ -2976,13 +2985,7 @@ impl SupertableWriter {
                 release_mutation_lease(&wal_store, wal_id, owner).await;
                 supertable.inner().unfinished_wals.note(wal_id);
             } else {
-                // Best-effort cleanup of the WAL artifacts, one DELETE each,
-                // side by side: the WAL GC reaps whatever is left, so neither
-                // waits on the other.
-                let _ = tokio::join!(
-                    wal_store.delete_arrow_once(wal_id),
-                    wal_store.delete_state_once(wal_id)
-                );
+                remove_finished_wal(&supertable, wal_store, wal_id, WalPayload::Held);
             }
             Ok::<_, MutationError>(Some((n_t, n_nf)))
         };
@@ -3212,8 +3215,7 @@ impl SupertableWriter {
                 release_mutation_lease(&wal_store, wal_id, owner).await;
                 supertable.inner().unfinished_wals.note(wal_id);
             } else {
-                // Best-effort cleanup, as the update's.
-                let _ = wal_store.delete_state_once(wal_id).await;
+                remove_finished_wal(&supertable, wal_store, wal_id, WalPayload::None);
             }
             Ok::<_, MutationError>((n_t, n_nf))
         };
@@ -16843,6 +16845,37 @@ pub(in crate::supertable) async fn stamp_slow_vector_state(
     .await
 }
 
+/// Whether a finished mutation's WAL has a payload object beside its state
+/// document: an update's replacement rows do, a delete has none.
+#[derive(Clone, Copy)]
+enum WalPayload {
+    Held,
+    None,
+}
+
+/// Remove the WAL objects of mutation `wal_id`, which is `Complete`, after
+/// its caller has the answer rather than before: one DELETE each, side by
+/// side, on the table's I/O runtime. A `Complete` WAL is read as finished by
+/// every path that reads one, and the WAL GC reaps whatever this leaves, so
+/// nothing waits on it.
+fn remove_finished_wal(
+    supertable: &Supertable,
+    wal_store: WalStore,
+    wal_id: WalId,
+    payload: WalPayload,
+) {
+    let removal = supertable.inner().unfinished_wals.removal();
+    supertable.query_runtime().spawn(async move {
+        let _removal = removal;
+        let arrow = async {
+            if let WalPayload::Held = payload {
+                let _ = wal_store.delete_arrow_once(wal_id).await;
+            }
+        };
+        let _ = tokio::join!(arrow, wal_store.delete_state_once(wal_id));
+    });
+}
+
 /// Best-effort lease hand-back after a mutation drive failed part-way.
 ///
 /// The WAL itself stays on storage: its per-target progress is the recovery
@@ -18194,12 +18227,12 @@ pub(crate) async fn try_commit_attempt(
         .flat_map(|ep| ep.objects())
         .chain(stored_rollups)
         .collect();
-    // The new root goes up beside the list that names it: its slices are
-    // written, and the pointer swap that publishes both waits for both.
+    // The new root goes up beside the list that names it, with its new
+    // layer's slices, and the pointer swap that publishes them waits for all.
     let root_write = async {
         match &root_to_write {
             Some(root) => root
-                .write(storage.as_ref())
+                .write(&storage)
                 .await
                 .map(drop)
                 .map_err(term_index_commit_error),
@@ -18240,13 +18273,15 @@ pub(crate) async fn try_commit_attempt(
             .await
     };
     match ticket {
-        // The root is this publish's own upload, absent by design until it
-        // runs: the slices it names are checked from these bytes, not storage.
+        // The root and its new layer's objects are this publish's own
+        // uploads, absent by design until it runs: the objects the root names
+        // are read from its bytes here, not storage, and its new slices and
+        // tier objects are not checked.
         Some((ticket, committed)) => {
             let written: Vec<(String, Bytes)> = encoded_parts
                 .iter()
                 .cloned()
-                .chain(root_to_write.as_ref().map(RootToWrite::object))
+                .chain(root_to_write.iter().flat_map(RootToWrite::uploads))
                 .collect();
             ticket
                 .publish(storage.as_ref(), committed, &new_manifest, &written, write)
@@ -29803,9 +29838,10 @@ supertable:
     /// A completed update or delete removes its WAL documents with the
     /// one-shot delete, never the one that re-issues a transient failure:
     /// the cleanup is best-effort and the WAL GC reaps what it leaves, so
-    /// the mutation must not wait through re-issue backoff for it. The
-    /// re-issuing delete is faulted on the WAL prefix, so a cleanup routed
-    /// through it both fires the fault and leaves the documents behind.
+    /// nothing must wait through re-issue backoff for it. The re-issuing
+    /// delete is faulted on the WAL prefix, so a cleanup routed through it
+    /// both fires the fault and leaves the documents behind. The cleanup
+    /// runs after the mutation returns, so the test waits for it first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_completed_mutation_cleans_up_its_wal_without_reissue() {
         let directory = TempDir::new().expect("tempdir");
@@ -29831,6 +29867,7 @@ supertable:
         let deleted = table.delete(col("title").eq(lit("beta"))).expect("delete");
         assert_eq!(deleted.n_tombstoned(), 1);
 
+        table.inner().unfinished_wals.removals_done().await;
         assert_eq!(
             faults.fired(),
             0,

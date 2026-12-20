@@ -10,11 +10,14 @@
 //! handle opens — which a long-lived handle never does again. So the handle
 //! that left the WAL finishes it itself: at the start of its next commit,
 //! and from a bounded background retry started when the WAL is left.
+//!
+//! It also counts the finished WALs whose objects are being removed after
+//! their mutation returned, so a test can wait for those removals.
 
 use std::{
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -47,6 +50,17 @@ const RETRY_ROUNDS: u32 = 6;
 pub(crate) struct UnfinishedWals {
     wal_ids: Mutex<Vec<WalId>>,
     retrying: AtomicBool,
+    /// Finished WALs whose objects a task is removing.
+    removing: Arc<AtomicUsize>,
+}
+
+/// One removal counted in [`UnfinishedWals`]; dropping it ends the count.
+pub(crate) struct Removal(Arc<AtomicUsize>);
+
+impl Drop for Removal {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl UnfinishedWals {
@@ -60,6 +74,20 @@ impl UnfinishedWals {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.lock().is_empty()
+    }
+
+    /// Count a finished WAL's removal until the returned guard drops.
+    pub(crate) fn removal(&self) -> Removal {
+        self.removing.fetch_add(1, Ordering::SeqCst);
+        Removal(Arc::clone(&self.removing))
+    }
+
+    /// Wait until no finished WAL's removal is under way, for tests.
+    #[cfg(test)]
+    pub(crate) async fn removals_done(&self) {
+        while self.removing.load(Ordering::SeqCst) > 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// The WALs still unfinished, for tests.

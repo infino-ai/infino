@@ -506,6 +506,16 @@ impl WalStore {
         }
     }
 
+    /// Whether the IPC payload sidecar of `wal_id` is stored: one HEAD.
+    pub async fn has_arrow(&self, wal_id: WalId) -> Result<bool, WalStoreError> {
+        let path = Self::arrow_path(wal_id);
+        match self.storage.head(&path).await {
+            Ok(_) => Ok(true),
+            Err(StorageError::NotFound { .. }) => Ok(false),
+            Err(source) => Err(WalStoreError::Storage { path, source }),
+        }
+    }
+
     /// Fetch the IPC payload sidecar. If `expected_blake3_hex`
     /// is `Some`, the fetched bytes' blake3 is checked against
     /// it and a mismatch surfaces as
