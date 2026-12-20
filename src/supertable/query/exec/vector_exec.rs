@@ -1380,7 +1380,8 @@ mod tests {
     fn vector_search_where_two_likes_reads_the_dictionary_once_when_it_is_kept() {
         // A vector search filtered by two `LIKE`s, on a table read lazily from its store.
         //  - with room, the dictionary is read once for both expansions, the estimate and the match;
-        //  - with no room or no limit, it is read at each of those steps;
+        //  - with no room or no limit, the expansions and the estimate read only the blocks their
+        //    terms fall in, and the dictionary is read whole only for the match's steps;
         //  - the rows are the same.
         // This test pins the filtered vector search reading the dictionary once.
         let dim = 16;
@@ -1399,7 +1400,7 @@ mod tests {
         assert_eq!(kept_rows, unlimited_rows, "the same rows with no limit");
         assert_eq!(
             (kept, plain, unlimited),
-            (1, 4, 4),
+            (1, 2, 2),
             "dictionary reads: kept, no room, no limit"
         );
     }

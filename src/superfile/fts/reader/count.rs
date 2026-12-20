@@ -1074,12 +1074,10 @@ impl FtsReader {
             return Ok((Vec::new(), MatchWork::default()));
         }
         let mut work = MatchWork::default();
-        let held = dict.held_by(self.identity());
-        let entries = if held.is_some() || self.dict_is_local() {
-            let dict_bytes = match held {
-                Some(bytes) => bytes,
-                None => self.dict_bytes_async().await?,
-            };
+        let entries = if dict.held_by(self.identity()).is_some() || self.dict_is_local() {
+            // The dictionary read counts once, when this call made it.
+            let (dict_bytes, fetched) = self.query_dict(dict).await?;
+            work.planned_ranges += u64::from(fetched);
             let dict = Self::open_dict(&dict_bytes)?;
             keys.iter().map(|key| dict.lookup(key)).collect()
         } else {

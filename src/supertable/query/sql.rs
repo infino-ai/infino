@@ -2008,8 +2008,8 @@ mod tests {
     fn a_metered_scan_estimates_from_the_term_index() {
         // `title LIKE 'shared %'` on 3 superfiles, every row matches.
         //  - every superfile is scanned, so no postings are read.
-        //  - the only reads that differ are the estimate's: 2 per superfile
-        //    without the index, 0 with it.
+        //  - the only reads that differ are the estimate's: the dictionary and
+        //    the term's header, 2 per superfile, without the index, 0 with it.
         // This test pins that the SQL scan passes the term index to the
         // estimate.
         let plain = broad_scan_planned_reads(false);
