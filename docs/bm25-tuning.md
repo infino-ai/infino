@@ -441,18 +441,18 @@ column:
 
 - **Every node is indexed under its path.** For each node of a document
   (each key's value and each array element, at any depth) the index holds
-  that the path exists, the value a string, number, boolean or null holds
-  there, and the `standard` words of a string. A path is its keys one by
-  one, so a key that itself holds a dot (`service.name`) is one key, as the
-  JSON functions read it. Array elements are indexed under one step for
-  any position.
+  that the path exists, and for a string the value it holds there. A
+  number, boolean or null is found by its path, and the JSON function reads
+  its value. A path is its keys one by one, so a key that itself holds a
+  dot (`service.name`) is one key, as the JSON functions read it. Array
+  elements are indexed under one step for any position.
 - **The JSON functions read the index.** `json_contains(col, 'a', 'b')`,
   `json_get_str(col, 'a', 'b') = 'v'` and `IN (...)`,
   `json_get_str(col, 'a', 'b') LIKE 'prefix%'`, and
   `text_match(json_get_str(col, 'a', 'b'), 'words')` take the rows the
-  index names, skip superfiles whose term blooms rule the term out, and
-  are still checked on those rows, so they return exactly the rows they
-  return without the index. Each path argument must be a string or a
+  index names (a word search, the rows holding the path and the words),
+  skip superfiles the index rules out, and are still checked on those
+  rows, so they return exactly the rows they return without the index. Each path argument must be a string or a
   non-negative integer literal. Other shapes (`NOT`, `ILIKE`, a pattern
   with a wildcard other than one trailing `%`, the typed `json_get_*`
   comparisons) read every row, as before.

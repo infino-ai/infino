@@ -38,8 +38,8 @@ use crate::{
     superfile::fts::{
         analysis::Analyzer,
         json_path::{
-            JSON_PATH_TOKENIZER, PathStep, PrefixLookup, UNINDEXED_TERM, encode_path, exists_term,
-            string_prefix, string_term, word_term,
+            JSON_PATH_TOKENIZER, PathStep, PrefixLookup, UNINDEXED_TERM, encode_path, escaped_term,
+            exists_term, string_prefix, string_term,
         },
         tokenize::Tokenizer,
     },
@@ -231,47 +231,62 @@ fn like_leaf(like: &Like, cols: &JsonColumns<'_, '_>) -> Option<CandidatePlan> {
     ]))
 }
 
-/// `text_match(json_get_str(col, k...), 'query' [, mode])`: the query's
-/// words, each in a string at the path. A phrase is looked up by its words;
-/// a query with a fuzzy word is not lowered.
+/// `text_match(json_get_str(col, k...), 'query' [, mode])`: a node at the
+/// path, and the query's words among the document's bare words, or a
+/// string at the path whose words the bare words may not hold (one written
+/// with an escape; see the `json_path` module docs). A phrase is looked up
+/// by its words; a query with a fuzzy word is not lowered.
 fn text_match_leaf(expr: &Expr, cols: &JsonColumns<'_, '_>) -> Option<CandidatePlan> {
     let (subject, query, mode, analyzer) = text_match_parts(expr)?;
-    // The words are indexed as `standard` splits them, the analyzer the
+    // The bare words are split as `standard` splits them, the analyzer the
     // call splits by on any subject but a bound column.
     if analyzer != Analyzer::Standard || !query.fuzzies.is_empty() {
         return None;
     }
     let call = cols.call(subject, JSON_GET_STR_UDF)?;
-    let word = |w: &String| word_term(&call.path, w);
     let atoms: Vec<Vec<String>> = query
         .words
         .iter()
-        .map(|w| vec![word(w)])
-        .chain(
-            query
-                .phrases
-                .iter()
-                .map(|phrase| phrase.terms.iter().map(word).collect()),
-        )
+        .map(|word| vec![word.clone()])
+        .chain(query.phrases.iter().map(|phrase| phrase.terms.clone()))
         .collect();
     if atoms.is_empty() {
         return None;
     }
-    let all_of = |terms: Vec<String>| {
-        CandidatePlan::And(
-            terms
-                .into_iter()
-                .map(|term| cols.holding(call.column, term))
-                .collect(),
-        )
+    let field = (cols.field_id)(call.column);
+    let all_of = |tokens: Vec<String>| CandidatePlan::TermsAll {
+        column: call.column.to_owned(),
+        field,
+        tokens,
     };
-    Some(match mode {
-        TextMatchMode::All => all_of(atoms.into_iter().flatten().collect()),
+    // Each way to match: the words of one atom (all the atoms, under
+    // `and`), each beside the path's presence, so the lookup stays an `OR`
+    // of conjunctions, which superfile pruning reads.
+    let words = match mode {
+        TextMatchMode::All => vec![all_of(atoms.into_iter().flatten().collect())],
         TextMatchMode::Any if atoms.iter().all(|atom| atom.len() == 1) => {
-            cols.any_of(call.column, atoms.into_iter().flatten().collect())
+            let mut terms: Vec<String> = atoms.into_iter().flatten().collect();
+            terms.sort_unstable();
+            terms.dedup();
+            vec![CandidatePlan::TermsAny {
+                column: call.column.to_owned(),
+                field,
+                terms,
+            }]
         }
-        TextMatchMode::Any => CandidatePlan::Or(atoms.into_iter().map(all_of).collect()),
-    })
+        TextMatchMode::Any => atoms.into_iter().map(all_of).collect(),
+    };
+    let present = cols.holding(call.column, exists_term(&call.path));
+    // A string written with an escape is at the path, so its term needs
+    // no presence beside it.
+    let escaped = cols.holding(call.column, escaped_term(&call.path));
+    Some(CandidatePlan::Or(
+        words
+            .into_iter()
+            .map(|words| CandidatePlan::And(vec![present.clone(), words]))
+            .chain([escaped])
+            .collect(),
+    ))
 }
 
 /// The manifest prune leaves of every JSON lookup among the conjuncts of
@@ -423,17 +438,37 @@ mod tests {
     }
 
     #[test]
-    fn a_word_search_looks_up_each_word_under_the_path() {
+    fn a_word_search_is_the_path_and_the_bare_words() {
         let path = name_path();
-        let alice = word_term(&path, "alice");
-        let smith = word_term(&path, "smith");
+        let on_path = |words: Vec<CandidatePlan>| {
+            CandidatePlan::Or(
+                words
+                    .into_iter()
+                    .map(|words| CandidatePlan::And(vec![any(&[exists_term(&path)]), words]))
+                    .chain([any(&[escaped_term(&path)])])
+                    .collect(),
+            )
+        };
+        let words = |tokens: &[&str]| CandidatePlan::TermsAll {
+            column: DOC.to_owned(),
+            field: None,
+            tokens: tokens.iter().map(|t| (*t).to_owned()).collect(),
+        };
         assert_eq!(
-            lower(&text_match(name_of(DOC), "alice smith", "or")),
-            Some(any(&[alice.clone(), smith.clone()]))
+            lower(&text_match(name_of(DOC), "smith alice", "or")),
+            Some(on_path(vec![CandidatePlan::TermsAny {
+                column: DOC.to_owned(),
+                field: None,
+                terms: vec!["alice".to_owned(), "smith".to_owned()],
+            }]))
         );
         assert_eq!(
             lower(&text_match(name_of(DOC), "Alice smith", "and")),
-            Some(CandidatePlan::And(vec![any(&[alice]), any(&[smith])]))
+            Some(on_path(vec![words(&["alice", "smith"])]))
+        );
+        assert_eq!(
+            lower(&text_match(name_of(DOC), r#"lee "alice smith""#, "or")),
+            Some(on_path(vec![words(&["lee"]), words(&["alice", "smith"])]))
         );
     }
 
@@ -472,5 +507,18 @@ mod tests {
         let leaves = json_prune_leaves(&[presence.and(col("n").gt(lit(1_i64)))], &fts, &resolve);
         assert!(!leaves.is_empty());
         assert!(json_prune_leaves(&[col("n").gt(lit(1_i64))], &fts, &resolve).is_empty());
+        // A word search, in either mode and with a phrase, keeps a gate:
+        // its lookup is an `OR` of conjunctions, never an `AND` over an `OR`.
+        for (query, mode) in [
+            ("alice", "or"),
+            ("alice smith", "and"),
+            (r#"lee "a b""#, "or"),
+        ] {
+            let search = text_match(name_of(DOC), query, mode);
+            assert!(
+                !json_prune_leaves(slice::from_ref(&search), &fts, &resolve).is_empty(),
+                "{query} {mode}"
+            );
+        }
     }
 }

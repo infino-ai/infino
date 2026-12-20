@@ -626,6 +626,13 @@ impl QueryDict {
         self.keeping.is_some()
     }
 
+    /// The dictionary kept for the reader whose identity is `reader`, if
+    /// that reader's is the one kept.
+    pub(super) fn held_by(&self, reader: usize) -> Option<Bytes> {
+        self.kept()
+            .and_then(|(bytes, kept_by)| (kept_by == reader).then_some(bytes))
+    }
+
     /// The kept dictionary and the reader that kept it, if one is kept.
     fn kept(&self) -> Option<(Bytes, usize)> {
         let (kept, _) = self.keeping.as_ref()?;
@@ -2029,13 +2036,7 @@ impl FtsReader {
                 return Ok((bytes, false));
             }
         }
-        let downloads = dict.keeps()
-            && match &self.source {
-                Source::InMemory(_) => false,
-                Source::Lazy(source) => {
-                    !source.is_local(self.dict_range.start as u64, self.dict_range.len() as u64)
-                }
-            };
+        let downloads = dict.keeps() && !self.dict_is_local();
         let bytes = self.dict_bytes_async().await?;
         self.debug_assert_own_dict(&bytes);
         if downloads {
@@ -2044,9 +2045,20 @@ impl FtsReader {
         Ok((bytes, true))
     }
 
+    /// Whether the whole term dictionary can be read without a download:
+    /// in memory, mapped, or held by a cache.
+    pub(super) fn dict_is_local(&self) -> bool {
+        match &self.source {
+            Source::InMemory(_) => true,
+            Source::Lazy(source) => {
+                source.is_local(self.dict_range.start as u64, self.dict_range.len() as u64)
+            }
+        }
+    }
+
     /// The same for every clone of this reader and different for any other: what a kept
     /// dictionary is checked against, so a `QueryDict` is never shared across files.
-    fn identity(&self) -> usize {
+    pub(super) fn identity(&self) -> usize {
         Arc::as_ptr(&self.block_tables).addr()
     }
 
@@ -4455,7 +4467,7 @@ mod tests {
             fts::{
                 bm25,
                 builder::FtsBuilder,
-                reader::{BoolMode, ContainsRows},
+                reader::{BoolMode, ContainsRows, TermPattern},
                 tokenize::{STANDARD_TOKENIZER, StandardTokenizer},
             },
             id_space::SetSpace,
@@ -6120,6 +6132,134 @@ mod tests {
             .await
             .expect("open_lazy");
         (r, recording)
+    }
+
+    /// Distinct words in the many-block dictionary: enough for many
+    /// dictionary blocks.
+    const MANY_BLOCK_WORDS: usize = 4_000;
+    /// Every how many words one is also in a second document, so the
+    /// dictionary holds long-form terms beside the single-document ones.
+    const SHARED_EVERY: usize = 7;
+    /// A cap on a prefix expansion no test prefix reaches.
+    const EXPANSION_CAP: usize = 10_000;
+
+    /// A blob whose dictionary spans many blocks: word `w{i:05}` in
+    /// document `i`, and every [`SHARED_EVERY`]th also in document `i + 1`.
+    fn many_block_blob() -> (Bytes, String) {
+        let mut b = FtsBuilder::new();
+        b.register_column("body".into(), false).expect("register");
+        for doc in 0..MANY_BLOCK_WORDS {
+            let mut text = format!("w{doc:05}");
+            if doc > 0 && (doc - 1) % SHARED_EVERY == 0 {
+                text.push_str(&format!(" w{:05}", doc - 1));
+            }
+            b.add_doc(0, doc as u32, &text).expect("add doc");
+        }
+        let bytes = b.finish().expect("finish");
+        let json = r#"[{"name":"body","tokenizer":"standard","k1":1.2,"b":0.75}]"#;
+        (Bytes::from(bytes), json.to_string())
+    }
+
+    /// The blob of [`many_block_blob`] opened in memory, and lazily over a
+    /// source that only downloads, with the source.
+    async fn many_block_readers() -> (FtsReader, FtsReader, Arc<DownloadSource>) {
+        let (blob, json) = many_block_blob();
+        let local = FtsReader::open(blob.clone(), &json).expect("open");
+        let recording = Arc::new(DownloadSource(RecordingSource {
+            inner: BytesLazyByteSource::new(blob),
+            ranges: Mutex::new(Vec::new()),
+        }));
+        let src: Arc<dyn LazyByteSource> = recording.clone();
+        let remote = FtsReader::open_lazy(src, &json, OpenOptions::for_object_store())
+            .await
+            .expect("open_lazy");
+        // The dictionary has an index apart from its blocks, so the block
+        // reads below are the ones taken.
+        assert!(remote.dict_keys_at < remote.dict_range.end);
+        assert!(!remote.dict_is_local());
+        (local, remote, recording)
+    }
+
+    /// Bytes `source` served since its `since`th read.
+    fn served_since(source: &DownloadSource, since: usize) -> u64 {
+        source.0.ranges.lock().expect("ranges")[since..]
+            .iter()
+            .map(|&(_, len)| len)
+            .sum()
+    }
+
+    /// An estimate's document frequencies on a dictionary that would be
+    /// downloaded come from the blocks the terms fall in: the same
+    /// frequencies the whole dictionary gives, for present terms of either
+    /// form and absent ones before, between and after them, for a fraction
+    /// of the dictionary's bytes.
+    #[tokio::test]
+    async fn an_estimate_reads_the_blocks_of_its_terms_not_the_dictionary() {
+        let (local, remote, recording) = many_block_readers().await;
+        let tokens = [
+            "w00000", "w00001", "w00008", "w01234", "w03999", "a", "w00000x", "w02500a", "zzz",
+        ];
+        let (want, _) = local.term_dfs("body", &tokens).await.expect("whole");
+        assert!(want.iter().any(|&df| df >= 2), "a long-form term: {want:?}");
+        assert!(want.contains(&0) && want.contains(&1), "{want:?}");
+        let before = recording.0.len();
+        let (got, _) = remote
+            .term_dfs_with_dict("body", &tokens, &QueryDict::default())
+            .await
+            .expect("blocks");
+        assert_eq!(got, want);
+        let read = served_since(&recording, before);
+        assert!(
+            read < remote.dict_range.len() as u64 / 2,
+            "{read} bytes for a dictionary of {}",
+            remote.dict_range.len()
+        );
+    }
+
+    /// A prefix expanded on a dictionary that would be downloaded walks the
+    /// blocks the prefix's terms fall in, and finds the terms the whole
+    /// dictionary's walk finds, an exact token beside it.
+    #[tokio::test]
+    async fn a_prefix_expansion_reads_the_blocks_of_its_prefix() {
+        let (local, remote, recording) = many_block_readers().await;
+        let patterns = [
+            TermPattern::Prefix("w012"),
+            TermPattern::Prefix("w0399"),
+            TermPattern::Exact("w00001"),
+            TermPattern::Prefix("x"),
+        ];
+        let dict = QueryDict::default();
+        let (want, _) = local
+            .expand_terms("body", &patterns, false, EXPANSION_CAP, false, None, &dict)
+            .await
+            .expect("whole");
+        assert_eq!(want[0].as_ref().map(Vec::len), Some(100));
+        let before = recording.0.len();
+        let (got, _) = remote
+            .expand_terms("body", &patterns, false, EXPANSION_CAP, false, None, &dict)
+            .await
+            .expect("blocks");
+        assert_eq!(got, want);
+        let read = served_since(&recording, before);
+        assert!(
+            read < remote.dict_range.len() as u64 / 2,
+            "{read} bytes for a dictionary of {}",
+            remote.dict_range.len()
+        );
+        // A cap the prefix passes is reported as too many.
+        let (capped, _) = remote
+            .expand_terms(
+                "body",
+                &[TermPattern::Prefix("w0")],
+                false,
+                2,
+                false,
+                None,
+                &QueryDict::default(),
+            )
+            .await
+            .expect("capped");
+        assert_eq!(capped, vec![None]);
     }
 
     #[tokio::test]

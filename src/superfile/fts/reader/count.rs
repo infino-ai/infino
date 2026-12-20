@@ -1044,35 +1044,72 @@ impl FtsReader {
         column: &str,
         tokens: &[&str],
     ) -> Result<(Vec<u64>, MatchWork), FtsError> {
-        self.term_dfs_with_dict(column, tokens, &QueryDict::default())
-            .await
+        let keys = self.term_keys(column, tokens)?;
+        if keys.is_empty() {
+            return Ok((Vec::new(), MatchWork::default()));
+        }
+        let (dict_bytes, fetched) = self.query_dict(&QueryDict::default()).await?;
+        let dict = Self::open_dict(&dict_bytes)?;
+        let entries = keys.iter().map(|key| dict.lookup(key)).collect();
+        let work = MatchWork {
+            planned_ranges: u64::from(fetched),
+            ..MatchWork::default()
+        };
+        self.dfs_of_entries(entries, work).await
     }
 
-    /// [`Self::term_dfs`] with the dictionary read through `dict`, which may already hold it.
+    /// [`Self::term_dfs`] for an estimate: from the whole dictionary when
+    /// `dict` holds it or it is local, and otherwise from the dictionary
+    /// blocks the tokens fall in. The estimate decides whether the index is
+    /// read at all, so when it says no, the scan has downloaded a few blocks
+    /// rather than a dictionary it never uses.
     pub(crate) async fn term_dfs_with_dict(
         &self,
         column: &str,
         tokens: &[&str],
         dict: &QueryDict,
     ) -> Result<(Vec<u64>, MatchWork), FtsError> {
-        let column_id = self.resolve_column_id(column)?;
-        if tokens.is_empty() {
+        let keys = self.term_keys(column, tokens)?;
+        if keys.is_empty() {
             return Ok((Vec::new(), MatchWork::default()));
         }
-        let (dict_bytes, fetched) = self.query_dict(dict).await?;
-        let dict = Self::open_dict(&dict_bytes)?;
-        let col_meta = &self.columns[column_id as usize];
+        let mut work = MatchWork::default();
+        let held = dict.held_by(self.identity());
+        let entries = if held.is_some() || self.dict_is_local() {
+            let dict_bytes = match held {
+                Some(bytes) => bytes,
+                None => self.dict_bytes_async().await?,
+            };
+            let dict = Self::open_dict(&dict_bytes)?;
+            keys.iter().map(|key| dict.lookup(key)).collect()
+        } else {
+            self.block_entries(&keys, &mut work).await?
+        };
+        self.dfs_of_entries(entries, work).await
+    }
 
-        // First pass — pure in-memory dictionary lookups. Absent and inline
-        // tokens get their df here; each PFOR token's header range is
-        // collected for the single batched fetch below, remembering
-        // which token slot it fills so results scatter back in order.
-        let mut dfs = vec![0u64; tokens.len()];
+    /// The dictionary key of each of `tokens` in `column`.
+    fn term_keys(&self, column: &str, tokens: &[&str]) -> Result<Vec<Vec<u8>>, FtsError> {
+        let column_id = self.resolve_column_id(column)?;
+        let name = &self.columns[column_id as usize].name;
+        Ok(tokens.iter().map(|token| make_key(name, token)).collect())
+    }
+
+    /// The document frequency of each dictionary entry (`None` for a term
+    /// the dictionary lacks), adding the header reads to `work`.
+    async fn dfs_of_entries(
+        &self,
+        entries: Vec<Option<DictEntry>>,
+        mut work: MatchWork,
+    ) -> Result<(Vec<u64>, MatchWork), FtsError> {
+        // Absent and inline terms get their df here; each PFOR term's
+        // header range is collected for the single batched fetch below,
+        // remembering which slot it fills so results scatter back in order.
+        let mut dfs = vec![0u64; entries.len()];
         let mut header_ranges: Vec<(usize, usize)> = Vec::new();
         let mut pfor_slots: Vec<(usize, bool)> = Vec::new();
-        for (i, token) in tokens.iter().enumerate() {
-            let key = make_key(&col_meta.name, token);
-            match dict.lookup(&key) {
+        for (i, entry) in entries.into_iter().enumerate() {
+            match entry {
                 None => {}
                 Some(packed) => match packed {
                     DictEntry::Inline { .. } => dfs[i] = 1,
@@ -1097,13 +1134,7 @@ impl FtsReader {
 
         // One coalesced fetch for every PFOR header; `df` is its first 4
         // bytes. Each header is one planned range (pre-coalesce), and its
-        // bytes count as indexed work — the walk read them. The dictionary read counts once, when this
-        // call made it.
-        let mut work = MatchWork {
-            postings_bytes: 0,
-            planned_ranges: u64::from(fetched),
-            kernel_cpu_ns: 0,
-        };
+        // bytes count as indexed work — the walk read them.
         if !header_ranges.is_empty() {
             let fetched = self.fetch_term_postings(&header_ranges).await?;
             work.planned_ranges += header_ranges.len() as u64;

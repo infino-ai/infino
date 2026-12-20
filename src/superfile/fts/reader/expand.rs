@@ -43,7 +43,7 @@ use crate::{
         },
         id_space::{FtsDocId, SetSpace, bitset_bitmap, blob_id_bitmap, row_bitmap},
     },
-    utils::terms::{BlockIndex, TermBlocks, make_key, value::DictEntry},
+    utils::terms::{BlockIndex, TermBlocks, lookup_in_block, make_key, value::DictEntry},
 };
 
 /// Long s (U+017F). Simple case folding puts it in `s`'s class;
@@ -536,7 +536,19 @@ impl FtsReader {
         let needs_dict = walks
             .iter()
             .any(|w| *w == Walk::Subtree || (*w == Walk::Full && allow_full_walk));
-        let collected = if needs_dict {
+        // Prefixes alone are walked over the blocks they fall in, unless
+        // the whole dictionary is local or the query already holds it.
+        let by_blocks = !fold
+            && walks
+                .iter()
+                .all(|w| matches!(w, Walk::None | Walk::Subtree))
+            && self.dict_keys_at < self.dict_range.end
+            && !self.dict_is_local()
+            && dict.held_by(self.identity()).is_none();
+        let collected = if needs_dict && by_blocks {
+            self.prefixes_by_blocks(column, patterns, &walks, max_terms, pool, &mut work)
+                .await?
+        } else if needs_dict {
             let (dict_bytes, fetched) = self.query_dict(dict).await?;
             work.planned_ranges += u64::from(fetched);
             let column = column.to_owned();
@@ -570,6 +582,68 @@ impl FtsReader {
             });
         }
         Ok((out, work))
+    }
+
+    /// [`Self::expand_terms`] for patterns that are exact terms or prefixes: each prefix's terms
+    /// from the dictionary blocks its keys fall in, read together after the dictionary's index,
+    /// rather than from the whole dictionary. The walk runs on `pool`.
+    async fn prefixes_by_blocks(
+        &self,
+        column: &str,
+        patterns: &[TermPattern<'_>],
+        walks: &[Walk],
+        max_terms: usize,
+        pool: Option<&ThreadPool>,
+        work: &mut MatchWork,
+    ) -> Result<Vec<Collected>, FtsError> {
+        let keys_at = self.dict_keys_at;
+        let index = self.dict_index_bytes(keys_at, work).await?;
+        let prefixes: Vec<String> = patterns.iter().map(|p| p.text().to_owned()).collect();
+        let spans = self
+            .prefix_block_spans(column, &prefixes, &index, index.len())?
+            .into_iter()
+            .zip(walks)
+            .map(|(span, walk)| span.filter(|_| *walk == Walk::Subtree))
+            .collect::<Vec<_>>();
+        work.planned_ranges += spans.iter().flatten().count() as u64;
+        let read = self.read_block_spans(spans).await?;
+        let blocks_end = keys_at - self.dict_range.start;
+        let column = column.to_owned();
+        run_on_pool(pool, "like expansion", move || {
+            let block_index = BlockIndex::open(&index, blocks_end).map_err(|e| {
+                FtsError::Read(ReadError::Malformed(format!("fts dictionary: {e}")))
+            })?;
+            read.iter()
+                .zip(&prefixes)
+                .map(|(span, prefix)| {
+                    let mut slot = Collected::new();
+                    let Some((first, bytes)) = span else {
+                        return Ok(slot);
+                    };
+                    let key_prefix = make_key(&column, prefix);
+                    let column_len = key_prefix.len() - prefix.len();
+                    let mut damaged = false;
+                    block_index.for_each_prefix_in_span(
+                        bytes,
+                        *first,
+                        &key_prefix,
+                        |key, value| match str::from_utf8(&key[column_len..]) {
+                            Ok(term) => slot.admit(term, value, false, Keep::Terms, max_terms),
+                            Err(_) => {
+                                damaged = true;
+                                false
+                            }
+                        },
+                    );
+                    if damaged {
+                        return Err(non_utf8_key());
+                    }
+                    Ok(slot)
+                })
+                .collect()
+        })
+        .await
+        .map_err(|_| FtsError::TaskDropped("like expansion"))?
     }
 
     /// Every indexed term of `column` that begins with `term_prefix` (the
@@ -991,6 +1065,78 @@ impl FtsReader {
         .await
     }
 
+    /// The dictionary entry of each of `keys` (`None` for a key it lacks), read from the blocks
+    /// the keys fall in, together, after the dictionary's index (read once per reader). A
+    /// dictionary with no index apart from its blocks is read whole.
+    pub(super) async fn block_entries(
+        &self,
+        keys: &[Vec<u8>],
+        work: &mut MatchWork,
+    ) -> Result<Vec<Option<DictEntry>>, FtsError> {
+        let keys_at = self.dict_keys_at;
+        if keys_at >= self.dict_range.end {
+            let dict_bytes = self.dict_bytes_async().await?;
+            work.planned_ranges += 1;
+            let dict = Self::open_dict(&dict_bytes)?;
+            return Ok(keys.iter().map(|key| dict.lookup(key)).collect());
+        }
+        let index = self.dict_index_bytes(keys_at, work).await?;
+        let blocks_end = keys_at - self.dict_range.start;
+        let block_index = BlockIndex::open(&index, blocks_end)
+            .map_err(|e| FtsError::Read(ReadError::Malformed(format!("fts dictionary: {e}"))))?;
+        let of_key: Vec<Option<usize>> =
+            keys.iter().map(|key| block_index.block_for(key)).collect();
+        let mut blocks: Vec<usize> = of_key.iter().flatten().copied().collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        let spans = blocks
+            .iter()
+            .map(|&b| {
+                let range = block_index.block_range(b).ok_or_else(|| {
+                    FtsError::Read(ReadError::Malformed(
+                        "fts dictionary: a block's range".into(),
+                    ))
+                })?;
+                Ok(Some((b, range)))
+            })
+            .collect::<Result<Vec<_>, FtsError>>()?;
+        work.planned_ranges += spans.len() as u64;
+        let read = self.read_block_spans(spans).await?;
+        Ok(of_key
+            .iter()
+            .zip(keys)
+            .map(|(block, key)| {
+                let at = blocks.binary_search(&(*block)?).ok()?;
+                let (_, bytes) = read.get(at)?.as_ref()?;
+                lookup_in_block(bytes, key)
+            })
+            .collect())
+    }
+
+    /// The term dictionary's index (key area, table and footer, from `keys_at`), read once per
+    /// reader.
+    async fn dict_index_bytes(
+        &self,
+        keys_at: usize,
+        work: &mut MatchWork,
+    ) -> Result<Bytes, FtsError> {
+        let index_end = self.dict_range.end;
+        Ok(self
+            .dict_index
+            .get_or_try_init(|| async {
+                work.planned_ranges += 1;
+                self.source
+                    .range_async(keys_at..index_end)
+                    .await
+                    .map_err(|e| FtsError::RangeFetch {
+                        what: "fts/dict index",
+                        source: e,
+                    })
+            })
+            .await?
+            .clone())
+    }
+
     /// The term dictionary's index (key area, table and footer, from `keys_at`) and the side
     /// dictionary's body (`side`, CRC checked for a reader that checks), each read once per reader.
     /// Read together, in one range, when neither is held; a reader that kept only the index (see
@@ -1024,20 +1170,7 @@ impl FtsReader {
             let _ = self.dict_index.set(with_crc.slice(..index_end - keys_at));
             let _ = self.side_dict.set(side_body);
         }
-        let index = self
-            .dict_index
-            .get_or_try_init(|| async {
-                work.planned_ranges += 1;
-                self.source
-                    .range_async(keys_at..index_end)
-                    .await
-                    .map_err(|e| FtsError::RangeFetch {
-                        what: "fts/dict index",
-                        source: e,
-                    })
-            })
-            .await?
-            .clone();
+        let index = self.dict_index_bytes(keys_at, work).await?;
         let (side_body, side_reads) = self.side_dict_body(side).await?;
         work.planned_ranges += side_reads;
         Ok((index, side_body))

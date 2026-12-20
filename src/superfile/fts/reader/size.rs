@@ -26,15 +26,13 @@ use crate::{
         fts::{
             builder::{TERM_META_POSITIONAL_SIZE, TERM_META_SIZE},
             json_path::{
-                JSON_PATH_TOKENIZER, KIND_BOOL, KIND_EXISTS, KIND_FLOAT, KIND_INT, KIND_NULL,
-                KIND_STRING, KIND_WORD, path_term_kind,
+                JSON_PATH_TOKENIZER, KIND_ESCAPED, KIND_EXISTS, KIND_STRING, path_term_kind,
             },
             posting::{
                 BLOCK_LEN, BlockHeader, ENCODING_PACKED, ENCODING_PATCHED, ENCODING_RUN,
                 decode_block, patched_exception_ranges,
             },
             short::{decode_short, short_df},
-            tokenize::Tokenizer,
         },
     },
     utils::terms::DictEntry,
@@ -58,15 +56,11 @@ const DF_BAND_LABELS: [&str; 8] = [
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 /// The kinds a term is filed under besides its df band: a bare word, and
 /// each kind of path term a `json_path` column writes (see [`term_kind`]).
-pub const TERM_KIND_LABELS: [&str; 9] = [
+pub const TERM_KIND_LABELS: [&str; 5] = [
     "word",
     "path: presence",
     "path: string",
-    "path: integer",
-    "path: float",
-    "path: bool",
-    "path: null",
-    "path: word",
+    "path: escaped string",
     "path: unindexed",
 ];
 
@@ -220,12 +214,8 @@ fn term_kind(term: &[u8], json: bool) -> usize {
     match kind {
         Some(KIND_EXISTS) => 1,
         Some(KIND_STRING) => 2,
-        Some(KIND_INT) => 3,
-        Some(KIND_FLOAT) => 4,
-        Some(KIND_BOOL) => 5,
-        Some(KIND_NULL) => 6,
-        Some(KIND_WORD) => 7,
-        _ => 8,
+        Some(KIND_ESCAPED) => 3,
+        _ => 4,
     }
 }
 

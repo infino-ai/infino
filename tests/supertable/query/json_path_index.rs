@@ -151,7 +151,9 @@ fn document(i: usize) -> Option<String> {
         }
         11 => format!(r#"{{"user":{{"email":"100%_off@{email}","name":"ünïcode wörd {name}"}}}}"#),
         12 => format!(r#"{{"tier":"{tier}","tier":"dup"}}"#),
-        13 => format!(r#"{{"tags":[],"user":{{}},"n":"{i}","esc":"caf\u00e9 {tier}"}}"#),
+        13 => format!(
+            r#"{{"tags":[],"user":{{}},"n":"{i}","esc":"caf\u00e9 {tier}","note":"due\nalice\tsmith"}}"#
+        ),
         14 => String::new(),
         15 => format!(r#"{{"日本":{{"ключ":"Ünïcode {name}"}},"tier":"{tier}"}}"#),
         _ => format!(r#"{{"tier":"{tier}","tags":["blue","{tier}"],"user":{{"name":"{name}"}}}}"#),
@@ -217,6 +219,9 @@ fn predicates() -> Vec<String> {
         r#"text_match(json_get_str({c}, 'user', 'name'), '"alice smith" carol')"#.to_owned(),
         "text_match(json_get_str({c}, 'user', 'name'), 'wörd')".to_owned(),
         "text_match(json_get_str({c}, 'tags', 0, 'name'), 'bob')".to_owned(),
+        // Strings written with escapes: their words are not all bare words.
+        "text_match(json_get_str({c}, 'esc'), 'café')".to_owned(),
+        "text_match(json_get_str({c}, 'note'), 'alice smith', 'and')".to_owned(),
         "json_contains({c}, 'tier') AND json_get_str({c}, 'user', 'email') LIKE 'ops@%'".to_owned(),
         "json_get_str({c}, 'tier') = 'gold' OR json_contains({c}, 'a.b')".to_owned(),
         "NOT json_contains({c}, 'tier')".to_owned(),

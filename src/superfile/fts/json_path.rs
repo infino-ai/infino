@@ -24,10 +24,20 @@
 //! | --- | --- | --- |
 //! | [`KIND_EXISTS`] | none | every node: object, array, string, number, boolean, null |
 //! | [`KIND_STRING`] | the string's [head](string_head) | each string |
-//! | [`KIND_INT`] / [`KIND_FLOAT`] | canonical number text | each number |
-//! | [`KIND_BOOL`] | `true` / `false` | each boolean |
-//! | [`KIND_NULL`] | none | each null |
-//! | [`KIND_WORD`] | one `standard` token of the string | each string |
+//! | [`KIND_ESCAPED`] | none | each string written with a `\` escape |
+//!
+//! Only strings have value terms: an equality, a list and a prefix on
+//! `json_get_str` look them up. A number, boolean or null is found by its
+//! presence term, and the function above the scan reads its value.
+//!
+//! A word search on a path is not a term of its own: it is the path's
+//! presence and the query's bare words. A string's words are among the
+//! document's bare words whenever the string is written without an escape,
+//! since the text between its quotes is then the string itself and a quote
+//! ends a `standard` token. A string written with one (`"a\nb"` splits as
+//! `a`, `nb`, the value as `a`, `b`) has a [`KIND_ESCAPED`] term instead,
+//! and a word search on its path takes every row holding one as a
+//! candidate.
 //!
 //! ## Paths
 //!
@@ -104,17 +114,9 @@ pub(crate) const UNINDEXED_TERM: &str = "\u{1f}\u{1f}unindexed";
 pub(crate) const KIND_EXISTS: char = 'e';
 /// A string, as its [head](string_head).
 pub(crate) const KIND_STRING: char = 's';
-/// An integer, in decimal.
-pub(crate) const KIND_INT: char = 'i';
-/// A number with a fraction or an exponent, in Rust's shortest round-trip
-/// form.
-pub(crate) const KIND_FLOAT: char = 'f';
-/// A boolean.
-pub(crate) const KIND_BOOL: char = 'b';
-/// A null.
-pub(crate) const KIND_NULL: char = 'z';
-/// One `standard` token of a string.
-pub(crate) const KIND_WORD: char = 'w';
+/// A string written with a `\` escape, whose words its document's bare
+/// words may not hold.
+pub(crate) const KIND_ESCAPED: char = 'x';
 
 /// The longest string, in bytes, indexed whole. A longer string is indexed
 /// by its first bytes up to this many, cut at a character boundary: what an
@@ -429,11 +431,9 @@ pub(crate) fn string_prefix(path: &str, prefix: &str) -> PrefixLookup {
     }
 }
 
-/// The term of the `standard` token `word` of a string at `path`.
-pub(crate) fn word_term(path: &str, word: &str) -> String {
-    let mut term = term_head(path, KIND_WORD);
-    term.push_str(word);
-    term
+/// The term of a string at `path` written with an escape.
+pub(crate) fn escaped_term(path: &str) -> String {
+    term_head(path, KIND_ESCAPED)
 }
 
 /// One node of a document, as [`flatten`] reads it: what it holds, typed
@@ -444,9 +444,12 @@ pub(crate) enum JsonNode<'a> {
     Object,
     /// An array; its elements follow as nodes of their own.
     Array,
-    /// A string, unescaped.
-    String(&'a str),
-    /// A number, as written (see [`canonical_number`]).
+    /// A string, unescaped, and whether the text wrote it with an escape.
+    String {
+        value: &'a str,
+        escaped: bool,
+    },
+    /// A number, as written.
     Number(&'a [u8]),
     Bool(bool),
     Null,
@@ -555,9 +558,33 @@ impl<V: FlattenVisitor> Walk<'_, V> {
                 self.children(jiter, peek, depth)
             }
             Peek::String => {
-                let value = jiter.known_str()?;
-                self.visitor
-                    .node(&self.path, JsonNode::String(value), ordinal);
+                let start = jiter.current_index();
+                jiter.known_skip(peek)?;
+                // The string as written, quotes and all. Only an escape
+                // writes a backslash inside a string: without one the value
+                // is the text between the quotes, and with one it is read
+                // again, decoded.
+                let raw = jiter.slice_to_current(start);
+                if raw.contains(&b'\\') {
+                    let mut decoder = Jiter::new(raw);
+                    let value = decoder.next_str()?;
+                    let node = JsonNode::String {
+                        value,
+                        escaped: true,
+                    };
+                    self.visitor.node(&self.path, node, ordinal);
+                } else {
+                    let body = raw
+                        .strip_prefix(b"\"")
+                        .and_then(|rest| rest.strip_suffix(b"\""))
+                        .ok_or(Broken)?;
+                    let value = from_utf8(body).map_err(|_| Broken)?;
+                    let node = JsonNode::String {
+                        value,
+                        escaped: false,
+                    };
+                    self.visitor.node(&self.path, node, ordinal);
+                }
                 Ok(())
             }
             Peek::True | Peek::False => {
@@ -623,22 +650,16 @@ impl<F: FnMut(&str)> TermEmitter<F> {
     /// too long to emit.
     fn value(&mut self, path: &str, node: JsonNode<'_>) -> bool {
         match node {
-            JsonNode::Object | JsonNode::Array => true,
-            JsonNode::String(value) => {
-                let mut whole = self.term(path, KIND_STRING, string_head(value));
-                StandardTokenizer.tokenize_each_inline(value, |word| {
-                    whole &= self.term(path, KIND_WORD, word);
-                });
-                whole
+            JsonNode::String { value, escaped } => {
+                let head = self.term(path, KIND_STRING, string_head(value));
+                let words = !escaped || self.term(path, KIND_ESCAPED, "");
+                head && words
             }
-            JsonNode::Number(raw) => match canonical_number(raw) {
-                Some((kind, text)) => self.term(path, kind, &text),
-                None => false,
-            },
-            JsonNode::Bool(value) => {
-                self.term(path, KIND_BOOL, if value { "true" } else { "false" })
-            }
-            JsonNode::Null => self.term(path, KIND_NULL, ""),
+            JsonNode::Object
+            | JsonNode::Array
+            | JsonNode::Number(_)
+            | JsonNode::Bool(_)
+            | JsonNode::Null => true,
         }
     }
 }
@@ -662,37 +683,6 @@ impl<F: FnMut(&str)> FlattenVisitor for TermEmitter<F> {
     fn broken(&mut self) {
         self.unindexed();
     }
-}
-
-/// A JSON number's kind and canonical text: an integer in decimal, without
-/// a sign on zero; a number with a fraction or an exponent as the shortest
-/// text that reads back as the same `f64`. `None` for text that is not a
-/// number.
-pub(crate) fn canonical_number(raw: &[u8]) -> Option<(char, String)> {
-    let text = from_utf8(raw).ok()?;
-    if text.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
-        let value: f64 = text.parse().ok()?;
-        return Some((KIND_FLOAT, format!("{value:?}")));
-    }
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(digits) => (true, digits),
-        None => (false, text),
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    // JSON writes no leading zero, but strip any so equal integers share a
-    // term however they are spelled.
-    let digits = digits.trim_start_matches('0');
-    if digits.is_empty() {
-        return Some((KIND_INT, "0".to_owned()));
-    }
-    let mut out = String::with_capacity(digits.len() + 1);
-    if negative {
-        out.push('-');
-    }
-    out.push_str(digits);
-    Some((KIND_INT, out))
 }
 
 #[cfg(test)]
@@ -735,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn a_document_is_indexed_by_path_and_value() {
+    fn a_document_is_indexed_by_path_and_string_value() {
         let got = path_set(
             r#"{"account":{"tier":"Gold plus","seats":12,"ratio":0.5,"trial":false,"note":null},"tags":["a","b"]}"#,
         );
@@ -743,26 +733,44 @@ mod tests {
             term(".account", KIND_EXISTS, ""),
             term(".account.tier", KIND_EXISTS, ""),
             term(".account.tier", KIND_STRING, "Gold plus"),
-            term(".account.tier", KIND_WORD, "gold"),
-            term(".account.tier", KIND_WORD, "plus"),
             term(".account.seats", KIND_EXISTS, ""),
-            term(".account.seats", KIND_INT, "12"),
             term(".account.ratio", KIND_EXISTS, ""),
-            term(".account.ratio", KIND_FLOAT, "0.5"),
             term(".account.trial", KIND_EXISTS, ""),
-            term(".account.trial", KIND_BOOL, "false"),
             term(".account.note", KIND_EXISTS, ""),
-            term(".account.note", KIND_NULL, ""),
             term(".tags", KIND_EXISTS, ""),
             term(".tags[]", KIND_EXISTS, ""),
             term(".tags[]", KIND_STRING, "a"),
-            term(".tags[]", KIND_WORD, "a"),
             term(".tags[]", KIND_STRING, "b"),
-            term(".tags[]", KIND_WORD, "b"),
         ]
         .into_iter()
         .collect();
         assert_eq!(got, want);
+    }
+
+    /// A string written without an escape holds exactly the bare words its
+    /// text splits into; one written with an escape is marked, since its
+    /// value splits differently from its text.
+    #[test]
+    fn a_string_written_with_an_escape_is_marked() {
+        let plain = r#"{"m":"Renewal due, now"}"#;
+        let terms = paths(plain);
+        assert!(!terms.contains(&escaped_term(".m")));
+        let bare: BTreeSet<String> = StandardTokenizer.tokenize(plain).collect();
+        for word in StandardTokenizer.tokenize("Renewal due, now") {
+            assert!(bare.contains(&word), "{word}");
+        }
+
+        let escaped = r#"{"m":"a\nb","n":"\u0041x","o":"plain"}"#;
+        let terms = paths(escaped);
+        assert!(terms.contains(&escaped_term(".m")));
+        assert!(terms.contains(&escaped_term(".n")));
+        assert!(!terms.contains(&escaped_term(".o")));
+        // The value is indexed unescaped all the same.
+        assert!(terms.contains(&string_term(".m", "a\nb")));
+        assert!(terms.contains(&string_term(".n", "Ax")));
+        // And its words are not all bare words: why the mark is needed.
+        let bare: BTreeSet<String> = StandardTokenizer.tokenize(escaped).collect();
+        assert!(!bare.contains("b"));
     }
 
     #[test]
@@ -882,39 +890,11 @@ mod tests {
     }
 
     #[test]
-    fn numbers_take_one_canonical_spelling() {
-        assert_eq!(canonical_number(b"12"), Some((KIND_INT, "12".to_owned())));
-        assert_eq!(canonical_number(b"-0"), Some((KIND_INT, "0".to_owned())));
-        assert_eq!(canonical_number(b"-12"), Some((KIND_INT, "-12".to_owned())));
-        assert_eq!(
-            canonical_number(b"123456789012345678901234567890"),
-            Some((KIND_INT, "123456789012345678901234567890".to_owned()))
-        );
-        assert_eq!(
-            canonical_number(b"5.0"),
-            Some((KIND_FLOAT, "5.0".to_owned()))
-        );
-        assert_eq!(
-            canonical_number(b"5e0"),
-            Some((KIND_FLOAT, "5.0".to_owned()))
-        );
-        assert_eq!(
-            canonical_number(b"1E300"),
-            Some((KIND_FLOAT, "1e300".to_owned()))
-        );
-        assert_eq!(
-            canonical_number(b"0.1"),
-            Some((KIND_FLOAT, "0.1".to_owned()))
-        );
-        assert_eq!(canonical_number(b"x"), None);
-    }
-
-    #[test]
     fn a_document_past_a_bound_is_marked() {
         let wide: String = format!(
             "{{{}}}",
             (0..OVER_CAP_KEYS)
-                .map(|i| format!(r#""k{i}":{i}"#))
+                .map(|i| format!(r#""k{i}":"v{i}""#))
                 .collect::<Vec<_>>()
                 .join(",")
         );
@@ -923,9 +903,9 @@ mod tests {
         // is counted once as unindexed.
         let last = format!(".k{MAX_NODES}");
         assert!(terms.contains(&exists_term(".k0")));
-        assert!(terms.contains(&format!("{SEP}.k0{SEP}{KIND_INT}0")));
+        assert!(terms.contains(&string_term(".k0", "v0")));
         assert!(terms.contains(&exists_term(&last)));
-        assert!(!terms.contains(&format!("{SEP}{last}{SEP}{KIND_INT}{MAX_NODES}")));
+        assert!(!terms.contains(&string_term(&last, &format!("v{MAX_NODES}"))));
         assert_eq!(terms.iter().filter(|t| *t == UNINDEXED_TERM).count(), 1);
 
         let deep = format!(
@@ -969,8 +949,7 @@ mod tests {
     fn unicode_keys_and_values() {
         let set = path_set(r#"{"日本":{"ключ":"Ünïcode wörd 🎉"}}"#);
         assert!(set.contains(&string_term(".日本.ключ", "Ünïcode wörd 🎉")));
-        assert!(set.contains(&word_term(".日本.ключ", "ünïcode")));
-        assert!(set.contains(&word_term(".日本.ключ", "wörd")));
+        assert!(!set.contains(&escaped_term(".日本.ключ")));
     }
 
     /// The path steps a generated path names: a key, or an array step.
