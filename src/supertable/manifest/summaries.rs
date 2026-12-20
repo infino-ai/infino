@@ -113,7 +113,7 @@ use crate::{
                 SliceError, block_hashes,
             },
         },
-        reader_cache::disk::{HeapBudget, HeapReservation, RunCharge},
+        reader_cache::disk::{GroupCharge, HeapBudget, HeapReservation, RunCharge},
         schema::FieldId,
     },
 };
@@ -254,10 +254,13 @@ struct Group {
     value_counts: Option<ListArray>,
     /// The sketches of the group's larger value tables, by row, each taken
     /// the first time it is asked for (see [`ColumnRow::values_sketch`]).
-    values_sketches: Mutex<HashMap<usize, HllSketch>>,
+    values_sketches: Mutex<HashMap<usize, KeptSketch>>,
     /// The budget a kept group counts against, which its kept sketches count
     /// against too: `None` until the group is kept or passes.
     budget: Option<&'static HeapBudget>,
+    /// A kept group's bytes, counted in its budget's kept groups until it drops: `None` for a
+    /// group not kept.
+    _kept: Option<GroupCharge>,
     /// Whether each row's value table can be searched (see [`table_searchable`]), checked the first
     /// time an `=` or `IN` reads it: a byte per row, none when the group keeps no tables.
     searchable: Box<[AtomicU8]>,
@@ -311,6 +314,13 @@ impl Drop for LiveDecoded {
     }
 }
 
+/// A table sketch kept with its group ([`ColumnRow::values_sketch`]), counted with the kept groups
+/// while it lives when its group counts against a budget.
+struct KeptSketch {
+    sketch: HllSketch,
+    _charge: Option<GroupCharge>,
+}
+
 /// A row's table not yet checked, in [`Group::searchable`].
 const TABLE_UNCHECKED: u8 = 0;
 /// A row's table checked and searchable.
@@ -350,6 +360,7 @@ impl Group {
             value_counts,
             values_sketches: Mutex::default(),
             budget: Some(budget),
+            _kept: None,
             searchable,
             _sliced: None,
             #[cfg(test)]
@@ -509,21 +520,27 @@ impl ColumnRow<'_> {
             return None;
         }
         let kept = list.value_length(self.index) as usize >= SKETCH_KEPT_ENTRIES;
-        if kept && let Some(sketch) = self.kept_values_sketches().get(&self.index) {
-            return Some(sketch.clone());
+        if kept && let Some(stored) = self.kept_values_sketches().get(&self.index) {
+            return Some(stored.sketch.clone());
         }
         let item = list.value(self.index);
         let item = item.as_any().downcast_ref::<StructArray>()?;
         let sketch = column_hll(&[Arc::clone(item.column(0))])?;
-        // Kept as the group is: not past the group line, and counted.
-        if kept
-            && self
-                .group
-                .budget
-                .is_none_or(|budget| budget.keeps_group(HLL_REGISTERS as u64))
-        {
-            self.kept_values_sketches()
-                .insert(self.index, sketch.clone());
+        // Kept as the group is: within the kept groups' cap, under the group line, and counted.
+        if kept {
+            let charge = match self.group.budget {
+                None => Some(None),
+                Some(budget) => budget.keep_group(HLL_REGISTERS as u64).map(Some),
+            };
+            if let Some(charge) = charge {
+                self.kept_values_sketches().insert(
+                    self.index,
+                    KeptSketch {
+                        sketch: sketch.clone(),
+                        _charge: charge,
+                    },
+                );
+            }
         }
         Some(sketch)
     }
@@ -531,7 +548,7 @@ impl ColumnRow<'_> {
     /// The group's kept table sketches. A sketch is only ever added, the
     /// same one whoever takes it, so one left by a panicking reader is
     /// still good.
-    fn kept_values_sketches(&self) -> std::sync::MutexGuard<'_, HashMap<usize, HllSketch>> {
+    fn kept_values_sketches(&self) -> std::sync::MutexGuard<'_, HashMap<usize, KeptSketch>> {
         self.group
             .values_sketches
             .lock()
@@ -1626,8 +1643,9 @@ impl GroupCell {
 }
 
 /// A section's group cells, and the heap budget its decoded groups count
-/// against. Every group decoded is kept until the process passes the group
-/// line (`HeapBudget::past_group_line`), and none after it.
+/// against. A group decoded is kept while the groups kept across the process
+/// stay within their cap and the process is under the group line
+/// (`HeapBudget::keep_group`), and none past either.
 ///
 /// A group decoded past the line passes through its cell
 /// (`GroupCell::passing`) while someone holds it, so the rows read under the
@@ -2667,7 +2685,8 @@ impl SummariesSection {
 
     /// Keep group `index`, decoded from `bytes` bytes, in its cell, counted
     /// against the section's budget ([`GroupSource::heap_budget`]). While
-    /// the process is past the group line ([`HeapBudget::keeps_group`]) the
+    /// the kept groups fill their cap or the process is past the group line
+    /// ([`HeapBudget::keep_group`]) the
     /// group passes through the cell instead, while someone holds it, so
     /// readers holding it together share one decode, and the runs of
     /// `wanted` in it are kept as rows of their own where the budget lets
@@ -2687,11 +2706,14 @@ impl SummariesSection {
                 ..group
             }
         };
+        let charge = budget.keep_group(bytes as u64);
+        let kept = charge.is_some();
         let group = Arc::new(Group {
             budget: Some(budget),
+            _kept: charge,
             ..group
         });
-        if budget.keeps_group(bytes as u64) {
+        if kept {
             let _ = cell.decoded.set(Arc::clone(&group));
         } else {
             *cell.passing.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&group);
@@ -3593,6 +3615,7 @@ fn group_from(array: impl Fn(&str) -> Option<ArrayRef>) -> Result<Group, Summari
         _live: None,
         values_sketches: Mutex::default(),
         budget: None,
+        _kept: None,
         searchable,
         _sliced: None,
     })
@@ -4722,6 +4745,7 @@ mod tests {
             value_counts: Some(value_counts),
             values_sketches: Mutex::default(),
             budget: None,
+            _kept: None,
             _sliced: None,
         }
     }
@@ -5078,6 +5102,14 @@ mod tests {
 
     // ---- Decoded groups held to the heap budget ----
 
+    /// A budget far above any test section's groups, so neither its cap on kept groups nor its
+    /// share of the limit decides what a test keeps: the memory reading the test sets does.
+    const ROOMY_BUDGET_BYTES: u64 = 1 << 30;
+
+    /// A memory limit far above any test section's groups, so a test process is never near the
+    /// group line: only the kept groups' cap decides what is kept.
+    const ROOMY_LIMIT_BYTES: u64 = 1 << 40;
+
     /// A test budget of `bytes` in a process with memory to spare for its files. Its groups stay
     /// until the test puts the process past the group line.
     fn test_budget(bytes: u64) -> &'static HeapBudget {
@@ -5303,10 +5335,10 @@ mod tests {
         let (_owned, bytes) = two_superfiles_section();
         let whole = SummariesSection::parse(Bytes::from(bytes.clone())).expect("parse");
         let every_column = [AMOUNT, KIND, FLAG, RATIO, EMPTY, ONLY_SECOND];
-        let budget = test_budget(1);
+        let budget = test_budget(ROOMY_BUDGET_BYTES);
         let room = every_group_bytes(&whole) / 2;
         // A limit leaving `room` under the line, read once: the reading never moves.
-        budget.set_memory_reading(room + 1, 0);
+        budget.set_memory_reading(ROOMY_BUDGET_BYTES + room, 0);
         let section = SummariesSection::parse(Bytes::from(bytes)).expect("parse");
         section.count_groups_against(budget);
 
@@ -5325,9 +5357,52 @@ mod tests {
         assert!(kept_groups < whole.groups.len(), "the rest pass");
 
         // A new reading that shows them: at the line, so none more is kept.
-        budget.set_memory_reading(room + 1, kept);
+        budget.set_memory_reading(ROOMY_BUDGET_BYTES + room, kept);
         drop(section.hold_groups_of(&every_column));
         assert_eq!(section.kept_groups(), kept_groups);
+    }
+
+    /// With memory to spare, the groups kept stop at their cap, half the budget: past it a group
+    /// passes and its runs are kept instead, every statistic answers as the whole section does,
+    /// and the kept groups' bytes are given back when the section drops.
+    #[tokio::test]
+    async fn kept_groups_stop_at_their_cap_with_memory_to_spare() {
+        let (owned, bytes) = two_superfiles_section();
+        let whole = SummariesSection::parse(Bytes::from(bytes.clone())).expect("parse");
+        let every_column = [AMOUNT, KIND, FLAG, RATIO, EMPTY, ONLY_SECOND];
+        let every = every_group_bytes(&whole);
+        assert!(whole.groups.len() > 1, "groups of several types");
+        // A budget whose cap, half of it, is half the groups: never all of them.
+        let budget = test_budget(every);
+        budget.set_memory_reading(ROOMY_LIMIT_BYTES, 0);
+        let section = SummariesSection::parse(Bytes::from(bytes)).expect("parse");
+        section.count_groups_against(budget);
+
+        drop(section.hold_groups_of(&every_column));
+        let kept: u64 = section
+            .cells
+            .cells
+            .iter()
+            .zip(&section.groups)
+            .filter(|(cell, _)| cell.decoded.get().is_some())
+            .map(|(_, &(_, length))| length as u64)
+            .sum();
+        assert!(kept > 0, "groups are kept under the cap");
+        assert!(
+            kept <= every / 2,
+            "kept {kept} past the cap of {}",
+            every / 2
+        );
+        assert!(section.kept_groups() < whole.groups.len(), "the rest pass");
+        assert!(budget.group_bytes() >= kept, "the kept groups are counted");
+        assert_reads_as_written(&section, &whole, &owned);
+
+        drop(section);
+        assert_eq!(
+            budget.group_bytes(),
+            0,
+            "a dropped section gives its groups back"
+        );
     }
 
     /// Past the group line a column's runs are kept as rows of their own: a

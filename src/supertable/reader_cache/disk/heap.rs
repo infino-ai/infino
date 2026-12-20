@@ -16,9 +16,10 @@
 //!   files keeping the least recently used ones that no query holds leave the cache to make room;
 //! - kept doc-id map pages have a total of their own, within what kept maps leave of the budget:
 //!   a page is refused when memory is short or that total is full, never for file metadata;
-//! - decoded statistics groups are not counted in it: a section keeps every group it decodes
-//!   until the process's memory passes the line short of memory starts at, and none past it. Past
-//!   it, copies of the runs read out of them are kept instead, within a quarter of the budget.
+//! - decoded statistics groups are not counted in it: a section keeps a group it decodes while
+//!   the groups kept across the process stay within half of the budget and the process's memory
+//!   is under the line short of memory starts at, and none past either. Past them, copies of the
+//!   runs read out of them are kept instead, within a quarter of the budget.
 
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
@@ -52,6 +53,13 @@ use crate::{
 /// Share of the process memory limit (else of the machine's memory) the cache may keep as decoded
 /// metadata. The rest is for the queries themselves.
 const HEAP_BUDGET_PERCENT: u64 = 25;
+
+/// Decoded statistics groups kept take at most 1/[`GROUP_CAP_DIVISOR`] of the budget
+/// ([`HeapBudget::keep_group`]). A group holds one type's statistics for every column of that type
+/// in a part, so on a table of thousands of columns kept groups are most of what a query reads,
+/// and with no cap of their own they would fill all the memory under the group line and leave a
+/// query only the budget's share.
+const GROUP_CAP_DIVISOR: u64 = 2;
 
 /// Statistics runs kept past the group line take at most 1/[`RUN_CAP_DIVISOR`] of the budget
 /// ([`HeapBudget::keep_run`]).
@@ -402,8 +410,10 @@ pub(crate) struct HeapBudget {
     /// [`FUTILE_MAP_WALK_BACKOFF`].
     futile_map_walk: Mutex<Option<(Instant, u64)>>,
     /// The statistics group and run bytes kept since the last memory reading, which it does not
-    /// show (see [`Self::keeps_group`]).
+    /// show (see [`Self::keep_group`]).
     kept_since_reading: Mutex<KeptSinceReading>,
+    /// The statistics groups' bytes kept ([`Self::keep_group`]).
+    groups: AtomicU64,
     /// The statistics runs' bytes kept past the group line ([`Self::keep_run`]).
     runs: AtomicU64,
     /// Bytes of statistics groups the streamed prunes' runs hold now ([`ReadRoom`]).
@@ -452,7 +462,27 @@ impl Drop for RunCharge {
     }
 }
 
-/// Statistics group bytes kept since a memory reading (see [`HeapBudget::keeps_group`]).
+/// A kept statistics group's bytes counted in its budget's groups total until this drops (see
+/// [`HeapBudget::keep_group`]).
+#[derive(Debug)]
+pub(crate) struct GroupCharge {
+    budget: &'static HeapBudget,
+    bytes: u64,
+}
+
+impl Drop for GroupCharge {
+    fn drop(&mut self) {
+        // Saturating: each charge gives back once, but a miscount must not wrap.
+        let _ = self
+            .budget
+            .groups
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |groups| {
+                Some(groups.saturating_sub(self.bytes))
+            });
+    }
+}
+
+/// Statistics group bytes kept since a memory reading (see [`HeapBudget::keep_group`]).
 #[derive(Debug)]
 struct KeptSinceReading {
     /// When the reading they are counted from was taken.
@@ -476,6 +506,7 @@ impl HeapBudget {
                 reading: None,
                 bytes: 0,
             }),
+            groups: AtomicU64::new(0),
             runs: AtomicU64::new(0),
             read_rooms: Mutex::new(0),
             read_room_freed: Notify::const_new(),
@@ -578,19 +609,64 @@ impl HeapBudget {
         decoded.1 = decoded.0;
     }
 
-    /// Whether the process is past the group line: its anonymous resident memory, with the
-    /// statistics groups kept since it was read, above the line [`Self::short_of_memory`] draws,
-    /// the limit less the budget. Never with no budget, limit or reading.
+    /// Whether the process is past the group line: the groups kept fill their cap
+    /// ([`Self::keep_group`]), or its anonymous resident memory, with the statistics groups kept
+    /// since it was read, is above the line [`Self::short_of_memory`] draws, the limit less the
+    /// budget. Never with no budget, limit or reading.
     pub(crate) fn past_group_line(&self) -> bool {
-        !self.under_group_line(0)
+        self.group_cap()
+            .is_some_and(|cap| self.groups.load(Ordering::Acquire) >= cap)
+            || !self.under_group_line(0)
     }
 
-    /// Whether a statistics group of `bytes` just decoded is kept: while the process is not past
-    /// the group line ([`Self::past_group_line`]). A kept group counts on top of the memory
-    /// reading until a new one is taken, which shows it: so between two readings, keeps stop at
-    /// the line rather than running on unseen.
-    pub(crate) fn keeps_group(&self, bytes: u64) -> bool {
-        self.under_group_line(bytes)
+    /// Count `bytes` of a statistics group just decoded as kept, until the returned charge drops:
+    /// `None`, and the group is not kept, when
+    ///  - the groups kept would pass their cap, 1/[`GROUP_CAP_DIVISOR`] of the budget;
+    ///  - or the process is past the group line ([`Self::past_group_line`]). A kept group counts
+    ///    on top of the memory reading until a new one is taken, which shows it: so between two
+    ///    readings, keeps stop at the line rather than running on unseen.
+    pub(crate) fn keep_group(&'static self, bytes: u64) -> Option<GroupCharge> {
+        match self.group_cap() {
+            Some(cap) => {
+                self.groups
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |groups| {
+                        groups.checked_add(bytes).filter(|&total| total <= cap)
+                    })
+                    .ok()?;
+            }
+            None => {
+                self.groups.fetch_add(bytes, Ordering::AcqRel);
+            }
+        }
+        // Counted first, so two keeps cannot both pass the cap; given back if the line refuses.
+        let charge = GroupCharge {
+            budget: self,
+            bytes,
+        };
+        self.under_group_line(bytes).then_some(charge)
+    }
+
+    /// What kept statistics groups may hold: 1/[`GROUP_CAP_DIVISOR`] of the budget. `None` with no
+    /// budget, and for a test budget with no memory reading of its own, which keeps groups only
+    /// as the test sets the group line.
+    fn group_cap(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.fixed.is_some()
+            && self
+                .memory_reading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        {
+            return None;
+        }
+        Some(self.budget()? / GROUP_CAP_DIVISOR)
+    }
+
+    /// The statistics groups' bytes kept now.
+    #[cfg(test)]
+    pub(crate) fn group_bytes(&self) -> u64 {
+        self.groups.load(Ordering::Acquire)
     }
 
     /// Count `bytes` of a statistics run copied out of a group not kept, past the group line,
@@ -2429,6 +2505,28 @@ mod tests {
             2,
             "the two past the cap come back to the pass"
         );
+    }
+
+    /// Groups are kept within half of the budget even with memory to spare, the process counts
+    /// as past the group line once they fill it, and a group let go gives its bytes back.
+    #[test]
+    fn groups_are_kept_within_their_cap() {
+        let budget = HeapBudget::with_budget(Some(4_000));
+        budget.set_short_of_memory(false);
+        // A limit far above the budget: the line, 96,000, is never near.
+        budget.set_memory_reading(100_000, 0);
+        assert!(budget.keep_group(2_001).is_none(), "over the cap of 2,000");
+        assert_eq!(budget.group_bytes(), 0, "a refused group is not counted");
+        let first = budget.keep_group(1_500).expect("within the cap");
+        assert!(!budget.past_group_line(), "room left in the cap");
+        assert!(budget.keep_group(501).is_none(), "the cap would be passed");
+        let second = budget.keep_group(500).expect("the cap's last bytes");
+        assert_eq!(budget.group_bytes(), 2_000);
+        assert!(budget.past_group_line(), "a full cap is past the line");
+        drop(second);
+        assert!(!budget.past_group_line(), "a group let go makes room");
+        drop(first);
+        assert_eq!(budget.group_bytes(), 0);
     }
 
     /// Runs past the group line are kept within a quarter of the budget, none

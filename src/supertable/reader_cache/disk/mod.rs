@@ -556,7 +556,7 @@ pub(crate) use fetch::{
 };
 #[cfg(feature = "test-helpers")]
 pub use heap::free_elsewhere;
-pub(crate) use heap::{CachedSessions, HeapBudget, HeapReservation, RunCharge};
+pub(crate) use heap::{CachedSessions, GroupCharge, HeapBudget, HeapReservation, RunCharge};
 pub(crate) use live::{CachedAheadOfCommit, LiveSuperfiles};
 use live::{LiveSets, LiveTables};
 pub(crate) use scratch::RunScratch;
