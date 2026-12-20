@@ -27,7 +27,11 @@
 //! memory is under the group line of the heap budget it counts against, that
 //! of the table's disk cache when the section reads through one. Past it, a
 //! group is decoded for the reads that hold it and freed when they let it go
-//! (see [`GroupCells`]).
+//! (see [`GroupCells`]). A statement's hold of some of a group's columns keeps
+//! those columns' runs and not the group, under the line too: a group holds
+//! every column of its type, so keeping it whole for a query of one column
+//! of a table of thousands would keep the statistics of all of them, for as
+//! long as the handle lives.
 //!
 //! Layout, little-endian:
 //!
@@ -1538,12 +1542,13 @@ impl FixedHeader {
 #[derive(Default)]
 struct GroupCell {
     /// The group, decoded and checked: set when its bytes are read and
-    /// decode while the process is under the group line, and kept from then
-    /// on (see [`GroupCells`]).
+    /// decode while the process is under the group line, for a read that
+    /// keeps it whole ([`SummariesSection::keep`]), and kept from then on
+    /// (see [`GroupCells`]).
     decoded: OnceLock<Arc<Group>>,
-    /// The group, decoded for a statement that holds it while the process
-    /// is past the group line, so not kept: readable through here while
-    /// anyone holds it, and gone, uncounted, when the last does.
+    /// The group, decoded for a statement that holds it and not kept, past
+    /// the group line or held for some of its columns' runs: readable through
+    /// here while anyone holds it, and gone, uncounted, when the last does.
     passing: Mutex<Weak<Group>>,
     /// Why the group does not decode, or disagrees with the directory: set
     /// the first time its bytes are read and found so, and kept, since the
@@ -1666,6 +1671,17 @@ impl DecodeStop<'_> {
             .is_some_and(|done| done.load(Ordering::Acquire))
             || self.statement.is_some_and(CancellationToken::is_cancelled)
     }
+}
+
+/// What a group decoded with memory to spare is kept as, by what its readers go on to read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeepAs {
+    /// The whole group: a read of one row's column walks the row's other columns next, and a
+    /// writer's hold reads every group.
+    Group,
+    /// The runs of the columns asked, alone, when the group holds other columns too: a
+    /// statement's hold, or a load ahead of one, reads those columns and no others.
+    Asked,
 }
 
 impl HeldGroups {
@@ -2244,7 +2260,7 @@ impl SummariesSection {
             }
         });
         held.extend(
-            self.hold_group_indices(unkept, columns, stop)
+            self.hold_group_indices(unkept, columns, KeepAs::Asked, stop)
                 .into_iter()
                 .map(|(_, group)| group),
         );
@@ -2259,6 +2275,7 @@ impl SummariesSection {
         drop(self.hold_group_indices(
             self.unkept_groups_of(columns).collect(),
             columns,
+            KeepAs::Asked,
             DecodeStop {
                 warm_done: Some(warm_done),
                 statement: None,
@@ -2363,12 +2380,14 @@ impl SummariesSection {
 
     /// The groups `indices`, held: the kept ones taken as they are, which
     /// holds them, and the rest read and decoded (see
-    /// [`Self::decode_group_indices`]), until `stop` is raised. A group that
-    /// is defective, or whose read failed, is left out.
+    /// [`Self::decode_group_indices`]) and kept as `keep_as` says, until
+    /// `stop` is raised. A group that is defective, or whose read failed, is
+    /// left out.
     fn hold_group_indices(
         &self,
         mut indices: Vec<usize>,
         wanted: &[FieldId],
+        keep_as: KeepAs,
         stop: DecodeStop<'_>,
     ) -> Vec<(usize, Arc<Group>)> {
         indices.sort_unstable();
@@ -2386,7 +2405,7 @@ impl SummariesSection {
                 None => cell.defect.get().is_none(),
             }
         });
-        held.extend(self.decode_group_indices(indices, wanted, stop));
+        held.extend(self.decode_group_indices(indices, wanted, keep_as, stop));
         held
     }
 
@@ -2399,11 +2418,13 @@ impl SummariesSection {
     /// The groups' cells are locked before their bytes are read, in
     /// ascending order as every caller locks them, so loads of the same
     /// groups arriving together fetch them once: the one that comes second
-    /// waits for the first and takes what it kept.
+    /// waits for the first and takes what it kept. A group decoded is kept as
+    /// `keep_as` says ([`Self::keep`]).
     fn decode_group_indices(
         &self,
         mut indices: Vec<usize>,
         wanted: &[FieldId],
+        keep_as: KeepAs,
         stop: DecodeStop<'_>,
     ) -> Vec<(usize, Arc<Group>)> {
         let mut decoded = Vec::with_capacity(indices.len());
@@ -2443,7 +2464,7 @@ impl SummariesSection {
                 break;
             }
             decoded.extend(
-                self.fill_group(index, result, source.reads_remotely(), wanted)
+                self.fill_group(index, result, source.reads_remotely(), wanted, keep_as)
                     .map(|group| (index, group)),
             );
         }
@@ -2481,8 +2502,12 @@ impl SummariesSection {
                 .verified(&self.groups)
                 .then(HeldGroups::default);
         }
-        let held =
-            self.hold_group_indices((0..self.groups.len()).collect(), &[], DecodeStop::default());
+        let held = self.hold_group_indices(
+            (0..self.groups.len()).collect(),
+            &[],
+            KeepAs::Group,
+            DecodeStop::default(),
+        );
         (held.len() == self.groups.len())
             .then(|| HeldGroups(held.into_iter().map(|(_, group)| group).collect()))
     }
@@ -2605,7 +2630,13 @@ impl SummariesSection {
         let (offset, length) = self.groups[index];
         let source = self.source.load_full();
         let bytes = source.read(&self.groups, index, offset, length);
-        let group = self.fill_group(index, bytes, source.reads_remotely(), &[column])?;
+        let group = self.fill_group(
+            index,
+            bytes,
+            source.reads_remotely(),
+            &[column],
+            KeepAs::Group,
+        )?;
         Some(match cell.decoded.get() {
             Some(kept) => GroupRef::Kept(kept),
             None => GroupRef::Passing(group),
@@ -2636,6 +2667,7 @@ impl SummariesSection {
         result: Result<Bytes, SummariesError>,
         remote: bool,
         wanted: &[FieldId],
+        keep_as: KeepAs,
     ) -> Option<Arc<Group>> {
         let cell = self.cells.cells.get(index)?;
         let bytes = match result {
@@ -2651,8 +2683,8 @@ impl SummariesSection {
         cell.read_worked();
         match self.decode_checked(index, &bytes) {
             Ok(group) => {
-                let group = self.keep(index, group, bytes.len(), wanted);
-                if cell.decoded.get().is_none() {
+                let (group, past_the_line) = self.keep(index, group, bytes.len(), wanted, keep_as);
+                if past_the_line && cell.decoded.get().is_none() {
                     self.learn_slices(index, &bytes);
                 }
                 Some(group)
@@ -2666,14 +2698,30 @@ impl SummariesSection {
     }
 
     /// Keep group `index`, decoded from `bytes` bytes, in its cell, counted
-    /// against the section's budget ([`GroupSource::heap_budget`]). While
-    /// the process is past the group line ([`HeapBudget::keeps_group`]) the
-    /// group passes through the cell instead, while someone holds it, so
+    /// against the section's budget ([`GroupSource::heap_budget`]), and
+    /// return it with whether the process is past the group line.
+    ///
+    /// The group passes through the cell instead, while someone holds it, so
     /// readers holding it together share one decode, and the runs of
     /// `wanted` in it are kept as rows of their own where the budget lets
-    /// them ([`Self::keep_runs`]). The caller holds the cell's `reading`
-    /// lock and found nothing kept under it, so this is the one decode kept.
-    fn keep(&self, index: usize, group: Group, bytes: usize, wanted: &[FieldId]) -> Arc<Group> {
+    /// them ([`Self::keep_runs`]):
+    ///  - while the process is past the group line ([`HeapBudget::keeps_group`]);
+    ///  - when `keep_as` is [`KeepAs::Asked`] and the group holds a column
+    ///    `wanted` does not name, under a budget: the asked columns' runs are
+    ///    what the reads go on to read, and the group would keep every other
+    ///    column of its type besides. With no budget nothing counts or keeps
+    ///    runs, so the group is kept whole as before.
+    ///
+    /// The caller holds the cell's `reading` lock and found nothing kept
+    /// under it, so this is the one decode kept.
+    fn keep(
+        &self,
+        index: usize,
+        group: Group,
+        bytes: usize,
+        wanted: &[FieldId],
+        keep_as: KeepAs,
+    ) -> (Arc<Group>, bool) {
         let cell = &self.cells.cells[index];
         let budget = self.bind_budget(self.source.load().heap_budget());
         #[cfg(test)]
@@ -2691,17 +2739,31 @@ impl SummariesSection {
             budget: Some(budget),
             ..group
         });
-        if budget.keeps_group(bytes as u64) {
+        let whole = keep_as == KeepAs::Group
+            || !budget.has_budget()
+            || self.group_holds_only(index, wanted);
+        if whole && budget.keeps_group(bytes as u64) {
             let _ = cell.decoded.set(Arc::clone(&group));
-        } else {
-            *cell.passing.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&group);
-            self.keep_runs(index, &group, bytes, wanted, budget);
+            return (group, false);
         }
-        group
+        *cell.passing.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&group);
+        self.keep_runs(index, &group, bytes, wanted, budget);
+        // A whole group not kept was refused at the line; one held for its asked runs asks.
+        let past_the_line = whole || budget.past_group_line();
+        (group, past_the_line)
     }
 
-    /// Keep each run of `wanted` in group `index`, decoded past the group
-    /// line from `bytes` bytes, as rows of its own, where `budget` lets it
+    /// Whether every run in group `index` is a run of one of `columns`, so a
+    /// hold of them reads all of it.
+    fn group_holds_only(&self, index: usize, columns: &[FieldId]) -> bool {
+        self.directory
+            .iter()
+            .filter(|entry| entry.group as usize == index)
+            .all(|entry| columns.contains(&entry.field))
+    }
+
+    /// Keep each run of `wanted` in group `index`, decoded from `bytes` bytes
+    /// and not kept whole ([`Self::keep`]), as rows of its own, where `budget` lets it
     /// ([`HeapBudget::keep_run`]): a later read of the run reads them, and
     /// decodes nothing. The run is let in on its share of `bytes` and
     /// counted at the size of its copy. The first copy of a run is kept.
@@ -2744,7 +2806,7 @@ impl SummariesSection {
                 group = index,
                 kept,
                 statistics_run_bytes = budget.run_bytes(),
-                "statistics runs kept past the group line"
+                "statistics runs kept without their group"
             );
         }
     }
@@ -3112,7 +3174,7 @@ impl SummariesSection {
         let large: Vec<usize> = (0..self.groups.len())
             .filter(|&index| self.groups[index].1 >= SLICE_FLOOR_BYTES)
             .collect();
-        drop(self.decode_group_indices(large, &[], DecodeStop::default()));
+        drop(self.decode_group_indices(large, &[], KeepAs::Group, DecodeStop::default()));
         for cell in &self.cells.cells {
             cell.decodes.store(0, Ordering::Relaxed);
             cell.slice_reads.store(0, Ordering::Relaxed);
@@ -5990,13 +6052,14 @@ mod tests {
                 .is_empty()
         );
 
-        // Back under the group line after learning, a miss keeps the whole group again, even with
-        // the runs past their cap.
+        // Back under the group line after learning, a row's read of a column misses into a whole
+        // read that keeps the group again, even with the runs past their cap.
         let (budget, _cache, section) = wide_cached(&bytes, (true, false)).await;
         section.learn_large_groups();
         budget.set_past_run_line(true);
         budget.set_past_group_line(false);
-        drop(section.hold_groups_of(&[FieldId(WIDE_INTS + 1)]));
+        let column = FieldId(WIDE_INTS + 1);
+        assert_eq!(section.stat(1, column), whole.stat(1, column));
         assert_eq!(section.kept_groups(), 1, "the group is kept");
         assert_eq!(section.group_slice_reads(), 0);
 
@@ -6014,6 +6077,50 @@ mod tests {
         assert!(
             plain.passing_runs.get().is_none(),
             "no held runs without a cache"
+        );
+    }
+
+    /// Under the group line, a statement's hold of one column whose group holds other columns
+    /// too keeps that column's runs, not the group: a table of thousands of columns of one type
+    /// must not keep every column's statistics for a query of one.
+    ///  - the shared group is not kept, the column's runs are;
+    ///  - a second hold of the column decodes nothing, and the column reads as written;
+    ///  - a hold of every column the group holds keeps it whole.
+    #[tokio::test]
+    async fn under_the_line_a_hold_of_one_column_keeps_its_runs_not_its_shared_group() {
+        let (bytes, whole) = wide_section();
+        let (_, _cache, section) = wide_cached(&bytes, (false, false)).await;
+        let column = FieldId(WIDE_INTS + 1);
+        let index = group_of(&section, column);
+        let shared: Vec<FieldId> = section
+            .directory
+            .iter()
+            .filter(|entry| entry.group as usize == index)
+            .map(|entry| entry.field)
+            .collect();
+        assert!(
+            shared.iter().any(|&field| field != column),
+            "the group holds other columns"
+        );
+
+        drop(section.hold_groups_of(&[column]));
+        assert_eq!(section.kept_groups(), 0, "the shared group is not kept");
+        assert!(section.kept_runs() > 0, "the column's runs are");
+        let decodes = section.group_decodes();
+        drop(section.hold_groups_of(&[column]));
+        assert_eq!(
+            section.group_decodes(),
+            decodes,
+            "a second hold decodes nothing"
+        );
+        assert_same(&section, &whole, &[column]);
+        assert_eq!(section.group_decodes(), decodes, "nor does reading it");
+
+        drop(section.hold_groups_of(&shared));
+        assert_eq!(
+            section.kept_groups(),
+            1,
+            "a hold of every column it holds keeps it whole"
         );
     }
 

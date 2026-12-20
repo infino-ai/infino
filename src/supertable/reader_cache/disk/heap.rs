@@ -516,6 +516,12 @@ impl HeapBudget {
         heap_budget_bytes()
     }
 
+    /// Whether there is a budget: with none, nothing counts against it and no
+    /// statistics run is kept ([`Self::keep_run`]).
+    pub(crate) fn has_budget(&self) -> bool {
+        self.budget().is_some()
+    }
+
     /// Make this test budget see the process as short of memory, or not.
     #[cfg(test)]
     pub(crate) fn set_short_of_memory(&self, short: bool) {

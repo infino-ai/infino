@@ -2299,7 +2299,7 @@ mod tests {
     /// through the production line math.
     #[derive(Clone, Copy, Debug)]
     enum Memory {
-        /// Well under the line: every group read is kept, as on main.
+        /// Well under the line: what a read asks is kept, its groups or its columns' runs.
         Spare,
         /// Over the line before anything is read: every group read is let go.
         PastTheLine,
@@ -2380,6 +2380,11 @@ mod tests {
         }
     }
 
+    /// The statistics runs the sections keep as rows of their own.
+    fn kept_runs(sections: &[Arc<SummariesSection>]) -> usize {
+        sections.iter().map(|section| section.kept_runs()).sum()
+    }
+
     /// The groups the sections hold now, and keep.
     fn held_and_kept(sections: &[Arc<SummariesSection>]) -> (usize, usize) {
         sections.iter().fold((0, 0), |(held, kept), section| {
@@ -2441,8 +2446,9 @@ mod tests {
 
     /// Over cold sections a budget charges, the streaming prune reads them a run at a time, with
     /// runs of a section each and runs that split the table between sections, and keeps what the
-    /// whole-table prune keeps for every routed predicate. With memory to spare it keeps the
-    /// groups it read, as main does; past the line it keeps none; either way it holds none after.
+    /// whole-table prune keeps for every routed predicate. With memory to spare it keeps what it
+    /// read, the groups or the asked columns' runs; past the line it keeps no group; either way it
+    /// holds none after.
     #[tokio::test(flavor = "multi_thread")]
     async fn over_cold_budgeted_sections_the_streaming_prune_reads_runs_and_keeps_what_the_whole_table_prune_keeps()
      {
@@ -2470,7 +2476,7 @@ mod tests {
                     match memory {
                         Memory::Spare if runs > 0 => {
                             assert!(
-                                kept > 0,
+                                kept + kept_runs(&sections) > 0,
                                 "{how}: with memory to spare it keeps what it read"
                             )
                         }
