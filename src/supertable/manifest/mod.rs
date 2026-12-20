@@ -3077,12 +3077,18 @@ impl ManifestSnapshot {
         &self,
         known: &HashSet<ContentHash>,
     ) -> Result<HashSet<Uuid>, ManifestLoadError> {
+        if let Some(by_part) = self.resident_superfiles_by_part() {
+            return Ok(by_part
+                .filter(|(part, _)| !known.contains(&part.content_hash))
+                .flat_map(|(_, in_part)| in_part.iter().map(|entry| entry.superfile_id))
+                .collect());
+        }
         let mut ids = HashSet::new();
-        self.visit_superfiles_of(
+        self.visit_parts_unkept(
             |part| !known.contains(&part.content_hash),
             false,
-            |entries| {
-                ids.extend(entries.iter().map(|e| e.superfile_id));
+            |part| {
+                ids.extend(part.superfiles.iter().map(|e| e.superfile_id));
                 false
             },
         )
@@ -3107,18 +3113,26 @@ impl ManifestSnapshot {
         Ok((was, now))
     }
 
-    /// Hands `visit` every superfile the table lists, a part at a time (see
-    /// [`Self::visit_superfiles_of`]), so a lazily loaded handle holds no
-    /// more than the parts in flight.
+    /// Hands `visit` every superfile the table lists: the resident
+    /// superfiles at once when they are the whole table, as reading them
+    /// costs no I/O (a slow vector state's flat view is the whole table even
+    /// where it does not split by part); otherwise each part's as it is
+    /// read, without being kept or its statistics read (see
+    /// [`Self::visit_parts_unkept`]), so a lazily loaded handle holds no more
+    /// than the parts in flight.
     pub(crate) async fn visit_listed_superfiles(
         &self,
         mut visit: impl FnMut(&[Arc<SuperfileEntry>]),
     ) -> Result<(), ManifestLoadError> {
-        self.visit_superfiles_of(
+        if let Some(all) = self.resident_superfiles() {
+            visit(&all);
+            return Ok(());
+        }
+        self.visit_parts_unkept(
             |_| true,
             false,
-            |superfiles| {
-                visit(superfiles);
+            |part| {
+                visit(&part.superfiles);
                 false
             },
         )
@@ -3161,29 +3175,6 @@ impl ManifestSnapshot {
                 .flat_map(|part| part.superfiles.iter().cloned())
                 .collect(),
         ))
-    }
-
-    /// Hands the superfiles of each part `select` keeps to `visit`, newest
-    /// part first, until `visit` returns `true`: from the flat view with no
-    /// I/O when it holds every part's superfiles, otherwise through
-    /// [`Self::visit_parts_unkept`]. `select` applies to both.
-    async fn visit_superfiles_of(
-        &self,
-        select: impl Fn(&ManifestPartEntry) -> bool,
-        statistics: bool,
-        mut visit: impl FnMut(&[Arc<SuperfileEntry>]) -> bool,
-    ) -> Result<(), ManifestLoadError> {
-        if let Some(by_part) = self.resident_superfiles_by_part() {
-            let by_part: Vec<_> = by_part.collect();
-            for (_, in_part) in by_part.into_iter().rev().filter(|(part, _)| select(part)) {
-                if visit(in_part) {
-                    break;
-                }
-            }
-            return Ok(());
-        }
-        self.visit_parts_unkept(select, statistics, |part| visit(&part.superfiles))
-            .await
     }
 
     /// Hands each part `select` keeps to `visit`, newest part first, until
