@@ -138,10 +138,13 @@ use crate::{
 /// - `scalar`: id + scalar + FTS columns, no vectors. What the search TVFs bind to.
 /// - `scan`: `scalar` with non-FTS strings viewed as `Utf8View`
 ///   (`view_string_schema`). What the provider plans against.
+/// - `scan_columns`: each `scan` column's index by name, so a lookup of the
+///   few columns a predicate names does not search a wide schema by name.
 #[derive(Clone)]
 pub(crate) struct SqlSchemas {
     scalar: SchemaRef,
     scan: SchemaRef,
+    scan_columns: Arc<HashMap<String, usize>>,
 }
 
 impl SqlSchemas {
@@ -153,6 +156,12 @@ impl SqlSchemas {
     /// String-viewed schema the provider plans against.
     pub(crate) fn scan(&self) -> &SchemaRef {
         &self.scan
+    }
+
+    /// The index in [`Self::scan`] of the column `name`, the first of that
+    /// name as [`Schema::index_of`] finds it; `None` when it has none.
+    pub(crate) fn scan_column(&self, name: &str) -> Option<usize> {
+        self.scan_columns.get(name).copied()
     }
 }
 
@@ -168,7 +177,15 @@ pub(crate) fn build_sql_schemas(manifest: &ManifestSnapshot) -> SqlSchemas {
     let fts_configs = manifest.fts_configs();
     let fts: HashSet<&str> = fts_configs.iter().map(|c| c.column.as_str()).collect();
     let scan = view_string_schema(&scalar, &fts);
-    SqlSchemas { scalar, scan }
+    let mut scan_columns = HashMap::with_capacity(scan.fields().len());
+    for (i, field) in scan.fields().iter().enumerate() {
+        scan_columns.entry(field.name().clone()).or_insert(i);
+    }
+    SqlSchemas {
+        scalar,
+        scan,
+        scan_columns: Arc::new(scan_columns),
+    }
 }
 
 /// Name of the count column in [`SupertableReader::value_counts`]'s rows:
@@ -1162,8 +1179,9 @@ impl SupertableReader {
         &self,
         predicates: &[Expr],
     ) -> Result<(Arc<DFSchema>, ExprSimplifier), QueryError> {
-        let scan = Arc::clone(self.sql_schemas().scan());
-        let read = scan_columns_read(&scan, predicates);
+        let schemas = self.sql_schemas();
+        let scan = Arc::clone(schemas.scan());
+        let read = scan_columns_read(|name| schemas.scan_column(name), predicates);
         let schema = Arc::new(
             DFSchema::try_from(
                 scan.project(&read)
@@ -1201,9 +1219,10 @@ impl SupertableReader {
                 .table_provider(TABLE_NAME)
                 .await
                 .and_then(|provider| {
-                    let projection = read
-                        .as_deref()
-                        .map(|read| scan_columns_read(&provider.schema(), read));
+                    let projection = read.as_deref().map(|read| {
+                        let schema = provider.schema();
+                        scan_columns_read(|name| schema.index_of(name).ok(), read)
+                    });
                     LogicalPlanBuilder::scan(TABLE_NAME, provider_as_source(provider), projection)?
                         .build()
                 })
@@ -1607,14 +1626,15 @@ fn count_where_name(i: usize) -> String {
     format!("count_{i}")
 }
 
-/// The indices, in `schema`, of the columns `exprs` name, in the schema's
-/// order. A name `schema` does not hold is left out, for planning against
-/// the narrowed schema to report as it would against the whole one.
-fn scan_columns_read(schema: &Schema, exprs: &[Expr]) -> Vec<usize> {
+/// The indices of the columns `exprs` name, as `index_of` finds them in
+/// the schema they are planned against, in the schema's order. A name the
+/// schema does not hold is left out, for planning against the narrowed
+/// schema to report as it would against the whole one.
+fn scan_columns_read(index_of: impl Fn(&str) -> Option<usize>, exprs: &[Expr]) -> Vec<usize> {
     let mut read: Vec<usize> = exprs
         .iter()
         .flat_map(Expr::column_refs)
-        .filter_map(|column| schema.index_of(&column.name).ok())
+        .filter_map(|column| index_of(&column.name))
         .collect();
     read.sort_unstable();
     read.dedup();
@@ -2768,6 +2788,25 @@ mod tests {
             Arc::ptr_eq(&a, &b),
             "sql_schemas must be cached (same Arc), not recomputed per call",
         );
+    }
+
+    /// Each scan column's cached index is the one `Schema::index_of` finds,
+    /// and a name the scan does not hold has none.
+    #[test]
+    fn scan_column_finds_each_column_as_index_of_does() {
+        let st = Supertable::create(options_id_cat_title()).expect("create");
+        let schemas = st.reader().expect("reader").sql_schemas();
+        let scan = schemas.scan();
+        assert!(!scan.fields().is_empty());
+        for field in scan.fields() {
+            assert_eq!(
+                schemas.scan_column(field.name()),
+                scan.index_of(field.name()).ok(),
+                "{}",
+                field.name()
+            );
+        }
+        assert_eq!(schemas.scan_column("no_such_column"), None);
     }
 
     /// A NULL string value survives the view scan + output coercion.
