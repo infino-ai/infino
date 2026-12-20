@@ -543,12 +543,18 @@ pub(crate) fn scalar_value_may_match(
     if min.is_null() || max.is_null() {
         return true;
     }
-    let Some((v, min, max)) = comparable(value, min, max) else {
-        return true;
-    };
-    let (min, max) = (&min, &max);
-    let cmp_v_min = v.partial_cmp(min);
-    let cmp_v_max = v.partial_cmp(max);
+    compare(value, min, max).is_none_or(|orders| keeps(op, &orders))
+}
+
+/// Whether a file whose bounds stand in `orders` to a literal may hold a
+/// row that `op` keeps: [`scalar_value_may_match`]'s answer once the values
+/// are compared.
+fn keeps(op: ScalarOp, orders: &Orders) -> bool {
+    let Orders {
+        v_min: cmp_v_min,
+        v_max: cmp_v_max,
+        min_max,
+    } = *orders;
     match op {
         // keep iff min <= v <= max
         ScalarOp::Eq => match (cmp_v_min, cmp_v_max) {
@@ -557,7 +563,7 @@ pub(crate) fn scalar_value_may_match(
         },
         // prune only when the superfile is a single constant == v
         ScalarOp::NotEq => {
-            let constant = min.partial_cmp(max) == Some(Ordering::Equal);
+            let constant = min_max == Some(Ordering::Equal);
             let equals_v = cmp_v_min == Some(Ordering::Equal);
             !(constant && equals_v)
         }
@@ -570,6 +576,79 @@ pub(crate) fn scalar_value_may_match(
         // keep iff max >= v
         ScalarOp::GtEq => !matches!(cmp_v_max, Some(Ordering::Greater)),
     }
+}
+
+/// How a literal compares with a file's bounds, and the bounds with each
+/// other, once they are in one type ([`compare`]). `None` where the values
+/// do not order.
+#[derive(Clone, Copy)]
+struct Orders {
+    /// The literal against the lower bound.
+    v_min: Option<Ordering>,
+    /// The literal against the upper bound.
+    v_max: Option<Ordering>,
+    /// The lower bound against the upper.
+    min_max: Option<Ordering>,
+}
+
+impl Orders {
+    /// The orders of `v`, `min` and `max`, values of one totally ordered type.
+    fn of<T: Ord>(v: T, min: T, max: T) -> Self {
+        Self {
+            v_min: Some(v.cmp(&min)),
+            v_max: Some(v.cmp(&max)),
+            min_max: Some(min.cmp(&max)),
+        }
+    }
+}
+
+/// How `value` compares with `min` and `max`, or `None` when they cannot be
+/// compared exactly, in which case the file is kept. Strings of any width
+/// compare as their text and integers of any width and sign as their
+/// values. That is the answer [`comparable`]'s promotions give wherever
+/// they are exact, without casting three values through arrays and back
+/// for every file a prune tests; an unsigned value past `i64::MAX`, which
+/// no cast to `Int64` holds and so kept the file, is compared as it is.
+/// Any other pair is promoted as [`comparable`] promotes it.
+fn compare(value: &ScalarValue, min: &ScalarValue, max: &ScalarValue) -> Option<Orders> {
+    if let (Some(v), Some(lo), Some(hi)) = (text(value), text(min), text(max)) {
+        return Some(Orders::of(v, lo, hi));
+    }
+    if let (Some(v), Some(lo), Some(hi)) = (integer(value), integer(min), integer(max)) {
+        return Some(Orders::of(v, lo, hi));
+    }
+    let (v, min, max) = comparable(value, min, max)?;
+    Some(Orders {
+        v_min: v.partial_cmp(&min),
+        v_max: v.partial_cmp(&max),
+        min_max: min.partial_cmp(&max),
+    })
+}
+
+/// The text of a non-null string value of any width.
+fn text(value: &ScalarValue) -> Option<&str> {
+    match value {
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// The value of a non-null integer of any width and sign, in a type that
+/// holds every one of them.
+fn integer(value: &ScalarValue) -> Option<i128> {
+    Some(match value {
+        ScalarValue::Int8(Some(v)) => i128::from(*v),
+        ScalarValue::Int16(Some(v)) => i128::from(*v),
+        ScalarValue::Int32(Some(v)) => i128::from(*v),
+        ScalarValue::Int64(Some(v)) => i128::from(*v),
+        ScalarValue::UInt8(Some(v)) => i128::from(*v),
+        ScalarValue::UInt16(Some(v)) => i128::from(*v),
+        ScalarValue::UInt32(Some(v)) => i128::from(*v),
+        ScalarValue::UInt64(Some(v)) => i128::from(*v),
+        _ => return None,
+    })
 }
 
 /// The literal and the bounds brought into one type for comparison, or
@@ -1397,6 +1476,144 @@ mod tests {
             &imax,
             ScalarOp::Eq,
             &ScalarValue::Int64(Some(3))
+        ));
+    }
+
+    /// What [`scalar_value_may_match`] answers when the values go through
+    /// [`comparable`]'s casts, as strings and integers did before they were
+    /// compared directly.
+    fn may_match_by_cast(
+        min: &ScalarValue,
+        max: &ScalarValue,
+        op: ScalarOp,
+        value: &ScalarValue,
+    ) -> bool {
+        if min.is_null() || max.is_null() {
+            return true;
+        }
+        comparable(value, min, max).is_none_or(|(v, lo, hi)| {
+            let orders = Orders {
+                v_min: v.partial_cmp(&lo),
+                v_max: v.partial_cmp(&hi),
+                min_max: lo.partial_cmp(&hi),
+            };
+            keeps(op, &orders)
+        })
+    }
+
+    /// Every operator a scalar predicate takes.
+    const OPS: [ScalarOp; 6] = [
+        ScalarOp::Eq,
+        ScalarOp::NotEq,
+        ScalarOp::Lt,
+        ScalarOp::LtEq,
+        ScalarOp::Gt,
+        ScalarOp::GtEq,
+    ];
+
+    /// Strings of every width compare as their text, which answers as the
+    /// casts to the widest string type did, for every operator, bound order
+    /// and width on either side.
+    #[test]
+    fn strings_of_any_width_compare_as_the_casts_did() {
+        let widths: [fn(&str) -> ScalarValue; 3] = [
+            |s| ScalarValue::Utf8(Some(s.to_owned())),
+            |s| ScalarValue::LargeUtf8(Some(s.to_owned())),
+            |s| ScalarValue::Utf8View(Some(s.to_owned())),
+        ];
+        let words = [
+            "",
+            "a",
+            "apple",
+            "apples",
+            "kiwi",
+            "pear",
+            "Pear",
+            "\u{e9}t\u{e9}",
+            "zebra",
+        ];
+        for lo in words {
+            for hi in words {
+                for v in words {
+                    for (wb, wv) in [(0, 1), (1, 0), (1, 2), (2, 1), (1, 1), (0, 2)] {
+                        let (min, max, value) = (widths[wb](lo), widths[wb](hi), widths[wv](v));
+                        for op in OPS {
+                            assert_eq!(
+                                scalar_value_may_match(&min, &max, op, &value),
+                                may_match_by_cast(&min, &max, op, &value),
+                                "{value:?} {op:?} within [{min:?}, {max:?}]"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Integers of every width and sign compare as their values, which
+    /// answers as the casts to `Int64` did wherever those were exact.
+    #[test]
+    fn integers_of_any_width_compare_as_the_casts_did() {
+        let values = [i64::MIN, -300, -1, 0, 1, 7, 127, 255, 40_000, i64::MAX];
+        let as_type = |v: i64, t: usize| -> Option<ScalarValue> {
+            Some(match t {
+                0 => ScalarValue::Int8(Some(i8::try_from(v).ok()?)),
+                1 => ScalarValue::Int32(Some(i32::try_from(v).ok()?)),
+                2 => ScalarValue::Int64(Some(v)),
+                3 => ScalarValue::UInt8(Some(u8::try_from(v).ok()?)),
+                _ => ScalarValue::UInt64(Some(u64::try_from(v).ok()?)),
+            })
+        };
+        for lo in values {
+            for hi in values {
+                for v in values {
+                    for tb in 0..5 {
+                        for tv in 0..5 {
+                            let (Some(min), Some(max), Some(value)) =
+                                (as_type(lo, tb), as_type(hi, tb), as_type(v, tv))
+                            else {
+                                continue;
+                            };
+                            for op in OPS {
+                                assert_eq!(
+                                    scalar_value_may_match(&min, &max, op, &value),
+                                    may_match_by_cast(&min, &max, op, &value),
+                                    "{value:?} {op:?} within [{min:?}, {max:?}]"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// An unsigned value past `i64::MAX`, which no cast to `Int64` held
+    /// exactly (so the file was kept), is compared as the value it is.
+    #[test]
+    fn an_unsigned_value_past_the_signed_range_is_compared() {
+        let big = u64::MAX;
+        let (min, max) = (
+            ScalarValue::UInt64(Some(big)),
+            ScalarValue::UInt64(Some(big)),
+        );
+        assert!(!scalar_value_may_match(
+            &min,
+            &max,
+            ScalarOp::Eq,
+            &ScalarValue::Int64(Some(5))
+        ));
+        assert!(scalar_value_may_match(
+            &min,
+            &max,
+            ScalarOp::Gt,
+            &ScalarValue::Int64(Some(5))
+        ));
+        assert!(may_match_by_cast(
+            &min,
+            &max,
+            ScalarOp::Eq,
+            &ScalarValue::Int64(Some(5))
         ));
     }
 
