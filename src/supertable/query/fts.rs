@@ -2754,7 +2754,18 @@ impl SupertableReader {
         // queue — measured at 1M post-compact as one ~6 ms-starved slice
         // per query gating a 9.6 ms wall over ~6 ms of actual work.
         let reader_pool = Arc::clone(&manifest.options.reader_pool);
+        // Block scoring saves the length arrays' bytes for a round trip or two more. Its gain
+        // grows with the rows the query's files hold together, read side by side, while the
+        // rounds it costs stay the same: a query over a few files, where the arrays come in
+        // about one round's time anyway, reads them whole beside the postings.
         let block_scoring_min_rows = manifest.options.block_scoring_min_rows;
+        let query_rows: u64 = kept_refs.iter().map(|entry| entry.n_docs).sum();
+        let block_scoring_min_rows = match query_rows
+            >= block_scoring_min_rows.saturating_mul(BLOCK_SCORING_MIN_QUERY_FILES)
+        {
+            true => block_scoring_min_rows,
+            false => u64::MAX,
+        };
 
         // One shared fan-out (`query::dispatch::fanout`) — the same
         // orchestrator the vector path uses. It warms the tombstone
@@ -5782,6 +5793,11 @@ struct WorkUnit {
 /// the scales we benchmark (1.25M docs/superfile after 10M × cpus/2
 /// row-shard) are well above this floor.
 const SUBRANGE_MIN_DOCS: u32 = 50_000;
+
+/// How many times the options' `block_scoring_min_rows` the files a ranked search reads
+/// must hold together before any is scored by block. Below it the whole length arrays, one byte a
+/// row and read side by side, take about the time of the round trip block scoring adds.
+const BLOCK_SCORING_MIN_QUERY_FILES: u64 = 64;
 
 /// How many times a checked unit grows the rows it scores after a round in
 /// which fewer than `k` of them passed the check.
