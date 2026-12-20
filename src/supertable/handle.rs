@@ -90,7 +90,11 @@ use crate::{
         wal::{
             WalStore, gc,
             lease::DEFAULT_LEASE_DURATION,
-            recovery::{RecoveryError, RecoveryReport, scan_and_recover, settle_scope_fenced_off},
+            recovery::{
+                RecoveryError, RecoveryReport, scan_and_recover, scan_and_recover_listed,
+                settle_scope_fenced_off,
+            },
+            state_doc::WalId,
             unfinished::UnfinishedWals,
         },
         writer::{AppendQueue, WriterSlot, builder_options_of},
@@ -1735,6 +1739,16 @@ impl Supertable {
         }
     }
 
+    /// [`Self::recover_unfinished`] over `wal_ids`, from a listing of the logs the caller made.
+    async fn recover_listed(&self, wal_ids: Vec<WalId>) {
+        let recovered =
+            scan_and_recover_listed(self, wal_ids, self.inner.handle_id, DEFAULT_LEASE_DURATION)
+                .await;
+        if let Err(e) = recovered {
+            warn!(error = %e, "recovery sweep failed (best-effort)");
+        }
+    }
+
     /// Index the superfiles the table-level term index does not list and
     /// fold its layers in runs its scratch disk holds, or of at most
     /// `unmeasured_fold_max_bytes` when the disk cannot be read (see
@@ -2120,6 +2134,18 @@ impl Supertable {
     pub(crate) async fn run_gc_sweep_once(&self) -> Result<gc::GcReport, gc::GcError> {
         gc::run_sweep(
             self,
+            Utc::now(),
+            gc::DEFAULT_WAL_GRACE,
+            gc::DEFAULT_SIDECAR_GRACE,
+        )
+        .await
+    }
+
+    /// [`Self::run_gc_sweep_once`] over `listed`, a listing of the logs the caller made.
+    async fn run_gc_sweep_listed(&self, listed: &[String]) -> Result<gc::GcReport, gc::GcError> {
+        gc::run_sweep_listed(
+            self,
+            listed,
             Utc::now(),
             gc::DEFAULT_WAL_GRACE,
             gc::DEFAULT_SIDECAR_GRACE,
@@ -2880,17 +2906,26 @@ async fn build_handle(
     });
     install_disk_cache_pinning(&inner);
     let st = Supertable { inner };
-    if st.inner.options.storage.is_some() {
+    if let Some(storage) = st.inner.options.storage.clone() {
         // Recovery needs the statistics: finishing an update without them writes it into a part
         // of its own. An open without them reads them first only when GC, which reads every log,
-        // finds one recovery would take, or cannot list the logs at all.
-        if st.inner.options.load_statistics {
-            st.recover_unfinished().await;
-        }
-        let left_for_recovery = match st.run_gc_sweep_once().await {
-            Ok(report) => report.n_left_for_recovery > 0,
+        // finds one recovery would take, or cannot list the logs at all. One LIST of the logs
+        // serves both sweeps.
+        let left_for_recovery = match WalStore::new(storage).list().await {
+            Ok(listed) => {
+                if st.inner.options.load_statistics {
+                    st.recover_listed(WalStore::wal_ids_in(&listed)).await;
+                }
+                match st.run_gc_sweep_listed(&listed).await {
+                    Ok(report) => report.n_left_for_recovery > 0,
+                    Err(e) => {
+                        warn!(error = %e, "open-time gc sweep failed (best-effort)");
+                        true
+                    }
+                }
+            }
             Err(e) => {
-                warn!(error = %e, "open-time gc sweep failed (best-effort)");
+                warn!(error = %e, "open-time listing of the logs failed (best-effort)");
                 true
             }
         };
@@ -3617,6 +3652,7 @@ mod tests {
             },
             schema::{FieldId, LegacyNames},
             slow_vector_state::{self, PendingDrainState},
+            wal::persistence::WAL_DIR,
             writer::{
                 CommitListMetadata, DRAIN_CHECKPOINT_SCHEMA, REPACK_CHECKPOINT_SCHEMA,
                 persist_commit_async, scan_cell_parents, split_overflow_cell,
@@ -4018,6 +4054,23 @@ mod tests {
         // No disk cache attached → returns Ok immediately.
         st.wait_until_warm(Duration::from_millis(1))
             .expect("warm no-op");
+    }
+
+    /// An open lists the update logs once, for both its recovery and its GC sweep.
+    #[test]
+    fn an_open_lists_the_update_logs_once() {
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        drop(
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&local)))
+                .expect("create"),
+        );
+        let faults = FaultStorage::wrap(local);
+        let storage: Arc<dyn StorageProvider> = faults.clone();
+        let _st =
+            Supertable::open(default_supertable_options().with_storage(storage)).expect("open");
+        assert_eq!(faults.lists_of(WAL_DIR), 1);
     }
 
     /// A cached SQL session holds the files its statements read, so the downloads their scans
