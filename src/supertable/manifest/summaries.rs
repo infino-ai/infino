@@ -548,7 +548,7 @@ impl ColumnRow<'_> {
     /// The group's kept table sketches. A sketch is only ever added, the
     /// same one whoever takes it, so one left by a panicking reader is
     /// still good.
-    fn kept_values_sketches(&self) -> std::sync::MutexGuard<'_, HashMap<usize, KeptSketch>> {
+    fn kept_values_sketches(&self) -> MutexGuard<'_, HashMap<usize, KeptSketch>> {
         self.group
             .values_sketches
             .lock()

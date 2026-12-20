@@ -439,6 +439,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     ),
     c("Group", "_sliced", NotACache),
     c("Group", "_live", NotACache),
+    c("Group", "_kept", NotACache),
     // The term index.
     c("TermIndex", "root", Metadata("the term index's root")),
     c("TermIndex", "root_uri", NotACache),
