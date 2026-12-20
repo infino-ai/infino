@@ -613,13 +613,14 @@ impl RecordedStats {
     }
 }
 
-/// `entry`'s reader, opened through the cache tiers, and the tier that served it.
+/// `entry`'s reader, opened through the cache tiers, and the tier that served it. Opened as a
+/// [`ReadIntent::Stream`] read: an open starts no download, and a statement that reads toward
+/// whole local copies arms the file instead (see [`download_on_row_read`]).
 async fn open_tiered(
     store: &Arc<dyn SuperfileReaderCache>,
     disk_cache: Option<&Arc<DiskCacheStore>>,
     storage: Option<&Arc<dyn StorageProvider>>,
     entry: &SuperfileEntry,
-    intent: ReadIntent,
 ) -> DfResult<(Arc<SuperfileReader>, OpenTier)> {
     superfile_reader_tiered(
         store,
@@ -628,7 +629,7 @@ async fn open_tiered(
         &entry.uri,
         &entry.storage_path(),
         entry.subsection_offsets.as_ref(),
-        intent,
+        ReadIntent::Stream,
     )
     .await
     .map_err(|e| QueryError::store(e).into())
@@ -647,12 +648,11 @@ async fn open_indexed(
     disk_cache: Option<&Arc<DiskCacheStore>>,
     storage: Option<&Arc<dyn StorageProvider>>,
     entry: &SuperfileEntry,
-    intent: ReadIntent,
     resident: Option<(Arc<SuperfileReader>, OpenTier)>,
 ) -> DfResult<(Arc<SuperfileReader>, OpenTier, Arc<ParquetMetaData>)> {
     let (reader, tier) = match resident {
         Some(resident) => resident,
-        None => open_tiered(store, disk_cache, storage, entry, intent).await?,
+        None => open_tiered(store, disk_cache, storage, entry).await?,
     };
     let indexed = reader
         .parquet_metadata_with_page_index()
@@ -896,7 +896,8 @@ pub(crate) struct SupertableProvider {
     /// to download when a reader first decodes its rows (see [`download_on_row_read`]).
     open_intent: ReadIntent,
     /// This statement, as the files it arms know it: shared by every provider the statement
-    /// builds, so its arms end with the last of them (see [`ArmingStatement`]).
+    /// builds, so its arms end with the last of them (see [`ArmingStatement`]). A cached SQL
+    /// session keeps its provider, so there the session, one snapshot's, holds the arms.
     statement: Arc<ArmingStatement>,
     /// Per-superfile soft-delete (tombstone) overlay. `None` for
     /// in-memory tables with no WAL/mutation surface. When present,
@@ -4465,7 +4466,6 @@ impl SupertableProvider {
                             disk_cache.as_ref(),
                             storage.as_ref(),
                             &entry,
-                            ReadIntent::Stream,
                             resident,
                         )
                         .await?;
@@ -4550,16 +4550,7 @@ impl SupertableProvider {
             );
             let opened = match resident {
                 Some(resident) => resident,
-                None => {
-                    open_tiered(
-                        &store,
-                        disk_cache.as_ref(),
-                        storage.as_ref(),
-                        &entry,
-                        ReadIntent::Stream,
-                    )
-                    .await?
-                }
+                None => open_tiered(&store, disk_cache.as_ref(), storage.as_ref(), &entry).await?,
             };
             download_on_row_read(
                 disk_cache.as_ref(),
@@ -4690,7 +4681,6 @@ impl SupertableProvider {
                         disk_cache.as_ref(),
                         storage.as_ref(),
                         &entry,
-                        ReadIntent::Stream,
                         resident,
                     )
                     .await
@@ -7262,7 +7252,6 @@ impl DeferredOpens {
             self.disk_cache.as_ref(),
             self.storage.as_ref(),
             entry,
-            ReadIntent::Stream,
             resident,
         )
         .await?;

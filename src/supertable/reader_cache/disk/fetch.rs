@@ -1774,7 +1774,8 @@ async fn lazy_background_fill(
             let file_bytes = skip_vec.map_or(size, |(_, vec_len)| size.saturating_sub(vec_len));
             // Past the defer window, files a statement still holds cannot be evicted for the
             // room. With none, skip the download as a Warm open with no room stays lazy: it is
-            // not a failure, so the next statement that decodes the file's rows tries again.
+            // not a failure, so a later statement that arms the file and decodes its rows tries
+            // again.
             match store
                 .reserve_for_fill(uri, fill, file_bytes.saturating_sub(held), true)
                 .await

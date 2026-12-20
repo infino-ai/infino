@@ -284,9 +284,10 @@ struct BlockFile {
 }
 
 /// A statement that arms files to download when a reader first decodes their rows (see
-/// [`BlockCachedSource::download_on_row_read`]), held by the statement while it runs. The files
-/// hold it weakly: once the statement ends, its arms start nothing, so a later statement that
-/// reads by ranges alone never downloads a file for it.
+/// [`BlockCachedSource::download_on_row_read`]), held by the statement while it runs. In a cached
+/// SQL session the statement is the session, which lives for one snapshot of the table. The files
+/// hold it weakly: once it ends, its arms start nothing, so a later statement that reads by ranges
+/// alone never downloads a file for it.
 #[derive(Default)]
 pub(crate) struct ArmingStatement;
 
