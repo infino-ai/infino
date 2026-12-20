@@ -162,9 +162,10 @@ use crate::{
         query::{
             SuperfileHit,
             candidate::{
-                CandidatePlan, ExactContains, ExactFilter, ExactText, LeafKind, PoolFile,
-                RangeColumns, Resolved, SelectionGate, SetSpace, TermMemos, exact_filter,
-                exact_range, like_prune_leaves, negation_covered, range_covers, single_range,
+                CandidatePlan, ExactContains, ExactFilter, ExactText, LIKE_ESCAPE, LeafKind,
+                PoolFile, RangeColumns, Resolved, SelectionGate, SetSpace, TermMemos, exact_filter,
+                exact_range, like_prune_leaves, negation_covered, range_covers, scalar_str,
+                single_range,
             },
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
@@ -192,7 +193,7 @@ use crate::{
             range_counts::{RangeBucket, RangeCounts},
             read_ahead::{ReadAhead, ScanReadAhead},
             schema_adapter::TableExprAdapterFactory,
-            skip::{ColumnTypeGuard, ScalarOp, ScalarPredicate},
+            skip::{ColumnTypeGuard, ScalarOp, ScalarPredicate, ValueFold, ValueMatch, ValueTest},
             sorted::by_key_then_id,
             sql::{NamedColumns, StatementStores},
             superfile_reader::{
@@ -7975,6 +7976,7 @@ impl PruneLowering<'_> {
         // tokens and a lex-range check for a prefix token.
         leaves.extend(like_prune_leaves(filters, self.fts_cols, self.resolve));
         leaves.extend(exprs_to_null_leaves(filters, self.schema));
+        leaves.extend(exprs_to_value_match_leaves(filters, self.schema));
         for filter in filters {
             self.collect_or_leaves(filter, &mut leaves);
         }
@@ -8268,6 +8270,108 @@ fn push_null_leaf(inner: &Expr, want_null: bool, schema: &SchemaRef, out: &mut V
             column: c.name.clone(),
             want_null,
         });
+    }
+}
+
+/// Build prune leaves for the filters in `filters` a string column's value alone decides, which a
+/// superfile's exact value table can rule out: `column LIKE 'p'` / `ILIKE 'p'` with `column` bare
+/// or under `lower()` / `upper()`, and `lower(column) = 'v'` / `upper(column) = 'v'`. A bare
+/// `column = 'v'` is left to the scalar leaf, which already reads the table. `NOT LIKE`, an escape
+/// other than `\`, a non-literal pattern or a non-string column yields no leaf.
+pub(crate) fn exprs_to_value_match_leaves(filters: &[Expr], schema: &SchemaRef) -> Vec<PruneLeaf> {
+    let mut out = Vec::new();
+    for filter in filters {
+        collect_value_match_leaves(filter, schema, &mut out);
+    }
+    out
+}
+
+/// Recurse one filter expression: a `LIKE` or a folded `=` emits a leaf, `AND` and aliases
+/// descend, anything else yields nothing.
+fn collect_value_match_leaves(expr: &Expr, schema: &SchemaRef, out: &mut Vec<PruneLeaf>) {
+    match expr {
+        Expr::Alias(a) => collect_value_match_leaves(&a.expr, schema, out),
+        Expr::BinaryExpr(be) if be.op == Operator::And => {
+            collect_value_match_leaves(&be.left, schema, out);
+            collect_value_match_leaves(&be.right, schema, out);
+        }
+        Expr::Like(like) => out.extend(like_value_match(like, schema)),
+        Expr::BinaryExpr(be) if be.op == Operator::Eq => {
+            let (read, literal) = match (be.left.as_ref(), be.right.as_ref()) {
+                (read, Expr::Literal(v, _)) | (Expr::Literal(v, _), read) => (read, v),
+                _ => return,
+            };
+            let (Some((column, fold)), Some(literal)) =
+                (folded_string_column(read, schema), scalar_str(literal))
+            else {
+                return;
+            };
+            if fold != ValueFold::AsStored {
+                out.push(PruneLeaf::ValueMatch {
+                    column: column.to_owned(),
+                    matcher: ValueMatch {
+                        fold,
+                        test: ValueTest::Equals(literal.to_owned()),
+                    },
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The value-match leaf of one `LIKE` / `ILIKE`, or `None` for one no value table can rule out.
+fn like_value_match(like: &Like, schema: &SchemaRef) -> Option<PruneLeaf> {
+    // Arrow's kernel reads `\` as the escape, as the executor does; it rejects any other.
+    if like.negated || like.escape_char.is_some_and(|c| c != LIKE_ESCAPE) {
+        return None;
+    }
+    let Expr::Literal(pattern, _) = like.pattern.as_ref() else {
+        return None;
+    };
+    let (column, fold) = folded_string_column(&like.expr, schema)?;
+    Some(PruneLeaf::ValueMatch {
+        column: column.to_owned(),
+        matcher: ValueMatch {
+            fold,
+            test: ValueTest::Like {
+                pattern: scalar_str(pattern)?.to_owned(),
+                case_insensitive: like.case_insensitive,
+            },
+        },
+    })
+}
+
+/// The string column `expr` reads and how its value is folded first: a bare column, or
+/// `lower(column)` / `upper(column)`, either under casts from one string type to another, which
+/// keep the value. `None` for any other expression, or a column that is not a string.
+fn folded_string_column<'e>(expr: &'e Expr, schema: &SchemaRef) -> Option<(&'e str, ValueFold)> {
+    let is_string =
+        |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    match expr {
+        Expr::Column(c) => is_string(schema.field_with_name(&c.name).ok()?.data_type())
+            .then_some((c.name.as_str(), ValueFold::AsStored)),
+        Expr::Cast(cast) if is_string(cast.field.data_type()) => {
+            folded_string_column(&cast.expr, schema)
+        }
+        Expr::TryCast(cast) if is_string(cast.field.data_type()) => {
+            folded_string_column(&cast.expr, schema)
+        }
+        Expr::ScalarFunction(call) => {
+            let fold = match call.func.name() {
+                "lower" => ValueFold::Lower,
+                "upper" => ValueFold::Upper,
+                _ => return None,
+            };
+            let [arg] = call.args.as_slice() else {
+                return None;
+            };
+            match folded_string_column(arg, schema)? {
+                (column, ValueFold::AsStored) => Some((column, fold)),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 

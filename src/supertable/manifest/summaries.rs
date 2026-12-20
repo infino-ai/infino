@@ -560,6 +560,31 @@ impl ColumnRow<'_> {
     /// The rows the value table counts for `literals`, searched where it sits in the section (see
     /// [`ColumnStats::literal_count`]).
     fn literal_count(&self, literals: &ExactLiterals) -> Option<u64> {
+        let (values, counts, start, len) = self.searchable_table()?;
+        if values.data_type() != &literals.column_type {
+            return None;
+        }
+        let order = make_comparator(values, &literals.array, SortOptions::default()).ok()?;
+        held_rows(
+            len,
+            literals.values.len(),
+            |entry, value| order(start + entry, value),
+            |entry| counts.value(start + entry),
+        )
+    }
+
+    /// Whether some value of the exact value table passes `test`, which reads the table's values
+    /// and says whether any passes (see [`ColumnStats::any_value_passes`]).
+    fn any_value_passes(&self, test: impl Fn(&ArrayRef) -> Option<bool>) -> Option<bool> {
+        let (values, _, start, len) = self.searchable_table()?;
+        test(&values.slice(start, len))
+    }
+
+    /// The exact value table where it sits in the section: its values and counts arrays, and the
+    /// row's run of them as `(start, len)`. `None` when the superfile carries no table, or the
+    /// table is malformed (empty, out of order, a null or zero count), checked the first time it is
+    /// read.
+    fn searchable_table(&self) -> Option<(&ArrayRef, &UInt64Array, usize, usize)> {
         let list = self.group.value_counts.as_ref()?;
         if !list.is_valid(self.index) {
             return None;
@@ -568,9 +593,6 @@ impl ColumnRow<'_> {
             return None;
         };
         let counts = counts.as_primitive_opt::<UInt64Type>()?;
-        if values.data_type() != &literals.column_type {
-            return None;
-        }
         let start = list.value_offsets()[self.index] as usize;
         let len = list.value_length(self.index) as usize;
         // Two readers may both check an unchecked table; they store the same answer.
@@ -588,16 +610,7 @@ impl ColumnRow<'_> {
             }
             state => state == TABLE_SEARCHABLE,
         };
-        if !searchable {
-            return None;
-        }
-        let order = make_comparator(values, &literals.array, SortOptions::default()).ok()?;
-        held_rows(
-            len,
-            literals.values.len(),
-            |entry, value| order(start + entry, value),
-            |entry| counts.value(start + entry),
-        )
+        searchable.then_some((values, counts, start, len))
     }
 
     /// Every statistic, in the decoded shape.
@@ -834,6 +847,27 @@ impl ColumnStats<'_> {
         match self {
             Self::Inline(agg) => agg.value_counts.as_ref()?.rows_holding(&literals.values),
             Self::Section(row) => row.literal_count(literals),
+        }
+    }
+
+    /// Whether some value the exact value table holds passes `test`; `None` when the file has no
+    /// table, or `test` cannot read the values. `test` is handed the table's values as one array,
+    /// non-null, and says whether any passes. A table holds every distinct non-null value of the
+    /// column in the superfile, so `Some(false)` means no row's value passes.
+    pub(crate) fn any_value_passes(
+        &self,
+        test: impl Fn(&ArrayRef) -> Option<bool>,
+    ) -> Option<bool> {
+        match self {
+            Self::Inline(agg) => {
+                let table = agg.value_counts.as_ref()?;
+                let values = ScalarValue::iter_to_array(
+                    table.entries().iter().map(|(value, _)| value.clone()),
+                )
+                .ok()?;
+                test(&values)
+            }
+            Self::Section(row) => row.any_value_passes(test),
         }
     }
 

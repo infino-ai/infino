@@ -46,6 +46,14 @@
 
 use std::{cmp::Ordering, slice, sync::Arc};
 
+use arrow::compute::{
+    cast,
+    kernels::{
+        cmp::eq,
+        comparison::{ilike, like},
+    },
+};
+use arrow_array::{ArrayRef, StringArray, cast::AsArray};
 use arrow_schema::DataType;
 use datafusion::scalar::ScalarValue;
 
@@ -319,6 +327,103 @@ pub fn scalar_value_set_skip(
                     .any(|v| scalar_value_may_match(&min, &max, ScalarOp::Eq, v)),
             };
             in_bounds && !holds_none(entry, column, exact.as_ref())
+        })
+        .collect()
+}
+
+/// How a [`ValueMatch`] reads a string column's value before testing it: as stored, or folded the
+/// way SQL's `lower()` or `upper()` folds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueFold {
+    /// The value as stored: `column LIKE 'p'`.
+    AsStored,
+    /// `lower(column)`.
+    Lower,
+    /// `upper(column)`.
+    Upper,
+}
+
+/// What a [`ValueMatch`] tests a (folded) value against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueTest {
+    /// `LIKE` (or, `case_insensitive`, `ILIKE`) the pattern, with `\` as the escape.
+    Like {
+        pattern: String,
+        case_insensitive: bool,
+    },
+    /// `=` the literal.
+    Equals(String),
+}
+
+/// A `WHERE` conjunct on one string column that a row's value alone decides: `column LIKE 'p'`,
+/// `column ILIKE 'p'`, `lower(column) LIKE 'p'`, `upper(column) = 'v'` and the like. A superfile
+/// whose exact value table holds no value that passes holds no row that does, so it is skipped
+/// ([`value_match_skip`]): a table lists every distinct non-null value, and a null passes neither
+/// `LIKE` nor `=`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValueMatch {
+    pub fold: ValueFold,
+    pub test: ValueTest,
+}
+
+impl ValueMatch {
+    /// Whether any of `values` passes, tested as the executor tests a row: the fold is
+    /// `str::to_lowercase` / `str::to_uppercase`, as SQL's `lower()` / `upper()` are, and the test
+    /// is arrow's `like` / `ilike` / `eq` kernel. `None` when the values are not strings, so the
+    /// superfile is kept.
+    fn any_passes(&self, values: &ArrayRef) -> Option<bool> {
+        if !matches!(
+            values.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
+            return None;
+        }
+        let as_utf8 = cast(values, &DataType::Utf8).ok()?;
+        let stored = as_utf8.as_string::<i32>();
+        let folded: StringArray = match self.fold {
+            ValueFold::AsStored => stored.clone(),
+            ValueFold::Lower => stored.iter().map(|v| v.map(str::to_lowercase)).collect(),
+            ValueFold::Upper => stored.iter().map(|v| v.map(str::to_uppercase)).collect(),
+        };
+        let passed = match &self.test {
+            ValueTest::Like {
+                pattern,
+                case_insensitive: false,
+            } => like(&folded, &StringArray::new_scalar(pattern)),
+            ValueTest::Like {
+                pattern,
+                case_insensitive: true,
+            } => ilike(&folded, &StringArray::new_scalar(pattern)),
+            ValueTest::Equals(literal) => eq(&folded, &StringArray::new_scalar(literal)),
+        }
+        .ok()?;
+        Some(passed.true_count() > 0)
+    }
+}
+
+/// Keep each superfile that may hold a row whose `column` passes `matcher`. A superfile is
+/// skipped when the column is null in all of its rows, or when its exact value table holds no
+/// value that passes; one without a table, or with stale statistics, is kept.
+pub fn value_match_skip(
+    manifest: &ManifestSnapshot,
+    superfiles: &[Arc<SuperfileEntry>],
+    column: FieldId,
+    matcher: &ValueMatch,
+) -> Vec<bool> {
+    let guard = ColumnTypeGuard::new(manifest, column);
+    superfiles
+        .iter()
+        .map(|entry| {
+            if guard.absent_from(entry) {
+                return false;
+            }
+            if guard.stats_are_stale(entry) {
+                return true;
+            }
+            let Some(stats) = entry.scalar_stats.column(column) else {
+                return true;
+            };
+            stats.any_value_passes(|values| matcher.any_passes(values)) != Some(false)
         })
         .collect()
 }
@@ -1949,6 +2054,63 @@ mod tests {
             assert_eq!(
                 run(&db, "SELECT k FROM t WHERE s IN ('f0k4', 'f1k5')"),
                 (vec![], 0)
+            );
+        }
+
+        #[test]
+        fn like_and_folded_equality_skip_the_files_whose_table_holds_no_passing_value() {
+            // `s` holds `f{file}k{k}`: f0k1 f0k5 f0k9 | f1k1 f1k4 f1k9 | f2k2 f2k3.
+            //  - `lower(s) LIKE 'f1k4%'` and `s LIKE '%k4'` are in no file but 1; neither a
+            //    function call nor a suffix is something min/max can bound.
+            //  - `s LIKE 'f0k4%'` lies inside file 0's bounds and in no file's table.
+            //  - `upper(s)` and `ILIKE` fold the values as the executor does.
+            // This test pins the rows and the files kept for each form.
+            let (_dir, db) = table();
+            assert_eq!(
+                run(&db, "SELECT k FROM t WHERE lower(s) LIKE 'f1k4%'"),
+                (vec![4], 1)
+            );
+            assert_eq!(run(&db, "SELECT k FROM t WHERE s LIKE '%k4'"), (vec![4], 1));
+            assert_eq!(
+                run(&db, "SELECT k FROM t WHERE s LIKE 'f0k4%'"),
+                (vec![], 0),
+                "min/max keeps file 0, its table holds no value with the prefix"
+            );
+            assert_eq!(
+                run(&db, "SELECT k FROM t WHERE upper(s) LIKE 'F2K%'"),
+                (vec![2, 3], 1)
+            );
+            assert_eq!(
+                run(&db, "SELECT k FROM t WHERE s ILIKE 'F2K%'"),
+                (vec![2, 3], 1)
+            );
+            assert_eq!(
+                run(&db, "SELECT k FROM t WHERE lower(s) = 'f2k3'"),
+                (vec![3], 1)
+            );
+            assert_eq!(
+                run(&db, "SELECT k FROM t WHERE upper(s) = 'f2k3'"),
+                (vec![], 0),
+                "no upper-cased value is lower case"
+            );
+            assert_eq!(
+                run(&db, "SELECT k FROM t WHERE s LIKE '%k1'"),
+                (vec![1, 1], 2)
+            );
+        }
+
+        #[test]
+        fn not_like_and_a_like_on_another_expression_keep_every_file() {
+            // `NOT LIKE` and `concat(s, 'x') LIKE` are never tested against a table.
+            // This test pins that both read every file and return the right rows.
+            let (_dir, db) = table();
+            assert_eq!(
+                run(&db, "SELECT k FROM t WHERE s NOT LIKE 'f0%'"),
+                (vec![1, 2, 3, 4, 9], 3)
+            );
+            assert_eq!(
+                run(&db, "SELECT k FROM t WHERE concat(s, 'x') LIKE 'f2k3x'"),
+                (vec![3], 3)
             );
         }
 

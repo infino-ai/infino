@@ -285,7 +285,7 @@ const LIKE_ONE: char = '_';
 
 /// The escape Arrow's `LIKE` kernel reads: the character after it is
 /// literal, whatever it is.
-const LIKE_ESCAPE: char = '\\';
+pub(crate) const LIKE_ESCAPE: char = '\\';
 
 /// ASCII characters UAX #29 lets join two words — apostrophe, quote,
 /// full stop, colon, comma, semicolon, underscore (`don't`, `3.5`,
@@ -2725,7 +2725,7 @@ fn terms_all(
 }
 
 /// Extract a UTF-8 string from a scalar literal, if it is one.
-fn scalar_str(v: &ScalarValue) -> Option<&str> {
+pub(crate) fn scalar_str(v: &ScalarValue) -> Option<&str> {
     match v {
         ScalarValue::Utf8(Some(s))
         | ScalarValue::LargeUtf8(Some(s))

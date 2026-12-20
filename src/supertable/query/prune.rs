@@ -60,9 +60,9 @@ use crate::{
             unkept_sections,
         },
         query::skip::{
-            ColumnTypeGuard, ScalarOp, ScalarPredicate, fts_bloom_skip, fts_prefix_skip,
-            null_check_may_match, null_check_skip, scalar_skip, scalar_value_may_match,
-            scalar_value_set_skip,
+            ColumnTypeGuard, ScalarOp, ScalarPredicate, ValueMatch, fts_bloom_skip,
+            fts_prefix_skip, null_check_may_match, null_check_skip, scalar_skip,
+            scalar_value_may_match, scalar_value_set_skip, value_match_skip,
         },
         reader_cache::disk::HeapBudget,
         schema::FieldId,
@@ -93,6 +93,10 @@ pub(crate) enum PruneLeaf {
     /// `column IS NULL` (`want_null`) / `IS NOT NULL` → keep via the
     /// per-column null count and all-null check.
     NullCheck { column: String, want_null: bool },
+    /// A `LIKE`, `ILIKE` or `=` a string column's value alone decides, the
+    /// value optionally folded by `lower()` / `upper()` → keep unless the
+    /// superfile's exact value table holds no value that passes.
+    ValueMatch { column: String, matcher: ValueMatch },
     /// `A OR B OR ...` → keep if some branch keeps. Each branch is a
     /// conjunction of leaves, like the whole predicate. Build it with
     /// [`PruneLeaf::any_of`], which never makes an empty branch.
@@ -121,7 +125,8 @@ impl PruneLeaf {
             PruneLeaf::Prefix { .. }
             | PruneLeaf::Scalar(_)
             | PruneLeaf::ScalarValueSet { .. }
-            | PruneLeaf::NullCheck { .. } => false,
+            | PruneLeaf::NullCheck { .. }
+            | PruneLeaf::ValueMatch { .. } => false,
         }
     }
 
@@ -132,7 +137,8 @@ impl PruneLeaf {
             PruneLeaf::AnyOf(branches) => branches.iter().flatten().any(Self::reads_term_index),
             PruneLeaf::Scalar(_)
             | PruneLeaf::ScalarValueSet { .. }
-            | PruneLeaf::NullCheck { .. } => false,
+            | PruneLeaf::NullCheck { .. }
+            | PruneLeaf::ValueMatch { .. } => false,
         }
     }
 
@@ -206,6 +212,9 @@ impl PruneLeaf {
                     *want_null,
                 ))
             }
+            // A part's statistics fold no value table, so only the
+            // per-superfile tier tests the values.
+            PruneLeaf::ValueMatch { .. } => None,
             // The union of what each branch keeps; a branch that keeps
             // every part makes the whole `OR` keep every part.
             PruneLeaf::AnyOf(branches) => {
@@ -688,9 +697,9 @@ fn statistics_columns<'a>(leaves: &'a [PruneLeaf], found: &mut dyn FnMut(&'a str
     for leaf in leaves {
         match leaf {
             PruneLeaf::Scalar(predicate) => found(&predicate.column),
-            PruneLeaf::ScalarValueSet { column, .. } | PruneLeaf::NullCheck { column, .. } => {
-                found(column)
-            }
+            PruneLeaf::ScalarValueSet { column, .. }
+            | PruneLeaf::NullCheck { column, .. }
+            | PruneLeaf::ValueMatch { column, .. } => found(column),
             PruneLeaf::AnyOf(branches) => {
                 for branch in branches {
                     statistics_columns(branch, found);
@@ -772,6 +781,15 @@ fn keep_mask<'a>(
                     and_into(
                         &mut mask,
                         &null_check_skip(manifest, superfiles, column_id, *want_null),
+                    );
+                }
+                PruneLeaf::ValueMatch { column, matcher } => {
+                    let Some(column_id) = manifest.field_id(column) else {
+                        continue;
+                    };
+                    and_into(
+                        &mut mask,
+                        &value_match_skip(manifest, superfiles, column_id, matcher),
                     );
                 }
                 // Scalar leaves handled above as one conjunction; an
