@@ -15363,7 +15363,8 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
         };
         let base = Arc::new(list_metadata.apply(&manifest));
         let no_removals: Vec<Arc<SuperfileEntry>> = Vec::new();
-        match try_commit_attempt(
+        // Boxed, as the commit paths box it ([`try_commit_attempt`]).
+        match Box::pin(try_commit_attempt(
             Arc::clone(&storage),
             Arc::clone(&inner.options),
             base,
@@ -15378,7 +15379,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             None,
             None,
             Some((&ticket, &manifest)),
-        )
+        ))
         .await
         {
             Ok(new_manifest) => {
@@ -17535,7 +17536,8 @@ async fn persist_commit_with_layer_async(
                 .await?;
             let pending_writes = &mut pending_storage_writes;
             let pending_replaces = &mut pending_storage_replaces;
-            match try_commit_attempt(
+            // Boxed, as the commit paths box it ([`try_commit_attempt`]).
+            match Box::pin(try_commit_attempt(
                 Arc::clone(&storage_async),
                 Arc::clone(&opts),
                 base,
@@ -17550,7 +17552,7 @@ async fn persist_commit_with_layer_async(
                 None,
                 None,
                 Some((&ticket, &committed)),
-            )
+            ))
             .await
             {
                 Ok(new_manifest) => {
@@ -18061,6 +18063,12 @@ pub(crate) trait CommitFence: Send {
 /// few percent at most; a one-document commit uploads well within it and pays nothing.
 const REREAD_POINTER_AFTER: time::Duration = time::Duration::from_secs(1);
 
+/// One attempt at publishing a commit. Its future is hundreds of KB, so
+/// the commit and compaction paths await it boxed
+/// (`Box::pin(try_commit_attempt(..))`):
+/// held inline, it makes each enclosing future that size too, and a debug
+/// build copies those onto the stack at every poll frame up the chain,
+/// past a 2 MiB thread's stack on the compaction path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn try_commit_attempt(
     storage: Arc<dyn StorageProvider>,
@@ -22449,6 +22457,43 @@ mod tests {
         assert_eq!(
             hidden_index_rows(&hidden).await,
             (large_rows + SMALL_COMMITS * COMMIT_AS_DRAIN_TEST_ROWS) as u64
+        );
+    }
+
+    /// A compaction fits a 2 MiB thread, the stack of a caller's blocking
+    /// pool (`spawn_blocking` on a default tokio runtime), in a debug build:
+    /// a commit future held inline up the compaction chain once took it to
+    /// 2.7 MiB, and aborted the caller's process.
+    #[test]
+    fn optimize_fits_a_two_mib_thread() {
+        /// Small commits, for compaction to merge.
+        const SMALL_COMMITS: usize = 3;
+        let dir = TempDir::new().expect("tempdir");
+        let table = storage_backed_st(&dir);
+        for n in 0..SMALL_COMMITS {
+            table.append(&row(&format!("doc {n}"))).expect("append");
+        }
+        let before = table.inner().manifest.load().get_all_superfiles().len();
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(2 << 20)
+                .spawn_scoped(scope, || {
+                    table
+                        .optimize(&OptimizeOptions::compact(CompactionSettings {
+                            min_fill_percent: 100,
+                            min_superfiles_for_merge: 2,
+                            ..CompactionSettings::default()
+                        }))
+                        .expect("optimize");
+                })
+                .expect("a 2 MiB thread")
+                .join()
+                .expect("optimize fits a 2 MiB stack");
+        });
+        let after = table.inner().manifest.load().get_all_superfiles().len();
+        assert!(
+            after < before,
+            "the commits were merged: {before} -> {after}"
         );
     }
 

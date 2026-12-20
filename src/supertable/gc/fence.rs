@@ -35,6 +35,7 @@
 use std::{
     collections::{BTreeMap, HashSet, VecDeque, btree_map::Entry},
     future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -223,33 +224,40 @@ impl PublishTicket {
     /// object a batch of this handle's sweep deleted, only when the base names it and the caller
     /// cannot put it back: that takes another handle's publish, since a sweep here deletes only
     /// what the live manifest does not name.
-    pub(in crate::supertable) async fn publish<T>(
-        &self,
-        storage: &dyn StorageProvider,
-        base: &ManifestSnapshot,
-        manifest: &ManifestSnapshot,
-        written: &[(String, Bytes)],
-        publish: impl Future<Output = Result<T, CommitError>>,
-    ) -> Result<T, CommitError> {
-        let _gate = self.fence.gate.read().await;
-        let deleted = self.deleted_since();
-        let through = self.inherited_through.load(Ordering::Relaxed);
-        if !deleted.is_empty()
-            && let Some(gone) =
-                swept_object(storage, base, manifest, &deleted, through, written).await?
-        {
-            if gone.inherited
-                && let Some(newest) = deleted.iter().map(|(sweep, _)| *sweep).max()
+    ///
+    /// Boxed: the returned future holds `publish` (a whole commit's writes) across the sweep
+    /// check's own await, so inline it would be both futures' size in every caller's state, and a
+    /// debug build copies that onto the stack at each poll frame up a commit or compaction chain,
+    /// past a 2 MiB thread's stack. Boxed here once, it costs every caller a pointer.
+    pub(in crate::supertable) fn publish<'a, T: Send + 'a>(
+        &'a self,
+        storage: &'a dyn StorageProvider,
+        base: &'a ManifestSnapshot,
+        manifest: &'a ManifestSnapshot,
+        written: &'a [(String, Bytes)],
+        publish: impl Future<Output = Result<T, CommitError>> + Send + 'a,
+    ) -> Pin<Box<dyn Future<Output = Result<T, CommitError>> + Send + 'a>> {
+        Box::pin(async move {
+            let _gate = self.fence.gate.read().await;
+            let deleted = self.deleted_since();
+            let through = self.inherited_through.load(Ordering::Relaxed);
+            if !deleted.is_empty()
+                && let Some(gone) =
+                    swept_object(storage, base, manifest, &deleted, through, written).await?
             {
-                self.inherited_through.fetch_max(newest, Ordering::Relaxed);
+                if gone.inherited
+                    && let Some(newest) = deleted.iter().map(|(sweep, _)| *sweep).max()
+                {
+                    self.inherited_through.fetch_max(newest, Ordering::Relaxed);
+                }
+                info!(
+                    object = %gone.uri,
+                    "a sweep on this handle deleted an object this publish names; writing it again"
+                );
+                return Err(CommitError::SweptObject { uri: gone.uri });
             }
-            info!(
-                object = %gone.uri,
-                "a sweep on this handle deleted an object this publish names; writing it again"
-            );
-            return Err(CommitError::SweptObject { uri: gone.uri });
-        }
-        publish.await
+            publish.await
+        })
     }
 
     /// What the batches that ended, or are deleting, since this ticket was taken delete, by the
