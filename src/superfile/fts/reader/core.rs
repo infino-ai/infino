@@ -2545,12 +2545,14 @@ impl FtsReader {
         let kept = self.kept_ranges.get();
         // A range the source already holds (an open batch the manifest carried) is served from
         // it and not kept again: keeping it would save no request and charge its bytes twice.
-        let mut out: Vec<Option<Bytes>> = ranges
-            .iter()
-            .map(|range| {
-                kept.and_then(|kept| kept.get(range))
-                    .or_else(|| self.source.try_get_range_sync(range.clone()))
-            })
+        let held = match kept {
+            Some(kept) => kept.get_all(ranges),
+            None => vec![None; ranges.len()],
+        };
+        let mut out: Vec<Option<Bytes>> = held
+            .into_iter()
+            .zip(ranges)
+            .map(|(held, range)| held.or_else(|| self.source.try_get_range_sync(range.clone())))
             .collect();
         let missing: Vec<usize> = (0..ranges.len()).filter(|&at| out[at].is_none()).collect();
         if missing.is_empty() {
@@ -2582,10 +2584,15 @@ impl FtsReader {
                 .await
                 .map_err(|e| FtsError::RangeFetch { what, source: e })?
         };
+        if let Some(kept) = kept {
+            kept.insert_all(
+                missing
+                    .iter()
+                    .zip(&fetched)
+                    .map(|(&at, bytes)| (&ranges[at], &bytes[..])),
+            );
+        }
         for (&at, bytes) in missing.iter().zip(fetched) {
-            if let Some(kept) = kept {
-                kept.insert(&ranges[at], &bytes);
-            }
             out[at] = Some(bytes);
         }
         Ok(out.into_iter().flatten().collect())
