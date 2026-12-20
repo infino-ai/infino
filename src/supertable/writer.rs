@@ -8052,6 +8052,46 @@ async fn recorded_drain_starts_over(
     .await
 }
 
+/// The user superfiles a recorded drain reads, in its order, looked up in
+/// `listed` (the user table's superfiles now), or the ids of those `listed`
+/// no longer holds as the drain recorded them: gone, or at another uri or
+/// version.
+///
+/// A drain commits its cells and marks its sources drained in one commit at
+/// its end, so a recorded drain has committed nothing, and a source that has
+/// left the table can never be read: resuming would fail on every attempt,
+/// and since a pass drains before it merges, the table would never merge
+/// again. The caller starts a new drain over what the table lists instead,
+/// which drains the rows of a source that was merged into another superfile
+/// where they now are.
+fn recorded_drain_sources(
+    listed: &[Arc<SuperfileEntry>],
+    recorded: &[DrainCheckpointSource],
+) -> Result<Vec<Arc<SuperfileEntry>>, Vec<String>> {
+    let by_id: HashMap<String, &Arc<SuperfileEntry>> = listed
+        .iter()
+        .map(|entry| (entry.superfile_id.to_string(), entry))
+        .collect();
+    let mut found = Vec::with_capacity(recorded.len());
+    let mut gone = Vec::new();
+    for source in recorded {
+        match by_id.get(&source.superfile_id) {
+            Some(entry)
+                if entry.uri.0.to_string() == source.uri
+                    && entry.birth_version == source.birth_version =>
+            {
+                found.push(Arc::clone(entry));
+            }
+            _ => gone.push(source.superfile_id.clone()),
+        }
+    }
+    if gone.is_empty() {
+        Ok(found)
+    } else {
+        Err(gone)
+    }
+}
+
 /// [`recorded_drain_starts_over`] against the batch limit `batch_limit`.
 async fn recorded_drain_starts_over_within(
     options: &SupertableOptions,
@@ -8664,44 +8704,32 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             ));
         }
 
-        let source_by_id: HashMap<String, Arc<SuperfileEntry>> = sources
-            .iter()
-            .map(|entry| (entry.superfile_id.to_string(), Arc::clone(entry)))
-            .collect();
-        let mut selected = Vec::with_capacity(remote_state.checkpoint.sources.len());
-        for source in &remote_state.checkpoint.sources {
-            let entry = source_by_id.get(&source.superfile_id).ok_or_else(|| {
-                BuildError::Store(format!(
-                    "drain checkpoint source {} is missing from the user manifest",
-                    source.superfile_id
-                ))
-            })?;
-            if entry.uri.0.to_string() != source.uri || entry.birth_version != source.birth_version
-            {
-                return Err(BuildError::Store(format!(
-                    "drain checkpoint source {} no longer matches the user manifest",
-                    source.superfile_id
-                )));
+        let recorded = match recorded_drain_sources(&sources, &remote_state.checkpoint.sources) {
+            Ok(recorded) => Some(recorded),
+            Err(gone) => {
+                warn!(
+                    epoch_id = %remote_state.checkpoint.epoch_id,
+                    recorded_superfiles = remote_state.checkpoint.sources.len(),
+                    gone = ?gone,
+                    "[supertable drain] the recorded drain reads superfiles the user table no longer lists as it recorded them; starting a new drain"
+                );
+                None
             }
-            selected.push(Arc::clone(entry));
-        }
-        if recorded_drain_starts_over(
-            &user_inner.options,
-            &column,
-            &remote_state.checkpoint,
-            &selected,
-        )
-        .await?
-        {
-            // What the epoch spilled goes with it: nothing resumes from it,
-            // and the disk it holds is what the smaller drain needs.
-            for folder in
-                drain_spill_folders(&user_inner.options, &remote_state.checkpoint.epoch_id)
-            {
-                DrainScratch::remove_folder(&user_inner.options, folder);
+        };
+        let resumable = match recorded {
+            Some(selected) => {
+                let starts_over = recorded_drain_starts_over(
+                    &user_inner.options,
+                    &column,
+                    &remote_state.checkpoint,
+                    &selected,
+                )
+                .await?;
+                (!starts_over).then_some(selected)
             }
-            None
-        } else {
+            None => None,
+        };
+        if let Some(selected) = resumable {
             // The recorded layout, not the current `drain_batch_superfiles`,
             // decides the batches: batch size is a tuning knob outside the
             // options hash, and the epoch already committed to these batches.
@@ -8720,6 +8748,17 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                 ));
             }
             Some((batches, remote_state))
+        } else {
+            // What the epoch spilled goes with it: nothing resumes from it,
+            // and the disk it holds is what the new drain needs. Its uploaded
+            // shards were never committed: the new drain's checkpoint
+            // replaces the pending state that pins them, and gc collects them.
+            for folder in
+                drain_spill_folders(&user_inner.options, &remote_state.checkpoint.epoch_id)
+            {
+                DrainScratch::remove_folder(&user_inner.options, folder);
+            }
+            None
         }
     } else {
         None
@@ -21347,6 +21386,108 @@ mod tests {
                 .is_none(),
             "settled slow-CAS state contains no pending drain"
         );
+    }
+
+    /// A recorded drain one of whose sources the user table no longer lists
+    /// (merged away by a build that did not keep a drain's sources out of
+    /// merges) starts a new drain over what the table lists, rather than
+    /// fail on every pass: a pass drains before it merges, so the failure
+    /// also kept the table from ever merging again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recorded_drain_whose_source_left_the_table_starts_over() {
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let options = options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
+            .with_storage(storage)
+            .with_drain_batch_superfiles(1);
+        let table = Supertable::create(options).expect("create");
+        for _ in 0..2 {
+            let mut writer = table.writer().expect("writer");
+            writer
+                .append(&build_axis_vector_batch(
+                    COMMIT_AS_DRAIN_TEST_ROWS,
+                    COMMIT_AS_DRAIN_TEST_DIM,
+                ))
+                .expect("append");
+            writer.commit().expect("commit");
+        }
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        inject_drain_test_failure(epoch_id.clone(), DrainTestFailurePhase::AfterBatch, 1);
+        let first = drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await;
+        assert!(first.is_err(), "first drain must stop at the failpoint");
+
+        // The recorded drain now names a superfile the table does not list.
+        let mut recorded = load_drain_remote_checkpoint(hidden.inner())
+            .await
+            .expect("load checkpoint")
+            .expect("a drain is recorded");
+        recorded.checkpoint.sources[0].superfile_id = Uuid::new_v4().to_string();
+        save_drain_remote_checkpoint(hidden.inner(), &mut recorded)
+            .await
+            .expect("record the stale source");
+
+        drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await
+        .expect("a drain whose source left the table starts over and finishes");
+        assert!(
+            !drain_scratch_dir(&table.inner().options, &epoch_id).exists(),
+            "the abandoned drain's scratch is removed"
+        );
+        assert!(
+            load_drain_remote_checkpoint(hidden.inner())
+                .await
+                .expect("load settled slow state")
+                .is_none(),
+            "no drain is left recorded"
+        );
+        let drained = hidden.inner().manifest.load_full().get_drained_ranges();
+        let listed = table
+            .inner()
+            .manifest
+            .load_full()
+            .get_all_superfiles_loaded()
+            .await
+            .expect("user superfiles");
+        assert!(
+            listed
+                .iter()
+                .all(|entry| drained.contains(entry.birth_version)),
+            "every superfile the table lists is drained"
+        );
+    }
+
+    #[test]
+    fn recorded_drain_sources_names_every_source_the_table_no_longer_lists_as_recorded() {
+        let listed = vec![drain_source(1, 1, 10), drain_source(2, 2, 10)];
+        let as_recorded = |entry: &Arc<SuperfileEntry>| drain_checkpoint_source(entry);
+        let both = vec![as_recorded(&listed[0]), as_recorded(&listed[1])];
+        let found = recorded_drain_sources(&listed, &both).expect("both listed");
+        assert_eq!(
+            found
+                .iter()
+                .map(|entry| entry.superfile_id)
+                .collect::<Vec<_>>(),
+            vec![listed[0].superfile_id, listed[1].superfile_id],
+            "in the recorded order"
+        );
+
+        let mut moved = as_recorded(&listed[1]);
+        moved.birth_version += 1;
+        let gone_source = as_recorded(&drain_source(3, 3, 10));
+        let gone = recorded_drain_sources(
+            &listed,
+            &[as_recorded(&listed[0]), moved.clone(), gone_source.clone()],
+        )
+        .expect_err("two are not listed as recorded");
+        assert_eq!(gone, vec![moved.superfile_id, gone_source.superfile_id]);
     }
 
     /// A source with `rows` rows committed at `birth_version`.
