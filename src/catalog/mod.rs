@@ -1012,9 +1012,11 @@ impl Connection {
     }
 
     /// A local table's schema document and its id column, as
-    /// [`Self::schema`] reads them: from a handle already open, or else from
-    /// the table's pointer and list alone, never by opening it. `context`
-    /// names the operation in any error.
+    /// [`Self::schema`] reads them: on a storage-backed catalog from a handle
+    /// already open, or else from the table's pointer and list alone, never
+    /// by opening it; on an in-memory catalog from the table's handle, which
+    /// lives in memory and reads nothing to open. `context` names the
+    /// operation in any error.
     fn local_schema(
         &self,
         name: &str,
@@ -1535,10 +1537,10 @@ impl Connection {
             .filter(|_| tables.reads_data)
             .map(|stats| Arc::new(search_tvf::TableReads::new(Arc::clone(stats))));
 
-        // `information_schema` is off unless the connection turns it on
+        // `information_schema` is on unless the connection turns it off
         // (`ConnectOptions::with_information_schema`): refused here, before
         // any table is opened.
-        if tables.describes_catalog && !self.inner.options.information_schema {
+        if tables.describes_catalog && self.inner.options.information_schema_off {
             return Err(InfinoError::Query(INFORMATION_SCHEMA_OFF.to_string())
                 .with_context("query_sql", None));
         }
@@ -15421,8 +15423,8 @@ mod tests {
             conn.query_sql(sql)
                 .unwrap_or_else(|e| panic!("{sql:?} should be allowed: {e}"));
         }
-        // `SHOW` reads `information_schema`, which is off by default: refused
-        // with the message that names the switch, and allowed once it is on.
+        // `SHOW` reads `information_schema`, which is on by default: allowed,
+        // and refused with the message that names the switch once it is off.
         let shows = [
             "SHOW TABLES",
             "SHOW COLUMNS FROM docs",
@@ -15431,34 +15433,32 @@ mod tests {
             "SHOW datafusion.execution.batch_size",
         ];
         for sql in shows {
-            let err = conn
+            conn.query_sql(sql)
+                .unwrap_or_else(|e| panic!("{sql:?} should be allowed: {e}"));
+        }
+        let off = connect_with(
+            "memory://",
+            ConnectOptions::new().with_information_schema(false),
+        )
+        .expect("connect");
+        off.create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("create docs");
+        for sql in shows {
+            let err = off
                 .query_sql(sql)
-                .expect_err("information_schema is off by default");
+                .expect_err("information_schema is off on this connection");
             assert!(
                 err.to_string().contains(INFORMATION_SCHEMA_OFF),
                 "{sql:?}: {err}"
             );
         }
-        let described = connect_with(
-            "memory://",
-            ConnectOptions::new().with_information_schema(true),
-        )
-        .expect("connect");
-        described
-            .create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
-            .expect("create docs");
-        for sql in shows {
-            described
-                .query_sql(sql)
-                .unwrap_or_else(|e| panic!("{sql:?} should be allowed: {e}"));
-        }
     }
 
-    /// A connection that has not turned `information_schema` on refuses a
-    /// statement that reads it before any table is opened, and says how to
-    /// describe the catalog instead.
+    /// A connection that turns `information_schema` off refuses a statement
+    /// that reads it before any table is opened, and says how to describe the
+    /// catalog instead.
     #[test]
-    fn query_sql_information_schema_is_off_by_default() {
+    fn query_sql_information_schema_can_be_turned_off() {
         let dir = tempfile::tempdir().expect("tempdir");
         let uri = format!("file://{}", dir.path().join("data").display());
         connect(&uri)
@@ -15466,7 +15466,8 @@ mod tests {
             .create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
             .expect("create docs");
 
-        let conn = connect(&uri).expect("connect");
+        let conn = connect_with(&uri, ConnectOptions::new().with_information_schema(false))
+            .expect("connect");
         for sql in [
             "SELECT table_name, column_name FROM information_schema.columns",
             "SELECT table_name FROM information_schema.tables",
@@ -15475,7 +15476,7 @@ mod tests {
         ] {
             let err = conn
                 .query_sql(sql)
-                .expect_err("information_schema is off by default");
+                .expect_err("information_schema is off on this connection");
             assert!(
                 matches!(err, InfinoError::Query(_))
                     && err.to_string().contains(INFORMATION_SCHEMA_OFF),
@@ -15488,8 +15489,8 @@ mod tests {
         assert!(handles.is_empty(), "a refused statement opens no table");
     }
 
-    /// `information_schema` reflects the catalog's tables and their columns
-    /// once the connection turns it on: every catalog table is registered for
+    /// `information_schema` reflects the catalog's tables and their columns,
+    /// as it does by default: every catalog table is registered for
     /// a query that reads it, so `SHOW TABLES`, `SHOW COLUMNS` and
     /// `information_schema.columns` describe the real schema rather than
     /// coming back empty.

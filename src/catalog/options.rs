@@ -99,11 +99,11 @@ pub struct ConnectOptions {
     /// Probe the backend at `connect`. Default `false`; opt in for
     /// fail-fast on bad credentials.
     pub(crate) validate: bool,
-    /// Answer SQL that reads `information_schema` (and the `SHOW TABLES` /
+    /// Refuse SQL that reads `information_schema` (and the `SHOW TABLES` /
     /// `SHOW COLUMNS` statements that read it). Default `false`: such a
-    /// statement is refused (see
+    /// statement is answered (see
     /// [`with_information_schema`](Self::with_information_schema)).
-    pub(crate) information_schema: bool,
+    pub(crate) information_schema_off: bool,
     /// API key for a hosted (`https://…`) connect target, sent as a bearer
     /// credential on every request. Ignored by local (object-store) backends.
     /// When unset, a hosted connection falls back to the `INFINO_API_KEY`
@@ -299,21 +299,22 @@ impl ConnectOptions {
 
     /// Answer SQL that reads `information_schema` on this connection: `SHOW
     /// TABLES`, `SHOW COLUMNS` and `SELECT ... FROM information_schema.tables`
-    /// or `.columns` (default `false`).
+    /// or `.columns` (default `true`).
     ///
-    /// Off, such a statement is refused with an error that names
-    /// [`Connection::list_tables`] and [`Connection::schema`], which describe
-    /// the catalog and a table directly. On, the views describe every table
-    /// in the catalog from its schema document alone, as
-    /// [`Connection::schema`] reads it: no table is opened, so describing a
-    /// catalog of wide tables costs their schema documents, not their
-    /// manifests. Ignored by hosted connections, whose endpoint decides.
-    /// Chainable.
+    /// On, the views describe every table in the catalog from its schema
+    /// document alone, as [`Connection::schema`] reads it: no table is
+    /// opened, so describing a catalog of wide tables costs their schema
+    /// documents, not their manifests. Off, such a statement is refused with
+    /// an error that names [`Connection::list_tables`] and
+    /// [`Connection::schema`], which describe the catalog and a table
+    /// directly; a service that runs SQL an agent wrote can turn it off to
+    /// keep agents on its own column descriptions. Ignored by hosted
+    /// connections, whose endpoint decides. Chainable.
     ///
     /// [`Connection::list_tables`]: crate::Connection::list_tables
     /// [`Connection::schema`]: crate::Connection::schema
     pub fn with_information_schema(mut self, on: bool) -> Self {
-        self.information_schema = on;
+        self.information_schema_off = !on;
         self
     }
 
