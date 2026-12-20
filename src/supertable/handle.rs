@@ -3702,6 +3702,19 @@ mod tests {
     const RELEASED_WAIT: Duration = Duration::from_secs(30);
     /// A defer window longer than the test, as the benches set it, so a held file stays held.
     const LONG_DEFER: Duration = Duration::from_secs(3600);
+    /// Bytes of text in each file of [`table_of_files_past_the_tail`]: more than a planning open
+    /// reads from a file's tail, so a planning open leaves most of the file unread.
+    const PAST_THE_TAIL_TEXT_BYTES: usize = 96 * 1024;
+    /// Letters in each word of that text.
+    const FILLER_WORD_LETTERS: usize = 8;
+    /// Multiplier of the generator that draws that text, so it does not compress.
+    const FILLER_LCG_MULT: u64 = 6_364_136_223_846_793_005;
+    /// Increment of that generator.
+    const FILLER_LCG_INC: u64 = 1_442_695_040_888_963_407;
+    /// Shift taking the generator's top bits, its most random, for each letter.
+    const FILLER_LCG_SHIFT: u32 = 59;
+    /// Letters from `a` that text draws on.
+    const FILLER_ALPHABET: u8 = 26;
 
     fn rerank_payloads_by_stable_id(table: &Supertable) -> HashMap<i128, Vec<u8>> {
         let table_reader = table.reader().expect("reader");
@@ -4007,15 +4020,15 @@ mod tests {
             .expect("warm no-op");
     }
 
-    /// A cached SQL session holds the files its statements prepared, so their background downloads
-    /// wait while it lives. Dropping the cached sessions lets them finish.
+    /// A cached SQL session holds the files its statements read, so the downloads their scans
+    /// started wait while it lives. Dropping the cached sessions lets them finish.
     #[test]
     fn dropping_cached_sessions_lets_held_files_download() {
         let storage_dir = TempDir::new().expect("storage tempdir");
         let cache_dir = TempDir::new().expect("cache tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(storage_dir.path()).expect("provider"));
-        drop(table_of_small_files(&storage, |options| options));
+        drop(table_of_files_past_the_tail(&storage));
         let cache = DiskCacheStore::new_unpinned(
             Arc::clone(&storage),
             DiskCacheConfig {
@@ -4034,7 +4047,7 @@ mod tests {
         .expect("open");
         st.reader()
             .expect("reader")
-            .query_sql("SELECT count(*) FROM supertable WHERE title LIKE '%alpha%'")
+            .query_sql("SELECT title FROM supertable WHERE title LIKE '%alpha%'")
             .expect("query");
 
         assert!(
@@ -4055,6 +4068,42 @@ mod tests {
                 .is_some_and(|bytes| bytes > 0),
             "and land: the files are now whole on local disk, not cancelled"
         );
+    }
+
+    /// A storage-backed table of [`HELD_FILES`] one-commit files, each holding a row of
+    /// [`PAST_THE_TAIL_TEXT_BYTES`] of text: a planning open does not read the whole file, so a
+    /// scan of its rows does, and starts its download.
+    fn table_of_files_past_the_tail(storage: &Arc<dyn StorageProvider>) -> Supertable {
+        let table =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(storage)))
+                .expect("create");
+        for file in 0..HELD_FILES {
+            let mut writer = table.writer().expect("writer");
+            let title = format!("alpha {file} {}", filler_text(file as u64));
+            writer
+                .append(&build_title_batch(&[&title, "beta"]))
+                .expect("append");
+            writer.commit().expect("commit");
+        }
+        table
+    }
+
+    /// [`PAST_THE_TAIL_TEXT_BYTES`] of pseudo-random lowercase words drawn from `seed`.
+    fn filler_text(seed: u64) -> String {
+        let mut state = seed;
+        let mut text = String::with_capacity(PAST_THE_TAIL_TEXT_BYTES);
+        while text.len() < PAST_THE_TAIL_TEXT_BYTES {
+            for _ in 0..FILLER_WORD_LETTERS {
+                state = state
+                    .wrapping_mul(FILLER_LCG_MULT)
+                    .wrapping_add(FILLER_LCG_INC);
+                text.push(char::from(
+                    b'a' + (state >> FILLER_LCG_SHIFT) as u8 % FILLER_ALPHABET,
+                ));
+            }
+            text.push(' ');
+        }
+        text
     }
 
     /// A storage-backed table of [`HELD_FILES`] one-commit files, opened with `options`.

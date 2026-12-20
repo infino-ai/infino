@@ -2078,6 +2078,7 @@ async fn read_row_group_byte_source(
     names: &[&str],
     views: &[&str],
 ) -> DfResult<RecordBatch> {
+    reader.decoding_rows();
     let input = ByteSourceAsyncReader {
         source: Source::Lazy(reader.byte_source()),
         metadata: reader.parquet_metadata(),
@@ -2445,6 +2446,7 @@ pub(crate) async fn take_rows_byte_source(
             }
         }
     }
+    reader.decoding_rows();
     let metadata = reader
         .parquet_metadata_with_page_index()
         .await

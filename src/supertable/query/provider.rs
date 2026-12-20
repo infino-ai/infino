@@ -200,7 +200,8 @@ use crate::{
             value_count_carry::ValueCountCarry,
         },
         reader_cache::{
-            DiskCacheStore, OpenTier, ReadIntent, SuperfileReaderCache, disk::HeapBudget,
+            DiskCacheStore, OpenTier, ReadIntent, SuperfileReaderCache,
+            block_source::ArmingStatement, disk::HeapBudget,
         },
         schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
         tombstones::SidecarCache,
@@ -612,13 +613,14 @@ impl RecordedStats {
     }
 }
 
-/// `entry`'s reader, opened through the cache tiers, and the tier that served it.
+/// `entry`'s reader, opened through the cache tiers, and the tier that served it. Opened as a
+/// [`ReadIntent::Stream`] read: an open starts no download, and a statement that reads toward
+/// whole local copies arms the file instead (see [`download_on_row_read`]).
 async fn open_tiered(
     store: &Arc<dyn SuperfileReaderCache>,
     disk_cache: Option<&Arc<DiskCacheStore>>,
     storage: Option<&Arc<dyn StorageProvider>>,
     entry: &SuperfileEntry,
-    intent: ReadIntent,
 ) -> DfResult<(Arc<SuperfileReader>, OpenTier)> {
     superfile_reader_tiered(
         store,
@@ -627,7 +629,7 @@ async fn open_tiered(
         &entry.uri,
         &entry.storage_path(),
         entry.subsection_offsets.as_ref(),
-        intent,
+        ReadIntent::Stream,
     )
     .await
     .map_err(|e| QueryError::store(e).into())
@@ -646,12 +648,11 @@ async fn open_indexed(
     disk_cache: Option<&Arc<DiskCacheStore>>,
     storage: Option<&Arc<dyn StorageProvider>>,
     entry: &SuperfileEntry,
-    intent: ReadIntent,
     resident: Option<(Arc<SuperfileReader>, OpenTier)>,
 ) -> DfResult<(Arc<SuperfileReader>, OpenTier, Arc<ParquetMetaData>)> {
     let (reader, tier) = match resident {
         Some(resident) => resident,
-        None => open_tiered(store, disk_cache, storage, entry, intent).await?,
+        None => open_tiered(store, disk_cache, storage, entry).await?,
     };
     let indexed = reader
         .parquet_metadata_with_page_index()
@@ -713,6 +714,22 @@ fn rows_end(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> Option<
         .max()
         .unwrap_or(0);
     Some(end)
+}
+
+/// Arm `entry` to download whole when a reader first decodes its rows, for the statement
+/// `arming` it, one that reads toward whole local copies (see [`SupertableProvider::arming`]).
+/// Planning opened the file for its metadata alone, so a file whose metadata or indexes answer
+/// the statement is never downloaded, while any decode of its rows while the statement runs, by
+/// the scan or any other path, starts the download.
+fn download_on_row_read(
+    disk_cache: Option<&Arc<DiskCacheStore>>,
+    arming: Option<&Arc<ArmingStatement>>,
+    entry: &SuperfileEntry,
+    storage: Option<&Arc<dyn StorageProvider>>,
+) {
+    if let (Some(cache), Some(statement)) = (disk_cache, arming) {
+        cache.download_on_row_read(&entry.uri, &entry.storage_path(), storage, statement);
+    }
 }
 
 /// What a scan's planning did with one file that survived pruning.
@@ -872,10 +889,16 @@ pub(crate) struct SupertableProvider {
     store: Arc<dyn SuperfileReaderCache>,
     /// Optional disk cache (storage-backed supertables).
     disk_cache: Option<Arc<DiskCacheStore>>,
-    /// How scans open superfiles through the disk cache: toward whole local
-    /// copies only when the cache can hold the table (see
-    /// [`SupertableReader::open_intent`]).
+    /// How the statement reads superfiles through the disk cache: toward whole local copies only
+    /// when the cache can hold the table (see [`SupertableReader::open_intent`]). A file planning
+    /// opens for its footer alone is opened as a [`ReadIntent::Stream`] read whatever this is, so
+    /// a file whose metadata answers the statement is never downloaded; a `Warm` statement arms it
+    /// to download when a reader first decodes its rows (see [`download_on_row_read`]).
     open_intent: ReadIntent,
+    /// This statement, as the files it arms know it: shared by every provider the statement
+    /// builds, so its arms end with the last of them (see [`ArmingStatement`]). A cached SQL
+    /// session keeps its provider, so there the session, one snapshot's, holds the arms.
+    statement: Arc<ArmingStatement>,
     /// Per-superfile soft-delete (tombstone) overlay. `None` for
     /// in-memory tables with no WAL/mutation surface. When present,
     /// [`scan`](TableProvider::scan) pushes the tombstoned rows into
@@ -1058,6 +1081,7 @@ impl SupertableProvider {
             store: Arc::clone(&options.store),
             disk_cache: options.disk_cache.clone(),
             open_intent: reader.open_intent(),
+            statement: Arc::default(),
             tombstone_cache: reader.tombstone_cache.clone(),
             tombstones_read: None,
             store_url: unique_store_url(),
@@ -1357,7 +1381,7 @@ impl SupertableProvider {
         let (counts, tier) = match resident {
             Some((reader, tier)) => (row_counts(&reader.parquet_metadata()), tier),
             None => {
-                let open = self.reader_opening(Arc::clone(entry), ReadIntent::Stream);
+                let open = self.reader_opening(Arc::clone(entry), None);
                 SpawnedTask::spawn(
                     async move {
                         let (reader, tier) = open.await?;
@@ -1404,6 +1428,7 @@ impl SupertableProvider {
             store: Arc::clone(&self.store),
             disk_cache: self.disk_cache.clone(),
             open_intent: self.open_intent,
+            statement: Arc::clone(&self.statement),
             tombstone_cache: self.tombstone_cache.clone(),
             tombstones_read: self.tombstones_read.clone(),
             store_url: unique_store_url(),
@@ -3117,7 +3142,7 @@ impl SupertableProvider {
             .map(|entry| {
                 let id = entry.superfile_id;
                 let open = SpawnedTask::spawn(
-                    self.reader_opening(Arc::clone(entry), self.open_intent)
+                    self.reader_opening(Arc::clone(entry), self.arming())
                         .in_current_span(),
                 );
                 async move {
@@ -4371,12 +4396,12 @@ impl SupertableProvider {
             .clone();
         let store = Arc::clone(&self.store);
         let disk_cache = self.disk_cache.clone();
-        let open_intent = self.open_intent;
         let storage = self.manifest.options.storage.clone();
         let scan_store = Arc::clone(&self.scan_store);
         let scan_footers = Arc::clone(&self.scan_footers);
         let statistics = self.manifest.statistics_loaded();
         let prepared_files = Arc::clone(&self.prepared_scan_files);
+        let arming = self.arming();
         // A stopped statement's open leaves the cell empty: the error is not cached, so the next
         // statement prepares the file itself.
         let stop = current_stop();
@@ -4395,7 +4420,7 @@ impl SupertableProvider {
                 storage.as_ref(),
                 &entry.uri,
                 &entry.storage_path(),
-                open_intent,
+                ReadIntent::Stream,
             );
             if let Some((reader, tier)) = &resident
                 && let Some(parquet_meta) = reader.loaded_parquet_metadata_with_page_index()
@@ -4421,6 +4446,12 @@ impl SupertableProvider {
                                 &prepared.footer,
                                 || prepared.shape.footer_bytes,
                             );
+                            download_on_row_read(
+                                disk_cache.as_ref(),
+                                arming.as_ref(),
+                                &entry,
+                                storage.as_ref(),
+                            );
                             prepared_files.count_planned(prepared);
                         })
                     })
@@ -4435,7 +4466,6 @@ impl SupertableProvider {
                             disk_cache.as_ref(),
                             storage.as_ref(),
                             &entry,
-                            open_intent,
                             resident,
                         )
                         .await?;
@@ -4457,6 +4487,12 @@ impl SupertableProvider {
                                 &prepared.reader,
                                 &prepared.footer,
                                 || prepared.shape.footer_bytes,
+                            );
+                            download_on_row_read(
+                                disk_cache.as_ref(),
+                                arming.as_ref(),
+                                &entry,
+                                storage.as_ref(),
                             );
                             prepared_files.count_planned(prepared);
                         })
@@ -4480,17 +4516,25 @@ impl SupertableProvider {
         entry: &Arc<SuperfileEntry>,
     ) -> DfResult<Arc<SuperfileReader>> {
         let (reader, _) = self
-            .reader_opening(Arc::clone(entry), self.open_intent)
+            .reader_opening(Arc::clone(entry), self.arming())
             .await?;
         Ok(reader)
     }
 
-    /// `entry`'s reader opened with `open_intent`, with the tier it came from, as a future that
-    /// owns what it needs, for a task of its own.
+    /// This statement, when it reads toward whole local copies: the files it reads rows of
+    /// download, so its opens arm them for it.
+    fn arming(&self) -> Option<Arc<ArmingStatement>> {
+        (self.open_intent == ReadIntent::Warm).then(|| Arc::clone(&self.statement))
+    }
+
+    /// `entry`'s reader, with the tier it came from, as a future that owns what it needs, for a
+    /// task of its own. Opened as a [`ReadIntent::Stream`] read, as planning opens every file, and
+    /// armed for `arming`, if any, to download when a reader first decodes its rows (see
+    /// [`download_on_row_read`]).
     fn reader_opening(
         &self,
         entry: Arc<SuperfileEntry>,
-        open_intent: ReadIntent,
+        arming: Option<Arc<ArmingStatement>>,
     ) -> impl Future<Output = DfResult<(Arc<SuperfileReader>, OpenTier)>> + Send + 'static {
         let store = Arc::clone(&self.store);
         let disk_cache = self.disk_cache.clone();
@@ -4502,21 +4546,19 @@ impl SupertableProvider {
                 storage.as_ref(),
                 &entry.uri,
                 &entry.storage_path(),
-                open_intent,
+                ReadIntent::Stream,
             );
-            match resident {
-                Some(resident) => Ok(resident),
-                None => {
-                    open_tiered(
-                        &store,
-                        disk_cache.as_ref(),
-                        storage.as_ref(),
-                        &entry,
-                        open_intent,
-                    )
-                    .await
-                }
-            }
+            let opened = match resident {
+                Some(resident) => resident,
+                None => open_tiered(&store, disk_cache.as_ref(), storage.as_ref(), &entry).await?,
+            };
+            download_on_row_read(
+                disk_cache.as_ref(),
+                arming.as_ref(),
+                &entry,
+                storage.as_ref(),
+            );
+            Ok(opened)
         }
     }
 
@@ -4583,10 +4625,10 @@ impl SupertableProvider {
     ) -> impl Future<Output = DfResult<PreparedScanFile>> + Send + 'static {
         let store = Arc::clone(&self.store);
         let disk_cache = self.disk_cache.clone();
-        let open_intent = self.open_intent;
         let storage = self.manifest.options.storage.clone();
         let statistics = self.manifest.statistics_loaded();
         let stop = current_stop();
+        let arming = self.arming();
         async move {
             let resident = superfile_reader_in_memory(
                 &store,
@@ -4594,7 +4636,7 @@ impl SupertableProvider {
                 storage.as_ref(),
                 &entry.uri,
                 &entry.storage_path(),
-                open_intent,
+                ReadIntent::Stream,
             );
             let describe = |reader, tier, parquet_meta| {
                 describe_scan_file(
@@ -4613,6 +4655,12 @@ impl SupertableProvider {
                         &opened.reader,
                         &opened.footer,
                         || opened.shape.footer_bytes,
+                    );
+                    download_on_row_read(
+                        disk_cache.as_ref(),
+                        arming.as_ref(),
+                        &entry,
+                        storage.as_ref(),
                     );
                 })
             };
@@ -4633,7 +4681,6 @@ impl SupertableProvider {
                         disk_cache.as_ref(),
                         storage.as_ref(),
                         &entry,
-                        open_intent,
                         resident,
                     )
                     .await
@@ -7205,7 +7252,6 @@ impl DeferredOpens {
             self.disk_cache.as_ref(),
             self.storage.as_ref(),
             entry,
-            ReadIntent::Stream,
             resident,
         )
         .await?;
@@ -14134,12 +14180,36 @@ pub(crate) mod tests {
         assert_eq!(provider.prepared_scan_files.files.len(), BUDGET_TEST_FILES);
     }
 
+    /// A table that keeps decoded columns downloads the files its scan decodes, as any other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_table_keeping_decoded_columns_downloads_the_files_its_scan_decodes() {
+        // Three files, a cache that holds them, a cache of decoded columns, and a plain scan,
+        // which decodes each file's row groups into the kept columns rather than through a
+        // Parquet scan. Once the statement ends, every file is on disk whole.
+        // This test pins that decoding a row group for the kept columns starts the download.
+        let (_storage, _measure_dir, _measure_cache, _measured, storage) =
+            table_charged_to(HeapBudget::with_budget(None));
+        let mut options = default_supertable_options().with_storage(storage);
+        options.decoded_columns = Some(Arc::new(DecodedColumnCache::new(DECODED_KEPT_BYTES)));
+        let (_cache_dir, cache, table) = opened_charged_to(options, HeapBudget::with_budget(None));
+        let plain = format!("SELECT title FROM {TABLE_NAME}");
+        let (provider, ctx, titles) = titles_of(&table, &plain).await;
+        assert_eq!(titles, budget_test_titles());
+        drop(ctx);
+        drop(provider);
+        cache
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("downloads settle");
+        assert_eq!(lazy_entries(&cache), 0, "every file decoded is downloaded");
+    }
+
     /// A file the scan opens starts no download of the whole file: the scan reads it once, so a
     /// copy on disk would cost its bytes twice.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_file_the_scan_opens_starts_no_download() {
         // Three files, a planning share of nothing, memory to spare, a plain scan.
-        //  - planning opens the first file, which starts its download;
+        //  - planning opens the first file, and the scan reading its rows starts its download;
         //  - the scan opens the other two, which start none;
         //  - once the statement ends (a download waits while a statement holds its file), the
         //    first file lands and the other two stay unfetched.
