@@ -46,7 +46,7 @@ use std::{
     fmt, fs,
     future::Future,
     io,
-    iter::repeat_n,
+    iter::{once, repeat_n},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -1066,16 +1066,41 @@ pub(crate) async fn write_root(
     storage: &dyn StorageProvider,
     root: &Root,
 ) -> Result<RoutingRef, TermIndexError> {
-    RootToWrite::new(root).write(storage).await
+    RootToWrite::new(root).put_root(storage).await
 }
 
 /// A root encoded but not yet written, with the reference it is written
-/// under. Every object it names is already written, so it can be written
-/// at the same time as anything else that must land before the pointer
-/// swap: a commit writes it beside its manifest list.
+/// under, and the tier objects and slices of the layer it adds when those
+/// are not written yet. Nothing reads any of them before the pointer swap
+/// that publishes the manifest naming the root, so they are all written at
+/// the same time as anything else that must land before that swap: a
+/// commit writes them beside its manifest list.
 pub(crate) struct RootToWrite {
     reference: RoutingRef,
     bytes: Bytes,
+    layer: Mutex<Option<UnwrittenLayer>>,
+}
+
+/// The objects of a layer built for a root and written with it.
+struct UnwrittenLayer {
+    tiers: Vec<(ContentHash, BuiltBytes)>,
+    slices: Vec<(ContentHash, BuiltBytes)>,
+}
+
+impl Drop for RootToWrite {
+    /// A root dropped unwritten leaves its layer's spilled copies behind
+    /// otherwise.
+    fn drop(&mut self) {
+        let layer = self
+            .layer
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(layer) = layer {
+            remove_spilled(&layer.tiers);
+            remove_spilled(&layer.slices);
+        }
+    }
 }
 
 impl RootToWrite {
@@ -1088,7 +1113,14 @@ impl RootToWrite {
                 content_hash,
             },
             bytes,
+            layer: Mutex::new(None),
         }
+    }
+
+    /// `self`, written with `layer`, the objects of the layer it adds.
+    fn with_layer(self, layer: UnwrittenLayer) -> Self {
+        *self.layer.lock().unwrap_or_else(PoisonError::into_inner) = Some(layer);
+        self
     }
 
     /// The reference a manifest records for this root.
@@ -1096,16 +1128,47 @@ impl RootToWrite {
         &self.reference
     }
 
-    /// The root as the object its write uploads: its URI and bytes.
-    pub(crate) fn object(&self) -> (String, Bytes) {
-        (self.reference.uri.clone(), self.bytes.clone())
+    /// The objects [`Self::write`] uploads, by URI: the root with its bytes,
+    /// and the tier objects and slices of its unwritten layer. The layer's
+    /// objects are listed by URI alone, with no bytes: what checks a
+    /// publish's uploads reads only the root's.
+    pub(crate) fn uploads(&self) -> Vec<(String, Bytes)> {
+        let layer = self.layer.lock().unwrap_or_else(PoisonError::into_inner);
+        let layer_objects = layer.iter().flat_map(|layer| {
+            let tiers = layer.tiers.iter().map(|(hash, _)| tier_uri(hash));
+            let slices = layer.slices.iter().map(|(hash, _)| slice_uri(hash));
+            tiers.chain(slices)
+        });
+        once((self.reference.uri.clone(), self.bytes.clone()))
+            .chain(layer_objects.map(|uri| (uri, Bytes::new())))
+            .collect()
     }
 
-    /// Write the root; idempotent by content hash.
+    /// Write the root and its unwritten layer side by side, once; each
+    /// object is idempotent by content hash. The layer's objects were one
+    /// round of PUTs before the root's; nothing reads either before the
+    /// pointer swap this write comes before, so they are one round now.
     pub(crate) async fn write(
         &self,
-        storage: &dyn StorageProvider,
+        storage: &Arc<dyn StorageProvider>,
     ) -> Result<RoutingRef, TermIndexError> {
+        let layer = self
+            .layer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let layer = async {
+            match layer {
+                Some(layer) => write_tiers_and_slices(storage, layer.tiers, layer.slices).await,
+                None => Ok(()),
+            }
+        };
+        let ((), written) = try_join!(layer, self.put_root(storage.as_ref()))?;
+        Ok(written)
+    }
+
+    /// Write the root alone; idempotent by content hash.
+    async fn put_root(&self, storage: &dyn StorageProvider) -> Result<RoutingRef, TermIndexError> {
         Ok(writer::put_content_at(storage, self.reference.clone(), self.bytes.clone()).await?)
     }
 
@@ -1115,7 +1178,7 @@ impl RootToWrite {
     /// a commit that loses its swap does not cache a root nothing reads.
     pub(crate) async fn keep_in(self, disk_cache: &Arc<MetadataDiskCache>) {
         disk_cache
-            .put(self.reference.content_hash, self.bytes)
+            .put(self.reference.content_hash, self.bytes.clone())
             .await;
     }
 }
@@ -1431,7 +1494,7 @@ pub(crate) async fn write_built(
     write_root(storage.as_ref(), &built.root).await
 }
 
-/// [`prepare_delta`] with its root written, for a test that publishes a
+/// [`prepare_delta`] with its root and new layer written, for a test that publishes a
 /// layer on its own.
 #[cfg(test)]
 pub(crate) async fn append_delta(
@@ -1443,15 +1506,17 @@ pub(crate) async fn append_delta(
 ) -> Result<RoutingRef, TermIndexError> {
     prepare_delta(storage, prior, contributions, policy, pool)
         .await?
-        .write(storage.as_ref())
+        .write(storage)
         .await
 }
 
 /// Prepare this commit's superfiles as a delta layer appended to `prior`
-/// (the root the current manifest references, or none): write the new
-/// slices and fold a new root naming the prior layers plus this one, but
-/// do not write it. A commit writes the root beside its manifest list, both
-/// before the pointer swap that publishes them. Ordinals continue from the
+/// (the root the current manifest references, or none): fold a new root
+/// naming the prior layers plus this one, and write neither the root nor
+/// the new layer's tier objects and slices: [`RootToWrite::write`] writes
+/// them together, and a commit runs that beside its manifest list, before
+/// the pointer swap that publishes them. A fold reads and merges only the
+/// prior layers ([`fold_tail`]), never the new one. Ordinals continue from the
 /// prior root's superfile count, so earlier postings keep their meaning.
 /// Content-addressed throughout: a retry after a lost CAS re-derives the
 /// same slice hashes and re-PUTs them as no-ops. A fold the root's layers
@@ -1466,8 +1531,13 @@ pub(crate) async fn prepare_delta(
     let prior = prior.unwrap_or_default();
     let named = prior.layers.len();
     let built = build_onto(prior, contributions, policy)?;
-    write_tiers_and_slices(storage, built.tiers, built.slices).await?;
-    Ok(fold_for_publish(storage, built.root, named, policy, pool).await)
+    let layer = UnwrittenLayer {
+        tiers: built.tiers,
+        slices: built.slices,
+    };
+    Ok(fold_for_publish(storage, built.root, named, policy, pool)
+        .await
+        .with_layer(layer))
 }
 
 /// A delta layer built and written once, numbered from the length of the
@@ -1584,7 +1654,7 @@ pub(crate) async fn append_reserved_run(
 ) -> Result<RoutingRef, TermIndexError> {
     prepare_reserved_run(storage, prior, contributions, policy, run, pool)
         .await?
-        .write(storage.as_ref())
+        .write(storage)
         .await
 }
 
@@ -11702,6 +11772,77 @@ mod tests {
         .expect("append delta");
         let root = load_root(local.as_ref(), &reference).await.expect("load");
         (local, root, terms, store_dir)
+    }
+
+    /// A prepared delta writes nothing of its new layer until its root is
+    /// written: then the root and every object it names are stored at once.
+    /// Its uploads list the root and each new object, which a publish check
+    /// counts as written by the publish itself.
+    #[tokio::test]
+    async fn a_prepared_root_writes_its_new_layer_with_itself() {
+        let dir = TempDir::new().expect("tempdir");
+        let terms: Vec<String> = (0..BATCH_TERMS).map(|i| format!("k{i:04}")).collect();
+        let base: Vec<(&str, &str, u64)> = terms.iter().map(|t| ("body", t.as_str(), 2)).collect();
+        let delta: Vec<(&str, &str, u64)> = terms
+            .iter()
+            .step_by(3)
+            .map(|t| ("body", t.as_str(), 5))
+            .collect();
+        let policy = BuildPolicy {
+            slice_target_bytes: BATCH_SLICE_TARGET_BYTES,
+            ..BuildPolicy::default()
+        };
+        let store_dir = TempDir::new().expect("store dir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(store_dir.path()).expect("local fs"));
+        let built = build(&[contribution(&dir, 1, &base)], &policy).expect("build");
+        let prior = built.root.clone();
+        write_built(&local, built).await.expect("write base");
+
+        let prepared = prepare_delta(
+            &local,
+            Some(prior),
+            &[contribution(&dir, 2, &delta)],
+            &policy,
+            None,
+        )
+        .await
+        .expect("prepare delta");
+        let uploads = prepared.uploads();
+        let (root_uri, root_bytes) = uploads.first().expect("the root is an upload").clone();
+        assert_eq!(&root_uri, &prepared.reference().uri);
+        let root = Root::decode(&root_bytes).expect("decode root");
+        let uploaded: HashSet<&str> = uploads.iter().map(|(uri, _)| uri.as_str()).collect();
+        let mut unwritten = Vec::new();
+        for uri in object_uris(&root) {
+            if local.head(&uri).await.is_err() {
+                unwritten.push(uri);
+            }
+        }
+        assert!(
+            !unwritten.is_empty(),
+            "the new layer waits for the root's write"
+        );
+        for uri in &unwritten {
+            assert!(
+                uploaded.contains(uri.as_str()),
+                "{uri} is not listed as an upload"
+            );
+        }
+        assert!(
+            local.head(&root_uri).await.is_err(),
+            "the root is not written yet"
+        );
+
+        let reference = prepared.write(&local).await.expect("write root and layer");
+        assert_eq!(reference.uri, root_uri);
+        local.head(&root_uri).await.expect("the root is stored");
+        for uri in object_uris(&root) {
+            local
+                .head(&uri)
+                .await
+                .unwrap_or_else(|e| panic!("{uri} is not stored: {e}"));
+        }
     }
 
     /// Syllables the fuzzy-expansion test builds its terms from: shared

@@ -18227,12 +18227,12 @@ pub(crate) async fn try_commit_attempt(
         .flat_map(|ep| ep.objects())
         .chain(stored_rollups)
         .collect();
-    // The new root goes up beside the list that names it: its slices are
-    // written, and the pointer swap that publishes both waits for both.
+    // The new root goes up beside the list that names it, with its new
+    // layer's slices, and the pointer swap that publishes them waits for all.
     let root_write = async {
         match &root_to_write {
             Some(root) => root
-                .write(storage.as_ref())
+                .write(&storage)
                 .await
                 .map(drop)
                 .map_err(term_index_commit_error),
@@ -18273,13 +18273,15 @@ pub(crate) async fn try_commit_attempt(
             .await
     };
     match ticket {
-        // The root is this publish's own upload, absent by design until it
-        // runs: the slices it names are checked from these bytes, not storage.
+        // The root and its new layer's objects are this publish's own
+        // uploads, absent by design until it runs: the objects the root names
+        // are read from its bytes here, not storage, and its new slices and
+        // tier objects are not checked.
         Some((ticket, committed)) => {
             let written: Vec<(String, Bytes)> = encoded_parts
                 .iter()
                 .cloned()
-                .chain(root_to_write.as_ref().map(RootToWrite::object))
+                .chain(root_to_write.iter().flat_map(RootToWrite::uploads))
                 .collect();
             ticket
                 .publish(storage.as_ref(), committed, &new_manifest, &written, write)
