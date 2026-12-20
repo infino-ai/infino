@@ -96,6 +96,7 @@ use tokio::{
     sync::{Mutex, OnceCell},
     task::{JoinError, block_in_place, spawn, spawn_blocking},
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, warn};
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
@@ -5938,7 +5939,8 @@ impl ScalarStats {
 pub(crate) async fn warm_section_groups(entries: &[Arc<SuperfileEntry>], columns: &[FieldId]) {
     let tasks = available_parallelism().map_or(1, NonZeroUsize::get);
     let unread = sections_to_warm(entries, columns);
-    drop(hold_unread(unread, columns, tasks, Hold::Nothing).await);
+    let stop = StopOnDrop::default();
+    drop(hold_unread(unread, columns, tasks, Hold::Nothing, &stop).await);
 }
 
 /// The sections of `entries` with a group of `columns` not kept, for a
@@ -5956,16 +5958,19 @@ fn sections_to_warm(
 
 /// [`warm_section_groups`] for one part of a streamed read, in one
 /// blocking task, holding every group it reads whether the budget keeps it
-/// or not: the caller reads them before it moves to the next part.
+/// or not: the caller reads them before it moves to the next part. Raising
+/// `stop` ends the load at its next section.
 pub(crate) async fn load_part_groups(
     entries: &[Arc<SuperfileEntry>],
     columns: &[FieldId],
+    stop: &StopOnDrop,
 ) -> HeldGroups {
     hold_unread(
         unkept_sections(entries, columns),
         columns,
         1,
         Hold::Everything,
+        stop,
     )
     .await
 }
@@ -5983,12 +5988,16 @@ enum Hold {
 
 /// Read, decode and hold the groups of `columns` in `unread`'s sections,
 /// over at most `tasks` blocking tasks ([`decode_tasks`]): a task holds a
-/// whole section's while it learns which of them are kept.
+/// whole section's while it learns which of them are kept. Each task stops
+/// at its next section once `stop` is raised: when the caller drops it
+/// (the statement is refused or cancelled), when the caller raises it, and
+/// when a warm-up finds a group not kept.
 async fn hold_unread(
     unread: Vec<Arc<SummariesSection>>,
     columns: &[FieldId],
     tasks: usize,
     hold: Hold,
+    stop: &StopOnDrop,
 ) -> HeldGroups {
     let mut held = HeldGroups::default();
     if unread.is_empty() {
@@ -5997,10 +6006,6 @@ async fn hold_unread(
     let tasks = decode_tasks(&unread, tasks);
     let per_task = unread.len().div_ceil(tasks.max(1));
     let columns: Arc<[FieldId]> = Arc::from(columns);
-    // Raised when the statement is dropped (refused or cancelled), and when
-    // a warm-up finds a group not kept: each task stops at its next
-    // section, rather than reading the rest.
-    let stop = StopOnDrop::default();
     let loads = unread.chunks(per_task).map(|chunk| {
         let chunk = chunk.to_vec();
         let columns = Arc::clone(&columns);
@@ -6063,6 +6068,7 @@ pub(crate) mod section_gate {
             Arc, Condvar, Mutex, PoisonError, Weak,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
+        thread,
         time::Duration,
     };
 
@@ -6083,12 +6089,27 @@ pub(crate) mod section_gate {
         changed: Condvar,
         /// Loads waiting at the gate now.
         inside: AtomicUsize,
+        /// How long a load the stop flag lets go stays, holding what it read.
+        linger: Duration,
     }
 
     impl Gate {
         /// A closed gate over `sections`.
         pub(crate) fn over(sections: &[Arc<SummariesSection>]) -> Arc<Self> {
             Self::register(sections, Self::default())
+        }
+
+        /// A closed gate over `sections` where a stopped load stays `linger` longer, as a load
+        /// stopped while it decodes a section does: the stop flag is looked at only between
+        /// sections.
+        pub(crate) fn lingering(sections: &[Arc<SummariesSection>], linger: Duration) -> Arc<Self> {
+            Self::register(
+                sections,
+                Self {
+                    linger,
+                    ..Self::default()
+                },
+            )
         }
 
         fn register(sections: &[Arc<SummariesSection>], gate: Self) -> Arc<Self> {
@@ -6154,7 +6175,11 @@ pub(crate) mod section_gate {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+        let stopped = !state.1;
         drop(state);
+        if stopped {
+            thread::sleep(gate.linger);
+        }
         gate.inside.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -6162,17 +6187,33 @@ pub(crate) mod section_gate {
 /// Raises its flag when it drops: blocking tasks a future started check the
 /// flag, so they stop once the future is dropped.
 #[derive(Default)]
-struct StopOnDrop(Arc<AtomicBool>);
+pub(crate) struct StopOnDrop {
+    /// What the blocking tasks read between sections: a load, never a lock.
+    flag: Arc<AtomicBool>,
+    /// Cancelled with the flag, for async work to wait on.
+    raised: CancellationToken,
+}
 
 impl StopOnDrop {
     fn flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.flag)
+    }
+
+    /// Stop the tasks now, before it drops.
+    pub(crate) fn raise(&self) {
+        self.flag.store(true, atomic::Ordering::Release);
+        self.raised.cancel();
+    }
+
+    /// Wait until it is raised.
+    pub(crate) async fn until_raised(&self) {
+        self.raised.cancelled().await;
     }
 }
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, atomic::Ordering::Release);
+        self.raise();
     }
 }
 
@@ -6305,7 +6346,8 @@ pub(crate) fn warm_section_groups_blocking(entries: &[Arc<SuperfileEntry>], colu
         Ok(handle) if matches!(handle.runtime_flavor(), RuntimeFlavor::MultiThread) => {
             let tasks = available_parallelism().map_or(1, NonZeroUsize::get);
             drop(block_in_place(|| {
-                handle.block_on(hold_unread(unread, columns, tasks, Hold::Nothing))
+                let stop = StopOnDrop::default();
+                handle.block_on(hold_unread(unread, columns, tasks, Hold::Nothing, &stop))
             }));
         }
         _ => drop(hold_sections(
@@ -12624,7 +12666,9 @@ mod tests {
             runtime.block_on(async {
                 let load = async {
                     match one_part {
-                        true => drop(load_part_groups(&entries, &[amount]).await),
+                        true => drop(
+                            load_part_groups(&entries, &[amount], &StopOnDrop::default()).await,
+                        ),
                         false => warm_section_groups(&entries, &[amount]).await,
                     }
                 };
