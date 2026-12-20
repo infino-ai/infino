@@ -60,7 +60,11 @@ use std::{
     fs,
     hint::black_box,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -71,7 +75,10 @@ use infino::{
     Connection, FtsField, IndexSpec, OptimizeOptions, SchemaError, SchemaPatch, TableSchema,
     connect, rows_to_batch,
     superfile::{fts::reader::TERM_KIND_LABELS, reader::SuperfileReader},
-    supertable::schema::{INDEX_META_KEY, MAX_MAX_FIELDS},
+    supertable::{
+        schema::{INDEX_META_KEY, MAX_MAX_FIELDS},
+        stats::process_rss_bytes,
+    },
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -80,7 +87,7 @@ use crate::{
     diag_common::{env_usize, percentile},
     markdown::{fmt_count, fmt_time},
     report::{Better, Block, Cell, Report, Section, metric, text},
-    rss::{PeakSampler, current_rss_bytes, purge_allocator},
+    rss::purge_allocator,
 };
 
 /// Documents indexed; override with `INFINO_BENCH_JSON_DOCS`.
@@ -112,6 +119,8 @@ const P50: usize = 50;
 const NS_PER_SEC: f64 = 1e9;
 /// Bytes per MiB, for the size columns.
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
+/// How often the write's resident memory is sampled.
+const RSS_SAMPLE_EVERY: Duration = Duration::from_millis(20);
 /// Decimal places an average is compared and shown to.
 const AVG_DECIMALS: usize = 6;
 /// Seed of the document generator, so every build indexes the same text.
@@ -517,6 +526,45 @@ fn sections(dir: &Path) -> Sections {
     out
 }
 
+/// The peak resident memory of this process while it runs, sampled on a
+/// thread through the engine's own reading (which macOS and Linux both
+/// give).
+struct PeakRss {
+    stop: Arc<AtomicBool>,
+    peak: Arc<AtomicU64>,
+    sampler: JoinHandle<()>,
+}
+
+impl PeakRss {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let peak = Arc::new(AtomicU64::new(process_rss_bytes()));
+        let sampler = {
+            let (stop, peak) = (Arc::clone(&stop), Arc::clone(&peak));
+            thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    peak.fetch_max(process_rss_bytes(), Ordering::Relaxed);
+                    thread::sleep(RSS_SAMPLE_EVERY);
+                }
+            })
+        };
+        Self {
+            stop,
+            peak,
+            sampler,
+        }
+    }
+
+    /// The peak, in bytes, after one last sample.
+    fn stop(self) -> u64 {
+        self.stop.store(true, Ordering::Release);
+        self.sampler.join().expect("rss sampler");
+        self.peak
+            .fetch_max(process_rss_bytes(), Ordering::Relaxed)
+            .max(process_rss_bytes())
+    }
+}
+
 /// A built table; its directory lives as long as it does.
 struct Built {
     arm: Arm,
@@ -528,8 +576,10 @@ struct Built {
     /// Wall time of mapping the documents to Arrow (a promoted arm's
     /// loader-side work).
     flatten: Duration,
-    /// Peak resident memory the write added, in bytes.
+    /// Peak resident memory of the process during the write, and how much
+    /// above its resident memory before the write that is, in bytes.
     peak_memory: u64,
+    added_memory: u64,
     /// Columns the table ends with.
     columns: usize,
     /// What the field cap did, when it refused a batch.
@@ -644,8 +694,8 @@ fn build(arm: Arm, n_docs: usize) -> Built {
     let mut flatten = Duration::ZERO;
     let mut cap_note = None;
     purge_allocator();
-    let base_memory = current_rss_bytes().unwrap_or(0);
-    let sampler = PeakSampler::start_default();
+    let base_memory = process_rss_bytes();
+    let sampler = PeakRss::start();
     let mut left = n_docs;
     while left > 0 {
         let n = left.min(APPEND_DOCS);
@@ -669,7 +719,8 @@ fn build(arm: Arm, n_docs: usize) -> Built {
         .optimize(&OptimizeOptions::default())
         .expect("optimize");
     let optimize = optimizing.elapsed();
-    let peak_memory = sampler.stop().saturating_sub(base_memory);
+    let peak_memory = sampler.stop();
+    let added_memory = peak_memory.saturating_sub(base_memory);
     let columns = conn.schema(TABLE).expect("schema").fields().len();
     let bytes = dir_bytes(dir.path());
     table.gc(Duration::ZERO).expect("gc");
@@ -681,6 +732,7 @@ fn build(arm: Arm, n_docs: usize) -> Built {
         optimize,
         flatten,
         peak_memory,
+        added_memory,
         columns,
         cap_note,
         bytes,
@@ -773,7 +825,8 @@ pub fn run() {
         let s = &table.sections;
         eprintln!(
             "[json-path] {}: {} columns, append {}, optimize {}, {docs_per_s:.0} docs/s, \
-             mapping {}, peak write memory {:.0} MiB, {:.1} MiB on disk, {:.1} MiB collected: \
+             mapping {}, peak write memory {:.0} MiB ({:.0} MiB above the start), \
+             {:.1} MiB on disk, {:.1} MiB collected: \
              data pages {:.1}, superfile metadata {:.1}, dictionary {:.1}, postings {:.1}, \
              other full-text {:.1}, term index {:.1}, rest {:.1}",
             arm.label(),
@@ -782,6 +835,7 @@ pub fn run() {
             fmt_time(table.optimize.as_secs_f64() * NS_PER_SEC),
             fmt_time(table.flatten.as_secs_f64() * NS_PER_SEC),
             table.peak_memory as f64 / BYTES_PER_MIB,
+            table.added_memory as f64 / BYTES_PER_MIB,
             table.bytes as f64 / BYTES_PER_MIB,
             s.total() as f64 / BYTES_PER_MIB,
             s.data_pages as f64 / BYTES_PER_MIB,
@@ -808,6 +862,7 @@ pub fn run() {
             metric(docs_per_s, format!("{docs_per_s:.0}"), Better::Higher),
             text(fmt_time(table.flatten.as_secs_f64() * NS_PER_SEC)),
             mib_cell(table.peak_memory),
+            mib_cell(table.added_memory),
             text(table.cap_note.clone().unwrap_or_else(|| "-".to_owned())),
         ]);
         section_rows.push(vec![
@@ -889,9 +944,11 @@ pub fn run() {
              leaves each, over {} leaf paths of which a few are common and most rare), \
              appended in {}-document batches and optimized. Write time is the appends and \
              the optimize; mapping is a promoted arm's conversion of the documents to \
-             Arrow, not counted in it. Peak write memory is the resident memory the write \
-             added. Sizes are on disk right after the build, then by section after a \
-             garbage collection with no safety gap. Queries: none and json_path run the \
+             Arrow, not counted in it. Peak write memory is the process's peak resident \
+             memory during the write, and above the start how far that is over its resident \
+             memory before it; an arm run alone in its process measures its own write. \
+             Sizes are on disk right after the build, then by section after a garbage \
+             collection with no safety gap. Queries: none and json_path run the \
              JSON functions, the promoted arms the same predicate on their columns; every \
              arm returned the same answer. Warm: median of {warm_iters} runs after one \
              untimed run. Cold: median of {cold_iters} first runs, each on a fresh \
@@ -911,6 +968,7 @@ pub fn run() {
                     "Docs/s".into(),
                     "Mapping".into(),
                     "Peak write memory".into(),
+                    "Above the start".into(),
                     "Field cap".into(),
                 ],
                 rows: write_rows,
