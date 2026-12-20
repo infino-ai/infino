@@ -12,9 +12,9 @@
 //!   `standard` table's index is the bare words a `json_path` index also
 //!   holds, so the difference between the two is what the path terms cost.
 //! - `promoted`, `promoted_text`: the JSON column under `standard`, and the
-//!   documents flattened by the engine's own mapper (`rows_to_batch`, what a
-//!   loader uses), each path a column of the type its values take, the
-//!   table's schema growing from the batches as a loader's does.
+//!   documents flattened by the engine's own mapper (`rows_to_batch`), each
+//!   path a column of the type its values take, the table's schema growing
+//!   from the batches.
 //!   `promoted_text` also asks a `standard` index of each string column
 //!   whose values are text (they average at least [`TEXT_MIN_WORDS`]
 //!   words), not labels or ids. Past the table's field cap the cap is
@@ -573,8 +573,8 @@ struct Built {
     append: Duration,
     /// Wall time of the optimize to settled.
     optimize: Duration,
-    /// Wall time of mapping the documents to Arrow (a promoted arm's
-    /// loader-side work).
+    /// Wall time of mapping the documents to Arrow (a promoted arm's own
+    /// step before its appends).
     flatten: Duration,
     /// Peak resident memory of the process during the write, and how much
     /// above its resident memory before the write that is, in bytes.
