@@ -11,6 +11,9 @@
 //!   with no index, a `standard` index, or a `json_path` index. The
 //!   `standard` table's index is the bare words a `json_path` index also
 //!   holds, so the difference between the two is what the path terms cost.
+//! - `standard_positions`, `json_path_positions`: the same two indexes with
+//!   positions kept, measured for write and size only; the difference in
+//!   their positions is what positions on the path terms cost.
 //! - `promoted`, `promoted_text`: the JSON column under `standard`, and the
 //!   documents flattened by the engine's own mapper (`rows_to_batch`), each
 //!   path a column of the type its values take, the table's schema growing
@@ -31,7 +34,7 @@
 //!   the rest of the full-text blob, the rest of each superfile (footer,
 //!   page indexes, `_id` pages), the table-level term index, and the rest
 //!   (manifests and the per-superfile summaries such as the term blooms);
-//!   and the full-text bytes by kind of term.
+//!   and the full-text bytes by kind of term, positions apart.
 //! - **queries**: each predicate as the JSON functions spell it, on the
 //!   `none` table (the function reads every row) and the `json_path` table
 //!   (the index picks the rows it reads), and as a promoted table spells it
@@ -40,7 +43,9 @@
 //!   one connection after an untimed one; cold is the median of first
 //!   runs, each on a fresh connection (no reader cache; the files are
 //!   local, so the operating system may still hold their pages). Every arm
-//!   must return the same answer.
+//!   must return the same answer. Each query also reports the superfiles
+//!   the table holds and how many of them the prune kept (the manifest
+//!   summaries, term blooms and term index), from one more warm run.
 //!
 //! The documents are synthetic and open-ended: [`SECTIONS`] objects of
 //! [`FIELDS`] leaves each, a document holding 10 to 200 leaves (uniformly)
@@ -74,6 +79,7 @@ use bytes::Bytes;
 use infino::{
     Connection, FtsField, IndexSpec, OptimizeOptions, SchemaError, SchemaPatch, TableSchema,
     connect, rows_to_batch,
+    runtime_metrics::op_stats::with_op_stats,
     superfile::{fts::reader::TERM_KIND_LABELS, reader::SuperfileReader},
     supertable::{
         schema::{INDEX_META_KEY, MAX_MAX_FIELDS},
@@ -242,16 +248,20 @@ const QUERIES: [Query; 13] = [
 enum Arm {
     None,
     Standard,
+    StandardPositions,
     JsonPath,
+    JsonPathPositions,
     Promoted,
     PromotedText,
 }
 
 /// Every arm, in the order they are built and reported.
-const ARMS: [Arm; 5] = [
+const ARMS: [Arm; 7] = [
     Arm::None,
     Arm::Standard,
+    Arm::StandardPositions,
     Arm::JsonPath,
+    Arm::JsonPathPositions,
     Arm::Promoted,
     Arm::PromotedText,
 ];
@@ -261,7 +271,9 @@ impl Arm {
         match self {
             Arm::None => "none",
             Arm::Standard => "standard",
+            Arm::StandardPositions => "standard_positions",
             Arm::JsonPath => "json_path",
+            Arm::JsonPathPositions => "json_path_positions",
             Arm::Promoted => "promoted",
             Arm::PromotedText => "promoted_text",
         }
@@ -278,16 +290,20 @@ impl Arm {
         let spec = match self {
             Arm::None => IndexSpec::new(),
             Arm::JsonPath => IndexSpec::new().fts(FtsField::new(COLUMN).analyzer("json_path")),
+            Arm::JsonPathPositions => {
+                IndexSpec::new().fts(FtsField::new(COLUMN).analyzer("json_path").positions(true))
+            }
+            Arm::StandardPositions => IndexSpec::new().fts(FtsField::new(COLUMN).positions(true)),
             Arm::Standard | Arm::Promoted | Arm::PromotedText => IndexSpec::new().fts(COLUMN),
         };
         (Arc::new(schema), spec)
     }
 
-    /// The SQL of `query` on this arm, or `None` for the `standard` arm,
-    /// which is measured for size only.
+    /// The SQL of `query` on this arm, or `None` for an arm measured for
+    /// write and size only.
     fn sql(self, query: &Query) -> Option<String> {
         let template = match self {
-            Arm::Standard => return None,
+            Arm::Standard | Arm::StandardPositions | Arm::JsonPathPositions => return None,
             Arm::None | Arm::JsonPath => query.json,
             Arm::Promoted | Arm::PromotedText => query.promoted,
         };
@@ -433,6 +449,7 @@ struct Sections {
     data_pages: u64,
     dictionary: u64,
     postings: u64,
+    positions: u64,
     fts_other: u64,
     superfile_other: u64,
     term_index: u64,
@@ -449,6 +466,7 @@ struct KindBytes {
     postings: u64,
     key_bytes: u64,
     postings_bytes: u64,
+    positions_bytes: u64,
 }
 
 impl Sections {
@@ -456,6 +474,7 @@ impl Sections {
         self.data_pages
             + self.dictionary
             + self.postings
+            + self.positions
             + self.fts_other
             + self.superfile_other
             + self.term_index
@@ -505,7 +524,8 @@ fn sections(dir: &Path) -> Sections {
             out.superfile_other += report.total_bytes - report.row_group_bytes - report.fts_bytes;
             if let Some(fts) = &report.fts {
                 out.dictionary += fts.dict_bytes;
-                out.postings += fts.postings_region_bytes + fts.positions_region_bytes;
+                out.postings += fts.postings_region_bytes;
+                out.positions += fts.positions_region_bytes;
                 out.fts_other += report.fts_bytes
                     - fts.dict_bytes
                     - fts.postings_region_bytes
@@ -516,6 +536,7 @@ fn sections(dir: &Path) -> Sections {
                         sum.postings += kind.postings;
                         sum.key_bytes += kind.key_bytes;
                         sum.postings_bytes += kind.postings_region_bytes();
+                        sum.positions_bytes += kind.positions_bytes;
                     }
                 }
             }
@@ -769,6 +790,9 @@ struct Timed {
     warm: f64,
     cold: f64,
     answer: String,
+    /// The superfiles the table holds, and those the prune kept.
+    considered: u64,
+    kept: u64,
 }
 
 /// Time `sql` on `built`: warm on one connection, cold on fresh ones.
@@ -789,10 +813,13 @@ fn time_query(built: &Built, sql: &str, warm_iters: usize, cold_iters: usize) ->
         black_box(answer(&conn, sql));
         warm.push(started.elapsed());
     }
+    let (_, stats) = with_op_stats(|| answer(&conn, sql));
     Timed {
         warm: percentile(&mut warm, P50).as_secs_f64() * NS_PER_SEC,
         cold: percentile(&mut cold, P50).as_secs_f64() * NS_PER_SEC,
         answer: first,
+        considered: stats.superfiles_considered,
+        kept: stats.presence_pruning_survived,
     }
 }
 
@@ -830,7 +857,7 @@ pub fn run() {
              mapping {}, peak write memory {:.0} MiB ({:.0} MiB above the start), \
              {:.1} MiB on disk, {:.1} MiB collected: \
              data pages {:.1}, superfile metadata {:.1}, dictionary {:.1}, postings {:.1}, \
-             other full-text {:.1}, term index {:.1}, rest {:.1}",
+             positions {:.1}, other full-text {:.1}, term index {:.1}, rest {:.1}",
             arm.label(),
             table.columns,
             fmt_time(table.append.as_secs_f64() * NS_PER_SEC),
@@ -844,6 +871,7 @@ pub fn run() {
             s.superfile_other as f64 / BYTES_PER_MIB,
             s.dictionary as f64 / BYTES_PER_MIB,
             s.postings as f64 / BYTES_PER_MIB,
+            s.positions as f64 / BYTES_PER_MIB,
             s.fts_other as f64 / BYTES_PER_MIB,
             s.term_index as f64 / BYTES_PER_MIB,
             s.other as f64 / BYTES_PER_MIB,
@@ -875,19 +903,22 @@ pub fn run() {
             mib_cell(s.superfile_other),
             mib_cell(s.dictionary),
             mib_cell(s.postings),
+            mib_cell(s.positions),
             mib_cell(s.fts_other),
             mib_cell(s.term_index),
             mib_cell(s.other),
         ]);
         for kind in s.kinds.iter().filter(|k| k.terms > 0) {
             eprintln!(
-                "[json-path] {}: {}: {} terms, {} postings, key {:.1} MiB, postings {:.1} MiB",
+                "[json-path] {}: {}: {} terms, {} postings, key {:.1} MiB, postings {:.1} MiB, \
+                 positions {:.1} MiB",
                 arm.label(),
                 kind.label,
                 fmt_count(kind.terms as usize),
                 fmt_count(kind.postings as usize),
                 kind.key_bytes as f64 / BYTES_PER_MIB,
                 kind.postings_bytes as f64 / BYTES_PER_MIB,
+                kind.positions_bytes as f64 / BYTES_PER_MIB,
             );
             kind_rows.push(vec![
                 text(arm.label()),
@@ -896,6 +927,7 @@ pub fn run() {
                 text(fmt_count(kind.postings as usize)),
                 mib_cell(kind.key_bytes),
                 mib_cell(kind.postings_bytes),
+                mib_cell(kind.positions_bytes),
             ]);
         }
         built.push(table);
@@ -920,12 +952,14 @@ pub fn run() {
                 table.arm.label()
             );
             eprintln!(
-                "[json-path] {}: {}: {}, warm {}, cold {}",
+                "[json-path] {}: {}: {}, warm {}, cold {}, superfiles kept {} of {}",
                 query.label,
                 table.arm.label(),
                 timed.answer,
                 fmt_time(timed.warm),
-                fmt_time(timed.cold)
+                fmt_time(timed.cold),
+                timed.kept,
+                timed.considered
             );
             query_rows.push(vec![
                 text(query.label),
@@ -933,6 +967,7 @@ pub fn run() {
                 text(timed.answer),
                 metric(timed.warm, fmt_time(timed.warm), Better::Lower),
                 metric(timed.cold, fmt_time(timed.cold), Better::Lower),
+                text(format!("{} of {}", timed.kept, timed.considered)),
             ]);
         }
     }
@@ -985,6 +1020,7 @@ pub fn run() {
                     "Superfile metadata".into(),
                     "Dictionary".into(),
                     "Postings".into(),
+                    "Positions".into(),
                     "Other full-text".into(),
                     "Term index".into(),
                     "Rest".into(),
@@ -1000,6 +1036,7 @@ pub fn run() {
                     "Postings".into(),
                     "Key bytes".into(),
                     "Postings bytes".into(),
+                    "Positions bytes".into(),
                 ],
                 rows: kind_rows,
             },
@@ -1011,6 +1048,7 @@ pub fn run() {
                     "Answer".into(),
                     "Warm".into(),
                     "Cold".into(),
+                    "Superfiles kept".into(),
                 ],
                 rows: query_rows,
             },
