@@ -255,13 +255,16 @@ impl ConnectOptions {
     /// tables.
     ///
     /// Commits read older parts only when they need them, and do not keep
-    /// them. An append reads none. A delete or update finds its rows with a
-    /// read of its predicate, which keeps the parts that read touches as any
-    /// read does, then reads the parts whose id ranges may hold those rows.
-    /// An update also reads the parts written since it was called, to find an
-    /// earlier publish of itself. The handle does keep the superfiles its own
-    /// commits list, and a commit to a table with a vector index loads every
-    /// part, so a long-lived writer grows with what it writes.
+    /// them. An append reads none, unless it runs a term-index fold: that
+    /// reads, without keeping them, the parts that list the superfiles it
+    /// merges. A delete or update finds its rows with a read of its
+    /// predicate, which keeps the parts that read touches as any read does,
+    /// then reads the parts whose id ranges may hold those rows. An update
+    /// also reads the parts written since it was called, to find an earlier
+    /// publish of itself. The handle keeps the superfiles its own commits
+    /// list, so a long-lived writer grows with what it writes. A commit to a
+    /// table with a vector index also loads and keeps every part, so a
+    /// writer to such a table holds its whole manifest.
     ///
     /// A read (a search, a scan, a count) fetches each part it first touches
     /// and keeps it for the life of the handle, so a connection that both
