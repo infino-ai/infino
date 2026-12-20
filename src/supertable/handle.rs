@@ -524,6 +524,10 @@ pub(super) struct SupertableInner {
     /// Unused for [`Consistency::Strong`] (always checks) and
     /// [`Consistency::Snapshot`] (never checks).
     pub(super) last_pointer_check: Mutex<Option<Instant>>,
+    /// The pointer read the read path starts ahead of the staleness window
+    /// ([`Supertable::read_pointer_ahead`]): whether one is under way, and
+    /// when the last one started.
+    pub(super) pointer_read_ahead: Mutex<PointerReadAhead>,
     /// Etag of the manifest pointer from this handle's last storage
     /// probe. Powers the conditional (`If-None-Match`) freshness
     /// probe in [`Supertable::refresh`]: an unchanged pointer answers
@@ -1530,7 +1534,73 @@ impl Supertable {
     pub(crate) async fn ensure_fresh_async(&self) {
         if self.pointer_refresh_due() {
             let _ = self.refresh().await;
+        } else {
+            self.read_pointer_ahead();
         }
+    }
+
+    /// Under a staleness window, once half of it has passed since the
+    /// pointer was last read, start the next read in the background and let
+    /// this query go on with the snapshot it has. A table in steady use then
+    /// has its pointer read before the window runs out, and its queries do
+    /// not wait for the read the window would otherwise make them wait for.
+    ///
+    /// The window keeps its meaning: the read moves
+    /// [`SupertableInner::last_pointer_check`] only once it has succeeded,
+    /// and only to the time it started, so a query past the window while it
+    /// is still under way (or after it failed) reads the pointer itself, as
+    /// [`Self::ensure_fresh`] always has. One read ahead runs at a time, and
+    /// another starts no sooner than half the window after the last, so a
+    /// failing read is not retried by every query. Nothing under `Strong`
+    /// (the window is zero), under `Snapshot`, or before the first read.
+    fn read_pointer_ahead(&self) {
+        let Some(bound) = self.staleness_bound() else {
+            return;
+        };
+        if bound.is_zero() {
+            return;
+        }
+        let half = bound / 2;
+        let Some(last) = *self.last_pointer_check() else {
+            return;
+        };
+        if last.elapsed() < half {
+            return;
+        }
+        let started = {
+            let mut ahead = self
+                .inner
+                .pointer_read_ahead
+                .lock()
+                .expect("pointer_read_ahead mutex poisoned");
+            if ahead.running || ahead.started.is_some_and(|at| at.elapsed() < half) {
+                return;
+            }
+            let now = Instant::now();
+            ahead.running = true;
+            ahead.started = Some(now);
+            now
+        };
+        let inner = Arc::clone(&self.inner);
+        self.query_runtime().spawn(async move {
+            match inner.refresh().await {
+                Ok(_) => {
+                    let mut last = inner
+                        .last_pointer_check
+                        .lock()
+                        .expect("last_pointer_check mutex poisoned");
+                    if last.is_none_or(|at| at < started) {
+                        *last = Some(started);
+                    }
+                }
+                Err(e) => debug!(error = %e, "manifest pointer read ahead failed; the window's own read follows"),
+            }
+            inner
+                .pointer_read_ahead
+                .lock()
+                .expect("pointer_read_ahead mutex poisoned")
+                .running = false;
+        });
     }
 
     /// Engine-driven read-path freshness. Applies
@@ -1556,6 +1626,7 @@ impl Supertable {
     /// leaves the current snapshot in place and only logs.
     pub(crate) fn ensure_fresh(&self) -> Result<(), ManifestLoadError> {
         if !self.pointer_refresh_due() {
+            self.read_pointer_ahead();
             return Ok(());
         }
         if let Err(e) = bridge_on_runtime(self.refresh(), &self.query_runtime()) {
@@ -2530,6 +2601,16 @@ pub(crate) fn legacy_vector_index_storage_prefix() -> &'static str {
     super::manifest::DEFAULT_VECTOR_INDEX_PREFIX
 }
 
+/// The read path's pointer read ahead of the staleness window
+/// ([`Supertable::read_pointer_ahead`]).
+#[derive(Debug, Default)]
+pub(super) struct PointerReadAhead {
+    /// A read ahead is under way.
+    running: bool,
+    /// When the last read ahead started.
+    started: Option<Instant>,
+}
+
 /// Whether a pointer last read at `last` (never, if `None`) is older than
 /// `bound`.
 fn past_bound(last: Option<Instant>, bound: Duration) -> bool {
@@ -2859,6 +2940,7 @@ async fn build_handle(
         companions: Mutex::new(companions),
         hidden_index_open_error: std::sync::OnceLock::new(),
         last_pointer_check: Mutex::new(None),
+        pointer_read_ahead: Mutex::default(),
         last_pointer_etag: Mutex::new(None),
         superseded: Mutex::default(),
         reclaim_fence: Arc::default(),
@@ -11966,6 +12048,75 @@ mod tests {
                 pointer_reads,
                 "pointer reads by the first query after an open, window {window:?}"
             );
+        }
+    }
+
+    /// A staleness window [`a_query_past_half_the_window_reads_the_pointer_ahead`] uses: long
+    /// enough that its steps land inside it on a slow runner.
+    const READ_AHEAD_WINDOW: Duration = Duration::from_secs(6);
+
+    /// Once half the staleness window has passed since the pointer was read, a query starts the
+    /// next read in the background and answers from the snapshot it has, without waiting for
+    /// it: while that read is held, the query still returns, without a peer's later commit;
+    /// once the read goes on, the next query finds the commit, with no read of its own.
+    #[test]
+    fn a_query_past_half_the_window_reads_the_pointer_ahead() {
+        let dir = TempDir::new().expect("tempdir");
+        let inner: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let producer = Supertable::create(opts().with_storage(Arc::clone(&inner))).expect("create");
+        let mut w = producer.writer().expect("writer");
+        w.append(&title_batch(&["initial"]))
+            .expect("append initial");
+        w.commit().expect("commit initial");
+        drop(w);
+
+        let faults = FaultStorage::wrap(Arc::clone(&inner));
+        let consumer = Supertable::open(
+            opts()
+                .with_storage(Arc::clone(&faults) as Arc<dyn StorageProvider>)
+                .with_read_consistency(Consistency::BoundedStaleness(READ_AHEAD_WINDOW)),
+        )
+        .expect("open");
+        let opened = Instant::now();
+        assert_eq!(bm25_title_hits(&consumer, "initial"), 1);
+
+        let mut w = producer.writer().expect("writer");
+        w.append(&title_batch(&["later"])).expect("append later");
+        w.commit().expect("commit later");
+        drop(w);
+
+        // Hold the next pointer read until the test lets it go, and say when it starts.
+        let (started_tx, started_rx) = channel::<()>();
+        let (release_tx, release_rx) = channel::<()>();
+        faults.before(FaultOp::Get, POINTER_PATH, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
+        });
+
+        std::thread::sleep(READ_AHEAD_WINDOW / 2 + Duration::from_millis(100));
+        assert_eq!(
+            bm25_title_hits(&consumer, "later"),
+            0,
+            "a query past half the window answers from its snapshot while the read is held"
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the query started a pointer read");
+        assert!(
+            opened.elapsed() < READ_AHEAD_WINDOW,
+            "the steps above ran inside the window; on a slower runner this test says nothing"
+        );
+        release_tx.send(()).expect("release the held read");
+
+        // The read ahead brings in the peer's commit; no query waits for it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while bm25_title_hits(&consumer, "later") == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the read ahead never brought in the peer's commit"
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
