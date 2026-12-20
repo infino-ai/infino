@@ -26,7 +26,7 @@ use crate::{
         gc::fence::Sweeping,
         handle::SupertableInner,
         manifest::{
-            SUPERFILE_DATA_DIR, SUPERFILE_KEY_SUFFIX, SuperfileUri,
+            SUPERFILE_DATA_DIR, SUPERFILE_KEY_SUFFIX, SuperfileEntry, SuperfileUri,
             commit::{
                 MANIFEST_DIR, MANIFEST_PARTS_DIR, POINTER_PATH, PointerFile, manifest_uri,
                 read_pointer,
@@ -99,10 +99,10 @@ pub struct GcReport {
     pub delete_errors: u64,
 }
 
-/// Every storage key this manifest version references, and whether its superfile membership was
-/// fully resident. Anything absent from the returned set is an orphan as far as the caller is
-/// concerned, so a key that belongs here and is missed, gets deleted.
-fn build_live_set(manifest: &ManifestSnapshot) -> (HashSet<String>, bool) {
+/// Every storage key this manifest version references besides its superfiles, which the caller
+/// names after ([`name_superfiles`]). Anything absent from the finished set is an orphan as far as
+/// the caller is concerned, so a key that belongs here and is missed, gets deleted.
+fn build_live_set(manifest: &ManifestSnapshot) -> HashSet<String> {
     let mut live = HashSet::new();
 
     // The pointer, and the one manifest list it names. Superseded lists are left out on purpose:
@@ -112,28 +112,16 @@ fn build_live_set(manifest: &ManifestSnapshot) -> (HashSet<String>, bool) {
 
     // The parts, their routing siblings and the list-level blobs, all read off the list.
     live.extend(list_refs(manifest).map(str::to_owned));
+    live
+}
 
-    // Every superfile, but only when the parts are all loaded. A partial view names some of the
-    // superfiles and no more, so the caller must skip `data/` entirely rather than treat the ones
-    // it cannot see as orphans. That is what the flag carries.
-    let superfiles_complete = if let Some(superfiles) = manifest.complete_flat_superfiles() {
-        for sf in superfiles {
-            live.insert(sf.storage_path());
-        }
-        true
-    } else {
-        false
-    };
-
-    // Each resident superfile's tombstone sidecar. `superfiles/` is swept whatever the flag says,
-    // so these have to be named here or a sidecar past the gap is deleted and its deleted rows
-    // come back. The superfile paths repeat what the complete view above already inserted.
-    for sf in manifest.get_all_superfiles() {
+/// Name every one of `superfiles` and its tombstone sidecar in `live`. A sidecar missed here is
+/// deleted once past the gap, and its deleted rows read as live again.
+fn name_superfiles(live: &mut HashSet<String>, superfiles: &[Arc<SuperfileEntry>]) {
+    for sf in superfiles {
         live.insert(sf.storage_path());
         live.insert(WalStore::tombstones_path(sf.superfile_id));
     }
-
-    (live, superfiles_complete)
 }
 
 /// Every object a manifest's list references besides the list itself: the parts, their routing
@@ -369,11 +357,9 @@ impl Supertable {
     }
 }
 
-/// Everything one manifest version references, with the `manifest_id` it came from and whether its
-/// superfile membership was fully resident (see [`build_live_set`]).
+/// Everything one manifest version references, with the `manifest_id` it came from.
 struct LiveSet {
     uris: HashSet<String>,
-    superfiles_complete: bool,
     manifest_id: u64,
 }
 
@@ -539,7 +525,19 @@ async fn live_set(
     pointed: &mut PointedTo,
 ) -> Result<LiveSet, GcError> {
     let manifest = inner.manifest.load_full();
-    let (mut uris, superfiles_complete) = build_live_set(&manifest);
+    // A lazily loaded handle holds only the parts it has read, so the rest are read here and
+    // dropped once named: the handle stays as small as it was, and the sweep holds names, not
+    // entries.
+    let mut uris = build_live_set(&manifest);
+    manifest
+        .visit_listed_superfiles(|superfiles| name_superfiles(&mut uris, superfiles))
+        .await
+        .map_err(|error| {
+            GcError::Storage(StorageError::Permanent {
+                uri: manifest_uri(manifest.manifest_id),
+                source: Box::new(error),
+            })
+        })?;
     uris.extend(
         pointed
             .pending_drain(inner, storage, &manifest)
@@ -557,7 +555,6 @@ async fn live_set(
     );
     Ok(LiveSet {
         uris,
-        superfiles_complete,
         manifest_id: manifest.manifest_id,
     })
 }
@@ -700,7 +697,7 @@ impl<'a> BatchFence<'a> {
 
 /// Which of `keys` `manifest` names, found without building the keep-set. On a view holding every
 /// superfile it is what [`live_set`] keeps of them; on a partial view it keeps every superfile
-/// and sidecar key, where the keep-set names only the resident ones. A batch of deletes is
+/// and sidecar key, where the keep-set reads every part to name them. A batch of deletes is
 /// checked this way against each manifest that lands while the sweep runs, outside the fence:
 /// walking the list and the superfiles costs no allocation per superfile, and an object the list
 /// points to is read again only once its reference moved.
@@ -799,7 +796,7 @@ async fn named_among(
 ///
 /// The same listing doubles as an integrity check: a superfile the committed manifest references
 /// but storage does not hold is data already lost, and every read or compaction touching it fails
-/// from then on. It runs only over a fully resident membership, the one case `data/` is listed.
+/// from then on. It runs on every sweep, as the keep-set names every superfile the manifest lists.
 /// This sweep serves [`Supertable::gc`], which `optimize` calls once per table per maintenance
 /// pass; the deferred sweep a commit schedules never lists (see [`superseded`]), so ingest never
 /// pays for the check. On a healthy table it costs one pass over the keep-set and a counter:
@@ -832,7 +829,6 @@ pub(super) async fn gc_storage_sweep_for_inner(
     let mut pointed = PointedTo::default();
     let LiveSet {
         uris: live_uris,
-        superfiles_complete,
         manifest_id: live_manifest_id,
     } = live_set(inner, &storage, &mut pointed).await?;
 
@@ -842,7 +838,7 @@ pub(super) async fn gc_storage_sweep_for_inner(
 
     let mut report = GcReport::default();
 
-    let mut prefixes = vec![
+    let prefixes = [
         MANIFEST_DIR,
         MANIFEST_PARTS_DIR,
         MANIFEST_SUMMARIES_DIR,
@@ -852,13 +848,8 @@ pub(super) async fn gc_storage_sweep_for_inner(
         // Tombstone sidecars under `superfiles/` (live set includes the
         // paths for current superfiles; orphans age out past the safety gap).
         SUPERFILES_DIR,
+        SUPERFILE_DATA_DIR,
     ];
-    if superfiles_complete {
-        prefixes.push(SUPERFILE_DATA_DIR);
-    }
-
-    // `data/` is only listed when membership is complete, so the check needs that too.
-    let check_integrity = superfiles_complete;
 
     let mut candidates: Vec<(String, u64, SystemTime)> = Vec::new();
     // Referenced superfiles the `data/` listing returned. Only a shortfall against the referenced
@@ -875,7 +866,7 @@ pub(super) async fn gc_storage_sweep_for_inner(
     .await?;
     for (prefix, entries) in prefixes.into_iter().zip(listings) {
         // Decided once per prefix. Every referenced key `data/` returns is a superfile.
-        let count_referenced = check_integrity && prefix == SUPERFILE_DATA_DIR;
+        let count_referenced = prefix == SUPERFILE_DATA_DIR;
         for (key, meta) in entries {
             if live_uris.contains(&key) {
                 if count_referenced {
@@ -896,14 +887,10 @@ pub(super) async fn gc_storage_sweep_for_inner(
     // Only superfile keys end in the suffix: the pointer, manifest lists and parts, sidecars and
     // index blobs never do. Were one to, the check would only re-list and HEAD it (finding it
     // present), never report it.
-    let referenced_superfiles = if check_integrity {
-        live_uris
-            .iter()
-            .filter(|key| key.ends_with(SUPERFILE_KEY_SUFFIX))
-            .count()
-    } else {
-        0
-    };
+    let referenced_superfiles = live_uris
+        .iter()
+        .filter(|key| key.ends_with(SUPERFILE_KEY_SUFFIX))
+        .count();
 
     let mut absent = if listed_referenced_superfiles < referenced_superfiles {
         absent_superfiles(&storage, &live_uris).await?
@@ -1036,7 +1023,6 @@ pub(super) async fn gc_storage_sweep_for_inner(
             deleted = report.objects_deleted,
             bytes_freed = report.bytes_freed,
             manifest_id = checked_manifest_id,
-            superfiles_complete,
             "gc sweep complete"
         );
     }
@@ -1266,11 +1252,18 @@ mod tests {
         })
     }
 
+    /// [`build_live_set`] with every superfile `manifest` holds named, as
+    /// the sweep names them.
+    fn keep_set(manifest: &ManifestSnapshot) -> HashSet<String> {
+        let mut live = build_live_set(manifest);
+        name_superfiles(&mut live, manifest.get_all_superfiles());
+        live
+    }
+
     #[test]
     fn build_live_set_contains_pointer_and_manifest_uri() {
         let manifest = ManifestSnapshot::empty(opts());
-        let (live, superfiles_complete) = build_live_set(&manifest);
-        assert!(superfiles_complete);
+        let live = keep_set(&manifest);
         assert!(live.contains(POINTER_PATH));
         assert!(live.contains(&manifest_uri(manifest.manifest_id)));
     }
@@ -1279,8 +1272,7 @@ mod tests {
     fn build_live_set_contains_superfile_uris() {
         let uri = SuperfileUri::new_v4();
         let manifest = ManifestSnapshot::empty(opts()).with_appended(vec![sf_entry(uri)]);
-        let (live, superfiles_complete) = build_live_set(&manifest);
-        assert!(superfiles_complete);
+        let live = keep_set(&manifest);
         assert!(live.contains(&uri.storage_path()));
     }
 
@@ -1298,8 +1290,7 @@ mod tests {
         assert_eq!(named_key, format!("data/customers-{}.sf.parquet", uri.0));
 
         let manifest = ManifestSnapshot::empty(opts()).with_appended(vec![Arc::new(entry)]);
-        let (live, superfiles_complete) = build_live_set(&manifest);
-        assert!(superfiles_complete);
+        let live = keep_set(&manifest);
         assert!(live.contains(&named_key), "the named key is what is kept");
         assert!(
             !live.contains(&uri.storage_path()),
@@ -1373,17 +1364,6 @@ mod tests {
         )
     }
 
-    #[test]
-    fn build_live_set_marks_lazy_part_membership_incomplete() {
-        let dir = tempdir().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let manifest = lazy_part_manifest(storage, None, RollupsAt::Inline);
-
-        let (_, superfiles_complete) = build_live_set(&manifest);
-        assert!(!superfiles_complete);
-    }
-
     /// A part's summaries section is live while the list names it: the
     /// sweep lists its prefix, so a section not in the keep-set is deleted.
     #[test]
@@ -1398,7 +1378,7 @@ mod tests {
         };
         let manifest = lazy_part_manifest(storage, Some(section.clone()), RollupsAt::Inline);
 
-        let (live, _) = build_live_set(&manifest);
+        let live = keep_set(&manifest);
         assert!(live.contains(&section.uri));
     }
 
@@ -1423,7 +1403,7 @@ mod tests {
             };
             let manifest = lazy_part_manifest(storage, None, rollups);
 
-            let (live, _) = build_live_set(&manifest);
+            let live = keep_set(&manifest);
             assert!(live.contains(&reference.uri), "stored {stored}");
         }
     }
@@ -1459,8 +1439,7 @@ mod tests {
         let uri = SuperfileUri::new_v4();
         let manifest = ManifestSnapshot::empty(opts()).with_appended(vec![sf_entry(uri)]);
         assert_eq!(manifest.manifest_id, 1);
-        let (live, superfiles_complete) = build_live_set(&manifest);
-        assert!(superfiles_complete);
+        let live = keep_set(&manifest);
         assert!(!live.contains(&manifest_uri(0)));
         assert!(!live.contains(&manifest_uri(2)));
     }
@@ -1518,8 +1497,7 @@ mod tests {
                 parts: Vec::new(),
             }),
         );
-        let (live, superfiles_complete) = build_live_set(&manifest);
-        assert!(superfiles_complete);
+        let live = keep_set(&manifest);
         assert!(live.contains(&uri), "referenced blob must be live");
         assert!(
             live.contains(&section_uri),
@@ -1532,8 +1510,7 @@ mod tests {
 
         // A manifest without a ref keeps nothing under the prefix live.
         let bare = ManifestSnapshot::empty(opts());
-        let (live, superfiles_complete) = build_live_set(&bare);
-        assert!(superfiles_complete);
+        let live = keep_set(&bare);
         assert!(!live.contains(&uri));
     }
 
@@ -1779,7 +1756,7 @@ mod tests {
                 parts: Vec::new(),
             }),
         );
-        let (live, _) = build_live_set(&manifest);
+        let live = keep_set(&manifest);
         assert!(
             live.contains(&centroid_graph_uri),
             "referenced centroid-router section must be live"
@@ -2017,7 +1994,13 @@ mod tests {
             let set = live_set(st.inner(), &storage, &mut pointed)
                 .await
                 .expect("live set");
-            (set.uris, set.superfiles_complete)
+            let complete = st
+                .inner()
+                .manifest
+                .load()
+                .complete_flat_superfiles()
+                .is_some();
+            (set.uris, complete)
         });
         assert!(complete);
         let named = st.block_on_query(async {
@@ -2063,7 +2046,8 @@ mod tests {
             )
             .await
             .expect("named");
-            (named, kept.uris, kept.superfiles_complete)
+            let complete = manifest.complete_flat_superfiles().is_some();
+            (named, kept.uris, complete)
         })
     }
 
@@ -2254,6 +2238,55 @@ mod tests {
             "the present superfile is not named: {logs}"
         );
         assert!(dir.path().join(&kept).exists(), "{report:?}");
+    }
+
+    /// A handle that loads parts on demand still lists `data/` and checks it: an orphaned superfile
+    /// past the gap is deleted, the listed ones stay, and a listed one deleted behind the table's
+    /// back is reported as loss.
+    #[test]
+    fn a_lazy_sweep_reclaims_an_orphan_and_reports_a_lost_superfile() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let part_per_commit = || {
+            default_supertable_options()
+                .with_storage(Arc::clone(&storage))
+                .with_part_size_threshold_bytes(1)
+        };
+        let st = Supertable::create(part_per_commit()).expect("create");
+        for title in ["alphatoken marker", "betatoken marker", "gammatoken marker"] {
+            let mut writer = st.writer().expect("writer");
+            writer.append(&build_title_batch(&[title])).expect("append");
+            writer.commit().expect("commit");
+        }
+        let [lost, listed @ ..] =
+            <[String; 3]>::try_from(superfile_keys(&st)).expect("three superfiles");
+        drop(st);
+        let lazy =
+            Supertable::open(part_per_commit().with_eager_load_threshold(0)).expect("open lazily");
+        assert!(
+            lazy.inner()
+                .manifest
+                .load()
+                .complete_flat_superfiles()
+                .is_none(),
+            "the lazy open holds only some superfiles"
+        );
+        let orphan = SuperfileUri::new_v4().storage_path();
+        let orphan_path = dir.path().join(&orphan);
+        std::fs::create_dir_all(orphan_path.parent().expect("data dir")).expect("data dir");
+        std::fs::write(&orphan_path, b"bytes no manifest lists").expect("orphan");
+        std::fs::remove_file(dir.path().join(&lost)).expect("delete behind the table");
+
+        let (report, logs) = sweep_logging(&lazy);
+
+        assert!(!orphan_path.exists(), "the orphan is deleted: {report:?}");
+        for key in &listed {
+            assert!(dir.path().join(key).exists(), "{key} stays: {report:?}");
+        }
+        let lines = loss_lines(&logs);
+        assert_eq!(lines.len(), 1, "exactly the lost superfile: {logs}");
+        assert!(lines[0].contains(&lost), "{logs}");
     }
 
     /// The race the ordering exists for: between the sweep's keep-set and its listing, a compaction

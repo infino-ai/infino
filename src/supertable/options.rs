@@ -784,15 +784,13 @@ pub struct SupertableOptions {
     /// (useful for tests that want to verify the lazy path).
     ///
     /// **Eager mode** populates `ManifestSnapshot.superfile_list.superfiles`
-    /// with the flat union of all loaded parts' superfiles —
-    /// the legacy query paths (`bm25_search`,
-    /// `vector_search`, `query_sql`) iterate this flat view.
+    /// with the flat union of all loaded parts' superfiles.
     ///
-    /// **Lazy mode** leaves `ManifestSnapshot.superfile_list.superfiles`
-    /// empty until the hierarchical query path lands.
-    /// Until then, callers using lazy mode must drive
-    /// `ManifestSnapshot::part(id).await` directly; legacy
-    /// flat-iteration queries return empty results.
+    /// **Lazy mode** leaves that flat view holding only what this handle's
+    /// own commits listed: reads load the parts they touch, and a path that
+    /// needs every superfile reads every part without keeping it, or loads
+    /// them all. Compaction, the adjacency refresh and reindex, which plan
+    /// from the flat view, are refused under any value but the default.
     pub eager_load_threshold_parts: u32,
     /// Lost commit races in a row, with no other writer publishing in
     /// between, before `writer.commit()` surfaces
@@ -1434,11 +1432,20 @@ impl SupertableOptions {
     /// Override the eager-load threshold for manifest parts
     /// at [`Supertable::open`] time. See
     /// [`Self::eager_load_threshold_parts`] for semantics.
-    /// Default `4`. Set to `0` to force lazy-load even on
-    /// tiny manifests (test-friendly).
+    /// Default `u32::MAX`. Set to `0` to force lazy-load even on
+    /// tiny manifests (test-friendly). Any finite value refuses compaction,
+    /// the adjacency refresh and reindex on the handle, whatever the table's
+    /// size.
     pub fn with_eager_load_threshold(mut self, n: u32) -> Self {
         self.eager_load_threshold_parts = n;
         self
+    }
+
+    /// Whether a handle with these options may hold only some of its
+    /// manifest's parts: under any finite threshold, an open or a refresh of
+    /// a manifest with more parts than it loads none of them up front.
+    pub(crate) fn loads_parts_on_demand(&self) -> bool {
+        self.eager_load_threshold_parts != u32::MAX
     }
 
     /// Override the max OCC retry attempts before
