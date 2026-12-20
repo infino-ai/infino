@@ -2891,6 +2891,7 @@ impl SupertableWriter {
         let ipc_bytes = entry.ipc_bytes.clone();
         let owner = self.inner.handle_id;
         let drive_op_stats = self.op_stats.clone();
+        let ahead = pipeline::resolve_ahead(&supertable, &wal_doc);
         let drive = async move {
             // The replacement rows and the state doc are written side by
             // side: nothing lands or publishes until both are down, and
@@ -2957,11 +2958,12 @@ impl SupertableWriter {
                     return Err(cause.into());
                 }
             };
-            let tombstone = pipeline::run_tombstone_phase(
+            let tombstone = pipeline::run_tombstone_phase_ahead(
                 &supertable,
                 &wal_store,
                 &doc_after_append,
                 &etag_after_append,
+                ahead,
             )
             .await;
             let (outcome, _post, _post_etag) = match tombstone {
