@@ -12,10 +12,10 @@ use std::sync::Arc;
 
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use infino::{
-    Connection, IndexSpec,
+    ConnectOptions, Connection, IndexSpec,
     arrow_array::{ArrayRef, Int64Array, LargeStringArray, RecordBatch, StringArray},
     arrow_schema::{DataType, Field, Schema},
-    connect,
+    connect_with,
 };
 use tempfile::TempDir;
 
@@ -26,9 +26,14 @@ const TABLE: &str = "logs";
 const ID_COLUMN: &str = "_id";
 
 /// A table with a full-text indexed string, an unindexed large string, an
-/// unindexed string and an integer, holding one row.
+/// unindexed string and an integer, holding one row, on a connection that
+/// answers `information_schema` (off by default).
 fn seeded_table(dir: &TempDir) -> (Connection, Arc<Schema>) {
-    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    let db = connect_with(
+        dir.path().to_str().expect("utf-8 path"),
+        ConnectOptions::new().with_information_schema(true),
+    )
+    .expect("connect");
     let schema = Arc::new(Schema::new(vec![
         Field::new("body", DataType::LargeUtf8, false),
         Field::new("resource", DataType::LargeUtf8, true),

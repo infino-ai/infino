@@ -378,14 +378,17 @@ const HASH_SET_TRAILING_CONTROL_BYTES: usize = 16;
 /// What a kept statement's parse found about its tables, for a later run to
 /// register them as the parse would have: the catalog tables it names,
 /// whether running it reads their data, whether it can use their column
-/// statistics, whether it shows their columns' declared types, and the
-/// columns it may name.
+/// statistics, whether it shows their columns' declared types, whether it
+/// describes the whole catalog, and the columns it may name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeptTables {
     pub(crate) names: Vec<String>,
     pub(crate) reads_data: bool,
     pub(crate) statistics: bool,
     pub(crate) declared_types: bool,
+    /// Whether the statement reads `information_schema`, directly or through
+    /// a `SHOW` statement the planner rewrites into it.
+    pub(crate) describes_catalog: bool,
     /// The columns the statement may name, when it can only read those
     /// (see [`NamedColumns`]); `None` when it may read every column.
     pub(crate) columns: Option<Arc<NamedColumns>>,
