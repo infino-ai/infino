@@ -329,6 +329,11 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Metadata("parts' full-text length totals"),
     ),
     c("ManifestSnapshot", "inline_rollups_fit", NotACache),
+    c(
+        "ManifestSnapshot",
+        "part_members",
+        Metadata("the superfile ids of each manifest part"),
+    ),
     c("ManifestPartLoader", "storage", NotACache),
     c("ManifestPartLoader", "parts_index", NotACache),
     c(

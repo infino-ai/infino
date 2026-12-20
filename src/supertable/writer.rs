@@ -19266,6 +19266,15 @@ mod tests {
     /// The name of the column a tightening schema document adds in
     /// [`a_schema_commit_that_tightens_a_column_is_refused_once_the_table_holds_rows`].
     const REQUIRED_COLUMN: &str = "required";
+    /// Commits each of two writers takes turns at in the interleaving tests.
+    const WRITER_TURNS: usize = 6;
+    /// Parts the writer in
+    /// [`a_writer_that_loses_races_after_its_own_commits_reads_only_the_new_parts`] commits, more
+    /// than a commit keeps decoded, and the races it then loses, each to one new part.
+    const OWN_PARTS: usize = 8;
+    const LOST_RACES: usize = 3;
+    /// Part reads counted per part the table holds, far more than any refresh needs.
+    const COUNTED_READS_PER_PART: usize = 64;
 
     #[test]
     fn a_schema_commit_that_tightens_a_column_is_refused_once_the_table_holds_rows() {
@@ -26742,6 +26751,274 @@ mod tests {
                 < LAZY_MAINTENANCE_TITLES.len(),
             "the same pass merges from a fully loaded handle"
         );
+    }
+
+    /// The superfile ids of `st`'s flat view, in its order.
+    fn flat_ids(st: &Supertable) -> Vec<Uuid> {
+        st.inner()
+            .manifest
+            .load()
+            .get_all_superfiles()
+            .iter()
+            .map(|entry| entry.superfile_id)
+            .collect()
+    }
+
+    /// Brings `st` up to the table's latest manifest.
+    fn refreshed(st: &Supertable) {
+        let runtime = st.inner().query_runtime();
+        bridge_on_runtime(st.inner().refresh(), &runtime).expect("refresh");
+    }
+
+    /// Count every read of a manifest part through `faults` into `reads`, up to `limit` of them.
+    fn count_part_reads(faults: &Arc<FaultStorage>, reads: &Arc<AtomicUsize>, limit: usize) {
+        for _ in 0..limit {
+            for op in [FaultOp::Get, FaultOp::GetRange] {
+                let reads = Arc::clone(reads);
+                faults.before(op, "manifest-parts/", move || {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        }
+    }
+
+    /// Before each of this handle's next `races` pointer writes, `rival` commits one part, so the
+    /// write loses its race to a manifest naming a part this handle has not read.
+    fn lose_races_to(faults: &Arc<FaultStorage>, rival: Arc<Supertable>, races: usize) {
+        if races == 0 {
+            return;
+        }
+        let next = Arc::clone(faults);
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            let committer = Arc::clone(&rival);
+            thread::spawn(move || {
+                committer
+                    .append(&build_simple_batch(0, 4))
+                    .expect("the rival's append")
+            })
+            .join()
+            .expect("rival thread");
+            lose_races_to(&next, rival, races - 1);
+        });
+    }
+
+    #[test]
+    fn a_writer_that_loses_races_after_its_own_commits_reads_only_the_new_parts() {
+        // The writer commits every part itself, and a commit keeps only the newest few decoded.
+        // It then loses three races in a row, each to a commit that adds one part. Its flat view
+        // still lists every part it let go, so each race reads only the part the rival wrote;
+        // reading the let-go parts again costs a contended writer a GET per part.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let options = |storage: Arc<dyn StorageProvider>| {
+            options_id_title_serial()
+                .with_storage(storage)
+                .with_part_size_threshold_bytes(1)
+        };
+        let st = Supertable::create(options(Arc::<FaultStorage>::clone(&faults))).expect("create");
+        for _ in 0..OWN_PARTS {
+            st.append(&build_simple_batch(0, 4)).expect("append");
+        }
+        let held = st.inner().manifest.load_full();
+        assert!(
+            held.get_num_parts_loaded() < held.get_num_parts(),
+            "the writer's commits let its older parts go"
+        );
+        let rival = Arc::new(Supertable::open(options(Arc::clone(&local))).expect("rival"));
+        let reads = Arc::new(AtomicUsize::new(0));
+        count_part_reads(&faults, &reads, COUNTED_READS_PER_PART * OWN_PARTS);
+        lose_races_to(&faults, rival, LOST_RACES);
+
+        st.append(&build_simple_batch(0, 4))
+            .expect("the contended append lands");
+
+        let read = reads.load(Ordering::SeqCst);
+        assert!(
+            read <= LOST_RACES,
+            "only the {LOST_RACES} parts the rival wrote are read, not the parts the writer let go: read {read}"
+        );
+        // The refreshed handle lists every file in its flat view, so a file it does not list is
+        // not looked for in the parts it took from there.
+        let runtime = st.inner().query_runtime();
+        let unlisted = bridge_on_runtime(
+            st.inner()
+                .manifest
+                .load_full()
+                .lookup_superfile_entry(SuperfileUri(Uuid::new_v4())),
+            &runtime,
+        )
+        .expect("lookup");
+        assert!(unlisted.is_none(), "an unlisted file is not found");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            read,
+            "looking up an unlisted file reads no part"
+        );
+        let reopened = Supertable::open(options(local)).expect("reopen");
+        assert_eq!(
+            reopened
+                .inner()
+                .manifest
+                .load()
+                .get_all_list_entries()
+                .len(),
+            OWN_PARTS + LOST_RACES + 1,
+            "every commit landed in its own part"
+        );
+    }
+
+    /// The deferred reclaim refreshes to the committed manifest before it
+    /// deletes, and another writer may have published since. That refresh
+    /// takes the parts this handle has seen from its flat view, as a lost
+    /// commit race does: here they are gone from storage, so reading any of
+    /// them fails the reclaim.
+    #[test]
+    fn a_reclaim_after_another_writer_publishes_loads_only_its_parts() {
+        let directory = TempDir::new().expect("tempdir");
+        let writer = Supertable::create(part_per_commit_options(&directory)).expect("create");
+        for title in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"] {
+            writer.append(&row(title)).expect("append");
+        }
+        let seen = writer.inner().manifest.load_full();
+        assert!(
+            seen.get_num_parts_loaded() < seen.get_num_parts(),
+            "a commit lets the older parts go"
+        );
+        let superseded = writer.inner().take_superseded();
+        assert!(!superseded.is_empty(), "the commits dropped objects");
+        let other = Supertable::open(part_per_commit_options(&directory)).expect("open");
+        other
+            .append(&row("golf"))
+            .expect("the other writer commits");
+        for entry in seen.get_all_list_entries() {
+            fs::remove_file(directory.path().join(&entry.uri)).expect("drop a part");
+        }
+
+        let runtime = writer.inner().query_runtime();
+        bridge_on_runtime(reclaim(writer.inner(), superseded), &runtime)
+            .expect("the refresh reads only the part the other writer wrote");
+        assert_eq!(
+            flat_ids(&writer),
+            flat_ids(&other),
+            "both list the same files"
+        );
+        assert_eq!(flat_ids(&writer).len(), 7, "every row is listed");
+    }
+
+    #[test]
+    fn two_writers_taking_turns_list_what_a_fresh_open_lists() {
+        // Each commit finds the other writer moved the table, so every one
+        // refreshes first; whatever each takes from its own flat view, both
+        // end with the files, order and rows a fresh open reads.
+        let directory = TempDir::new().expect("tempdir");
+        let first = Supertable::create(part_per_commit_options(&directory)).expect("create");
+        let second = Supertable::open(part_per_commit_options(&directory)).expect("open");
+        for turn in 0..WRITER_TURNS {
+            first
+                .append(&row(&format!("first{turn} shared")))
+                .expect("append");
+            second
+                .append(&row(&format!("second{turn} shared")))
+                .expect("append");
+        }
+        refreshed(&first);
+        refreshed(&second);
+        let fresh = Supertable::open(part_per_commit_options(&directory)).expect("open");
+        let expected = flat_ids(&fresh);
+        assert_eq!(expected.len(), 2 * WRITER_TURNS, "every commit is listed");
+        assert_eq!(flat_ids(&first), expected, "first writer's files");
+        assert_eq!(flat_ids(&second), expected, "second writer's files");
+        let rows = hit_titles(&fresh, "shared", 4 * WRITER_TURNS);
+        assert_eq!(rows.len(), 2 * WRITER_TURNS, "every row is found");
+        assert_eq!(hit_titles(&first, "shared", 4 * WRITER_TURNS), rows);
+        assert_eq!(hit_titles(&second, "shared", 4 * WRITER_TURNS), rows);
+    }
+
+    /// One writer deletes, updates and merges right after the other moved the
+    /// table, so each of those refreshes first and takes the parts it has
+    /// seen from its flat view; both end with the files and rows a fresh open
+    /// reads.
+    #[test]
+    fn deletes_updates_and_merges_between_two_writers_leave_what_a_fresh_open_reads() {
+        let directory = TempDir::new().expect("tempdir");
+        let first = Supertable::create(part_per_commit_options(&directory)).expect("create");
+        let second = Supertable::open(part_per_commit_options(&directory)).expect("open");
+        for turn in 0..WRITER_TURNS {
+            first
+                .append(&row(&format!("first{turn} shared")))
+                .expect("append");
+            second
+                .append(&row(&format!("second{turn} shared")))
+                .expect("append");
+        }
+        let deleted = first
+            .delete(col("title").eq(lit("first0 shared")))
+            .expect("delete");
+        assert_eq!((deleted.matched(), deleted.n_tombstoned()), (1, 1));
+        second.append(&row("late shared")).expect("append");
+        let updated = first
+            .update(
+                col("title").eq(lit("second1 shared")),
+                &row("updated shared"),
+            )
+            .expect("update");
+        assert_eq!((updated.matched(), updated.n_tombstoned()), (1, 1));
+        second.append(&row("later shared")).expect("append");
+        let files_before = flat_ids(&second).len();
+        first
+            .compact(&CompactionSettings {
+                target_superfile_size_mb: 1,
+                min_fill_percent: 1,
+                ..CompactionSettings::default()
+            })
+            .expect("compact");
+
+        refreshed(&first);
+        refreshed(&second);
+        let fresh = Supertable::open(part_per_commit_options(&directory)).expect("open");
+        let expected = flat_ids(&fresh);
+        assert!(expected.len() < files_before, "the merge landed");
+        assert_eq!(flat_ids(&first), expected, "first writer's files");
+        assert_eq!(flat_ids(&second), expected, "second writer's files");
+        let rows = hit_titles(&fresh, "shared", 4 * WRITER_TURNS);
+        assert_eq!(
+            rows.len(),
+            2 * WRITER_TURNS + 1,
+            "two more appended, one deleted, one replaced"
+        );
+        assert!(rows.contains("updated shared") && !rows.contains("first0 shared"));
+        assert_eq!(hit_titles(&first, "shared", 4 * WRITER_TURNS), rows);
+        assert_eq!(hit_titles(&second, "shared", 4 * WRITER_TURNS), rows);
+    }
+
+    #[test]
+    fn a_lazily_opened_writer_refreshes_and_finds_rows_in_parts_it_never_loaded() {
+        // A refresh on a handle that loads parts on demand reads no part; a
+        // search and a delete after it still reach every row.
+        let directory = TempDir::new().expect("tempdir");
+        let (lazy, _) = lazily_reopened(&directory, &["alpha shared", "bravo shared"]);
+        let other = Supertable::open(part_per_commit_options(&directory)).expect("open");
+        other.append(&row("charlie shared")).expect("append");
+        lazy.append(&row("delta shared"))
+            .expect("commit after a lost race");
+        assert_eq!(
+            hit_titles(&lazy, "shared", 8).len(),
+            4,
+            "every row is found after the refresh"
+        );
+        let deleted = lazy
+            .delete(col("title").eq(lit("charlie shared")))
+            .expect("delete");
+        assert_eq!(
+            (deleted.matched(), deleted.n_tombstoned()),
+            (1, 1),
+            "a row in a part the handle never loaded is deleted"
+        );
+        drop((lazy, other));
+        let fresh = Supertable::open(part_per_commit_options(&directory)).expect("open");
+        assert_eq!(hit_titles(&fresh, "shared", 8).len(), 3, "one row deleted");
     }
 
     #[test]
