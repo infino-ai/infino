@@ -206,6 +206,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableOptions", "term_head_depth", NotACache),
     c("SupertableOptions", "tier_merge_gate", NotACache),
     c("SupertableOptions", "term_index", NotACache),
+    c("SupertableOptions", "block_scoring_min_rows", NotACache),
     c("SupertableOptions", "superfiles_in_flight", NotACache),
     c("SupertableOptions", "memory_budget_bytes", NotACache),
     c("SupertableOptions", "connection_memory_budget", NotACache),
