@@ -68,4 +68,5 @@ diagnostics = ["infino/test-helpers"]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = true
+debug = 1
+strip = false
