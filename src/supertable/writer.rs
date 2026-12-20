@@ -71,7 +71,7 @@ use std::{
     str::from_utf8,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver as StdReceiver, sync_channel as std_sync_channel},
     },
     thread::available_parallelism,
@@ -15469,6 +15469,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             None,
             None,
             Some((&ticket, &manifest)),
+            &inner.commit_contention,
         ))
         .await
         {
@@ -17658,6 +17659,7 @@ async fn persist_commit_with_layer_async(
                 None,
                 None,
                 Some((ticket, &committed)),
+                &inner.commit_contention,
             ))
             .await
             {
@@ -18170,14 +18172,95 @@ pub(crate) trait CommitFence: Send {
 /// few percent at most; a one-document commit uploads well within it and pays nothing.
 const REREAD_POINTER_AFTER: time::Duration = time::Duration::from_secs(1);
 
-/// One attempt at publishing a commit. Its future is hundreds of KB, so
-/// the commit and compaction paths await it boxed
+/// How many commits after a lost race read the pointer again after their manifest update, however
+/// short their uploads (see [`CommitContention`]). Each pays one serial GET, so this only bounds
+/// how long a handle keeps paying it once contention stops. It is not fitted to a table or
+/// workload.
+const RECHECK_COMMITS_AFTER_LOSS: u32 = 8;
+
+/// Whether this handle lost a commit race recently. A lost race means another writer is
+/// committing to the table, and it usually goes on committing, so the attempts after it are
+/// likely to lose too. While this is set, every attempt reads the pointer again after its manifest
+/// update, so one that lost finds out before it writes its index, part and list objects, which on a wide
+/// table are several MB. A loss sets it for the next [`RECHECK_COMMITS_AFTER_LOSS`] commits, the
+/// retry included, and each commit that wins counts one off, so a table no longer contended
+/// stops paying the extra read.
+#[derive(Debug, Default)]
+pub(crate) struct CommitContention {
+    /// Commits still to read the pointer again after their manifest update.
+    commits_left: AtomicU32,
+}
+
+impl CommitContention {
+    fn recent(&self) -> bool {
+        self.commits_left.load(Ordering::Relaxed) > 0
+    }
+
+    fn note<T>(&self, outcome: &Result<T, SupertableCommitError>) {
+        match outcome {
+            Ok(_) => {
+                let _ = self
+                    .commits_left
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+            }
+            Err(SupertableCommitError::WriteContentionExhausted) => self
+                .commits_left
+                .store(RECHECK_COMMITS_AFTER_LOSS, Ordering::Relaxed),
+            Err(_) => {}
+        }
+    }
+}
+
+/// One commit attempt on `current_manifest`. It reads the pointer again after its manifest update
+/// when `contention` says this handle lost a race recently, and records in `contention` whether it won.
+///
+/// Its future is hundreds of KB, so the commit and compaction paths await it boxed
 /// (`Box::pin(try_commit_attempt(..))`):
 /// held inline, it makes each enclosing future that size too, and a debug
 /// build copies those onto the stack at every poll frame up the chain,
 /// past a 2 MiB thread's stack on the compaction path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn try_commit_attempt(
+    storage: Arc<dyn StorageProvider>,
+    opts: Arc<SupertableOptions>,
+    current_manifest: Arc<ManifestSnapshot>,
+    new_entries: &[Arc<SuperfileEntry>],
+    entries_to_remove: &[Arc<SuperfileEntry>],
+    birth_versions: NewEntryBirthVersions,
+    sidecar_to_register: Option<Uuid>,
+    pending_storage_writes: &mut Vec<(String, Bytes)>,
+    pending_storage_replaces: &mut Vec<(String, Bytes)>,
+    term_contributions: &[TermContribution],
+    reserved_layers: Option<&mut [ReservedSegment]>,
+    rebuilt_parts: Option<&mut RebuiltParts>,
+    fence: Option<&mut dyn CommitFence>,
+    ticket: Option<(&PublishTicket, &ManifestSnapshot)>,
+    contention: &CommitContention,
+) -> Result<ManifestSnapshot, SupertableCommitError> {
+    let outcome = commit_attempt(
+        storage,
+        opts,
+        current_manifest,
+        new_entries,
+        entries_to_remove,
+        birth_versions,
+        sidecar_to_register,
+        pending_storage_writes,
+        pending_storage_replaces,
+        term_contributions,
+        reserved_layers,
+        rebuilt_parts,
+        fence,
+        ticket,
+        contention.recent(),
+    )
+    .await;
+    contention.note(&outcome);
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_attempt(
     storage: Arc<dyn StorageProvider>,
     opts: Arc<SupertableOptions>,
     current_manifest: Arc<ManifestSnapshot>,
@@ -18203,6 +18286,9 @@ pub(crate) async fn try_commit_attempt(
     // `current_manifest` was built from, before the caller's stamps: the stamps can name this
     // commit's own objects (a drain's new graph), which the check must not take as published.
     ticket: Option<(&PublishTicket, &ManifestSnapshot)>,
+    // Read the pointer again after the update, however short the uploads; see
+    // [`CommitContention`].
+    recheck_pointer: bool,
 ) -> Result<ManifestSnapshot, SupertableCommitError> {
     // 3. Read the prior pointer's etag for the CAS, while step 1 runs:
     //    neither needs the other. Every storage-backed
@@ -18249,29 +18335,12 @@ pub(crate) async fn try_commit_attempt(
     };
     let ((written, upload_took), (prev_etag, prior_root)) = tokio::join!(upload, reads);
     written?;
-    // 3a. That read went out as the uploads started, so a commit that landed or a purge that ran
-    //     while they were in flight is still unseen. After a long upload, read the pointer again
-    //     before anything else is written: a lost race then writes no index, part or list
-    //     objects, and a purged table gets none under its prefix. A short upload, such as one
-    //     document's, skips the read, as does an attempt whose first read already lost. The swap
-    //     still fences on the etag read above. Awaited alone, like the update below, so no other
-    //     pending read can wake this thread during the update's bridge.
-    if prev_etag.is_ok() && upload_took >= REREAD_POINTER_AFTER {
-        get_current_manifest_etag(&storage, Arc::clone(&current_manifest))
-            .await
-            .inspect_err(|e| {
-                if matches!(e, SupertableCommitError::WriteContentionExhausted) {
-                    record("lost", "pointer_recheck");
-                }
-            })?;
-    }
-
     // 2. The manifest update runs only once the reads are back. On a handle
     //    whose summaries are not loaded it reads them with a nested blocking
     //    bridge on this thread; a read still pending beside it could wake
     //    the thread during that bridge, which would take the wakeup, and
     //    this commit would wait for it forever.
-    let (mut new_manifest, parts_to_write) = async {
+    let updated = async {
         match birth_versions {
             NewEntryBirthVersions::StampCommit => {
                 current_manifest
@@ -18294,7 +18363,40 @@ pub(crate) async fn try_commit_attempt(
         added = new_entries.len(),
         removed = entries_to_remove.len(),
     ))
-    .await?;
+    .await;
+    // A purge during the uploads deletes the parts an update on a lazily loaded handle reads, so a
+    // failed update reports the pointer's state first: a purged table refuses as purged.
+    let (mut new_manifest, parts_to_write) = match updated {
+        Ok(updated) => updated,
+        Err(e) => {
+            prev_etag?;
+            get_current_manifest_etag(&storage, Arc::clone(&current_manifest)).await?;
+            return Err(e.into());
+        }
+    };
+
+    // 3a. The pointer read went out as the uploads started, so a commit that landed or a purge
+    //     that ran during the uploads or this update is still unseen. After a long upload, or on
+    //     a handle that lost a race recently, read the pointer again here, before the first
+    //     storage write after the uploads (the slow-state blob in 2b, the term index in 3b): a
+    //     lost race then writes no index, part or list objects, and a purged table gets none
+    //     under its prefix. Otherwise a short upload, such as one document's, skips the read. The
+    //     swap still fences on the etag read beside the uploads. Awaited alone, after the
+    //     update's bridge, so no other pending read can wake this thread during it.
+    let prev_etag = prev_etag.inspect_err(|e| {
+        if matches!(e, SupertableCommitError::WriteContentionExhausted) {
+            record("lost", "pointer_check");
+        }
+    })?;
+    if recheck_pointer || upload_took >= REREAD_POINTER_AFTER {
+        get_current_manifest_etag(&storage, Arc::clone(&current_manifest))
+            .await
+            .inspect_err(|e| {
+                if matches!(e, SupertableCommitError::WriteContentionExhausted) {
+                    record("lost", "pointer_recheck");
+                }
+            })?;
+    }
 
     // 2a. Name any already-written sidecar in this same successor; a later
     //     manifest would leave its tombstones unreadable in between.
@@ -18355,11 +18457,6 @@ pub(crate) async fn try_commit_attempt(
     // 2c. Rollups an earlier list left inline past the cap move into objects
     //     of their own, written in step 4 with the parts, before the list.
     let stored_rollups = new_manifest.store_inline_rollups()?;
-    let prev_etag = prev_etag.inspect_err(|e| {
-        if matches!(e, SupertableCommitError::WriteContentionExhausted) {
-            record("lost", "pointer_check");
-        }
-    })?;
 
     // 3b. The term index: this commit's superfiles publish their postings
     //     in the SAME CAS as their entries — a delta layer appended to
@@ -18371,11 +18468,11 @@ pub(crate) async fn try_commit_attempt(
     //     a reserved layer: then the retry appends the layer it already
     //     built and writes only a new root.
     //
-    //     Its writes run after the pointer read above. That read goes out
-    //     beside step 1, so after a long upload the pointer is read again
-    //     (3a): a table purged or a commit lost while it uploaded is
-    //     refused before any of them. After a short upload it is refused
-    //     only at the pointer PUT. A prior root that cannot
+    //     Its writes run after the pointer reads above. After a long upload,
+    //     or on a handle that lost a race recently, the pointer is read again
+    //     after the update (3a): a table purged or a commit lost before then
+    //     is refused before any of them. Otherwise it is refused only at the
+    //     pointer PUT. A prior root that cannot
     //     be loaded is not fatal to the commit — membership is the commit's
     //     job, routing is derived. A root that is gone or corrupt restarts
     //     the index from this commit's superfiles alone, marked incomplete;
@@ -20184,7 +20281,7 @@ mod tests {
         )
     }
 
-    fn fp_entry(id: u128) -> Arc<SuperfileEntry> {
+    pub(super) fn fp_entry(id: u128) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
             constant_columns: None,
             physical_schema: None,
@@ -24474,6 +24571,7 @@ mod tests {
                 None,
                 None,
                 Some((&ticket, &committed)),
+                &st.inner().commit_contention,
             )
             .await;
 
@@ -31461,7 +31559,10 @@ mod lost_write_span_tests {
     use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::LookupSpan};
     use uuid::Uuid;
 
-    use super::{CommitFence, NewEntryBirthVersions, SupertableCommitError, try_commit_attempt};
+    use super::{
+        CommitContention, CommitFence, NewEntryBirthVersions, SupertableCommitError,
+        try_commit_attempt,
+    };
     use crate::{
         storage::{LocalFsStorageProvider, StorageProvider},
         supertable::{
@@ -31563,6 +31664,7 @@ mod lost_write_span_tests {
                 None,
                 fence,
                 None,
+                &CommitContention::default(),
             )
             .instrument(attempt_span()),
         );
@@ -31631,7 +31733,7 @@ mod pointer_reread_tests {
         path::PathBuf,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicBool, Ordering},
         },
         thread,
     };
@@ -31639,15 +31741,19 @@ mod pointer_reread_tests {
     use bytes::Bytes;
     use object_store::MultipartUpload;
     use tempfile::TempDir;
-    use tokio::runtime::Builder;
+    use tokio::{runtime::Builder, sync::watch, time::timeout};
 
     use crate::{
         storage::{LocalFsStorageProvider, ObjectMeta, StorageError, StorageProvider},
         supertable::{
             Supertable,
-            manifest::commit::POINTER_PATH,
+            manifest::{
+                SuperfileEntry,
+                commit::{MANIFEST_PARTS_DIR, POINTER_PATH},
+            },
             writer::{
-                NewEntryBirthVersions, REREAD_POINTER_AFTER, SupertableCommitError, time,
+                CommitContention, NewEntryBirthVersions, RECHECK_COMMITS_AFTER_LOSS,
+                REREAD_POINTER_AFTER, SupertableCommitError, tests::fp_entry, time,
                 try_commit_attempt,
             },
         },
@@ -31659,17 +31765,25 @@ mod pointer_reread_tests {
     /// How long a slow upload or pointer read takes: past [`REREAD_POINTER_AFTER`].
     const PAST_REREAD: time::Duration = time::Duration::from_millis(1200);
     const _: () = assert!(PAST_REREAD.as_millis() > REREAD_POINTER_AFTER.as_millis());
+    /// How long the upload waits for the attempt's pointer read beside it before `during` runs.
+    const READ_WAIT: time::Duration = time::Duration::from_secs(30);
 
     /// Storage whose PUT of [`UPLOAD`] lands and then, when `slow`, takes past
-    /// [`REREAD_POINTER_AFTER`] and runs `during` before it answers: another process acting while
-    /// a long upload is in flight. Every write after that is recorded, and pointer reads counted.
+    /// [`REREAD_POINTER_AFTER`], and runs `during` once the pointer read beside it has gone out,
+    /// before it answers: another process acting while the upload is in flight. Or, set by
+    /// `during_update`, runs it on the first manifest-part read after the upload, which the
+    /// attempt's manifest update makes. Every write after the upload, other than the action's
+    /// own, is recorded, and pointer reads counted.
     struct SlowUpload {
         inner: LocalFsStorageProvider,
         slow: bool,
-        during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// The action, and the pointer reads made when it was set.
+        during: Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>>,
+        /// The action to run on the first manifest-part read after the upload.
+        on_part_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         uploaded: AtomicBool,
         writes_after: Mutex<Vec<String>>,
-        pointer_reads: AtomicUsize,
+        pointer_reads: watch::Sender<usize>,
         /// When set, the next pointer read takes past [`REREAD_POINTER_AFTER`].
         slow_pointer: AtomicBool,
     }
@@ -31686,11 +31800,37 @@ mod pointer_reread_tests {
                 inner: LocalFsStorageProvider::new(dir.path()).expect("provider"),
                 slow,
                 during: Mutex::new(None),
+                on_part_read: Mutex::new(None),
                 uploaded: AtomicBool::new(false),
                 writes_after: Mutex::new(Vec::new()),
-                pointer_reads: AtomicUsize::new(0),
+                pointer_reads: watch::Sender::new(0),
                 slow_pointer: AtomicBool::new(false),
             })
+        }
+
+        /// Runs `action` during the next upload of [`UPLOAD`].
+        fn during_upload(&self, action: impl FnOnce() + Send + 'static) {
+            let reads = *self.pointer_reads.borrow();
+            *self.during.lock().expect("during") = Some((reads, Box::new(action)));
+        }
+
+        /// Runs `action` on the first manifest-part read after the upload of [`UPLOAD`].
+        fn during_update(&self, action: impl FnOnce() + Send + 'static) {
+            *self.on_part_read.lock().expect("on part read") = Some(Box::new(action));
+        }
+
+        /// Runs the `during_update` action if `uri` is the first manifest part read after the
+        /// upload, recording none of its writes.
+        fn read_part(&self, uri: &str) {
+            if !uri.starts_with(MANIFEST_PARTS_DIR) || !self.uploaded.load(Ordering::SeqCst) {
+                return;
+            }
+            let action = self.on_part_read.lock().expect("on part read").take();
+            if let Some(action) = action {
+                self.uploaded.store(false, Ordering::SeqCst);
+                action();
+                self.uploaded.store(true, Ordering::SeqCst);
+            }
         }
 
         fn note(&self, uri: &str) {
@@ -31709,15 +31849,19 @@ mod pointer_reread_tests {
             self.inner.head(uri).await
         }
         async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
-            if uri == POINTER_PATH {
-                self.pointer_reads.fetch_add(1, Ordering::SeqCst);
-                if self.slow_pointer.swap(false, Ordering::SeqCst) {
-                    tokio::time::sleep(PAST_REREAD).await;
-                }
+            if uri == POINTER_PATH && self.slow_pointer.swap(false, Ordering::SeqCst) {
+                tokio::time::sleep(PAST_REREAD).await;
             }
-            self.inner.get(uri).await
+            self.read_part(uri);
+            let read = self.inner.get(uri).await;
+            // Counted once answered, so `during` runs after the read it waits for.
+            if uri == POINTER_PATH {
+                self.pointer_reads.send_modify(|reads| *reads += 1);
+            }
+            read
         }
         async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError> {
+            self.read_part(uri);
             self.inner.get_range(uri, range).await
         }
         async fn put_atomic(
@@ -31736,9 +31880,16 @@ mod pointer_reread_tests {
             self.inner.put_overwrite(uri, bytes).await?;
             if self.slow {
                 tokio::time::sleep(PAST_REREAD).await;
-                if let Some(during) = self.during.lock().expect("during").take() {
-                    during();
-                }
+            }
+            let during = self.during.lock().expect("during").take();
+            if let Some((reads, during)) = during {
+                let mut pointer_reads = self.pointer_reads.subscribe();
+                // The guard `wait_for` returns is dropped here: the peer's own reads update it.
+                let read = timeout(READ_WAIT, pointer_reads.wait_for(|now| *now > reads))
+                    .await
+                    .is_ok_and(|seen| seen.is_ok());
+                assert!(read, "the pointer is read beside the upload");
+                during();
             }
             self.uploaded.store(true, Ordering::SeqCst);
             Ok(())
@@ -31770,6 +31921,18 @@ mod pointer_reread_tests {
         table
     }
 
+    /// The table over `storage`, opened so its parts load on demand: an update that adds a
+    /// superfile reads the latest part.
+    fn lazily_opened(storage: &Arc<SlowUpload>) -> Supertable {
+        let storage: Arc<dyn StorageProvider> = Arc::<SlowUpload>::clone(storage);
+        Supertable::open(
+            default_supertable_options()
+                .with_storage(storage)
+                .with_eager_load_threshold(0),
+        )
+        .expect("open")
+    }
+
     fn commit_titles(table: &Supertable, titles: &[&str]) {
         let mut writer = table.writer().expect("writer");
         writer.append(&build_title_batch(titles)).expect("append");
@@ -31777,7 +31940,19 @@ mod pointer_reread_tests {
     }
 
     /// One attempt on the table's current manifest that uploads [`UPLOAD`].
-    fn attempt(table: &Supertable) -> Result<(), SupertableCommitError> {
+    fn attempt(
+        table: &Supertable,
+        contention: &CommitContention,
+    ) -> Result<(), SupertableCommitError> {
+        attempt_adding(table, &[], contention)
+    }
+
+    /// [`attempt`], listing `new_entries`.
+    fn attempt_adding(
+        table: &Supertable,
+        new_entries: &[Arc<SuperfileEntry>],
+        contention: &CommitContention,
+    ) -> Result<(), SupertableCommitError> {
         let storage = table.inner().options.storage.clone().expect("storage");
         let opts = Arc::clone(&table.inner().options);
         let base = table.inner().manifest.load_full();
@@ -31789,7 +31964,7 @@ mod pointer_reread_tests {
             storage,
             opts,
             base,
-            &[],
+            new_entries,
             &[],
             NewEntryBirthVersions::StampCommit,
             None,
@@ -31800,6 +31975,7 @@ mod pointer_reread_tests {
             None,
             None,
             None,
+            contention,
         ))
         .map(drop)
     }
@@ -31827,9 +32003,34 @@ mod pointer_reread_tests {
         let dir = TempDir::new().expect("tempdir");
         let storage = SlowUpload::new(&dir, true);
         let st = table(&storage);
+        refused_as_purged(&dir, &storage, || {
+            attempt(&st, &CommitContention::default())
+        });
+    }
+
+    /// The same after a short upload on a handle that loads parts lazily: its update reads a part
+    /// the purge deleted, and the attempt still refuses as purged.
+    #[test]
+    fn a_purge_during_an_upload_refuses_a_lazily_loaded_handle_as_purged() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = SlowUpload::new(&dir, false);
+        drop(table(&storage));
+        let lazy = lazily_opened(&storage);
+        refused_as_purged(&dir, &storage, || {
+            attempt_adding(&lazy, &[fp_entry(1)], &CommitContention::default())
+        });
+    }
+
+    /// Purges the table during `attempt`'s upload: the attempt refuses as purged and writes
+    /// nothing under the prefix.
+    fn refused_as_purged(
+        dir: &TempDir,
+        storage: &SlowUpload,
+        attempt: impl FnOnce() -> Result<(), SupertableCommitError>,
+    ) {
         let root = dir.path().to_path_buf();
         let purge_root = root.clone();
-        *storage.during.lock().expect("during") = Some(Box::new(move || {
+        storage.during_upload(move || {
             for entry in fs::read_dir(&purge_root).expect("read dir") {
                 let path = entry.expect("entry").path();
                 match path.is_dir() {
@@ -31837,9 +32038,9 @@ mod pointer_reread_tests {
                     false => fs::remove_file(&path).expect("purge file"),
                 }
             }
-        }));
+        });
 
-        let err = attempt(&st).expect_err("a purged table refuses the commit");
+        let err = attempt().expect_err("a purged table refuses the commit");
         assert!(
             matches!(err, SupertableCommitError::PointerVanished),
             "{err:?}"
@@ -31860,8 +32061,53 @@ mod pointer_reread_tests {
     /// it writes an index root, part, list or pointer.
     #[test]
     fn a_commit_during_a_long_upload_is_lost_before_anything_else_is_written() {
+        lost_during_upload(true, &CommitContention::default());
+    }
+
+    /// A handle that lost a race recently reads the pointer again after its manifest update,
+    /// however short the upload: a peer that commits during the update, after the upload, is
+    /// seen before the attempt writes an index root, part, list or pointer.
+    #[test]
+    fn a_commit_during_the_update_after_a_lost_race_is_lost_before_anything_else_is_written() {
         let dir = TempDir::new().expect("tempdir");
-        let storage = SlowUpload::new(&dir, true);
+        let storage = SlowUpload::new(&dir, false);
+        drop(table(&storage));
+        let lazy = lazily_opened(&storage);
+        let peer = Arc::new(lazily_opened(&storage));
+        let committed = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&committed);
+        storage.during_update(move || {
+            // The sync API runs its own runtime, so the peer commits on a thread of its own.
+            thread::spawn(move || commit_titles(&peer, &["peer"]))
+                .join()
+                .expect("peer commit");
+            done.store(true, Ordering::SeqCst);
+        });
+        let contention = CommitContention::default();
+        contention.note::<()>(&Err(SupertableCommitError::WriteContentionExhausted));
+
+        let err = attempt_adding(&lazy, &[fp_entry(1)], &contention)
+            .expect_err("the attempt loses to the peer");
+        assert!(
+            committed.load(Ordering::SeqCst),
+            "the peer committed during the update"
+        );
+        assert!(
+            matches!(err, SupertableCommitError::WriteContentionExhausted),
+            "{err:?}"
+        );
+        assert_eq!(
+            *storage.writes_after.lock().expect("writes"),
+            Vec::<String>::new(),
+            "nothing written after the peer's commit"
+        );
+    }
+
+    /// A peer commits while an attempt's upload, long when `slow`, is in flight: the attempt
+    /// loses after the upload, before it writes an index root, part, list or pointer.
+    fn lost_during_upload(slow: bool, contention: &CommitContention) {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = SlowUpload::new(&dir, slow);
         let st = table(&storage);
         let peer_storage: Arc<dyn StorageProvider> = Arc::<SlowUpload>::clone(&storage);
         let peer = Arc::new(
@@ -31870,15 +32116,15 @@ mod pointer_reread_tests {
         );
         let committed = Arc::new(AtomicBool::new(false));
         let done = Arc::clone(&committed);
-        *storage.during.lock().expect("during") = Some(Box::new(move || {
+        storage.during_upload(move || {
             // The sync API runs its own runtime, so the peer commits on a thread of its own.
             thread::spawn(move || commit_titles(&peer, &["peer"]))
                 .join()
                 .expect("peer commit");
             done.store(true, Ordering::SeqCst);
-        }));
+        });
 
-        let err = attempt(&st).expect_err("the attempt loses to the peer");
+        let err = attempt(&st, contention).expect_err("the attempt loses to the peer");
         assert!(
             committed.load(Ordering::SeqCst),
             "the peer committed mid-upload"
@@ -31894,15 +32140,32 @@ mod pointer_reread_tests {
         );
     }
 
+    /// A lost race makes the next [`RECHECK_COMMITS_AFTER_LOSS`] commits read the pointer again,
+    /// each win counting one off; other errors change nothing.
+    #[test]
+    fn a_lost_race_rechecks_until_that_many_commits_have_won() {
+        let contention = CommitContention::default();
+        assert!(!contention.recent(), "a handle that never lost");
+        contention.note::<()>(&Err(SupertableCommitError::WriteContentionExhausted));
+        for _ in 0..RECHECK_COMMITS_AFTER_LOSS {
+            assert!(contention.recent());
+            contention.note::<()>(&Err(SupertableCommitError::PointerVanished));
+            contention.note(&Ok(()));
+        }
+        assert!(!contention.recent(), "every commit after the loss has won");
+        contention.note(&Ok(()));
+        assert!(!contention.recent());
+    }
+
     /// A short upload, one document's, reads the pointer once.
     #[test]
     fn a_short_upload_reads_the_pointer_once() {
         let dir = TempDir::new().expect("tempdir");
         let storage = SlowUpload::new(&dir, false);
         let st = table(&storage);
-        let before = storage.pointer_reads.load(Ordering::SeqCst);
-        attempt(&st).expect("the attempt publishes");
-        assert_eq!(storage.pointer_reads.load(Ordering::SeqCst) - before, 1);
+        let before = *storage.pointer_reads.borrow();
+        attempt(&st, &CommitContention::default()).expect("the attempt publishes");
+        assert_eq!(*storage.pointer_reads.borrow() - before, 1);
     }
 
     /// A slow pointer read beside a short upload reads the pointer once: the
@@ -31912,9 +32175,9 @@ mod pointer_reread_tests {
         let dir = TempDir::new().expect("tempdir");
         let storage = SlowUpload::new(&dir, false);
         let st = table(&storage);
-        let before = storage.pointer_reads.load(Ordering::SeqCst);
+        let before = *storage.pointer_reads.borrow();
         storage.slow_pointer.store(true, Ordering::SeqCst);
-        attempt(&st).expect("the attempt publishes");
-        assert_eq!(storage.pointer_reads.load(Ordering::SeqCst) - before, 1);
+        attempt(&st, &CommitContention::default()).expect("the attempt publishes");
+        assert_eq!(*storage.pointer_reads.borrow() - before, 1);
     }
 }
