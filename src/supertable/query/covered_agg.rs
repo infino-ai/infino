@@ -109,7 +109,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::{
-    superfile::fts::analysis::Analyzer,
+    superfile::fts::{analysis::Analyzer, list_terms::is_string_list},
     supertable::{
         error::QueryError,
         manifest::{
@@ -528,10 +528,17 @@ async fn term_counts_wanted(provider: &SupertableProvider, column: &str) -> bool
         && term_counts_worth_reading(provider.manifest(), column)
 }
 
-/// Whether `column` is indexed by the `keyword` analyzer, which holds each
-/// whole value as one term. Read from the column's analyzer, found by name.
+/// Whether `column` is a string column indexed by the `keyword` analyzer,
+/// which holds each whole value as one term. Read from the column's
+/// analyzer and type, found by name. A `keyword` list column is not one: it
+/// holds each element as a term, so a term's rows are the rows holding that
+/// element, not the rows holding that value.
 pub(crate) fn is_keyword_column(manifest: &ManifestSnapshot, column: &str) -> bool {
-    manifest.table_schema().fts_analyzer_for(column) == Some(Analyzer::Keyword)
+    let schema = manifest.table_schema();
+    schema.fts_analyzer_for(column) == Some(Analyzer::Keyword)
+        && schema
+            .field_named(column)
+            .is_some_and(|field| !is_string_list(&field.data_type))
 }
 
 /// The one column `node` groups by, as the statement is written, before

@@ -76,7 +76,8 @@ impl FtsField {
     /// Declare `column` as full-text indexed with the defaults: the
     /// `standard` analyzer (Unicode UAX #29 word segmentation, full
     /// Unicode lowercasing) and the raw text stored. The column must be
-    /// a UTF-8 string column in the table schema.
+    /// a UTF-8 string column in the table schema, or a list of strings
+    /// indexed by [`keyword`](FtsField::analyzer).
     pub fn new(column: impl Into<String>) -> Self {
         Self {
             column: column.into(),
@@ -102,6 +103,14 @@ impl FtsField {
     /// [`stemmer`](FtsField::stemmer). A value is at most 32,766 bytes, the
     /// same limit as Lucene. An append with a longer value is refused whole
     /// with [`SchemaError::KeywordTooLong`](crate::SchemaError::KeywordTooLong).
+    ///
+    /// `keyword` is also the one analyzer a list of strings takes, without
+    /// [`positions`](FtsField::positions). Each element of a row is one
+    /// term of that row, whole, so a lookup of any element finds the rows
+    /// holding it: `array_has(tags, 'New York')` in SQL reads the index, as
+    /// does a [`token_match`](crate::Supertable::token_match) on the column.
+    /// A null list, an empty list and a null element hold no term. An
+    /// element is at most 32,766 bytes, as a value is.
     ///
     /// `pattern` is Lucene's default pattern analyzer: it splits the text
     /// at every run of characters outside `[A-Za-z0-9_]` and lowercases each

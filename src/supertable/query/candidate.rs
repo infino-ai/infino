@@ -172,6 +172,11 @@ const MAX_FILES_PER_POOL_JOB: usize = 8;
 /// Fewest superfiles per pool job. With one each, waking the threads costs more than the work.
 const MIN_FILES_PER_POOL_JOB: usize = 2;
 
+/// The SQL function a filter tests a list column's elements with:
+/// `array_has(column, 'value')`, also written `list_has`, `array_contains`
+/// or `list_contains`, and what `'value' = ANY(column)` plans as.
+const ARRAY_HAS: &str = "array_has";
+
 /// What a SQL `WHERE` pushed into a search TVF admits, resolved once per
 /// query against the pinned snapshot and shared by every retriever the
 /// query runs (`hybrid_search` runs two): the superfiles that may hold a
@@ -1405,7 +1410,11 @@ fn lower(
         Expr::InList(il) if !il.negated => in_list_leaf(il, cols, resolve),
         // `LIKE` on an FTS column is bounded through the term dictionary.
         Expr::Like(like) => like_leaf(like, cols, resolve),
-        // NOT, IS NULL, functions, etc. — not soundly bounded.
+        // `array_has` on a `keyword` list column is the element's term.
+        Expr::ScalarFunction(call) if call.func.name() == ARRAY_HAS => {
+            array_has_leaf(&call.args, cols, resolve)
+        }
+        // NOT, IS NULL, other functions, etc. — not soundly bounded.
         _ => CandidatePlan::Unbounded,
     }
 }
@@ -1676,6 +1685,26 @@ fn eq_leaf(
         _ => return CandidatePlan::Unbounded,
     };
     terms_all(column, value, cols, resolve)
+}
+
+/// Lower `array_has(col, 'value')` on a list column the `keyword` analyzer
+/// indexes: each element is one term, whole, so the rows holding the value
+/// as an element are the rows of the term that is the value. `Unbounded`
+/// for any other shape, a column another analyzer indexes, or a value that
+/// is not a string literal (a NULL holds no term, as `array_has` holds for
+/// no NULL).
+fn array_has_leaf(
+    args: &[Expr],
+    cols: &IndexedColumns<'_, '_>,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> CandidatePlan {
+    let [Expr::Column(column), Expr::Literal(value, _)] = args else {
+        return CandidatePlan::Unbounded;
+    };
+    if resolve(&column.name).is_none_or(|tokenizer| tokenizer.name() != KEYWORD_TOKENIZER) {
+        return CandidatePlan::Unbounded;
+    }
+    terms_all(&column.name, value, cols, resolve)
 }
 
 /// Lower `col IN ('a', 'b', …)` on an FTS column to an OR of term-ANDs.
@@ -2853,6 +2882,7 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use datafusion::{
+        functions_nested::expr_fn::array_has,
         logical_expr::expr::InList,
         prelude::{cast, col, lit},
     };
@@ -2868,7 +2898,10 @@ mod tests {
             builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
             fts::{
                 analysis::{Analyzer, Stemmer, Stopwords, chain_tokenizer},
-                tokenize::{STANDARD_TOKENIZER, SplitByNonAlphaTokenizer, StandardTokenizer},
+                tokenize::{
+                    KeywordTokenizer, STANDARD_TOKENIZER, SplitByNonAlphaTokenizer,
+                    StandardTokenizer,
+                },
             },
             vector::layout::VectorLayout,
         },
@@ -3175,6 +3208,48 @@ mod tests {
     #[test]
     fn range_op_is_unbounded() {
         assert_eq!(plan(col("title").gt(lit("m"))), CandidatePlan::Unbounded);
+    }
+
+    /// `array_has` on a `keyword` list column lowers to the value whole, one
+    /// term however many words it holds; on a column another analyzer
+    /// indexes, or with a needle that is no string, it bounds nothing.
+    #[test]
+    fn array_has_on_a_keyword_list_lowers_to_the_whole_value() {
+        fn keyword(_: &str) -> Option<Arc<dyn Tokenizer>> {
+            Some(Arc::new(KeywordTokenizer))
+        }
+        fn lower(
+            expr: Expr,
+            resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+        ) -> CandidatePlan {
+            CandidatePlan::from_filters(
+                &[expr],
+                &fts_cols(),
+                &RangeColumns::new(),
+                resolve,
+                &|_| None,
+            )
+        }
+        assert_eq!(
+            lower(array_has(col("title"), lit("New York")), &keyword),
+            CandidatePlan::TermsAll {
+                column: "title".into(),
+                field: None,
+                tokens: vec!["New York".into()],
+            }
+        );
+        assert_eq!(
+            lower(array_has(col("title"), lit("New York")), &standard_resolver),
+            CandidatePlan::Unbounded
+        );
+        assert_eq!(
+            lower(array_has(col("category"), lit("x")), &keyword),
+            CandidatePlan::Unbounded
+        );
+        assert_eq!(
+            lower(array_has(col("title"), lit(1_i64)), &keyword),
+            CandidatePlan::Unbounded
+        );
     }
 
     /// The range-indexed columns the range lowering tests use.

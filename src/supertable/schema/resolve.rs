@@ -29,6 +29,7 @@ use crate::{
         builder::FLAGS_COLUMN,
         fts::{
             analysis::Analyzer,
+            list_terms::{is_string_list, longest_element},
             tokenize::{KEYWORD_TERM_MAX_BYTES, PATTERN_TERM_MAX_BYTES, longest_pattern_run},
         },
     },
@@ -186,11 +187,11 @@ pub fn resolve_batch(
 }
 
 /// Refuses, before any of the batch is written, a term longer than its
-/// column's analyzer takes: a `keyword` value longer than
-/// [`KEYWORD_TERM_MAX_BYTES`], or a `pattern` value holding a run of word
-/// characters longer than [`PATTERN_TERM_MAX_BYTES`]. Other columns and
-/// nulls pass: `standard` and `split_by_non_alpha` cut a long run into
-/// pieces of 255 characters instead.
+/// column's analyzer takes: a `keyword` value, or an element of a `keyword`
+/// list, longer than [`KEYWORD_TERM_MAX_BYTES`], or a `pattern` value
+/// holding a run of word characters longer than [`PATTERN_TERM_MAX_BYTES`].
+/// Other columns and nulls pass: `standard` and `split_by_non_alpha` cut a
+/// long run into pieces of 255 characters instead.
 fn check_term_lengths(
     column: &str,
     index: Option<&ColumnIndex>,
@@ -219,6 +220,9 @@ fn check_term_lengths(
             .map(term_len)
             .max(),
         DataType::Utf8View => array.as_string_view().iter().flatten().map(term_len).max(),
+        // A list takes only the `keyword` analyzer, whose term is the whole
+        // element.
+        data_type if is_string_list(data_type) => longest_element(array.as_ref()),
         _ => None,
     };
     match longest {

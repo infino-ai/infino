@@ -74,6 +74,11 @@ pub enum BuildError {
     #[error("FTS column {column:?} must be LargeUtf8; found {actual}")]
     FtsColumnMustBeLargeUtf8 { column: String, actual: String },
 
+    /// A full-text index over a list of strings declared with what only a
+    /// string column takes: another analyzer than `keyword`, or positions.
+    #[error("FTS column {column:?}: {reason}")]
+    FtsListColumn { column: String, reason: String },
+
     /// A column declared BM25 parameters outside their valid ranges.
     /// Caught before anything is written: the build bakes the
     /// block-max bounds with these, so a nonsense pair would otherwise
