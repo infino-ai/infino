@@ -720,11 +720,12 @@ fn charge_footer(
 /// that byte range rather than whole. DataFusion sizes a scan and splits it
 /// into byte ranges across partitions by its files' ranges, and a split
 /// that holds only index bytes opens the file and reads no row. A superfile
-/// carrying a range index region is handed as its row groups alone, so the
-/// region it adds is not counted. `None` for every other superfile, handed
-/// whole as before range indexes, so its plan keeps the shape it had.
+/// carrying a range index or a full-text index is handed as its row groups
+/// alone, so the index bytes it adds are not counted: a full-text index can
+/// outweigh the rows, and counted, it leaves most of a scan's partitions
+/// idle. `None` for every other superfile, handed whole.
 fn rows_end(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> Option<u64> {
-    if !reader.has_range_index() {
+    if !reader.has_range_index() && reader.fts().is_none() {
         return None;
     }
     let end = parquet_meta
@@ -14994,6 +14995,67 @@ pub(crate) mod tests {
             left,
             "deletes read once"
         );
+    }
+
+    /// A superfile carrying a full-text index is handed to a scan as its row
+    /// groups alone, so a scan split across partitions by byte range splits
+    /// the rows and not the index past them; one carrying no index is handed
+    /// whole.
+    #[test]
+    fn a_full_text_superfile_is_handed_as_its_row_groups() {
+        use crate::{superfile::builder::SuperfileBuilder, supertable::writer::builder_options_of};
+        for indexed in [true, false] {
+            let fts = match indexed {
+                true => vec![FtsConfig::new("title")],
+                false => Vec::new(),
+            };
+            let options =
+                SupertableOptions::new(crate::test_helpers::schema_id_title(), fts, vec![])
+                    .expect("options");
+            let table = Supertable::create(options).expect("create");
+            let manifest = table.reader().expect("reader").manifest().clone();
+            let titles: Vec<String> = (0..200)
+                .map(|i| format!("word{i} other{}", i % 7))
+                .collect();
+            let ids = arrow_array::Decimal128Array::from_iter_values(1..=200)
+                .with_precision_and_scale(38, 0)
+                .expect("ids");
+            let batch = RecordBatch::try_new(
+                manifest.scalar_schema(),
+                vec![
+                    Arc::new(ids),
+                    Arc::new(LargeStringArray::from_iter_values(titles.iter())),
+                ],
+            )
+            .expect("batch");
+            let mut builder =
+                SuperfileBuilder::new(builder_options_of(&manifest)).expect("builder");
+            builder.add_batch(&batch, &[]).expect("add_batch");
+            let bytes = Bytes::from(builder.finish().expect("finish"));
+            let size = bytes.len() as u64;
+            let reader =
+                SuperfileReader::open_with(bytes, manifest.options.superfile_open_options())
+                    .expect("open");
+            let meta = reader.parquet_metadata();
+            let last_chunk_end = meta
+                .row_groups()
+                .iter()
+                .flat_map(|row_group| row_group.columns())
+                .map(|chunk| chunk.byte_range().0 + chunk.byte_range().1)
+                .max()
+                .expect("a column chunk");
+            match indexed {
+                true => {
+                    assert_eq!(
+                        rows_end(&reader, &meta),
+                        Some(last_chunk_end),
+                        "handed as its row groups"
+                    );
+                    assert!(last_chunk_end < size, "the index lies past the row groups");
+                }
+                false => assert_eq!(rows_end(&reader, &meta), None, "handed whole"),
+            }
+        }
     }
 
     /// Planning opens a file it leaves to the scan only when the file has deleted rows, and then
