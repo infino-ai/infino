@@ -65,6 +65,7 @@ pub(crate) mod text_match;
 pub(crate) mod tier;
 pub(crate) mod time_buckets;
 pub(crate) mod topk_row_filter;
+pub(crate) mod typed_path_agg;
 pub(crate) mod value_count_carry;
 pub(crate) mod values_subquery;
 pub mod vector;

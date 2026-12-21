@@ -93,7 +93,7 @@ use crate::{
         id_space::{Admitted, FtsDocId, RowId, SetSpace, row_bitmap},
         ids::{self, PackedIds},
         json_paths::{self, PathsDirectory},
-        json_paths_scan::{self, TypedPaths},
+        json_paths_scan::{self, PathStats, TypedPaths},
         load_watch::{LoadListener, LoadWatch},
         range::{BLOCK_VALUES, KeyKind, RangeDirectory, same_keys, signed_key},
         vector::{
@@ -1635,6 +1635,19 @@ impl SuperfileReader {
             })
             .await
             .clone()
+    }
+
+    /// What JSON function `function` reads at `path` of the JSON column with
+    /// table id `field_id` over every row, from the typed column's
+    /// statistics ([`TypedPaths::stats`]). `None` when the superfile has no
+    /// typed paths or they do not answer it.
+    pub(crate) async fn typed_path_stats(
+        &self,
+        field_id: u32,
+        path: &str,
+        function: usize,
+    ) -> Option<PathStats> {
+        self.typed_paths().await?.stats(field_id, path, function)
     }
 
     async fn read_typed_paths(

@@ -158,15 +158,15 @@ fn aggregated_value(agg: &Aggregate) -> Option<&Expr> {
 
 /// The table scan under an aggregate's input: through a filter, a
 /// projection and a filter under it, each there or not.
-struct Under<'a> {
+pub(crate) struct Under<'a> {
     /// The predicates of the filters on the way.
-    filters: Vec<&'a Expr>,
+    pub(crate) filters: Vec<&'a Expr>,
     projection: Option<&'a Projection>,
-    scan: &'a TableScan,
+    pub(crate) scan: &'a TableScan,
 }
 
 impl<'a> Under<'a> {
-    fn of(input: &'a LogicalPlan) -> Option<Self> {
+    pub(crate) fn of(input: &'a LogicalPlan) -> Option<Self> {
         let mut node = input;
         let mut filters = Vec::new();
         if let LogicalPlan::Filter(filter) = node {
@@ -193,19 +193,25 @@ impl<'a> Under<'a> {
     }
 
     /// `value`, a column the projection computes, as the expression that
-    /// computes it; `value` itself otherwise.
-    fn computed(&self, value: &'a Expr) -> &'a Expr {
+    /// computes it, less a cast around it; `value` itself otherwise.
+    pub(crate) fn computed(&self, value: &'a Expr) -> &'a Expr {
+        uncast(self.projected(value))
+    }
+
+    /// `value`, a column the projection computes, as the expression that
+    /// computes it, cast and all; `value` itself otherwise.
+    pub(crate) fn projected(&self, value: &'a Expr) -> &'a Expr {
         let (Expr::Column(column), Some(projection)) = (value, self.projection) else {
             return value;
         };
         projection
             .schema
             .maybe_index_of_column(column)
-            .map_or(value, |i| uncast(unaliased(&projection.expr[i])))
+            .map_or(value, |i| unaliased(&projection.expr[i]))
     }
 }
 
-fn unaliased(mut expr: &Expr) -> &Expr {
+pub(crate) fn unaliased(mut expr: &Expr) -> &Expr {
     while let Expr::Alias(alias) = expr {
         expr = alias.expr.as_ref();
     }

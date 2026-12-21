@@ -103,8 +103,9 @@ use datafusion::{
     scalar::ScalarValue,
 };
 use futures::{
-    FutureExt,
+    FutureExt, StreamExt,
     future::{BoxFuture, join, join_all, try_join_all},
+    stream,
 };
 use object_store::ObjectStore as OsObjectStore;
 use parquet::{
@@ -142,7 +143,7 @@ use crate::{
         fts::{
             fuzzy_term::FuzzyTerm,
             fuzzy_word::FuzzyWord,
-            json_path::UNINDEXED_TERM,
+            json_path::{PathStep, UNINDEXED_TERM, encode_path},
             reader::{
                 BoolMode, ContainsRows, MatchWork, POOL_MIN_POSTING_MASS, QueryDict, TermPattern,
             },
@@ -150,6 +151,7 @@ use crate::{
             word_pattern::WordPattern,
         },
         id_space::Admitted,
+        json_paths_scan::PathStats,
         range::KeyKind,
         reader::ScanShape,
     },
@@ -204,6 +206,7 @@ use crate::{
                 OpenTierCounts, superfile_reader_in_memory, superfile_reader_tiered,
             },
             text_match::{FuzzyExpansions, text_match_call, text_match_terms},
+            typed_path_agg::{TYPED_FUNCTIONS, TYPED_STATS_OPENS, TypedCall},
             value_count_carry::ValueCountCarry,
         },
         reader_cache::{
@@ -1013,6 +1016,11 @@ pub(crate) struct SupertableProvider {
     /// whether the equality is read from the postings (see
     /// [`Self::exact_filter`]). An entry, once in, never changes.
     value_frequencies: Arc<DashMap<(String, String), ValueFrequency>>,
+    /// What a JSON function reads at a typed path over each superfile, from
+    /// the typed column's statistics, by superfile and call: read before a
+    /// statement is optimized, for the aggregates that answer from them (see
+    /// [`typed_path_agg`]). `None` where the superfile does not answer it.
+    typed_path_stats: Arc<DashMap<(Uuid, TypedCall), Option<PathStats>>>,
     /// Whether every file of the snapshot holds the flag index: asked once, the
     /// first time a filter names a flag, as it walks every file.
     flags_indexed: Arc<OnceLock<bool>>,
@@ -1161,6 +1169,7 @@ impl SupertableProvider {
             scan_footers: Arc::new(DashMap::new()),
             scalar_value_counts: Arc::new(DashMap::new()),
             value_frequencies: Arc::default(),
+            typed_path_stats: Arc::default(),
             flags_indexed: Arc::default(),
             dictionary_walks: Arc::default(),
             fuzzy_expansions: Arc::default(),
@@ -1503,6 +1512,7 @@ impl SupertableProvider {
             scan_footers: Arc::clone(&self.scan_footers),
             scalar_value_counts: Arc::clone(&self.scalar_value_counts),
             value_frequencies: Arc::clone(&self.value_frequencies),
+            typed_path_stats: Arc::clone(&self.typed_path_stats),
             flags_indexed: Arc::clone(&self.flags_indexed),
             dictionary_walks: Arc::clone(&self.dictionary_walks),
             fuzzy_expansions: Arc::clone(&self.fuzzy_expansions),
@@ -1725,6 +1735,100 @@ impl SupertableProvider {
             &|col| manifest.try_fts_tokenizer_for(col),
             &|col| manifest.field_id(col),
         )
+    }
+
+    /// `expr` as a call of `json_get_int`, `json_get_float` or `json_get_bool`
+    /// on a column whose paths this table types, at a path of literal keys;
+    /// `None` for any other expression.
+    pub(crate) fn typed_call(&self, expr: &Expr) -> Option<TypedCall> {
+        let Expr::ScalarFunction(call) = expr else {
+            return None;
+        };
+        let function = TYPED_FUNCTIONS
+            .iter()
+            .position(|name| *name == call.func.name())?;
+        let (Expr::Column(column), keys) = call.args.split_first()? else {
+            return None;
+        };
+        let schema = self.manifest.table_schema();
+        if keys.is_empty()
+            || !schema
+                .json_paths_columns()
+                .iter()
+                .any(|(name, _)| *name == column.name)
+        {
+            return None;
+        }
+        let steps = keys
+            .iter()
+            .map(|key| match key {
+                Expr::Literal(
+                    ScalarValue::Utf8(Some(k))
+                    | ScalarValue::LargeUtf8(Some(k))
+                    | ScalarValue::Utf8View(Some(k)),
+                    _,
+                ) => Some(PathStep::Key(k)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(TypedCall {
+            field_id: self.manifest.field_id(&column.name)?.0,
+            path: encode_path(&steps),
+            function,
+        })
+    }
+
+    /// Read what each of `calls` reads in each superfile of the snapshot from
+    /// its typed column's statistics, once per superfile and call, for
+    /// [`Self::typed_path_stats`]. Each superfile's typed footer is read
+    /// once by its reader, which the scan opens anyway; no page is read.
+    pub(crate) async fn read_typed_path_stats(&self, calls: &[TypedCall]) {
+        let Some(superfiles) = self.manifest.complete_flat_superfiles() else {
+            return;
+        };
+        let wanted: Vec<(&Arc<SuperfileEntry>, Vec<&TypedCall>)> = superfiles
+            .iter()
+            .filter_map(|entry| {
+                let calls: Vec<&TypedCall> = calls
+                    .iter()
+                    .filter(|call| {
+                        !self
+                            .typed_path_stats
+                            .contains_key(&(entry.superfile_id, (*call).clone()))
+                    })
+                    .collect();
+                (!calls.is_empty()).then_some((entry, calls))
+            })
+            .collect();
+        stream::iter(wanted)
+            .for_each_concurrent(TYPED_STATS_OPENS, |(entry, calls)| async move {
+                // A superfile that fails to open is asked again next time.
+                let Ok(reader) = self.scan_reader(entry).await else {
+                    return;
+                };
+                for call in calls {
+                    let stats = match reader.has_typed_paths() {
+                        true => {
+                            reader
+                                .typed_path_stats(call.field_id, &call.path, call.function)
+                                .await
+                        }
+                        false => None,
+                    };
+                    self.typed_path_stats
+                        .insert((entry.superfile_id, call.clone()), stats);
+                }
+            })
+            .await;
+    }
+
+    /// What `call` reads over every row of `superfile`, from its typed
+    /// column's statistics, when [`Self::read_typed_path_stats`] read them and
+    /// they answer it.
+    pub(crate) fn typed_path_stats(&self, superfile: Uuid, call: &TypedCall) -> Option<PathStats> {
+        self.typed_path_stats
+            .get(&(superfile, call.clone()))
+            .and_then(|stats| stats.value().clone())
     }
 
     /// Whether `expr` reads a value at a literal path of a column this table

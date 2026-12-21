@@ -125,6 +125,7 @@ use crate::{
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
             text_match::{BindTextMatch, register_text_match},
+            typed_path_agg::TypedPathStatsAggregate,
             word_distance::WordDistanceRewrite,
         },
         reader_cache::disk::ForegroundQueryGuard,
@@ -650,6 +651,9 @@ pub(crate) fn sql_session_context(
     // of the rules below and of the next pass's filter pushdown.
     ctx.add_optimizer_rule(Arc::new(WordDistanceRewrite));
     ctx.add_optimizer_rule(Arc::new(CoveredAggregateRewrite::default()));
+    // The same for a JSON value on a typed path, from the typed footers'
+    // statistics, ahead of the presence filter below.
+    ctx.add_optimizer_rule(Arc::new(TypedPathStatsAggregate));
     // An aggregate of a JSON value that skips its nulls reads only the rows
     // holding the value's path, filtered ahead of the next pass's pushdown.
     ctx.add_optimizer_rule(Arc::new(AggregatePathPresence));

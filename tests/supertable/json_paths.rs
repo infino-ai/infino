@@ -417,6 +417,7 @@ fn diff_queries() -> Vec<String> {
                 format!(
                     "SELECT {v} AS k, count(*) AS c FROM {{t}} GROUP BY k ORDER BY k NULLS FIRST"
                 ),
+                format!("SELECT count({v}) AS n, min({v}) AS lo, max({v}) AS hi FROM {{t}}"),
             ]);
         }
         let b = format!("json_get_bool(doc, {path})");
@@ -425,6 +426,7 @@ fn diff_queries() -> Vec<String> {
             format!("SELECT count(*) AS c, sum(seq) AS s FROM {{t}} WHERE {b}"),
             format!("SELECT count(*) AS c FROM {{t}} WHERE NOT {b}"),
             format!("SELECT {b} AS k, count(*) AS c FROM {{t}} GROUP BY k ORDER BY k NULLS FIRST"),
+            format!("SELECT count({b}) AS n, min({b}) AS lo, max({b}) AS hi FROM {{t}}"),
         ]);
         let s = format!("json_get_str(doc, {path})");
         out.extend([
@@ -669,5 +671,135 @@ fn a_value_at_a_rare_path_reads_only_the_rows_holding_it() {
          FROM {t} GROUP BY n",
     ] {
         assert_eq!(scan_rows(&db, query, "indexed"), rows, "{query}");
+    }
+}
+
+/// Superfile `file` of the statistics tables: an integer, a float and a
+/// boolean in each document, now and then missing or of another type.
+fn stats_rows(file: i64) -> RecordBatch {
+    let first = file * ROWS_PER_FILE;
+    let docs = (first..first + ROWS_PER_FILE)
+        .map(|seq| {
+            let i = (seq * 7919) % 1000 - 500 + file * 100;
+            match seq % 50 {
+                0 => None,
+                1 => Some(r#"{"i":"text","b":3}"#.to_string()),
+                2 => Some("{}".to_string()),
+                _ => Some(format!(
+                    r#"{{"i":{i},"f":{f},"b":{b}}}"#,
+                    f = i as f64 + 0.5,
+                    b = seq % 3 == 0
+                )),
+            }
+        })
+        .collect::<Vec<_>>();
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(first..first + ROWS_PER_FILE)),
+            Arc::new(LargeStringArray::from(docs)),
+        ],
+    )
+    .expect("batch")
+}
+
+/// `MIN`, `MAX` and `COUNT` of a JSON value on a path every superfile types
+/// are answered from the typed columns' statistics, reading no row; a
+/// superfile with deleted rows is scanned for its share, and the answers
+/// are those of a table that types no path throughout.
+#[test]
+fn min_max_and_count_on_a_typed_path_read_no_rows() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    for (table, spec) in [
+        ("plain", IndexSpec::new()),
+        ("typed", IndexSpec::new().json_paths("doc")),
+    ] {
+        let t = db.create_table(table, schema(), spec).expect("create");
+        for file in 0..FILES {
+            t.append(&stats_rows(file), None).expect("append");
+        }
+    }
+    let queries = [
+        "SELECT min(json_get_int(doc, 'i')) AS lo, max(json_get_int(doc, 'i')) AS hi, \
+         count(json_get_int(doc, 'i')) AS c FROM {t}",
+        "SELECT min(json_get_float(doc, 'f')) AS lo, count(json_get_float(doc, 'f')) AS c FROM {t}",
+        "SELECT max(json_get_float(doc, 'i')) AS hi FROM {t}",
+        "SELECT count(json_get_bool(doc, 'b')) AS c, min(json_get_bool(doc, 'b')) AS lo FROM {t}",
+    ];
+    let reads = |query: &str| {
+        answer(&db, &format!("EXPLAIN {query}"), "typed")
+            .lines()
+            .find(|line| line.contains("DataSourceExec"))
+            .map(str::to_owned)
+    };
+    for query in queries {
+        assert_eq!(
+            answer(&db, query, "typed"),
+            answer(&db, query, "plain"),
+            "{query}"
+        );
+        assert_eq!(reads(query), None, "{query} reads rows");
+    }
+    // `MIN` beside an aggregate the statistics do not answer, under a filter,
+    // or of a cast, which orders the values its own way, and `MAX` of a float,
+    // whose bounds leave out a NaN, are scanned as before.
+    for query in [
+        "SELECT max(json_get_float(doc, 'f')) AS hi FROM {t}",
+        "SELECT min(CAST(json_get_int(doc, 'i') AS VARCHAR)) AS lo, \
+         max(CAST(json_get_int(doc, 'i') AS VARCHAR)) AS hi FROM {t}",
+        "SELECT min(json_get_int(doc, 'i')) AS lo, sum(json_get_int(doc, 'i')) AS s FROM {t}",
+        "SELECT min(json_get_int(doc, 'i')) AS lo FROM {t} WHERE seq > 10",
+    ] {
+        assert_eq!(
+            answer(&db, query, "typed"),
+            answer(&db, query, "plain"),
+            "{query}"
+        );
+        assert!(reads(query).is_some(), "{query} is scanned");
+    }
+    // A NaN is left out of a float column's bounds, and `MAX` returns it.
+    for (table, spec) in [
+        ("nan_plain", IndexSpec::new()),
+        ("nan_typed", IndexSpec::new().json_paths("doc")),
+    ] {
+        let batch = RecordBatch::try_new(
+            schema(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..3)),
+                Arc::new(LargeStringArray::from(vec![
+                    Some(r#"{"f":1.5}"#),
+                    Some(r#"{"f":"NaN"}"#),
+                    Some(r#"{"f":2.5}"#),
+                ])),
+            ],
+        )
+        .expect("batch");
+        let t = db.create_table(table, schema(), spec).expect("create");
+        t.append(&batch, None).expect("append");
+    }
+    let query =
+        "SELECT max(json_get_float(doc, 'f')) AS hi, min(json_get_float(doc, 'f')) AS lo FROM {t}";
+    assert_eq!(
+        answer(&db, query, "nan_typed"),
+        answer(&db, query, "nan_plain")
+    );
+    for table in ["plain", "typed"] {
+        db.open_table(table)
+            .expect("open")
+            .delete(col("seq").eq(lit(ROWS_PER_FILE + 5)))
+            .expect("delete");
+    }
+    for query in queries {
+        assert_eq!(
+            answer(&db, query, "typed"),
+            answer(&db, query, "plain"),
+            "{query}"
+        );
+        let plan = answer(&db, &format!("EXPLAIN {query}"), "typed");
+        assert!(
+            plan.contains(&format!("scans 1 superfiles; {} answered", FILES - 1)),
+            "{query}: {plan}"
+        );
     }
 }

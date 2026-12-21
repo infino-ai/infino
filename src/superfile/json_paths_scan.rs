@@ -18,6 +18,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use arrow_schema::{Field, FieldRef, Schema};
+use datafusion::scalar::ScalarValue;
 use parquet::{
     arrow::{encode_arrow_schema, parquet_to_arrow_schema},
     errors::{ParquetError, Result as ParquetResult},
@@ -26,6 +27,7 @@ use parquet::{
             FileMetaData, KeyValue, ParquetMetaData, ParquetMetaDataBuilder, RowGroupMetaData,
         },
         page_index::offset_index::{OffsetIndexMetaData, PageLocation},
+        statistics::Statistics,
     },
     schema::types::{SchemaDescriptor, Type},
 };
@@ -91,6 +93,104 @@ impl TypedPaths {
     pub(crate) fn memory_size(&self) -> usize {
         self.meta.memory_size()
     }
+
+    /// What JSON function `function` (an index into `json_get_int`,
+    /// `json_get_float`, `json_get_bool`, `json_get_str`) reads at `path` of
+    /// the JSON column with table id `field_id` over every row of the file,
+    /// from the column chunks' statistics alone: `None` when the file parses
+    /// the path for it, does not type the path, or a row group's statistics
+    /// do not say exactly (see [`PathStats`]).
+    pub(crate) fn stats(&self, field_id: u32, path: &str, function: usize) -> Option<PathStats> {
+        let index = self.fields.iter().position(|field| {
+            route_of(field).is_some_and(|(id, p, _)| id == field_id && p == path)
+        })?;
+        let (_, _, answers) = route_of(&self.fields[index])?;
+        let rows = u64::try_from(self.meta.file_metadata().num_rows()).ok()?;
+        match answers.get(function)? {
+            Answer::Null => return Some(PathStats::default()),
+            Answer::Column => {}
+            // Every row's float reading is its integer's: the bounds are the
+            // integers' bounds, as floats.
+            Answer::Cast if function == FLOAT_FUNCTION => {}
+            Answer::Cast | Answer::Parse => return None,
+        }
+        let cast = answers[function] == Answer::Cast;
+        let mut out = PathStats::default();
+        for group in self.meta.row_groups() {
+            let chunk = group.column(index);
+            let stats = chunk.statistics()?;
+            let nulls = stats.null_count_opt()?;
+            let values = u64::try_from(group.num_rows()).ok()?.checked_sub(nulls)?;
+            out.values += values;
+            if values == 0 {
+                continue;
+            }
+            if !stats.min_is_exact() || !stats.max_is_exact() {
+                return None;
+            }
+            let (lo, hi) = match stats {
+                Statistics::Int64(s) if cast => (
+                    ScalarValue::Float64(Some(*s.min_opt()? as f64)),
+                    ScalarValue::Float64(Some(*s.max_opt()? as f64)),
+                ),
+                Statistics::Int64(s) if function == INT_FUNCTION => (
+                    ScalarValue::Int64(Some(*s.min_opt()?)),
+                    ScalarValue::Int64(Some(*s.max_opt()?)),
+                ),
+                Statistics::Double(s) if function == FLOAT_FUNCTION && !cast => {
+                    let (lo, hi) = (*s.min_opt()?, *s.max_opt()?);
+                    // A zero's sign is not one the bounds keep.
+                    if lo == 0.0 || hi == 0.0 || lo.is_nan() || hi.is_nan() {
+                        return None;
+                    }
+                    // Parquet leaves NaN out of the bounds.
+                    out.nan_unknown = true;
+                    (
+                        ScalarValue::Float64(Some(lo)),
+                        ScalarValue::Float64(Some(hi)),
+                    )
+                }
+                Statistics::Boolean(s) if function == BOOL_FUNCTION => (
+                    ScalarValue::Boolean(Some(*s.min_opt()?)),
+                    ScalarValue::Boolean(Some(*s.max_opt()?)),
+                ),
+                _ => return None,
+            };
+            out.min = Some(match out.min.take() {
+                Some(min) if min.partial_cmp(&lo)?.is_le() => min,
+                _ => lo,
+            });
+            out.max = Some(match out.max.take() {
+                Some(max) if max.partial_cmp(&hi)?.is_ge() => max,
+                _ => hi,
+            });
+        }
+        (out.values <= rows).then_some(out)
+    }
+}
+
+/// `json_get_int`'s place among the functions a route answers.
+pub(crate) const INT_FUNCTION: usize = 0;
+/// `json_get_float`'s.
+pub(crate) const FLOAT_FUNCTION: usize = 1;
+/// `json_get_bool`'s.
+pub(crate) const BOOL_FUNCTION: usize = 2;
+
+/// What one JSON function reads at one path over every row of a superfile:
+/// how many rows it reads a value in, and the least and greatest value, as
+/// the function returns them. `MIN`, `MAX` and `COUNT` of the function over
+/// the file's rows, before any is deleted.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PathStats {
+    /// Rows the function reads a value in.
+    pub(crate) values: u64,
+    /// The least value; `None` when there is none.
+    pub(crate) min: Option<ScalarValue>,
+    /// The greatest value; `None` when there is none.
+    pub(crate) max: Option<ScalarValue>,
+    /// Whether a NaN may be among the values: Parquet's bounds leave it out,
+    /// so `max` is then not `MAX`, which returns NaN past every number.
+    pub(crate) nan_unknown: bool,
 }
 
 /// `field` with `route` in its metadata.
