@@ -221,6 +221,13 @@ fn predicates() -> Vec<String> {
         "json_get_str({c}, '') = 'empty key'".to_owned(),
         format!("json_get_str({{c}}, 'x{SEP}y') = 'v'"),
         "json_get_str({c}, 'n') = '13'".to_owned(),
+        // `IS NOT NULL`: a string at the path.
+        "json_get_str({c}, 'tier') IS NOT NULL".to_owned(),
+        "json_get_str({c}, 'n') IS NOT NULL".to_owned(),
+        "json_get_str({c}, 'nul') IS NOT NULL".to_owned(),
+        "json_get_str({c}, 'user') IS NOT NULL".to_owned(),
+        "json_get_str({c}, 'twice', 'inner') IS NOT NULL".to_owned(),
+        "json_contains({c}, 'user') AND json_get_str({c}, 'tier') IS NULL".to_owned(),
         "json_get_str({c}, 'n') = '0'".to_owned(),
         "json_get_str({c}, 'esc') = 'café gold'".to_owned(),
         "json_get_str({c}, '日本', 'ключ') = 'Ünïcode carol'".to_owned(),
@@ -408,6 +415,7 @@ fn a_key_path_needs_no_function_above_the_scan() {
         "json_get_str({c}, 'tier') IN ('gold', 'silver')",
         "json_get_str({c}, 'user', 'email') LIKE 'ops@%'",
         "json_get_str({c}, 'user', 'email') LIKE 'ops@x.com'",
+        "json_get_str({c}, 'tier') IS NOT NULL",
     ] {
         let sql = format!(
             "SELECT count(*) FROM {TABLE} WHERE {}",

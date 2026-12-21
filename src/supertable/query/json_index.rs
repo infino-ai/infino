@@ -13,6 +13,7 @@
 //! | `json_contains(col, k1, k2, ...)` | the path exists |
 //! | `json_get_str(col, k...) = 'v'`, `IN ('v1', ...)` | a string at the path with the value's head |
 //! | `json_get_str(col, k...) LIKE 'p%'` | strings at the path starting with `p` (a dictionary prefix scan) |
+//! | `json_get_str(col, k...) IS NOT NULL` | the path exists |
 //! | `text_match(json_get_str(col, k...), 'q' [, mode])` | the query's words in a string at the path |
 //!
 //! Each path argument must be a string literal (a key) or a non-negative
@@ -25,8 +26,8 @@
 //!
 //! On a path of keys only, three shapes are answered exactly instead
 //! ([`exact_json`]): `json_contains`, a `json_get_str` equality or list of
-//! values no longer than a string's head less a character, and a prefix
-//! `LIKE`. A presence term is written for every node, of any kind, and a
+//! values no longer than a string's head less a character, a prefix
+//! `LIKE`, and `IS NOT NULL` (any string at the path). A presence term is written for every node, of any kind, and a
 //! string term for every string, under exactly the keys the function steps
 //! through, so a row holding the term holds the path or the value, and a
 //! row without it does not, unless the index left the row partly unread.
@@ -252,6 +253,14 @@ pub(crate) fn exact_json(
                 PrefixLookup::Exact(_) => None,
             }
         }
+        // Any string at the path: the strings starting with nothing.
+        Expr::IsNotNull(inner) => {
+            let call = keys_call(&cols, inner, JSON_GET_STR_UDF)?;
+            match string_prefix(&call.path, "") {
+                PrefixLookup::Prefix(head) => Some(leaf(&call, head, LeafKind::JsonPrefix)),
+                PrefixLookup::Exact(_) => None,
+            }
+        }
         _ => None,
     }
 }
@@ -299,6 +308,11 @@ pub(crate) fn json_leaf(expr: &Expr, cols: &JsonColumns<'_, '_>) -> Option<Candi
             Some(cols.any_of(call.column, terms))
         }
         Expr::Like(like) => like_leaf(like, cols),
+        // A value at the path: its presence bounds the rows.
+        Expr::IsNotNull(inner) => {
+            let call = cols.call(inner, JSON_GET_STR_UDF)?;
+            Some(cols.holding(call.column, exists_term(&call.path)))
+        }
         _ => None,
     }
 }
@@ -718,5 +732,20 @@ mod tests {
                 "{query} {mode}"
             );
         }
+    }
+
+    #[test]
+    fn not_null_is_a_string_at_the_path() {
+        let PrefixLookup::Prefix(head) = string_prefix(&name_path(), "") else {
+            panic!("no prefix walks the dictionary");
+        };
+        assert_eq!(
+            exact(&name_of(DOC).is_not_null()),
+            Some(doc_leaf(head, LeafKind::JsonPrefix))
+        );
+        assert_eq!(
+            lower(&name_of(DOC).is_not_null()),
+            Some(any(&[exists_term(&name_path())]))
+        );
     }
 }
