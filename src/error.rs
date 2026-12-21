@@ -594,7 +594,8 @@ impl From<SuperfileBuildError> for InfinoError {
             SuperfileBuildError::VectorReadError
             | SuperfileBuildError::BatchReadError
             | SuperfileBuildError::Io(_)
-            | SuperfileBuildError::Footer(_) => InfinoError::Backend(e.to_string()),
+            | SuperfileBuildError::Footer(_)
+            | SuperfileBuildError::RangeFetch { .. } => InfinoError::Backend(e.to_string()),
         }
     }
 }

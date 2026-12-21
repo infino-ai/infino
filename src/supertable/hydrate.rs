@@ -20,7 +20,7 @@ use tracing::debug;
 use crate::{
     runtime_bridge::bridge_on_runtime,
     runtime_metrics::{ingest::visible_array_bytes, op_stats, rss::available_memory_bytes},
-    superfile::builder::{BuilderOptions, SuperfileBuilder, project_to},
+    superfile::builder::{BuilderOptions, FLAGS_COLUMN, SuperfileBuilder, project_to},
     supertable::{
         error::BuildError,
         handle::{Supertable, SupertableInner},
@@ -92,10 +92,16 @@ fn hydrate_with_budget(
     let manifest = inner.manifest.load();
     let built_under = manifest.table_schema();
 
-    // Reject an indexed table: hydrate writes empty FTS/vector blobs, so its
-    // rows would be invisible to search. Fail loudly, don't drop the index.
+    // Reject an indexed table: hydrate writes no text or vector index, so
+    // its rows would be invisible to search. Fail loudly, don't drop the
+    // index. The flag index is the engine's own and is derived from the
+    // rows, so it does not count.
     let mut base_opts = builder_options_of(&manifest);
-    let fts = base_opts.fts_columns.len();
+    let fts = base_opts
+        .fts_columns
+        .iter()
+        .filter(|c| c.column != FLAGS_COLUMN)
+        .count();
     let vector = base_opts.vector_columns.len();
     if fts != 0 || vector != 0 {
         return Err(BuildError::HydrateRequiresNoIndex { fts, vector });
@@ -108,9 +114,10 @@ fn hydrate_with_budget(
         &options.id_column,
     )?;
 
-    // No-blob build options: the table's own build options, with the FTS and
-    // vector columns cleared so each superfile is a plain Parquet body.
-    base_opts.fts_columns = Vec::new();
+    // No-blob build options: the table's own build options, with no vector
+    // column and no full-text column but the flag index, which the build
+    // derives from each chunk's boolean columns.
+    base_opts.fts_columns.retain(|c| c.column == FLAGS_COLUMN);
     base_opts.vector_columns = Vec::new();
 
     // Adaptive sizing, re-read every wave from what the process actually has:
@@ -211,6 +218,7 @@ fn hydrate_with_budget(
                     built_schema: Some(Arc::clone(&built_under)),
                     ..CommitListMetadata::empty()
                 },
+                None,
                 None,
             ),
             &inner.query_runtime(),

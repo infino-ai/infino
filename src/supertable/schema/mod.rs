@@ -122,6 +122,10 @@ impl FieldId {
     /// Reserved key under which a manifest part's aggregate carries the
     /// birth-version range of its superfiles. Not a column.
     pub const BIRTH_VERSION: FieldId = FieldId(u32::MAX);
+    /// The flag index's column (`inf.flags`): derived from the boolean
+    /// columns and never minted, so outside `1..=last_field_id` too. The
+    /// table's term index files each flag's term under it.
+    pub(crate) const FLAGS: FieldId = FieldId(u32::MAX - 1);
 
     /// The key the table-level term index files `term` of this column under:
     /// the id in decimal, then the same separator and term bytes as a
@@ -527,6 +531,21 @@ impl TableSchema {
                     .collect(),
             )
         }))
+    }
+
+    /// Whether any column is indexed by the `keyword` analyzer. One pass over
+    /// the fields that copies nothing: every statement asks it of each table
+    /// it reads.
+    pub(crate) fn has_keyword_column(&self) -> bool {
+        self.fields.iter().any(|f| {
+            matches!(
+                f.index,
+                Some(ColumnIndex::Fts {
+                    analyzer: Analyzer::Keyword,
+                    ..
+                })
+            )
+        })
     }
 
     /// The analyzer of the full-text column named `column`, or `None` when
@@ -1394,6 +1413,18 @@ mod tests {
         let json = plain.to_json();
         assert!(json["fields"][0].get("index").is_none());
         assert_eq!(TableSchema::from_json(&json).expect("decode"), plain);
+    }
+
+    /// A table has a `keyword` column only when some column's index uses
+    /// that analyzer: another analyzer or no index has none.
+    #[test]
+    fn has_keyword_column_sees_only_the_keyword_analyzer() {
+        let (user, _, _) = indexed();
+        assert!(!TableSchema::from_user_schema(&user).has_keyword_column());
+        let text = vec![FtsConfig::new("title")];
+        assert!(!TableSchema::from_options(&user, &text, &[]).has_keyword_column());
+        let keyword = vec![FtsConfig::new("title").analyzer(Analyzer::Keyword)];
+        assert!(TableSchema::from_options(&user, &keyword, &[]).has_keyword_column());
     }
 
     /// A filter on a `pattern` index is refused when read, as on `keyword`.

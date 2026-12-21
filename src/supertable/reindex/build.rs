@@ -188,7 +188,8 @@ fn repair_carrying_body_to(
     })?;
     match repair {
         Repair::Layout => {
-            builder.carry_fts_from_reader_scoped(source, None, CarryScope::AllColumns)?
+            builder.carry_fts_from_reader_scoped(source, None, CarryScope::AllColumns)?;
+            builder.derive_flags_of_carried(source)?;
         }
         Repair::Terms => builder.reanalyze_fts_from_reader(source)?,
     }

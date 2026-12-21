@@ -1067,6 +1067,12 @@ impl Supertable {
     }
 
     /// Optimize (compact) the table.
+    ///
+    /// On a connection built with [`ConnectOptions::with_lazy_manifest`],
+    /// compaction and the adjacency refresh are refused with
+    /// [`OptimizeError::Unsupported`].
+    ///
+    /// [`ConnectOptions::with_lazy_manifest`]: crate::ConnectOptions::with_lazy_manifest
     pub fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
         self.inner.optimize(opts)
     }
@@ -1122,6 +1128,12 @@ impl Supertable {
     /// over once it is older than
     /// [`ReindexOptions::stale_seal_timeout_ms`], which is the knob to
     /// lower when a crash is known rather than suspected.
+    ///
+    /// Refused with [`ReindexError::Unsupported`] on a connection built with
+    /// [`ConnectOptions::with_lazy_manifest`], as are [`Self::index_staleness`]
+    /// and [`Self::reindex_plan`].
+    ///
+    /// [`ConnectOptions::with_lazy_manifest`]: crate::ConnectOptions::with_lazy_manifest
     pub fn reindex(&self, opts: &ReindexOptions) -> Result<ReindexReport, ReindexError> {
         self.inner.reindex(opts)
     }

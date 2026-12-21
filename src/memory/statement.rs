@@ -101,6 +101,10 @@ tokio::task_local! {
 pub(crate) struct StatementMemory {
     /// Also counts the result's batches.
     reserved: AtomicUsize,
+    /// The bytes of results it collected and handed to its caller: still in [`Self::reserved`],
+    /// but the caller holds them, so they are not memory a stopped statement lets go as its work
+    /// ends.
+    handed: AtomicUsize,
     /// The bytes of the batches its plan has passed on, at every meter in it, the root's too: a
     /// result's bytes count here and in [`Self::reserved`] both. A measure of how fast it moves
     /// data, not of what it holds.
@@ -243,6 +247,25 @@ pub(crate) fn a_running_statement_accounts_for(excess: u64) -> bool {
         .any(|statement| !statement.stop.is_cancelled() && statement.held() as u64 >= excess)
 }
 
+/// What the statements stopped, and not yet gone, still hold: memory on its way back, as their work
+/// ends where it next waits.
+pub(crate) fn stopped_statements_hold() -> u64 {
+    let statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
+    stopped_hold(statements.live())
+}
+
+fn stopped_hold(statements: impl Iterator<Item = Arc<StatementMemory>>) -> u64 {
+    statements
+        .filter(|statement| {
+            statement.stop.is_cancelled() && !statement.finished.load(Ordering::Relaxed)
+        })
+        .map(|statement| {
+            let reserved = statement.reserved.load(Ordering::Relaxed);
+            reserved.saturating_sub(statement.handed.load(Ordering::Relaxed)) as u64
+        })
+        .sum()
+}
+
 impl Drop for StatementMemory {
     fn drop(&mut self) {
         if !*self.finished.get_mut() {
@@ -315,19 +338,50 @@ pub(crate) fn metered(task_ctx: Arc<TaskContext>) -> Arc<TaskContext> {
 pub(crate) async fn collect_unless_stopped(
     stream: SendableRecordBatchStream,
 ) -> DfResult<Vec<RecordBatch>> {
-    let statement = CURRENT.try_with(Arc::clone).ok();
-    stream
-        .and_then(|batch| {
-            let runs = statement.as_ref().map_or(Ok(()), |statement| {
-                statement
-                    .reserved
-                    .fetch_add(batch_bytes(&batch) as usize, Ordering::Relaxed);
-                statement.still_runs()
-            });
-            ready(runs.map(|()| batch))
-        })
+    let collected = Collected {
+        statement: CURRENT.try_with(Arc::clone).ok(),
+        bytes: AtomicUsize::new(0),
+    };
+    let batches = stream
+        .and_then(|batch| ready(collected.add(&batch).map(|()| batch)))
         .try_collect()
-        .await
+        .await;
+    if batches.is_ok() {
+        let bytes = collected.bytes.swap(0, Ordering::Relaxed);
+        if let Some(statement) = &collected.statement {
+            statement.handed.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+    batches
+}
+
+/// A result's batches, counted to its statement while they are held. Ones that never reach the
+/// caller, as the statement was stopped, failed or was dropped, stop counting once they are freed.
+struct Collected {
+    statement: Option<Arc<StatementMemory>>,
+    bytes: AtomicUsize,
+}
+
+impl Collected {
+    fn add(&self, batch: &RecordBatch) -> DfResult<()> {
+        let Some(statement) = &self.statement else {
+            return Ok(());
+        };
+        let bytes = batch_bytes(batch) as usize;
+        statement.reserved.fetch_add(bytes, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        statement.still_runs()
+    }
+}
+
+impl Drop for Collected {
+    fn drop(&mut self) {
+        if let Some(statement) = &self.statement {
+            statement
+                .reserved
+                .fetch_sub(*self.bytes.get_mut(), Ordering::Relaxed);
+        }
+    }
 }
 
 /// The connection's pool, with what is reserved through it counted to one statement.
@@ -389,7 +443,7 @@ impl MemoryPool for StatementPool {
 #[cfg(test)]
 mod tests {
     use arrow_array::Int64Array;
-    use arrow_schema::Schema;
+    use arrow_schema::{DataType, Field, Schema};
     use datafusion::{
         execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool},
         physical_plan::stream::RecordBatchStreamAdapter,
@@ -609,14 +663,18 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_statement_collects_no_more_batches() {
+    fn a_stopped_statement_collects_no_more_batches_and_stops_counting_them() {
         // Every batch is ready, so nothing but the stop ends the task's only poll early.
         let statement = StatementMemory::start();
-        let schema = Arc::new(Schema::empty());
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
         let made = Arc::new(AtomicUsize::new(0));
         let batches = stream::iter(0..BATCHES).map({
             let (statement, made) = (Arc::clone(&statement), Arc::clone(&made));
-            let batch = RecordBatch::new_empty(Arc::clone(&schema));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from_iter_values(0..1024))],
+            )
+            .expect("batch");
             move |at| {
                 made.fetch_add(1, Ordering::Relaxed);
                 if at == STOPPED_AT {
@@ -631,6 +689,61 @@ mod tests {
             .block_on(Arc::clone(&statement).scope(collect_unless_stopped(batches)));
         assert!(collected.is_err());
         assert_eq!(made.load(Ordering::Relaxed), STOPPED_AT + 1);
+        assert_eq!(
+            statement.reserved.load(Ordering::Relaxed),
+            0,
+            "the batches it dropped no longer count"
+        );
+    }
+
+    #[test]
+    fn a_stopped_statement_does_not_count_the_result_it_handed_back_as_on_its_way_back() {
+        let statement = StatementMemory::start();
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..1024))],
+        )
+        .expect("batch");
+        let batches = stream::iter(0..BATCHES).map(move |_| Ok(batch.clone()));
+        let batches = Box::pin(RecordBatchStreamAdapter::new(schema, batches));
+        let collected = Runtime::new()
+            .expect("runtime")
+            .block_on(Arc::clone(&statement).scope(collect_unless_stopped(batches)))
+            .expect("collected");
+        assert!(
+            statement.reserved.load(Ordering::Relaxed) > 0,
+            "its result counts"
+        );
+        drop(collected);
+        statement.stop().cancel();
+        assert_eq!(
+            stopped_hold([Arc::clone(&statement)].into_iter()),
+            0,
+            "the result it handed back is not on its way back"
+        );
+    }
+
+    #[test]
+    fn only_a_stopped_statement_that_has_not_finished_holds_memory_on_its_way_back() {
+        let statement = |stopped: bool, finished: bool| {
+            let statement = Arc::new(StatementMemory::default());
+            statement.reserved.store(HELD, Ordering::Relaxed);
+            if stopped {
+                statement.stop().cancel();
+            }
+            if finished {
+                statement.finish();
+            }
+            statement
+        };
+        let statements = [
+            statement(true, false),
+            statement(true, false),
+            statement(false, false),
+            statement(true, true),
+        ];
+        assert_eq!(stopped_hold(statements.into_iter()), 2 * HELD as u64);
     }
 
     #[test]

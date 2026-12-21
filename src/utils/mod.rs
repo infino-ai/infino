@@ -4,6 +4,7 @@
 pub(crate) mod bytes;
 pub(crate) mod disk;
 pub(crate) mod join;
+pub(crate) mod names;
 pub(crate) mod nulls;
 pub(crate) mod terms;
 pub(crate) mod trace;

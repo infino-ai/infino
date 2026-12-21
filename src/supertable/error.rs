@@ -473,6 +473,12 @@ pub enum CommitError {
     /// the table's.
     #[error("the table gained its vector cell grid under this commit")]
     GridMoved,
+
+    /// A sweep on this handle deleted an object the commit names, after the commit wrote it or
+    /// found it stored. Nothing is published; the next attempt writes it again. Kept apart from a
+    /// lost race so a log can tell a sweep from writers starving each other.
+    #[error("a sweep deleted {uri}, which this commit names; nothing was published")]
+    SweptObject { uri: String },
 }
 
 impl CommitError {
@@ -500,11 +506,13 @@ impl CommitError {
     /// both shapes are classified together.
     pub(crate) fn is_conflict(&self) -> bool {
         match self {
-            // All three are a race lost to another writer with nothing published.
+            // A race lost with nothing published: to another writer, or to a sweep, after which
+            // the next attempt writes the swept object again.
             CommitError::WriteContentionExhausted
             | CommitError::InputsChanged { .. }
             | CommitError::SchemaMoved { .. }
-            | CommitError::GridMoved => true,
+            | CommitError::GridMoved
+            | CommitError::SweptObject { .. } => true,
             CommitError::Storage(e) => e.is_conflict(),
             CommitError::Build(b) => b.is_conflict(),
             _ => false,
@@ -705,8 +713,9 @@ pub enum ReindexError {
     Assess(String),
     /// A superfile is in a format this engine does not read, so it can
     /// neither assess nor rewrite it: a full-text index older than the oldest
-    /// version it reads, or one under a removed analyzer. The message says how
-    /// to bring it forward; retrying cannot help.
+    /// version it reads, or one under a removed analyzer. Also a handle that
+    /// loads manifest parts on demand, which does not hold every superfile to
+    /// assess. The message says how to proceed; retrying cannot help.
     #[error("unsupported: {0}")]
     Unsupported(String),
     /// Rewriting one superfile failed. The migration stops here; the
@@ -770,8 +779,9 @@ pub enum OptimizeError {
     Build(String),
     /// A superfile to compact is in a format this engine does not read: a
     /// full-text index older than the oldest version it reads, or one under a
-    /// removed analyzer. The message says how to bring it forward; retrying
-    /// cannot help.
+    /// removed analyzer; or the handle loads manifest parts on demand, and
+    /// compaction plans from every part. The message says which and what to
+    /// do; retrying cannot help.
     #[error("unsupported: {0}")]
     Unsupported(String),
     /// Committing the compaction to the manifest failed.
@@ -905,7 +915,9 @@ pub(crate) enum CompactionError {
     Build(String),
 
     /// An input superfile is in a format this engine does not read (see
-    /// [`QueryError::Unsupported`]); the message says how to fix it.
+    /// [`QueryError::Unsupported`]), or the handle loads manifest parts on
+    /// demand and so cannot plan from every superfile; the message says how
+    /// to fix it.
     #[error("{0}")]
     Unsupported(String),
 
@@ -1257,6 +1269,56 @@ mod tests {
             }),
             QueryError::Parquet(_)
         ));
+    }
+
+    /// A vector read error with the cell and the superfile it came from in
+    /// front is classified as it is without them, and its message names both:
+    /// a failed fetch, a part that does not parse, a codec misuse, a budget
+    /// refusal and refused credentials alike.
+    #[test]
+    fn a_vector_read_error_keeps_its_class_under_its_context() {
+        let cases: Vec<(VectorError, fn(&QueryError) -> bool)> = vec![
+            (
+                VectorError::LazySource(LazyByteSourceError::Storage(
+                    StorageError::PermissionDenied { uri: "u".into() },
+                )),
+                |e| matches!(e, QueryError::PermissionDenied(_)),
+            ),
+            (
+                VectorError::LazySource(LazyByteSourceError::ShortRead {
+                    start: 0,
+                    requested: 8,
+                    got: 4,
+                }),
+                |e| matches!(e, QueryError::Parquet(_)),
+            ),
+            (
+                VectorError::Read(ReadError::ChecksumMismatch {
+                    section: "vec/subsection",
+                    column: String::new(),
+                }),
+                |e| matches!(e, QueryError::Parquet(_)),
+            ),
+            (
+                VectorError::Read(ReadError::WrongCodecPath("fp32 only".into())),
+                |e| matches!(e, QueryError::Internal(_)),
+            ),
+            (VectorError::OverBudget("gate".into()), |e| {
+                matches!(e, QueryError::OverBudget(_))
+            }),
+        ];
+        for (error, is_its_class) in cases {
+            let rendered = error.to_string();
+            let error = QueryError::from(error.within("cell 7").within("superfile f"));
+            assert!(is_its_class(&error), "{rendered}: classified as {error:?}");
+            if !matches!(error, QueryError::OverBudget(_)) {
+                let message = error.to_string();
+                assert!(
+                    message.contains("superfile f: cell 7: "),
+                    "names where: {message}"
+                );
+            }
+        }
     }
 
     /// A superfile read carries its storage error inside an `io::Error`, whose

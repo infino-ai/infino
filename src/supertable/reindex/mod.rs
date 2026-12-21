@@ -39,6 +39,7 @@ use crate::{
         manifest::SubsectionOffsets,
         optimize::compact::{CompactionJob, JobOutcome, SuperfileMerge, max_merge_input_bytes},
         query::dispatch::open_whole_superfile,
+        schema::FieldId,
     },
 };
 
@@ -59,6 +60,13 @@ const REWRITES_PER_TERM_INDEX_REFRESH: usize = 16;
 /// storage, where this scan is one round trip per file.
 const SUPERFILES_ASSESSED_AT_ONCE: usize = 8;
 
+/// Why a handle that loads manifest parts on demand does not assess or
+/// reindex: both plan from every superfile the table lists, which it does not
+/// hold.
+const REINDEX_NEEDS_EVERY_PART: &str = "reindex assesses every superfile the table lists, and \
+     this handle loads manifest parts on demand; reindex from a connection that loads the whole \
+     manifest (the default)";
+
 /// One superfile that is behind, with what a job needs to rewrite it.
 #[derive(Debug, Clone)]
 pub(crate) struct StaleSuperfile {
@@ -73,6 +81,11 @@ pub(crate) struct StaleSuperfile {
     /// engine reads is sound, and a rewrite lays the footer out afresh
     /// from it, so it repairs this whatever the FTS index's state.
     pub(crate) has_duplicated_region_keys: bool,
+    /// The table keeps the flag index and this file holds none: written
+    /// before the table had a boolean column, or by an engine without the
+    /// index. Its flags are read from its rows until a rewrite derives
+    /// the index from them.
+    pub(crate) lacks_flag_index: bool,
 }
 
 /// Where a superfile's footer says its blobs sit, judged against the file
@@ -113,6 +126,7 @@ impl StaleSuperfile {
         live_bytes: u64,
         reader: &SuperfileReader,
         has_duplicated_region_keys: bool,
+        lacks_flag_index: bool,
     ) -> Self {
         let fts = reader.fts().map(|f| f.staleness()).unwrap_or_default();
         Self {
@@ -121,18 +135,19 @@ impl StaleSuperfile {
             live_bytes,
             fts,
             has_duplicated_region_keys,
+            lacks_flag_index,
         }
     }
 
     /// Whether a rewrite would change anything: the container is behind,
-    /// or the footer stores a stale duplicate.
+    /// the footer stores a stale duplicate, or the flag index is missing.
     pub(crate) fn needs_rewrite(&self) -> bool {
-        self.fts.needs_rewrite() || self.has_duplicated_region_keys
+        self.fts.needs_rewrite() || self.has_duplicated_region_keys || self.lacks_flag_index
     }
 
     /// Whether this file is behind on anything a reindex repairs.
     pub(crate) fn is_current(&self) -> bool {
-        self.fts.is_current() && !self.has_duplicated_region_keys
+        self.fts.is_current() && !self.has_duplicated_region_keys && !self.lacks_flag_index
     }
 
     /// Columns a rewrite cannot repair, because their text was never
@@ -195,9 +210,9 @@ pub struct StalenessReport {
     /// Superfiles in the table, stale or not — the denominator for
     /// everything below.
     pub superfiles: usize,
-    /// Superfiles whose container is behind or whose footer misplaces a
-    /// blob, which is exactly what [`crate::ReindexMode::Rewrite`] would
-    /// rewrite.
+    /// Superfiles whose container is behind, whose footer misplaces a
+    /// blob, or that lack the table's flag index, which is exactly what
+    /// [`crate::ReindexMode::Rewrite`] would rewrite.
     pub needing_rewrite: usize,
     /// Superfiles holding terms an older analysis produced, which only
     /// [`crate::ReindexMode::Reanalyze`] can repair.
@@ -431,14 +446,22 @@ impl Supertable {
     /// cache already holds cost nothing extra.
     ///
     /// Returns what it found against one snapshot, so a caller reports
-    /// every count against the same point in time.
+    /// every count against the same point in time. Refused on a handle that
+    /// loads manifest parts on demand, whose snapshot lists only some of the
+    /// table: it would report too few stale superfiles and repair too few.
     pub(crate) async fn stale_superfiles(&self) -> Result<Assessment, CompactionError> {
+        if self.inner().options.loads_parts_on_demand() {
+            return Err(CompactionError::Unsupported(
+                REINDEX_NEEDS_EVERY_PART.to_string(),
+            ));
+        }
         let manifest = self.inner().manifest.load_full();
         let store = manifest.options.store.clone();
         let disk_cache = manifest.options.disk_cache.clone();
         let storage = manifest.options.storage.clone();
 
         let entries = manifest.get_all_superfiles();
+        let keeps_flags = manifest.keeps_flag_index();
         let mut stale = Vec::new();
         let mut inconsistent_footers = Vec::new();
         for batch in entries.chunks(SUPERFILES_ASSESSED_AT_ONCE) {
@@ -472,6 +495,7 @@ impl Supertable {
                     offsets.map_or(0, |o| o.total_size),
                     &reader,
                     has_duplicated_region_keys,
+                    keeps_flags && !entry.fts_summary.contains_key(&FieldId::FLAGS),
                 );
                 if !assessed.is_current() {
                     stale.push(assessed);
@@ -500,7 +524,9 @@ impl Supertable {
     /// # Errors
     ///
     /// [`ReindexError::NoStorage`] without a durable backend, and
-    /// [`ReindexError::Assess`] if a superfile cannot be opened.
+    /// [`ReindexError::Assess`] if a superfile cannot be opened, and
+    /// [`ReindexError::Unsupported`] on a handle that loads manifest parts on
+    /// demand.
     pub fn reindex_plan(&self, opts: &ReindexOptions) -> Result<Vec<PlannedRepair>, ReindexError> {
         bridge_on_runtime(self.reindex_plan_async(opts), &self.inner().query_runtime())
     }
@@ -542,7 +568,9 @@ impl Supertable {
     /// # Errors
     ///
     /// [`ReindexError::NoStorage`] without a durable backend, and
-    /// [`ReindexError::Assess`] if a superfile cannot be opened.
+    /// [`ReindexError::Assess`] if a superfile cannot be opened, and
+    /// [`ReindexError::Unsupported`] on a handle that loads manifest parts on
+    /// demand.
     pub fn index_staleness(&self, opts: &ReindexOptions) -> Result<StalenessReport, ReindexError> {
         bridge_on_runtime(
             self.index_staleness_async(opts),
@@ -619,7 +647,8 @@ impl Supertable {
     ///
     /// [`ReindexError::NoStorage`] when the table has none,
     /// [`ReindexError::AlreadyRunning`] when a compaction or another
-    /// reindex holds the slot, and [`ReindexError::Rewrite`] when a
+    /// reindex holds the slot, [`ReindexError::Unsupported`] on a handle
+    /// that loads manifest parts on demand, and [`ReindexError::Rewrite`] when a
     /// superfile fails to rewrite. Superfiles another run has sealed are
     /// counted in [`ReindexReport::held_by_another_run`] rather than
     /// failing the run.
@@ -1013,6 +1042,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_handle_that_loads_parts_on_demand_refuses_to_assess_or_reindex() {
+        // Assessing plans from every superfile the table lists, which such a
+        // handle does not hold: it would find nothing stale and report the
+        // migration done. The same stale table, fully loaded, has a plan.
+        let dir = TempDir::new().expect("tempdir");
+        copy_dir_recursive(&old_format_fts_fixture(), dir.path());
+        let (_storage, lazy) =
+            open_old_format_fts_fixture(dir.path(), |o| o.with_eager_load_threshold(0));
+        let options = ReindexOptions::default();
+        let refused = |result: Result<(), ReindexError>| match result {
+            Err(ReindexError::Unsupported(reason)) => reason.contains("on demand"),
+            _ => false,
+        };
+        assert!(refused(lazy.reindex_plan(&options).map(drop)), "plan");
+        assert!(
+            refused(lazy.index_staleness(&options).map(drop)),
+            "staleness"
+        );
+        assert!(refused(lazy.reindex(&options).map(drop)), "reindex");
+        drop(lazy);
+
+        let (_storage, eager) = open_old_format_fts_fixture(dir.path(), |o| o);
+        assert!(
+            !eager.reindex_plan(&options).expect("plan").is_empty(),
+            "the table is stale and nothing was rewritten"
+        );
+    }
+
     /// `rewriting()` cannot clear an analysis revision, so on a table
     /// whose terms are behind it plans nothing rather than planning a
     /// rewrite that would repeat forever.
@@ -1055,6 +1113,7 @@ mod tests {
             live_bytes: 1_024,
             fts,
             has_duplicated_region_keys: false,
+            lacks_flag_index: false,
         }
     }
 
