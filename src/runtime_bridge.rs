@@ -578,7 +578,7 @@ fn collect_if_asked() {
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
-    use std::{fs, sync::Barrier};
+    use std::{fs, sync::atomic::AtomicUsize};
     use std::{
         sync::atomic::{AtomicBool, Ordering},
         time::{Duration, Instant},
@@ -671,20 +671,34 @@ mod tests {
     #[test]
     fn a_burst_of_blocking_work_leaves_few_threads_behind() {
         let runtime = build_query_runtime(BURST_THREAD_NAME, false);
-        let all_running = Arc::new(Barrier::new(BURST + 1));
+        // Each task holds its thread until released, so the burst needs a thread per task. The
+        // release is a flag, not a barrier, so a burst that falls short fails instead of hanging.
+        let (running, released) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
         for _ in 0..BURST {
-            let all_running = Arc::clone(&all_running);
-            drop(runtime.spawn_blocking(move || all_running.wait()));
+            let (running, released) = (Arc::clone(&running), Arc::clone(&released));
+            drop(runtime.spawn_blocking(move || {
+                running.fetch_add(1, Ordering::AcqRel);
+                while !released.load(Ordering::Acquire) {
+                    thread::sleep(SHORT_TASK_EVERY);
+                }
+            }));
         }
-        let mut named_threads = 0;
         let workers = runtime.metrics().num_workers();
         let deadline = Instant::now() + SHRINKS_WITHIN;
-        // A thread takes its name only once it runs.
-        while named_threads < workers + BURST && Instant::now() < deadline {
+        while running.load(Ordering::Acquire) < BURST && Instant::now() < deadline {
             thread::sleep(SHORT_TASK_EVERY);
-            named_threads = threads_named(BURST_THREAD_NAME);
         }
-        all_running.wait();
+        // Every task runs on a thread that has its name by now.
+        let mut named_threads = threads_named(BURST_THREAD_NAME);
+        released.store(true, Ordering::Release);
+        assert_eq!(
+            running.load(Ordering::Acquire),
+            BURST,
+            "tasks running at once"
+        );
         assert_eq!(named_threads, workers + BURST, "threads started");
 
         let deadline = Instant::now() + SHRINKS_WITHIN;
