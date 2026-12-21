@@ -72,7 +72,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::{
     catalog::{CatalogProviderList, MemoryCatalogProviderList},
     common::{
-        Column, DFSchema, ScalarValue,
+        Column, DFSchema, ScalarValue, TableReference,
         tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     },
     dataframe::DataFrame,
@@ -1495,7 +1495,9 @@ impl Supertable {
             None => provider,
         };
         // Registering the table we just built is ours to get right.
-        ctx.register_table(name, Arc::new(provider))
+        // By its exact name, the one the statement resolved: `"Docs"` reads
+        // `Docs`. A `&str` is parsed as SQL, which would fold it to `docs`.
+        ctx.register_table(TableReference::bare(name), Arc::new(provider))
             .map_err(QueryError::internal)?;
         Ok(reader)
     }

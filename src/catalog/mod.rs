@@ -1806,7 +1806,7 @@ impl Connection {
                                 let widened =
                                     narrowed_tables.iter().try_for_each(|(name, table)| {
                                         planner_ctx
-                                            .deregister_table(name.as_str())
+                                            .deregister_table(TableReference::bare(name.as_str()))
                                             .map_err(|e| datafusion_planning_error(&e))?;
                                         table
                                             .register_into(&planner_ctx, name, false, None)
@@ -2121,11 +2121,13 @@ impl Connection {
             Err(e) => return Err(e),
         };
         // Registering a table we just built is ours to get right.
-        // By its exact name: a `&str` is parsed as SQL, which would fold
-        // `Docs` to `docs` and cut `x--y` at the comment, landing it under the
-        // name of a table the statement reads.
+        // Under the name an unquoted reference folds to, as the views have
+        // always listed tables, so `SHOW COLUMNS FROM Docs` finds `Docs`. Folded
+        // here rather than parsed as SQL, which would cut `x--y` at the
+        // comment. A statement that names the table reads the opened one,
+        // registered by its exact name.
         ctx.register_table(
-            TableReference::bare(name),
+            TableReference::bare(name.to_ascii_lowercase()),
             Arc::new(DescribedTable::new(name.to_owned(), schema)),
         )
         .map_err(|e| InfinoError::Backend(e.to_string()).with_context("query_sql", Some(name)))?;
@@ -15874,42 +15876,76 @@ mod tests {
         assert_eq!(listed, count, "every catalog table is listed");
     }
 
-    /// A table whose catalog name SQL would fold is described under that
-    /// name: `information_schema` lists `Docs`, not `docs`, and a statement
-    /// that also reads an unquoted `Docs` (which SQL folds to `docs`) fails as
-    /// it does without the views, never by scanning the described table.
+    /// A mixed-case table is read by its quoted name, and shown either way: the views list it
+    /// under the name an unquoted reference folds to, so an unquoted `SHOW COLUMNS FROM Docs`
+    /// finds `Docs`, and a quoted `"Docs"` names the table itself. Reading its rows by the
+    /// unquoted name fails, asking for the quotes.
     #[test]
-    fn query_sql_information_schema_keeps_a_mixed_case_name() {
+    fn query_sql_reads_a_mixed_case_table_by_its_quoted_name() {
         let conn = connect("memory://").expect("connect");
         conn.create_table("Docs", schema_id_title(), IndexSpec::new().fts("title"))
             .expect("create_table")
             .append(&build_title_batch(&["the quick brown fox"]), None)
             .expect("append");
+        let columns = |sql: &str| -> usize {
+            conn.query_sql(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .iter()
+                .map(|b| b.num_rows())
+                .sum()
+        };
 
-        let listed = rows_of(
-            &conn
-                .query_sql(
-                    "SELECT table_name FROM information_schema.tables \
-                     WHERE table_name ILIKE 'docs'",
-                )
-                .expect("information_schema.tables"),
+        assert_eq!(
+            columns("SHOW COLUMNS FROM Docs"),
+            2,
+            "_id and title, unquoted"
         );
         assert_eq!(
-            listed,
-            vec![vec!["Docs".to_string()]],
-            "listed by its own name"
+            columns("SHOW COLUMNS FROM \"Docs\""),
+            2,
+            "_id and title, quoted"
+        );
+        assert_eq!(
+            rows_of(
+                &conn
+                    .query_sql("SELECT title FROM \"Docs\"")
+                    .expect("quoted read")
+            ),
+            vec![vec!["the quick brown fox".to_string()]],
+            "a quoted name reads the table"
+        );
+        // Planned again over every column under that same exact name, so a
+        // misspelt column is still suggested.
+        let misspelt = conn
+            .query_sql("SELECT titles FROM \"Docs\"")
+            .expect_err("no such column");
+        assert!(
+            misspelt.to_string().contains("Did you mean 'title'"),
+            "{misspelt}"
+        );
+        assert_eq!(
+            rows_of(
+                &conn
+                    .query_sql(
+                        "SELECT table_name FROM information_schema.tables \
+                         WHERE table_name ILIKE 'docs'",
+                    )
+                    .expect("information_schema.tables"),
+            ),
+            vec![vec!["docs".to_string()]],
+            "listed under the name an unquoted reference folds to"
         );
 
         let failed = conn
             .query_sql(
                 "SELECT title FROM Docs WHERE EXISTS (SELECT 1 FROM information_schema.tables)",
             )
-            .expect_err("an unquoted Docs reads docs, which is not a table");
+            .expect_err("an unquoted Docs is not read");
         assert!(
-            !failed
+            failed
                 .to_string()
-                .contains("registered only to be described"),
-            "the described table is never scanned, got {failed}"
+                .contains("table \"Docs\" must be quoted to be read"),
+            "asks for the quotes, got {failed}"
         );
     }
 

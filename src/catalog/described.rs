@@ -10,18 +10,17 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, TableProvider},
-    error::Result as DfResult,
+    error::{DataFusionError, Result as DfResult},
     logical_expr::{Expr, TableType},
     physical_plan::ExecutionPlan,
 };
 
-use crate::supertable::error::QueryError;
-
 /// A table's declared columns, read from its schema document without
 /// opening it: what the `information_schema` views list for a table the
-/// statement does not name. It holds no rows. A statement that reads the
-/// table's rows names it, and a named table is opened and registered in
-/// full in its place, so a scan of this one fails.
+/// statement does not name, registered under the name an unquoted reference
+/// folds to. It holds no rows: a statement that names the table is given
+/// the opened table instead, so a scan here means the statement read a
+/// mixed-case table by its unquoted name, and fails asking for the quotes.
 #[derive(Debug)]
 pub(crate) struct DescribedTable {
     name: String,
@@ -53,11 +52,9 @@ impl TableProvider for DescribedTable {
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        Err(QueryError::internal(format!(
-            "table `{}` was registered only to be described by information_schema; \
-             a statement that reads its rows names it and opens it",
-            self.name
-        ))
-        .into())
+        let quoted = format!("\"{}\"", self.name.replace('"', "\"\""));
+        Err(DataFusionError::Plan(format!(
+            "table {quoted} must be quoted to be read: SELECT ... FROM {quoted}"
+        )))
     }
 }
